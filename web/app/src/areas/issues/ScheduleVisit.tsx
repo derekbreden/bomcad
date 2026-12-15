@@ -1,10 +1,11 @@
-import { visitDates, type VisitSeries } from "./visitDates";
+import { visitDates, visitTerms, type VisitSeries } from "./visitDates";
 import { createPortal } from "react-dom";
 import { useId, useState, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { formatShortDate, todayIsoDate } from "../../lib/format";
+import { SearchSelect } from "../books/components/SearchSelect";
 import type { LiveServiceCustomer } from "../books/components/ServiceCrmPanel";
 import { CreateProjectModal } from "./IssueModals";
 import { sampleWork, type Job, type Visit, type useWork } from "./work";
@@ -42,6 +43,7 @@ export type ScheduleInput = {
   price?: string;
   customer_id?: string;
   property_id?: string;
+  payment_terms_days?: number;
   customer?: string;
   location?: string;
   visit_date: string;
@@ -52,40 +54,58 @@ export type ScheduleInput = {
   notes?: string;
 }
 
-export function ScheduleVisit({ work, previous, onClose, onSaved }: {
+function customerLabel(customer: LiveServiceCustomer) {
+  return customer.email || customer.phone || customer.billing_address?.street || customer.properties[0]?.label;
+}
+
+export function ScheduleVisit({ work, previous, onClose, onSaved, date, crew }: {
+  date?: string; crew?: string;
   work: Work; previous?: Job; onClose: () => void; onSaved: (id: string) => void;
 }) {
   const { tenant, refresh } = work;
-  const [first, setFirst] = useState(todayIsoDate);
+  const [first, setFirst] = useState(() => date ?? todayIsoDate());
   const [cadence, setCadence] = useState<VisitSeries["cadence"] | "">("");
   const [count, setCount] = useState("4");
   const repeat = cadence ? { cadence, count: Number(count) } : undefined;
   const ready = !repeat || (Number.isInteger(repeat.count) && repeat.count >= 2 && repeat.count <= 52);
   const last = ready && first && repeat && first.length === 10 ? visitDates(first, repeat).at(-1) : undefined;
   const [customerId, setCustomerId] = useState("");
+  const [creating, setCreating] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [terms, setTerms] = useState("15");
+  const [addSite, setAddSite] = useState(false);
   const [project, setProject] = useState(previous?.visit.appointment?.project_key ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const formId = useId();
-  const crews = new Set(work.jobs.data?.flatMap((job) => job.visit.crew_id ? [job.visit.crew_id] : []));
   const customers = useQuery({
     queryKey: ["books-service-customers", tenant],
     queryFn: async () => sampleWork ? (await sampleWork).customers() : bomcadApi.booksOp<LiveServiceCustomer[]>(tenant, "books.service.customers.list", {}),
     enabled: !previous, retry: false,
   });
-  const choices = Array.isArray(customers.data) ? customers.data.filter((customer) => customer.properties.length) : [];
-  const customer = choices.find((c) => c.customer_id === customerId);
+  const choices = (customers.data ?? []).filter(c => c.active !== false).sort((a,b) => a.name.localeCompare(b.name));
+  const newAccount = creating || choices.length === 0;
+  const customer = newAccount ? undefined : choices.find(c => c.customer_id === customerId);
+  const normalized = (name: string) => name.trim().replace(/\s+/g, " ").toLowerCase();
+  const matches = newAccount && newName.trim() ? choices.filter(c => normalized(c.name) === normalized(newName)) : [];
+  const choose = (id: string) => { setCustomerId(id); setCreating(false); setAddSite(false); setError(""); };
+  const address = customer?.billing_address;
+  const billing = address && [address.street, address.street2, address.city, address.state, address.postal_code].filter(Boolean).join(", ");
+  const sites = customer?.properties ?? [];
+  const customerReady = !!previous || (!customers.isError && !customers.isLoading && !matches.length && (!!customer || newAccount));
   const submit = async (e: FormEvent<HTMLFormElement>) => {
     if (e.target !== e.currentTarget) return;
     e.preventDefault();
+    if (!customerReady || busy) return;
     const form = new FormData(e.currentTarget);
     const text = (name: string) => String(form.get(name) ?? "").trim();
     const time = text("time");
     const args: ScheduleInput = {
       ...(previous ? { source: "route", route_id: previous.visit.route_id } : {
         source: "job", name: text("job"), price: text("price"),
-        ...(customer ? { customer_id: customerId, property_id: text("property") } :
-          { customer: text("customer"), location: text("location") }),
+        location: text("location") || undefined,
+        ...(customer ? { customer_id: customerId, property_id: text("property") || undefined } :
+          { customer: newName.trim(), payment_terms_days: Number(terms) }),
       }),
       visit_date: first, repeat, start_time: time ? time + ":00" : undefined,
       project_key: project || undefined, crew_id: text("crew") || undefined, notes: text("notes") || undefined,
@@ -105,22 +125,53 @@ export function ScheduleVisit({ work, previous, onClose, onSaved }: {
       subtitle={previous && `${previous.name} · ${previous.customer}`} variant="drawer" width="md" testId="schedule-visit"
       footer={<>
         <button className="btn btn-ghost" disabled={busy} onClick={onClose}>Cancel</button>
-        <button className="btn btn-primary" form={formId} disabled={busy || customers.isLoading || !ready || !first}>{busy ? "Scheduling…" : repeat && ready ? `Schedule ${count} visits` : "Schedule visit"}</button>
+        <button className="btn btn-primary" form={formId} disabled={busy || !customerReady || !ready || !first}>{busy ? "Scheduling…" : repeat && ready ? `Schedule ${count} visits` : "Schedule visit"}</button>
       </>}>
       <form id={formId} className="work-form" onSubmit={(e) => void submit(e)}>
         {!previous && <>
           <label className="field">Job name<input className="input" name="job" autoFocus required maxLength={160} pattern=".*\S.*" /></label>
-          {choices.length > 0 && <label className="field">Customer<select className="select" value={customerId} onChange={(e) => setCustomerId(e.target.value)}>
-            <option value="">New customer</option>
-            {choices.map((entry) => <option key={entry.customer_id} value={entry.customer_id}>{entry.name}</option>)}
-          </select></label>}
-          {customer ? <label className="field">Service location<select className="select" name="property" key={customerId} required>
-            {customer.properties.length > 1 && <option value="">Choose a location</option>}
-            {customer.properties.map((p) => <option key={p.property_id} value={p.property_id}>{p.label}</option>)}
-          </select></label> : <>
-            <label className="field">Customer name<input className="input" name="customer" required pattern=".*\S.*" /></label>
-            <label className="field">Service location (optional)<input className="input" name="location" /></label>
-          </>}
+          {customers.isError ? <p role="alert">Couldn’t load customers. <button type="button" className="btn-link" onClick={() => void customers.refetch()}>Try again</button></p>
+            : customers.isLoading ? <span className="cell-muted">Loading customers…</span> : <>
+              <div className="field">
+                <div className="work-row">
+                  <label htmlFor={formId + "-customer"}>{newAccount ? "Customer name" : "Customer"}</label>
+                  {choices.length > 0 && <button type="button" className="btn-link" onClick={() => {
+                    choose(""); setCreating(!newAccount);
+                  }}>{newAccount ? "Find customer" : "New customer"}</button>}
+                </div>
+                {newAccount ? <input className="input" id={formId + "-customer"} name="customer" value={newName} required pattern=".*\S.*"
+                  onChange={event => setNewName(event.target.value)} />
+                  : <SearchSelect id={formId + "-customer"} ariaLabel="Customer" placeholder="Search by name, email or phone"
+                      value={customerId} required onChange={choose} emptyText="No matching customers"
+                      options={choices.map(c => ({
+                        value: c.customer_id, label: c.name, detail: customerLabel(c) || visitTerms(c.payment_terms_days ?? 15),
+                        aside: c.email && c.phone ? c.phone : undefined,
+                      }))} />}
+                {matches.map(c => <button type="button" key={c.customer_id} className="btn-link" onClick={() => choose(c.customer_id)}>
+                  Use {c.name} · {customerLabel(c) || visitTerms(c.payment_terms_days ?? 15)}
+                </button>)}
+                {customer && <span className="cell-muted">{visitTerms(customer.payment_terms_days ?? 15)}</span>}
+              </div>
+              {newAccount && !matches.length && <label className="field">Payment terms (days)
+                <input type="number" className="input num" name="terms" inputMode="numeric" min="0" max="365" required value={terms}
+                  onChange={event => setTerms(event.target.value)} />
+                {terms !== "" && Number.isInteger(+terms) && +terms >= 0 && +terms <= 365 && <span className="cell-muted">{visitTerms(+terms)}</span>}
+              </label>}
+              {(customer || newAccount) && <div className="field" key={customer?.customer_id ?? ""}>
+                <div className="work-row">
+                  <label htmlFor={formId + "-site"}>Service location{!sites.length && " (optional)"}</label>
+                  {!!sites.length && <button type="button" className="btn-link" onClick={() => setAddSite(!addSite)}>
+                    {addSite ? "Saved locations" : "New location"}
+                  </button>}
+                </div>
+                {sites.length && !addSite ? <select className="select" id={formId + "-site"} name="property" required>
+                  {sites.length > 1 && <option value="">Choose a location</option>}
+                  {sites.map(p => <option key={p.property_id} value={p.property_id}>{p.label}</option>)}
+                </select> : <input className="input" id={formId + "-site"} name="location" autoComplete="off"
+                  list={billing ? formId + "-addresses" : undefined} required={addSite} pattern=".*\S.*" />}
+                {billing && <datalist id={formId + "-addresses"}><option value={billing}>Billing address</option></datalist>}
+              </div>}
+            </>}
           <label className="field">Agreed price per visit<input type="number" min="0.01" step="0.01" className="input num" inputMode="decimal" name="price" required /></label>
         </>}
         <div className="form-grid">
@@ -140,8 +191,8 @@ export function ScheduleVisit({ work, previous, onClose, onSaved }: {
         </div>
         {last && <span className="cell-muted">Last visit · {formatShortDate(last, true)}</span>}
         <label className="field">Assigned to<input className="input" name="crew" list={formId+"-crews"} placeholder="Person or crew"
-          defaultValue={previous?.visit.crew_id} /></label>
-        <datalist id={formId+"-crews"}>{[...crews].map((crew) => <option value={crew} key={crew} />)}</datalist>
+          defaultValue={previous?.visit.crew_id ?? crew} /></label>
+        <datalist id={formId+"-crews"}>{work.crews.map((crew) => <option value={crew} key={crew} />)}</datalist>
         <ProjectField work={work} value={project} onChange={setProject} />
         <label className="field">Visit notes<textarea className="textarea" name="notes" rows={2} /></label>
         {error && <p role="alert">{error}</p>}

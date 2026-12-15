@@ -3,6 +3,7 @@ import { bomcadApi } from "../../api/client";
 import { issuesApi } from "../../api/issuesClient";
 import { inBrowserSample } from "../../lib/browserSample";
 import { formatShortDate } from "../../lib/format";
+import { getProfileConfig } from "../../lib/profiles";
 import { emitNavHints } from "../../lib/navHints";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 
@@ -34,6 +35,11 @@ export async function projectMembers(tenant: string) {
   return { tenant, members: (await sampleWork).members, available_roles: [] };
 }
 
+export interface VisitAssignment {
+  start_time?: string;
+  crew_id?: string;
+}
+
 export interface Visit {
   visit_id: string;
   route_id: string;
@@ -44,6 +50,9 @@ export interface Visit {
   crew_id?: string;
   notes?: string;
   duration_minutes: number;
+  mileage?: string;
+  add_on_lines?: { description: string; quantity: string; unit_price: string; taxable?: boolean }[];
+  photos?: { photo_id: string }[];
   billed_invoice_id?: string;
   billed_invoice_date?: string;
   appointment?: { project_key?: string; start_time?: string };
@@ -93,18 +102,22 @@ export function useJobs(enabled = true) {
 }
 
 export function useWork() {
-  const { activeTenant, activeCompany, liveAuthenticated, navigate } = useAppState();
+  const { activeTenant, activeCompany, activeTenantProfile, liveAuthenticated, navigate } = useAppState();
   const caps = useCapabilities();
   const queryClient = useQueryClient();
   const jobs = useJobs();
+  const crews = [...new Set(jobs.data?.flatMap(({ visit }) => visit.crew_id ? [visit.crew_id] : []))].sort();
   const projects = useQuery({
     queryKey: ["issues", activeTenant, "projects"],
     queryFn: () => workBoard.listProjects(activeTenant),
     enabled: inBrowserSample || liveAuthenticated,
     retry: false,
   });
-  const refresh = () => Promise.all(["service-jobs", "issues", "books-visits", "books-routes", "books-service-customers"]
-    .map((name) => queryClient.invalidateQueries({ queryKey: [name, activeTenant] })));
+  const refresh = () => Promise.all([
+    ...["service-jobs", "issues", "books-visits", "books-routes", "books-service-customers", "master-customers-cpq"]
+      .map(name => queryClient.invalidateQueries({ queryKey: [name, activeTenant] })),
+    queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "customers"] }),
+  ]);
   const openBoard = (key: string) => {
     emitNavHints({ "bomcad.issues.focusProjectKey": key });
     navigate("work.issues");
@@ -113,6 +126,11 @@ export function useWork() {
     emitNavHints({ "bomcad.work.focusProjectKey": key });
     navigate("work.projects");
   };
+  const crewNotes = liveAuthenticated && !caps.is_agent && caps.can_post_journal &&
+    getProfileConfig(activeTenantProfile).books.moneyInTabs.includes("visits") ? (visit: Visit) => {
+    emitNavHints({ "bomcad.books.fieldVisitId": visit.visit_id });
+    navigate("books.money-in");
+  } : undefined;
   const reviewInvoice = (visit: Visit) => {
     emitNavHints(visit.billed_invoice_id
       ? { "bomcad.books.focusInvoiceId": visit.billed_invoice_id,
@@ -121,7 +139,7 @@ export function useWork() {
     navigate("books.money-in");
   };
   return {
-    tenant: activeTenant, company: activeCompany, jobs, projects, refresh, openBoard, openProject, reviewInvoice,
+    tenant: activeTenant, company: activeCompany, jobs, crews, projects, refresh, openBoard, openProject, reviewInvoice, crewNotes,
     canEditIssues: inBrowserSample || !caps.is_agent && caps.can_write_draft,
     canSchedule: inBrowserSample || !caps.is_agent && (caps.can_write_sales || caps.can_post_invoice || caps.can_post_journal),
     canFinish: inBrowserSample || !caps.is_agent && caps.can_post_journal,

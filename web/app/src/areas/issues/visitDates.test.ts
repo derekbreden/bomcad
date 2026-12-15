@@ -14,7 +14,7 @@ it("keeps recurring visits in time order and moves a crew together or leaves its
   const input = { source: "job", name: "Storefront", customer: "Casa Verde", price: "240",
     visit_date: "2029-03-14", crew_id: "West", start_time: "09:00:00" } as const;
   const late = board.schedule(input);
-  const early = board.schedule({ ...input, start_time: "07:00:00", repeat: { cadence: "weekly", count: 4 } });
+  const early = board.schedule({ ...input, customer: undefined, customer_id: late.customer_id, property_id: late.property_id, start_time: "07:00:00", repeat: { cadence: "weekly", count: 4 } });
   const onDay = (day: string) => board.jobs().filter(job => job.visit.visit_date === day).map(job => job.visit.visit_id);
   const ids = [early.visit_id, late.visit_id];
   expect(onDay(input.visit_date)).toEqual(ids);
@@ -45,4 +45,30 @@ it("bills a completed visit once and keeps each payment with its own invoice", (
   expect(board.invoices()).toMatchObject([{ status: "paid", open_amount: "0.00",
     payments: [{ date: "2028-03-01", amount: "99.99" }, { date: "2028-03-04", amount: "140.01" }] }]);
   expect(browserWork().invoices()).toEqual([]);
+});
+
+it("keeps the chosen address and payment terms when one customer books another job", () => {
+  const board = browserWork();
+  const work = { source: "job", name: "Kitchen lights", customer: "Jo Palmer", price: "95", visit_date: "2029-03-13" } as const;
+  const home = board.schedule({ ...work, location: "26 Oak", payment_terms_days: 0 });
+  expect(() => board.schedule({ ...work, customer: "  JO   palmer" })).toThrow(/existing customers/);
+  const visit = board.schedule({ ...work, customer: undefined, customer_id: home.customer_id, location: "47 Pine" });
+  expect(board.customers().filter(c => c.name === "Jo Palmer")).toHaveLength(1);
+  expect(board.jobs().find(job => job.visit.visit_id === visit.visit_id)).toMatchObject({ location: "47 Pine", terms_days: 0 });
+  board.complete(visit.visit_id);
+  board.invoice(visit.visit_id, visit.visit_date);
+  expect(board.invoices()).toMatchObject([{ customer_id: home.customer_id, due_date: visit.visit_date }]);
+});
+
+it("changes one crew assignment without moving the rest of the booking", () => {
+  const board = browserWork();
+  const day = "2029-04-02";
+  const visit = board.schedule({ source: "job", customer: "Hillside", name: "Steeple", crew_id: "West",
+    price: "85", visit_date: day, start_time: "09:00:00", repeat: { cadence: "weekly", count: 3 } });
+  const series = () => board.jobs().filter(job => job.visit.route_id === visit.route_id).map(job => job.visit);
+  expect(() => board.move([visit.visit_id], day, "2029-04-09", { crew_id: "East", start_time: "09:00:00" })).toThrow(/slot/);
+  board.move([visit.visit_id], day, day, { crew_id: "East", start_time: "07:45:00" });
+  expect(series().map(v => [v.crew_id, v.appointment?.start_time])).toEqual([
+    ["East", "07:45:00"], ["West", "09:00:00"], ["West", "09:00:00"],
+  ]);
 });

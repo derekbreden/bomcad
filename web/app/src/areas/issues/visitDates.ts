@@ -1,3 +1,9 @@
+import { countOf } from "../../lib/format";
+
+export function visitTerms(days: number) {
+  return days === 0 ? "Due on receipt" : `Due in ${countOf(days, "day")}`;
+}
+
 export type VisitSeries = { cadence: "weekly" | "biweekly" | "monthly"; count: number };
 
 export function dayAfter(start: string, days: number) {

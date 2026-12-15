@@ -75,6 +75,8 @@ pub enum JobSource {
         price: Decimal,
         #[serde(default)]
         taxable: bool,
+        #[serde(default = "default_terms_days")]
+        payment_terms_days: u16,
         customer_id: Option<String>,
         property_id: Option<String>,
         customer: Option<String>,
@@ -116,6 +118,16 @@ fn clean(value: Option<String>) -> Option<String> {
     value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
+fn same_name(a: &str, b: &str) -> bool {
+    let key = |text: &str| {
+        text.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    key(a) == key(b)
+}
+
 pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<RouteVisit> {
     let actor = req
         .sign_off
@@ -143,7 +155,7 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
         .ok_or_else(|| ErpError::Validation("No job numbers available.".into()))?;
     let visit_id = number.to_string();
     let crew = clean(req.crew_id);
-    let mut customer_to_sync = None;
+    let mut changed_account = None;
     let mut events = Vec::new();
     let route = match req.source {
         JobSource::Route { route_id } => {
@@ -157,32 +169,84 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
             name,
             price,
             taxable,
+            payment_terms_days,
             customer_id,
             property_id,
             customer,
             location,
         } => {
+            let mut accounts = customer_accounts(ws)?;
+            let site = format!("SITE-{number}");
             let (customer, property_id) = if let Some(id) = clean(customer_id) {
-                let customer = list_service_customers(ws)?
-                    .into_iter()
-                    .find(|c| c.customer_id == id && c.active)
+                let mut account = accounts
+                    .remove(&id)
+                    .filter(|entry| entry.customer.active)
                     .ok_or_else(|| ErpError::Validation("Choose an active customer.".into()))?;
-                let property = clean(property_id)
-                    .ok_or_else(|| ErpError::Validation("Choose a service location.".into()))?;
-                (customer, property)
+                let existing = clean(property_id);
+                let label = clean(location);
+                let saved = account
+                    .customer
+                    .properties
+                    .iter()
+                    .find(|p| match &existing {
+                        Some(site) => site == &p.property_id,
+                        None => label
+                            .as_ref()
+                            .is_some_and(|value| same_name(value, &p.label)),
+                    });
+                if let Some(property) = saved {
+                    let id = property.property_id.clone();
+                    (account.customer, id)
+                } else {
+                    if existing.is_some()
+                        || label.is_none() && !account.customer.properties.is_empty()
+                    {
+                        return Err(ErpError::Validation(
+                            "Choose a service location or enter a new one.".into(),
+                        ));
+                    }
+                    let mut property_id = site;
+                    while account
+                        .customer
+                        .properties
+                        .iter()
+                        .any(|p| p.property_id == property_id)
+                    {
+                        property_id.push('A');
+                    }
+                    account.customer.properties.push(ServiceProperty {
+                        property_id: property_id.clone(),
+                        label: label.unwrap_or_else(|| account.customer.name.clone()),
+                        ..Default::default()
+                    });
+                    events.push(customer_event(ws, &account.customer, &actor.id)?);
+                    changed_account = Some((
+                        account.customer.clone(),
+                        account.event_count,
+                        account.master_version,
+                    ));
+                    (account.customer, property_id)
+                }
             } else {
                 let customer = clean(customer)
                     .ok_or_else(|| ErpError::Validation("Enter the customer's name.".into()))?;
+                if accounts.values().any(|entry| {
+                    entry.customer.active && same_name(&entry.customer.name, &customer)
+                }) {
+                    return Err(ErpError::Validation(format!(
+                        "Choose {customer} from your existing customers."
+                    )));
+                }
                 let location = clean(location).unwrap_or_else(|| customer.clone());
-                let property_id = format!("SITE-{number}");
                 let request = serde_json::from_value(serde_json::json!({
                     "customer_id": format!("CUST-JOB-{number}"), "name": customer,
-                    "properties": [{ "property_id": property_id, "label": location }]
+                    "payment_terms_days": payment_terms_days,
+                    "properties": [{ "property_id": site, "label": location }]
                 }))?;
                 let (customer, event) = prepare_customer(ws, request, &actor.id)?;
-                customer_to_sync = Some(customer.clone());
+                changed_account = Some((customer.clone(), 0, 0));
                 events.push(event);
-                (customer, property_id)
+                (customer, site)
             };
             let request = UpsertRecurringRouteRequest {
                 route_id: format!("JOB-{number}"),
@@ -253,11 +317,19 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
     }
     let expected: Vec<_> = events
         .iter()
-        .map(|e| (e.aggregate_type.as_str(), e.aggregate_id.as_str(), 0))
+        .map(|e| {
+            let count = if e.aggregate_type == "books_service_customer" {
+                changed_account.as_ref().map_or(0, |(_, count, _)| *count)
+            } else {
+                0
+            };
+            (e.aggregate_type.as_str(), e.aggregate_id.as_str(), count)
+        })
         .collect();
-    ws.store().append_expected_all(&expected, &events)?;
-    if let Some(customer) = customer_to_sync {
-        sync_service_customer_to_master(ws, &customer);
+    if let Some((customer, _, version)) = changed_account {
+        save_customer(ws, &customer, Some(version), &expected, &events)?;
+    } else {
+        ws.store().append_expected_all(&expected, &events)?;
     }
     Ok(visit)
 }
@@ -278,8 +350,13 @@ fn check_slot(others: &[RouteVisit], visit: &RouteVisit) -> ErpResult<()> {
             .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
         if other.route_id == visit.route_id || (time.is_some() && same_crew) {
             return Err(ErpError::Validation(format!(
-                "Job {} already occupies that slot on {}. Choose another time or crew.",
-                other.visit_id, other.visit_date
+                "{} (job {}) already occupies that slot on {}. Choose another time or crew.",
+                other
+                    .appointment
+                    .as_ref()
+                    .map_or("Another visit", |a| a.name.as_str()),
+                other.visit_id,
+                other.visit_date
             )));
         }
     }
@@ -287,7 +364,14 @@ fn check_slot(others: &[RouteVisit], visit: &RouteVisit) -> ErpResult<()> {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct VisitAssignment {
+    pub crew_id: Option<String>,
+    pub start_time: Option<NaiveTime>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct MoveVisits {
+    pub assignment: Option<VisitAssignment>,
     pub visit_ids: Vec<String>,
     pub from: NaiveDate,
     pub to: NaiveDate,
@@ -301,7 +385,12 @@ pub fn move_visits(ws: &BooksWorkspace, req: MoveVisits) -> ErpResult<Vec<RouteV
         .require_confirmed(ws.company(), "move visits")?;
     let (mut visits, versions) = visit_snapshot(ws)?;
     let ids = req.visit_ids.into_iter().collect::<BTreeSet<_>>();
-    if ids.is_empty() || req.from == req.to {
+    if req.assignment.is_some() && ids.len() != 1 {
+        return Err(ErpError::Validation(
+            "Choose one visit to change the time or crew.".into(),
+        ));
+    }
+    if ids.is_empty() || (req.from == req.to && req.assignment.is_none()) {
         return Err(ErpError::Validation(
             "Select visits and a different date.".into(),
         ));
@@ -321,8 +410,22 @@ pub fn move_visits(ws: &BooksWorkspace, req: MoveVisits) -> ErpResult<Vec<RouteV
             })?;
         let mut visit = visits.swap_remove(pos);
         visit.visit_date = req.to;
+        if let Some(assignment) = &req.assignment {
+            let appointment = visit.appointment.as_mut().ok_or_else(|| {
+                ErpError::Validation(
+                    "Choose a scheduled appointment to change its time or crew.".into(),
+                )
+            })?;
+            appointment.start_time = assignment.start_time;
+            visit.crew_id = clean(assignment.crew_id.clone());
+        }
         check_slot(&visits, &visit)?;
         check_slot(&moved, &visit)?;
+        let (event, payload) = if req.assignment.is_some() {
+            ("books.route_visit_details", serde_json::to_value(&visit)?)
+        } else {
+            ("books.route_visit_moved", serde_json::to_value(req.to)?)
+        };
         events.push(EventEnvelope::new(
             ws.company().clone(),
             None,
@@ -330,8 +433,8 @@ pub fn move_visits(ws: &BooksWorkspace, req: MoveVisits) -> ErpResult<Vec<RouteV
             BOOKS_WRITER_ID,
             "books_route_visit",
             id,
-            "books.route_visit_moved",
-            serde_json::to_value(req.to)?,
+            event,
+            payload,
         ));
         moved.push(visit);
     }

@@ -1,0 +1,177 @@
+use bomcad_books::{
+    ActionSignOff, BooksWorkspace, batch_invoice_completed_visits, complete_visit, list_jobs,
+    list_service_customers, schedule_visit,
+};
+use bomcad_erp_core::CompanyCode;
+use bomcad_master::{BusinessProfile, CustomerRecord, MasterStore};
+use bomcad_platform_db::TenantDb;
+use serde_json::{from_value, json};
+use std::sync::Arc;
+
+fn shop() -> (tempfile::TempDir, BooksWorkspace) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(TenantDb::open(dir.path().join("company.sqlite")).unwrap());
+    let ws = BooksWorkspace::open_on_tenant_db(
+        db.clone(),
+        CompanyCode::new("WIRE"),
+        dir.path().join("attachments"),
+        Some(BusinessProfile::SmbGeneral),
+    )
+    .unwrap();
+    db.with_writer_tx(|tx| {
+        let record: CustomerRecord = from_value(json!({
+            "id":"HOME", "code":"PALMER", "company":"WIRE", "name":"Jo Palmer",
+            "payment_terms_days":0, "email":"jo@example.com", "credit_limit":"1200",
+            "customer_tier":"Gold", "price_list_id":"RESIDENTIAL",
+            "billing_address":{"street":"26 Oak Lane","city":"Omaha","state":"NE","postal_code":"68102","country_iso2":"US"},
+            "contacts":[{"id":"A","name":"Jo","email":"jo@example.com"}]
+        }))?;
+        MasterStore::create(tx,&record)?;
+        Ok(())
+    }).unwrap();
+    (dir, ws)
+}
+
+fn account(ws: &BooksWorkspace) -> CustomerRecord {
+    ws.tenant_db()
+        .unwrap()
+        .with_reader(|conn| {
+            Ok(MasterStore::get::<CustomerRecord>(conn, "HOME")?
+                .unwrap()
+                .data)
+        })
+        .unwrap()
+}
+
+fn owner() -> ActionSignOff {
+    ActionSignOff::owner_confirmed("owner")
+}
+
+fn appointment() -> serde_json::Value {
+    json!({"source":"job", "name":"Kitchen lights", "price":"95", "visit_date":"2026-12-16",
+        "start_time":"09:00:00","crew_id":"West","customer_id":"HOME","location":"26 Oak Lane",
+        "payment_terms_days":15, "sign_off":owner()})
+}
+
+#[test]
+fn the_quoted_customer_keeps_their_account_and_terms_through_invoicing() {
+    let (_dir, ws) = shop();
+    let before = account(&ws);
+    let customers = list_service_customers(&ws).unwrap();
+    assert_eq!(customers.len(), 1);
+    assert_eq!(customers[0].payment_terms_days, 0);
+    assert!(customers[0].properties.is_empty());
+    let visit = schedule_visit(&ws, from_value(appointment()).unwrap()).unwrap();
+    assert_eq!(visit.customer_id, "HOME");
+    let mut saved = account(&ws);
+    assert_eq!(saved.properties.len(), 1);
+    assert_eq!(saved.properties.remove(0).label, "26 Oak Lane");
+    assert_eq!(before, saved);
+    complete_visit(
+        &ws,
+        from_value(json!({"visit_id":visit.visit_id,"sign_off":owner()})).unwrap(),
+    )
+    .unwrap();
+    let draft = list_jobs(&ws).unwrap().remove(0);
+    assert_eq!(draft.terms_days, 0);
+    let bills = batch_invoice_completed_visits(
+        &ws,
+        from_value(json!({
+            "batch_id":"LIGHTS", "invoice_date":"2026-12-16", "sign_off":owner()
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bills.invoice_count, 1);
+    let bill = &bills.invoices[0];
+    assert_eq!(bill.customer_id, "HOME");
+    assert_eq!(bill.due_date, Some(visit.visit_date));
+    assert_eq!(bill.grand_total, rust_decimal::Decimal::from(95));
+}
+
+#[test]
+fn a_name_match_or_a_taken_slot_cannot_create_a_customer_or_location() {
+    let (_dir, ws) = shop();
+    let mut by_name = appointment();
+    by_name["customer_id"] = json!(null);
+    by_name["customer"] = json!(" JO   palmer ");
+    assert!(schedule_visit(&ws, from_value(by_name).unwrap()).is_err());
+    assert!(list_jobs(&ws).unwrap().is_empty());
+    let mut plan = appointment();
+    plan["repeat"] = json!({"cadence":"weekly","count":3});
+    let first = schedule_visit(&ws, from_value(plan).unwrap()).unwrap();
+    let mut second = appointment();
+    second["location"] = json!("47 Pine");
+    second["visit_date"] = json!("2026-12-23");
+    assert!(schedule_visit(&ws, from_value(second.clone()).unwrap()).is_err());
+    assert_eq!(account(&ws).properties.len(), 1);
+    assert_eq!(list_jobs(&ws).unwrap().len(), 3);
+    second["start_time"] = json!("11:00:00");
+    let next = schedule_visit(&ws, from_value(second.clone()).unwrap()).unwrap();
+    assert_ne!(first.property_id, next.property_id);
+    second["visit_date"] = json!("2026-12-24");
+    let again = schedule_visit(&ws, from_value(second).unwrap()).unwrap();
+    assert_eq!(again.property_id, next.property_id);
+    assert_eq!(account(&ws).properties.len(), 2);
+    assert_eq!(list_service_customers(&ws).unwrap().len(), 1);
+}
+
+#[test]
+fn a_rejected_visit_rolls_back_the_location_and_the_whole_weekly_series() {
+    let (_dir, ws) = shop();
+    let before = account(&ws);
+    ws.tenant_db().unwrap().with_writer_tx(|tx| {
+        tx.execute_batch("CREATE TRIGGER reject_visit BEFORE INSERT ON events WHEN NEW.aggregate_type = 'books_route_visit' AND NEW.aggregate_id = '102' BEGIN SELECT RAISE(ABORT,'visit rejected'); END;")?;
+        Ok(())
+    }).unwrap();
+    let mut plan = appointment();
+    plan["repeat"] = json!({"cadence":"weekly","count":3});
+    assert!(schedule_visit(&ws, from_value(plan).unwrap()).is_err());
+    assert_eq!(account(&ws), before);
+    assert!(list_jobs(&ws).unwrap().is_empty());
+    assert!(
+        list_service_customers(&ws).unwrap()[0]
+            .properties
+            .is_empty()
+    );
+}
+
+#[test]
+fn reassigning_one_visit_leaves_the_rest_of_the_series_and_the_agreement_intact() {
+    let (_dir, ws) = shop();
+    let mut plan = appointment();
+    plan["repeat"] = json!({"cadence":"weekly","count":3});
+    schedule_visit(&ws, from_value(plan).unwrap()).unwrap();
+    let before = list_jobs(&ws).unwrap();
+    let reschedule = |ids: Vec<&str>, day: &str, time: &str, crew: &str| {
+        bomcad_books::move_visits(
+            &ws,
+            from_value(json!({"visit_ids":ids,"from":"2026-12-23","to": day,
+            "assignment":{"start_time":time,"crew_id":crew},"sign_off":owner()}))
+            .unwrap(),
+        )
+    };
+    assert!(reschedule(vec!["102", "103"], "2026-12-23", "11:30:00", "East").is_err());
+    assert!(reschedule(vec!["102"], "2026-12-16", "09:00:00", "West").is_err());
+    reschedule(vec!["102"], "2026-12-23", "11:30:00", "East").unwrap();
+    let after = list_jobs(&ws).unwrap();
+    assert_eq!(after.len(), 3);
+    for i in [0, 2] {
+        assert_eq!(before[i].visit, after[i].visit);
+    }
+    let changed = &after[1];
+    assert_eq!(changed.visit.crew_id.as_deref(), Some("East"));
+    assert_eq!(
+        changed
+            .visit
+            .appointment
+            .as_ref()
+            .unwrap()
+            .start_time
+            .unwrap()
+            .to_string(),
+        "11:30:00"
+    );
+    assert_eq!(before[1].total, changed.total);
+    assert_eq!(before[1].terms_days, changed.terms_days);
+}

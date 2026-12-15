@@ -1,12 +1,13 @@
 use super::*;
-use crate::accounts::small_biz_accounts;
+use crate::accounts::{resolve_account_by_role, small_biz_accounts};
 use bomcad_erp_core::CustomerId;
 use bomcad_master::{
-    CustomerProperty as MasterCustomerProperty, CustomerRecord as MasterCustomerRecord,
+    CustomerProperty as MasterCustomerProperty, CustomerRecord as MasterCustomerRecord, ListQuery,
     MasterStore, PostalAddress,
 };
+use bomcad_platform_db::TenantDb;
 
-fn default_terms_days() -> u16 {
+pub(super) fn default_terms_days() -> u16 {
     15
 }
 
@@ -19,7 +20,7 @@ fn default_service_revenue_string() -> String {
 }
 
 /// Serviceable property belonging to a local service customer (lawn care, snow removal, pest, HVAC, cleaning).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ServiceProperty {
     pub property_id: String,
     pub label: String,
@@ -123,13 +124,14 @@ pub fn upsert_service_customer(
         .sign_off
         .require_confirmed(ws.company(), "books.crm.upsert_customer")?;
     let (customer, ev) = prepare_customer(ws, req, &actor.id)?;
-    ws.store().append(&[ev])?;
-    sync_service_customer_to_master(ws, &customer);
+    save_customer(ws, &customer, None, &[], &[ev])?;
     Ok(customer)
 }
 
 pub(super) fn prepare_customer(
-    ws: &BooksWorkspace, req: UpsertServiceCustomerRequest, actor: &str,
+    ws: &BooksWorkspace,
+    req: UpsertServiceCustomerRequest,
+    actor: &str,
 ) -> ErpResult<(ServiceCustomer, EventEnvelope)> {
     let cid = req.customer_id.trim();
     let name = req.name.trim();
@@ -232,17 +234,25 @@ pub(super) fn prepare_customer(
         active: req.active,
     };
 
-    let ev = EventEnvelope::new(
+    let ev = customer_event(ws, &customer, actor)?;
+    Ok((customer, ev))
+}
+
+pub(super) fn customer_event(
+    ws: &BooksWorkspace,
+    customer: &ServiceCustomer,
+    actor: &str,
+) -> ErpResult<EventEnvelope> {
+    Ok(EventEnvelope::new(
         ws.company().clone(),
         None,
         actor,
         BOOKS_WRITER_ID,
         "books_service_customer",
-        cid,
+        &customer.customer_id,
         "books.service_customer_upserted",
-        serde_json::to_value(&customer)?,
-    );
-    Ok((customer, ev))
+        serde_json::to_value(customer)?,
+    ))
 }
 
 /// A postal address with its fields trimmed, or `None` when it holds no street, city or postal
@@ -265,11 +275,16 @@ fn normalize_postal_address(addr: PostalAddress) -> Option<PostalAddress> {
         .then_some(addr)
 }
 
-/// Writes the service customer into the shared customer record, keeping any address the record
-/// already holds that the service customer does not.
-pub(super) fn sync_service_customer_to_master(ws: &BooksWorkspace, cust: &ServiceCustomer) {
-    let Some(tenant_db) = ws.tenant_db() else {
-        return;
+pub(super) fn save_customer(
+    ws: &BooksWorkspace,
+    cust: &ServiceCustomer,
+    master_version: Option<u64>,
+    expected: &[(&str, &str, u64)],
+    events: &[EventEnvelope],
+) -> ErpResult<()> {
+    let Some(db) = ws.tenant_db() else {
+        ws.store().append_expected_all(expected, events)?;
+        return Ok(());
     };
     let props: Vec<MasterCustomerProperty> = cust
         .properties
@@ -289,59 +304,181 @@ pub(super) fn sync_service_customer_to_master(ws: &BooksWorkspace, cust: &Servic
             notes: p.notes.clone(),
         })
         .collect();
-    let mut rec = MasterCustomerRecord {
-        id: CustomerId::new(cust.customer_id.clone()),
-        company: ws.company().clone(),
-        code: cust.customer_id.clone(),
-        name: cust.name.clone(),
-        email: cust.email.clone(),
-        phone: cust.phone.clone(),
-        sms_opt_in: cust.sms_opt_in,
-        billing_address: cust.billing_address.clone(),
-        shipping_address: None,
-        payment_terms_days: cust.payment_terms_days,
-        credit_limit: None,
-        tax_exempt: cust.tax_exempt,
-        exemption_cert_no: cust.exemption_cert_no.clone(),
-        saved_payment_ref: None,
-        properties: props,
-        credit_hold: false,
-        delivery_block: None,
-        billing_block: None,
-        contacts: Vec::new(),
-        customer_tier: None,
-        price_list_id: None,
-    };
-    let _ = tenant_db.with_writer_tx(|tx| {
-        match MasterStore::get::<MasterCustomerRecord>(tx, &cust.customer_id)? {
-            Some(existing) => {
-                if rec.billing_address.is_none() {
-                    rec.billing_address = existing.data.billing_address.clone();
-                }
-                rec.shipping_address = existing.data.shipping_address.clone();
-                let _ = MasterStore::update(tx, &rec, existing.version)?;
-            }
-            None => {
-                let _ = MasterStore::create(tx, &rec)?;
-            }
+    db.with_writer_tx(|tx| {
+        let existing = MasterStore::get::<MasterCustomerRecord>(tx, &cust.customer_id)?;
+        let current = existing.as_ref().map_or(0, |row| row.version);
+        if master_version.is_some_and(|v| v != current) {
+            return Err(ErpError::Validation(
+                "The customer changed. Refresh the job and choose the customer again.".into(),
+            ));
         }
+        if let Some(row) = existing {
+            if row.company != *ws.company() || row.status == "archived" {
+                return Err(ErpError::Validation(
+                    "Choose an active customer in this company.".into(),
+                ));
+            }
+            let mut record = row.data;
+            record.properties = props;
+            if master_version.is_none() {
+                record.name = cust.name.clone();
+                record.email = cust.email.clone();
+                record.phone = cust.phone.clone();
+                record.sms_opt_in = cust.sms_opt_in;
+                record.billing_address = cust.billing_address.clone().or(record.billing_address);
+                record.payment_terms_days = cust.payment_terms_days;
+                record.tax_exempt = cust.tax_exempt;
+                record.exemption_cert_no = cust.exemption_cert_no.clone();
+            }
+            MasterStore::update(tx, &record, current)?;
+        } else {
+            let record = MasterCustomerRecord {
+                id: CustomerId::new(cust.customer_id.clone()),
+                company: ws.company().clone(),
+                code: cust.customer_id.clone(),
+                name: cust.name.clone(),
+                email: cust.email.clone(),
+                phone: cust.phone.clone(),
+                sms_opt_in: cust.sms_opt_in,
+                billing_address: cust.billing_address.clone(),
+                shipping_address: None,
+                payment_terms_days: cust.payment_terms_days,
+                credit_limit: None,
+                tax_exempt: cust.tax_exempt,
+                exemption_cert_no: cust.exemption_cert_no.clone(),
+                saved_payment_ref: None,
+                properties: props,
+                credit_hold: false,
+                delivery_block: None,
+                billing_block: None,
+                contacts: Vec::new(),
+                customer_tier: None,
+                price_list_id: None,
+            };
+
+            MasterStore::create(tx, &record)?;
+        }
+        TenantDb::append_expected_in_tx(tx, expected, events)?;
         Ok(())
-    });
+    })
 }
 
-/// Lists all persisted local service customers ordered by `customer_id`.
-pub fn list_service_customers(ws: &BooksWorkspace) -> ErpResult<Vec<ServiceCustomer>> {
+pub(super) struct CustomerAccount {
+    pub customer: ServiceCustomer,
+    pub event_count: u64,
+    pub master_version: u64,
+}
+
+pub(super) fn customer_accounts(
+    ws: &BooksWorkspace,
+) -> ErpResult<BTreeMap<String, CustomerAccount>> {
     let mut events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
         aggregate_type: Some("books_service_customer".to_string()),
         ..Default::default()
     })?;
     events.sort_by_key(|ev| ev.seq);
-    let mut latest: BTreeMap<String, ServiceCustomer> = BTreeMap::new();
+    let mut accounts: BTreeMap<String, CustomerAccount> = BTreeMap::new();
     for ev in events {
-        if let Ok(c) = serde_json::from_value::<ServiceCustomer>(ev.payload) {
-            latest.insert(c.customer_id.clone(), c);
-        }
+        let customer: ServiceCustomer = serde_json::from_value(ev.payload)?;
+        let id = customer.customer_id.clone();
+        let event_count = accounts.get(&id).map_or(1, |entry| entry.event_count + 1);
+        accounts.insert(
+            id,
+            CustomerAccount {
+                customer,
+                event_count,
+                master_version: 0,
+            },
+        );
     }
-    Ok(latest.into_values().collect())
+    let Some(db) = ws.tenant_db() else {
+        return Ok(accounts);
+    };
+    let revenue = resolve_account_by_role(
+        ws,
+        AccountRole::Revenue,
+        small_biz_accounts::SERVICE_REVENUE,
+    )?;
+    db.with_reader(|conn| {
+        let mut query = ListQuery {
+            company: Some(ws.company().as_str().to_owned()),
+            include_archived: true,
+            limit: Some(1000),
+            ..ListQuery::default()
+        };
+        loop {
+            let page = MasterStore::list::<MasterCustomerRecord>(conn, &query)?;
+            if page.items.is_empty() {
+                break;
+            }
+            query.offset += page.items.len();
+            for row in page.items {
+                let record = row.data;
+                let id = record.id.as_str().to_owned();
+                let service = accounts.remove(&id);
+                let active =
+                    row.status != "archived" && service.as_ref().is_none_or(|s| s.customer.active);
+                let event_count = service.as_ref().map_or(0, |s| s.event_count);
+                let (default_revenue_account, default_tax_zone) = match service {
+                    Some(s) => (
+                        s.customer.default_revenue_account,
+                        s.customer.default_tax_zone,
+                    ),
+                    None => (revenue.clone(), None),
+                };
+                let customer = ServiceCustomer {
+                    customer_id: id.clone(),
+                    name: record.name,
+                    email: record.email,
+                    phone: record.phone,
+                    sms_opt_in: record.sms_opt_in,
+                    payment_terms_days: record.payment_terms_days,
+                    tax_exempt: record.tax_exempt,
+                    exemption_cert_no: record.exemption_cert_no,
+                    billing_address: record.billing_address,
+                    properties: record
+                        .properties
+                        .into_iter()
+                        .map(|p| ServiceProperty {
+                            property_id: p.property_id,
+                            label: p.label,
+                            street: p.street,
+                            city: p.city,
+                            state: p.state,
+                            postal_code: p.postal_code,
+                            lot_sqft: p.lot_sqft,
+                            gate_code: p.gate_code,
+                            dog_warning: p.dog_warning,
+                            mowing_height_in: p.mowing_height_in,
+                            tax_zone: p.tax_zone,
+                            notes: p.notes,
+                        })
+                        .collect(),
+                    active,
+                    default_revenue_account,
+                    default_tax_zone,
+                };
+                accounts.insert(
+                    id,
+                    CustomerAccount {
+                        customer,
+                        event_count,
+                        master_version: row.version,
+                    },
+                );
+            }
+            if query.offset as u64 >= page.total {
+                break;
+            }
+        }
+        Ok(accounts)
+    })
+}
+
+pub fn list_service_customers(ws: &BooksWorkspace) -> ErpResult<Vec<ServiceCustomer>> {
+    Ok(customer_accounts(ws)?
+        .into_values()
+        .map(|entry| entry.customer)
+        .collect())
 }

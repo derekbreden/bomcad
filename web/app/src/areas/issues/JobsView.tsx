@@ -1,4 +1,4 @@
-import { VisitCalendar } from "./VisitCalendar";
+import { VisitCalendar, EditVisit } from "./VisitCalendar";
 import { useEffect, useState } from "react";
 import { ArrowLeft, ArrowRight, CalendarDays, Check, ChevronRight, Plus, Search } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../api/client";
@@ -6,6 +6,7 @@ import { useOpenRecord } from "../../components/RecordLink";
 import { formatMoney, todayIsoDate } from "../../lib/format";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { jobStatus, sampleWork, workBoard, useWork, visitWhen, type Job } from "./work";
+import { visitTerms } from "./visitDates";
 import { ProjectField, ScheduleVisit } from "./ScheduleVisit";
 import "./work.css";
 
@@ -17,14 +18,14 @@ export function JobsView() {
   const [selected, setSelected] = useState("");
   const [filter, setFilter] = useState<typeof filters[number]>("Upcoming");
   const [schedule, setSchedule] = useState<Job | "new" | null>(null);
-  const [calendar, setCalendar] = useState(false);
+  const [calendar, setCalendar] = useState<{ day: string; crew: string } | null>(null);
   const [search, setSearch] = useState("");
   useEffect(() => {
-    setSelected(""); setFilter("Upcoming"); setSearch(""); setSchedule(null);
+    setSelected(""); setFilter("Upcoming"); setSearch(""); setSchedule(null); setCalendar(null);
   }, [tenant]);
   useNavHintListener(() => {
     const hint = consumeNavHint("bomcad.work.focusVisitId");
-    if (hint) { setCalendar(false); setSelected(hint); setSearch(""); setFilter("All jobs"); }
+    if (hint) { setCalendar(null); setSelected(hint); setSearch(""); setFilter("All jobs"); }
   });
   const all = jobs.data ?? [];
   const shown = all.filter((job) => {
@@ -40,7 +41,7 @@ export function JobsView() {
       <div className="view-header">
         <h1 className="view-title">Jobs</h1>
         {all.length > 0 && <div className="view-actions">
-          <button className="btn" onClick={() => setCalendar(value => !value)}><CalendarDays size={14} />{calendar ? "List" : "Calendar"}</button>
+          <button className="btn" onClick={() => setCalendar(calendar ? null : { day: active?.visit.visit_date ?? todayIsoDate(), crew: "" })}><CalendarDays size={14} />{calendar ? "List" : "Calendar"}</button>
           {canSchedule && <button className="btn btn-primary" onClick={() => setSchedule("new")}><Plus size={14} />New job</button>}
         </div>}
       </div>
@@ -54,8 +55,8 @@ export function JobsView() {
             {canSchedule && <button className="btn btn-primary" onClick={() => setSchedule("new")}><Plus size={14} />New job</button>}
           </div>
         ) : calendar ? (
-          <VisitCalendar work={work} first={active?.visit.visit_date ?? todayIsoDate()}
-            openJob={job => { setSelected(job.visit.visit_id); setFilter("All jobs"); setSearch(""); setCalendar(false); }} />
+          <VisitCalendar work={work} {...calendar} onChange={setCalendar}
+            openJob={job => { setSelected(job.visit.visit_id); setFilter("All jobs"); setSearch(""); setCalendar(null); }} />
         ) : (
           <div className={`work-split${selected && active ? " has-selection" : ""}`}>
             <div className="work-queue">
@@ -90,8 +91,8 @@ export function JobsView() {
             </div>}
           </div>
         )}
-      {schedule && <ScheduleVisit work={work} previous={schedule === "new" ? undefined : schedule} onClose={() => setSchedule(null)}
-        onSaved={(id) => { setCalendar(false); setSchedule(null); setSelected(id); setSearch(""); setFilter("Upcoming"); }} />}
+      {schedule && <ScheduleVisit work={work} date={calendar?.day} crew={calendar?.crew} previous={schedule === "new" ? undefined : schedule} onClose={() => setSchedule(null)}
+        onSaved={(id) => { setCalendar(null); setSchedule(null); setSelected(id); setSearch(""); setFilter("Upcoming"); }} />}
     </div>
   );
 }
@@ -101,6 +102,7 @@ function JobDetail({ job, work, onComplete, onSchedule }: { onSchedule: () => vo
   const { visit, issues } = job;
   const openRecord = useOpenRecord();
   const [projectKey, setProjectKey] = useState(visit.appointment?.project_key ?? "");
+  const [editing, setEditing] = useState(false);
   const [logging, setLogging] = useState(false);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -141,18 +143,24 @@ function JobDetail({ job, work, onComplete, onSchedule }: { onSchedule: () => vo
         <div><dt>Visit</dt><dd>{visitWhen(visit)}</dd></div>
         <div><dt>Assigned to</dt><dd>{visit.crew_id ?? "Unassigned"}</dd></div>
         <div><dt>Agreed price</dt><dd className="num">{formatMoney(job.subtotal, job.currency)}</dd></div>
+        <div><dt>Payment</dt><dd>{visitTerms(job.terms_days)}</dd></div>
       </dl>
+      {scheduled && work.canSchedule && visit.appointment && <button type="button" className="btn-link"
+        style={{ justifySelf: "start" }} onClick={() => setEditing(true)}>Change date, time or crew</button>}
+      {editing && <EditVisit work={work} job={job} onClose={() => setEditing(false)} />}
       {(job.location || visit.notes) && <div className="work-note">
         {job.location && <strong>{job.location}</strong>}
         {visit.notes && <p>{visit.notes}</p>}
       </div>}
+      {work.crewNotes && !visit.billed_invoice_id && (scheduled || complete) && <button type="button" className="btn-link"
+        style={{ justifySelf: "start" }} onClick={() => work.crewNotes?.(visit)}>Crew notes &amp; time</button>}
       {issues.map((issue) => <div key={issue.key} className="work-line work-row">
         <div>
           <small>{issue.key} · {issue.open ? "Open" : "Resolved"}</small><h3>{issue.title}</h3>
           <p>{!issue.open && issue.note ? issue.note : issue.description}</p>
         </div>
         <button className={issue === blocker && scheduled ? "btn btn-primary" : "btn-link"} onClick={() => openRecord("issue", issue.key)}>
-          Open issue <ArrowRight size={14} />
+          Open ticket <ArrowRight size={14} />
         </button>
       </div>)}
       {scheduled && !logging && <div className="work-row">
@@ -166,7 +174,7 @@ function JobDetail({ job, work, onComplete, onSchedule }: { onSchedule: () => vo
         <label className="field">Details<textarea className="textarea" rows={2} name="description" /></label>
         <ProjectField work={work} value={projectKey} onChange={setProjectKey} required />
         <div className="drawer-actions-row">
-          <button type="submit" disabled={saving || !projectKey} className="btn btn-primary">Create issue</button>
+          <button type="submit" disabled={saving || !projectKey} className="btn btn-primary">Create ticket</button>
           <button type="button" className="btn btn-ghost" onClick={() => setLogging(false)}>Cancel</button>
         </div>
       </form>}

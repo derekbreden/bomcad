@@ -493,6 +493,7 @@ fn seed_jobs(
             name: board.visit.name.clone(),
             price: board.visit.price,
             customer: Some(board.visit.customer),
+            payment_terms_days: 15,
             customer_id: None,
             property_id: None,
             taxable: false,

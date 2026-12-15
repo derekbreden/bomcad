@@ -3,7 +3,7 @@ import { sampleIssues } from "./sampleIssues";
 import { todayIsoDate } from "../../lib/format";
 import type { LiveServiceCustomer } from "../books/components/ServiceCrmPanel";
 import type { ScheduleInput } from "./ScheduleVisit";
-import type { Job } from "./work";
+import type { Job, VisitAssignment } from "./work";
 import seed from "../../../../../crates/samples/src/service_board.json";
 
 export function browserWork() {
@@ -18,16 +18,26 @@ export function browserWork() {
   const customers = new Map<string, LiveServiceCustomer>();
   const checkSlot = (job: Job, date: string) => {
     const { crew_id, appointment, route_id } = job.visit;
-    const match = jobs.find(({ visit }) => visit.status === "scheduled" && visit.visit_date === date &&
+    const match = jobs.find(({ visit }) => visit.visit_id !== job.visit.visit_id && visit.status === "scheduled" && visit.visit_date === date &&
       visit.appointment?.start_time === appointment?.start_time &&
       (visit.route_id === route_id || (appointment?.start_time && crew_id && crew_id.toLowerCase() === visit.crew_id?.toLowerCase())));
-    if (match) throw new Error(`Job ${match.visit.visit_id} already occupies that slot on ${date}. Choose another time or crew.`);
+    if (match) throw new Error(`${match.name} (job ${match.visit.visit_id}) already occupies that slot on ${date}. Choose another time or crew.`);
   };
-  const move = (ids: string[], from: string, to: string) => {
+  const move = (ids: string[], from: string, to: string, assignment?: VisitAssignment) => {
     const selected = jobs.filter(job => ids.includes(job.visit.visit_id));
-    if (from === to || !ids.length || selected.length !== ids.length ||
+    if ((!assignment && from === to) || !ids.length || selected.length !== ids.length ||
         selected.some(({ visit }) => visit.status !== "scheduled" || visit.visit_date !== from)) {
       throw new Error("Choose scheduled visits and a different date.");
+    }
+    if (assignment) {
+      if (ids.length !== 1) throw new Error("Choose one visit to change the time or crew.");
+      const job = structuredClone(selected[0]);
+      job.visit.crew_id = assignment.crew_id;
+      job.visit.appointment = { ...job.visit.appointment, start_time: assignment.start_time };
+      job.visit.visit_date = to;
+      checkSlot(job, to);
+      selected[0].visit = job.visit;
+      return;
     }
     selected.forEach(job => checkSlot(job, to));
     selected.forEach(job => { job.visit.visit_date = to; });
@@ -36,11 +46,23 @@ export function browserWork() {
     const previous = jobs.find((job) => job.visit.route_id === input.route_id);
     const id = String(jobs.length + 101);
     const customerId = previous?.visit.customer_id ?? input.customer_id ?? "CUST-" + id;
-    const propertyId = previous?.visit.property_id ?? input.property_id ?? "SITE-" + id;
-    const customer = customers.get(customerId) ?? {
-      customer_id: customerId, name: input.customer!,
-      properties: [{ property_id: propertyId, label: input.location || input.customer! }],
+    const existing = customers.get(customerId);
+    const key = (text: string) => text.trim().replace(/\s+/g, " ").toLowerCase();
+    if (!existing && input.customer_id) throw new Error("Choose an active customer.");
+    if (!existing && input.customer && [...customers.values()].some(c => key(c.name) === key(input.customer!))) {
+      throw new Error(`Choose ${input.customer} from your existing customers.`);
+    }
+    const customer: LiveServiceCustomer = existing ? structuredClone(existing) : {
+      customer_id: customerId, name: input.customer!, payment_terms_days: input.payment_terms_days ?? 15, properties: [],
     };
+    const site = previous?.visit.property_id ?? input.property_id;
+    const label = input.location?.trim() || customer.name;
+    const saved = customer.properties.find(p => site ? p.property_id === site : key(p.label) === key(label));
+    if (!saved && (site || (!input.location?.trim() && customer.properties.length))) {
+      throw new Error("Choose a service location or enter a new one.");
+    }
+    const propertyId = saved?.property_id ?? "SITE-" + id;
+    if (!saved) customer.properties.push({ property_id: propertyId, label });
     const name = previous?.name ?? input.name!;
     const price = previous?.subtotal ?? Number(input.price).toFixed(2);
     if (!name || !customer.name || !Number.isFinite(Number(price)) || Number(price) <= 0) throw new Error("Enter the job, customer and agreed price.");
@@ -50,7 +72,7 @@ export function browserWork() {
         visit_date: input.visit_date, status: "scheduled", notes: input.notes, crew_id: input.crew_id, duration_minutes: 0,
         appointment: { project_key: input.project_key, start_time: input.start_time },
       },
-      name, customer: customer.name, location: customer.properties[0].label, currency: "USD", terms_days: 15,
+      name, customer: customer.name, location: saved?.label ?? label, currency: "USD", terms_days: customer.payment_terms_days ?? 15,
       lines: [{ description: name, quantity: "1", unit_price: price, amount: price }], issues: [],
       subtotal: price, tax_amount: "0", total: price,
     };
