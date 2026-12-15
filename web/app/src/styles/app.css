@@ -5411,6 +5411,10 @@ button.customer-record-row:hover {
   background: var(--bg-subtle);
 }
 
+.modal-footer:has(.books-footer-select) {
+  flex-wrap: wrap;
+}
+
 .books-footer-select {
   width: auto;
 }

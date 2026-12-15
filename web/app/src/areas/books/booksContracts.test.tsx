@@ -627,6 +627,11 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
 
     // 2. Check Writer C6 Contract (`payee_name` + `apply_to_bill_ids`)
     fireEvent.click(screen.getByTestId("tab-checks"));
+    fireEvent.change(screen.getByLabelText("Pay to the order of"), { target: { value: "Frontier Ag Co-op" } });
+    fireEvent.change(screen.getByLabelText("Amount"), { target: { value: "250.00" } });
+    expect(screen.getByLabelText("Category account")).toHaveValue("");
+    fireEvent.click(screen.getByTestId("write-print-check-btn"));
+    expect(requests.some((r) => r.path.endsWith("/books/op/books.checks.write"))).toBe(false);
     fireEvent.click(await screen.findByTestId("check-bill-checkbox-BILL-701"));
     fireEvent.click(screen.getByTestId("check-bill-checkbox-BILL-702"));
     fireEvent.click(screen.getByTestId("write-print-check-btn"));
@@ -1096,6 +1101,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       target: { value: "Custer Co-op" },
     });
     fireEvent.change(within(chkDrawer).getByLabelText(/Amount/i), { target: { value: "410.00" } });
+    fireEvent.change(within(chkDrawer).getByLabelText("Category"), { target: { value: "6320" } });
     fireEvent.click(within(chkDrawer).getByTestId("checkbook-write-check-submit"));
     await waitFor(() => {
       expect(requests.some((r) => r.path.endsWith("/books/op/books.checks.write"))).toBe(true);
@@ -3635,7 +3641,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     expect(regReq.body as Record<string, unknown>).not.toHaveProperty("proceeds_account");
   });
 
-  it("CheckbookActionModals displays full code and name account labels and submits the exact GL code", async () => {
+  it("requires a chosen category on every check line and never saves an earlier choice after typing", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
@@ -3655,7 +3661,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     const accounts = [
       { code: "1100", name: "Farm Checking", role: "bank", accountType: "asset", balance: "50000.00", active: true },
       { code: "6280", name: "Farm Supplies", role: "expense", accountType: "expense", balance: "1200.00", active: true },
-      { code: "6170", name: "Fertilizers & Lime", role: "expense", accountType: "expense", balance: "4200.00", active: true },
+      { code: "6190", name: "Gasoline, Diesel & Oil", role: "expense", accountType: "expense", balance: "4200.00", active: true },
     ];
 
     renderLiveView(
@@ -3672,33 +3678,57 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
 
     const drawer = await screen.findByTestId("checkbook-write-check-drawer");
     const acctInput = within(drawer).getByTestId("checkbook-check-account-0") as HTMLInputElement;
-    expect(acctInput.value).toBe("6280 — Farm Supplies");
-
-    // Search by account name and select an option from the dropdown
-    fireEvent.focus(acctInput);
-    fireEvent.change(acctInput, { target: { value: "fert" } });
-    const listbox = await within(drawer).findByTestId("checkbook-check-account-0-listbox");
-    const fertOption = within(listbox).getByRole("option", { name: /6170 — Fertilizers & Lime/i });
-    fireEvent.click(fertOption);
-    expect(acctInput.value).toBe("6170 — Fertilizers & Lime");
-
-    const amtInput = within(drawer).getByLabelText(/^Amount$/i) as HTMLInputElement;
-    expect(amtInput.placeholder).toBe("0.00");
-
+    expect(acctInput.value).toBe("");
     fireEvent.change(within(drawer).getByLabelText(/Pay to the Order of/i), {
-      target: { value: "Prairie Ag Co-op" },
+      target: { value: "Lakeshore Bulk Fuel & Oil" },
     });
-    fireEvent.change(amtInput, { target: { value: "850.00" } });
-    fireEvent.click(within(drawer).getByTestId("checkbook-write-check-submit"));
+    fireEvent.change(within(drawer).getByLabelText(/^Amount$/i), { target: { value: "250.00" } });
+    const save = within(drawer).getByTestId("checkbook-write-check-submit");
+    const print = within(drawer).getByTestId("checkbook-write-check-print-btn");
+    const writes = () => requests.filter((r) => r.path.endsWith("/books/op/books.checks.write"));
+    fireEvent.click(print);
+    expect(writes()).toHaveLength(0);
 
-    await waitFor(() => {
-      expect(requests.some((r) => r.path.endsWith("/books/op/books.checks.write"))).toBe(true);
-    });
-    const writeReq = requests.find((r) => r.path.endsWith("/books/op/books.checks.write"))!;
-    expect(writeReq.body).toMatchObject({
+    fireEvent.change(acctInput, { target: { value: "6280" } });
+    fireEvent.blur(acctInput);
+    expect(acctInput.value).toBe("6280 — Farm Supplies");
+    for (const query of ["6280 — Diesel", "9999", "Gasoline"]) {
+      fireEvent.change(acctInput, { target: { value: query } });
+      fireEvent.blur(acctInput);
+      expect(acctInput).toHaveValue(query);
+      expect(acctInput).toHaveAttribute("data-value", "");
+      expect(acctInput).toBeInvalid();
+      expect(drawer).toHaveTextContent("Choose an account from the list.");
+      fireEvent.click(print);
+      fireEvent.click(save);
+      expect(writes()).toHaveLength(0);
+    }
+
+    fireEvent.focus(acctInput);
+    const listbox = await within(drawer).findByTestId("checkbook-check-account-0-listbox");
+    fireEvent.click(within(listbox).getByRole("option", { name: /6190 — Gasoline, Diesel & Oil/i }));
+    expect(acctInput).toHaveValue("6190 — Gasoline, Diesel & Oil");
+    expect(acctInput).toBeValid();
+
+    fireEvent.click(within(drawer).getByTestId("checkbook-check-add-split-btn"));
+    const second = within(drawer).getByTestId("checkbook-check-account-1");
+    expect(second).toHaveValue("");
+    fireEvent.change(drawer.querySelector("#cb-chk-line-amt-1")!, { target: { value: "40.00" } });
+    fireEvent.click(print);
+    fireEvent.submit(drawer.querySelector("form")!);
+    expect(writes()).toHaveLength(0);
+    fireEvent.change(second, { target: { value: "6280" } });
+    fireEvent.change(drawer.querySelector("#cb-chk-line-amt-1")!, { target: { value: "" } });
+    fireEvent.click(print);
+    fireEvent.submit(drawer.querySelector("form")!);
+    expect(writes()).toHaveLength(0);
+    fireEvent.click(within(drawer).getByLabelText("Remove category 2"));
+    fireEvent.click(save);
+    await waitFor(() => expect(writes()).toHaveLength(1));
+    expect(writes()[0].body).toMatchObject({
       bank_account_code: "1100",
-      payee_name: "Prairie Ag Co-op",
-      lines: [expect.objectContaining({ account_code: "6170", amount: "850.00" })],
+      payee_name: "Lakeshore Bulk Fuel & Oil",
+      lines: [expect.objectContaining({ account_code: "6190", amount: "250.00" })],
     });
   });
 

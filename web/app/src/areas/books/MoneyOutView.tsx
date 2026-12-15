@@ -51,7 +51,7 @@ import {
   extractMasterContacts,
 } from "./components/ContactsBookPanel";
 import { ReceiptInboxPanel } from "./components/ReceiptInboxPanel";
-import { SearchSelect, pickDefaultAccount } from "./components/SearchSelect";
+import { AccountSearchSelect, SearchSelect } from "./components/SearchSelect";
 import {
   NachaAchModal,
   NewVendorBillModal,
@@ -359,7 +359,7 @@ export function MoneyOutView() {
   );
   const [checkNumber, setCheckNumber] = useState("1048");
   const [checkDate, setCheckDate] = useState(todayIsoDate);
-  const [checkExpenseAccount, setCheckExpenseAccount] = useState(booksDefaults.expenseAccounts[0] ?? "");
+  const [checkExpenseAccount, setCheckExpenseAccount] = useState("");
   const [checkAmount, setCheckAmount] = useState(() => (isLiveServerConnected ? "" : "3850.00"));
   const [checkMemo, setCheckMemo] = useState(() =>
     isLiveServerConnected ? "" : "PO-4415 Type III Hard Anodize",
@@ -480,10 +480,9 @@ export function MoneyOutView() {
   const openBills = useMemo(() => bills.filter((b) => b.status !== "Paid"), [bills]);
   const liveChecks = useMemo(() => extractLiveChecks(checksQuery.data), [checksQuery.data]);
   const coaOptions = useMemo(() => extractCoaOptions(accountsQuery.data), [accountsQuery.data]);
-  const defaultCheckExpenseAcct = pickDefaultAccount(booksDefaults.expenseAccounts, coaOptions, "6");
   useEffect(() => {
-    setCheckExpenseAccount(defaultCheckExpenseAcct);
-  }, [activeTenant, defaultCheckExpenseAcct]);
+    setCheckExpenseAccount("");
+  }, [activeTenant]);
   const livePos = useMemo(() => extractLivePos(posQuery.data), [posQuery.data]);
   const liveGrs = useMemo(() => extractLiveGoodsReceipts(grsQuery.data), [grsQuery.data]);
 
@@ -610,6 +609,10 @@ export function MoneyOutView() {
     [coaOptions],
   );
 
+  const checkCategories = useMemo(
+    () => checkbookCoaOptions.filter((a) => a.code !== checkBankAccount),
+    [checkbookCoaOptions, checkBankAccount],
+  );
   const bankAccountOptions = useMemo<CheckbookAccountOption[]>(() => {
     const filtered = checkbookCoaOptions.filter(
       (a) =>
@@ -722,6 +725,10 @@ export function MoneyOutView() {
       pushToast({ tone: "warn", title: "One vendor per check", detail: "Select open bills for a single vendor per check." });
       return;
     }
+    if (!selectedBillsForCheck.length && !checkCategories.some((a) => a.code === checkExpenseAccount)) {
+      pushToast({ tone: "warn", title: "Choose a category for this check" });
+      return;
+    }
     const payeeName = checkPayee.trim() || selectedBillsForCheck[0]?.vendor || "Payee";
     const totalAmt = parseDecimal(effectiveCheckAmount);
     if (totalAmt <= 0) {
@@ -752,7 +759,7 @@ export function MoneyOutView() {
             : {
                 lines: [
                   {
-                    account_code: checkExpenseAccount.trim() || defaultCheckExpenseAcct,
+                    account_code: checkExpenseAccount,
                     amount: totalAmt.toFixed(2),
                     memo: checkMemo.trim() || `Check #${checkNumber} to ${payeeName}`,
                   },
@@ -777,6 +784,7 @@ export function MoneyOutView() {
           queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
         ]);
 
+        setCheckExpenseAccount("");
         if (writtenCheckId) await printWrittenCheck(writtenCheckId, writtenCheckNum);
 
         setSelectedBillIdsForCheck([]);
@@ -1215,7 +1223,13 @@ export function MoneyOutView() {
                 {selectedBillsForCheck.length === 0 && (
                   <div className="field">
                     <label htmlFor="chk-exp-gl">Category account</label>
-                    <input id="chk-exp-gl" className="input mono" value={checkExpenseAccount} onChange={(e) => setCheckExpenseAccount(e.target.value)} />
+                    <AccountSearchSelect
+                      id="chk-exp-gl"
+                      value={checkExpenseAccount}
+                      accounts={checkCategories}
+                      onChange={setCheckExpenseAccount}
+                      required
+                    />
                   </div>
                 )}
                 <div className="field">
@@ -1262,6 +1276,7 @@ export function MoneyOutView() {
                                   pushToast({ tone: "warn", title: "One vendor per check", detail: `This check is locked to ${selectedCheckVendorName}.` });
                                   return;
                                 }
+                                setCheckExpenseAccount("");
                                 setSelectedBillIdsForCheck((prev) => [...prev, b.id]);
                                 if (selectedBillsForCheck.length === 0 || !checkPayee.trim()) setCheckPayee(b.vendor);
                               } else {

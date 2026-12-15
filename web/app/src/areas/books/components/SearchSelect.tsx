@@ -47,13 +47,13 @@ export function SearchSelect({
   ariaLabel,
   resolveTyped,
 }: SearchSelectProps) {
-  const wrapperRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const [open, setOpen] = useState(false);
   const [isTyping, setIsTyping] = useState(false);
   const [searchText, setSearchText] = useState("");
   const [highlightIndex, setHighlightIndex] = useState(0);
+  const [invalidSubmission, setInvalidSubmission] = useState(false);
 
   const selected = useMemo(() => {
     const key = value.trim();
@@ -72,20 +72,12 @@ export function SearchSelect({
     });
   }, [options, isTyping, searchText]);
 
+  const unresolved = Boolean(resolveTyped && !selected && (value || (isTyping && searchText.trim())));
+  const showIssue = (unresolved && !open) || (invalidSubmission && !selected);
+  const message = "Choose an account from the list.";
   useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (ev: MouseEvent) => {
-      if (wrapperRef.current && !wrapperRef.current.contains(ev.target as Node)) {
-        setOpen(false);
-        setIsTyping(false);
-        setSearchText("");
-      }
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-    };
-  }, [open]);
+    inputRef.current?.setCustomValidity(unresolved ? message : "");
+  }, [unresolved]);
 
   useEffect(() => {
     if (highlightIndex >= filtered.length) {
@@ -95,6 +87,7 @@ export function SearchSelect({
 
   const selectOption = (next: string) => {
     onChange(next);
+    setInvalidSubmission(false);
     setIsTyping(false);
     setSearchText("");
     setOpen(false);
@@ -102,6 +95,7 @@ export function SearchSelect({
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const raw = e.target.value;
+    setInvalidSubmission(false);
     setIsTyping(true);
     setSearchText(raw);
     setOpen(true);
@@ -112,8 +106,7 @@ export function SearchSelect({
       onChange("");
       return;
     }
-    const typed = resolveTyped?.(trimmed);
-    if (typed) onChange(typed);
+    if (resolveTyped) onChange(resolveTyped(trimmed) ?? "");
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -136,11 +129,9 @@ export function SearchSelect({
         setHighlightIndex((i) => (i - 1 + filtered.length) % filtered.length);
       }
     } else if (e.key === "Enter" && open) {
-      if (filtered.length > 0) {
-        e.preventDefault();
-        const target = filtered[highlightIndex] ?? filtered[0];
-        if (target) selectOption(target.value);
-      }
+      e.preventDefault();
+      const target = filtered[highlightIndex] ?? filtered[0];
+      if (target) selectOption(target.value);
     } else if (e.key === "Escape" && open) {
       e.preventDefault();
       e.stopPropagation();
@@ -153,7 +144,7 @@ export function SearchSelect({
   const listboxId = `${id}-listbox`;
 
   return (
-    <div ref={wrapperRef} style={{ position: "relative", width: "100%" }}>
+    <div style={{ position: "relative", width: "100%", display: "grid", gridTemplateColumns: "minmax(0, 1fr)" }}>
       <input
         ref={inputRef}
         id={id}
@@ -163,11 +154,13 @@ export function SearchSelect({
         aria-autocomplete="list"
         aria-controls={open ? listboxId : undefined}
         aria-label={ariaLabel}
+        aria-invalid={showIssue || undefined}
+        aria-describedby={showIssue ? `${id}-error` : undefined}
         autoComplete="off"
         className="input"
-        style={{ paddingRight: 28, fontVariantNumeric: "tabular-nums" }}
+        style={{ gridArea: "1 / 1", paddingRight: 28, fontVariantNumeric: "tabular-nums" }}
         placeholder={placeholder}
-        title={displayValue || placeholder}
+        title={isTyping ? searchText : displayValue || placeholder}
         value={isTyping ? searchText : displayValue}
         data-value={value}
         data-testid={testId}
@@ -182,10 +175,22 @@ export function SearchSelect({
         }}
         onChange={handleInputChange}
         onKeyDown={handleKeyDown}
+        onInvalid={(e) => {
+          if (!resolveTyped) return;
+          e.preventDefault();
+          setInvalidSubmission(true);
+          const input = e.currentTarget;
+          const firstInvalid = Array.from(input.form?.elements ?? []).find(
+            (field) => field instanceof HTMLInputElement && field.willValidate && !field.validity.valid,
+          );
+          if (firstInvalid === input) input.focus();
+        }}
         onBlur={() => {
           setOpen(false);
-          setIsTyping(false);
-          setSearchText("");
+          if (!unresolved) {
+            setIsTyping(false);
+            setSearchText("");
+          }
         }}
       />
       <button
@@ -196,21 +201,14 @@ export function SearchSelect({
         onMouseDown={(e) => e.preventDefault()}
         onClick={() => {
           if (disabled) return;
-          setOpen((prev) => {
-            const next = !prev;
-            if (next) {
-              setIsTyping(false);
-              setSearchText("");
-              inputRef.current?.focus();
-            }
-            return next;
-          });
+          if (!open) inputRef.current?.focus();
+          setOpen(!open);
         }}
         style={{
-          position: "absolute",
-          right: 4,
-          top: "50%",
-          transform: "translateY(-50%)",
+          gridArea: "1 / 1",
+          placeSelf: "center end",
+          marginRight: 4,
+          zIndex: 1,
           width: 22,
           height: 22,
           display: "grid",
@@ -225,6 +223,11 @@ export function SearchSelect({
         <ChevronDown size={13} />
       </button>
 
+      {showIssue && (
+        <div id={`${id}-error`} role="alert" style={{ color: "var(--err-ink)", fontSize: "var(--fs-xs)", marginTop: 4 }}>
+          {message}
+        </div>
+      )}
       {open && (
         <div
           id={listboxId}
@@ -235,7 +238,7 @@ export function SearchSelect({
             top: "calc(100% + 3px)",
             left: 0,
             right: 0,
-            minWidth: 280,
+            minWidth: "min(280px, 100%)",
             maxHeight: 260,
             overflowY: "auto",
             zIndex: 80,
@@ -262,6 +265,7 @@ export function SearchSelect({
                   key={opt.value}
                   type="button"
                   role="option"
+                  tabIndex={-1}
                   aria-selected={isSelected}
                   onMouseDown={(e) => e.preventDefault()}
                   onMouseEnter={() => setHighlightIndex(idx)}
@@ -348,14 +352,8 @@ export function AccountSearchSelect({
     [accounts],
   );
   const resolveTyped = (text: string): string | null => {
-    const exact = accounts.find((a) => a.code.toLowerCase() === text.toLowerCase());
-    if (exact) return exact.code;
-    const labelMatch = /^(\S+)\s+[—–-]\s+/.exec(text);
-    if (labelMatch) {
-      const byPrefix = accounts.find((a) => a.code.toLowerCase() === labelMatch[1].toLowerCase());
-      if (byPrefix) return byPrefix.code;
-    }
-    return /^\d{3,6}$/.test(text) ? text : null;
+    const key = text.toLowerCase();
+    return options.find((o) => o.code.toLowerCase() === key || optionText(o).toLowerCase() === key)?.value ?? null;
   };
   return (
     <SearchSelect

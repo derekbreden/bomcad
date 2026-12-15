@@ -189,6 +189,10 @@ interface CheckSplitDraft {
   memo: string;
 }
 
+const emptyCheckLine: CheckSplitDraft = {
+  id: "chk-l-1", accountCode: "", amount: "", enterprise: "", fieldTract: "", memo: "",
+};
+
 export function CheckbookWriteCheckModal({
   open,
   onClose,
@@ -209,13 +213,6 @@ export function CheckbookWriteCheckModal({
   const queryClient = useQueryClient();
   const booksDefaults = getProfileConfig(activeTenantProfile).books;
   const isAgFarm = booksDefaults.scheduleF;
-  const defaultExpenseAccount = (accounts: CheckbookAccountOption[], excludeCode: string) =>
-    pickDefaultAccount(
-      booksDefaults.expenseAccounts,
-      accounts.filter((a) => a.code !== excludeCode),
-      "6",
-    );
-
   const [bankAccount, setBankAccount] = useState(defaultBankAccount || "1100");
   const [checkNumber, setCheckNumber] = useState("");
   const [date, setDate] = useState(todayIsoDate);
@@ -224,9 +221,7 @@ export function CheckbookWriteCheckModal({
   const [payeeName, setPayeeName] = useState("");
   const [memo, setMemo] = useState("");
   const [checkStock, setCheckStock] = useState<"preprinted" | "blank">("preprinted");
-  const [lines, setLines] = useState<CheckSplitDraft[]>([
-    { id: "chk-l-1", accountCode: "6280", amount: "", enterprise: "", fieldTract: "", memo: "" },
-  ]);
+  const [lines, setLines] = useState<CheckSplitDraft[]>([emptyCheckLine]);
   const [showTags, setShowTags] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
@@ -246,18 +241,15 @@ export function CheckbookWriteCheckModal({
       bankAccounts.some((b) => b.code === defaultBankAccount && b.role !== "credit_card")
         ? defaultBankAccount
         : bankAccounts.find((b) => b.code === "1100")?.code ?? defaultBankAccount ?? "1100";
-    const defCat = defaultExpenseAccount(allAccounts, resolvedBank);
     setBankAccount(resolvedBank);
     setDate(todayIsoDate());
     setPayeeVendorId("");
     setPayeeVendor1099(false);
     setPayeeName("");
     setMemo("");
-    setLines([
-      { id: "chk-l-1", accountCode: defCat, amount: "", enterprise: "", fieldTract: "", memo: "" },
-    ]);
+    setLines([emptyCheckLine]);
     setShowTags(false);
-  }, [open, defaultBankAccount, bankAccounts, allAccounts]);
+  }, [open, defaultBankAccount, bankAccounts]);
 
   useEffect(() => {
     if (open && nextNumQuery.data?.next_check_number) {
@@ -270,7 +262,7 @@ export function CheckbookWriteCheckModal({
     [lines],
   );
   const checkCategoryAccounts = useMemo(
-    () => allAccounts.filter((a) => a.code !== bankAccount),
+    () => allAccounts.filter((a) => a.active && a.code !== bankAccount),
     [allAccounts, bankAccount],
   );
 
@@ -279,9 +271,12 @@ export function CheckbookWriteCheckModal({
       pushToast({ tone: "warn", title: "Enter a payee name" });
       return;
     }
+    if (lines.some((l) => !checkCategoryAccounts.some((a) => a.code === l.accountCode))) {
+      pushToast({ tone: "warn", title: "Choose a category for each line" });
+      return;
+    }
     const hasInvalidLine = lines.some((l) => {
       const raw = l.amount.trim();
-      if (!raw) return false;
       const parsed = Number(raw.replace(/[$,\s]/g, ""));
       return !Number.isFinite(parsed) || normalizeZero(parsed) === 0;
     });
@@ -294,28 +289,22 @@ export function CheckbookWriteCheckModal({
       return;
     }
 
-    const cleanedLines = lines
-      .filter((l) => {
-        if (!l.accountCode.trim() || !l.amount.trim()) return false;
-        const parsed = parseDecimal(l.amount);
-        return Number.isFinite(parsed) && normalizeZero(parsed) !== 0;
-      })
-      .map((l) => {
-        const dims: Record<string, string> = {};
-        if (l.enterprise.trim()) dims.enterprise = l.enterprise.trim();
-        if (l.fieldTract.trim()) dims.field_tract = l.fieldTract.trim();
-        return {
-          account_code: l.accountCode.trim(),
-          amount: parseDecimal(l.amount).toFixed(2),
-          memo: l.memo.trim() || memo.trim() || `Check to ${payeeName.trim()}`,
-          ...(Object.keys(dims).length > 0 ? { dimensions: dims } : {}),
-        };
-      });
+    const cleanedLines = lines.map((l) => {
+      const dims: Record<string, string> = {};
+      if (l.enterprise.trim()) dims.enterprise = l.enterprise.trim();
+      if (l.fieldTract.trim()) dims.field_tract = l.fieldTract.trim();
+      return {
+        account_code: l.accountCode.trim(),
+        amount: parseDecimal(l.amount).toFixed(2),
+        memo: l.memo.trim() || memo.trim() || `Check to ${payeeName.trim()}`,
+        ...(Object.keys(dims).length > 0 ? { dimensions: dims } : {}),
+      };
+    });
 
     const netTotal = normalizeZero(
       cleanedLines.reduce((sum, l) => sum + parseDecimal(l.amount), 0),
     );
-    if (cleanedLines.length === 0 || netTotal <= 0) {
+    if (netTotal <= 0) {
       pushToast({
         tone: "warn",
         title: "The check comes to $0.00 or less",
@@ -453,7 +442,10 @@ export function CheckbookWriteCheckModal({
             type="button"
             className="btn"
             disabled={submitting}
-            onClick={() => void submitCheck(true)}
+            form="checkbook-write-check-form"
+            onClick={(e) => {
+              if (e.currentTarget.form?.reportValidity()) void submitCheck(true);
+            }}
             data-testid="checkbook-write-check-print-btn"
           >
             <Printer size={13} />
@@ -480,7 +472,11 @@ export function CheckbookWriteCheckModal({
               className="input"
               placeholder={getProfileConfig(activeTenantProfile).copy.moneyOutDefaultPayeePlaceholder}
               value={payeeName}
-              onChange={(e) => setPayeeName(e.target.value)}
+              onChange={(e) => {
+                setPayeeName(e.target.value);
+                setPayeeVendorId("");
+                setPayeeVendor1099(false);
+              }}
               required
             />
             {payeeVendor1099 && <span className="cell-muted">Counts toward this vendor's 1099</span>}
@@ -515,9 +511,6 @@ export function CheckbookWriteCheckModal({
             setPayeeVendorId(vendor.id);
             setPayeeName(vendor.name);
             setPayeeVendor1099(Boolean(vendor.track1099));
-            if (vendor.defaultExpenseAccount && lines.length === 1) {
-              setLines((prev) => prev.map((row, i) => (i === 0 ? { ...row, accountCode: vendor.defaultExpenseAccount! } : row)));
-            }
           }}
         />
 
@@ -605,14 +598,7 @@ export function CheckbookWriteCheckModal({
             onClick={() =>
               setLines((prev) => [
                 ...prev,
-                {
-                  id: `chk-l-${Date.now()}-${prev.length}`,
-                  accountCode: defaultExpenseAccount(allAccounts, bankAccount),
-                  amount: "",
-                  enterprise: "",
-                  fieldTract: "",
-                  memo: "",
-                },
+                { ...emptyCheckLine, id: `chk-l-${Date.now()}-${prev.length}` },
               ])
             }
             data-testid="checkbook-check-add-split-btn"
