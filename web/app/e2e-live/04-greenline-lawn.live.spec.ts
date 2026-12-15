@@ -103,31 +103,82 @@ test.describe("Greenline Turf & Seasonal Care", () => {
       await expect(row).toContainText(property.zone);
     }
 
-    const route = page.getByTestId("service-route-drawer");
-    const routeIds: string[] = [];
-    for (const property of properties) {
-      await page.getByTestId("add-recurring-route-btn").click();
-      await route.locator("#rt-name").fill(property.route);
-      await route.getByLabel("Customer & property").fill(property.customer);
-      await route.getByRole("option", { name: property.label }).click();
-      await route.locator("#rt-cadence").selectOption("weekly");
-      await route.locator("#rt-start").fill(today);
-      await route.locator("#rt-price").fill(property.price);
-      await route.locator("#rt-crew").fill("CREW-1");
+    for (const dismiss of await page.getByRole("button", { name: "Dismiss notification" }).all()) {
+      if (await dismiss.isVisible()) await dismiss.click();
+    }
+    const booking = page.getByTestId("schedule-visit");
+    const visitIds: string[] = [];
+    const firstDay = page.getByLabel("Selected day");
+    for (const [index, property] of properties.entries()) {
+      const row = main.getByRole("row").filter({ hasText: property.label, has: page.getByRole("button", { name: "Schedule", exact: true }) });
+      await row.getByRole("button", { name: "Schedule", exact: true }).click();
+      await expect(booking.getByLabel("Customer", { exact: true })).toHaveValue(property.customer + " · " + property.email);
+      await expect(booking.getByLabel("Service location").locator("option:checked")).toContainText(property.label);
+      await booking.getByLabel("Job name").fill(property.route);
+      await booking.getByLabel("Agreed price per visit").fill(property.price);
+      await booking.getByLabel("Taxable service").setChecked(property.state === "KS");
+      await booking.getByLabel("Visit date").fill(today);
+      const time = index ? "10:30" : "08:15";
+      await booking.getByLabel("Start time").fill(time);
+      await expect(booking.getByLabel("Repeat")).toHaveValue("weekly");
+      await booking.getByLabel("Total visits").fill("4");
+      await booking.getByLabel("Assigned to").fill("CREW-1");
+      if (!index) await captureVisualProof(page, "04-greenline-lawn", "book-visits");
       const [saved] = await Promise.all([
-        post("service.routes.upsert"), route.getByRole("button", { name: "Save Recurring Route" }).click(),
+        post("service.visits.schedule"), booking.getByRole("button", { name: "Schedule 4 visits" }).click(),
       ]);
       expect(saved.status()).toBe(200);
-      routeIds.push(saved.request().postDataJSON().route_id);
-      await expect(route).toBeHidden();
+      const { data: visit } = await saved.json();
+      visitIds.push(visit.visit_id);
+      expect(saved.request().postDataJSON()).toMatchObject({
+        taxable: property.state === "KS", repeat: { count: 4, cadence: "weekly" },
+        crew_id: "CREW-1", visit_date: today, start_time: time + ":00",
+      });
+      await expect(firstDay).toHaveValue(today);
+      await expect(page.getByLabel("Filter by crew")).toHaveValue("CREW-1");
+      const stop = main.getByRole("button").filter({ hasText: property.route });
+      await expect(stop).toContainText(property.customer);
+      if (!index) {
+        await main.getByRole("button", { name: "Next week" }).click();
+        await expect(stop).toContainText("8:15 AM");
+        await main.getByRole("checkbox", { name: "Move Sarah Henderson" }).check();
+        const target = await main.getByLabel("Move to").inputValue();
+        const [moved] = await Promise.all([
+          post("service.visits.move"), main.getByRole("button", { name: "Move 1 visit" }).click(),
+        ]);
+        expect(moved.status()).toBe(200);
+        expect(moved.request().postDataJSON().visit_ids).not.toContain(visit.visit_id);
+        await expect(firstDay).toHaveValue(target);
+        await expect(stop).toContainText(property.customer);
+        await captureVisualProof(page, "04-greenline-lawn", "rain-date");
+        await main.getByRole("button", { name: "Today" }).click();
+      }
+      await expect(firstDay).toHaveValue(today);
+      await stop.click();
+      const [finished] = await Promise.all([
+        post("service.visits.complete"), main.getByRole("button", { name: "Complete visit" }).click(),
+      ]);
+      expect(finished.status()).toBe(200);
+      expect(finished.request().postDataJSON().visit_id).toBe(visit.visit_id);
+      await work.getByRole("button", { name: "All studios" }).click();
+      await page.getByTestId("studio-books").click();
+      await books.getByRole("button", { name: "Money In" }).click();
+      await main.getByRole("button", { name: "Routes and profit" }).click();
+      await expect(row).toContainText("3 visits");
     }
-    expect(new Set(routeIds).size).toBe(2);
+    expect(new Set(visitIds).size).toBe(2);
+    await expect(main.getByRole("heading", { name: "Visit history · 2" })).toBeVisible();
+    await captureVisualProof(page, "04-greenline-lawn", "locations");
+    const viewport = page.viewportSize()!;
+    await page.setViewportSize({ width: 390, height: 844 });
+    const nextVisit = main.getByRole("button", { name: /8:15 AM/ });
+    await expect(nextVisit).toBeInViewport();
+    await captureVisualProof(page, "04-greenline-lawn", "locations-phone");
+    await page.setViewportSize(viewport);
 
     await page.getByRole("button", { name: "Field visits" }).click();
-    await page.locator("#visit-route").selectOption(routeIds[0]);
-    await page.locator("#visit-date").fill(today);
-    await page.locator("#visit-status").selectOption("completed");
-    await page.locator("#visit-crew").fill("CREW-1");
+    await page.locator("#visit-route").selectOption("job:" + visitIds[0]);
+    await expect(page.locator("#visit-crew")).toHaveValue("CREW-1");
     await page.locator("#visit-mins").fill("38");
     await page.getByRole("textbox", { name: "Mileage" }).fill("6.5");
 
@@ -148,22 +199,22 @@ test.describe("Greenline Turf & Seasonal Care", () => {
       buffer: fakeJpeg,
     });
 
-    const record = page.getByRole("button", { name: "Record Visit" });
+    const record = page.getByRole("button", { name: "Save crew details" });
     const [visit, proof] = await Promise.all([
       post("service.visits.record"), post("service.visits.attach_photo"), record.click(),
     ]);
     expect(visit.status()).toBe(200);
     expect(proof.status()).toBe(200);
 
-    await page.locator("#visit-route").selectOption(routeIds[1]);
-    await page.locator("#visit-date").fill(today);
-    await page.locator("#visit-status").selectOption("completed");
+    expect(visit.request().postDataJSON().visit_id).toBe(visitIds[0]);
+    await page.locator("#visit-route").selectOption("job:" + visitIds[1]);
     await page.locator("#visit-mins").fill("30");
     await page.getByRole("textbox", { name: "Mileage" }).fill("5.0");
     await page.locator("#visit-notes").fill("Brookside lawn mowed & edged");
 
     const [secondVisit] = await Promise.all([post("service.visits.record"), record.click()]);
     expect(secondVisit.status()).toBe(200);
+    expect(secondVisit.request().postDataJSON().visit_id).toBe(visitIds[1]);
 
     await main.getByRole("button", { name: "Friday billing" }).click();
     await expect(main).toContainText("2 visits · $175.00");
@@ -225,6 +276,7 @@ test.describe("Greenline Turf & Seasonal Care", () => {
     const createMatchDrawer = page.getByTestId("banking-create-match-drawer");
     await expect(createMatchDrawer).toBeVisible();
     await createMatchDrawer.locator("#cat-gl-acct").fill("6400");
+    await createMatchDrawer.locator("#cat-gl-acct").press("Enter");
 
     const createMatchPromise = page.waitForResponse(
       (res) =>

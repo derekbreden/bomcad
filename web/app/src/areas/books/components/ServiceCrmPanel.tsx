@@ -22,9 +22,11 @@ import {
 } from "../../../lib/format";
 import { LOCAL_JURISDICTION_PRESETS, US_STATES_TAX_TABLE } from "../../../lib/states";
 import { visitTerms } from "../../issues/visitDates";
-import { jobStatus, visitWhen, type Job } from "../../issues/work";
-import { useAppState, useCapabilities } from "../../../state/AppStateContext";
-import { SearchSelect } from "./SearchSelect";
+import { emitNavHints } from "../../../lib/navHints";
+import { ScheduleVisit } from "../../issues/ScheduleVisit";
+import { jobStatus, useWork, visitWhen, type Visit } from "../../issues/work";
+import { useAppState } from "../../../state/AppStateContext";
+import "../../issues/work.css";
 
 export interface LiveServiceCustomer {
   customer_id: string;
@@ -69,32 +71,50 @@ export interface LiveServiceRouteRaw {
 
 export interface ServiceCrmPanelProps {
   customers: LiveServiceCustomer[];
-  routes: LiveServiceRouteRaw[];
-  visits: Job[];
   onVisit?: (id: string) => void;
 }
 
-function shiftIsoDays(iso: string, deltaDays: number): string {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
-  if (!m) return iso;
-  const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
-  dt.setDate(dt.getDate() + deltaDays);
-  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+interface Booking {
+  customerId?: string;
+  propertyId?: string;
 }
 
-export function ServiceCrmPanel({ customers, routes, visits, onVisit }: ServiceCrmPanelProps) {
-  const caps = useCapabilities();
-  const canLog = !caps.is_agent && caps.can_post_journal;
-  const canManage = !caps.is_agent && (caps.can_write_sales || caps.can_post_invoice || caps.can_post_journal);
+export function ServiceCrmPanel({ customers, onVisit }: ServiceCrmPanelProps) {
+  const work = useWork();
+  const { activeTenant, liveAuthenticated, navigate, pushToast, reportApiError } = useAppState();
+  const canManage = liveAuthenticated && work.canSchedule;
+  const canLog = liveAuthenticated && work.canFinish;
+  const visits = work.jobs.data ?? [];
   const history = visits.filter(job => job.visit.status !== "scheduled");
-  const { activeTenant, isLiveServerConnected, liveAuthenticated, pushToast, reportApiError } =
-    useAppState();
+  const today = todayIsoDate();
+  const scheduled = useMemo(() => {
+    const sites = new Map<string, Visit[]>();
+    for (const { visit } of work.jobs.data ?? []) {
+      if (visit.status !== "scheduled") continue;
+      const key = JSON.stringify([visit.customer_id, visit.property_id]);
+      const stops = sites.get(key);
+      if (stops) stops.push(visit);
+      else sites.set(key, [visit]);
+    }
+    for (const stops of sites.values()) {
+      stops.sort((a, b) => a.visit_date.localeCompare(b.visit_date) ||
+        (a.appointment?.start_time ?? "").localeCompare(b.appointment?.start_time ?? ""));
+    }
+    return sites;
+  }, [work.jobs.data]);
+  const [booking, setBooking] = useState<Booking>();
+  const [newSite, setNewSite] = useState<Booking>();
+  const calendar = (visit?: Visit) => {
+    emitNavHints({
+      "bomcad.work.calendarDate": visit?.visit_date ?? todayIsoDate(),
+      "bomcad.work.calendarCrew": visit?.crew_id ?? "",
+    });
+    navigate("work.jobs");
+  };
   const queryClient = useQueryClient();
-  const liveAuthed = liveAuthenticated;
 
   // Drawers
   const [customerDrawerOpen, setCustomerDrawerOpen] = useState(false);
-  const [routeDrawerOpen, setRouteDrawerOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [attachingVisitId, setAttachingVisitId] = useState<string | null>(null);
 
@@ -120,17 +140,6 @@ export function ServiceCrmPanel({ customers, routes, visits, onVisit }: ServiceC
   const [billState, setBillState] = useState("");
   const [billZip, setBillZip] = useState("");
 
-  // Recurring Route form state
-  const [routeId, setRouteId] = useState(() => `RT-${Date.now().toString(36).toUpperCase()}`);
-  const [routeName, setRouteName] = useState("");
-  const [routeCustId, setRouteCustId] = useState("");
-  const [routePropId, setRoutePropId] = useState("");
-  const [routeCadence, setRouteCadence] = useState<"weekly" | "biweekly" | "monthly">("weekly");
-  const [routeStartDate, setRouteStartDate] = useState(todayIsoDate);
-  const [routePrice, setRoutePrice] = useState("");
-  const [routeTaxable, setRouteTaxable] = useState(true);
-  const [routeCrew, setRouteCrew] = useState("");
-
   // Profitability date window
   const [profFrom, setProfFrom] = useState(yearStartIsoDate);
   const [profTo, setProfTo] = useState(todayIsoDate);
@@ -142,7 +151,7 @@ export function ServiceCrmPanel({ customers, routes, visits, onVisit }: ServiceC
         from: profFrom,
         to: profTo,
       }),
-    enabled: liveAuthed,
+    enabled: liveAuthenticated,
     retry: false,
   });
 
@@ -227,18 +236,12 @@ export function ServiceCrmPanel({ customers, routes, visits, onVisit }: ServiceC
       active: true,
     };
 
-    if (!isLiveServerConnected) {
-      pushToast({ tone: "info", title: "Connect to your company to save customers" });
-      setCustomerDrawerOpen(false);
-      return;
-    }
-
+    if (!canManage) return;
     setSubmitting(true);
     try {
       await bomcadApi.booksOp(activeTenant, "books.service.customers.upsert", payload);
       await invalidateCrm();
-      setRouteCustId(payload.customer_id);
-      setRoutePropId(payload.properties[0].property_id);
+      setNewSite({ customerId: payload.customer_id, propertyId: payload.properties[0].property_id });
       pushToast({ tone: "ok", title: `Saved ${payload.name}` });
       setCustomerDrawerOpen(false);
     } catch (err) {
@@ -248,106 +251,18 @@ export function ServiceCrmPanel({ customers, routes, visits, onVisit }: ServiceC
     }
   };
 
-  const handleUpsertRoute = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const account = customers.find(c => c.customer_id === routeCustId && c.active !== false);
-    if (!account?.properties.some(p => p.property_id === routePropId)) {
-      pushToast({ tone: "warn", title: "Choose the customer and service location." });
-      return;
-    }
-    const first = new Date(routeStartDate + "T00:00:00");
-    const payload = {
-      route_id: routeId.trim() || `RT-${Date.now().toString(36).toUpperCase()}`,
-      name: routeName.trim() || "Recurring Service Route",
-      customer_id: account.customer_id,
-      property_id: routePropId,
-      cadence: routeCadence,
-      day_of_week: routeCadence === "monthly" ? first.getDate() : first.getDay() || 7,
-      start_date: routeStartDate,
-      next_due_date: routeStartDate,
-      price: parseDecimal(routePrice).toFixed(2),
-      taxable: routeTaxable,
-      assigned_crew_id: routeCrew.trim() || undefined,
-      active: true,
-    };
-
-    if (!isLiveServerConnected) {
-      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
-      setRouteDrawerOpen(false);
-      return;
-    }
-
-    setSubmitting(true);
-    try {
-      await bomcadApi.booksOp(activeTenant, "books.service.routes.upsert", payload);
-      await invalidateCrm();
-      pushToast({
-        tone: "ok",
-        title: `Saved the ${payload.name} route`,
-        detail: [account.name, formatMoney(payload.price), payload.assigned_crew_id].filter(Boolean).join(" · "),
-      });
-      setRouteDrawerOpen(false);
-    } catch (err) {
-      reportApiError("Save recurring route", err);
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleRainoutShiftDay = async () => {
-    if (routes.length === 0) {
-      pushToast({ tone: "warn", title: "No recurring routes loaded to reschedule" });
-      return;
-    }
-    if (!isLiveServerConnected) {
-      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
-      return;
-    }
-    setSubmitting(true);
-    try {
-      for (const r of routes) {
-        await bomcadApi.booksOp(activeTenant, "books.service.routes.upsert", {
-          route_id: r.route_id,
-          name: r.name,
-          customer_id: r.customer_id,
-          property_id: r.property_id,
-          cadence: r.cadence || "weekly",
-          day_of_week: Math.min(7, (r.day_of_week % 7) + 1),
-          start_date: r.start_date || todayIsoDate(),
-          next_due_date: shiftIsoDays(r.next_due_date || todayIsoDate(), 1),
-          price: parseDecimal(r.price).toFixed(2),
-          taxable: Boolean(r.taxable),
-          assigned_crew_id: r.assigned_crew_id,
-          active: true,
-        });
-      }
-      await invalidateCrm();
-      pushToast({
-        tone: "ok",
-        title: `Moved ${countOf(routes.length, "route")} forward one day`,
-      });
-    } catch (err) {
-      reportApiError("Rainout shift routes", err);
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  /** Attaches a proof-of-service photo to a visit. */
   const handleAttachVisitProofPhoto = async (visitId: string, file: File | null) => {
-    if (!file || !isLiveServerConnected) return;
+    if (!file || !canLog) return;
     setAttachingVisitId(visitId);
     try {
       const contentBase64 = await fileToBase64(file);
-      if (isLiveServerConnected) {
-        await bomcadApi.booksOp(activeTenant, "books.service.visits.attach_photo", {
-          visit_id: visitId,
-          filename: file.name,
-          mime_type: file.type || "image/jpeg",
-          content_base64: contentBase64,
-        });
-        await queryClient.invalidateQueries({ queryKey: ["service-jobs", activeTenant] });
-      }
+      await bomcadApi.booksOp(activeTenant, "books.service.visits.attach_photo", {
+        visit_id: visitId,
+        filename: file.name,
+        mime_type: file.type || "image/jpeg",
+        content_base64: contentBase64,
+      });
+      await queryClient.invalidateQueries({ queryKey: ["service-jobs", activeTenant] });
       pushToast({
         tone: "ok",
         title: `Attached proof photo to visit ${visitId}`,
@@ -362,56 +277,30 @@ export function ServiceCrmPanel({ customers, routes, visits, onVisit }: ServiceC
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-      {/* Action Bar */}
       <div className="card">
-        <div className="card-header">
+        <div className="card-header work-row">
           <h2 className="card-title">
             <Users size={14} />
             <span>Service locations · {countOf(customers.length, "customer")}</span>
           </h2>
-          {canManage && <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={openNewCustomer}
-              data-testid="add-service-customer-btn"
-            >
-              <Plus size={12} />
-              <span>Add Customer / Property</span>
-            </button>
-            <button
-              type="button"
-              className="btn"
-              disabled={!customers.some(c => c.properties.length && c.active !== false)}
-              onClick={() => {
-                setRouteId(`RT-${Date.now().toString(36).toUpperCase()}`);
-                const first = customers.find(c => c.properties.length && c.active !== false);
-                if (!customers.some(c => c.customer_id === routeCustId && c.properties.some(p => p.property_id === routePropId))) {
-                  setRouteCustId(first?.customer_id ?? "");
-                  setRoutePropId(first?.properties[0].property_id ?? "");
-                }
-                setRouteName("");
-                setRoutePrice("");
-                setRouteCrew("");
-                setRouteStartDate(todayIsoDate());
-                setRouteDrawerOpen(true);
-              }}
-              data-testid="add-recurring-route-btn"
-            >
-              <Plus size={12} />
-              <span>Add Recurring Route</span>
-            </button>
-            <button
-              type="button"
-              className="btn"
-              disabled={submitting || routes.length === 0}
-              onClick={() => void handleRainoutShiftDay()}
-            >
-              <CalendarClock size={12} />
-              <span>Move route dates one day</span>
-            </button>
-          </div>}
+          <div className="visit-controls">
+            {liveAuthenticated && !!visits.length && (
+              <button type="button" className="btn" onClick={() => calendar()}>
+                <CalendarClock size={14} />Crew calendar
+              </button>
+            )}
+            {canManage && <>
+              <button type="button" className="btn" onClick={openNewCustomer} data-testid="add-service-customer-btn">
+                <Plus size={14} />Add customer
+              </button>
+              <button type="button" className="btn btn-primary" onClick={() => setBooking(newSite ?? {})}
+                data-testid="add-recurring-route-btn">
+                <Plus size={14} />Schedule visits
+              </button>
+            </>}
+          </div>
         </div>
+        {work.jobs.isError && <p role="alert">Couldn’t load visits. <button type="button" className="btn-link" onClick={() => void work.jobs.refetch()}>Try again</button></p>}
         <div className="table-wrap">
           <table className="data-table stack-on-phone">
             <thead>
@@ -420,12 +309,13 @@ export function ServiceCrmPanel({ customers, routes, visits, onVisit }: ServiceC
                 <th>Property & Address</th>
                 <th>Tax Zone</th>
                 <th>Access and notes</th>
+                {liveAuthenticated && <th>Booked visits</th>}
               </tr>
             </thead>
             <tbody>
               {customers.length === 0 ? (
                 <tr>
-                  <td colSpan={4} style={{ textAlign: "center", color: "var(--text-muted)", padding: 14 }}>
+                  <td colSpan={liveAuthenticated ? 5 : 4} style={{ textAlign: "center", color: "var(--text-muted)", padding: 14 }}>
                     No service locations yet.
                   </td>
                 </tr>
@@ -434,9 +324,12 @@ export function ServiceCrmPanel({ customers, routes, visits, onVisit }: ServiceC
                   const propsList =
                     c.properties.length > 0
                       ? c.properties
-                      : [{ property_id: "DEFAULT", label: "Primary Site" }];
-                  return propsList.map((p) => (
-                    <tr key={`${c.customer_id}-${p.property_id}`}>
+                      : [{ property_id: "", label: "—" }];
+                  return propsList.map((p) => {
+                    const key = JSON.stringify([c.customer_id, p.property_id]);
+                    const booked = scheduled.get(key) ?? [];
+                    const next = booked.find(v => v.visit_date >= today) ?? booked.at(-1);
+                    return <tr key={key}>
                       <td>
                         <div style={{ fontWeight: 600 }}>{c.name}</div>
                         <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
@@ -473,8 +366,20 @@ export function ServiceCrmPanel({ customers, routes, visits, onVisit }: ServiceC
                           )}
                         </div>
                       </td>
-                    </tr>
-                  ));
+                      {liveAuthenticated && <td data-label="Booked visits">
+                        {next && <div>
+                          <button type="button" className="btn-link" onClick={() => calendar(next)}>
+                            {visitWhen(next)}
+                          </button>
+                          <div className="cell-muted">{[countOf(booked.length, "visit"), next.crew_id].filter(Boolean).join(" · ")}</div>
+                        </div>}
+                        {canManage && c.active !== false && <button type="button" className="btn-link"
+                          onClick={() => setBooking({ customerId: c.customer_id, propertyId: p.property_id || undefined })}>
+                          Schedule
+                        </button>}
+                      </td>}
+                    </tr>;
+                  });
                 })
               )}
             </tbody>
@@ -506,7 +411,7 @@ export function ServiceCrmPanel({ customers, routes, visits, onVisit }: ServiceC
                   <td data-label="Status">{jobStatus(job)}</td>
                   <td data-label="Invoice">{v.billed_invoice_id ?? (v.status === "completed" ? "Draft" : "—")}</td>
                   <td data-label="Photo">{!!v.photos?.length && countOf(v.photos.length, "photo")}
-                    {canLog && isLiveServerConnected && <label className="btn btn-ghost">
+                    {canLog && <label className="btn btn-ghost">
                       <Camera size={12} />
                       {attachingVisitId === v.visit_id ? "Uploading…" : "Add photo"}
                       <input type="file" accept="image/*" hidden onChange={event => {
@@ -585,7 +490,7 @@ export function ServiceCrmPanel({ customers, routes, visits, onVisit }: ServiceC
                 {profRows.length === 0 ? (
                   <tr>
                     <td colSpan={6} style={{ textAlign: "center", color: "var(--text-muted)", padding: 14 }}>
-                      {liveAuthed
+                      {liveAuthenticated
                         ? "No billed service jobs in selected date window."
                         : "Connect to your workspace to view job & neighborhood profitability."}
                     </td>
@@ -861,132 +766,16 @@ export function ServiceCrmPanel({ customers, routes, visits, onVisit }: ServiceC
         </form>
       </DrawerModal>
 
-      {/* Recurring Route Upsert Drawer */}
-      <DrawerModal
-        open={routeDrawerOpen}
-        onClose={() => setRouteDrawerOpen(false)}
-        title="New recurring route"
-        width="md"
-        testId="service-route-drawer"
-        footer={
-          <>
-            <button type="button" className="btn" onClick={() => setRouteDrawerOpen(false)}>
-              Cancel
-            </button>
-            <button
-              type="submit"
-              form="service-route-form"
-              className="btn btn-primary"
-              disabled={submitting}
-            >
-              {submitting ? "Saving…" : "Save Recurring Route"}
-            </button>
-          </>
-        }
-      >
-        <form
-          id="service-route-form"
-          onSubmit={(e) => void handleUpsertRoute(e)}
-          style={{ display: "flex", flexDirection: "column", gap: 10 }}
-        >
-          <div className="form-grid">
-            <div className="field">
-              <label htmlFor="rt-name">Route Name</label>
-              <input
-                id="rt-name"
-                className="input"
-                value={routeName}
-                onChange={(e) => setRouteName(e.target.value)}
-                required
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="rt-cust">Customer &amp; property</label>
-              <SearchSelect
-                id="rt-cust"
-                value={routeCustId && routePropId ? `${routeCustId}::${routePropId}` : ""}
-                onChange={(next) => {
-                  const [cust, prop] = next.split("::");
-                  setRouteCustId(cust ?? "");
-                  setRoutePropId(prop ?? "");
-                }}
-                options={customers.filter(c => c.active !== false).flatMap((c) =>
-                  c.properties.map((p) => ({
-                    value: `${c.customer_id}::${p.property_id}`,
-                    label: c.name,
-                    detail: [p.label, p.street, p.city].filter(Boolean).join(" · "),
-                  })),
-                )}
-                placeholder="Search by customer or address…"
-                emptyText="Add a customer and property first"
-                required
-                testId="route-customer-property"
-              />
-            </div>
-          </div>
-
-          <div className="form-grid">
-            <div className="field">
-              <label htmlFor="rt-cadence">Repeat</label>
-              <select
-                id="rt-cadence"
-                className="select"
-                value={routeCadence}
-                onChange={(e) =>
-                  setRouteCadence(
-                    e.target.value === "biweekly"
-                      ? "biweekly"
-                      : e.target.value === "monthly"
-                        ? "monthly"
-                        : "weekly",
-                  )
-                }
-              >
-                <option value="weekly">Weekly</option>
-                <option value="biweekly">Biweekly</option>
-                <option value="monthly">Monthly</option>
-              </select>
-            </div>
-            <div className="field">
-              <label htmlFor="rt-start">First visit date</label>
-              <input
-                id="rt-start" required
-                type="date"
-                className="input mono"
-                value={routeStartDate}
-                onChange={(e) => setRouteStartDate(e.target.value)}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="rt-price">Rate per Visit ($)</label>
-              <input
-                id="rt-price" type="number" min="0" step="0.01"
-                className="input mono num"
-                value={routePrice}
-                onChange={(e) => setRoutePrice(e.target.value)}
-                required
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="rt-crew">Assigned Crew</label>
-              <input
-                id="rt-crew"
-                className="input mono"
-                value={routeCrew}
-                onChange={(e) => setRouteCrew(e.target.value)}
-              />
-            </div>
-            <label style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 18 }}>
-              <input
-                type="checkbox"
-                checked={routeTaxable}
-                onChange={(e) => setRouteTaxable(e.target.checked)}
-              />
-              <span>Service Taxable in Property Zone</span>
-            </label>
-          </div>
-        </form>
-      </DrawerModal>
+      {booking && canManage && (
+        <ScheduleVisit work={work} initialCadence="weekly"
+          initialCustomerId={booking.customerId} initialPropertyId={booking.propertyId}
+          onClose={() => setBooking(undefined)}
+          onSaved={(_, visit) => {
+            setBooking(undefined);
+            calendar(visit);
+          }}
+        />
+      )}
     </div>
   );
 }

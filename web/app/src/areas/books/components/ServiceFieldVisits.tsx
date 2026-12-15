@@ -166,7 +166,8 @@ function VisitForm({ date, job, route, offlineSync }: {
 }) {
   const { activeTenant, pushToast, reportApiError } = useAppState();
   const visit = job?.visit;
-  const [outcome, setOutcome] = useState<VisitStatus>("completed");
+  const future = !visit && date > todayIsoDate();
+  const [outcome, setOutcome] = useState<VisitStatus | "">(future ? "" : "completed");
   const [crew, setCrew] = useState(visit?.crew_id ?? route?.crew ?? "");
   const [minutes, setMinutes] = useState(visit?.duration_minutes ? String(visit.duration_minutes) : "");
   const [miles, setMiles] = useState(visit?.mileage && parseDecimal(visit.mileage) ? visit.mileage : "");
@@ -200,14 +201,15 @@ function VisitForm({ date, job, route, offlineSync }: {
   const save = async (event: FormEvent) => {
     event.preventDefault();
     const routeId = visit?.route_id ?? route?.id;
-    if (busy || !routeId || !date || (visit && !hasEntry)) return;
+    const status = visit?.status === "scheduled" ? "scheduled" : visit ? "completed" : outcome;
+    if (busy || !routeId || !date || (visit && !hasEntry) || !status || (future && status === "completed")) return;
     setBusy(true);
     try {
       const chemical = [product, registration, rate].map(s => s.trim()).filter(Boolean).join(" · ");
       const res = await offlineSync.recordServiceVisit({
         tenant: activeTenant, routeId, propertyName: job ? [job.customer, job.name].join(" · ") : route!.name,
         existingVisitId: visit?.visit_id, visitDate: date,
-        status: visit?.status === "scheduled" ? "scheduled" : visit ? "completed" : outcome,
+        status,
         addOnLines: extras, notes: [notes.trim(), chemical].filter(Boolean).join("\n"),
         crewId: !visit || changedCrew ? crew.trim() : undefined,
         durationMinutes: changedTime ? Number(minutes) : undefined,
@@ -233,8 +235,9 @@ function VisitForm({ date, job, route, offlineSync }: {
       <small>{visitWhen(visit)} · {visit.billed_invoice_id ? "Invoice " + visit.billed_invoice_id : jobStatus(job)}</small>
       {visit.notes && <div style={{ whiteSpace: "pre-wrap" }}>{visit.notes}</div>}
     </div> : <label className="field" htmlFor="visit-status">Visit outcome
-      <select className="select" id="visit-status" value={outcome} onChange={event => setOutcome(event.target.value as VisitStatus)}>
-        <option value="completed">Completed · ready to bill</option>
+      <select className="select" id="visit-status" required value={outcome} onChange={event => setOutcome(event.target.value as VisitStatus)}>
+        {future ? <option value="" disabled>Choose a reason to skip</option>
+          : <option value="completed">Completed · ready to bill</option>}
         <option value="skipped_rain">Skipped · weather</option>
         <option value="skipped_locked_gate">Skipped · no access</option>
       </select>
@@ -275,7 +278,7 @@ function VisitForm({ date, job, route, offlineSync }: {
         <input type="file" accept="image/*,application/pdf" hidden onChange={event => { void photoFrom(event.target.files?.[0]); event.target.value = ""; }} />
       </label>
       {hasNativeReceiptCamera() && <button type="button" className="btn" onClick={() => void takePhoto()}>Take photo</button>}
-      <button type="submit" className="btn btn-primary" disabled={busy || (!!visit && !hasEntry)}>
+      <button type="submit" className="btn btn-primary" disabled={busy || (visit ? !hasEntry : !outcome)}>
         {busy ? "Saving…" : !offlineSync.isOnline ? "Queue Visit Offline" : visit ? "Save crew details" : "Record Visit"}
       </button>
     </div>

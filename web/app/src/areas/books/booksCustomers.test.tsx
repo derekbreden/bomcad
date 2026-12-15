@@ -65,7 +65,7 @@ describe("Books customers", () => {
     renderLive(
       "sparkline",
       "local_service",
-      <ServiceCrmPanel customers={[]} routes={[]} visits={[]} />,
+      <ServiceCrmPanel customers={[]} />,
     );
     const upserts = () =>
       requests.filter((r) => r.path.endsWith("/books/op/books.service.customers.upsert"));
@@ -94,5 +94,61 @@ describe("Books customers", () => {
     fireEvent.click(within(drawer).getByRole("button", { name: "Save customer" }));
     await waitFor(() => expect(upserts()).toHaveLength(2));
     expect(upserts()[1].body).toMatchObject({ billing_address: { street: "PO Box 88" } });
+  });
+
+  it("books actual visits at the selected site and opens the calendar at the returned day and crew", async () => {
+    const requests: CapturedRequest[] = [];
+    const account = {
+      customer_id: "ACCT", name: "Dover Shops", properties: [
+        { property_id: "A", label: "Front plaza" }, { property_id: "B", label: "West patio" },
+      ],
+    };
+    const visit = { visit_id: "V01", customer_id: "ACCT", property_id: "B", visit_date: "2027-03-15", crew_id: "Maya" };
+    captureRequests(requests, path => {
+      if (path.endsWith("service.customers.list")) return [account];
+      if (path.endsWith("service.visits.schedule")) return visit;
+      return [];
+    });
+    renderLive("sparkline", "local_service", <ServiceCrmPanel customers={[account]} />);
+    fireEvent.click(within(await screen.findByRole("row", { name: /West patio/ })).getByRole("button", { name: "Schedule" }));
+    const drawer = within(await screen.findByTestId("schedule-visit"));
+    expect(await drawer.findByLabelText("Service location")).toHaveValue("B");
+    expect(drawer.getByLabelText("Repeat")).toHaveValue("weekly");
+    const fill = (name: RegExp, value: string) => fireEvent.change(drawer.getByLabelText(name), { target: { value } });
+    fill(/Job name/, "Wash windows");
+    fill(/Agreed price/, "88.50");
+    fill(/Visit date/, visit.visit_date);
+    fill(/Start time/, "08:30");
+    fill(/Assigned to/, "Maya");
+    fill(/Total visits/, "3");
+    fireEvent.click(drawer.getByLabelText("Taxable service"));
+    fireEvent.click(drawer.getByRole("button", { name: "Schedule 3 visits" }));
+    await waitFor(() => expect(screen.queryByTestId("schedule-visit")).toBeNull());
+    const saved = requests.filter(r => r.path.endsWith("service.visits.schedule"));
+    expect(saved).toHaveLength(1);
+    expect(saved[0].body).toMatchObject({
+      source: "job", customer_id: "ACCT", property_id: "B", name: "Wash windows", taxable: false,
+      price: "88.50", visit_date: visit.visit_date, start_time: "08:30:00", crew_id: "Maya",
+      repeat: { cadence: "weekly", count: 3 },
+    });
+    expect(requests.some(r => r.path.endsWith("routes.upsert"))).toBe(false);
+    expect(sessionStorage.getItem("bomcad.work.calendarDate")).toBe(visit.visit_date);
+    expect(sessionStorage.getItem("bomcad.work.calendarCrew")).toBe("Maya");
+    sessionStorage.removeItem("bomcad.work.calendarDate");
+    sessionStorage.removeItem("bomcad.work.calendarCrew");
+  });
+
+  it("shows booked stops to a viewer without exposing the booking form", async () => {
+    const customer = { name: "Dover Shops", customer_id: "ACCT", properties: [{ label: "West patio", property_id: "B" }] };
+    const visits = ["2027-03-15", "2027-03-22"].map(visit_date => ({
+      visit: { status: "scheduled", customer_id: "ACCT", property_id: "B", visit_date, crew_id: "Maya" },
+    }));
+    captureRequests([], path => path.endsWith("service.jobs.list") ? visits : []);
+    renderLive("sparkline", "local_service", <ServiceCrmPanel customers={[customer]} />, {
+      capabilities: { can_write_sales: false, can_post_invoice: false, can_post_journal: false },
+    });
+    expect(await screen.findByText("2 visits · Maya")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Crew calendar" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: /^Schedule/ })).toBeNull();
   });
 });

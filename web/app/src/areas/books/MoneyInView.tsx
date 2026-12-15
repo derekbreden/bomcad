@@ -405,7 +405,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
   }, [masterCompaniesQuery.data, activeTenantObj]);
 
   const service = moneyInTabs.includes("visits");
-  const jobs = useJobs(service && subtab !== "invoices");
+  const jobs = useJobs(service && (subtab === "batch" || subtab === "visits"));
   const routesQuery = useQuery({
     queryKey: ["books-routes", activeTenant],
     queryFn: () => bomcadApi.booksOp<LiveServiceRouteRaw[]>(activeTenant, "books.service.routes.list", {}),
@@ -871,7 +871,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         ))}
       </div>}
 
-      {service && ["visits", "batch", "crm"].includes(subtab) && jobs.isError &&
+      {service && ["visits", "batch"].includes(subtab) && jobs.isError &&
         <p role="alert">Couldn’t load visits. <button className="btn-link" onClick={() => void jobs.refetch()}>Try again</button></p>}
 
       {subtab === "batch" && !jobs.isError && (jobs.isLoading ? <p>Loading visits…</p> :
@@ -1038,7 +1038,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
       )}
 
       {subtab === "crm" && (
-        <ServiceCrmPanel customers={effectiveCustomers} routes={effectiveRawRoutes} visits={jobs.data ?? []}
+        <ServiceCrmPanel key={activeTenant} customers={effectiveCustomers}
           onVisit={id => { setFieldVisitId(id); setSubtab("visits"); }} />
       )}
 

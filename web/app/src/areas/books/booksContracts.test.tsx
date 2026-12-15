@@ -730,6 +730,42 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     });
   });
 
+  it.each([true, false])("keeps future completions out of field records and allows booked crew notes (online %s)", async (isOnline) => {
+    const sync = { ...makeMockOfflineSync(), isOnline };
+    const future = "2099-02-10";
+    const booked = {
+      visit: { visit_id: "STOP-1", route_id: "ROUTE-1", visit_date: future, status: "scheduled" }, issues: [],
+      customer: "Juniper Diner", location: "Front window", name: "Window cleaning", total: "85.00", currency: "USD",
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+      const path = new URL(String(input), "http://localhost").pathname;
+      if (path.endsWith("service.jobs.list")) return jsonResp({ ok: true, data: [booked] });
+      if (path.endsWith("service.routes.list")) return jsonResp({ ok: true, data: [
+        { route_id: "ROUTE-2", name: "Awning", cadence: "weekly" },
+      ] });
+      return jsonResp({ ok: true, data: [] });
+    });
+    renderLiveView("greenline-lawn", "local_service", <MoneyInView offlineSync={sync} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Field visits" }));
+    const date = await screen.findByLabelText("Visit date");
+    expect(await screen.findByRole("option", { name: /Completed · ready to bill/ })).toBeVisible();
+    fireEvent.change(date, { target: { value: "2099-02-09" } });
+    const outcome = screen.getByLabelText("Visit outcome");
+    expect(screen.queryByRole("option", { name: /Completed/ })).toBeNull();
+    expect(outcome).toHaveValue("");
+    const save = screen.getByRole("button", { name: isOnline ? "Record Visit" : "Queue Visit Offline" });
+    expect(save).toBeDisabled();
+    fireEvent.submit(save.closest("form")!);
+    expect(sync.recordServiceVisit).not.toHaveBeenCalled();
+    fireEvent.change(date, { target: { value: future } });
+    fireEvent.change(screen.getByLabelText("Add a private crew note"), { target: { value: "Use the side door" } });
+    fireEvent.click(screen.getByRole("button", { name: isOnline ? "Save crew details" : "Queue Visit Offline" }));
+    await waitFor(() => expect(screen.getByLabelText("Add a private crew note")).toHaveValue(""));
+    expect(sync.recordServiceVisit).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      existingVisitId: "STOP-1", status: "scheduled", notes: "Use the side door", visitDate: future,
+    }));
+  });
+
   it("Money In reviews the booked and recurring visits together and posts the exact selection", async () => {
     const requests: Record<string, unknown>[] = [];
     const jobs = ["VIS-101", "VIS-102", "VIS-103", "VIS-104"].map((id, index) => ({
