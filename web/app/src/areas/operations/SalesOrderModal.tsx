@@ -551,7 +551,9 @@ export function SalesOrderModal({
                 qty_shipped: String(l.qty_shipped ?? "0"),
                 unit: normalizeOrderUnit(l.unit),
                 unit_price: String(l.unit_price ?? "0.00"),
-                requested_date: l.requested_date ?? "",
+                requested_date: parseDecimal(l.qty_shipped ?? "0") > 0
+                  ? l.requested_date || ord.requested_date || ""
+                  : l.requested_date === ord.requested_date ? "" : l.requested_date ?? "",
                 wbs_id: l.wbs_id ?? undefined,
                 customMode: !catalogMatch,
                 configuration_json: l.configuration_json ?? null,
@@ -621,7 +623,7 @@ export function SalesOrderModal({
           qty_shipped: "0",
           unit: normalizeOrderUnit(l.unit),
           unit_price: l.unit_price,
-          requested_date: l.requested_date ?? "",
+          requested_date: l.requested_date === prefill.requestedDate ? "" : l.requested_date ?? "",
           wbs_id: l.wbs_id ?? undefined,
           customMode:
             Boolean(l.is_configured_mto) ||
@@ -1472,8 +1474,9 @@ export function SalesOrderModal({
                           aria-label={`Line ${idx + 1} requested date`}
                           data-testid={`so-line-req-date-${idx}`}
                           value={line.requested_date || requestedDate}
+                          disabled={parseDecimal(line.qty_shipped) >= parseDecimal(line.qty_ordered) && parseDecimal(line.qty_shipped) > 0}
                           onChange={(e) =>
-                            handleUpdateLine(line.key, { requested_date: e.target.value })
+                            handleUpdateLine(line.key, { requested_date: e.target.value === requestedDate ? "" : e.target.value })
                           }
                           title={
                             line.requested_date
@@ -1481,6 +1484,9 @@ export function SalesOrderModal({
                               : `Uses order requested date (${requestedDate || "not set"})`
                           }
                         />
+                        {line.requested_date && line.requested_date !== requestedDate && (
+                          <small className="cell-muted">{parseDecimal(line.qty_shipped) > 0 ? "Original request" : "Separate date"}</small>
+                        )}
                       </td>
                       <td className="so-amount align-right money" data-label="Line total">
                         {formatMoney(ext, currency)}
