@@ -1,6 +1,5 @@
 //! Released production expected for an order. This forecast neither reserves stock nor releases shipments.
 
-use bomcad_erp_core::{PartId, PlantId};
 use bomcad_master::{WorkOrderRecord, WorkOrderStatus};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -18,67 +17,15 @@ pub struct ExpectedReceipt {
     pub remaining_qty: Decimal,
 }
 
-pub(crate) fn expected_output(
-    wo: &WorkOrderRecord,
-    order_id: Option<&str>,
-    today: NaiveDate,
-) -> Decimal {
+pub(crate) fn expected_output(wo: &WorkOrderRecord, today: NaiveDate) -> Decimal {
     if !matches!(
         wo.status,
         WorkOrderStatus::Released | WorkOrderStatus::InProgress
     ) || wo.due_date < today
-        || wo
-            .sales_order_id
-            .as_deref()
-            .is_some_and(|id| !id.is_empty() && Some(id) != order_id)
     {
         return Decimal::ZERO;
     }
     (wo.qty_ordered - wo.qty_completed - wo.qty_scrapped).max(Decimal::ZERO)
-}
-
-pub(crate) struct Production<'a>(Vec<(&'a WorkOrderRecord, Decimal, Decimal)>);
-
-impl<'a> Production<'a> {
-    pub fn for_order(orders: &'a [WorkOrderRecord], order_id: &str, today: NaiveDate) -> Self {
-        let mut receipts: Vec<_> = orders
-            .iter()
-            .filter_map(|wo| {
-                let qty = expected_output(wo, Some(order_id), today);
-                (qty > Decimal::ZERO).then_some((wo, qty, qty))
-            })
-            .collect();
-        receipts.sort_by_key(|(wo, _, _)| (wo.due_date, &wo.id));
-        Self(receipts)
-    }
-
-    pub fn for_line(
-        &mut self,
-        plant: &PlantId,
-        part: &PartId,
-        due: Option<NaiveDate>,
-        mut short: Decimal,
-    ) -> (Vec<ExpectedReceipt>, Decimal) {
-        let mut expected = Vec::new();
-        for (wo, remaining_qty, unassigned) in &mut self.0 {
-            if short <= Decimal::ZERO || due.is_some_and(|d| wo.due_date > d) {
-                break;
-            }
-            if &wo.plant_id != plant || &wo.item_id != part || unassigned.is_zero() {
-                continue;
-            }
-            let qty = short.min(*unassigned);
-            *unassigned -= qty;
-            short -= qty;
-            expected.push(ExpectedReceipt {
-                id: wo.id.clone(),
-                due_date: wo.due_date,
-                qty: qty.normalize(),
-                remaining_qty: remaining_qty.normalize(),
-            });
-        }
-        (expected, short.normalize())
-    }
 }
 
 pub(crate) fn awaiting_production_until(blockers: &[SalesOrderBlocker]) -> Option<NaiveDate> {
@@ -100,6 +47,7 @@ pub(super) fn stock_issue(
     line: &SalesOrderLineAvailability,
     due: Option<NaiveDate>,
     other_stock: Decimal,
+    taken: Decimal,
 ) -> StockIssue {
     let short = line.short_by_date;
     let unit = &line.unit;
@@ -133,6 +81,13 @@ pub(super) fn stock_issue(
         detail.push_str(&format!(" and {qty} in production for this line ({refs})"));
     }
     detail.push('.');
+    if taken > Decimal::ZERO {
+        detail.push_str(&format!(
+            " Earlier deliveries need {} of the {} {unit} on hand.",
+            taken.normalize(),
+            line.on_hand
+        ));
+    }
     let (action, route) = if short.is_zero() {
         (
             "Check shipping readiness when the remaining stock is received.".into(),
@@ -164,18 +119,25 @@ pub(super) fn stock_issue(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::orders_service::{
+        SalesOrdersCaller, SalesOrdersError,
+        fulfillment::{cancel_order, ship_order},
+    };
     use crate::workbench::{
-        WorkbenchCaller, evaluate_sales_order_diagnostics, get_sales_orders_readiness_summary,
+        WorkbenchCaller, evaluate_sales_atp, evaluate_sales_order_diagnostics,
+        get_sales_order_diagnostics, get_sales_orders_readiness_summary, split_sales_order_line,
     };
     use bomcad_erp_core::{Actor, Currency, Qty, Unit};
     use bomcad_ledger::{
         InventoryClass, LedgerPolicy, LedgerService, MovementRequest, PartValuationConfig,
         ValuationMethod,
     };
-    use bomcad_master::{CustomerRecord, ItemKind, ItemRecord, MasterStore, SalesOrderRecord};
+    use bomcad_master::{
+        CustomerRecord, ItemKind, ItemRecord, MasterStore, PurchaseOrderRecord, SalesOrderRecord,
+    };
     use bomcad_platform_db::TenantDb;
     use chrono::{Duration, Utc};
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     fn work_order(id: &str, qty: &str, days: i64) -> WorkOrderRecord {
         let today = Utc::now().date_naive();
@@ -188,13 +150,13 @@ mod tests {
     }
 
     #[test]
-    fn counts_only_outstanding_released_units_for_this_order_and_deadline() {
+    fn counts_only_outstanding_released_units() {
         let today = Utc::now().date_naive();
         let mut wo = work_order("WO1", "15", 6);
         wo.qty_completed = Decimal::TWO;
         wo.qty_scrapped = Decimal::ONE;
         wo.sales_order_id = Some("SO1".into());
-        assert!(expected_output(&wo, Some("SO2"), today).is_zero());
+        assert_eq!(expected_output(&wo, today), Decimal::from(12));
         let mut other = work_order("WO2", "20", 3);
         for status in [
             WorkOrderStatus::Planned,
@@ -202,35 +164,21 @@ mod tests {
             WorkOrderStatus::Completed,
         ] {
             other.status = status;
-            assert!(expected_output(&other, Some("SO1"), today).is_zero());
+            assert!(expected_output(&other, today).is_zero());
         }
-        let orders = [
-            wo,
-            work_order("LATE", "20", 16),
-            work_order("PAST", "20", -1),
-        ];
-        let mut plan = Production::for_order(&orders, "SO1", today);
-        let deadline = Some(today + Duration::days(14));
-        let take = |plan: &mut Production<'_>, q| {
-            plan.for_line(&"P100".into(), &"VALVE".into(), deadline, Decimal::from(q))
-        };
-        let (receipts, shortage) = take(&mut plan, 12);
-        assert!(shortage.is_zero());
-        assert_eq!(receipts[0].qty, Decimal::from(12));
-        let (receipts, shortage) = take(&mut plan, 4);
-        assert!(receipts.is_empty());
-        assert_eq!(shortage, Decimal::from(4));
+        assert!(expected_output(&work_order("PAST", "20", -1), today).is_zero());
     }
 
-    #[test]
-    fn scheduled_production_does_not_release_shipment_or_override_a_hold() {
-        let db = TenantDb::open_in_memory().unwrap();
-        let actor = Actor::system_admin("warehouse");
-        let caller = WorkbenchCaller {
-            actor: &actor,
+    fn caller(actor: &Actor) -> WorkbenchCaller<'_> {
+        WorkbenchCaller {
+            actor,
             display_name: "Austin",
             is_agent: false,
-        };
+        }
+    }
+
+    fn valves() -> (TenantDb, SalesOrderRecord, WorkOrderRecord) {
+        let db = TenantDb::open_in_memory().unwrap();
         let today = Utc::now().date_naive();
         let address = json!({"street":"100 Main St","city":"Appleton","state":"WI","postal_code":"54911","country_iso2":"US"});
         let customer: CustomerRecord = serde_json::from_value(json!({
@@ -244,7 +192,7 @@ mod tests {
             "standard_unit_cost_6dp": "100", "default_sell_price": "590"
         }))
         .unwrap();
-        let mut order: SalesOrderRecord = serde_json::from_value(json!({
+        let order: SalesOrderRecord = serde_json::from_value(json!({
             "id": "SO1", "company": "MH01", "plant_id": "P100", "customer_id": "C1",
             "order_date": today, "requested_date": today + Duration::days(14),
             "currency": "USD", "status": "confirmed",
@@ -263,6 +211,13 @@ mod tests {
             Ok(())
         })
         .unwrap();
+        receive(&db, 14, "PO1");
+        (db, order, existing)
+    }
+
+    fn receive(db: &TenantDb, qty: i64, id: &str) {
+        let actor = Actor::system_admin("warehouse");
+        let today = Utc::now().date_naive();
         let mut policy = LedgerPolicy::new(Currency::USD);
         policy.register_part(PartValuationConfig::new(
             "VALVE",
@@ -271,28 +226,32 @@ mod tests {
             InventoryClass::Raw,
             Currency::USD,
         ));
-        let receive = |qty, id: &str| {
-            LedgerService::post_movement(
-                &db,
-                &actor,
-                &policy,
-                MovementRequest::goods_receipt_po(
-                    "MH01",
-                    "P100",
-                    "MAIN",
-                    "VALVE",
-                    Qty::each(qty),
-                    Decimal::ONE,
-                    today,
-                    id,
-                ),
-            )
-            .unwrap();
-        };
+        LedgerService::post_movement(
+            db,
+            &actor,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                "MH01",
+                "P100",
+                "MAIN",
+                "VALVE",
+                Qty::each(qty),
+                Decimal::ONE,
+                today,
+                id,
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn scheduled_production_does_not_release_shipment_or_override_a_hold() {
+        let (db, mut order, existing) = valves();
+        let actor = Actor::system_admin("warehouse");
+        let caller = caller(&actor);
         let check = |order: &SalesOrderRecord| {
             evaluate_sales_order_diagnostics(&db, "MH01", order).unwrap()
         };
-        receive(14, "PO1");
         let diag = check(&order);
         assert_eq!(diag.line_availability[0].short_by_date, Decimal::from(4));
         assert!(diag.blockers[0].title.contains("4 ea short"));
@@ -344,10 +303,229 @@ mod tests {
         assert_eq!(summary["by_order"]["SO1"]["scheduled_count"], 1);
         order.delivery_block = Some("credit_hold".into());
         assert!(check(&order).awaiting_production_until.is_none());
-        receive(16, "PO2");
+        receive(&db, 16, "PO2");
         assert!(!check(&order).can_ship);
         order.delivery_block = None;
         assert!(check(&order).can_ship);
         assert!(check(&order).awaiting_production_until.is_none());
+    }
+
+    fn split(db: &TenantDb, separate: bool, due: i64) -> Value {
+        let actor = Actor::system_admin("sales");
+        split_sales_order_line(
+            db,
+            &caller(&actor),
+            "SO1",
+            serde_json::from_value(json!({
+                "company": "MH01", "line_no": 1, "ship_now_qty": 26,
+                "backorder_requested_date": Utc::now().date_naive() + Duration::days(due),
+                "split_to_new_order": separate
+            }))
+            .unwrap(),
+            Vec::new(),
+        )
+        .unwrap()
+        .payload
+    }
+
+    fn stock(db: &TenantDb, order: &str, qty: i64, days: i64) -> Value {
+        let actor = Actor::system_admin("sales");
+        evaluate_sales_atp(
+            db,
+            &caller(&actor),
+            serde_json::from_value(json!({
+                "company": "MH01", "sales_order_id": order,
+                "part_id": "VALVE", "requested_plant": "P100", "qty_requested": qty,
+                "requested_date": Utc::now().date_naive() + Duration::days(days),
+                "allow_ctp": false
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn ship(db: &TenantDb, order: &str, line: u32, qty: i64) -> Result<(), SalesOrdersError> {
+        let actor = Actor::system_admin("warehouse");
+        ship_order(
+            db,
+            SalesOrdersCaller {
+                actor: &actor,
+                is_agent: false,
+            },
+            order,
+            serde_json::from_value(json!({
+                "company": "MH01", "lines": [{"line_no": line, "quantity_shipped": qty}]
+            }))
+            .unwrap(),
+        )
+        .map(|_| ())
+    }
+
+    #[test]
+    fn separate_backorder_cannot_spend_stock_owed_on_the_original() {
+        let (db, _, existing) = valves();
+        let actor = Actor::system_admin("warehouse");
+        let caller = caller(&actor);
+        let outcome = split(&db, true, 28);
+        assert_eq!(
+            outcome["diagnostics"]["awaiting_production_until"],
+            existing.due_date.to_string()
+        );
+        let notes = outcome["sales_order"]["notes"].to_string();
+        assert!(notes.contains("Kept 26 ea"));
+        assert!(!notes.contains("ship 26 ea now"));
+        let summary =
+            get_sales_orders_readiness_summary(&db, &caller, Some("MH01"), vec![]).unwrap();
+        assert_eq!(summary["ready_to_ship"], 0);
+        assert_eq!(
+            summary["by_order"]["SO1-BO1"]["top_blocker_code"],
+            "STOCK_SHORTAGE"
+        );
+        let child =
+            || get_sales_order_diagnostics(&db, &caller, "SO1-BO1", Some("MH01"), vec![]).unwrap();
+        let diag = child();
+        assert_eq!(diag.line_availability[0].available, Decimal::ZERO);
+        assert_eq!(diag.line_availability[0].short_by_date, Decimal::from(4));
+        assert!(diag.line_availability[0].expected_receipts.is_empty());
+        assert!(diag.customer.this_order_open_value.starts_with("2360"));
+        assert!(diag.customer.other_open_so_backlog.starts_with("15340"));
+        let parent = stock(&db, "SO1", 26, 14);
+        assert_eq!(parent["local_available"], "14");
+        assert_eq!(parent["promised_qty"], "26");
+        let check = stock(&db, "SO1-BO1", 4, 28);
+        assert_eq!(check["local_available"], "0");
+        assert_eq!(check["shortage_qty"], "4");
+        assert_eq!(check["plant_stocks"][0]["earlier_demand"], "14");
+        assert_eq!(check["plant_stocks"][0]["on_hand"], "14");
+        assert!(check["promised_date"].is_null());
+        assert_eq!(stock(&db, "SO1-BO1", 4, 1)["shortage_qty"], "4");
+        assert!(matches!(
+            ship(&db, "SO1-BO1", 1, 4),
+            Err(SalesOrdersError::Unprocessable {
+                code: "SHIPMENT_BLOCKED",
+                ..
+            })
+        ));
+        ship(&db, "SO1", 1, 8).unwrap();
+        assert_eq!(stock(&db, "SO1", 18, 14)["local_available"], "6");
+        assert_eq!(stock(&db, "SO1-BO1", 4, 28)["shortage_qty"], "4");
+        assert!(!child().can_ship);
+        receive(&db, 14, "PO2");
+        assert_eq!(stock(&db, "SO1-BO1", 4, 28)["local_available"], "2");
+        assert!(!child().can_ship);
+        ship(&db, "SO1-BO1", 1, 2).unwrap();
+        assert_eq!(child().line_availability[0].short_by_date, Decimal::TWO);
+    }
+
+    #[test]
+    fn cancellation_releases_stock_to_the_backorder_without_releasing_dedicated_production() {
+        let (db, _, _) = valves();
+        split(&db, true, 28);
+        let actor = Actor::system_admin("sales");
+        cancel_order(
+            &db,
+            SalesOrdersCaller {
+                actor: &actor,
+                is_agent: false,
+            },
+            "SO1",
+            serde_json::from_value(json!({"company":"MH01"})).unwrap(),
+        )
+        .unwrap();
+        let result = stock(&db, "SO1-BO1", 4, 28);
+        assert_eq!(result["local_available"], "14");
+        assert_eq!(result["promised_qty"], "4");
+        assert_eq!(result["plant_stocks"][0]["scheduled_receipt_qty"], "0");
+        ship(&db, "SO1-BO1", 1, 4).unwrap();
+    }
+
+    #[test]
+    fn only_uncommitted_receipts_from_issued_purchase_orders_are_free_for_new_demand() {
+        let (db, order, _) = valves();
+        db.with_writer_tx(|tx| {
+            for (id, status, project) in [("PO2", "issued", None), ("PO3", "draft", None), ("PO4", "issued", Some("PROJECT"))] {
+                let purchase: PurchaseOrderRecord = serde_json::from_value(json!({
+                    "id": id, "company": "MH01", "plant_id": "P100", "vendor_id": "V1",
+                    "order_date": order.order_date, "expected_date": order.order_date + Duration::days(9),
+                    "currency": "USD", "status": status,
+                    "lines": [{"line_no": 1, "item_id": "VALVE", "description": "Valve",
+                        "qty_ordered": "6", "unit": "ea", "unit_cost": "420", "wbs_id": project}]
+                })).unwrap();
+                MasterStore::create(tx, &purchase)?;
+            }
+            Ok(())
+        }).unwrap();
+        let check = stock(&db, "UNBOOKED", 4, 21);
+        assert_eq!(check["scheduled_receipts"].as_array().unwrap().len(), 1);
+        assert_eq!(check["scheduled_receipts"][0]["id"], "PO2-L1");
+        assert_eq!(check["scheduled_receipts"][0]["qty"], "2");
+        assert_eq!(check["shortage_qty"], "2");
+    }
+
+    #[test]
+    fn shared_production_only_covers_the_balance_left_after_earlier_orders() {
+        let (db, original, _) = valves();
+        let mut later = original.clone();
+        later.id = "SO-LATER".into();
+        later.requested_date = Some(original.order_date + Duration::days(21));
+        later.lines[0].qty_ordered = Decimal::from(8);
+        let mut draft = original.clone();
+        draft.id = "DRAFT".into();
+        draft.status = bomcad_master::SalesOrderStatus::Draft;
+        let mut other_plant = original.clone();
+        other_plant.id = "OTHER".into();
+        other_plant.lines[0].configuration_json = Some(json!({"fulfillment_plant_id":"P200"}));
+        db.with_writer_tx(|tx| {
+            MasterStore::create(tx, &work_order("SHARED", "10", 8))?;
+            MasterStore::create(tx, &later)?;
+            MasterStore::create(tx, &draft)?;
+            MasterStore::create(tx, &other_plant)?;
+            Ok(())
+        })
+        .unwrap();
+        let first = evaluate_sales_order_diagnostics(&db, "MH01", &original).unwrap();
+        assert_eq!(first.line_availability[0].available, Decimal::from(14));
+        assert_eq!(
+            first.line_availability[0].expected_receipts[1].qty,
+            Decimal::from(4)
+        );
+        let next = evaluate_sales_order_diagnostics(&db, "MH01", &later).unwrap();
+        let line = &next.line_availability[0];
+        assert_eq!(line.short_by_date, Decimal::TWO);
+        assert_eq!(line.expected_receipts.len(), 1);
+        assert_eq!(line.expected_receipts[0].qty, Decimal::from(6));
+        let check = stock(&db, "SO-LATER", 8, 21);
+        assert_eq!(check["scheduled_receipts"][0]["qty"], "6");
+        assert_eq!(check["shortage_qty"], "2");
+        assert_eq!(stock(&db, "UNBOOKED", 8, 21)["promised_qty"], "0");
+    }
+
+    #[test]
+    fn shipment_of_one_line_respects_its_siblings_even_when_they_are_omitted() {
+        let (db, _, _) = valves();
+        let outcome = split(&db, false, 28);
+        assert_eq!(
+            outcome["diagnostics"]["line_availability"][1]["available"],
+            "0"
+        );
+        let check = stock(&db, "SO1", 30, 28);
+        assert_eq!(check["local_available"], "14");
+        assert_eq!(check["shortage_qty"], "4");
+        assert!(matches!(
+            ship(&db, "SO1", 2, 4),
+            Err(SalesOrdersError::Unprocessable {
+                code: "SHIPMENT_BLOCKED",
+                ..
+            })
+        ));
+        ship(&db, "SO1", 1, 14).unwrap();
+        let (db, _, _) = valves();
+        let outcome = split(&db, false, 7);
+        let lines = &outcome["diagnostics"]["line_availability"];
+        assert_eq!(lines[0]["available"], "10");
+        assert_eq!(lines[1]["available"], "14");
+        assert_eq!(lines[0]["short_by_date"], "4");
+        assert!(ship(&db, "SO1", 1, 11).is_err());
+        ship(&db, "SO1", 2, 4).unwrap();
     }
 }

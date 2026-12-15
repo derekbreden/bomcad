@@ -274,15 +274,37 @@ it("uses scheduled production for the escalation and exports only outstanding sa
   expect(draft).not.toContain("16");
 });
 
-it("counts each incoming valve once across split lines and checks the cumulative demand", async () => {
+it("distinguishes stock for earlier orders from the quantity free for a separate backorder", async () => {
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    expect(body.sales_order_id).toBe("SO1-BO1");
+    return ok({
+      ...body, promised_date: null, local_available: "0", qty_requested: "4", promised_qty: "0",
+      shortage_qty: "4", can_promise_on_time: false, legs: [],
+      plant_stocks: [{ plant: "P100", on_hand: "14", earlier_demand: "14", available: "0", scheduled_receipt_qty: "0" }],
+    });
+  });
+  const noop = () => {};
+  renderLive("midwest", "enterprise_mfg", (
+    <SalesAtpModal open onClose={noop} tenant="midwest" company="MH01" isLiveServerConnected
+      initial={{ salesOrderId: "SO1-BO1", partId: "VALVE", qtyRequested: "4", requestedPlant: "P100", requestedDate: "2027-01-12" }}
+      items={[]} plants={[]} onOpenApprovals={noop} onToast={noop} onError={noop} />
+  ));
+  const result = await screen.findByTestId("atp-verdict-banner");
+  expect(result).toHaveTextContent("Short 4 · 0 of 4 covered");
+  expect(result).toHaveTextContent("14 on hand at P100 · 14 needed for earlier orders · 0 available now");
+});
+
+it.each([1, 2])("counts each incoming valve once when line %i is due first", async (earlier) => {
+  const later = earlier === 1 ? 2 : 1;
   const line = { item_id: "VALVE", description: "Valve", qty_shipped: "0", unit: "ea", unit_price: "590" };
   const order = {
     id: "SO1", customer_id: "C1", plant_id: "P100", currency: "USD",
     status: "confirmed", order_date: "2026-12-13", requested_date: "2026-12-29",
     lines: [
-      { ...line, line_no: 1, qty_ordered: "26" },
-      { ...line, line_no: 2, qty_ordered: "4", requested_date: "2027-01-12" },
-    ],
+      { ...line, line_no: earlier, qty_ordered: "26" },
+      { ...line, line_no: later, qty_ordered: "4", requested_date: "2027-01-12" },
+    ].sort((a, b) => a.line_no - b.line_no),
   };
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
     const path = new URL(String(input), "http://localhost").pathname;
@@ -291,14 +313,14 @@ it("counts each incoming valve once across split lines and checks the cumulative
       order, can_ship: false, error_count: 2, warning_count: 0,
       line_availability: [
         {
-          line_no: 1, qty_open: "26", available: "14", shortfall: "12", status: "partial", short_by_date: "0",
+          line_no: earlier, qty_open: "26", available: "14", shortfall: "12", status: "partial", short_by_date: "0",
           expected_receipts: [{ id: "WO1", qty: "12", remaining_qty: "12", due_date: "2026-12-21" }],
         },
-        { line_no: 2, qty_open: "4", available: "0", shortfall: "4", status: "short" },
+        { line_no: later, qty_open: "4", available: "0", shortfall: "4", status: "short" },
       ],
       blockers: ["STOCK_PARTIAL_SHORTAGE", "STOCK_SHORTAGE"].map((code, i) => ({
         code, severity: "error", department: "Operations", target_id: "VALVE",
-        line_no: i + 1, scheduled_for: i === 0 ? "2026-12-21" : undefined,
+        line_no: i === 0 ? earlier : later, scheduled_for: i === 0 ? "2026-12-21" : undefined,
         title: i === 0 ? "VALVE · Awaiting stock" : "VALVE · 4 ea short by Jan 12",
         detail: i === 0 ? "14 available now and 12 in production for this line (WO1 · 12 due Dec 21)" : "0 available now.",
         suggested_action: "Review",
@@ -318,6 +340,7 @@ it("counts each incoming valve once across split lines and checks the cumulative
   expect(second).not.toHaveTextContent("WO1");
   fireEvent.click(within(second).getByText(/Check other plants/));
   expect(await screen.findByTestId("atp-qty-input")).toHaveValue(30);
+  expect(screen.getByTestId("atp-date-input")).toHaveValue("2027-01-12");
 });
 
 it("distinguishes scheduled supply from stock on hand while retaining the open escalation", async () => {

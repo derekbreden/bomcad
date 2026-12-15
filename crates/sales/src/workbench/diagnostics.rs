@@ -6,11 +6,12 @@ use bomcad_erp_core::{CompanyCode, CustomerId, EventFilter, EventStore, Permissi
 use bomcad_ledger::StockLedger;
 use bomcad_master::{
     CompanyRecord, CustomerRecord, EcoRecord, ItemKind, ItemRecord, MasterStore,
-    SalesOrderLineRecord, SalesOrderRecord, SalesOrderStatus, StoredEntity, WorkOrderRecord, has_master_schema,
+    SalesOrderLineRecord, SalesOrderRecord, SalesOrderStatus, StoredEntity, has_master_schema,
 };
 use bomcad_platform_db::{DocumentRow, TenantDb};
 use chrono::{NaiveDate, Utc};
-use super::production::{ExpectedReceipt, Production, awaiting_production_until, stock_issue};
+use super::production::{ExpectedReceipt, awaiting_production_until, stock_issue};
+use super::supply::{OrderCoverage, Supply};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -34,6 +35,8 @@ pub struct SalesOrderCustomerSummary {
     pub credit_hold: bool,
     pub open_ar_estimate: String,
     pub open_so_backlog: String,
+    pub this_order_open_value: String,
+    pub other_open_so_backlog: String,
     pub order_total: String,
     pub total_exposure: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -57,7 +60,8 @@ pub struct SalesOrderLineAvailability {
     pub qty_shipped: String,
     pub qty_open: String,
     pub on_hand: String,
-    pub available: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub available: Decimal,
     pub shortfall: String,
     #[serde(with = "rust_decimal::serde::str")]
     pub short_by_date: Decimal,
@@ -114,7 +118,7 @@ struct DiagnosticsCompanySnapshot {
     items_by_id: BTreeMap<String, StoredEntity<ItemRecord>>,
     items_by_sku: BTreeMap<String, StoredEntity<ItemRecord>>,
     all_orders: Vec<SalesOrderRecord>,
-    work_orders: Vec<WorkOrderRecord>,
+    coverage: OrderCoverage,
     invoice_docs: Vec<DocumentRow>,
     price_catalog: SalesMasterCatalog,
     pricing_approved_lines: BTreeMap<(String, u32, String), Decimal>,
@@ -122,14 +126,11 @@ struct DiagnosticsCompanySnapshot {
 }
 
 impl DiagnosticsCompanySnapshot {
-    fn load(db: &TenantDb, company: &CompanyCode) -> WorkbenchResult<Self> {
-        Self::load_with_members(db, company, Vec::new())
-    }
-
-    fn load_with_members(
+    fn load(
         db: &TenantDb,
         company: &CompanyCode,
         members: Vec<WorkbenchMember>,
+        preview: Option<&SalesOrderRecord>,
     ) -> WorkbenchResult<Self> {
         let company_contact = db
             .with_reader(|conn| {
@@ -174,6 +175,9 @@ impl DiagnosticsCompanySnapshot {
         }
 
         let all_orders = list_all_master::<SalesOrderRecord>(db, company)?;
+        let work_orders = list_all_master(db, company)?;
+        let coverage = Supply::new(&ledger, &work_orders, Vec::new(), Utc::now().date_naive())
+            .for_orders(&all_orders, preview);
         let invoice_docs = db
             .query_documents(company, Some("invoice"), None)
             .unwrap_or_default();
@@ -241,7 +245,7 @@ impl DiagnosticsCompanySnapshot {
             items_by_id,
             items_by_sku,
             all_orders,
-            work_orders: list_all_master(db, company)?,
+            coverage,
             invoice_docs,
             price_catalog,
             pricing_approved_lines,
@@ -640,6 +644,8 @@ fn evaluate_order_with_snapshot(
         credit_hold: !is_fulfilled && payer_credit_hold,
         open_ar_estimate: open_ar_estimate.to_string(),
         open_so_backlog: open_so_backlog.to_string(),
+        this_order_open_value: this_order_open_value.to_string(),
+        other_open_so_backlog: other_open_so_backlog.to_string(),
         order_total: order_total.to_string(),
         total_exposure: total_exposure.to_string(),
         delivery_block: if is_fulfilled {
@@ -686,7 +692,7 @@ fn evaluate_order_with_snapshot(
                 qty_shipped: line.qty_shipped.to_string(),
                 qty_open: Decimal::ZERO.to_string(),
                 on_hand: plant_summary.total_on_hand.to_string(),
-                available: plant_summary.available.max(Decimal::ZERO).to_string(),
+                available: plant_summary.available.max(Decimal::ZERO),
                 shortfall: Decimal::ZERO.to_string(),
                 short_by_date: Decimal::ZERO,
                 expected_receipts: Vec::new(),
@@ -1164,12 +1170,9 @@ fn evaluate_order_with_snapshot(
                 .find(|pl| pl.is_effective_on(today))
         });
 
-    let mut production = Production::for_order(&snap.work_orders, &order.id, Utc::now().date_naive());
+    let coverage = snap.coverage.get(&order.id);
     let mut seen_eco_holds: BTreeSet<(String, String)> = BTreeSet::new();
     let mut seen_item_blocks: BTreeSet<String> = BTreeSet::new();
-    let mut remaining_available_by_part_plant: BTreeMap<(String, String), Decimal> =
-        BTreeMap::new();
-    let mut allocated_by_part_plant: BTreeMap<(String, String), Decimal> = BTreeMap::new();
     let mut ordered_lines: Vec<&SalesOrderLineRecord> = order.lines.iter().collect();
     ordered_lines.sort_by_key(|l| l.line_no);
 
@@ -1394,31 +1397,17 @@ fn evaluate_order_with_snapshot(
             matches!(s.data.kind, ItemKind::Service | ItemKind::NonInventory)
         });
 
-        let stock_key = (
-            line.item_id.as_str().to_string(),
-            line_plant.as_str().to_string(),
-        );
-        let plant_summary =
-            snap.ledger
-                .summary_filtered(&line.item_id, Some(&line_plant), None);
-        let on_hand = plant_summary.total_on_hand;
-        let plant_total_available = plant_summary.available.max(Decimal::ZERO);
-        let remaining_entry = remaining_available_by_part_plant
-            .entry(stock_key.clone())
-            .or_insert(plant_total_available);
-        let available = *remaining_entry;
-        let shortfall = if exempt_from_stock || qty_open <= Decimal::ZERO {
+        let supply = coverage
+            .and_then(|lines| lines.get(&line.line_no))
+            .cloned()
+            .unwrap_or_default();
+        let on_hand = supply.on_hand;
+        let available = supply.available;
+        let shortfall = if exempt_from_stock {
             Decimal::ZERO
         } else {
             (qty_open - available).max(Decimal::ZERO)
         };
-        if !exempt_from_stock && qty_open > Decimal::ZERO {
-            let consumed = qty_open.min(available);
-            *remaining_entry = (available - consumed).max(Decimal::ZERO);
-            *allocated_by_part_plant
-                .entry(stock_key)
-                .or_insert(Decimal::ZERO) += consumed;
-        }
         let status = if qty_open <= Decimal::ZERO || exempt_from_stock || shortfall <= Decimal::ZERO
         {
             "available"
@@ -1428,9 +1417,9 @@ fn evaluate_order_with_snapshot(
             "short"
         };
 
-        let (expected_receipts, short_by_date) = production.for_line(
-            &line_plant, &line.item_id, line.requested_date.or(order.requested_date), shortfall,
-        );
+        let expected_receipts = supply.expected;
+        let scheduled: Decimal = expected_receipts.iter().map(|receipt| receipt.qty).sum();
+        let short_by_date = (shortfall - scheduled).max(Decimal::ZERO).normalize();
         let availability = SalesOrderLineAvailability {
             expected_receipts,
             short_by_date,
@@ -1444,33 +1433,18 @@ fn evaluate_order_with_snapshot(
             qty_shipped: line.qty_shipped.to_string(),
             qty_open: qty_open.to_string(),
             on_hand: on_hand.to_string(),
-            available: available.to_string(),
+            available,
             shortfall: shortfall.to_string(),
             status: status.to_string(),
             is_configured_mto: line.is_configured_mto,
         };
 
         if !exempt_from_stock && shortfall > Decimal::ZERO {
-            let all_plants_available = snap
-                .ledger
-                .part_summary(&line.item_id)
-                .available
-                .max(Decimal::ZERO);
-            let other_plants_allocated: Decimal = allocated_by_part_plant
-                .iter()
-                .filter(|((part_id, plant_id), _)| {
-                    part_id == line.item_id.as_str() && plant_id != line_plant.as_str()
-                })
-                .map(|(_, qty)| *qty)
-                .sum();
-            let other_plant_avail = (all_plants_available
-                - plant_total_available
-                - other_plants_allocated)
-                .max(Decimal::ZERO);
             let issue = stock_issue(
                 &availability,
                 line.requested_date.or(order.requested_date),
-                other_plant_avail,
+                supply.other_plants,
+                supply.taken,
             );
             push_blocker(
                 &mut blockers,
@@ -1682,7 +1656,7 @@ pub fn evaluate_sales_order_diagnostics(
     order: &SalesOrderRecord,
 ) -> WorkbenchResult<SalesOrderDiagnosticsResult> {
     let co = CompanyCode::new(company);
-    let snap = DiagnosticsCompanySnapshot::load(db, &co)?;
+    let snap = DiagnosticsCompanySnapshot::load(db, &co, Vec::new(), Some(order))?;
     Ok(evaluate_order_with_snapshot(&snap, order))
 }
 
@@ -1695,7 +1669,7 @@ pub fn evaluate_sales_order_diagnostics_with_members(
     members: Vec<WorkbenchMember>,
 ) -> WorkbenchResult<SalesOrderDiagnosticsResult> {
     let co = CompanyCode::new(company);
-    let snap = DiagnosticsCompanySnapshot::load_with_members(db, &co, members)?;
+    let snap = DiagnosticsCompanySnapshot::load(db, &co, members, Some(order))?;
     Ok(evaluate_order_with_snapshot(&snap, order))
 }
 
@@ -1732,7 +1706,7 @@ pub fn get_sales_orders_readiness_summary(
     let company = resolve_company_code(db, caller.actor, company_opt)?;
     check_permission(caller.actor, Permission::ReadAll, &company, None)?;
 
-    let snap = DiagnosticsCompanySnapshot::load_with_members(db, &company, members)?;
+    let snap = DiagnosticsCompanySnapshot::load(db, &company, members, None)?;
     let mut open_orders = 0usize;
     let mut ready_to_ship = 0usize;
     let mut needs_attention = 0usize;

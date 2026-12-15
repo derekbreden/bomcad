@@ -14,6 +14,7 @@ pub mod notes;
 pub mod pricing;
 mod production;
 pub mod rescue;
+mod supply;
 
 use std::path::Path;
 use std::str::FromStr;

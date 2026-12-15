@@ -144,6 +144,9 @@ function SalesAvailability({
   const check = useSalesCheck(tenant, request, bomcadApi.evaluateSalesAtp, allowCtp ? "capacity" : "stock");
   const { result, checking: evaluating } = check;
   const shortage = parseDecimal(result?.shortage_qty);
+  const localStock = result?.plant_stocks?.find((stock) => stock.plant === result.requested_plant);
+  const onHand = asText(localStock?.on_hand, result?.local_available);
+  const earlierDemand = parseDecimal(asText(localStock?.earlier_demand, "0"));
   const coveredBy = result?.legs?.map((leg) => asText(leg.available_date, "")).sort().at(-1);
   const onSchedule = result?.can_promise_on_time && !result.ctp_date;
 
@@ -389,7 +392,9 @@ function SalesAvailability({
                     : `${result.promised_qty} ${result.ctp_date ? "by" : "available by"} ${formatShortDate(result.promised_date)}${result.ctp_date ? " if the extra build is scheduled" : ""}`}
                 </div>
                 <div className="blocker-banner-detail">
-                  Requested {formatShortDate(result.requested_date, true)} · {result.local_available} on hand at {result.requested_plant}
+                  Requested {formatShortDate(result.requested_date, true)} · {onHand} on hand at {result.requested_plant}
+                  {earlierDemand > 0 && ` · ${earlierDemand} needed for earlier orders`}
+                  {parseDecimal(onHand) !== parseDecimal(result.local_available) && ` · ${result.local_available} available now`}
                   {result.ctp_date
                     ? ` · Estimated build completion ${formatShortDate(result.ctp_date)}`
                     : allowCtp && !onSchedule && " · No earlier build date available"}
@@ -560,6 +565,9 @@ function SalesAvailability({
                             </td>
                             <td data-label="Available now" className="align-right mono num" style={{ fontWeight: 650 }}>
                               {asText(ps.available, "0")}
+                              {!isReq && parseDecimal(asText(ps.earlier_demand, "0")) > 0 && (
+                                <div className="cell-muted">{asText(ps.earlier_demand)} needed for earlier orders</div>
+                              )}
                             </td>
                             <td data-label="Incoming" className="align-right mono num">
                               {asText(ps.scheduled_receipt_qty, "0")}

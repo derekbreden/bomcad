@@ -180,12 +180,13 @@ pub fn ship_order(
         notes: Vec::new(),
     });
     let full_diag = evaluate_sales_order_diagnostics(db, company.as_str(), &so_record_for_diag)?;
+    let is_stock_blocker = |b: &SalesOrderBlocker| {
+        matches!(b.code.as_str(), "STOCK_SHORTAGE" | "STOCK_PARTIAL_SHORTAGE")
+    };
     let is_line_scoped_blocker = |b: &SalesOrderBlocker| -> bool {
         matches!(
             b.code.as_str(),
-            "STOCK_SHORTAGE"
-                | "STOCK_PARTIAL_SHORTAGE"
-                | "MATERIAL_STATUS_BLOCKED"
+            "MATERIAL_STATUS_BLOCKED"
                 | "ITEM_INACTIVE"
                 | "ITEM_DISCONTINUED"
                 | "ENGINEERING_ECO_HOLD"
@@ -219,22 +220,26 @@ pub fn ship_order(
         ship_scoped_so
             .lines
             .retain(|line| req_qty_by_line.contains_key(&line.line_no));
-        for line in &mut ship_scoped_so.lines {
-            if let Some(&ship_qty) = req_qty_by_line.get(&line.line_no) {
-                let current_open = (line.qty_ordered - line.qty_shipped).max(Decimal::ZERO);
-                if ship_qty <= current_open {
-                    line.qty_shipped = line.qty_ordered - ship_qty;
-                } else {
-                    line.qty_ordered = line.qty_shipped + ship_qty;
-                }
-            }
-        }
         let ship_diag = evaluate_sales_order_diagnostics(db, company.as_str(), &ship_scoped_so)?;
 
+        // A partial shipment can use its own share now. Omitting an earlier line from
+        // this shipment does not make that line's stock free.
         let mut combined: Vec<SalesOrderBlocker> = full_diag
             .blockers
             .iter()
             .filter(|b| b.severity.eq_ignore_ascii_case("error") && !is_line_scoped_blocker(b))
+            .filter(|b| {
+                if !is_stock_blocker(b) {
+                    return true;
+                }
+                let Some(line_no) = b.line_no else { return true };
+                let Some(qty) = req_qty_by_line.get(&line_no) else { return false };
+                let available = full_diag.line_availability.iter()
+                    .find(|line| line.line_no == line_no)
+                    .map(|line| line.available)
+                    .unwrap_or_default();
+                *qty > available
+            })
             .cloned()
             .collect();
         combined.extend(

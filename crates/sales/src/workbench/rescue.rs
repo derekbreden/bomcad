@@ -201,7 +201,7 @@ pub struct ReconfigureLineOutcome {
     pub events: Vec<Value>,
 }
 
-/// Splits a sales order line into a ship-now quantity and a backorder remainder on a new schedule
+/// Splits a sales order line into a retained quantity and a backorder remainder on a new schedule
 /// line or child backorder order (`{id}-BO{n}`).
 pub fn split_sales_order_line(
     db: &TenantDb,
@@ -361,7 +361,7 @@ pub fn split_sales_order_line(
             .map(|n| format!(" — {n}"))
             .unwrap_or_default();
         let shipped_note = if parent_fully_shipped {
-            "; parent order transitioned to shipped"
+            ". The original order is fully shipped"
         } else {
             ""
         };
@@ -388,7 +388,7 @@ pub fn split_sales_order_line(
             caller,
             "Sales",
             format!(
-                "Split line {} ({}): ship {} {} now, moved {} {} to backorder {}{}{}",
+                "Split line {} ({}). Kept {} {} on this order and moved {} {} to backorder {}{}{}",
                 req.line_no,
                 orig_line.item_id.as_str(),
                 ship_now_qty,
@@ -441,7 +441,7 @@ pub fn split_sales_order_line(
             caller,
             "Sales",
             format!(
-                "Split line {} ({}): ship {} {} now, backordered {} {} on schedule line {}{}",
+                "Split line {} ({}). Kept {} {} on this line and moved {} {} to line {}{}",
                 req.line_no,
                 orig_line.item_id.as_str(),
                 ship_now_qty,

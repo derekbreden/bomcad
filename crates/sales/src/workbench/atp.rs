@@ -9,7 +9,8 @@ use bomcad_erp_core::{BusinessCalendar, PartId, Permission, PlantId, Qty, Unit};
 use bomcad_ledger::StockLedger;
 use bomcad_master::{
     BomRecord, ItemKind, ItemRecord, PlantRecord, PurchaseOrderRecord, PurchaseOrderStatus,
-    RoutingRecord, WorkCenterRecord, WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
+    RoutingRecord, SalesOrderRecord, WorkCenterRecord, WorkOrderRecord,
+    WorkOrderStatus as MasterWorkOrderStatus,
 };
 use bomcad_mrp::{
     ApsConfig, BomEdge, LotSizingRule, MakeOrBuy, MrpPart, PmBreakdownOutage, ScheduledReceipt,
@@ -175,21 +176,16 @@ pub fn evaluate_sales_atp(
         plant_ids.insert(wo.plant_id.clone());
     }
 
-    let mut receipts_by_plant: BTreeMap<PlantId, Vec<ScheduledReceipt>> = BTreeMap::new();
+    let mut receipts = Vec::new();
     let mut all_part_receipts: Vec<Value> = Vec::new();
 
     for po in &pos {
-        if matches!(
-            po.status,
-            PurchaseOrderStatus::Closed
-                | PurchaseOrderStatus::Cancelled
-                | PurchaseOrderStatus::Received
-        ) {
+        if !matches!(po.status, PurchaseOrderStatus::Issued | PurchaseOrderStatus::PartiallyReceived) {
             continue;
         }
         for line in &po.lines {
             let cat = line.item_category.trim().to_ascii_lowercase();
-            if cat == "non_stock" || cat == "service" {
+            if cat == "non_stock" || cat == "service" || line.wbs_id.is_some() {
                 continue;
             }
             let open_qty = (line.qty_ordered - line.qty_received).max(Decimal::ZERO);
@@ -203,54 +199,14 @@ pub fn evaluate_sales_atp(
                 .or(line.required_date)
                 .or(po.expected_date)
                 .unwrap_or(today + Duration::days(7));
-            let receipt_id = format!("{}-L{}", po.id, line.line_no);
-            receipts_by_plant
-                .entry(po.plant_id.clone())
-                .or_default()
-                .push(ScheduledReceipt {
-                    id: receipt_id.clone(),
-                    part_id: line.item_id.clone(),
-                    plant: po.plant_id.clone(),
-                    source: SupplySource::PurchaseOrder,
-                    due_date: due,
-                    qty: open_qty,
-                });
-            if line.item_id == part_id {
-                all_part_receipts.push(json!({
-                    "id": receipt_id,
-                    "source": "purchase_order",
-                    "plant": po.plant_id.as_str(),
-                    "due_date": due,
-                    "qty": open_qty.normalize().to_string(),
-                }));
-            }
-        }
-    }
-
-    for wo in &wos {
-        let open_qty = super::production::expected_output(wo, req.sales_order_id.as_deref(), today);
-        if open_qty <= Decimal::ZERO {
-            continue;
-        }
-        receipts_by_plant
-            .entry(wo.plant_id.clone())
-            .or_default()
-            .push(ScheduledReceipt {
-                id: wo.id.clone(),
-                part_id: wo.item_id.clone(),
-                plant: wo.plant_id.clone(),
-                source: SupplySource::WorkOrder,
-                due_date: wo.due_date,
+            receipts.push(ScheduledReceipt {
+                id: format!("{}-L{}", po.id, line.line_no),
+                part_id: line.item_id.clone(),
+                plant: po.plant_id.clone(),
+                source: SupplySource::PurchaseOrder,
+                due_date: due,
                 qty: open_qty,
             });
-        if wo.item_id == part_id {
-            all_part_receipts.push(json!({
-                "id": wo.id,
-                "source": "work_order",
-                "plant": wo.plant_id.as_str(),
-                "due_date": wo.due_date,
-                "qty": open_qty.normalize().to_string(),
-            }));
         }
     }
 
@@ -271,29 +227,25 @@ pub fn evaluate_sales_atp(
             .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
             .unwrap_or(today + Duration::days(3));
         let recv_plant = PlantId::new(&sto.receiving_plant);
-        let sto_part = PartId::new(&sto.part_id);
-        receipts_by_plant
-            .entry(recv_plant.clone())
-            .or_default()
-            .push(ScheduledReceipt {
-                id: sto.sto_id.clone(),
-                part_id: sto_part.clone(),
-                plant: recv_plant.clone(),
-                source: SupplySource::StockTransferOrder,
-                due_date: due,
-                qty: open_qty,
-            });
-        if sto_part == part_id {
-            all_part_receipts.push(json!({
-                "id": sto.sto_id,
-                "source": "stock_transfer_order",
-                "plant": recv_plant.as_str(),
-                "due_date": due,
-                "qty": open_qty.normalize().to_string(),
-            }));
-        }
+        receipts.push(ScheduledReceipt {
+            id: sto.sto_id.clone(),
+            part_id: PartId::new(&sto.part_id),
+            plant: recv_plant.clone(),
+            source: SupplySource::StockTransferOrder,
+            due_date: due,
+            qty: open_qty,
+        });
+        plant_ids.insert(recv_plant);
     }
 
+    let orders = list_all_master::<SalesOrderRecord>(db, &company)?;
+    let mut supply = super::supply::Supply::new(&ledger, &wos, receipts, today).for_check(
+        &orders,
+        req.sales_order_id.as_deref(),
+        &part_id,
+        &requested_plant,
+        requested_date,
+    );
     let items_by_id: BTreeMap<PartId, &ItemRecord> =
         items.iter().map(|i| (i.id.clone(), i)).collect();
 
@@ -311,8 +263,19 @@ pub fn evaluate_sales_atp(
             .unwrap_or("STD");
         let cal = BusinessCalendar::from_code(cal_code, country, today.year());
 
-        let mut snap = PlantInventorySnapshot::from_ledger(&ledger, pid.clone(), cal.clone());
-        let p_receipts = receipts_by_plant.remove(pid).unwrap_or_default();
+        let stock = supply.remove(pid).unwrap_or_default();
+        let mut snap = PlantInventorySnapshot::new(company.clone(), pid.clone(), cal.clone());
+        snap.unrestricted_available = stock.available;
+        let p_receipts = stock.receipts;
+        for receipt in p_receipts.iter().filter(|r| r.part_id == part_id) {
+            all_part_receipts.push(json!({
+                "id": receipt.id,
+                "source": receipt.source,
+                "plant": receipt.plant.as_str(),
+                "due_date": receipt.due_date,
+                "qty": receipt.qty.normalize().to_string(),
+            }));
+        }
         let part_rcpt_qty: Decimal = p_receipts
             .iter()
             .filter(|r| r.part_id == part_id)
@@ -322,6 +285,8 @@ pub fn evaluate_sales_atp(
         plant_stocks_summary.push(json!({
             "plant": pid.as_str(),
             "available": part_avail.normalize().to_string(),
+            "on_hand": stock.on_hand.normalize().to_string(),
+            "earlier_demand": stock.prior.normalize().to_string(),
             "scheduled_receipt_qty": part_rcpt_qty.normalize().to_string(),
         }));
         snap = snap.with_scheduled_receipts(p_receipts);
