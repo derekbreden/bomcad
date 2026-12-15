@@ -334,7 +334,6 @@ fn render_invoice(
         &inv.invoice_id,
         &subtitle,
         &badges,
-        None,
         Some(&inv.invoice_id),
     )
     .map_err(|e| ErpError::Storage(format!("PDF header error: {e}")))?;

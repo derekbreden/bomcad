@@ -1,9 +1,9 @@
-//! Printable QR Shop-Floor Production Traveler PDF generator (`render_shop_floor_traveler_pdf`).
+//! Printable shop-floor production traveler (`render_shop_floor_traveler_pdf`).
 //!
-//! Renders a high-contrast shop-floor traveler directly from [`bomcad_ops::WorkOrder`] and
-//! [`bomcad_ops::Routing`], complete with scannable Code128 WO barcode, MES QR code pointing to
-//! `<mes_base_url>/mes?wo=<id>`, part dimensions & revision, material kit checklist with lot
-//! & operator sign-off boxes, and routing step execution grid.
+//! Renders a high-contrast traveler from [`bomcad_ops::WorkOrder`] and [`bomcad_ops::Routing`]:
+//! a Code128 barcode of the work order number that the shop-floor scanner reads, part and
+//! revision, material kit checklist with lot and operator sign-off boxes, and the routing step
+//! execution grid.
 
 use std::collections::BTreeMap;
 
@@ -54,9 +54,6 @@ pub struct TravelerContext {
     pub part_dimensions: Option<PartDimensionsMm>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material_spec: Option<String>,
-    /// Base URL for MES shop-floor scanner QR code (e.g. `"http://mes.bomcad.local"` ->
-    /// encodes `"http://mes.bomcad.local/mes?wo=<wo.id>"`).
-    pub mes_base_url: String,
     /// Optional human-readable names for work centers keyed by [`WorkCenterId`].
     #[serde(default)]
     pub work_center_names: BTreeMap<WorkCenterId, String>,
@@ -66,11 +63,10 @@ pub struct TravelerContext {
     pub page_size_a4: bool,
 }
 
-/// Renders a printable QR Shop-Floor Production Traveler PDF for `work_order` and `routing`,
-/// featuring a scannable Code128 WO barcode, MES QR code (`<mes_base_url>/mes?wo=<id>`),
-/// part dimensions & revision, material kit checklist with lot/operator sign-off boxes, and
-/// routing step execution grid (Seq, Work Center, Operation, Setup/Run target mins, Actual
-/// mins box, QA check, Operator sign-off).
+/// Renders the traveler for `work_order` and `routing`: Code128 work order barcode, part and
+/// revision, material kit checklist with lot/operator sign-off boxes, and routing step execution
+/// grid (Seq, Work Center, Operation, Setup/Run target mins, Actual mins box, QA check, Operator
+/// sign-off).
 pub fn render_shop_floor_traveler_pdf(
     work_order: &WorkOrder,
     routing: &Routing,
@@ -84,9 +80,6 @@ pub fn render_shop_floor_traveler_pdf(
             "routing '{}' must have at least one operation",
             routing.id
         )));
-    }
-    if ctx.mes_base_url.trim().is_empty() {
-        return Err(PdfError::InvalidInput("mes_base_url cannot be empty".into()));
     }
 
     let page_size = if ctx.page_size_a4 {
@@ -112,11 +105,6 @@ pub fn render_shop_floor_traveler_pdf(
 
     let mut doc = PdfDocument::new(page_size, meta);
 
-    let mes_url = format!(
-        "{}/mes?wo={}",
-        ctx.mes_base_url.trim_end_matches('/'),
-        work_order.id
-    );
     let (status_label, status_style) = match work_order.status {
         WorkOrderStatus::Released | WorkOrderStatus::Kitted => {
             (format_wo_status(work_order.status), BadgeStyle::Teal)
@@ -152,44 +140,41 @@ pub fn render_shop_floor_traveler_pdf(
         work_order.id.as_str(),
         &subtitle,
         &badges,
-        Some(&mes_url),
         Some(work_order.id.as_str()),
     )?;
 
     // Top Work Order schedule & revision strip.
-    let git_short = work_order
-        .git_commit
-        .as_deref()
-        .map(|s| s.chars().take(10).collect::<String>())
-        .unwrap_or_else(|| "-".into());
-    doc.draw_kv_strip(&[
+    let mut strip = vec![
         ("Part ID", work_order.part_id.0.clone()),
         ("Revision", work_order.revision.0.clone()),
         ("Plant", work_order.plant.0.clone()),
         ("Planned Start", work_order.planned_start.to_string()),
         ("Planned Due", work_order.planned_due.to_string()),
-        ("CAD Commit", git_short),
-    ]);
+    ];
+    if let Some(commit) = work_order
+        .git_commit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        strip.push(("CAD Commit", commit.chars().take(10).collect()));
+    }
+    doc.draw_kv_strip(&strip);
 
-    // Part Specification & MES Scan Cards.
+    // Part specification and routing cards.
     let mut part_card = vec![
         format!("{} (Rev {})", work_order.part_id, work_order.revision),
         ctx.part_description.clone(),
-        format!(
-            "Envelope Dimensions: {}",
-            ctx.part_dimensions
-                .as_ref()
-                .map(PartDimensionsMm::display)
-                .unwrap_or_else(|| "See CAD drawing".into())
-        ),
     ];
+    if let Some(dims) = ctx.part_dimensions.as_ref() {
+        part_card.push(format!("Envelope Dimensions: {}", dims.display()));
+    }
     if let Some(ref mat) = ctx.material_spec {
         part_card.push(format!("Material / Spec: {mat}"));
     }
 
     let time_sum = work_order.time_summary(routing);
     let mut mes_card = vec![
-        format!("MES Scan Endpoint: {mes_url}"),
         format!("Routing ID: {} ({} steps)", routing.id, routing.operations.len()),
         format!(
             "Target Setup: {} min · Target Run: {} min (Total: {} min)",
@@ -214,7 +199,7 @@ pub fn render_shop_floor_traveler_pdf(
     doc.draw_two_column_cards(
         "Part & Dimensional Specification",
         &part_card,
-        "MES Routing & Schedule Summary",
+        "Routing & Schedule",
         &mes_card,
     );
 

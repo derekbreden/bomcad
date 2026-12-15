@@ -598,7 +598,6 @@ fn honest_coc_gate_rejects_missing_physical_measurements_and_strips_uncertified_
             quality_standard: Some("ISO 9001:2015".into()),
             atex_or_cert_ref: None,
         },
-        qr_uri_override: None,
         page_size_a4: false,
     };
 
@@ -731,7 +730,6 @@ fn merge_pdf_bytes_combines_five_doc_shipment_cert_packet() {
             country_of_origin: Some("US".into()),
         }],
         special_instructions: vec![],
-        qr_uri_override: None,
         page_size_a4: false,
     };
     let ps_pdf = render_packing_slip_pdf(&ps).expect("packing slip PDF");
@@ -804,7 +802,6 @@ fn merge_pdf_bytes_combines_five_doc_shipment_cert_packet() {
             quality_standard: None,
             atex_or_cert_ref: None,
         },
-        qr_uri_override: None,
         page_size_a4: false,
     };
     let coc_pdf = render_coc_pdf(&coc).expect("CoC PDF");

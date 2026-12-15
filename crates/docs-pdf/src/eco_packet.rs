@@ -215,7 +215,6 @@ pub fn render_eco_release_packet_pdf_with_signers(
         "{} · Part {} (Rev {} -> Rev {})",
         data.title, data.part_id, data.from_rev, data.to_rev
     );
-    let qr_uri = format!("bomcad://ecm/ecos/{}", data.eco_id);
 
     doc.draw_header_banner(
         "ECO / ECN RELEASE PACKET",
@@ -225,7 +224,6 @@ pub fn render_eco_release_packet_pdf_with_signers(
             (status_upper.as_str(), status_style),
             (prio_badge.as_str(), prio_style),
         ],
-        Some(&qr_uri),
         Some(&data.eco_id),
     )?;
     doc.advance_y(-5.0);

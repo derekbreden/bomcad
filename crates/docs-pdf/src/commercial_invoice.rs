@@ -145,8 +145,6 @@ pub struct CommercialInvoiceData {
     pub origin_declaration: String,
     pub signatory_name: String,
     pub signatory_title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub qr_uri_override: Option<String>,
     #[serde(default = "default_a4")]
     pub page_size_a4: bool,
 }
@@ -212,11 +210,6 @@ pub fn render_commercial_invoice_pdf(data: &CommercialInvoiceData) -> PdfResult<
         "International Customs Invoice · Reason: {} · Currency: {}",
         data.reason_for_export, data.currency
     );
-    let qr_uri = data
-        .qr_uri_override
-        .clone()
-        .unwrap_or_else(|| format!("bomcad://customs-invoice/{}", data.invoice_number));
-
     doc.draw_header_banner(
         "COMMERCIAL INVOICE",
         &data.invoice_number,
@@ -225,7 +218,6 @@ pub fn render_commercial_invoice_pdf(data: &CommercialInvoiceData) -> PdfResult<
             (incoterm_badge.as_str(), BadgeStyle::Teal),
             (route_badge.as_str(), BadgeStyle::Neutral),
         ],
-        Some(&qr_uri),
         Some(&data.invoice_number),
     )?;
 

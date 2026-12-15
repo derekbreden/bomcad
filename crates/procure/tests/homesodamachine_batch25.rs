@@ -3214,7 +3214,6 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
             pending_quote_lines.len(),
             count_needed_ids.len()
         )],
-        qr_uri_override: None,
         page_size_a4: false,
     };
 
@@ -3323,7 +3322,6 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
             mass_g: Some(Decimal::from(14_500)),
         }),
         material_spec: Some("PET-GF15 / PETG / ASA Aero / 316L Stainless".into()),
-        mes_base_url: "https://mes.bomcad.local".into(),
         work_center_names: wc_names,
         safety_and_tooling_notes: vec![
             format!(
@@ -3639,7 +3637,6 @@ fn batch25_synthetic_finite_capacity_and_pdf_pipeline() {
             freight_amount: Decimal::ZERO,
             tax_amount: Decimal::ZERO,
             notes: vec![],
-            qr_uri_override: None,
             page_size_a4: false,
         },
     )
@@ -3684,7 +3681,6 @@ fn batch25_synthetic_finite_capacity_and_pdf_pipeline() {
             part_description: "Synthetic Batch 25 Unit".into(),
             part_dimensions: None,
             material_spec: None,
-            mes_base_url: "https://mes.example.local".into(),
             work_center_names: BTreeMap::new(),
             safety_and_tooling_notes: vec![],
             page_size_a4: false,

@@ -148,7 +148,6 @@ impl ApiSchema for TravelerPdfRequest {
                 ("part_description", String::schema(r), false),
                 ("part_dimensions", JsonValue::schema(r), false),
                 ("material_spec", String::schema(r), false),
-                ("mes_base_url", String::schema(r), false),
                 ("work_center_names", JsonValue::schema(r), false),
                 ("safety_and_tooling_notes", Vec::<String>::schema(r), false),
                 ("page_size_a4", bool::schema(r), false),

@@ -219,7 +219,6 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
             (mode_badge, BadgeStyle::Teal),
             (valid_badge.as_str(), BadgeStyle::Neutral),
         ],
-        None,
         Some(&data.quote_number),
     )?;
 

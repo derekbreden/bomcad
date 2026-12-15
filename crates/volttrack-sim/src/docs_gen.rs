@@ -139,7 +139,6 @@ pub fn generate_and_verify_pdf_docs(
             "Tag pallets with BOMCAD GS1-128 lot labels prior to US-01 receiving dock arrival."
                 .into(),
         ],
-        qr_uri_override: Some(format!("bomcad://po/{}", input.po_us_001.id)),
         page_size_a4: false,
     };
     let po_pdf = render_purchase_order_pdf(input.po_us_001, &po_ctx)
@@ -198,7 +197,6 @@ pub fn generate_and_verify_pdf_docs(
                 .into(),
             format!("GS1 SSCC-18 Handling Unit LPN: {}", input.wms_sscc18),
         ],
-        qr_uri_override: Some("bomcad://shipment/SHP-US-2026-001".into()),
         page_size_a4: false,
     };
     let packing_pdf =
@@ -288,7 +286,6 @@ pub fn generate_and_verify_pdf_docs(
         origin_declaration: "The exporter of the products covered by this document (Customs Authorization DE/BW/2026/0881) declares that, except where otherwise clearly indicated, these products are of German / European Union preferential origin. Zero-rated export supply per Sec. 4 No. 1a UStG.".into(),
         signatory_name: "Klara Weber".into(),
         signatory_title: "Export Compliance & Controlling Director".into(),
-        qr_uri_override: Some("bomcad://commercial-invoice/CI-DE-US-2026-001".into()),
         page_size_a4: true,
     };
     let comm_inv_pdf = render_commercial_invoice_pdf(&comm_inv_data)
@@ -390,7 +387,6 @@ pub fn generate_and_verify_pdf_docs(
             quality_standard: Some("ISO 9001:2015 / ATEX 2014/34/EU".into()),
             atex_or_cert_ref: Some("TUV-ATEX-2026-VT600-01".into()),
         },
-        qr_uri_override: Some("bomcad://coc/COC-VT-MCR-2026-001?sn=VT-MCR-2026-0001".into()),
         page_size_a4: true,
     };
     let coc_pdf = render_coc_pdf(&coc_data).context("render docs/coc-vt-mcr-2026-001.pdf")?;
@@ -425,7 +421,6 @@ pub fn generate_and_verify_pdf_docs(
                 .into(),
         ],
         compress_embedded_xml: true,
-        qr_payload_override: None,
     };
     let hybrid_pdf = render_hybrid_facturx_pdf(
         input.fr_facturx_invoice,
@@ -506,7 +501,6 @@ pub fn generate_and_verify_pdf_docs(
         part_description: "VoltTrack ATEX Zone 1 Motorized Cable Reel 600mm (IEC100 / 8-Pole)".into(),
         part_dimensions: Some(dims),
         material_spec: Some("ASTM A36 Welded Steel Drum / ATEX Ex d IIC T4 Gb Enclosure".into()),
-        mes_base_url: "http://127.0.0.1:8080".into(),
         work_center_names: wc_names,
         safety_and_tooling_notes: vec![
             "Verify live 3D bomcad-fit clearance overlay on MES kiosk STN-US-ASSY-01 before torqueing motor flange."

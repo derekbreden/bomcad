@@ -64,8 +64,6 @@ pub struct CertificateOfConformanceData {
     pub inspections: Vec<InspectionRecord>,
     pub conformance_statement: String,
     pub qa_sign_off: QaSignOff,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub qr_uri_override: Option<String>,
     #[serde(default = "default_a4")]
     pub page_size_a4: bool,
 }
@@ -203,12 +201,6 @@ pub fn render_coc_pdf(data: &CertificateOfConformanceData) -> PdfResult<Vec<u8>>
 
     let mut doc = PdfDocument::new(page_size, meta);
 
-    let qr_uri = data.qr_uri_override.clone().unwrap_or_else(|| {
-        format!(
-            "bomcad://coc/{}?sn={}",
-            data.certificate_id, data.serial_no
-        )
-    });
     let subtitle = format!(
         "Serialized Unit S/N {} · Part {} Rev {} — {}",
         data.serial_no, data.part_id, data.revision, data.part_description
@@ -229,7 +221,6 @@ pub fn render_coc_pdf(data: &CertificateOfConformanceData) -> PdfResult<Vec<u8>>
         &data.certificate_id,
         &subtitle,
         &badges,
-        Some(&qr_uri),
         Some(data.serial_no.as_str()),
     )?;
 

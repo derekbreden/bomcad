@@ -7,8 +7,9 @@ use std::str::FromStr;
 use bomcad_books::{de_decimal_flex, de_opt_decimal_flex};
 use bomcad_docs_pdf::po_doc::normalize_incoterms_2020;
 use bomcad_docs_pdf::{
-    PartyAddress, PoLineExtraMeta, PurchaseOrderDocContext, SalesOrderAckDoc, SalesOrderAckLine,
-    merge_pdf_bytes, render_purchase_order_pdf_with_meta, render_sales_order_ack_pdf,
+    AckStatus, PartyAddress, PoLineExtraMeta, PurchaseOrderDocContext, SalesOrderAckDoc,
+    SalesOrderAckLine, ShipmentHold, merge_pdf_bytes, render_purchase_order_pdf_with_meta,
+    render_sales_order_ack_pdf,
 };
 use bomcad_erp_core::{
     CompanyBranding, CompanyCode, Currency, EventFilter, EventStore, PartId, PlantId, Unit,
@@ -16,12 +17,14 @@ use bomcad_erp_core::{
 };
 use bomcad_master::{
     CompanyRecord, CustomerRecord, ItemRecord, ListQuery, MasterStore, PlantRecord, PoLineRecord,
-    PostalAddress, PurchaseOrderRecord, PurchaseOrderStatus, SalesOrderRecord,
+    PurchaseOrderRecord, PurchaseOrderStatus, SalesOrderRecord,
     SalesOrderStatus as MasterSalesOrderStatus, VendorRecord,
 };
 use bomcad_platform_db::{TenantDb, TenantFileRow};
 use bomcad_procure::{PoLine, PoStatus, PurchaseOrder, SourcingCatalog};
-use bomcad_sales::workbench::diagnostics::evaluate_sales_order_diagnostics;
+use bomcad_sales::workbench::diagnostics::{
+    SalesOrderDiagnosticsResult, evaluate_sales_order_diagnostics,
+};
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -698,7 +701,6 @@ pub fn render_purchase_order(
             freight_amount: req.freight_amount.unwrap_or(landed_total),
             tax_amount: req.tax_amount.unwrap_or(Decimal::ZERO),
             notes,
-            qr_uri_override: None,
             page_size_a4: req.page_size_a4,
         });
         (proc_po, ctx)
@@ -736,7 +738,6 @@ pub fn render_purchase_order(
                     freight_amount: req.freight_amount.unwrap_or(Decimal::ZERO),
                     tax_amount: req.tax_amount.unwrap_or(Decimal::ZERO),
                     notes: req.notes,
-                    qr_uri_override: None,
                     page_size_a4: req.page_size_a4,
                 }
             }
@@ -921,7 +922,6 @@ pub fn render_purchase_order(
             freight_amount: req.freight_amount.unwrap_or(Decimal::ZERO),
             tax_amount: req.tax_amount.unwrap_or(Decimal::ZERO),
             notes,
-            qr_uri_override: None,
             page_size_a4: req.page_size_a4,
         });
         (proc_po, ctx)
@@ -1035,123 +1035,68 @@ pub fn render_purchase_order(
     Ok(pdf_artifact(final_bytes, &file_stem))
 }
 
-fn format_so_credit_status(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let formatted = match trimmed
-        .to_ascii_lowercase()
-        .replace(['-', ' '], "_")
-        .as_str()
-    {
-        "ok" | "approved" | "cleared" | "pass" | "passed" | "good" => "Approved".to_string(),
-        "released" | "credit_released" => "Released".to_string(),
-        "hold" | "credit_hold" | "on_hold" | "on_credit_hold" | "blocked" | "credit_blocked"
-        | "credit_exceeded" | "exceeded" => "Pending Account Review".to_string(),
-        "pending" | "pending_review" | "review" | "credit_review" | "under_review" => {
-            "Pending Review".to_string()
-        }
-        _ => {
-            if trimmed.contains('_') || trimmed == trimmed.to_ascii_lowercase() {
-                trimmed
-                    .split(['_', ' '])
-                    .filter(|w| !w.is_empty())
-                    .map(|w| {
-                        let mut chars = w.chars();
-                        match chars.next() {
-                            Some(first) => {
-                                format!("{}{}", first.to_ascii_uppercase(), chars.as_str())
-                            }
-                            None => String::new(),
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            } else {
-                trimmed.to_string()
-            }
-        }
+/// What on the record keeps this order from shipping, in the terms the customer meets it.
+fn shipment_holds(so: &SalesOrderRecord, diagnostics: &SalesOrderDiagnosticsResult) -> Vec<ShipmentHold> {
+    let has_error = |codes: &[&str]| {
+        diagnostics
+            .blockers
+            .iter()
+            .any(|b| b.severity.eq_ignore_ascii_case("error") && codes.contains(&b.code.as_str()))
     };
-    Some(formatted)
+    let credit_released = so
+        .credit_status
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|s| matches!(s.as_str(), "released" | "credit_released"));
+    let present = |v: Option<&str>| v.is_some_and(|s| !s.trim().is_empty());
+
+    let mut holds = Vec::new();
+    if !credit_released
+        && (diagnostics.customer.credit_hold
+            || has_error(&["CREDIT_BLOCKED", "CUSTOMER_CREDIT_HOLD", "CREDIT_LIMIT_EXCEEDED"]))
+    {
+        holds.push(ShipmentHold::AccountReview);
+    }
+    if present(so.delivery_block.as_deref()) || present(diagnostics.customer.delivery_block.as_deref())
+    {
+        holds.push(ShipmentHold::DeliveryHold);
+    }
+    if has_error(&["MISSING_TAX_EXEMPTION_CERT"]) {
+        holds.push(ShipmentHold::TaxExemptionCertificate);
+    }
+    holds
 }
 
-fn resolve_so_authorized_signer(
+/// The seller's person for this customer's account: the latest CRM owner assignment whose user
+/// resolves to a name.
+fn account_owner_name(
     caller: DocsCaller<'_>,
     db: &TenantDb,
     company: &CompanyCode,
-    so: &SalesOrderRecord,
+    customer_id: &str,
 ) -> Option<String> {
-    if so.status == MasterSalesOrderStatus::Draft {
-        return None;
-    }
-
-    let mut so_events = db
+    let mut events = db
         .query(&EventFilter {
             company: Some(company.clone()),
-            aggregate_id: Some(so.id.clone()),
-            ..Default::default()
-        })
-        .unwrap_or_default();
-    so_events.sort_by(|a, b| a.seq.cmp(&b.seq).then(a.occurred_at.cmp(&b.occurred_at)));
-
-    let mut confirmed_by: Option<String> = None;
-    let mut created_by: Option<String> = None;
-    for ev in &so_events {
-        match ev.event_type.as_str() {
-            "so.confirmed" => {
-                let raw = ev
-                    .payload
-                    .get("confirmed_by")
-                    .or_else(|| ev.payload.get("actor"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(&ev.actor_id);
-                if let Some(name) = resolve_actor_id_label_opt(caller, raw) {
-                    confirmed_by = Some(name);
-                }
-            }
-            "so.created" if created_by.is_none() => {
-                let raw = ev
-                    .payload
-                    .get("created_by")
-                    .or_else(|| ev.payload.get("actor"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(&ev.actor_id);
-                created_by = resolve_actor_id_label_opt(caller, raw);
-            }
-            _ => {}
-        }
-    }
-
-    let mut account_owner: Option<String> = None;
-    if confirmed_by.is_none()
-        && let Ok(mut owner_events) = db.query(&EventFilter {
-            company: Some(company.clone()),
             aggregate_type: Some("crm_customer_owner".to_string()),
-            aggregate_id: Some(so.customer_id.as_str().to_string()),
+            aggregate_id: Some(customer_id.to_string()),
             event_type: Some("crm.customer_owner_assigned".to_string()),
             ..Default::default()
         })
-    {
-        owner_events.sort_by(|a, b| a.seq.cmp(&b.seq).then(a.occurred_at.cmp(&b.occurred_at)));
-        for ev in owner_events {
-            let from_uid = ev
-                .payload
-                .get("owner_user_id")
-                .and_then(Value::as_str)
-                .and_then(|id| resolve_actor_id_label_opt(caller, id));
-            let from_name = ev
-                .payload
-                .get("owner_display_name")
-                .and_then(Value::as_str)
-                .and_then(|n| resolve_actor_id_label_opt(caller, n));
-            if let Some(resolved) = from_uid.or(from_name) {
-                account_owner = Some(resolved);
-            }
-        }
-    }
-
-    confirmed_by.or(account_owner).or(created_by)
+        .ok()?;
+    events.sort_by(|a, b| a.seq.cmp(&b.seq).then(a.occurred_at.cmp(&b.occurred_at)));
+    events.iter().rev().find_map(|ev| {
+        ev.payload
+            .get("owner_user_id")
+            .and_then(Value::as_str)
+            .and_then(|id| resolve_actor_id_label_opt(caller, id))
+            .or_else(|| {
+                ev.payload
+                    .get("owner_display_name")
+                    .and_then(Value::as_str)
+                    .and_then(|n| resolve_actor_id_label_opt(caller, n))
+            })
+    })
 }
 
 fn build_sales_order_ack_doc(
@@ -1194,115 +1139,47 @@ fn build_sales_order_ack_doc(
         })?)
     };
 
-    let customer_opt = load_customer(so.customer_id.as_str())?;
-    let bill_to_partner = so
-        .partners
-        .as_ref()
-        .and_then(|p| p.bill_to_customer_id.as_deref())
-        .map(&load_customer)
-        .transpose()?
-        .flatten();
-    let payer_partner = so
-        .partners
-        .as_ref()
-        .and_then(|p| p.payer_customer_id.as_deref())
-        .map(&load_customer)
-        .transpose()?
-        .flatten();
-    let ship_to_partner = so
-        .partners
-        .as_ref()
-        .and_then(|p| p.ship_to_customer_id.as_deref())
-        .map(&load_customer)
-        .transpose()?
-        .flatten();
+    let partners = so.partners.as_ref();
+    let customer = load_customer(so.customer_id.as_str())?;
+    let partner = |id: Option<&str>| -> DocsResult<Option<CustomerRecord>> {
+        id.map(&load_customer).transpose().map(Option::flatten)
+    };
+    let bill_to_partner = partner(partners.and_then(|p| p.bill_to_customer_id.as_deref()))?;
+    let payer_partner = partner(partners.and_then(|p| p.payer_customer_id.as_deref()))?;
+    let ship_to_partner = partner(partners.and_then(|p| p.ship_to_customer_id.as_deref()))?;
 
-    let customer_name = customer_opt
-        .as_ref()
-        .map(|c| c.name.trim())
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
+    let named = |s: Option<&str>| {
+        s.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let customer_name = named(customer.as_ref().map(|c| c.name.as_str()))
         .unwrap_or_else(|| so.customer_id.as_str().to_string());
-
-    let bill_to_name = so
-        .partners
-        .as_ref()
-        .and_then(|p| p.bill_to_name.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            bill_to_partner
-                .as_ref()
-                .map(|c| c.name.trim())
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-        })
+    let bill_to_name = named(partners.and_then(|p| p.bill_to_name.as_deref()))
+        .or_else(|| named(bill_to_partner.as_ref().map(|c| c.name.as_str())))
         .unwrap_or_else(|| customer_name.clone());
-    let ship_to_name = so
-        .partners
-        .as_ref()
-        .and_then(|p| p.ship_to_name.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            ship_to_partner
-                .as_ref()
-                .map(|c| c.name.trim())
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-        })
+    let ship_to_name = named(partners.and_then(|p| p.ship_to_name.as_deref()))
+        .or_else(|| named(ship_to_partner.as_ref().map(|c| c.name.as_str())))
         .unwrap_or_else(|| customer_name.clone());
 
     let bill_addr = so
         .bill_to
         .as_ref()
-        .or_else(|| {
-            bill_to_partner
-                .as_ref()
-                .and_then(|c| c.billing_address.as_ref())
-        })
-        .or_else(|| {
-            payer_partner
-                .as_ref()
-                .and_then(|c| c.billing_address.as_ref())
-        })
-        .or_else(|| {
-            customer_opt
-                .as_ref()
-                .and_then(|c| c.billing_address.as_ref())
-        });
+        .or_else(|| bill_to_partner.as_ref().and_then(|c| c.billing_address.as_ref()))
+        .or_else(|| payer_partner.as_ref().and_then(|c| c.billing_address.as_ref()))
+        .or_else(|| customer.as_ref().and_then(|c| c.billing_address.as_ref()));
     let ship_addr = so
         .ship_to
         .as_ref()
-        .or_else(|| {
-            ship_to_partner
-                .as_ref()
-                .and_then(|c| c.shipping_address.as_ref())
-        })
-        .or_else(|| {
-            customer_opt
-                .as_ref()
-                .and_then(|c| c.shipping_address.as_ref())
-        });
-
-    let is_postal_populated = |addr: Option<&PostalAddress>| -> bool {
-        addr.is_some_and(|a| {
-            !a.street.trim().is_empty()
-                || !a.city.trim().is_empty()
-                || !a.postal_code.trim().is_empty()
-        })
-    };
-    let has_bill_to = is_postal_populated(bill_addr);
-    let has_ship_to = is_postal_populated(ship_addr);
+        .or_else(|| ship_to_partner.as_ref().and_then(|c| c.shipping_address.as_ref()))
+        .or_else(|| customer.as_ref().and_then(|c| c.shipping_address.as_ref()));
 
     let bill_to = party_from_postal_address(
         bill_to_name,
         None,
         bill_addr,
-        customer_opt.as_ref().and_then(|c| c.email.clone()),
-        customer_opt.as_ref().and_then(|c| c.phone.clone()),
+        customer.as_ref().and_then(|c| c.email.clone()),
+        customer.as_ref().and_then(|c| c.phone.clone()),
         None,
     );
     let ship_to = party_from_postal_address(
@@ -1313,72 +1190,28 @@ fn build_sales_order_ack_doc(
         ship_to_partner
             .as_ref()
             .and_then(|c| c.phone.clone())
-            .or_else(|| customer_opt.as_ref().and_then(|c| c.phone.clone())),
+            .or_else(|| customer.as_ref().and_then(|c| c.phone.clone())),
         None,
     );
 
     let diagnostics = evaluate_sales_order_diagnostics(db, company.as_str(), &so)
         .map_err(|e| DocsError::Validation(e.to_string()))?;
 
-    let credit_released = so
-        .credit_status
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .is_some_and(|s| matches!(s.as_str(), "released" | "credit_released"));
-    let has_credit_blocker = (!credit_released && diagnostics.customer.credit_hold)
-        || diagnostics.blockers.iter().any(|b| {
-            b.severity.eq_ignore_ascii_case("error")
-                && matches!(
-                    b.code.as_str(),
-                    "CREDIT_BLOCKED" | "CUSTOMER_CREDIT_HOLD" | "CREDIT_LIMIT_EXCEEDED"
-                )
-        });
-    let credit_status = if has_credit_blocker {
-        Some("Pending Account Review".to_string())
-    } else {
-        so.credit_status
-            .as_deref()
-            .and_then(format_so_credit_status)
-            .or_else(|| Some("Approved".to_string()))
+    let status = match so.status {
+        MasterSalesOrderStatus::Draft => AckStatus::Draft,
+        MasterSalesOrderStatus::Confirmed | MasterSalesOrderStatus::InProduction => {
+            AckStatus::Confirmed
+        }
+        MasterSalesOrderStatus::PartiallyShipped => AckStatus::PartiallyShipped,
+        MasterSalesOrderStatus::Shipped
+        | MasterSalesOrderStatus::Invoiced
+        | MasterSalesOrderStatus::Closed => AckStatus::Shipped,
+        MasterSalesOrderStatus::Cancelled => AckStatus::Cancelled,
     };
-    let has_credit_hold_status = credit_status.as_deref().is_some_and(|s| {
-        let low = s.trim().to_ascii_lowercase();
-        low.contains("hold")
-            || low.contains("block")
-            || low.contains("pending")
-            || low.contains("review")
-            || low.contains("exceed")
-    });
-    let delivery_block = so
-        .delivery_block
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| diagnostics.customer.delivery_block.clone());
-    let billing_block = so
-        .billing_block
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| diagnostics.customer.billing_block.clone());
-
-    let has_error_blocker = diagnostics.error_count > 0
-        || diagnostics
-            .blockers
-            .iter()
-            .any(|b| b.severity.eq_ignore_ascii_case("error"));
-    let has_holds = has_credit_blocker
-        || has_credit_hold_status
-        || delivery_block.is_some()
-        || billing_block.is_some();
-    let has_missing_address = !has_ship_to || !has_bill_to;
-    let has_any_blocker = has_error_blocker || has_holds || has_missing_address;
-
-    let is_cancelled = so.status == MasterSalesOrderStatus::Cancelled;
-    let is_draft = so.status == MasterSalesOrderStatus::Draft;
-    let suppress_promised_dates = is_cancelled || is_draft || has_any_blocker;
 
     let mut lines = Vec::with_capacity(so.lines.len());
     for line in &so.lines {
-        let item_opt = db
+        let item = db
             .with_reader(|conn| {
                 Ok(MasterStore::get::<ItemRecord>(conn, line.item_id.as_str())?
                     .filter(|s| s.data.company == company)
@@ -1386,49 +1219,32 @@ fn build_sales_order_ack_doc(
             })
             .ok()
             .flatten();
-        let revision =
-            resolve_item_revision_fallback(db, &company, line.item_id.as_str(), item_opt.as_ref());
-        let description = if !line.description.trim().is_empty() {
-            line.description.trim().to_string()
-        } else {
-            item_opt
-                .as_ref()
-                .map(|i| i.name.clone())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| line.item_id.as_str().to_string())
-        };
+        let description = named(Some(&line.description))
+            .or_else(|| named(item.as_ref().map(|i| i.name.as_str())))
+            .unwrap_or_else(|| line.item_id.as_str().to_string());
         lines.push(SalesOrderAckLine {
             line_no: line.line_no,
-            part_id: line
-                .configured_sku
-                .clone()
-                .filter(|s| !s.trim().is_empty())
+            part_id: named(line.configured_sku.as_deref())
                 .unwrap_or_else(|| line.item_id.as_str().to_string()),
-            revision,
+            revision: resolve_item_revision_fallback(
+                db,
+                &company,
+                line.item_id.as_str(),
+                item.as_ref(),
+            ),
             description,
             qty: line.qty_ordered,
+            qty_shipped: line.qty_shipped,
             unit: line.unit.code().to_string(),
             unit_price: line.unit_price,
-            promised_date: if suppress_promised_dates {
-                None
-            } else {
-                line.requested_date.or(so.requested_date)
-            },
+            requested_date: line.requested_date,
         });
     }
 
     let terms_days = if so.payment_terms_days > 0 {
         so.payment_terms_days
     } else {
-        customer_opt
-            .as_ref()
-            .map(|c| c.payment_terms_days)
-            .unwrap_or(30)
-    };
-    let payment_terms = if terms_days == 0 {
-        "Due on Receipt".to_string()
-    } else {
-        format!("Net {terms_days}")
+        customer.as_ref().map(|c| c.payment_terms_days).unwrap_or(0)
     };
 
     let mut branding = company_branding_from_master(db, &company)?;
@@ -1441,14 +1257,13 @@ fn build_sales_order_ack_doc(
         })
         && (!plant.address.street.trim().is_empty() || !plant.address.city.trim().is_empty())
     {
-        let plant_street = match plant.address.street2.as_deref().map(str::trim) {
+        branding.street = match plant.address.street2.as_deref().map(str::trim) {
             Some(s2) if !s2.is_empty() && !plant.address.street.trim().is_empty() => {
                 format!("{}, {s2}", plant.address.street.trim())
             }
             Some(s2) if !s2.is_empty() => s2.to_string(),
             _ => plant.address.street,
         };
-        branding.street = plant_street;
         branding.city = plant.address.city;
         branding.state = plant.address.state;
         branding.postal_code = plant.address.postal_code;
@@ -1459,105 +1274,22 @@ fn build_sales_order_ack_doc(
         }
     }
 
-    let ack_status = if is_cancelled {
-        "cancelled".to_string()
-    } else if has_holds || has_missing_address {
-        "draft_pending_holds_address".to_string()
-    } else if has_error_blocker {
-        "draft_pending_review".to_string()
-    } else if is_draft {
-        "draft_pending_confirmation".to_string()
-    } else {
-        so.status.as_str().to_string()
-    };
-
-    let mut notes: Vec<String> = Vec::new();
-    if !is_cancelled && (is_draft || has_any_blocker) {
-        let mut pending_actions: Vec<&str> = Vec::new();
-        if !has_ship_to || diagnostics.blockers.iter().any(|b| b.code == "MISSING_SHIP_TO") {
-            pending_actions.push("confirm shipping address");
-        }
-        if !has_bill_to || diagnostics.blockers.iter().any(|b| b.code == "MISSING_BILL_TO") {
-            pending_actions.push("confirm billing address");
-        }
-        if has_credit_blocker || has_credit_hold_status {
-            pending_actions.push("complete credit review");
-        }
-        if diagnostics
-            .blockers
-            .iter()
-            .any(|b| b.code == "MISSING_TAX_EXEMPTION_CERT")
-        {
-            pending_actions.push("verify tax exemption certificate");
-        }
-        if delivery_block.is_some() {
-            pending_actions.push("release delivery hold");
-        }
-        if billing_block.is_some() {
-            pending_actions.push("clear billing hold");
-        }
-        let has_other_blocker = diagnostics.blockers.iter().any(|b| {
-            b.severity.eq_ignore_ascii_case("error")
-                && !matches!(
-                    b.code.as_str(),
-                    "MISSING_SHIP_TO"
-                        | "MISSING_BILL_TO"
-                        | "CREDIT_BLOCKED"
-                        | "CUSTOMER_CREDIT_HOLD"
-                        | "CREDIT_LIMIT_EXCEEDED"
-                        | "MISSING_TAX_EXEMPTION_CERT"
-                        | "ORDER_DELIVERY_BLOCK"
-                        | "CUSTOMER_DELIVERY_BLOCK"
-                        | "ORDER_BILLING_BLOCK"
-                        | "CUSTOMER_BILLING_BLOCK"
-                )
-        });
-        if has_other_blocker {
-            pending_actions.push("complete order schedule and technical review");
-        }
-        if pending_actions.is_empty() {
-            pending_actions.push("complete final order confirmation");
-        }
-        notes.push(format!(
-            "Action required before shipment: {}.",
-            pending_actions.join(" / ")
-        ));
-    }
-
-    let authorized_by = if is_cancelled || is_draft || has_any_blocker {
-        None
-    } else {
-        resolve_so_authorized_signer(caller, db, &company, &so)
-    };
-
-    let doc = SalesOrderAckDoc {
+    Ok(SalesOrderAckDoc {
         order_id: so.id.clone(),
         branding,
         order_date: so.order_date,
         customer_po: so.customer_po.clone(),
         requested_ship_date: so.requested_date,
-        promised_ship_date: if suppress_promised_dates {
-            None
-        } else {
-            so.requested_date
-        },
         currency: so.currency,
-        status: ack_status,
-        payment_terms,
+        status,
+        holds: shipment_holds(&so, &diagnostics),
+        payment_terms: (terms_days > 0).then(|| format!("Net {terms_days}")),
         bill_to,
         ship_to,
         lines,
-        tax_amount: Decimal::ZERO,
-        freight_amount: Decimal::ZERO,
-        credit_status,
-        delivery_block,
-        billing_block,
-        notes,
-        authorized_by,
+        contact: account_owner_name(caller, db, &company, so.customer_id.as_str()),
         page_size_a4: false,
-    };
-
-    Ok(doc)
+    })
 }
 
 pub fn render_sales_order_acknowledgement(
@@ -1659,8 +1391,29 @@ mod tests {
         (db, actor)
     }
 
+    fn ack_caller_parts() -> (impl Fn(&str) -> Option<(String, String)>, HydratedPdfQuery) {
+        (
+            |_: &str| -> Option<(String, String)> { None },
+            HydratedPdfQuery {
+                company: Some("US01".to_string()),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn ack_line() -> Value {
+        json!([{
+            "line_no": 1,
+            "item_id": "SVC-CAL-01",
+            "description": "Hydraulic Bench Calibration",
+            "qty_ordered": "2",
+            "unit": Unit::Ea,
+            "unit_price": "250.00"
+        }])
+    }
+
     #[test]
-    fn hold_free_approved_credit_draft_ack_marks_pending_confirmation() {
+    fn a_draft_order_is_acknowledged_as_a_draft_with_the_customers_addresses() {
         let (db, actor) = seed_ack_fixture(json!({
             "id": "SO-DRAFT-CLEAN",
             "company": "US01",
@@ -1670,42 +1423,26 @@ mod tests {
             "requested_date": "2026-06-25",
             "currency": Currency::USD,
             "status": MasterSalesOrderStatus::Draft,
-            "lines": [{
-                "line_no": 1,
-                "item_id": "SVC-CAL-01",
-                "description": "Hydraulic Bench Calibration",
-                "qty_ordered": "2",
-                "unit": Unit::Ea,
-                "unit_price": "250.00"
-            }]
+            "lines": ack_line()
         }));
-        let lookup = |_: &str| -> Option<(String, String)> { None };
+        let (lookup, query) = ack_caller_parts();
         let caller = DocsCaller {
             actor: &actor,
             display_name: "Shari Sales",
             email: "shari@mhc.example",
             resolve_user: &lookup,
         };
-        let query = HydratedPdfQuery {
-            company: Some("US01".to_string()),
-            ..Default::default()
-        };
 
         let doc = build_sales_order_ack_doc(&db, caller, "SO-DRAFT-CLEAN", &query)
             .expect("build ack doc");
-        assert_eq!(doc.status, "draft_pending_confirmation");
-        assert_eq!(doc.credit_status.as_deref(), Some("Approved"));
-        assert!(doc.delivery_block.is_none());
-        assert!(doc.billing_block.is_none());
-        assert!(doc.promised_ship_date.is_none());
-        assert!(doc.authorized_by.is_none());
-        assert!(
-            doc.notes
-                .iter()
-                .any(|n| n.contains("complete final order confirmation")),
-            "{:?}",
-            doc.notes
-        );
+        assert_eq!(doc.status, AckStatus::Draft);
+        assert!(doc.holds.is_empty(), "{:?}", doc.holds);
+        assert_eq!(doc.bill_to.street, "500 Commerce Dr");
+        assert_eq!(doc.ship_to.street, "880 Assembly Way");
+        assert_eq!(doc.requested_ship_date, NaiveDate::from_ymd_opt(2026, 6, 25));
+        assert_eq!(doc.lines[0].requested_date, None);
+        assert_eq!(doc.payment_terms, None, "no terms are on the order or the customer");
+        assert_eq!(doc.contact, None);
 
         let pdf = render_sales_order_acknowledgement(&db, caller, "SO-DRAFT-CLEAN", &query)
             .expect("render ack pdf");
@@ -1713,7 +1450,7 @@ mod tests {
     }
 
     #[test]
-    fn held_or_confirmed_sales_order_ack_preserves_distinct_status() {
+    fn holds_come_from_the_record_and_a_confirmed_order_stays_confirmed() {
         let (db, actor) = seed_ack_fixture(json!({
             "id": "SO-HELD-1",
             "company": "US01",
@@ -1722,62 +1459,44 @@ mod tests {
             "order_date": "2026-06-10",
             "requested_date": "2026-06-25",
             "currency": Currency::USD,
-            "status": MasterSalesOrderStatus::Draft,
+            "status": MasterSalesOrderStatus::Confirmed,
+            "payment_terms_days": 45,
             "delivery_block": "credit_review",
-            "lines": [{
-                "line_no": 1,
-                "item_id": "SVC-CAL-01",
-                "description": "Hydraulic Bench Calibration",
-                "qty_ordered": "2",
-                "unit": Unit::Ea,
-                "unit_price": "250.00"
-            }]
+            "lines": ack_line()
         }));
-        let confirmed: SalesOrderRecord = serde_json::from_value(json!({
-            "id": "SO-CONFIRMED-1",
+        let blocked: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-CREDIT-1",
             "company": "US01",
             "plant_id": "P100",
             "customer_id": "CUST-ACK",
             "order_date": "2026-06-10",
-            "requested_date": "2026-06-25",
             "currency": Currency::USD,
             "status": MasterSalesOrderStatus::Confirmed,
-            "lines": [{
-                "line_no": 1,
-                "item_id": "SVC-CAL-01",
-                "description": "Hydraulic Bench Calibration",
-                "qty_ordered": "2",
-                "unit": Unit::Ea,
-                "unit_price": "250.00"
-            }]
+            "credit_status": "blocked",
+            "lines": ack_line()
         }))
-        .expect("confirmed so");
-        db.with_writer_tx(|tx| MasterStore::create(tx, &confirmed))
-            .expect("seed confirmed");
-
-        let lookup = |_: &str| -> Option<(String, String)> { None };
+        .expect("credit-blocked so");
+        db.with_writer_tx(|tx| MasterStore::create(tx, &blocked))
+            .expect("seed credit-blocked order");
+        let (lookup, query) = ack_caller_parts();
         let caller = DocsCaller {
             actor: &actor,
             display_name: "Shari Sales",
             email: "shari@mhc.example",
             resolve_user: &lookup,
         };
-        let query = HydratedPdfQuery {
-            company: Some("US01".to_string()),
-            ..Default::default()
-        };
 
-        let held_doc = build_sales_order_ack_doc(&db, caller, "SO-HELD-1", &query)
+        let held = build_sales_order_ack_doc(&db, caller, "SO-HELD-1", &query)
             .expect("build held ack doc");
-        assert_eq!(held_doc.status, "draft_pending_holds_address");
+        assert_eq!(held.status, AckStatus::Confirmed);
+        assert_eq!(held.holds, vec![ShipmentHold::DeliveryHold]);
+        assert_eq!(held.payment_terms.as_deref(), Some("Net 45"));
 
-        let conf_doc = build_sales_order_ack_doc(&db, caller, "SO-CONFIRMED-1", &query)
-            .expect("build confirmed ack doc");
-        assert_eq!(conf_doc.status, "confirmed");
-        assert_eq!(
-            conf_doc.promised_ship_date,
-            NaiveDate::from_ymd_opt(2026, 6, 25)
-        );
+        let credit = build_sales_order_ack_doc(&db, caller, "SO-CREDIT-1", &query)
+            .expect("build credit-blocked ack doc");
+        assert_eq!(credit.status, AckStatus::Confirmed);
+        assert!(credit.holds.contains(&ShipmentHold::AccountReview), "{:?}", credit.holds);
+        assert!(!credit.holds.contains(&ShipmentHold::DeliveryHold), "{:?}", credit.holds);
     }
 
     #[test]

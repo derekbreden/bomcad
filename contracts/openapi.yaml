@@ -5117,8 +5117,6 @@ components:
           type: string
         material_spec:
           type: string
-        mes_base_url:
-          type: string
         page_size_a4:
           type: boolean
         part_description:

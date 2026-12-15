@@ -251,7 +251,6 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
             (status_badge, status_style),
             (diff_text.as_str(), diff_badge_style),
         ],
-        None,
         Some(&data.report_id),
     )?;
 

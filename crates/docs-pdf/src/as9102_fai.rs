@@ -297,7 +297,6 @@ pub fn render_as9102_fai_pdf(data: &As9102FaiDoc) -> PdfResult<Vec<u8>> {
             (overall_badge, overall_style),
             (fai_type_badge.as_str(), BadgeStyle::Teal),
         ],
-        None,
         Some(&data.form1.fai_report_number),
     )?;
 

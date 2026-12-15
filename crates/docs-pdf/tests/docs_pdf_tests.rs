@@ -832,7 +832,6 @@ fn generate_and_verify_all_six_industrial_pdfs_and_macos_rasterization() {
         notes: vec![
             "Material certifications (EN 10204 3.1) required with every aluminum billet lot.".into(),
         ],
-        qr_uri_override: None,
         page_size_a4: false,
     };
     let po_pdf = render_purchase_order_pdf(&po, &po_ctx).expect("render PO PDF");
@@ -933,7 +932,6 @@ fn generate_and_verify_all_six_industrial_pdfs_and_macos_rasterization() {
         special_instructions: vec![
             "Keep dry. ShockWatch indicator attached to PLT-01; inspect prior to signing BOL.".into(),
         ],
-        qr_uri_override: None,
         page_size_a4: false,
     };
     let ps_pdf = render_packing_slip_pdf(&packing).expect("render packing slip PDF");
@@ -1020,7 +1018,6 @@ fn generate_and_verify_all_six_industrial_pdfs_and_macos_rasterization() {
             .into(),
         signatory_name: "Elena Vance".into(),
         signatory_title: "Director of Trade Compliance".into(),
-        qr_uri_override: None,
         page_size_a4: true,
     };
     let ci_pdf = render_commercial_invoice_pdf(&comm_inv).expect("render commercial invoice PDF");
@@ -1113,7 +1110,6 @@ fn generate_and_verify_all_six_industrial_pdfs_and_macos_rasterization() {
             quality_standard: Some("ISO 9001:2015 / ATEX".into()),
             atex_or_cert_ref: Some("TUV-26-ATEX-9941X".into()),
         },
-        qr_uri_override: None,
         page_size_a4: true,
     };
     let coc_pdf = render_coc_pdf(&coc).expect("render CoC PDF");
@@ -1151,7 +1147,6 @@ fn generate_and_verify_all_six_industrial_pdfs_and_macos_rasterization() {
             "USt-IdNr: DE298765432 · Amtsgericht Muenchen HRB 294812".into(),
         ],
         compress_embedded_xml: true,
-        qr_payload_override: None,
     };
     let fx_pdf = render_hybrid_facturx_pdf(&tax_inv, &cii_bytes, &fx_opts)
         .expect("render hybrid Factur-X PDF/A-3b");
@@ -1390,7 +1385,6 @@ fn generate_and_verify_all_six_industrial_pdfs_and_macos_rasterization() {
             mass_g: Some(d("5920.0")),
         }),
         material_spec: Some("6061-T6 Housing + Class-H Cu Winding + PA12-CF Retainer".into()),
-        mes_base_url: "http://mes.bomcad.local".into(),
         work_center_names: wc_names,
         safety_and_tooling_notes: vec![
             "ESD wrist strap mandatory at WC-ASM-01. Verify ATEX flamepath gap [0.150, 0.280] mm before closing housing.".into(),
@@ -1409,7 +1403,7 @@ fn generate_and_verify_all_six_industrial_pdfs_and_macos_rasterization() {
     assert!(count_vector_rect_fills(&trav_stats.decompressed_page_streams[0]) > 50);
     assert!(trav_all.contains("SHOP-FLOOR TRAVELER"));
     assert!(trav_all.contains("WO-2026-0042"));
-    assert!(trav_all.contains("http://mes.bomcad.local/mes?wo=WO-2026-0042"));
+    assert!(!trav_all.contains("http"), "a traveler carries no link");
     assert!(trav_all.contains("215.0 x 215.0 x 168.5 mm"));
     assert!(trav_all.contains("plates/retainer-revB.gcode.3mf"));
 
@@ -1564,7 +1558,6 @@ fn multi_page_po_auto_paginates_with_repeated_headers_and_page_x_of_y_footers() 
         freight_amount: Decimal::ZERO,
         tax_amount: Decimal::ZERO,
         notes: vec![],
-        qr_uri_override: None,
         page_size_a4: false,
     };
 
@@ -1612,7 +1605,6 @@ fn hybrid_zugferd_uncompressed_xml_round_trip_and_non_hybrid_error() {
         bank_details: None,
         legal_notes: vec![],
         compress_embedded_xml: false,
-        qr_payload_override: None,
     };
 
     let pdf = render_hybrid_facturx_pdf(&tax_inv, cii_xml.as_bytes(), &opts)
@@ -1639,7 +1631,6 @@ fn hybrid_zugferd_uncompressed_xml_round_trip_and_non_hybrid_error() {
         freight_amount: Decimal::ZERO,
         tax_amount: Decimal::ZERO,
         notes: vec![],
-        qr_uri_override: None,
         page_size_a4: false,
     };
     let plain_pdf = render_purchase_order_pdf(&po, &po_ctx).unwrap();
@@ -1708,7 +1699,6 @@ fn coc_failed_inspection_renders_fail_badge_and_validation_errors_reject_bad_inp
         origin_declaration: "Origin US".into(),
         signatory_name: "A".into(),
         signatory_title: "B".into(),
-        qr_uri_override: None,
         page_size_a4: true,
     };
     assert!(render_commercial_invoice_pdf(&bad_ci).is_err());
@@ -1798,7 +1788,6 @@ fn coc_failed_inspection_renders_fail_badge_and_validation_errors_reject_bad_inp
             quality_standard: None,
             atex_or_cert_ref: None,
         },
-        qr_uri_override: None,
         page_size_a4: false,
     };
     let pdf = render_coc_pdf(&failed_coc).expect("render failed CoC");
@@ -1933,7 +1922,6 @@ fn coc_and_traveler_handle_multibyte_utf8_git_commits_without_panic() {
             quality_standard: None,
             atex_or_cert_ref: None,
         },
-        qr_uri_override: None,
         page_size_a4: true,
     };
     let coc_pdf = render_coc_pdf(&coc).expect("render CoC with multi-byte git_commit");
@@ -1959,7 +1947,6 @@ fn coc_and_traveler_handle_multibyte_utf8_git_commits_without_panic() {
         part_description: "Stator Assembly".into(),
         part_dimensions: None,
         material_spec: None,
-        mes_base_url: "http://mes.bomcad.local".into(),
         work_center_names: BTreeMap::new(),
         safety_and_tooling_notes: vec![],
         page_size_a4: false,
@@ -2074,7 +2061,6 @@ fn pdf_extractor_avoids_endobj_bleeding_and_preserves_accented_filenames() {
         origin_declaration: "US Origin".into(),
         signatory_name: "Alice".into(),
         signatory_title: "Export Mgr".into(),
-        qr_uri_override: None,
         page_size_a4: true,
     };
     let ci_pdf = render_commercial_invoice_pdf(&ci).expect("render commercial invoice");
@@ -2297,7 +2283,6 @@ fn rt5_p2_p1_06_purchase_order_pdf_preserves_subcent_unit_prices_and_reconciles_
         freight_amount: Decimal::ZERO,
         tax_amount: Decimal::ZERO,
         notes: Vec::new(),
-        qr_uri_override: None,
         page_size_a4: false,
     };
 
@@ -2494,7 +2479,6 @@ fn rt2_p3_p1_10_hybrid_and_commercial_invoice_pdfs_preserve_subcent_unit_prices(
         origin_declaration: "EU Origin".into(),
         signatory_name: "Export Mgr".into(),
         signatory_title: "Customs Lead".into(),
-        qr_uri_override: None,
         page_size_a4: true,
     };
     let ci_pdf = render_commercial_invoice_pdf(&ci).expect("render sub-cent commercial invoice PDF");
@@ -2588,7 +2572,6 @@ fn rt2_p3_p1_11_non_ascii_doc_ids_succeed_across_all_six_pdf_generators() {
         origin_declaration: "EU Origin".into(),
         signatory_name: "H. Müller".into(),
         signatory_title: "Export Mgr".into(),
-        qr_uri_override: None,
         page_size_a4: true,
     };
     let ci_pdf = render_commercial_invoice_pdf(&ci).expect("render CI PDF with umlaut ID");
@@ -2612,7 +2595,6 @@ fn rt2_p3_p1_11_non_ascii_doc_ids_succeed_across_all_six_pdf_generators() {
         freight_amount: Decimal::ZERO,
         tax_amount: Decimal::ZERO,
         notes: vec![],
-        qr_uri_override: None,
         page_size_a4: false,
     };
     assert_valid_pdf17_structure(&render_purchase_order_pdf(&po, &po_ctx).expect("PO accented ID"));
@@ -2649,7 +2631,6 @@ fn rt2_p3_p1_11_non_ascii_doc_ids_succeed_across_all_six_pdf_generators() {
             country_of_origin: Some("US".into()),
         }],
         special_instructions: vec![],
-        qr_uri_override: None,
         page_size_a4: false,
     };
     assert_valid_pdf17_structure(&render_packing_slip_pdf(&ps).expect("Packing slip accented ID"));
@@ -2679,7 +2660,6 @@ fn rt2_p3_p1_11_non_ascii_doc_ids_succeed_across_all_six_pdf_generators() {
             quality_standard: None,
             atex_or_cert_ref: None,
         },
-        qr_uri_override: None,
         page_size_a4: false,
     };
     assert_valid_pdf17_structure(&render_coc_pdf(&coc).expect("CoC accented ID"));
@@ -2735,7 +2715,6 @@ fn rt2_p3_p1_11_non_ascii_doc_ids_succeed_across_all_six_pdf_generators() {
         part_description: "Part".into(),
         part_dimensions: None,
         material_spec: None,
-        mes_base_url: "http://mes.bomcad.local".into(),
         work_center_names: BTreeMap::new(),
         safety_and_tooling_notes: vec![],
         page_size_a4: false,
@@ -3077,7 +3056,6 @@ fn rt5_p10_p1_03_traveler_aggregates_multishift_confirmations_and_renders_accura
         part_description: "Home Soda Machine Main Body".into(),
         part_dimensions: None,
         material_spec: None,
-        mes_base_url: "http://mes.bomcad.local".into(),
         work_center_names: BTreeMap::new(),
         safety_and_tooling_notes: vec![],
         page_size_a4: false,

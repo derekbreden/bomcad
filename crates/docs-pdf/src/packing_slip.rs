@@ -66,8 +66,6 @@ pub struct PackingSlipData {
     pub lines: Vec<PackingSlipLine>,
     #[serde(default)]
     pub special_instructions: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub qr_uri_override: Option<String>,
     #[serde(default)]
     pub page_size_a4: bool,
 }
@@ -118,11 +116,6 @@ pub fn render_packing_slip_pdf(data: &PackingSlipData) -> PdfResult<Vec<u8>> {
             data.sales_order_id, data.carrier, data.service_level
         ),
     };
-    let qr_uri = data
-        .qr_uri_override
-        .clone()
-        .unwrap_or_else(|| format!("bomcad://shipment/{}", data.shipment_id));
-
     let pkg_badge = format!("{} HANDLING UNIT(S)", data.handling_units.len().max(1));
     let mut badges: Vec<(&str, BadgeStyle)> = vec![(pkg_badge.as_str(), BadgeStyle::Teal)];
     if let Some(ref inc) = data.incoterms {
@@ -134,7 +127,6 @@ pub fn render_packing_slip_pdf(data: &PackingSlipData) -> PdfResult<Vec<u8>> {
         &data.shipment_id,
         &subtitle,
         &badges,
-        Some(&qr_uri),
         Some(&data.shipment_id),
     )?;
 

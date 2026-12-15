@@ -4,8 +4,8 @@
 //! - [`pdf_writer`]: Pure-Rust multi-page PDF 1.7 writer with Flate-compressed streams,
 //!   exact `xref` byte offsets, embedded SIL OFL 1.1 TrueType Liberation Sans / Mono typography
 //!   with WinAnsi encoding and `/ToUnicode` CMaps, structured auto-paginating tables with
-//!   right-aligned tabular numeric columns, `Page X of Y` footers, real vector QR codes,
-//!   full ISO/IEC 15417 Code128B vector barcodes, PDF/A-3b hybrid XML embedding
+//!   right-aligned tabular numeric columns, `Page X of Y` footers, ISO/IEC 15417 Code128B
+//!   barcodes of document numbers, EPC SEPA payment codes, PDF/A-3b hybrid XML embedding
 //!   (`/AFRelationship /Alternative`, `/OutputIntents`, sRGB ICC, XMP `pdfaid` + `fx` metadata),
 //!   and strict PDF/A-3b container verification ([`verify_pdfa3_facturx_container`],
 //!   [`extract_embedded_xml`]).
@@ -14,12 +14,12 @@
 //! - [`commercial_invoice::render_commercial_invoice_pdf`]: International Customs Commercial Invoice PDF.
 //! - [`coc::render_coc_pdf`]: Honest Serialized Certificate of Conformance with [`coc::validate_coc_doc`].
 //! - [`hybrid_invoice::render_hybrid_facturx_pdf`]: Human-readable A4 invoice + embedded EN 16931 CII XML PDF/A-3b hybrid.
-//! - [`traveler::render_shop_floor_traveler_pdf`]: QR Shop-Floor Production Traveler PDF.
+//! - [`traveler::render_shop_floor_traveler_pdf`]: Shop-floor production traveler PDF.
 //! - [`quote::render_quote_pdf`]: White-label Service Estimate & Mutually Exclusive Qty-Break Matrix Quote PDF.
 //! - [`voucher_check::render_voucher_check_pdf`]: 3-Part US Letter Laser Voucher Check PDF.
 //! - [`bank_recon::render_bank_recon_pdf`]: CPA Bank Reconciliation Report PDF.
 //! - [`as9102_fai::render_as9102_fai_pdf`]: AS9102 First Article Inspection (Forms 1, 2, 3) PDF.
-//! - [`sales_order_ack::render_sales_order_ack_pdf`]: Sales Order Acknowledgement / Confirmation PDF.
+//! - [`sales_order_ack::render_sales_order_ack_pdf`]: Sales Order Acknowledgement PDF.
 //! - [`eco_packet::render_eco_release_packet_pdf`]: Formal ECO / ECN Release Package PDF.
 //! - [`quality_reports::render_ncr_report_pdf`] & [`quality_reports::render_capa_8d_pdf`]:
 //!   NCR / MRB Disposition Report & 8D CAPA Report PDFs.
@@ -33,6 +33,8 @@ pub mod eco_packet;
 pub mod hybrid_invoice;
 pub mod merger;
 pub mod packing_slip;
+#[cfg(test)]
+mod page_text;
 pub mod pdf_writer;
 pub mod po_doc;
 pub mod quality_reports;
@@ -78,8 +80,8 @@ pub use packing_slip::{
 };
 pub use pdf_writer::{
     encode_code128b, extract_embedded_xml, verify_pdfa3_facturx_container, Align, BadgeStyle,
-    CellContent, Color, DocumentMeta, Font, PageSize, PdfA3Attachment, PdfDocument, TableColumn,
-    TableRow, MAX_EMBEDDED_XML_BYTES, TEAL_ACCENT,
+    CellContent, Color, DocumentMeta, Font, PageSize, PdfA3Attachment, PdfDocument,
+    SepaTransferCode, TableColumn, TableRow, MAX_EMBEDDED_XML_BYTES, TEAL_ACCENT,
 };
 pub use po_doc::{
     render_purchase_order_pdf, render_purchase_order_pdf_with_meta, PoLineExtraMeta,
@@ -89,7 +91,9 @@ pub use quality_reports::{
     render_capa_8d_pdf, render_ncr_report_pdf, Capa8dReportPdfDoc, NcrReportPdfDoc,
 };
 pub use quote::{render_quote_pdf, QtyBreakTier, QuoteLineItem, QuotePdfDoc, QuotePricing};
-pub use sales_order_ack::{render_sales_order_ack_pdf, SalesOrderAckDoc, SalesOrderAckLine};
+pub use sales_order_ack::{
+    render_sales_order_ack_pdf, AckStatus, SalesOrderAckDoc, SalesOrderAckLine, ShipmentHold,
+};
 pub use traveler::{render_shop_floor_traveler_pdf, PartDimensionsMm, TravelerContext};
 pub use voucher_check::{
     amount_to_check_words, render_voucher_check_batch_pdf, render_voucher_check_pdf,
@@ -323,7 +327,7 @@ mod w1_1d_tests {
         EcoApprovalSignoff, EcoBomDeltaLine, EcoChecklistEntry, EcoImpactSummary,
         EcoReleasePacketDoc, EcoRoutingDeltaLine, MicrLine, NcrReportPdfDoc, PartyAddress,
         PoLineExtraMeta, PurchaseOrderDocContext, ReconLineItem, SalesOrderAckDoc,
-        SalesOrderAckLine, VoucherCheckDoc, VoucherCheckRenderOptions,
+        SalesOrderAckLine, VoucherCheckDoc, VoucherCheckRenderOptions, AckStatus,
     };
 
     fn d(s: &str) -> Decimal {
@@ -654,7 +658,6 @@ mod w1_1d_tests {
             freight_amount: d("95.00"),
             tax_amount: Decimal::ZERO,
             notes: vec!["Include 3.1 MTR certification.".into()],
-            qr_uri_override: None,
             page_size_a4: false,
         };
         let mut meta = BTreeMap::new();
@@ -679,10 +682,10 @@ mod w1_1d_tests {
             order_date: nd(2026, 4, 2),
             customer_po: Some("CPO-7742".into()),
             requested_ship_date: Some(nd(2026, 4, 24)),
-            promised_ship_date: Some(nd(2026, 4, 22)),
             currency: Currency::USD,
-            status: "confirmed".into(),
-            payment_terms: "Net 30".into(),
+            status: AckStatus::Confirmed,
+            holds: Vec::new(),
+            payment_terms: Some("Net 30".into()),
             bill_to: PartyAddress {
                 name: "Caterpillar Hydraulics Division".into(),
                 attention: None,
@@ -713,17 +716,12 @@ mod w1_1d_tests {
                 revision: Some("C".into()),
                 description: "3000 PSI Proportional Valve Assembly".into(),
                 qty: d("10"),
+                qty_shipped: Decimal::ZERO,
                 unit: "EA".into(),
                 unit_price: d("890.00"),
-                promised_date: Some(nd(2026, 4, 22)),
+                requested_date: Some(nd(2026, 4, 22)),
             }],
-            tax_amount: Decimal::ZERO,
-            freight_amount: d("140.00"),
-            credit_status: Some("Approved".into()),
-            delivery_block: None,
-            billing_block: None,
-            notes: vec!["Test certificates packed inside Crate 1.".into()],
-            authorized_by: Some("Elena Rostova".into()),
+            contact: Some("Elena Rostova".into()),
             page_size_a4: false,
         };
         let so_pdf = render_sales_order_ack_pdf(&so_doc).expect("SO ack PDF");

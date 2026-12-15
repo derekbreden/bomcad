@@ -43,9 +43,6 @@ pub struct PurchaseOrderDocContext {
     pub tax_amount: Decimal,
     #[serde(default)]
     pub notes: Vec<String>,
-    /// Optional QR URI override; defaults to `bomcad://po/<po.id>`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub qr_uri_override: Option<String>,
     #[serde(default = "default_letter")]
     pub page_size_a4: bool,
 }
@@ -56,8 +53,8 @@ fn default_letter() -> bool {
 
 /// Renders a production-ready Purchase Order PDF with industrial teal header, vendor, ship-to
 /// plant, and bill-to blocks, optional ETO WBS tag, itemized line table (including drawing revision
-/// and vendor part number when supplied), currency totals, Incoterms 2020 & payment terms,
-/// scannable Code128 PO barcode, and QR code linking `bomcad://po/<id>`.
+/// and vendor part number when supplied), currency totals, Incoterms 2020 & payment terms, and a
+/// Code128 barcode of the PO number.
 pub fn render_purchase_order_pdf(
     po: &PurchaseOrder,
     ctx: &PurchaseOrderDocContext,
@@ -159,17 +156,11 @@ pub fn render_purchase_order_pdf_with_meta(
             po.company, po.plant, approval_segment
         ),
     };
-    let qr_uri = ctx
-        .qr_uri_override
-        .clone()
-        .unwrap_or_else(|| format!("bomcad://po/{}", po.id));
-
     doc.draw_header_banner(
         "PURCHASE ORDER",
         &po.id,
         &subtitle,
         &badges,
-        Some(&qr_uri),
         Some(&po.id),
     )?;
 
@@ -588,7 +579,6 @@ mod tests {
             freight_amount: Decimal::ZERO,
             tax_amount: Decimal::ZERO,
             notes: vec!["Vendor Confirmed Date: 2026-05-22 (Expedite Requested)".to_string()],
-            qr_uri_override: None,
             page_size_a4: false,
         }
     }

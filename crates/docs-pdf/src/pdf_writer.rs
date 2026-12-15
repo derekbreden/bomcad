@@ -99,6 +99,42 @@ pub enum Align {
     Right,
 }
 
+/// The EPC069-12 code a banking app reads to fill in a SEPA credit transfer: the only kind of
+/// code a document prints besides the barcode of its own number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SepaTransferCode {
+    payload: String,
+}
+
+impl SepaTransferCode {
+    /// `amount` is in `currency_code` (ISO 4217); `reference` is the remittance text the payee
+    /// sees, such as the invoice number.
+    pub fn new(
+        bic: &str,
+        account_holder: &str,
+        iban: &str,
+        currency_code: &str,
+        amount: rust_decimal::Decimal,
+        reference: &str,
+    ) -> Self {
+        Self {
+            payload: format!(
+                "BCD\n002\n1\nSCT\n{}\n{}\n{}\n{}{:.2}\n\n{}\n",
+                bic.trim(),
+                account_holder.trim(),
+                iban.replace(' ', ""),
+                currency_code.trim(),
+                amount.round_dp(2),
+                reference.trim()
+            ),
+        }
+    }
+
+    pub fn payload(&self) -> &str {
+        &self.payload
+    }
+}
+
 /// Visual status badge palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BadgeStyle {
@@ -569,8 +605,8 @@ impl PdfDocument {
         w
     }
 
-    /// Draws a real vector QR code directly as PDF rectangles (`re f`) inside `(x, y_bottom, size_pt, size_pt)`.
-    pub fn draw_qr_code(
+    /// Draws a vector QR code as PDF rectangles (`re f`) inside `(x, y_bottom, size_pt, size_pt)`.
+    fn draw_qr_code(
         &mut self,
         x: f64,
         y_bottom: f64,
@@ -686,59 +722,62 @@ impl PdfDocument {
         Ok(())
     }
 
-    /// Draws the white-label document header banner using [`DocumentMeta::header_eyebrow`]
-    /// (falling back to [`DocumentMeta::author`], never hardcoded `"BOMCAD INDUSTRIAL ERP"`)
-    /// and [`DocumentMeta::show_barcode`] (opt-in).
-    #[allow(clippy::too_many_arguments)]
+    /// Draws the document header: the company's name (from [`DocumentMeta::header_eyebrow`], else
+    /// [`DocumentMeta::author`]), the document type and number, a subtitle, status badges, and,
+    /// when the company prints barcodes ([`DocumentMeta::show_barcode`]), a Code128 barcode of the
+    /// document number.
     pub fn draw_header_banner(
         &mut self,
         doc_type: &str,
         doc_number: &str,
         subtitle: &str,
         badges: &[(&str, BadgeStyle)],
-        qr_payload: Option<&str>,
         barcode_value: Option<&str>,
     ) -> PdfResult<()> {
-        let eyebrow = self
+        self.draw_header(doc_type, doc_number, subtitle, badges, None, barcode_value)
+    }
+
+    /// Draws the document header with a SEPA payment code at its right edge, for an invoice whose
+    /// reader pays it by scanning the code in a banking app.
+    pub fn draw_header_banner_with_payment_code(
+        &mut self,
+        doc_type: &str,
+        doc_number: &str,
+        subtitle: &str,
+        badges: &[(&str, BadgeStyle)],
+        payment_code: &SepaTransferCode,
+        barcode_value: Option<&str>,
+    ) -> PdfResult<()> {
+        self.draw_header(
+            doc_type,
+            doc_number,
+            subtitle,
+            badges,
+            Some(payment_code),
+            barcode_value,
+        )
+    }
+
+    fn draw_header(
+        &mut self,
+        doc_type: &str,
+        doc_number: &str,
+        subtitle: &str,
+        badges: &[(&str, BadgeStyle)],
+        payment_code: Option<&SepaTransferCode>,
+        barcode_value: Option<&str>,
+    ) -> PdfResult<()> {
+        let header_eyebrow = self
             .meta
             .header_eyebrow
             .clone()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
                 let a = self.meta.author.trim();
-                if a.is_empty() {
-                    None
-                } else {
-                    Some(a.to_string())
-                }
+                (!a.is_empty()).then(|| a.to_string())
             });
+        let header_eyebrow = header_eyebrow.as_deref();
         let show_barcode = self.meta.show_barcode;
-        self.draw_header_banner_branded(
-            eyebrow.as_deref(),
-            doc_type,
-            doc_number,
-            subtitle,
-            badges,
-            qr_payload,
-            barcode_value,
-            show_barcode,
-        )
-    }
-
-    /// Draws a white-label document header banner with an explicit optional `header_eyebrow`
-    /// brand label and explicit `show_barcode` opt-in toggle.
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_header_banner_branded(
-        &mut self,
-        header_eyebrow: Option<&str>,
-        doc_type: &str,
-        doc_number: &str,
-        subtitle: &str,
-        badges: &[(&str, BadgeStyle)],
-        qr_payload: Option<&str>,
-        barcode_value: Option<&str>,
-        show_barcode: bool,
-    ) -> PdfResult<()> {
         let top = self.page_height();
         let w = self.page_width();
 
@@ -746,16 +785,16 @@ impl PdfDocument {
         self.draw_rect(0.0, top - 6.0, w, 6.0, Some(TEAL_ACCENT), None);
 
         let header_top = top - 20.0;
-        let qr_size = if qr_payload.is_some() { 58.0 } else { 0.0 };
+        let qr_size = if payment_code.is_some() { 58.0 } else { 0.0 };
         let effective_barcode = if show_barcode { barcode_value } else { None };
         let barcode_w = if effective_barcode.is_some() { 132.0 } else { 0.0 };
 
-        // Right-aligned QR code and opt-in Code128 barcode.
+        // Right-aligned payment code and opt-in Code128 barcode.
         let mut right_edge = self.margin_right();
-        if let Some(qr) = qr_payload {
+        if let Some(code) = payment_code {
             let qr_x = right_edge - qr_size;
             let qr_y = header_top - qr_size - 4.0;
-            self.draw_qr_code(qr_x, qr_y, qr_size, qr)?;
+            self.draw_qr_code(qr_x, qr_y, qr_size, &code.payload)?;
             right_edge = qr_x - 10.0;
         }
         if let Some(bc) = effective_barcode {
@@ -1525,6 +1564,23 @@ impl PdfDocument {
             ly -= line_h;
         }
         self.cursor_y = y_bottom - 10.0;
+    }
+
+    /// Draws a quiet wrapped paragraph across the content width.
+    pub fn draw_paragraph(&mut self, text: &str) {
+        let size = 7.8;
+        let line_h = 10.2;
+        let lines = wrap_text(text.trim(), Font::Helvetica, size, self.content_width());
+        if lines.is_empty() {
+            return;
+        }
+        self.ensure_space(lines.len() as f64 * line_h + 8.0);
+        let mut y = self.cursor_y - size;
+        for l in &lines {
+            self.draw_text(MARGIN_X, y, l, Font::Helvetica, size, SLATE_MUTED);
+            y -= line_h;
+        }
+        self.cursor_y = y - 6.0;
     }
 
     /// Draws a multi-column signature / approval block.

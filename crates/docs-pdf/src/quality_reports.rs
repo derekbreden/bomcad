@@ -172,14 +172,12 @@ pub fn render_ncr_report_pdf_with_quarantine(
         "Part {} Rev {} · Opened {}",
         ncr.part_id, ncr.revision, ncr.opened_at
     );
-    let qr_uri = format!("bomcad://quality/ncrs/{}", ncr.id);
 
     doc.draw_header_banner(
         "NON-CONFORMANCE & MRB REPORT",
         ncr.id.as_str(),
         &subtitle,
         &[(status_lbl, status_style), (sev_lbl, sev_style)],
-        Some(&qr_uri),
         Some(ncr.id.as_str()),
     )?;
 
@@ -474,14 +472,12 @@ pub fn render_capa_8d_pdf(data: &Capa8dReportPdfDoc) -> PdfResult<Vec<u8>> {
             .join(", ")
     };
     let subtitle = format!("Plant {} · Linked NCRs: {}", capa.plant, ncr_list);
-    let qr_uri = format!("bomcad://quality/capas/{}", capa.id);
 
     doc.draw_header_banner(
         "8D CAPA REPORT",
         capa.id.as_str(),
         &subtitle,
         &[(status_lbl, status_style), ver_badge],
-        Some(&qr_uri),
         Some(capa.id.as_str()),
     )?;
 

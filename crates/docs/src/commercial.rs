@@ -475,7 +475,6 @@ fn render_standalone_b2b_invoice_pdf(
         &doc_in.invoice_number,
         &subtitle,
         &badges,
-        None,
         barcode_opt,
     )
     .map_err(|e| DocsError::Validation(format!("invoice PDF header failed: {e}")))?;

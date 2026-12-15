@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::pdf_writer::{
     Align, BadgeStyle, CellContent, DocumentMeta, PageSize, PdfA3Attachment, PdfDocument,
-    TableColumn, TableRow,
+    SepaTransferCode, TableColumn, TableRow,
 };
 use crate::{
     format_amount, format_fixed, format_money, format_qty, format_unit_price, round_tax, PdfError,
@@ -46,9 +46,6 @@ pub struct HybridInvoiceOptions {
     /// Whether to Flate-compress the embedded XML stream (defaults to `true`).
     #[serde(default = "default_true")]
     pub compress_embedded_xml: bool,
-    /// Optional QR payload override; defaults to SEPA/invoice verification URI.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub qr_payload_override: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -63,7 +60,6 @@ impl Default for HybridInvoiceOptions {
             bank_details: None,
             legal_notes: Vec::new(),
             compress_embedded_xml: true,
-            qr_payload_override: None,
         }
     }
 }
@@ -126,26 +122,16 @@ pub fn render_hybrid_facturx_pdf(
     attachment.compress_stream = options.compress_embedded_xml;
     doc.set_pdfa3_attachment(attachment)?;
 
-    // Build QR payload (EPC SEPA payment QR when IBAN is supplied, else BOMCAD invoice link).
-    let qr_payload = options.qr_payload_override.clone().unwrap_or_else(|| {
-        if let Some(ref bank) = options.bank_details {
-            format!(
-                "BCD\n002\n1\nSCT\n{}\n{}\n{}\n{}{:.2}\n\n{}\n",
-                bank.bic,
-                bank.account_holder,
-                bank.iban.replace(' ', ""),
-                invoice.currency,
-                invoice.grand_total.round_dp(invoice.currency.minor_units()),
-                invoice.invoice_id
-            )
-        } else {
-            format!(
-                "bomcad://invoice/{}?total={} {}",
-                invoice.invoice_id,
-                format_amount(invoice.grand_total, invoice.currency),
-                invoice.currency
-            )
-        }
+    // A banking app pays the invoice from this code when the seller's IBAN is on the invoice.
+    let payment_code = options.bank_details.as_ref().map(|bank| {
+        SepaTransferCode::new(
+            &bank.bic,
+            &bank.account_holder,
+            &bank.iban,
+            &invoice.currency.to_string(),
+            invoice.grand_total.round_dp(invoice.currency.minor_units()),
+            &invoice.invoice_id,
+        )
     });
 
     let profile_badge = format!("PDF/A-3b · {}", options.conformance_level);
@@ -167,14 +153,23 @@ pub fn render_hybrid_facturx_pdf(
         invoice.issue_datetime.format("%Y-%m-%d")
     );
 
-    doc.draw_header_banner(
-        doc_title_kind,
-        &invoice.invoice_id,
-        &subtitle,
-        &badges,
-        Some(&qr_payload),
-        Some(&invoice.invoice_id),
-    )?;
+    match payment_code.as_ref() {
+        Some(code) => doc.draw_header_banner_with_payment_code(
+            doc_title_kind,
+            &invoice.invoice_id,
+            &subtitle,
+            &badges,
+            code,
+            Some(&invoice.invoice_id),
+        )?,
+        None => doc.draw_header_banner(
+            doc_title_kind,
+            &invoice.invoice_id,
+            &subtitle,
+            &badges,
+            Some(&invoice.invoice_id),
+        )?,
+    }
 
     // Invoice metadata strip.
     let mut kv = vec![

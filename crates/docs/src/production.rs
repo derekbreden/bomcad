@@ -53,8 +53,6 @@ pub struct TravelerPdfRequest {
     #[serde(default)]
     pub material_spec: Option<String>,
     #[serde(default)]
-    pub mes_base_url: Option<String>,
-    #[serde(default)]
     pub work_center_names: BTreeMap<WorkCenterId, String>,
     #[serde(default)]
     pub safety_and_tooling_notes: Vec<String>,
@@ -302,13 +300,6 @@ pub fn render_traveler(
                     .unwrap_or(item_name),
                 part_dimensions: req.part_dimensions,
                 material_spec: req.material_spec,
-                mes_base_url: req
-                    .mes_base_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| "http://127.0.0.1:3480".to_string()),
                 work_center_names: wc_names,
                 safety_and_tooling_notes: req.safety_and_tooling_notes,
                 page_size_a4: req.page_size_a4,
@@ -969,7 +960,6 @@ fn render_hydrated_work_order_pick_list_pdf(
         revision.as_str(),
         due_date
     );
-    let qr_payload = format!("bomcad://work-orders/{wo_trimmed}/pick-list");
 
     let mut pdf = PdfDocument::new(page_size, meta);
     pdf.draw_header_banner(
@@ -977,7 +967,6 @@ fn render_hydrated_work_order_pick_list_pdf(
         wo_trimmed,
         &subtitle,
         &badges,
-        Some(&qr_payload),
         Some(wo_trimmed),
     )
     .map_err(|e| DocsError::Validation(format!("pick list PDF header failed: {e}")))?;

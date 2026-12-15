@@ -1031,7 +1031,6 @@ fn build_hydrated_coc_doc(
             quality_standard: None,
             atex_or_cert_ref: None,
         },
-        qr_uri_override: None,
         page_size_a4: true,
     })
 }
