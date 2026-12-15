@@ -17,3 +17,14 @@ before you change code, tests or documents here.
 - A new area brings its engine and its routes, and nothing else of its own. Its rules go in an
   engine crate. Its routes go in [the server written fresh](bars/written-fresh/server.md), never
   in the half that server replaces.
+
+## UX
+
+Everything a person meets, from the first page of bomcad.com to their daily work in Bomcad, is held
+to [the UX bar](bars/ux/README.md): chosen for them and placed by hand. Read that page before you
+change anything a person sees, reads, downloads or prints.
+
+- Work a person would not notice is not progress on it.
+- A reader's report shows how far short the product is. It is never the list of what to do.
+- Close a finding where the product allowed it, never with words on the screen.
+- A new area's screens are made of the words, headers, drawers and tables a person already knows.

@@ -8,7 +8,8 @@ attempts stacked together, every new area pays for all of them again.
 
 It looks at the inside: the code, its names, its tests and its documents. A product can pass
 every review of its screens while its inside is several attempts stacked on each other, because
-a review of screens cannot see that. This bar is the one that looks.
+a review of screens cannot see that. This bar is the one that looks. [The UX bar](../ux/README.md)
+looks at the outside.
 
 ## What it asks
 
