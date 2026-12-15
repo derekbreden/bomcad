@@ -64,7 +64,6 @@ import type {
   PlantRecord,
   PostalAddress,
   QuoteLineRecord,
-  QuotePdfDoc,
   SalesOrderBlocker,
   SalesOrderDiagnosticsResponse,
   SalesOrderLineAvailability,
@@ -1914,11 +1913,6 @@ export function SalesCpqView() {
   const [quoteNumber, setQuoteNumber] = useState("QTE-2026-088");
   const [customerId, setCustomerId] = useState("");
   const [customer, setCustomer] = useState("");
-  const [customerStreet, setCustomerStreet] = useState("");
-  const [customerCity, setCustomerCity] = useState("");
-  const [customerState, setCustomerState] = useState("");
-  const [customerPostal, setCustomerPostal] = useState("");
-  const [customerCountry, setCustomerCountry] = useState("");
   const [partId, setPartId] = useState("PRT-MNT-401");
   const [partDescription, setPartDescription] = useState("CNC Machined Housing Bracket");
   const [revision, setRevision] = useState("C");
@@ -4384,11 +4378,12 @@ export function SalesCpqView() {
     }
   };
 
-  const handleSaveStandardQuote = async () => {
-    const cid = stdCustomerId.trim() || (liveCustomers.length === 0 ? "CUST-01" : "");
+  /** Saves the standard quote and answers its id, or null when it could not be saved. */
+  const handleSaveStandardQuote = async (): Promise<string | null> => {
+    const cid = stdCustomerId.trim();
     if (!cid) {
-      pushToast({ tone: "error", title: "Please select a customer before saving the quote." });
-      return;
+      pushToast({ tone: "error", title: "Choose the customer this quote is for." });
+      return null;
     }
     const validLines: QuoteLineRecord[] = stdLines
       .filter((l) => l.description.trim() || l.item_id.trim())
@@ -4409,7 +4404,7 @@ export function SalesCpqView() {
 
     if (validLines.length === 0) {
       pushToast({ tone: "error", title: "Add at least one line item before saving the quote." });
-      return;
+      return null;
     }
 
     if (!isLiveServerConnected) {
@@ -4418,7 +4413,7 @@ export function SalesCpqView() {
         title: `Quote ${stdQuoteNumber} ready in preview`,
         detail: "Connect to your workspace to save quotes and convert to orders.",
       });
-      return;
+      return null;
     }
 
     setSavingStdQuote(true);
@@ -4448,78 +4443,12 @@ export function SalesCpqView() {
         detail: `${countOf(validLines.length, "line")} totaling ${formatMoney(stdQuoteGrandTotal)}.`,
       });
       setQuoteBuilderOpen(false);
+      return savedId;
     } catch (err) {
       reportApiError("Save standard quote", err);
+      return null;
     } finally {
       setSavingStdQuote(false);
-    }
-  };
-
-  const handleDownloadStandardQuotePdf = async () => {
-    const custObj = customerMap.get(stdCustomerId);
-    const addr = custObj?.billing_address ?? custObj?.shipping_address;
-    const today = todayIsoDate();
-    const linesDto = stdLines
-      .filter((l) => l.description.trim() || l.item_id.trim())
-      .map((l, idx) => ({
-        line_no: (idx + 1) * 10,
-        item_code: l.item_id.trim() || undefined,
-        description: l.description.trim() || l.item_id.trim() || `Item ${idx + 1}`,
-        quantity: String(Math.max(1, parseDecimal(l.qty))),
-        unit: normalizeOrderUnit(l.unit).toUpperCase(),
-        unit_price: parseDecimal(l.unit_price).toFixed(2),
-        taxable: true,
-      }));
-    if (linesDto.length === 0) {
-      pushToast({ tone: "error", title: "Add at least one line item to export a Quote PDF." });
-      return;
-    }
-
-    const hasCustomerAddr = Boolean(addr?.street?.trim() || addr?.city?.trim());
-    if (!hasCustomerAddr) {
-      pushToast({
-        tone: "warn",
-        title: "Customer address missing on file",
-        detail: "Quote PDF will omit blank address fields — update the customer profile to include a mailing address.",
-      });
-    }
-
-    const payload: QuotePdfDoc = {
-      quote_number: stdQuoteNumber.trim() || "QTE-2026-201",
-      quote_date: today,
-      valid_until: stdValidUntil || addDaysIso(today, 30),
-      currency: "USD",
-      customer: {
-        name: custObj?.name || stdCustomerName.trim() || stdCustomerId || "Customer",
-        street: addr?.street?.trim() || "",
-        city: addr?.city?.trim() || "",
-        state: addr?.state?.trim() || "",
-        postal_code: addr?.postal_code?.trim() || "",
-        country_iso2: addr?.country_iso2?.trim() || "",
-      },
-      project_title: stdTitle.trim() || "Customer Quote",
-      payment_terms: custObj?.payment_terms_days ? `Net ${custObj.payment_terms_days}` : "Net 30",
-      pricing: {
-        mode: "line_items",
-        lines: linesDto,
-      },
-      scope_notes: stdNotes.trim() ? [stdNotes.trim()] : undefined,
-    };
-
-    try {
-      const res = await bomcadApi.downloadQuotePdf(activeTenant, payload);
-      triggerBlobDownload(res.blob, res.filename);
-      pushToast({ tone: "ok", title: `Downloaded Quote PDF (${res.filename})` });
-    } catch (err) {
-      if (isLiveServerConnected) {
-        reportApiError("Download quote PDF", err);
-      } else {
-        pushToast({
-          tone: "info",
-          title: "Quote PDF ready",
-          detail: "Connect to your workspace to download PDF documents.",
-        });
-      }
     }
   };
 
@@ -4629,14 +4558,20 @@ export function SalesCpqView() {
     }
   };
 
-  const handleSaveCncQuote = async () => {
+  /** Saves the quantity-break quote and answers its id, or null when it could not be saved. */
+  const handleSaveCncQuote = async (): Promise<string | null> => {
+    const cid = customerId.trim() || customer.trim();
+    if (!cid) {
+      pushToast({ tone: "error", title: "Choose the customer this quote is for." });
+      return null;
+    }
     if (!isLiveServerConnected) {
       pushToast({
         tone: "info",
         title: `Quote ${quoteNumber} staged in preview`,
         detail: "Connect to your workspace to save quotes and award to Sales Orders.",
       });
-      return;
+      return null;
     }
     setSavingQuote(true);
     try {
@@ -4644,7 +4579,7 @@ export function SalesCpqView() {
       const res = await bomcadApi.createSalesQuote(activeTenant, {
         id: quoteNumber.trim() || undefined,
         company: activeCompany,
-        customer_id: customerId.trim() || customer.trim() || "CUST-01",
+        customer_id: cid,
         title: `${partId} Rev ${revision} — ${partDescription}`,
         quote_date: today,
         valid_until: addDaysIso(today, 30),
@@ -4667,82 +4602,32 @@ export function SalesCpqView() {
       pushToast({
         tone: "ok",
         title: `Saved Quote ${savedId}`,
-        detail: `${tiers.length} mutually exclusive quantity breaks saved.`,
+        detail: `${countOf(tiers.length, "quantity break")} saved.`,
       });
+      setQuoteBuilderOpen(false);
+      return savedId;
     } catch (err) {
       reportApiError("Save quote", err);
+      return null;
     } finally {
       setSavingQuote(false);
     }
   };
 
-  const handleDownloadCncQuotePdf = async () => {
-    const today = todayIsoDate();
-    const custObj = customerId.trim() ? customerMap.get(customerId.trim()) : undefined;
-    const addr = custObj?.billing_address ?? custObj?.shipping_address;
-    const resolvedStreet = customerStreet.trim() || addr?.street?.trim() || "";
-    const resolvedCity = customerCity.trim() || addr?.city?.trim() || "";
-    const resolvedState = customerState.trim() || addr?.state?.trim() || "";
-    const resolvedPostal = customerPostal.trim() || addr?.postal_code?.trim() || "";
-    const resolvedCountry = customerCountry.trim().toUpperCase() || addr?.country_iso2?.trim() || "";
-
-    if (!resolvedStreet && !resolvedCity) {
-      pushToast({
-        tone: "warn",
-        title: "Customer address missing",
-        detail: "Quote PDF will omit blank address fields — enter a customer address or select a customer with an address on file.",
-      });
-    }
-
-    const payload: QuotePdfDoc = {
-      quote_number: quoteNumber.trim() || "QTE-2026-088",
-      quote_date: today,
-      valid_until: addDaysIso(today, 30),
-      currency: "USD",
-      customer: {
-        name: customer.trim() || custObj?.name || "Customer",
-        street: resolvedStreet,
-        city: resolvedCity,
-        state: resolvedState,
-        postal_code: resolvedPostal,
-        country_iso2: resolvedCountry,
-      },
-      project_title: `${partId} Rev ${revision} — CNC Quantity-Break Quote`,
-      payment_terms: "Net 30",
-      pricing: {
-        mode: "qty_break_matrix",
-        part_number: partId.trim() || "PART-001",
-        part_description: partDescription.trim() || partId.trim() || "Machined Part",
-        revision: revision.trim() || "A",
-        material_spec: materialSpec.trim() || undefined,
-        finish_spec: finishSpec.trim() || undefined,
-        tiers: tiers.map((t) => ({
-          quantity: String(t.qty),
-          unit_price: t.unitPrice.toFixed(2),
-          setup_nre_fee: t.nreChargeTotal.toFixed(2),
-          lead_time: `${t.leadDays} business days`,
-        })),
-      },
-      scope_notes: [
-        "Mutually exclusive quantity options — pricing is valid for selecting a single tier.",
-      ],
-    };
-
+  /** A quote prints from its saved record: the customer's terms, address and options as recorded. */
+  const downloadSavedQuotePdf = async (quoteId: string) => {
     try {
-      const res = await bomcadApi.downloadQuotePdf(activeTenant, payload);
-      triggerBlobDownload(res.blob, res.filename);
-      pushToast({ tone: "ok", title: `Downloaded Quote PDF (${res.filename})` });
+      const pdf = await bomcadApi.downloadSalesQuotePdf(activeTenant, quoteId, { company: activeCompany });
+      triggerBlobDownload(pdf.blob, pdf.filename);
+      pushToast({ tone: "ok", title: `Downloaded ${pdf.filename}` });
     } catch (err) {
-      if (isLiveServerConnected) {
-        reportApiError("Quote PDF export", err);
-      } else {
-        pushToast({
-          tone: "info",
-          title: "CNC Quantity-Break Quote PDF ready",
-          detail: "Connect to your workspace to download PDF documents.",
-        });
-      }
+      reportApiError(`Download quote ${quoteId} PDF`, err);
     }
+  };
+
+  const handleSaveAndDownloadQuote = async () => {
+    const savedId = quoteMode === "cnc" ? await handleSaveCncQuote() : await handleSaveStandardQuote();
+    if (savedId) await downloadSavedQuotePdf(savedId);
   };
 
   // Unified Quotes & Books Estimates list
@@ -8942,17 +8827,18 @@ export function SalesCpqView() {
                     <span>{evaluatingMatrix ? "Evaluating…" : "Evaluate Matrix"}</span>
                   </button>
                 )}
-                <button
-                  type="button"
-                  className="btn"
-                  data-testid={quoteMode === "cnc" ? "download-quote-pdf-btn" : "download-standard-quote-pdf-btn"}
-                  onClick={() =>
-                    void (quoteMode === "cnc" ? handleDownloadCncQuotePdf() : handleDownloadStandardQuotePdf())
-                  }
-                >
-                  <Download size={13} />
-                  <span>Quote PDF</span>
-                </button>
+                {caps.can_write_sales && (quoteMode === "standard" || isLiveServerConnected) && (
+                  <button
+                    type="button"
+                    className="btn"
+                    data-testid="save-download-quote-pdf-btn"
+                    disabled={quoteMode === "cnc" ? savingQuote : savingStdQuote}
+                    onClick={() => void handleSaveAndDownloadQuote()}
+                  >
+                    <Download size={13} />
+                    <span>Save and download PDF</span>
+                  </button>
+                )}
                 {caps.can_write_sales && (quoteMode === "standard" || isLiveServerConnected) && (
                   <button
                     type="button"
@@ -9478,17 +9364,7 @@ export function SalesCpqView() {
                         const match = liveCustomers.find(
                           (c) => c.data.name === val || c.id === val,
                         );
-                        if (match) {
-                          setCustomerId(match.id);
-                          const addr = match.data.billing_address ?? match.data.shipping_address;
-                          if (addr) {
-                            if (addr.street) setCustomerStreet(addr.street);
-                            if (addr.city) setCustomerCity(addr.city);
-                            if (addr.state) setCustomerState(addr.state);
-                            if (addr.postal_code) setCustomerPostal(addr.postal_code);
-                            if (addr.country_iso2) setCustomerCountry(addr.country_iso2);
-                          }
-                        }
+                        if (match) setCustomerId(match.id);
                       }}
                     />
                     <datalist id="cpq-customer-list">
@@ -9657,42 +9533,6 @@ export function SalesCpqView() {
                         onChange={(e) => setFinishSpec(e.target.value)}
                         placeholder="Type III Anodize"
                         aria-label="Finish specification"
-                      />
-                    </div>
-                  </div>
-                  <div className="field">
-                    <label htmlFor="cpq-address">Customer Address</label>
-                    <div style={{ display: "flex", gap: 6 }}>
-                      <input
-                        id="cpq-address"
-                        className="input"
-                        value={customerStreet}
-                        onChange={(e) => setCustomerStreet(e.target.value)}
-                        placeholder="Street"
-                      />
-                      <input
-                        className="input"
-                        style={{ width: 96 }}
-                        value={customerCity}
-                        onChange={(e) => setCustomerCity(e.target.value)}
-                        placeholder="City"
-                        aria-label="Customer city"
-                      />
-                      <input
-                        className="input mono"
-                        style={{ width: 54 }}
-                        value={customerState}
-                        onChange={(e) => setCustomerState(e.target.value)}
-                        placeholder="ST"
-                        aria-label="Customer state"
-                      />
-                      <input
-                        className="input mono"
-                        style={{ width: 76 }}
-                        value={customerPostal}
-                        onChange={(e) => setCustomerPostal(e.target.value)}
-                        placeholder="ZIP"
-                        aria-label="Customer postal code"
                       />
                     </div>
                   </div>
@@ -9974,70 +9814,11 @@ export function SalesCpqView() {
                                     }
                                   : undefined
                               }
-                              secondary={{
-                                label: "PDF",
-                                onClick: () => {
-                                  void (async () => {
-                                    try {
-                                      const isMaster = (quotesQuery.data?.quotes ?? []).some(
-                                        (mq) => String(mq.id ?? "") === q.id,
-                                      );
-                                      if (isMaster) {
-                                        const pdf = await bomcadApi.downloadSalesQuotePdf(
-                                          activeTenant,
-                                          q.id,
-                                          { company: activeCompany },
-                                        );
-                                        triggerBlobDownload(pdf.blob, pdf.filename);
-                                        pushToast({ tone: "ok", title: `Downloaded ${pdf.filename}` });
-                                      } else {
-                                        const custObj = customerMap.get(q.customerId);
-                                        const addr =
-                                          custObj?.billing_address ?? custObj?.shipping_address;
-                                        if (!addr?.street?.trim() && !addr?.city?.trim()) {
-                                          pushToast({
-                                            tone: "warn",
-                                            title: "Customer address missing on file",
-                                            detail:
-                                              "Quote PDF will omit blank address fields — update the customer profile to include a mailing address.",
-                                          });
-                                        }
-                                        const pdf = await bomcadApi.downloadQuotePdf(activeTenant, {
-                                          quote_number: q.id,
-                                          quote_date: q.date || todayIsoDate(),
-                                          valid_until: q.validUntil || addDaysIso(todayIsoDate(), 30),
-                                          currency: "USD",
-                                          customer: {
-                                            name: q.customerName || custObj?.name || "Customer",
-                                            street: addr?.street?.trim() || "",
-                                            city: addr?.city?.trim() || "",
-                                            state: addr?.state?.trim() || "",
-                                            postal_code: addr?.postal_code?.trim() || "",
-                                            country_iso2: addr?.country_iso2?.trim() || "",
-                                          },
-                                          project_title: q.title,
-                                          pricing: {
-                                            mode: "line_items",
-                                            lines: q.lines.map((l, idx) => ({
-                                              line_no: l.line_no || (idx + 1) * 10,
-                                              item_code: l.item_id,
-                                              description: l.description || q.title,
-                                              quantity: l.qty || "1",
-                                              unit: l.unit.toUpperCase(),
-                                              unit_price: parseDecimal(l.unit_price).toFixed(2),
-                                              taxable: true,
-                                            })),
-                                          },
-                                        });
-                                        triggerBlobDownload(pdf.blob, pdf.filename);
-                                        pushToast({ tone: "ok", title: `Downloaded ${pdf.filename}` });
-                                      }
-                                    } catch (err) {
-                                      reportApiError(`Download quote ${q.id} PDF`, err);
-                                    }
-                                  })();
-                                },
-                              }}
+                              secondary={
+                                (quotesQuery.data?.quotes ?? []).some((mq) => String(mq.id ?? "") === q.id)
+                                  ? { label: "PDF", onClick: () => void downloadSavedQuotePdf(q.id) }
+                                  : undefined
+                              }
                               overflow={
                                 q.source === "sales_quote" && isLiveServerConnected
                                   ? [

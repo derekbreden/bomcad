@@ -3309,13 +3309,13 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     fireEvent.change(screen.getByTestId("check-offset-y-input"), { target: { value: "-2" } });
     fireEvent.click(screen.getByTestId("check-alignment-test-btn"));
     await waitFor(() => {
-      expect(requests.some((r) => r.path.endsWith("/docs/check") && r.method === "POST")).toBe(true);
+      expect(
+        requests.some((r) => r.path.endsWith("/docs/checks/alignment-test") && r.method === "POST"),
+      ).toBe(true);
     });
-    const alignReq = requests.find((r) => r.path.endsWith("/docs/check"))!;
+    const alignReq = requests.find((r) => r.path.endsWith("/docs/checks/alignment-test"))!;
     expect(alignReq.body).toMatchObject({
       preprinted_stock: true,
-      draw_form_guides: false,
-      is_void: true,
       offset_x_mm: 1.5,
       offset_y_mm: -2,
     });

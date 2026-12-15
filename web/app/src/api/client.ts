@@ -152,7 +152,6 @@ import type {
   QualityInspectionDto,
   QualityNcrDto,
   QualityPlanDto,
-  QuotePdfDoc,
   ReceivePurchaseOrderRequest,
   ReceiveRemnantRequest,
   RejectEcoRequest,
@@ -2074,32 +2073,38 @@ export const bomcadApi = {
       { method: "POST", body },
     ),
 
-  // White-Label PDF & Honest Server-Hydrated Compliance Generators
-  downloadCheckPdf: (tenant: string, payload: Record<string, unknown>) =>
-    apiDownloadBinary(`/tenants/${encodeURIComponent(tenant)}/docs/check`, {
-      method: "POST",
-      body: payload,
-      accept: "application/pdf",
-    }),
-  downloadBookCheckPdf: (tenant: string, checkId: string, query?: { company?: string }) =>
+  // Printed documents, each from the record it prints
+  /** A written check as it prints, on blank stock with form guides or on preprinted stock. */
+  downloadCheckPdf: (
+    tenant: string,
+    checkId: string,
+    print: { company?: string; stock: "blank" | "preprinted"; offset_x_mm?: number; offset_y_mm?: number },
+  ) =>
     apiDownloadBinary(
       `/tenants/${encodeURIComponent(tenant)}/books/checks/${encodeURIComponent(checkId)}/pdf`,
-      { method: "GET", query, accept: "application/pdf" },
+      {
+        method: "GET",
+        query: {
+          company: print.company,
+          stock: print.stock,
+          offset_x_mm: print.offset_x_mm,
+          offset_y_mm: print.offset_y_mm,
+        },
+        accept: "application/pdf",
+      },
     ),
-  downloadQuotePdf: (tenant: string, payload: QuotePdfDoc | Record<string, unknown>) =>
-    apiDownloadBinary(`/tenants/${encodeURIComponent(tenant)}/docs/quote`, {
+  /** A VOID specimen to hold over check stock and set the printer's offsets. */
+  downloadCheckAlignmentTestPdf: (
+    tenant: string,
+    body: { company?: string; preprinted_stock: boolean; offset_x_mm: number; offset_y_mm: number },
+  ) =>
+    apiDownloadBinary(`/tenants/${encodeURIComponent(tenant)}/docs/checks/alignment-test`, {
       method: "POST",
-      body: payload,
+      body,
       accept: "application/pdf",
     }),
   downloadTravelerPdf: (tenant: string, payload: Record<string, unknown>) =>
     apiDownloadBinary(`/tenants/${encodeURIComponent(tenant)}/docs/traveler`, {
-      method: "POST",
-      body: payload,
-      accept: "application/pdf",
-    }),
-  downloadInvoicePdf: (tenant: string, payload: Record<string, unknown>) =>
-    apiDownloadBinary(`/tenants/${encodeURIComponent(tenant)}/docs/invoice`, {
       method: "POST",
       body: payload,
       accept: "application/pdf",
@@ -2118,24 +2123,6 @@ export const bomcadApi = {
     payload: BankReconciliationPdfRequest | Record<string, unknown>,
   ) =>
     apiDownloadBinary(`/tenants/${encodeURIComponent(tenant)}/docs/bank-reconciliation`, {
-      method: "POST",
-      body: payload,
-      accept: "application/pdf",
-    }),
-  downloadFaiPdf: (tenant: string, payload: Record<string, unknown>) =>
-    apiDownloadBinary(`/tenants/${encodeURIComponent(tenant)}/docs/fai`, {
-      method: "POST",
-      body: payload,
-      accept: "application/pdf",
-    }),
-  downloadCocPdf: (tenant: string, payload: Record<string, unknown>) =>
-    apiDownloadBinary(`/tenants/${encodeURIComponent(tenant)}/docs/coc`, {
-      method: "POST",
-      body: payload,
-      accept: "application/pdf",
-    }),
-  downloadCertPacketPdf: (tenant: string, payload: Record<string, unknown>) =>
-    apiDownloadBinary(`/tenants/${encodeURIComponent(tenant)}/docs/cert-packet`, {
       method: "POST",
       body: payload,
       accept: "application/pdf",
@@ -2751,16 +2738,6 @@ export const bomcadApi = {
     apiDownloadBinary(
       `/tenants/${encodeURIComponent(tenant)}/quality/capas/${encodeURIComponent(capaId)}/8d.pdf`,
       { accept: "application/pdf" },
-    ),
-
-  downloadCheckPdfWithStock: (
-    tenant: string,
-    checkId: string,
-    stock: "preprinted" | "blank" = "blank",
-  ) =>
-    apiDownloadBinary(
-      `/tenants/${encodeURIComponent(tenant)}/books/checks/${encodeURIComponent(checkId)}/pdf`,
-      { query: { stock }, accept: "application/pdf" },
     ),
 
   batchPrintChecksPdf: (tenant: string, payload: Record<string, unknown>) =>

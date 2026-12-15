@@ -186,7 +186,6 @@ describe("API client, desktop bridge and route contracts", () => {
     await bomcadApi.postConsolidation("acme", { reporting_currency: "USD" });
     await bomcadApi.postMaintenanceBreakdown("acme", { work_center_id: "WC-1" });
     await bomcadApi.downloadTravelerPdf("acme", { work_order_id: "WO-1" });
-    await bomcadApi.downloadInvoicePdf("acme", { invoice_id: "INV-1" });
     await bomcadApi.batchApproveProposals("acme", { proposal_ids: ["PROP-1", "PROP-2"] });
 
     const paths = calls.map((c) => `${c.method} ${new URL(c.url).pathname}`);
@@ -200,7 +199,6 @@ describe("API client, desktop bridge and route contracts", () => {
       "POST /api/tenants/acme/finance/consolidation",
       "POST /api/tenants/acme/maintenance/breakdowns",
       "POST /api/tenants/acme/docs/traveler",
-      "POST /api/tenants/acme/docs/invoice",
       "POST /api/tenants/acme/proposals/batch-approve",
     ]);
 
@@ -361,7 +359,8 @@ describe("API client, desktop bridge and route contracts", () => {
     expect(faiPdf.sha256).toBe("abc123");
     await bomcadApi.downloadWorkOrderCocPdf(t, "WO-1");
     await bomcadApi.downloadWorkOrderCertPacketPdf(t, "WO-1");
-    await bomcadApi.downloadBookCheckPdf(t, "CHK-1001");
+    await bomcadApi.downloadCheckPdf(t, "CHK-1001", { stock: "preprinted", offset_x_mm: 1.5, offset_y_mm: -0.5 });
+    await bomcadApi.downloadCheckAlignmentTestPdf(t, { preprinted_stock: true, offset_x_mm: 1.5, offset_y_mm: -0.5 });
 
     // Ops / Procure / Sales
     await bomcadApi.listMesExecutions(t, { work_order_id: "WO-1" });
@@ -455,7 +454,8 @@ describe("API client, desktop bridge and route contracts", () => {
       `GET /api/tenants/${t}/ops/work-orders/WO-1/fai.pdf?company=US01`,
       `GET /api/tenants/${t}/ops/work-orders/WO-1/coc.pdf`,
       `GET /api/tenants/${t}/ops/work-orders/WO-1/cert-packet.pdf`,
-      `GET /api/tenants/${t}/books/checks/CHK-1001/pdf`,
+      `GET /api/tenants/${t}/books/checks/CHK-1001/pdf?stock=preprinted&offset_x_mm=1.5&offset_y_mm=-0.5`,
+      `POST /api/tenants/${t}/docs/checks/alignment-test`,
       `GET /api/tenants/${t}/mes/executions?work_order_id=WO-1`,
       `GET /api/tenants/${t}/ops/work-orders`,
       `POST /api/tenants/${t}/ops/work-orders`,

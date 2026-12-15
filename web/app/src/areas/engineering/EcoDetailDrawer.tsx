@@ -103,7 +103,7 @@ interface EcoImpactedSalesOrderDto {
   setup_cost_delta?: string;
   total_cost_delta?: string;
   margin_delta?: string;
-  original_promised_date?: string | null;
+  requested_date?: string | null;
   delivery_slip_days?: number;
   revised_projected_ship_date?: string | null;
   customer_notified?: boolean;
@@ -4845,8 +4845,8 @@ export function EcoDetailDrawer({
                                 <td>
                                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                                     <span className="mono" style={{ fontSize: "var(--text-xs)" }}>
-                                      {so.original_promised_date || "—"} →{" "}
-                                      <strong>{so.revised_projected_ship_date || so.original_promised_date || "—"}</strong>
+                                      {so.requested_date || "—"} →{" "}
+                                      <strong>{so.revised_projected_ship_date || so.requested_date || "—"}</strong>
                                     </span>
                                     <span className={`badge ${slip > 0 ? "badge-orange" : "badge-green"} mono`} style={{ fontSize: 10 }}>
                                       {slip > 0 ? `+${slip}d` : "On time"}

@@ -401,42 +401,13 @@ export function CheckbookWriteCheckModal({
       const writtenCheckNum = String(res.check_number ?? checkNumber);
       if (printPdf) {
         try {
-          const { offsetX, offsetY, hasOffset } = readStoredCheckOffsets();
-          if (res.check_id && !hasOffset) {
-            const pdf = await bomcadApi.downloadCheckPdfWithStock(
-              activeTenant,
-              res.check_id,
-              checkStock,
-            );
-            triggerBlobDownload(pdf.blob, pdf.filename);
-          } else if (res.check_id) {
-            const pdf = await bomcadApi.downloadCheckPdf(activeTenant, {
+          const { offsetX, offsetY } = readStoredCheckOffsets();
+          if (res.check_id) {
+            const pdf = await bomcadApi.downloadCheckPdf(activeTenant, res.check_id, {
               company: activeTenantObj?.companies?.[0],
-              check_id: res.check_id,
-              preprinted_stock: checkStock === "preprinted",
-              draw_form_guides: checkStock === "blank",
+              stock: checkStock,
               offset_x_mm: offsetX,
               offset_y_mm: offsetY,
-            });
-            triggerBlobDownload(pdf.blob, pdf.filename);
-          } else {
-            const pdf = await bomcadApi.downloadCheckPdf(activeTenant, {
-              company: activeTenantObj?.companies?.[0],
-              check_number: writtenCheckNum,
-              date,
-              payee_name: payeeName.trim(),
-              amount: netTotal.toFixed(2),
-              memo: memo.trim(),
-              preprinted_stock: checkStock === "preprinted",
-              draw_form_guides: checkStock === "blank",
-              ...(hasOffset ? { offset_x_mm: offsetX, offset_y_mm: offsetY } : {}),
-              stub_lines: cleanedLines.map((cl) => ({
-                reference: `CHK-${writtenCheckNum}`,
-                date,
-                account_code: cl.account_code,
-                description: cl.memo,
-                amount: cl.amount,
-              })),
             });
             triggerBlobDownload(pdf.blob, pdf.filename);
           }

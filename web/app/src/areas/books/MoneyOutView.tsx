@@ -715,57 +715,15 @@ export function MoneyOutView() {
   const effectiveCheckAmount =
     selectedBillsForCheck.length > 0 ? selectedBillsSum.toFixed(2) : parseDecimal(checkAmount).toFixed(2);
 
-  const streamCheckPdfWithFallback = async (args: {
-    checkId?: string;
-    checkNumber: string;
-    date: string;
-    payeeName: string;
-    amount: string;
-    memo: string;
-    stock?: "preprinted" | "blank";
-    stubLines: Array<{
-      reference: string;
-      date?: string;
-      account_code?: string;
-      description: string;
-      amount: string;
-    }>;
-  }) => {
-    const chosenStock = args.stock ?? checkStock;
-    const hasOffset = parsedOffsetX !== 0 || parsedOffsetY !== 0;
-    if (args.checkId) {
-      try {
-        const pdfRes = hasOffset
-          ? await bomcadApi.downloadCheckPdf(activeTenant, {
-              company: activeTenantObj?.companies?.[0],
-              check_id: args.checkId,
-              preprinted_stock: chosenStock === "preprinted",
-              draw_form_guides: chosenStock === "blank",
-              offset_x_mm: parsedOffsetX,
-              offset_y_mm: parsedOffsetY,
-            })
-          : await bomcadApi.downloadCheckPdfWithStock(activeTenant, args.checkId, chosenStock);
-        triggerBlobDownload(pdfRes.blob, pdfRes.filename || `check-${args.checkNumber || args.checkId}-${chosenStock}.pdf`);
-        return;
-      } catch (err) {
-        const is404 = err instanceof Error && "status" in err && (err as { status?: number }).status === 404;
-        if (!is404) throw err;
-      }
-    }
-    const res = await bomcadApi.downloadCheckPdf(activeTenant, {
+  /** Prints a written check from its record; a check is written before it is printed. */
+  const printWrittenCheck = async (checkId: string, checkNumber: string, stock: "preprinted" | "blank" = checkStock) => {
+    const pdfRes = await bomcadApi.downloadCheckPdf(activeTenant, checkId, {
       company: activeTenantObj?.companies?.[0],
-      check_number: args.checkNumber,
-      date: args.date,
-      payee_name: args.payeeName,
-      amount: args.amount,
-      memo: args.memo,
-      preprinted_stock: chosenStock === "preprinted",
-      draw_form_guides: chosenStock === "blank",
+      stock,
       offset_x_mm: parsedOffsetX,
       offset_y_mm: parsedOffsetY,
-      stub_lines: args.stubLines,
     });
-    triggerBlobDownload(res.blob, res.filename);
+    triggerBlobDownload(pdfRes.blob, pdfRes.filename || `check-${checkNumber || checkId}-${stock}.pdf`);
   };
 
   const handleAlignmentTestPrint = async () => {
@@ -775,20 +733,11 @@ export function MoneyOutView() {
     }
     setPrintingAlignmentTest(true);
     try {
-      const today = todayIsoDate();
-      const res = await bomcadApi.downloadCheckPdf(activeTenant, {
+      const res = await bomcadApi.downloadCheckAlignmentTestPdf(activeTenant, {
         company: activeTenantObj?.companies?.[0],
-        check_number: "0000",
-        date: today,
-        payee_name: "ALIGNMENT TEST — VOID",
-        amount: "1234.56",
-        memo: `Printer calibration test (X ${parsedOffsetX}mm, Y ${parsedOffsetY}mm)`,
         preprinted_stock: checkStock === "preprinted",
-        draw_form_guides: checkStock === "blank",
-        is_void: true,
         offset_x_mm: parsedOffsetX,
         offset_y_mm: parsedOffsetY,
-        stub_lines: [{ reference: "ALIGN-TEST", date: today, description: "Hold over check stock to verify alignment", amount: "1234.56" }],
       });
       triggerBlobDownload(res.blob, res.filename || `check-alignment-test-${checkStock}.pdf`);
       pushToast({ tone: "ok", title: "Downloaded alignment test PDF", detail: `Offsets: X ${parsedOffsetX} mm, Y ${parsedOffsetY} mm.` });
@@ -800,16 +749,9 @@ export function MoneyOutView() {
   };
 
   const reprintCheckRow = (c: LiveCheckRow, stock: "preprinted" | "blank") =>
-    void streamCheckPdfWithFallback({
-      checkId: c.check_id,
-      checkNumber: c.check_number,
-      date: c.date,
-      payeeName: c.payee_name,
-      amount: c.total_amount,
-      memo: c.memo,
-      stock,
-      stubLines: [{ reference: c.check_id, date: c.date, description: c.memo || c.payee_name, amount: c.total_amount }],
-    }).catch((err) => reportApiError(`Reprint check #${c.check_number}`, err));
+    void printWrittenCheck(c.check_id, c.check_number, stock).catch((err) =>
+      reportApiError(`Reprint check #${c.check_number}`, err),
+    );
 
   const handleBatchPrintUnprintedChecks = async () => {
     const ids = liveChecks
@@ -859,24 +801,6 @@ export function MoneyOutView() {
       return;
     }
 
-    const stubLines =
-      selectedBillsForCheck.length > 0
-        ? selectedBillsForCheck.map((b) => ({
-            reference: b.id,
-            date: b.billDate || checkDate,
-            account_code: "2100",
-            description: `AP Bill ${b.id} (${b.vendor})`,
-            amount: parseDecimal(b.openAmount).toFixed(2),
-          }))
-        : [
-            {
-              reference: `CHK-${checkNumber}`,
-              date: checkDate,
-              account_code: checkExpenseAccount.trim() || defaultCheckExpenseAcct,
-              description: checkMemo.trim() || `Check #${checkNumber} to ${payeeName}`,
-              amount: totalAmt.toFixed(2),
-            },
-          ];
 
     if (isLiveServerConnected) {
       setWritingCheck(true);
@@ -925,15 +849,7 @@ export function MoneyOutView() {
           queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
         ]);
 
-        await streamCheckPdfWithFallback({
-          checkId: writtenCheckId,
-          checkNumber: writtenCheckNum,
-          date: checkDate,
-          payeeName,
-          amount: totalAmt.toFixed(2),
-          memo: checkMemo.trim(),
-          stubLines,
-        });
+        if (writtenCheckId) await printWrittenCheck(writtenCheckId, writtenCheckNum);
 
         setSelectedBillIdsForCheck([]);
         pushToast({

@@ -1384,20 +1384,7 @@ export interface PayrollRegisterImportV2Request {
   is_agricultural_form_943?: boolean;
 }
 
-/** C3: Exact Rust `PartyAddress` & `QuotePdfDoc` (`crates/docs-pdf/src/{lib,quote}.rs`). */
-export interface PartyAddress {
-  name: string;
-  attention?: string;
-  street: string;
-  city: string;
-  state?: string;
-  postal_code: string;
-  country_iso2: string;
-  tax_id?: string;
-  email?: string;
-  phone?: string;
-}
-
+/** A company's name, address and logo as its documents print them. */
 export interface CompanyBrandingDto {
   legal_name: string;
   dba_name?: string;
@@ -1413,59 +1400,6 @@ export interface CompanyBrandingDto {
   remit_to_note?: string;
   logo_base64?: string;
   show_barcode?: boolean;
-}
-
-export interface QuoteLineItemDto {
-  line_no: number;
-  item_code?: string;
-  description: string;
-  quantity: string;
-  unit?: string;
-  unit_price: string;
-  taxable?: boolean;
-}
-
-export interface QtyBreakTierDto {
-  quantity: string;
-  unit_price: string;
-  setup_nre_fee?: string;
-  lead_time: string;
-  notes?: string;
-}
-
-export type QuotePricingDto =
-  | {
-      mode: "line_items";
-      lines: QuoteLineItemDto[];
-      tax_rate_pct?: string;
-      tax_amount?: string;
-      discount_amount?: string;
-    }
-  | {
-      mode: "qty_break_matrix";
-      part_number: string;
-      part_description: string;
-      revision?: string;
-      material_spec?: string;
-      finish_spec?: string;
-      setup_nre_amount?: string;
-      setup_nre_note?: string;
-      tiers: QtyBreakTierDto[];
-    };
-
-export interface QuotePdfDoc {
-  quote_number: string;
-  quote_date: string;
-  valid_until: string;
-  currency: string;
-  branding?: CompanyBrandingDto;
-  customer: PartyAddress;
-  service_or_property_address?: PartyAddress;
-  project_title?: string;
-  payment_terms?: string;
-  pricing: QuotePricingDto;
-  scope_notes?: string[];
-  terms_and_conditions?: string[];
 }
 
 /** C6: Exact Rust `WriteCheckV2Request` (`crates/books/src/checks.rs`). */

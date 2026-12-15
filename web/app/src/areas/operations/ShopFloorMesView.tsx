@@ -1117,11 +1117,8 @@ export function ShopFloorMesView() {
       for (const job of selectedJobs) {
         try {
           const { blob, filename } = await bomcadApi.downloadTravelerPdf(activeTenant, {
-            work_order_id: job.workOrderId,
-            part_number: job.partId,
-            revision: job.revision,
-            quantity: String(job.targetQty),
             company: activeCompany,
+            work_order_id: job.workOrderId,
           });
           triggerBlobDownload(blob, filename || `traveler-${job.workOrderId}.pdf`);
           downloaded += 1;
@@ -2143,11 +2140,8 @@ export function ShopFloorMesView() {
     }
     try {
       const { blob, filename } = await bomcadApi.downloadTravelerPdf(activeTenant, {
-        work_order_id: job.workOrderId,
-        part_number: job.partId,
-        revision: job.revision,
-        quantity: String(job.targetQty),
         company: activeCompany,
+        work_order_id: job.workOrderId,
       });
       triggerBlobDownload(blob, filename || `traveler-${job.workOrderId}.pdf`);
       pushToast({ tone: "ok", title: `Downloaded QR Traveler PDF for ${job.workOrderId}` });

@@ -986,23 +986,6 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
-    "/api/tenants/{tenant}/docs/cert-packet": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Assemble and merge a multi-page customer certification packet PDF */
-        post: operations["render_cert_packet_pdf"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/tenants/{tenant}/docs/check": {
         parameters: {
             query?: never;
@@ -1020,6 +1003,23 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/tenants/{tenant}/docs/checks/alignment-test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Render a VOID specimen check for lining up a printer with check stock */
+        post: operations["render_check_alignment_test_pdf"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tenants/{tenant}/docs/checks/batch": {
         parameters: {
             query?: never;
@@ -1031,74 +1031,6 @@ export type paths = {
         put?: never;
         /** Render a multi-check voucher print run PDF */
         post: operations["render_checks_batch_pdf"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/tenants/{tenant}/docs/coc": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Render a validated Certificate of Conformance PDF */
-        post: operations["render_coc_pdf"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/tenants/{tenant}/docs/fai": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Render an AS9102 First Article Inspection PDF */
-        post: operations["render_fai_pdf"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/tenants/{tenant}/docs/invoice": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Render a B2B, live Books, or export commercial invoice PDF */
-        post: operations["render_invoice_pdf"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/tenants/{tenant}/docs/pick-list": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Render a warehouse CO27 pick list and kitting sheet PDF */
-        post: operations["render_pick_list_pdf"];
         delete?: never;
         options?: never;
         head?: never;
@@ -5243,11 +5175,7 @@ export type components = {
             proposal_ids: string[];
         };
         BatchVoucherCheckPdfRequest: {
-            account_names?: unknown;
-            bank_address_lines?: string[];
-            branding?: unknown;
-            check_ids?: string[];
-            checks?: unknown[];
+            check_ids: string[];
             company?: string;
             draw_form_guides?: boolean;
             /** Format: double */
@@ -5378,17 +5306,13 @@ export type components = {
             is_admin: boolean;
             is_agent: boolean;
         };
-        CertPacketRequest: {
-            coc?: unknown;
+        CheckAlignmentTestRequest: {
             company?: string;
-            drawing_file_ids?: string[];
-            fai?: unknown;
-            internal_draft_preview?: boolean;
-            mtr_attachment_ids?: string[];
-            mtr_pdfs_base64?: string[];
-            packet_id?: string;
-            packing_slip?: unknown;
-            work_order_id?: string;
+            /** Format: double */
+            offset_x_mm?: number;
+            /** Format: double */
+            offset_y_mm?: number;
+            preprinted_stock?: boolean;
         };
         ClosePeriodBody: {
             company?: string;
@@ -6632,12 +6556,6 @@ export type components = {
             filename?: string | null;
             payload?: string | null;
         };
-        PickListPdfRequest: {
-            company?: string;
-            notes?: string[];
-            page_size_a4?: boolean;
-            work_order_id: string;
-        };
         PostEcoCommentRequest: {
             body: string;
             company?: string;
@@ -6714,22 +6632,11 @@ export type components = {
         };
         PurchaseOrderPdfRequest: {
             company?: string;
-            context?: unknown;
-            currency?: string;
             drawing_file_ids?: string[];
             include_linked_drawings?: boolean;
             internal_draft_preview?: boolean;
-            lines?: unknown[];
-            order_date?: string;
-            plant_id?: string;
-            po_id?: string;
-            po_number?: string;
-            purchase_order?: unknown;
-            required_date?: string;
-            status?: string;
-            vendor_confirmed_date?: string;
-            vendor_id?: string;
-            vendor_name?: string;
+            page_size_a4?: boolean;
+            po_id: string;
         };
         PushWorkOrdersEcoRequest: {
             company?: string;
@@ -7218,17 +7125,8 @@ export type components = {
         };
         TravelerPdfRequest: {
             company?: string;
-            context?: unknown;
-            facility_name?: string;
-            material_spec?: string;
             page_size_a4?: boolean;
-            part_description?: string;
-            part_dimensions?: unknown;
-            routing?: unknown;
-            safety_and_tooling_notes?: string[];
-            work_center_names?: unknown;
-            work_order?: unknown;
-            work_order_id?: string;
+            work_order_id: string;
         };
         UpdateCapa8dBody: {
             company?: string;
@@ -10090,41 +9988,6 @@ export interface operations {
             };
         };
     };
-    render_cert_packet_pdf: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                tenant: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CertPacketRequest"];
-            };
-        };
-        responses: {
-            /** @description Success */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "*/*": string;
-                };
-            };
-            /** @description Canonical error envelope */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorEnvelope"];
-                };
-            };
-        };
-    };
     render_check_pdf: {
         parameters: {
             query?: never;
@@ -10160,6 +10023,41 @@ export interface operations {
             };
         };
     };
+    render_check_alignment_test_pdf: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CheckAlignmentTestRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": string;
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
     render_checks_batch_pdf: {
         parameters: {
             query?: never;
@@ -10172,146 +10070,6 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["BatchVoucherCheckPdfRequest"];
-            };
-        };
-        responses: {
-            /** @description Success */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "*/*": string;
-                };
-            };
-            /** @description Canonical error envelope */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorEnvelope"];
-                };
-            };
-        };
-    };
-    render_coc_pdf: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                tenant: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": unknown;
-            };
-        };
-        responses: {
-            /** @description Success */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "*/*": string;
-                };
-            };
-            /** @description Canonical error envelope */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorEnvelope"];
-                };
-            };
-        };
-    };
-    render_fai_pdf: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                tenant: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": unknown;
-            };
-        };
-        responses: {
-            /** @description Success */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "*/*": string;
-                };
-            };
-            /** @description Canonical error envelope */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorEnvelope"];
-                };
-            };
-        };
-    };
-    render_invoice_pdf: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                tenant: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": unknown;
-            };
-        };
-        responses: {
-            /** @description Success */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "*/*": string;
-                };
-            };
-            /** @description Canonical error envelope */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorEnvelope"];
-                };
-            };
-        };
-    };
-    render_pick_list_pdf: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                tenant: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["PickListPdfRequest"];
             };
         };
         responses: {

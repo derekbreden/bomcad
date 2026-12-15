@@ -1034,17 +1034,12 @@ export function BankingReconView() {
     }
     setPrintingCheckId(checkId);
     try {
-      const hasOffset = parsedCheckOffsetX !== 0 || parsedCheckOffsetY !== 0;
-      const pdfRes = hasOffset
-        ? await bomcadApi.downloadCheckPdf(activeTenant, {
-            company: activeTenantObj?.companies?.[0],
-            check_id: checkId,
-            preprinted_stock: stock === "preprinted",
-            draw_form_guides: stock === "blank",
-            offset_x_mm: parsedCheckOffsetX,
-            offset_y_mm: parsedCheckOffsetY,
-          })
-        : await bomcadApi.downloadCheckPdfWithStock(activeTenant, checkId, stock);
+      const pdfRes = await bomcadApi.downloadCheckPdf(activeTenant, checkId, {
+        company: activeTenantObj?.companies?.[0],
+        stock,
+        offset_x_mm: parsedCheckOffsetX,
+        offset_y_mm: parsedCheckOffsetY,
+      });
       triggerBlobDownload(pdfRes.blob, pdfRes.filename || `check-${checkId}-${stock}.pdf`);
       await invalidateBankingQueries();
       pushToast({
@@ -1070,27 +1065,11 @@ export function BankingReconView() {
     }
     setPrintingAlignmentTest(true);
     try {
-      const today = todayIsoDate();
-      const pdfRes = await bomcadApi.downloadCheckPdf(activeTenant, {
+      const pdfRes = await bomcadApi.downloadCheckAlignmentTestPdf(activeTenant, {
         company: activeTenantObj?.companies?.[0],
-        check_number: "0000",
-        date: today,
-        payee_name: "ALIGNMENT TEST — VOID",
-        amount: "1234.56",
-        memo: `Printer calibration test (X ${parsedCheckOffsetX}mm, Y ${parsedCheckOffsetY}mm)`,
         preprinted_stock: batchCheckStock === "preprinted",
-        draw_form_guides: batchCheckStock === "blank",
-        is_void: true,
         offset_x_mm: parsedCheckOffsetX,
         offset_y_mm: parsedCheckOffsetY,
-        stub_lines: [
-          {
-            reference: "ALIGN-TEST",
-            date: today,
-            description: "Print on plain paper and hold over check stock to verify alignment",
-            amount: "1234.56",
-          },
-        ],
       });
       triggerBlobDownload(pdfRes.blob, pdfRes.filename || `check-alignment-test-${batchCheckStock}.pdf`);
       pushToast({
