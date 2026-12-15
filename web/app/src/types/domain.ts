@@ -2427,7 +2427,11 @@ export interface SalesOrderCustomerSummary {
   name: string;
   credit_limit?: string;
   credit_hold: boolean;
+  payer_id?: string;
+  payer_name?: string;
   open_ar_estimate: string;
+  this_order_open_value: string;
+  other_open_so_backlog: string;
   order_total: string;
   total_exposure: string;
   delivery_block?: string;

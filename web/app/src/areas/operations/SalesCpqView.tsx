@@ -1060,6 +1060,8 @@ function synthesizePreviewDiagnostics(
       name: customerName,
       credit_hold: (order.credit_status ?? "").toLowerCase() === "blocked",
       open_ar_estimate: "0.00",
+      this_order_open_value: orderTotal,
+      other_open_so_backlog: "0.00",
       order_total: orderTotal,
       total_exposure: orderTotal,
     },
@@ -1884,7 +1886,7 @@ export function SalesCpqView() {
   const [atpInitial, setAtpInitial] = useState<SalesAtpInitialContext | null>(null);
   const [priceListsOpen, setPriceListsOpen] = useState(false);
   const [customFamilyOpen, setCustomFamilyOpen] = useState(false);
-  const [focusCustomerId, setFocusCustomerId] = useState<string | null>(null);
+  const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(null);
   const [focusedQuoteId, setFocusedQuoteId] = useState<string | null>(null);
 
   // Order-rescue workarounds and in-place line reconfigure modal state
@@ -2028,7 +2030,7 @@ export function SalesCpqView() {
       setSubtab("orders");
     }
     if (focusCust) {
-      setFocusCustomerId(focusCust);
+      setSelectedCustomerId(focusCust);
       setSubtab("customers");
     }
     if (focusQuote) {
@@ -2053,6 +2055,7 @@ export function SalesCpqView() {
     setQuoteMode(activeTenantProfile === "cnc_job_shop" ? "cnc" : "standard");
     pendingFocusOrderRef.current = null;
     setSelectedSoId(null);
+    setSelectedCustomerId(null);
     setOrderDrawerOpen(false);
     setOrdersPlantFilter("all");
     setOrdersDeptFilter("all");
@@ -2257,11 +2260,22 @@ export function SalesCpqView() {
   };
 
   const checkOrderStock = (order: ExtendedSalesOrderRecord, selected?: ExtendedSalesOrderRecord["lines"][number]) => {
-    const line = selected ?? order.lines[0];
+    setSelectedCustomerId(order.customer_id);
+    type Line = ExtendedSalesOrderRecord["lines"][number];
+    const due = (l: Line) => l.requested_date || order.requested_date;
+    const byRequest = (a: Line, b: Line) => {
+      const left = due(a);
+      const right = due(b);
+      if (left === right) return a.line_no - b.line_no;
+      if (!left) return 1;
+      if (!right) return -1;
+      return left.localeCompare(right);
+    };
+    const open = order.lines.filter((l) => parseDecimal(l.qty_ordered) > parseDecimal(l.qty_shipped ?? "0")).sort(byRequest);
+    const line = selected ?? open[0];
     const plant = resolveLineFulfillmentPlant(line, order.plant_id);
-    const demand = order.lines.filter((l) => l.item_id === line?.item_id &&
-      (!selected || l.line_no <= selected.line_no) && resolveLineFulfillmentPlant(l, order.plant_id) === plant &&
-      parseDecimal(l.qty_ordered) > parseDecimal(l.qty_shipped ?? "0"));
+    const demand = open.filter((l) => l.item_id === line?.item_id &&
+      (!selected || byRequest(l, selected) <= 0) && resolveLineFulfillmentPlant(l, order.plant_id) === plant);
     const qty = demand.reduce((sum, l) => sum + parseDecimal(l.qty_ordered) - parseDecimal(l.qty_shipped ?? "0"), 0);
     setAtpInitial(line ? {
       partId: line.item_id,
@@ -2270,8 +2284,7 @@ export function SalesCpqView() {
         : line.description,
       requestedPlant: plant,
       qtyRequested: String(qty),
-      requestedDate: selected?.requested_date || (selected ? order.requested_date :
-        demand.map((l) => l.requested_date || order.requested_date).sort().at(-1)) || order.requested_date,
+      requestedDate: due(selected ?? demand.at(-1) ?? line),
       salesOrderId: order.id,
     } : null);
     setAtpModalOpen(true);
@@ -2481,7 +2494,11 @@ export function SalesCpqView() {
     [salesOrderEntries, selectedSoId],
   );
 
-  // Live Sales Order Diagnostics query
+  const orderCustomerId = selectedSoEntry?.data.customer_id;
+  useEffect(() => {
+    if (orderDrawerOpen && orderCustomerId) setSelectedCustomerId(orderCustomerId);
+  }, [orderDrawerOpen, orderCustomerId]);
+
   const diagnosticsQuery = useQuery({
     queryKey: ["sales-order-diagnostics", activeTenant, selectedSoId, activeCompany],
     staleTime: 0,
@@ -6436,6 +6453,8 @@ export function SalesCpqView() {
             const custName = resolveCustomerName(activeSelectedOrder.customer_id, activeSelectedOrder);
             const custObj = customerMap.get(activeSelectedOrder.customer_id);
             const orderTotal = computeOrderTotal(activeSelectedOrder);
+            const account = activeDiagnostics?.customer;
+            const money = (amount: string) => formatMoney(amount, activeSelectedOrder.currency);
             const statusMeta = humanOrderStatus(activeSelectedOrder.status);
             const shipClosed = isOrderClosedStatus(activeSelectedOrder.status);
             const isPartiallyShippedOrder = isOrderPartiallyShipped(activeSelectedOrder);
@@ -6612,7 +6631,7 @@ export function SalesCpqView() {
                   label: "Open Customer 360",
                   testId: "so-action-next-step",
                   onClick: () => {
-                    setFocusCustomerId(
+                    setSelectedCustomerId(
                       primaryErrorBlocker?.target_id || activeSelectedOrder.customer_id,
                     );
                     setOrderDrawerOpen(false);
@@ -7322,7 +7341,7 @@ export function SalesCpqView() {
                                       return {
                                         label: "Open Customer 360 →",
                                         run: () => {
-                                          setFocusCustomerId(
+                                          setSelectedCustomerId(
                                             blocker.target_id || activeSelectedOrder.customer_id,
                                           );
                                           setOrderDrawerOpen(false);
@@ -7795,20 +7814,29 @@ export function SalesCpqView() {
                               ? "Finance released"
                               : "Good standing"}
                         </span>
-                        {activeDiagnostics?.customer?.credit_limit && (
+                        {account?.credit_limit && (
                           <>
-                            <span className="kv-k">Credit Exposure</span>
+                            <span className="kv-k">Account credit used</span>
                             <span className="kv-v num">
-                              {formatMoney(
-                                activeDiagnostics.customer.total_exposure,
-                                activeSelectedOrder.currency,
-                              )}{" "}
-                              /{" "}
-                              {formatMoney(
-                                activeDiagnostics.customer.credit_limit,
-                                activeSelectedOrder.currency,
-                              )}
+                              {money(account.total_exposure)} of {money(account.credit_limit)}
                             </span>
+                            {account.payer_id && account.payer_id !== account.id && (
+                              <>
+                                <span className="kv-k">Payer</span>
+                                <span className="kv-v">{account.payer_name}</span>
+                              </>
+                            )}
+                            {(parseDecimal(account.other_open_so_backlog) !== 0 || parseDecimal(account.open_ar_estimate) !== 0) &&
+                              [
+                                ["Open on this order", account.this_order_open_value],
+                                ["Other open orders", account.other_open_so_backlog],
+                                ["Unpaid invoices", account.open_ar_estimate],
+                              ].map(([label, amount]) => parseDecimal(amount) !== 0 && (
+                                <React.Fragment key={label}>
+                                  <span className="kv-k">{label}</span>
+                                  <span className="kv-v num">{money(amount)}</span>
+                                </React.Fragment>
+                              ))}
                           </>
                         )}
                         <span className="kv-k">Delivery Block</span>
@@ -8251,8 +8279,8 @@ export function SalesCpqView() {
           company={activeCompany}
           isLiveServerConnected={isLiveServerConnected}
           customers={liveCustomers}
-          focusCustomerId={focusCustomerId}
-          onFocusConsumed={() => setFocusCustomerId(null)}
+          customerId={selectedCustomerId}
+          onSelectCustomer={setSelectedCustomerId}
           onOpenOrder={(orderId) => {
             setSelectedSoId(orderId);
             setOrderDrawerOpen(true);

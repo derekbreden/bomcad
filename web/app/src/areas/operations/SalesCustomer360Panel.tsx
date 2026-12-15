@@ -20,8 +20,8 @@ export interface SalesCustomer360PanelProps {
   company: string;
   isLiveServerConnected: boolean;
   customers: Array<{ id: string; version: number; data: ExtendedCustomerRecord }>;
-  focusCustomerId?: string | null;
-  onFocusConsumed?: () => void;
+  customerId: string | null;
+  onSelectCustomer: (id: string) => void;
   onOpenOrder: (orderId: string) => void;
   onOpenQuote: (quoteId: string) => void;
   onCreateOrderForCustomer: (customerId: string) => void;
@@ -125,7 +125,7 @@ const addDays = (baseIso: string, days: number) => {
 };
 
 export function SalesCustomer360Panel({
-  tenant, company, isLiveServerConnected, customers, focusCustomerId, onFocusConsumed,
+  tenant, company, isLiveServerConnected, customers, customerId, onSelectCustomer,
   onOpenOrder, onOpenQuote, onCreateOrderForCustomer, onOpenBooksReceivables,
   onRequestFinanceRelease, onInspect, onToast, onError,
 }: SalesCustomer360PanelProps) {
@@ -143,7 +143,9 @@ export function SalesCustomer360Panel({
     Promise.all(keys.map((queryKey) => queryClient.invalidateQueries({ queryKey })));
 
   const [search, setSearch] = useState("");
-  const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(() => focusCustomerId || customers[0]?.id || null);
+  const selectedCustomerId = customers.find(({ id, data }) =>
+    id === customerId || data.id === customerId || data.code === customerId
+  )?.id ?? customers[0]?.id ?? null;
   const [innerTab, setInnerTab] = useState<CrmInnerTab>("overview");
 
   // Customer Add/Edit modal state
@@ -196,20 +198,6 @@ export function SalesCustomer360Panel({
   const [receivingRma, setReceivingRma] = useState(false);
   const [creditingRmaId, setCreditingRmaId] = useState<string | null>(null);
   const [escalatingRmaId, setEscalatingRmaId] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!focusCustomerId) return;
-    const match = customers.find((c) => c.id === focusCustomerId || c.data.id === focusCustomerId || c.data.code === focusCustomerId);
-    setSelectedCustomerId(match?.id ?? focusCustomerId);
-    onFocusConsumed?.();
-  }, [focusCustomerId, customers, onFocusConsumed]);
-
-  useEffect(() => {
-    if (customers.length === 0) return;
-    if (!selectedCustomerId || !customers.some((c) => c.id === selectedCustomerId)) {
-      setSelectedCustomerId(customers[0].id);
-    }
-  }, [customers, selectedCustomerId]);
 
   const priceListsQuery = useQuery({
     queryKey: ["sales-price-lists", tenant, company],
@@ -418,7 +406,7 @@ export function SalesCustomer360Panel({
         ["sales-orders-readiness", tenant],
         ["sales-order-diagnostics", tenant],
       );
-      setSelectedCustomerId(payload.id);
+      onSelectCustomer(payload.id);
       setEditorOpen(false);
       onToast({ tone: "ok", title: editingEntry ? `Updated Customer ${payload.name}` : `Created Customer ${payload.name}`, detail: `${countOf(validContacts.length, "contact")} saved.` });
     } catch (err) {
@@ -769,7 +757,7 @@ export function SalesCustomer360Panel({
                       type="button"
                       className={`customer-list-item${entry.id === selectedCustomerId ? " selected" : ""}`}
                       data-testid={`customer-row-${entry.id}`}
-                      onClick={() => setSelectedCustomerId(entry.id)}
+                      onClick={() => onSelectCustomer(entry.id)}
                     >
                       <span className="cell-focal">{c.name}</span>
                       <span className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
