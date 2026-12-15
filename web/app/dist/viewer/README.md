@@ -113,7 +113,7 @@ search to those bodies.
 |---|---|
 | `find(text, {az, el}?)` | As the `find` attribute. Returns the `find` event's detail. |
 | `frame(names?)` | Frames the named bodies, or everything. |
-| `loadBytes(bytes, {file, name}?)` | Decodes a `Uint8Array` or `ArrayBuffer` (`.mesh`, `.glb`, or `.stl`) directly without a network fetch. |
+| `loadBytes(bytes, {file, name, inputUnit}?)` | Decodes a `Uint8Array` or `ArrayBuffer` (`.mesh`, `.glb`, or `.stl`) directly without a network fetch. For an STL or GLB, set `inputUnit` to `mm`, `in` or `m` if the exporter used different units. |
 | `only(names)` | Keeps the named bodies solid and turns the rest to x-ray. |
 | `highlight(names)` | Lights the named bodies. |
 | `xray(names)` | Turns the named bodies to x-ray. |

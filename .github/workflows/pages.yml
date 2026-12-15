@@ -29,6 +29,11 @@ jobs:
       - name: Refresh the model contributions from Git history
         run: python3 scripts/build-site.py --credits-only
 
+      - name: Stage the browser sample from the desktop build
+        run: |
+          npm --prefix step ci --ignore-scripts --omit=dev --no-audit --no-fund
+          bash scripts/stage-browser-sample.sh
+
       - name: Configure Pages
         uses: actions/configure-pages@v5
 

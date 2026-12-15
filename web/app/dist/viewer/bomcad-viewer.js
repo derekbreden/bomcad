@@ -260,7 +260,7 @@ class BomcadViewer extends HTMLElement {
     this.#status("Reading…");
     try {
       const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
-      await this.#decodeBytes(bytes, label, ticket);
+      await this.#decodeBytes(bytes, label, ticket, options.inputUnit);
       return this.scene;
     } catch (error) {
       if (ticket !== this.loadTicket) return null;
@@ -269,11 +269,11 @@ class BomcadViewer extends HTMLElement {
     }
   }
 
-  async #decodeBytes(bytes, label, ticket) {
+  async #decodeBytes(bytes, label, ticket, inputUnit) {
     this.#status("Reading…");
     const [digest, decoded] = await Promise.all([
       sha256Hex(bytes),
-      Promise.resolve().then(() => decodeSceneFile(bytes, { name: label })),
+      Promise.resolve().then(() => decodeSceneFile(bytes, { name: label, inputUnit })),
     ]);
     if (ticket !== this.loadTicket) return;
     this.#build(decoded, digest, label);
