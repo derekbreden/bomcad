@@ -3868,8 +3868,15 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     expect(await screen.findByTestId("tab-money-in-farm")).toHaveClass("active");
     expect(screen.queryByTestId("new-invoice-btn")).not.toBeInTheDocument();
     const farmTablist = await screen.findByTestId("farm-registers-tablist");
-    expect(farmTablist.style.flexWrap).toBe("nowrap");
-    expect(within(farmTablist).getAllByRole("tab")).toHaveLength(6);
+    const registers = within(farmTablist).getAllByRole("tab");
+    expect(registers).toHaveLength(6);
+    for (const register of registers) {
+      fireEvent.click(register);
+      expect(register).toHaveAttribute("aria-selected", "true");
+    }
+    expect(screen.getByTestId("farm-crop-share-register")).toBeVisible();
+    fireEvent.click(screen.getByTestId("tab-money-in-invoices"));
+    expect(await screen.findByTestId("new-invoice-btn")).toBeVisible();
     moneyInView.unmount();
   });
 

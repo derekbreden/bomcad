@@ -1123,7 +1123,6 @@ export function FarmRegistersPanel() {
           className="subtabs"
           role="tablist"
           data-testid="farm-registers-tablist"
-          style={{ flexWrap: "nowrap" }}
         >
           <button
             type="button"
