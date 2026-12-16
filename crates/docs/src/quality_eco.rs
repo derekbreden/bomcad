@@ -14,7 +14,7 @@ use bomcad_docs_pdf::{
 };
 use bomcad_ecm::impact::compute_special_order_eco_impact;
 use bomcad_ecm::redlines::{DrawingRedlineRecord, replay_file_redlines};
-use bomcad_erp_core::{CompanyCode, Currency, EventFilter, EventStore, Money, PartId, Revision};
+use bomcad_erp_core::{CompanyCode, Currency, EventEnvelope, EventFilter, EventStore, Money, PartId, Revision};
 use bomcad_master::eco_workflows::{
     EcoWorkflowChecklistTemplate, EcoWorkflowSnapshot, EcoWorkflowStage,
     ensure_default_eco_workflows,
@@ -24,7 +24,7 @@ use bomcad_master::{
     PurchaseOrderRecord, PurchaseOrderStatus, SalesOrderRecord, WorkOrderRecord,
     WorkOrderStatus as MasterWorkOrderStatus,
 };
-use bomcad_platform_db::{CadFitRunRow, EcoWorkflowRow, TenantDb, TenantFileRow};
+use bomcad_platform_db::{CadFitRunRow, EcoSignoffRow, EcoWorkflowRow, TenantDb, TenantFileRow};
 use bomcad_quality::service::hydrate_quality_engine;
 use bomcad_quality::{CapaId, NcrId};
 use chrono::NaiveDate;
@@ -38,38 +38,9 @@ use crate::{
     resolve_and_enforce_read, resolve_department_display_name,
 };
 
-fn resolve_eco_drafted_by(
-    caller: DocsCaller<'_>,
-    db: &TenantDb,
-    company: &CompanyCode,
-    eco_id: &str,
-    recorded_drafter: Option<&str>,
-) -> Option<String> {
-    if let Some(raw) = recorded_drafter
-        && let Some(resolved) = resolve_actor_id_label_opt(caller, raw)
-    {
-        return Some(resolved);
-    }
-    if let Ok(mut events) = db.query(&EventFilter {
-        company: Some(company.clone()),
-        aggregate_type: Some("eco".to_string()),
-        aggregate_id: Some(eco_id.to_string()),
-        event_type: Some("eco.created".to_string()),
-        ..Default::default()
-    }) {
-        events.sort_by(|a, b| a.seq.cmp(&b.seq).then(a.occurred_at.cmp(&b.occurred_at)));
-        for ev in events {
-            let raw = ev
-                .payload
-                .get("drafted_by")
-                .and_then(Value::as_str)
-                .unwrap_or(&ev.actor_id);
-            if let Some(resolved) = resolve_actor_id_label_opt(caller, raw) {
-                return Some(resolved);
-            }
-        }
-    }
-    None
+fn eco_actor(caller: DocsCaller<'_>, event: &EventEnvelope, field: &str) -> Option<String> {
+    let id = event.payload.get(field).and_then(Value::as_str).unwrap_or(&event.actor_id);
+    resolve_actor_id_label_opt(caller, id)
 }
 
 fn format_eco_stage_roles(roles: &[String]) -> String {
@@ -215,89 +186,64 @@ fn resolve_eco_packet_workflow_definition(
     }
 }
 
-fn format_signer_with_date(name: &str, raw_ts: &str) -> String {
-    let date_prefix: String = raw_ts.trim().chars().take(10).collect();
-    if date_prefix.len() == 10 && date_prefix.chars().nth(4) == Some('-') {
-        format!("{name} ({date_prefix})")
-    } else {
-        name.to_string()
+fn packet_signers(caller: DocsCaller<'_>, events: &[EventEnvelope]) -> EcoPacketSigners {
+    let release = events.iter().rev().find(|ev| {
+        matches!(ev.event_type.as_str(), "eco.implemented" | "eco.released")
+    });
+    EcoPacketSigners {
+        ccb_chair: None,
+        document_control: release.and_then(|ev| {
+            let field = if ev.event_type == "eco.released" { "released_by" } else { "implemented_by" };
+            let actor = eco_actor(caller, ev, field)?;
+            Some(format!("{actor} ({} UTC)", ev.occurred_at.date_naive()))
+        }),
     }
 }
 
-fn resolve_eco_packet_signers(
+fn stage_decision(
     caller: DocsCaller<'_>,
-    db: &TenantDb,
-    company: &CompanyCode,
-    eco: &EcoRecord,
-    approvals: &[EcoApprovalSignoff],
-) -> EcoPacketSigners {
-    let mut ccb_chair = approvals
-        .iter()
-        .rev()
-        .find(|a| {
-            let dec = a.decision.trim().replace('_', " ").to_ascii_uppercase();
-            let rev = a.reviewer.trim();
-            matches!(dec.as_str(), "APPROVED" | "APPROVE" | "SIGNED")
-                && !rev.is_empty()
-                && rev != "-"
-                && !is_placeholder_owner(rev)
+    signoff: &EcoSignoffRow,
+    stage: Option<&EcoWorkflowStage>,
+    overrides: &BTreeSet<&str>,
+) -> EcoApprovalSignoff {
+    let role = if signoff.role.trim().is_empty() {
+        stage.map(|s| format_eco_stage_roles(&s.roles)).unwrap_or_else(|| "-".into())
+    } else {
+        format_eco_stage_roles(std::slice::from_ref(&signoff.role))
+    };
+    let reviewer = if is_placeholder_owner(&signoff.actor_name) {
+        resolve_actor_id_label(caller, &signoff.actor_id, "-")
+    } else {
+        signoff.actor_name.clone()
+    };
+    let comment = if overrides.contains(signoff.id.as_str()) {
+        Some(match signoff.comment.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(text) => format!("Owner override. {text}"),
+            None => "Owner override".into(),
         })
-        .map(|a| format_signer_with_date(a.reviewer.trim(), &a.timestamp));
-
-    let mut document_control: Option<String> = None;
-    if let Ok(mut events) = db.query(&EventFilter {
-        company: Some(company.clone()),
-        aggregate_type: Some("eco".to_string()),
-        aggregate_id: Some(eco.eco_id.clone()),
-        ..Default::default()
-    }) {
-        events.sort_by(|a, b| a.seq.cmp(&b.seq).then(a.occurred_at.cmp(&b.occurred_at)));
-        if ccb_chair.is_none() {
-            for ev in events.iter().rev() {
-                if ev.event_type == "eco.approved" {
-                    let raw = ev
-                        .payload
-                        .get("approved_by")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&ev.actor_id);
-                    if let Some(name) = resolve_actor_id_label_opt(caller, raw) {
-                        ccb_chair = Some(format!("{name} ({})", ev.occurred_at.format("%Y-%m-%d")));
-                        break;
-                    }
-                }
-            }
-        }
-        for ev in events.iter().rev() {
-            if matches!(ev.event_type.as_str(), "eco.implemented" | "eco.released") {
-                let raw = ev
-                    .payload
-                    .get("implemented_by")
-                    .or_else(|| ev.payload.get("released_by"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(&ev.actor_id);
-                if let Some(name) = resolve_actor_id_label_opt(caller, raw) {
-                    document_control =
-                        Some(format!("{name} ({})", ev.occurred_at.format("%Y-%m-%d")));
-                    break;
-                }
-            }
-        }
+    } else {
+        signoff.comment.clone()
+    };
+    EcoApprovalSignoff {
+        stage_name: signoff.stage_name.clone(),
+        role,
+        reviewer,
+        decision: signoff.decision.clone(),
+        timestamp: signoff.created_at.clone(),
+        comment,
     }
+}
 
-    if document_control.is_none()
-        && matches!(
-            eco.status.trim().to_ascii_lowercase().as_str(),
-            "implemented" | "released"
-        )
-        && let Some(ref chair) = ccb_chair
-    {
-        document_control = Some(chair.clone());
-    }
-
-    EcoPacketSigners {
-        ccb_chair,
-        document_control,
-    }
+fn revision_file_label(filename: &str, mime: &str, revision: Option<&str>) -> String {
+    let extension = filename.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let kind = match extension.as_str() {
+        "step" | "stp" | "stl" | "glb" | "gltf" | "3mf" | "obj" | "iges" | "igs" => "3D model",
+        "pdf" | "dwg" | "dxf" => "Drawing",
+        _ if mime.eq_ignore_ascii_case("application/pdf") => "PDF",
+        _ => "File",
+    };
+    let rev = revision.map(str::trim).filter(|s| !s.is_empty()).map(|r| format!(" (Rev {r})")).unwrap_or_default();
+    format!("{kind} · {filename}{rev}")
 }
 
 pub fn render_eco_packet(
@@ -502,95 +448,52 @@ pub fn render_eco_packet(
         resolve_eco_packet_workflow_definition(db, &company, &effective_eco);
     configured_stages.sort_by(|a, b| a.order.cmp(&b.order).then(a.stage_id.cmp(&b.stage_id)));
 
-    let recorded_signoffs = db
-        .list_eco_signoffs(&company, &eco_row.eco_id)
-        .unwrap_or_default();
-    let mut used_signoff_ids: BTreeSet<String> = BTreeSet::new();
-    let mut approvals: Vec<EcoApprovalSignoff> = Vec::new();
-
+    let mut events = db.query(&EventFilter {
+        company: Some(company.clone()),
+        aggregate_type: Some("eco".to_string()),
+        aggregate_id: Some(eco_row.eco_id.clone()),
+        ..Default::default()
+    })?;
+    events.sort_by_key(|ev| ev.seq);
+    let overrides: BTreeSet<_> = events.iter()
+        .filter(|ev| ev.event_type == "eco.signoff_recorded" && ev.payload["single_owner_override"] == true)
+        .filter_map(|ev| ev.payload["signoff_id"].as_str())
+        .collect();
+    let recorded_signoffs = db.list_eco_signoffs(&company, &eco_row.eco_id)?;
+    let mut approvals = Vec::new();
+    let mut used = BTreeSet::new();
     for stage in &configured_stages {
-        let mut stage_matched = false;
+        let first = approvals.len();
         for s in &recorded_signoffs {
-            let matches_stage = s.stage_id == stage.stage_id
-                || s.stage_name.trim().eq_ignore_ascii_case(stage.name.trim());
-            if matches_stage {
-                stage_matched = true;
-                used_signoff_ids.insert(s.id.clone());
-                let raw_reviewer = if !is_placeholder_owner(&s.actor_name) {
-                    s.actor_name.as_str()
-                } else if !is_placeholder_owner(&s.actor_id) {
-                    s.actor_id.as_str()
-                } else {
-                    ""
-                };
-                let reviewer = if raw_reviewer.is_empty() {
-                    "CCB Reviewer".to_string()
-                } else {
-                    resolve_actor_id_label(caller, raw_reviewer, "CCB Reviewer")
-                };
-                approvals.push(EcoApprovalSignoff {
-                    stage_name: s.stage_name.clone(),
-                    role: if s.role.trim().is_empty() {
-                        format_eco_stage_roles(&stage.roles)
-                    } else {
-                        s.role.clone()
-                    },
-                    reviewer,
-                    decision: s.decision.clone(),
-                    timestamp: s.created_at.clone(),
-                    comment: s.comment.clone(),
-                });
+            if s.stage_id == stage.stage_id && used.insert(&s.id) {
+                approvals.push(stage_decision(caller, s, Some(stage), &overrides));
             }
         }
-        if !stage_matched {
+        if approvals.len() == first {
             approvals.push(EcoApprovalSignoff {
                 stage_name: stage.name.clone(),
                 role: format_eco_stage_roles(&stage.roles),
-                reviewer: "-".to_string(),
-                decision: "pending".to_string(),
-                timestamp: "-".to_string(),
+                reviewer: "-".into(),
+                decision: "pending".into(),
+                timestamp: "-".into(),
                 comment: None,
             });
         }
     }
-    for s in recorded_signoffs {
-        if used_signoff_ids.contains(&s.id) {
-            continue;
+    for s in &recorded_signoffs {
+        if !used.contains(&s.id) {
+            approvals.push(stage_decision(caller, s, None, &overrides));
         }
-        let raw_reviewer = if !is_placeholder_owner(&s.actor_name) {
-            s.actor_name.as_str()
-        } else if !is_placeholder_owner(&s.actor_id) {
-            s.actor_id.as_str()
-        } else {
-            ""
-        };
-        let reviewer = if raw_reviewer.is_empty() {
-            "CCB Reviewer".to_string()
-        } else {
-            resolve_actor_id_label(caller, raw_reviewer, "CCB Reviewer")
-        };
-        approvals.push(EcoApprovalSignoff {
-            stage_name: s.stage_name,
-            role: s.role,
-            reviewer,
-            decision: s.decision,
-            timestamp: s.created_at,
-            comment: s.comment,
-        });
     }
 
     let mut checklist: Vec<EcoChecklistEntry> = db
-        .list_eco_checklist_items(&company, &eco_row.eco_id)
-        .unwrap_or_default()
+        .list_eco_checklist_items(&company, &eco_row.eco_id)?
         .into_iter()
         .map(|c| EcoChecklistEntry {
             label: c.label,
             required: c.required,
             completed: c.completed,
-            completed_by: c
-                .completed_by
-                .filter(|s| !is_placeholder_owner(s))
-                .map(|s| resolve_actor_id_label(caller, &s, "Engineering")),
+            completed_by: c.completed_by.as_deref().and_then(|id| resolve_actor_id_label_opt(caller, id)),
             completed_at: c.completed_at,
         })
         .collect();
@@ -611,8 +514,7 @@ pub fn render_eco_packet(
         }
     }
 
-    let packet_signers =
-        resolve_eco_packet_signers(caller, db, &company, &effective_eco, &approvals);
+    let packet_signers = packet_signers(caller, &events);
     let branding = company_branding_from_master(db, &company)?;
     let base_currency = db
         .with_reader(|conn| {
@@ -623,13 +525,10 @@ pub fn render_eco_packet(
         .flatten()
         .unwrap_or(Currency::USD);
 
-    let drafted_by = resolve_eco_drafted_by(
-        caller,
-        db,
-        &company,
-        &eco_row.eco_id,
-        effective_eco.drafted_by.as_deref(),
-    );
+    let drafted_by = effective_eco.drafted_by.as_deref()
+        .and_then(|id| resolve_actor_id_label_opt(caller, id))
+        .or_else(|| events.iter().find(|ev| ev.event_type == "eco.created")
+            .and_then(|ev| eco_actor(caller, ev, "drafted_by")));
 
     let actor_display = |actor_id: &str, fallback: Option<&str>| -> String {
         if let Some(resolved) = resolve_actor_id_label_opt(caller, actor_id) {
@@ -937,29 +836,11 @@ pub fn render_eco_packet(
         }
     }
 
-    let model_label = |f: &TenantFileRow| -> String {
-        match f
-            .revision
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(rev) => format!("{} (Rev {rev})", f.filename),
-            None => f.filename.clone(),
+    for (position, file) in [("Current", &before_file), ("Proposed", &after_file)] {
+        if let Some(f) = file {
+            let label = revision_file_label(&f.filename, &f.mime_type, f.revision.as_deref());
+            packet_notes.push(format!("{position} {label}"));
         }
-    };
-    match (&before_file, &after_file) {
-        (Some(b), Some(a)) => packet_notes.push(format!(
-            "3D model: {} replaced by {}.",
-            model_label(b),
-            model_label(a)
-        )),
-        (None, Some(a)) => packet_notes.push(format!("3D model: {}.", model_label(a))),
-        (Some(b), None) => packet_notes.push(format!(
-            "3D model: {}; no replacement attached yet.",
-            model_label(b)
-        )),
-        (None, None) => {}
     }
 
     let mut fit_runs_by_id: BTreeMap<String, CadFitRunRow> = BTreeMap::new();
@@ -1419,7 +1300,51 @@ pub fn render_capa_8d(
 
 #[cfg(test)]
 mod tests {
-    use super::format_eco_stage_roles;
+    use super::*;
+    use bomcad_erp_core::Actor;
+
+    #[test]
+    fn the_engineering_override_is_a_stage_decision_and_never_a_chair_signature() {
+        let actor = Actor::system_admin("reader");
+        let caller = DocsCaller {
+            actor: &actor,
+            display_name: "Paper copy requested by Lee",
+            email: "",
+            resolve_user: &|id| (id == "local-owner").then(|| ("Sam Rivera".into(), String::new())),
+        };
+        let signoff = EcoSignoffRow {
+            id: "step-1".into(),
+            company: CompanyCode::new("US01"),
+            eco_id: "ECO-1".into(),
+            stage_id: "eng".into(),
+            stage_name: "Engineering".into(),
+            decision: "approved".into(),
+            role: "engineer".into(),
+            actor_id: "local-owner".into(),
+            actor_name: "local-owner".into(),
+            comment: Some("Drawing checked".into()),
+            created_at: "2026-12-16T01:15:00Z".into(),
+        };
+        let row = stage_decision(caller, &signoff, None, &BTreeSet::from(["step-1"]));
+        assert_eq!(row.reviewer, "Sam Rivera");
+        assert_eq!(row.comment.as_deref(), Some("Owner override. Drawing checked"));
+        let other = stage_decision(caller, &signoff, None, &BTreeSet::from(["step-2"]));
+        assert_eq!(other.comment, signoff.comment);
+        let decision = EventEnvelope::new(
+            signoff.company.clone(), None, "local-owner", "ecm", "eco", &signoff.eco_id,
+            "eco.approved", serde_json::json!({"approved_by": "local-owner"}),
+        );
+        assert_eq!(packet_signers(caller, &[decision]), EcoPacketSigners::default());
+        assert_eq!(resolve_actor_id_label_opt(caller, "local-owner").as_deref(), Some("Sam Rivera"));
+        assert_eq!(resolve_actor_id_label_opt(caller, "system"), None);
+    }
+
+    #[test]
+    fn change_files_keep_their_own_kind_and_revision() {
+        assert_eq!(revision_file_label("valve.PDF", "application/pdf", Some("A")), "Drawing · valve.PDF (Rev A)");
+        assert_eq!(revision_file_label("valve.step", "", Some("B")), "3D model · valve.step (Rev B)");
+        assert_eq!(revision_file_label("steps.txt", "text/plain", None), "File · steps.txt");
+    }
 
     #[test]
     fn format_eco_stage_roles_lists_all_configured_roles() {

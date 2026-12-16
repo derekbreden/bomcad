@@ -271,7 +271,7 @@ fn is_uuid_like(raw: &str) -> bool {
 
 pub(crate) fn resolve_actor_id_label_opt(caller: DocsCaller<'_>, raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if is_placeholder_owner(trimmed) {
+    if trimmed.is_empty() {
         return None;
     }
     if let Some((display_name, email)) = (caller.resolve_user)(trimmed) {
@@ -282,7 +282,7 @@ pub(crate) fn resolve_actor_id_label_opt(caller: DocsCaller<'_>, raw: &str) -> O
             return Some(email.trim().to_string());
         }
     }
-    if is_uuid_like(trimmed) {
+    if is_placeholder_owner(trimmed) || is_uuid_like(trimmed) {
         return None;
     }
     Some(trimmed.to_string())

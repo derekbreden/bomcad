@@ -292,8 +292,7 @@ pub fn render_eco_release_packet_pdf(data: &EcoReleasePacketDoc) -> PdfResult<Ve
     render_eco_release_packet_pdf_with_signers(data, None)
 }
 
-/// Renders a formal ECO / ECN Release Package PDF with explicit CCB Chair and Document Control
-/// release signers populated in the signature block when approvals or implementation exist.
+/// The signature block records only explicitly supplied signers.
 pub fn render_eco_release_packet_pdf_with_signers(
     data: &EcoReleasePacketDoc,
     signers: Option<&EcoPacketSigners>,
@@ -339,7 +338,6 @@ pub fn render_eco_release_packet_pdf_with_signers(
         "PENDING APPROVAL" | "IN REVIEW" | "CHANGES REQUESTED" => BadgeStyle::Warn,
         _ => BadgeStyle::Teal,
     };
-    let is_released_or_implemented = matches!(status_upper.as_str(), "IMPLEMENTED" | "RELEASED");
 
     let prio_upper = if data.priority.trim().is_empty() {
         "STANDARD".to_string()
@@ -590,7 +588,7 @@ pub fn render_eco_release_packet_pdf_with_signers(
         TableColumn::new("Role", 94.0, Align::Left),
         TableColumn::new("Reviewer", 78.0, Align::Left),
         TableColumn::new("Decision", 74.0, Align::Center),
-        TableColumn::new("Timestamp", 80.0, Align::Left),
+        TableColumn::new("Time (UTC)", 80.0, Align::Left),
         TableColumn::new("Comment", 112.0, Align::Left),
     ];
     let app_rows: Vec<TableRow> = if data.approvals.is_empty() {
@@ -613,7 +611,7 @@ pub fn render_eco_release_packet_pdf_with_signers(
                     "CHANGES REQUESTED" => BadgeStyle::Warn,
                     _ => BadgeStyle::Neutral,
                 };
-                let reviewer = clean_actor_label(&a.reviewer, &data.branding.legal_name);
+                let reviewer = clean_actor_label(&a.reviewer).unwrap_or_else(|| "-".into());
                 TableRow::new(vec![
                     CellContent::Bold(a.stage_name.clone()),
                     CellContent::Text(a.role.clone()),
@@ -634,7 +632,7 @@ pub fn render_eco_release_packet_pdf_with_signers(
         TableColumn::new("Gate", 60.0, Align::Center),
         TableColumn::new("Status", 68.0, Align::Center),
         TableColumn::new("Verified By", 92.0, Align::Left),
-        TableColumn::new("Date", 70.0, Align::Left),
+        TableColumn::new("Date (UTC)", 70.0, Align::Left),
     ];
     let chk_rows: Vec<TableRow> = if data.checklist.is_empty() {
         vec![TableRow::texts([
@@ -662,7 +660,7 @@ pub fn render_eco_release_packet_pdf_with_signers(
                     CellContent::Text(
                         c.completed_by
                             .as_deref()
-                            .map(|s| clean_actor_label(s, &data.branding.legal_name))
+                            .and_then(clean_actor_label)
                             .unwrap_or_else(|| "-".to_string()),
                     ),
                     CellContent::Monospace(
@@ -680,52 +678,9 @@ pub fn render_eco_release_packet_pdf_with_signers(
     let originator = data
         .drafted_by
         .as_deref()
-        .map(|s| clean_actor_label(s, &data.branding.legal_name));
-    let fallback_ccb = data
-        .approvals
-        .iter()
-        .rev()
-        .find(|a| {
-            let dec = a.decision.trim().replace('_', " ").to_ascii_uppercase();
-            let rev = a.reviewer.trim();
-            matches!(dec.as_str(), "APPROVED" | "APPROVE" | "SIGNED")
-                && !rev.is_empty()
-                && rev != "-"
-        })
-        .map(|a| {
-            let name = clean_actor_label(&a.reviewer, &data.branding.legal_name);
-            let date_prefix: String = a.timestamp.trim().chars().take(10).collect();
-            if date_prefix.len() == 10 && date_prefix.chars().nth(4) == Some('-') {
-                format!("{name} ({date_prefix})")
-            } else {
-                name
-            }
-        });
-    let ccb_chair = signers
-        .and_then(|s| s.ccb_chair.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| fallback_ccb.clone());
-    let doc_control = signers
-        .and_then(|s| s.document_control.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            if is_released_or_implemented {
-                let base = fallback_ccb.or_else(|| originator.clone())?;
-                if base.contains('(') {
-                    Some(base)
-                } else if let Some(eff) = data.effective_date {
-                    Some(format!("{base} ({eff})"))
-                } else {
-                    Some(base)
-                }
-            } else {
-                None
-            }
-        });
+        .and_then(clean_actor_label);
+    let ccb_chair = signers.and_then(|s| s.ccb_chair.as_deref()).and_then(clean_actor_label);
+    let doc_control = signers.and_then(|s| s.document_control.as_deref()).and_then(clean_actor_label);
     draw_eco_signature_block(
         &mut doc,
         &[
@@ -1081,13 +1036,10 @@ fn format_compact_timestamp(raw: &str) -> String {
     }
 }
 
-fn clean_actor_label(raw: &str, fallback: &str) -> String {
-    let t = raw.trim();
-    if t.is_empty() || t.eq_ignore_ascii_case("local-owner") {
-        fallback.to_string()
-    } else {
-        t.to_string()
-    }
+fn clean_actor_label(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    (!name.is_empty() && name != "-" && !name.eq_ignore_ascii_case("local-owner"))
+        .then(|| name.to_owned())
 }
 
 #[cfg(test)]
@@ -1247,6 +1199,14 @@ mod tests {
             timestamp: "2026-05-18T14:00:00Z".to_string(),
             comment: Some("Approved after pressure cycle check.".to_string()),
         }];
+        for status in ["in_review", "approved", "implemented"] {
+            released.status = status.into();
+            let text = extract_pdf_text(&render_eco_release_packet_pdf(&released).unwrap());
+            assert!(text.contains("Elena Rostova"));
+            assert!(!text.contains("Elena Rostova (2026-05-18)"));
+            assert_eq!(text.matches("Elena Rostova").count(), 1);
+        }
+
         let released_pdf = render_eco_release_packet_pdf_with_signers(
             &released,
             Some(&EcoPacketSigners {
