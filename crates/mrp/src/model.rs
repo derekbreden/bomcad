@@ -866,11 +866,36 @@ pub struct IndependentDemand {
     pub qty: Decimal,
 }
 
-/// Open Work Order component reservation (`RESB`) consuming component availability in MRP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ReservationSource {
+    WorkOrder { work_order_id: String, reservation_id: String },
+    Transfer { transfer_id: String },
+}
+
+impl ReservationSource {
+    pub fn order_id(&self) -> &str {
+        match self {
+            Self::WorkOrder { work_order_id, .. } => work_order_id,
+            Self::Transfer { transfer_id } => transfer_id,
+        }
+    }
+
+    pub fn reference(&self) -> String {
+        match self {
+            Self::WorkOrder { work_order_id, reservation_id } => {
+                format!("RESB:{work_order_id}:{reservation_id}")
+            }
+            Self::Transfer { transfer_id } => transfer_id.clone(),
+        }
+    }
+}
+
+/// Components set aside for a build or stock committed to another plant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DependentReservation {
-    pub reservation_id: String,
-    pub work_order_id: String,
+    #[serde(flatten)]
+    pub source: ReservationSource,
     pub part_id: PartId,
     pub plant: PlantId,
     #[serde(default)]

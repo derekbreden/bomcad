@@ -9,7 +9,7 @@ afterEach(() => {
   localStorage.clear();
 });
 
-function openPlanning() {
+function openPlanning(lateShipment = false) {
   const submitted: Record<string, unknown>[] = [];
   const date = "2028-02-15";
   const transfer = { id: "PLO-A", plant: "A", part_id: "SPOOL", qty: "20", start_date: date,
@@ -21,6 +21,8 @@ function openPlanning() {
     change_qty: order.qty, available_qty: balance,
   });
   const exceptions = [
+    ...(lateShipment ? [{ plant: "B", part_id: "SPOOL", reference_id: "STO-EXP-0001", kind: "past_due",
+      qty: "13", sap_exception_group: 2, message: "Transfer STO-EXP-0001 was due to ship 2028-02-15." }] : []),
     { plant: "A", part_id: "SPOOL", reference_id: transfer.id, kind: "safety_stock_breach", qty: "9", sap_exception_group: 8 },
     { plant: "B", part_id: "SPOOL", reference_id: transfer.id, kind: "past_due", qty: "20", sap_exception_group: 2 },
     { plant: "B", part_id: "SPOOL", reference_id: make.id, kind: "past_due", qty: "10", sap_exception_group: 2 },
@@ -50,10 +52,13 @@ function openPlanning() {
       exceptions: exceptions.map((e) => ({ ...e, date })),
       md04_by_key: [
         { value: { plant: "A", part_id: "SPOOL", safety_stock: "15", rows: [
+          ...(lateShipment ? [{ date: "2028-02-22", kind: { scheduled_receipt: "stock_transfer_order" },
+            reference_id: "STO-EXP-0001", change_qty: "13", available_qty: "39" }] : []),
           { date, kind: "dependent_demand", reference_id: "RESB:WO-12:1", change_qty: "-12", available_qty: "6" },
           planned(transfer, "26"),
         ] } },
         { value: { plant: "B", part_id: "SPOOL", rows: [
+          ...(lateShipment ? [{ date, kind: "dependent_demand", reference_id: "STO-EXP-0001", change_qty: "-13", available_qty: "-5" }] : []),
           { date, kind: "dependent_demand", reference_id: transfer.id, change_qty: "-20", available_qty: "5" },
           planned(make, "15"),
         ] } },
@@ -118,4 +123,20 @@ it("follows the reservation to the work order with its rush priority", async () 
   fireEvent.click((await screen.findAllByText("Inspect"))[0]);
   expect(await screen.findByText("Rush")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "WO-12" })).toHaveAttribute("title", "Open work order WO-12");
+});
+
+it("moves a late shipment from the sending plant and checks both sides before cancelling it", async () => {
+  const submitted = openPlanning(true);
+  const row = (await screen.findByText("STO-EXP-0001")).closest("tr")!;
+  expect(row).toHaveTextContent("B → A");
+  fireEvent.click(within(row).getByRole("button", { name: "Reschedule" }));
+  const source = { reference_id: "STO-EXP-0001", plant: "B", part_id: "SPOOL" };
+  await waitFor(() => expect(submitted[0]).toMatchObject({ ...source, action: "reschedule" }));
+  fireEvent.click(within(row).getByRole("button", { name: /Actions for/ }));
+  fireEvent.click(await screen.findByText("Cancel transfer"));
+  const dialog = screen.getByRole("dialog");
+  expect(dialog).toHaveTextContent("releases the stock at B and removes the expected delivery at A");
+  expect(submitted).toHaveLength(1);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Cancel STO-EXP-0001" }));
+  await waitFor(() => expect(submitted[1]).toMatchObject({ ...source, action: "cancel" }));
 });

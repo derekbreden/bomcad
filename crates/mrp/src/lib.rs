@@ -36,7 +36,7 @@ pub use model::{
     LotSizingRule, MakeOrBuy, MakeOrBuyV2, Md04ElementKind, Md04List, Md04Row, MrpException,
     MrpExceptionKind, MrpInput, MrpOutput, MrpPart, MrpPartProfile, MrpPartV2, MrpType, MrpV2Input,
     PeggingLink, PlannedOrder, PlannedOrderKind, PlanningSegment, PlanningStrategy, PlantPartKey,
-    RescheduledReceipt, RootPegChain, ScheduledReceipt, SubcontractPlannedOrder, SupplyPeggingLink,
+    ReservationSource, RescheduledReceipt, RootPegChain, ScheduledReceipt, SubcontractPlannedOrder, SupplyPeggingLink,
     SupplyRef, SupplySource, DEFAULT_RESCHEDULING_HORIZON_DAYS,
 };
 pub use sap_extensions::{filter_valid_batches_with_mhdrz, is_batch_valid_on_with_mhdrz};

@@ -1027,8 +1027,9 @@ pub(crate) fn hydrate_live_mrp_v2(
                     due_date
                 };
                 mrp_v2.wo_reservations.push(DependentReservation {
-                    reservation_id: format!("STO-SHIP-{}", sto.sto_id),
-                    work_order_id: sto.sto_id.clone(),
+                    source: bomcad_mrp::ReservationSource::Transfer {
+                        transfer_id: sto.sto_id.clone(),
+                    },
                     part_id,
                     plant: sup_plant,
                     segment: seg,
@@ -1097,8 +1098,10 @@ pub(crate) fn hydrate_live_mrp_v2(
             let open_res = res.remaining_qty();
             if open_res > Decimal::ZERO {
                 mrp_v2.wo_reservations.push(DependentReservation {
-                    reservation_id: format!("RES-{}-{}", wo.id.0, res.part_id.0),
-                    work_order_id: wo.id.0.clone(),
+                    source: bomcad_mrp::ReservationSource::WorkOrder {
+                        reservation_id: format!("RES-{}-{}", wo.id.0, res.part_id.0),
+                        work_order_id: wo.id.0.clone(),
+                    },
                     part_id: res.part_id.clone(),
                     plant: wo.plant.clone(),
                     segment: wo_segment.clone(),

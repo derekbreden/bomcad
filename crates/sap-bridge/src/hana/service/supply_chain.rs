@@ -829,8 +829,10 @@ pub fn get_mrp_plan(db: &TenantDb, query: &MrpPlanQuery) -> HanaServiceResult<Va
             let open_res_qty = (res.required_qty - res.withdrawn_qty).max(Decimal::ZERO);
             if open_res_qty > Decimal::ZERO {
                 wo_reservations.push(DependentReservation {
-                    reservation_id: format!("RES-{}-{:04}", wo.aufnr, idx + 1),
-                    work_order_id: wo.aufnr.clone(),
+                    source: bomcad_mrp::ReservationSource::WorkOrder {
+                        reservation_id: format!("RES-{}-{:04}", wo.aufnr, idx + 1),
+                        work_order_id: wo.aufnr.clone(),
+                    },
                     part_id: PartId::from(res.matnr.as_str()),
                     plant: PlantId::from(wo.werks.as_str()),
                     segment: PlanningSegment::PlantUnrestricted,

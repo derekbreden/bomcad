@@ -2175,7 +2175,7 @@ export interface SaveMrpExceptionTriageRequest {
 export interface ExecuteMrpExceptionRequest {
   exception_code: string;
   reference_id: string;
-  action: "expedite" | "defer" | "cancel" | "create_order";
+  action: "expedite" | "defer" | "reschedule" | "cancel" | "create_order";
   target_date?: string;
   part_id?: string;
   plant?: string;
@@ -2489,6 +2489,7 @@ export interface SalesOrderLineAvailability {
 }
 
 export interface SalesOrderBlocker {
+  price_request?: string;
   line_no?: number;
   scheduled_for?: string;
   code: string;

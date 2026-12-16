@@ -13,6 +13,7 @@ export interface OrderReview {
   due: string;
   earliest?: string;
   purchaseOrder?: string;
+  cancelTransfer?: boolean;
   start?: string;
   reason?: string;
   demand?: string;
@@ -48,9 +49,9 @@ export function PlanningOrderReview({ order, onClose }: { order: OrderReview; on
       footer={
         <>
           <button type="button" className="btn" onClick={onClose} disabled={busy}>
-            {order.purchaseOrder ? "Keep order" : "Cancel"}
+            {order.purchaseOrder ? "Keep order" : order.cancelTransfer ? "Keep transfer" : "Cancel"}
           </button>
-          <button type="button" className={order.purchaseOrder ? "btn btn-danger" : "btn btn-primary"} onClick={() => void submit()} disabled={busy}>
+          <button type="button" className={order.purchaseOrder || order.cancelTransfer ? "btn btn-danger" : "btn btn-primary"} onClick={() => void submit()} disabled={busy}>
             {busy ? "Submitting…" : order.action}
           </button>
         </>

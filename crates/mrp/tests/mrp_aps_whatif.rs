@@ -2829,8 +2829,10 @@ fn w1c_multilevel_supply_pegging_across_po_resb_wo_to_sales_order() {
         },
     ];
     input.wo_reservations = vec![DependentReservation {
-        reservation_id: "RESB-1".into(),
-        work_order_id: "WO-200".into(),
+        source: bomcad_mrp::ReservationSource::WorkOrder {
+            reservation_id: "RESB-1".into(),
+            work_order_id: "WO-200".into(),
+        },
         part_id: PartId::new("RAW-FORGING"),
         plant: plant.clone(),
         segment: PlanningSegment::PlantUnrestricted,

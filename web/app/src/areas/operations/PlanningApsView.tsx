@@ -1729,6 +1729,19 @@ export function PlanningApsView() {
     return mapDemoMd04(DEMO_MD04_ROWS);
   }, [md04Extracted, hasRecords]);
 
+  const transfers = useMemo(() => {
+    const incoming = new Map(allMd04Rows.filter(r => r.mrpElement === "STO").map(r => [r.docRef, r]));
+    const routes = new Map<string, { source: string; plant: string; due: string }>();
+    for (const issue of allMd04Rows) {
+      if (issue.deltaQty >= 0) continue;
+      const receipt = incoming.get(issue.docRef);
+      if (receipt && receipt.partId === issue.partId && receipt.plant !== issue.plant) {
+        routes.set(issue.docRef, { source: issue.plant, plant: receipt.plant, due: receipt.date });
+      }
+    }
+    return routes;
+  }, [allMd04Rows]);
+
   const md04Rows = useMemo<PlanningMd04Row[]>(() => {
     if (focus) {
       return allMd04Rows.filter((r) => r.plant === focus.plantId && r.partId === focus.partId &&
@@ -2641,10 +2654,11 @@ export function PlanningApsView() {
       const targetDate = plan?.due ?? resolveOmduTargetDate(exc, action, effectivePlanDate);
       const resolvedQty = plan?.qty ?? Math.abs(parseDecimal(exc.qty));
       const resolvedPlant = exc.plant || plantFilter || undefined;
+      const transfer = transfers.get(exc.referenceId);
       const payload: ExecuteMrpExceptionRequest & { planning_date?: string } = {
         exception_code: exc.kind,
         reference_id: exc.referenceId,
-        action,
+        action: transfer && exc.kind === "past_due" && action === "expedite" ? "reschedule" : action,
         planning_date: effectivePlanDate,
         ...(targetDate ? { target_date: targetDate } : {}),
         ...(exc.partId ? { part_id: exc.partId } : {}),
@@ -2675,6 +2689,15 @@ export function PlanningApsView() {
           title: createdId ? `${formatEnumLabel(String(res.entity_kind ?? "order"))} ${createdId}${res.entity_kind === "planned_order" ? " firmed" : " created"}`
             : `Created order for ${exc.partId}`,
           detail: `${stockQty(resolvedQty)} of ${exc.partId}${resolvedPlant ? ` at ${resolvedPlant}` : ""}${updatedDue ? `, due ${formatShortDate(updatedDue, true)}` : ""}.`,
+        });
+      } else if (res.entity_kind === "stock_transfer_order") {
+        const cancelled = action === "cancel";
+        setOmduStatusByRef(prev => ({ ...prev, [exc.triageKey]: cancelled ? "cancelled" : "rescheduled" }));
+        pushToast({
+          tone: "ok",
+          title: `${exc.referenceId} ${cancelled ? "cancelled" : "rescheduled"}`,
+          detail: cancelled ? `${exc.qty} of ${exc.partId} released.`
+            : `Ships ${formatShortDate(updatedStart)} · arrives ${formatShortDate(updatedDue)}`,
         });
       } else if (action === "expedite" && (vendorAck === "expedite_requested" || exc.referenceId.toUpperCase().startsWith("PO-"))) {
         const statusKey = vendorAck || "expedite_requested";
@@ -4675,6 +4698,7 @@ export function PlanningApsView() {
                           const omduState = omduStatusByRef[exc.triageKey];
                           const trimmedRef = exc.referenceId.trim();
                           const docDisplay = formatPlanningDocumentLabel(trimmedRef);
+                          const transfer = transfers.get(trimmedRef);
                           const matchedPlo = plannedOrderById.get(trimmedRef);
                           const parentPlan = exc.dependent ? matchedPlo : undefined;
                           const orderLink = matchedPlo?.plant && ordersById.has(trimmedRef);
@@ -4706,7 +4730,7 @@ export function PlanningApsView() {
                           const basePoRef = trimmedRef.replace(/-L\d+$/i, "").toUpperCase();
                           const isDraftPoRef = isPoRef && poStatusById.get(basePoRef) === "draft";
                           const isBucketRef = /^BUCKET-/i.test(trimmedRef) || isInitialStockRef(trimmedRef);
-                          const canRescheduleExc = isPoRef
+                          const canRescheduleExc = transfer ? canPlan && !caps.is_agent : isPoRef
                             ? canPlan || canApprovePo || canCreatePo
                             : canPlan || canReleaseProd;
                           const canCancelDraftPo =
@@ -4714,13 +4738,22 @@ export function PlanningApsView() {
                             canCreatePo ||
                             canCreateDraftPo ||
                             (canPlan && (!isLiveServerConnected || caps.can_write_draft || caps.can_edit_planning_params));
-                          const canCancelExc = isPoRef
+                          const canCancelExc = transfer ? canPlan && !caps.is_agent : isPoRef
                             ? isDraftPoRef
                               ? canCancelDraftPo
                               : !caps.is_agent && (canApprovePo || caps.is_admin)
                             : canPlan || canReleaseProd;
                           const cancelOrder = () => {
                             const submit = () => handleExecuteOmdu(exc, "cancel");
+                            if (transfer) return setOrderReview({
+                              ...transfer,
+                              action: `Cancel ${trimmedRef}`,
+                              cancelTransfer: true,
+                              part: exc.partId,
+                              qty: parseDecimal(exc.qty),
+                              reason: `This releases the stock at ${transfer.source} and removes the expected delivery at ${transfer.plant}.`,
+                              submit,
+                            });
                             if (!isPoRef) return void submit();
                             setOrderReview({
                               action: `Cancel ${basePoRef}`,
@@ -4773,7 +4806,7 @@ export function PlanningApsView() {
                             ...(!isBucketRef && canCancelExc && triageMeta.primaryVerb !== "cancel" && triageMeta.primaryVerb !== "create_order"
                               ? [
                                   {
-                                    label: "Cancel order",
+                                    label: transfer ? "Cancel transfer" : "Cancel order",
                                     tone: "danger" as const,
                                     dividerBefore: true,
                                     testId: `omdu-cancel-${exc.referenceId}`,
@@ -4822,7 +4855,8 @@ export function PlanningApsView() {
                                   <RecordLink kind="purchase_order" id={basePoRef}>{docDisplay.label}</RecordLink>
                                 ) : (
                                   <div className={docDisplay.isCode ? "mono" : "num"} style={{ overflowWrap: "anywhere" }}>
-                                    {docDisplay.label}
+                                  {docDisplay.label}
+                                  {transfer && <div className="cell-muted">{transfer.source} → {transfer.plant}</div>}
                                   </div>
                                 )}
                                 {docPeg && (

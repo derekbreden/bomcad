@@ -807,8 +807,8 @@ pub(crate) fn compile_multiplant_plan(input: &MrpV2Input) -> ErpResult<CompiledM
     for res in &input.wo_reservations {
         if res.open_qty < Decimal::ZERO {
             return Err(ErpError::Validation(format!(
-                "work order reservation '{}' has negative open_qty",
-                res.reservation_id
+                "The quantity reserved for {} cannot be negative.",
+                res.source.order_id()
             )));
         }
         if res.open_qty > Decimal::ZERO {
@@ -1198,14 +1198,14 @@ pub(crate) fn compile_multiplant_plan(input: &MrpV2Input) -> ErpResult<CompiledM
         initial_demands.entry(key).or_default().push(DemandSlot {
             date: res.required_date,
             qty: res.open_qty,
-            reference_id: format!("RESB:{}:{}", res.work_order_id, res.reservation_id),
+            reference_id: res.source.reference(),
             is_independent: false,
             is_reservation: true,
             is_by_product_supply: false,
             source: root_source.clone(),
-            parent_planned_order_id: Some(res.work_order_id.clone()),
+            parent_planned_order_id: Some(res.source.order_id().to_owned()),
             parent_part_id: None,
-            root_demand_id: res.work_order_id.clone(),
+            root_demand_id: res.source.order_id().to_owned(),
             root_source,
             root_part_id: res.part_id.clone(),
             root_due_date: res.required_date,
@@ -1854,10 +1854,11 @@ fn plan_single_segment(
                     date: d.date,
                     recommended_date: Some(plan.planning_date),
                     qty: d.qty,
-                    message: format!(
-                        "Demand '{}' was needed {} and is still open",
-                        d.reference_id, d.date
-                    ),
+                    message: if d.is_reservation && d.reference_id == d.root_demand_id {
+                        format!("Transfer {} was due to ship {}.", d.root_demand_id, d.date)
+                    } else {
+                        format!("{} still needs these parts from {}.", d.root_demand_id, d.date)
+                    },
                     plant: Some(part.plant.clone()),
                     segment: key.segment.clone(),
                     sap_exception_group: 2,

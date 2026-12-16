@@ -794,8 +794,10 @@ fn sap_mrp_types_vb_nd_safety_time_assembly_scrap_discontinuation_and_resb() {
         .with_plant_stock("SKU-OLD-V1", "US-01", dec("4"))
         .with_plant_stock("SKU-RESB-COMP", "US-01", dec("10"))
         .with_wo_reservations(vec![DependentReservation {
-            reservation_id: "RESB-001".into(),
-            work_order_id: "WO-OPEN-77".into(),
+            source: bomcad_mrp::ReservationSource::WorkOrder {
+                reservation_id: "RESB-001".into(),
+                work_order_id: "WO-OPEN-77".into(),
+            },
             part_id: PartId::new("SKU-RESB-COMP"),
             plant: PlantId::new("US-01"),
             segment: PlanningSegment::PlantUnrestricted,
