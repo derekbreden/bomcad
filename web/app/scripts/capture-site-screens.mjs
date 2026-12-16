@@ -473,7 +473,7 @@ try {
     settle: 600,
   });
 
-  await sequence(["cad-plate", "cad-plate-pin", "cad-plate-revise", "cad-plate-solid", "cad-plate-sheet"],
+  await sequence(["cad-plate", "cad-plate-pin", "cad-plate-pattern", "cad-plate-revise", "cad-plate-solid", "cad-plate-sheet"],
     "engineering/parts?tab=plate", null, "cad", async (page, record, viewport) => {
       const studio = page.getByRole("dialog", { name: "Mounting plate" });
       const button = name => studio.getByRole("button", { name, exact: true });
@@ -486,6 +486,15 @@ try {
       await studio.locator(".plate-left [role=alert]").evaluate(node => node.scrollIntoView({ block: "end" }));
       await record("cad-plate-pin");
       await field("H1 X").fill("16");
+      await button("Bolt pattern").click();
+      await field("Choose mating drawing").setInputFiles(path.join(REPO, "docs", "mounting-plate", "Pump-flange.dxf"));
+      await studio.getByText(/Pump-flange.dxf/).waitFor();
+      await field("Angle").fill("90");
+      await field("Pin diameter").fill("5");
+      await studio.getByText("4 pins aligned").waitFor();
+      await top();
+      await record("cad-plate-pattern");
+      await button("← Back to plate").click();
       await button("Open drawing").click();
       await field("Open DXF or plate design").setInputFiles(path.join(REPO, "docs", "mounting-plate", "Motor-mount-B.plate.json"));
       await studio.getByText(/Added H6/).waitFor();

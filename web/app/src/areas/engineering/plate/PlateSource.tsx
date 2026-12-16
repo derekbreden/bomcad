@@ -5,7 +5,7 @@ import { bomcadApi } from "../../../api/client";
 import { arrayBufferToBase64, formatShortDate } from "../../../lib/format";
 import type { TenantFileMeta } from "../../../types/domain";
 import { drawingName, readPlate, revisions, title, type Plate } from "./drawing";
-import { missingUnits, readDxf } from "./dxf";
+import { missingUnits, openDrawing } from "./dxf";
 import { download } from "./PlateFiles";
 import { Measure } from "./PlateFields";
 import { PlatePlan } from "./PlatePlan";
@@ -13,8 +13,8 @@ import { PlatePlan } from "./PlatePlan";
 export type Vault = { tenant: string; company: string; files: TenantFileMeta[]; write: boolean };
 type Candidate = { plate: Plate; dxf?: string };
 
-export function PlateSource({ plate, vault, accept, close }: {
-  plate: Plate; vault?: Vault; accept: (drawing: Plate) => void; close: () => void;
+export function PlateSource({ plate, vault, accept, close, invalid }: {
+  invalid: boolean; plate: Plate; vault?: Vault; accept: (drawing: Plate) => void; close: () => void;
 }) {
   const picker = useRef<HTMLInputElement>(null);
   const client = useQueryClient();
@@ -31,10 +31,7 @@ export function PlateSource({ plate, vault, accept, close }: {
     setError("");
     setPending(undefined);
     try {
-      if (/\.dxf$/i.test(name)) {
-        const source = readDxf(text, name, unit);
-        setPending({ plate: source.plate, dxf: "DXF · " + source.unit + " · Lower left (" + source.left + ", " + source.bottom + ") becomes (0, 0) mm." });
-      } else setPending({ plate: readPlate(JSON.parse(text)) });
+      setPending(openDrawing(name, text, unit));
     } catch (error) {
       if (error instanceof Error && error.message === missingUnits) setAmbiguous({ name, text });
       else setError(error instanceof Error && !(error instanceof SyntaxError) ? error.message : "Choose a DXF drawing or a Bomcad plate design file.");
@@ -123,7 +120,7 @@ export function PlateSource({ plate, vault, accept, close }: {
           </div>
         </>}
         {edits.length ? <ul>{edits.map((v, i) => <li key={i}>{v}</li>)}</ul> : <p>Matching dimensions and positions.</p>}
-        <button type="button" className="btn btn-primary" onClick={() => accept(pending.plate)}>Use drawing</button>
+        <button type="button" className="btn btn-primary" disabled={invalid} onClick={() => accept(pending.plate)}>Use drawing</button>
       </div>
     </div> : <div className="plate-source-info">
       <section>

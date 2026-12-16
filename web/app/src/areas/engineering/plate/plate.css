@@ -11,6 +11,7 @@
 .plate-studio button:disabled, .plate-tools button:disabled { opacity: .42; cursor: default; }
 .plate-studio p { margin: 0; color: var(--text-secondary); }
 .plate-studio [role=alert], .plate-studio [aria-invalid=true] { color: var(--err-ink); }
+.plate-studio input.input[aria-invalid=true] { border-color: var(--err-ink); outline-color: var(--err-ink); }
 .plate-ok { color: var(--ok-ink, var(--accent-ink)); }
 .plate-work { min-width: 0; display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(331px, 1fr); gap: 24px; }
 .plate-stage {
@@ -73,6 +74,16 @@
 .plate-sheet :is(td, th) { border-bottom: 1px solid #b5c7d1; text-align: right; padding: 5px 0; background: none; color: inherit; }
 .plate-sheet th:first-child { text-align: left; }
 .plate-print { display: none; }
+.plate-targets {display: flex; flex-wrap: wrap; gap: 6px 14px; max-height: 112px; overflow-y: auto; }
+.plate-targets label, .plate-side .plate-drill { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-primary); }
+.plate-targets input, .plate-drill input { accent-color: var(--accent-ink); }
+.plate-fit { max-height: 155px; }
+.plate-fit table { table-layout: auto; }
+.plate-fit table :is(th,td) { width: auto; text-align: right; padding: 3px; }
+.plate-fit tr[data-error=true] :is(td,th) { color: var(--err-ink); }
+.plate-fit table th:first-child { text-align: left; }
+.plate-fit table th:last-child { width: auto; }
+.plate-line .btn[aria-pressed=true] { color: var(--accent-ink); border-color: var(--accent-ink); }
 @media screen and (max-width: 840px) {
   .plate-work { grid-template-columns: minmax(0,1fr); gap: 12px; }
   .plate-line, .plate-tools { gap: 7px; font-size: 12px; }

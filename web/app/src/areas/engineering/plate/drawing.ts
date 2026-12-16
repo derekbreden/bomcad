@@ -29,7 +29,7 @@ export function mm(n: number, minimum?: number) {
   const rounded = Number(n.toFixed(2));
   if (minimum != null && n < minimum - eps && rounded >= minimum) return "<" + minimum + " mm";
   if (Math.abs(n) < eps) return "0 mm";
-  if (rounded === 0) return (n < 0 ? "−" : "") + "<0.01 mm";
+  if (rounded === 0) return n < 0 ? "−0.01 to 0 mm" : "<0.01 mm";
   return (Math.abs(rounded - n) > eps ? "≈" : "") + rounded + " mm";
 }
 
@@ -157,7 +157,7 @@ export function plateChecks(plate: Plate) {
   for (const pin of fixture?.pins ?? []) {
     const delta = (h: Bore) => (h.diameter - pin.diameter) / 2 - distance(h, pin);
     const bore = holes.reduce<Bore | undefined>((best, h) => !best || delta(h) > delta(best) ? h : best, undefined);
-    if (!bore) {
+    if (!bore || between(bore, pin) >= -eps) {
       problem(pin.id + " needs a matching hole.");
       continue;
     }

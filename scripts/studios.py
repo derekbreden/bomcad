@@ -163,7 +163,8 @@ def try_it(key, *, bracket=False):
     if key == "plate":
         return f'''<div class="actions">{button}
           <a class="text-link" href="../mounting-plate/Motor-mount-A.dxf" download>Profile A (.dxf)</a>
-          <a class="text-link" href="../mounting-plate/Motor-mount-B.plate.json" download>Design B (.json)</a></div>
+          <a class="text-link" href="../mounting-plate/Motor-mount-B.plate.json" download>Design B (.json)</a>
+          <a class="text-link" href="../mounting-plate/Pump-flange.dxf" download>Pump flange (.dxf)</a></div>
           <p class="free">No sign-up or installation · Files stay on this device</p>'''
     if bracket or key == "compare":
         files = bracket_link() if bracket else bracket_link("A") + bracket_link("B")
@@ -231,6 +232,7 @@ CROPS = {
     "cad-step": (250, 120, 1100, 760),
     "cad-plate": (100, 60, 1400, 880),
     "cad-plate-pin": (100, 60, 1400, 880),
+    "cad-plate-pattern": (100, 60, 1400, 880),
     "cad-plate-revise": (100, 60, 1400, 880),
     "cad-plate-solid": (100, 60, 1400, 880),
     "cad-plate-sheet": (375, 60, 850, 880),

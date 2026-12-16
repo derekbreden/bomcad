@@ -1,15 +1,23 @@
-import { useState } from "react";
+import { createContext, useContext, useEffect, useState, type Dispatch, type SetStateAction } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { holeLimit, mm, nextId, plateChecks, roundMm, wall, type Bore, type Plate } from "./drawing";
+
+export const MeasureErrors = createContext<Dispatch<SetStateAction<number>> | undefined>(undefined);
 
 type Setter = (plate: Plate) => void;
 
 export function Measure({ label, value, change, minimum = 0.01 }: {
   label: string; value: number; change: (v: number) => void; minimum?: number;
 }) {
+  const report = useContext(MeasureErrors);
   const [draft, edit] = useState<string>();
   const invalid = draft !== undefined && (!/^-?(?:\d+\.?\d*|\.\d+)$/.test(draft)
     || Number(draft) < minimum || Number(draft) > 10000 || roundMm(Number(draft)) !== Number(draft));
+  useEffect(() => {
+    if (!report || !invalid) return;
+    report(n => n + 1);
+    return () => report(n => n - 1);
+  }, [report, invalid]);
   return <input aria-label={label} aria-invalid={invalid} className="input" inputMode="decimal"
     value={draft ?? value} onFocus={e => e.currentTarget.select()} onChange={e => {
       const s = e.target.value;
@@ -19,7 +27,7 @@ export function Measure({ label, value, change, minimum = 0.01 }: {
     }} onKeyDown={ev => {
       if (ev.key === "Enter") ev.currentTarget.blur();
       if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); edit(undefined); }
-    }} onBlur={() => edit(undefined)} />;
+    }} onBlur={() => { if (!invalid) edit(undefined); }} />;
 }
 
 export function PlateSize({ plate, set }: { plate: Plate; set: Setter }) {

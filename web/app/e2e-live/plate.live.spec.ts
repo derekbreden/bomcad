@@ -183,3 +183,62 @@ test("a shop prices twelve plates and gets precisely the drawing that engineerin
     await server.stop();
   }
 });
+
+test("a pump flange drawing adds the four rotated bolt holes and leaves the shaft opening alone", async ({page}, info) => {
+  const server = await startLiveBomcadServer();
+  try {
+    await server.apiFetch("/tenants/seed-sample", { method: "POST", body: { sample: "hardware_d2c", slug: "assembly" } });
+    await server.authenticatePage(page, "#assembly/engineering/parts");
+    await page.goto(server.url + "/?tenant=assembly#engineering/parts?tab=plate");
+    const plate = page.getByRole("dialog", { name: "Mounting plate" });
+    const button = (name: string) => plate.getByRole("button", { name, exact: true });
+    const field = (name: string) => plate.getByLabel(name, { exact: true });
+    const download = async (label: string) => {
+      const task = page.waitForEvent("download");
+      await button(label).click();
+      return task;
+    };
+    await button("Bolt pattern").click();
+    await field("Pitch circle diameter").fill("0");
+    await field("Angle").focus();
+    await expect(field("Pitch circle diameter")).toHaveAttribute("aria-invalid", "true");
+    await expect(button("Use pattern")).toBeDisabled();
+    await field("Pitch circle diameter").fill("42");
+    await expect(button("Use pattern")).toBeDisabled();
+    await field("Pitch circle diameter").fill("70");
+    await field("Angle").fill("0");
+    await button("Use pattern").click();
+    await expect(field("H6 X")).toHaveValue("115");
+    await button("Undo plate edit").click();
+    await button("Bolt pattern").click();
+    await field("Choose mating drawing").setInputFiles(path.resolve("../../docs/mounting-plate/Pump-flange.dxf"));
+    await expect(plate).toContainText("Pump-flange.dxf");
+    await expect(button("Use pattern")).toBeDisabled();
+    await field("Angle").fill("90");
+    await field("Pin diameter").fill("5");
+    const drill = field("Add holes at missing centers");
+    await drill.uncheck();
+    await expect(button("Use pattern")).toBeDisabled();
+    await expect(plate).toContainText("needs a matching hole");
+    await drill.check();
+    await expect(plate).toContainText("0.25 mm");
+    await page.screenshot({ path: info.outputPath("flange.png") });
+    await button("Use pattern").click();
+    await field("Rev").fill("B");
+    const file = await download("Save design");
+    const adapter = await drawing(file);
+    expect(adapter.holes).toHaveLength(9);
+    expect(adapter.holes[4]).toEqual({ id: "H5", diameter: 36, x: 80, y: 50 });
+    expect(adapter.holes.slice(5).map(h => [h.x, h.y, h.diameter])).toEqual([
+      [98, 25, 5.5], [98, 75, 5.5], [62, 75, 5.5], [62, 25, 5.5],
+    ]);
+    expect(adapter.fixture?.pins).toHaveLength(8);
+    await file.saveAs(info.outputPath("Adapter-B.plate.json"));
+    const step = await download("STEP");
+    await verifySolid(await fs.readFile(await step.path()), adapter);
+    await step.saveAs(info.outputPath("Adapter-B.step"));
+    await (await download("DXF")).saveAs(info.outputPath("Adapter-B.dxf"));
+  } finally {
+    await server.stop();
+  }
+});

@@ -6,6 +6,7 @@ type Props = {
   plate: Plate;
   selected?: string;
   reference?: Plate;
+  pattern?: { ids: string[]; pins: string[]; x: number; y: number; pitch?: number; outline?: { width: number; height: number; angle: number } };
   sheet?: boolean;
   onSelect?: (hole: Bore) => void;
   onMove?: (id: string, point: Point, finished: boolean) => void;
@@ -28,7 +29,7 @@ function Dim({ x, y, length, value, vertical, accent }: {
   </g>;
 }
 
-export function PlatePlan({ plate, selected, onSelect, onMove, onPlace, snap = 1, reference, sheet }: Props) {
+export function PlatePlan({ plate, selected, onSelect, onMove, onPlace, snap = 1, reference, sheet, pattern }: Props) {
   const root = useRef<SVGSVGElement>(null);
   const drag = useRef<{ id: string; offset: Point; start: Point; pointer: number; moved: boolean } | undefined>(undefined);
   const w = Math.max(plate.width, .01), h = Math.max(plate.height, .01);
@@ -40,6 +41,7 @@ export function PlatePlan({ plate, selected, onSelect, onMove, onPlace, snap = 1
   const { errors } = plateChecks(plate);
   const selectedHole = plate.holes.find(h => h.id === selected);
   const invalid = (id: string) => errors.some(e => e.ids.includes(id));
+  const invalidPin = (id: string) => errors.some(e => e.message.startsWith(id + " "));
   const inside = (p: Point) => p.x >= 0 && p.x <= w && p.y >= 0 && p.y <= h;
   const point = (ev: PointerEvent) => {
     const local = new DOMPoint(ev.clientX, ev.clientY).matrixTransform(root.current!.getScreenCTM()!.inverse());
@@ -112,11 +114,18 @@ export function PlatePlan({ plate, selected, onSelect, onMove, onPlace, snap = 1
       <text x={l} y={405} fontSize="13" stroke="none" visibility={selectedHole && !sheet ? "hidden" : "visible"}>X →  ·  Y ↑</text>
       <text x={r} y={405} textAnchor="end" fontSize="13" stroke="none">{plate.thickness} mm thick</text>
     </g>
+    {pattern && <g stroke="#9a6c17" strokeDasharray="5 4" fill="none" strokeWidth="1.2" transform={"translate(" + X(pattern.x) + " " + Y(pattern.y) + ")"}>
+      {pattern.pitch && <circle r={pattern.pitch * scale / 2}/>}
+      {pattern.outline && <rect x={-pattern.outline.width * scale / 2} y={-pattern.outline.height * scale / 2}
+        width={pattern.outline.width * scale} height={pattern.outline.height * scale}
+        transform={"rotate(" + -pattern.outline.angle + ")"}/>}
+      <path d="M-12 0H12M0 -12V12"/>
+    </g>}
     {reference?.holes.map(h => <circle key={h.id} cx={X(h.x)} cy={Y(h.y)} r={h.diameter * scale / 2}
       stroke="#a15d00" strokeWidth="2.5" strokeDasharray="4 3" fill="none" pointerEvents="none" />)}
     {plate.holes.map(hole => {
       const x = X(hole.x), y = Y(hole.y), radius = Math.min(660, hole.diameter * scale / 2);
-      const active = selected === hole.id;
+      const active = selected === hole.id || pattern?.ids.includes(hole.id);
       const color = invalid(hole.id) ? "#ba3528" : active ? "#026f61" : "#234a68";
       const above = y - t > radius + 19;
       return <g key={hole.id} transform={"translate(" + x + " " + y + ")"}
@@ -132,7 +141,7 @@ export function PlatePlan({ plate, selected, onSelect, onMove, onPlace, snap = 1
       </g>;
     })}
     {!sheet && plate.fixture?.pins.map(pin => <circle key={pin.id} cx={X(pin.x)} cy={Y(pin.y)}
-      r={pin.diameter * scale / 2} fill="#d08a141f" stroke="#ab7210" strokeWidth="1.5"
+      r={pin.diameter * scale / 2} fill={pattern?.pins.includes(pin.id) ? "#e6aa3250" : "#d08a141f"} stroke={invalidPin(pin.id) ? "#ba3528" : "#ab7210"} strokeWidth="1.5"
       strokeDasharray="4 2" pointerEvents="none" />)}
   </svg>;
 }
