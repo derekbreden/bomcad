@@ -9,7 +9,7 @@ import { InvoiceBalance, useOpenInvoice } from "./InvoiceBalance";
 import { useAppState } from "../../state/AppStateContext";
 import type { SalesOrderRecord } from "../../types/domain";
 import { CreateInvoiceModal, type DeliveryInvoice } from "../books/components/InvoiceModals";
-import { nonStock } from "./SalesQuoteModel";
+import { nonStock, serviceVisitId } from "./SalesQuoteModel";
 import { sampleMargin, type SampleDelivery } from "./sampleMargin";
 import { BatchHistory, MarginChange } from "./BatchHistory";
 import { cashEntry, deliveryResult, postedMargin, type History, type Margin as View, type Entry } from "./marginFacts";
@@ -21,7 +21,7 @@ type Input = Omit<Expense, "company" | "expected_version"> | { action: "remove";
 
 const labels: Record<string, string> = {
   shipment: "Goods shipped", restocked: "Returned to stock", scrapped: "Written off", replacement: "Replacement",
-  invoice: "Invoice", credit: "Credit", exchange: "Exchange", goods: "Goods cost", excluded: "Excluded",
+  invoice: "Invoice", reversed: "Reversed document", credit: "Credit", exchange: "Exchange", goods: "Goods cost", excluded: "Excluded",
   freight: "Outbound freight", packaging: "Packaging", labor: "Extra labor", outside: "Outside service", other: "Other cost",
 };
 const bookKinds = ["invoice", "credit", "exchange"];
@@ -68,7 +68,7 @@ function SampleMargin({ order, tenant, history, kinds }: Props) {
 
 function PostedMargin({ order, tenant, history, kinds }: Props) {
   const client = useQueryClient();
-  const { path, options } = postedMargin(tenant, order);
+  const { path, invoicePath, options } = postedMargin(tenant, order);
   const { queryKey } = options;
   const query = useQuery(options);
   if (query.isError) return (
@@ -80,34 +80,38 @@ function PostedMargin({ order, tenant, history, kinds }: Props) {
   const view = query.data;
   if (!view?.lines) return null;
   const version = view.version;
-  async function save(change: Input) {
-    const body: Change = { ...change, expected_version: version, company: order.company };
+  async function post(url: string, body: Record<string, unknown>) {
     try {
       await client.cancelQueries({queryKey});
-      const updated = await apiRequest<View>(path, {method: "POST", body});
+      const updated = await apiRequest<View>(url, {method: "POST", body});
       client.setQueryData(queryKey, updated);
     } catch (error) {
       void query.refetch();
       throw error;
     }
   }
-  return <MarginPanel kinds={kinds} order={order} history={history} view={view} save={save} />;
+  return <MarginPanel kinds={kinds} order={order} history={history} view={view}
+    save={change => post(path, { ...change, expected_version: version, company: order.company } satisfies Change)}
+    postDelivery={body => post(invoicePath, { ...body, expected_version: version, currency: order.currency })} />;
 }
 
-function invoiceFor(order: SalesOrderRecord, view: View, invoiceId: string, kinds?: CatalogKinds): DeliveryInvoice {
+type PostDelivery = DeliveryInvoice["order"]["post"];
+
+function invoiceFor(order: SalesOrderRecord, view: View, invoiceId: string, post: PostDelivery, kinds?: CatalogKinds): DeliveryInvoice {
   return {
     customerId: order.customer_id,
     customerName: view.customer_name,
     order: {
-      id: order.id, invoiceId, company: order.company, customerPo: order.customer_po,
+      id: order.id, invoiceId, post, company: order.company, customerPo: order.customer_po,
       termsDays: order.payment_terms_days, shipTo: order.ship_to, currency: order.currency,
     },
     lines: order.lines.flatMap(line => {
       const remaining = view.lines.find(l => l.line_no === line.line_no)?.unbilled;
-      const work = kinds?.get(line.item_id) === "service";
+      const job = serviceVisitId(line);
+      const work = Boolean(job) || kinds?.get(line.item_id) === "service";
       const description = line.description.trim() || line.item_id;
       return remaining && Number(remaining) > 0 ? [{
-        part_id: line.item_id, description: work && line.unit !== "ea" ? `${description} (${line.unit})` : description,
+        line_no: line.line_no, job, part_id: line.item_id, description: work && line.unit !== "ea" ? `${description} (${line.unit})` : description,
         quantity: remaining, unit_price: line.unit_price, is_service: work,
       }] : [];
     }),
@@ -118,7 +122,8 @@ function ratio(value: number, sales: number) {
   return sales > 0 ? ` · ${(100 * value / sales).toFixed(1)}%` : "";
 }
 
-function MarginPanel({ order, view, history, save, kinds }: {
+function MarginPanel({ order, view, history, save, kinds, postDelivery }: {
+  postDelivery?: PostDelivery;
   kinds?: CatalogKinds;
   history?: History;
   order: SalesOrderRecord;
@@ -145,7 +150,7 @@ function MarginPanel({ order, view, history, save, kinds }: {
       ? `${Number(qty)} ${line.unit} · ${line.description}` : `${Number(qty)} × ${line?.item_id}`;
   };
   const unbilled = view.lines.some(l => Number(l.unbilled) > 0);
-  const invoiceId = `INV-${order.id}-${view.entries.filter(e => e.kind === "invoice").length + 1}`;
+  const invoiceId = `INV-${order.id}-${view.entries.filter(e => e.kind === "invoice" || e.kind === "reversed").length + 1}`;
   const priorInvoice = view.available.some(e => e.reference === invoiceId && e.kind === "invoice");
   const net = Number(view.invoiced) - Number(view.credits);
   const extra = Number(view.additional_cost);
@@ -176,7 +181,7 @@ function MarginPanel({ order, view, history, save, kinds }: {
     setForm("link");
     if (priorInvoice) setSelected(invoiceId);
   }
-  async function submit(input: Input, posted = false) {
+  async function submit(input: Input) {
     if (pending) return;
     setPending(true);
     setError("");
@@ -185,8 +190,7 @@ function MarginPanel({ order, view, history, save, kinds }: {
       clear();
       setExpanded(true);
     } catch (err) {
-      const notice = posted && input.action === "link" ? `Books posted ${input.document_id}. Link that invoice here. ` : "";
-      setError(notice + formatApiError(err).message);
+      setError(formatApiError(err).message);
     } finally { setPending(false); }
   }
   function linkButton(entry: Entry) {
@@ -194,10 +198,10 @@ function MarginPanel({ order, view, history, save, kinds }: {
       {entry.reference}<ArrowUpRight size={13} aria-hidden />
     </button>;
   }
-  const invoiceButton = view.can_invoice && !priorInvoice && (
+  const invoiceButton = postDelivery && view.can_invoice && !priorInvoice && (
     <button type="button" className="btn btn-primary" disabled={pending} onClick={() => {
       clear();
-      setInvoice(invoiceFor(order, view, invoiceId, kinds));
+      setInvoice(invoiceFor(order, view, invoiceId, postDelivery, kinds));
     }}><ReceiptText size={14} /> Invoice delivery</button>
   );
   const included = (value: number | string, label: string) => (
@@ -367,7 +371,7 @@ function MarginPanel({ order, view, history, save, kinds }: {
       </div>}
       {invoice && createPortal(<CreateInvoiceModal open prefill={invoice}
         onClose={() => setInvoice(undefined)}
-        onPosted={(_date, document_id) => void submit({action: "link", document_id}, true)}
+        onPosted={() => setExpanded(true)}
       />, document.body)}
     </section>
   );

@@ -41,6 +41,8 @@ export const workBoard: Board = sampleWork ? {
   listSprints: async (...args) => (await trialWork(args[0])).issues.listSprints(...args),
   createSprint: async (...args) => (await trialWork(args[0])).issues.createSprint(...args),
   startSprint: async (...args) => (await trialWork(args[0])).issues.startSprint(...args),
+  releaseReview: async (...args) => (await trialWork(args[0])).issues.releaseReview(...args),
+  decideRelease: async (...args) => (await trialWork(args[0])).issues.decideRelease(...args),
   completeSprint: async (...args) => (await trialWork(args[0])).issues.completeSprint(...args),
   getMetrics: async (...args) => (await trialWork(args[0])).issues.getMetrics(...args),
   addLink: async (...args) => (await trialWork(args[0])).issues.addLink(...args),
@@ -129,6 +131,7 @@ export function useJobs(enabled = true) {
   return useQuery({
     queryKey: ["service-jobs", activeTenant, authUser?.email],
     gcTime: inBrowserSample ? Infinity : undefined,
+    refetchOnMount: inBrowserSample ? true : "always",
     queryFn: async () => sampleWork ? (await trialWork(activeTenant)).jobs() : bomcadApi.booksOp<Job[]>(activeTenant, "books.service.jobs.list", {}),
     enabled: (inBrowserSample || liveAuthenticated) && enabled,
     retry: false,

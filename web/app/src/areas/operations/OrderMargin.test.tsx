@@ -41,15 +41,14 @@ it("bills only the four remaining delivered valves and uses the order’s exact 
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const path = new URL(String(input), "http://localhost").pathname;
     const body = JSON.parse(String(init?.body ?? "{}"));
-    if (path.endsWith("/orders/SO-17/margin")) {
-      if (init?.method !== "POST") return ok(view);
-      writes.push(body);
+    if (init?.method === "POST" && (path.includes("/orders/") || path.endsWith("/op/books.invoices.create"))) writes.push(body);
+    if (path.endsWith("/orders/SO-17/margin")) return ok(view);
+    if (path.endsWith("/orders/SO-17/invoice")) {
       return ok({...view, version: 2, can_invoice: false, invoiced: "300", contribution: "148",
         lines: [{...view.lines[0], unbilled: "0"}],
-        entries: [...view.entries, {kind: "invoice", reference: body.document_id, amount: "200", date: "2026-04-06", detail: "V1 × 4"}],
+        entries: [...view.entries, {kind: "invoice", reference: body.invoice_id, amount: "200", date: "2026-04-06", detail: "V1 × 4"}],
       });
     }
-    if (path.endsWith("/op/books.invoices.create")) writes.push(body);
     return ok({});
   });
   renderLive("midwest", "enterprise_mfg", <OrderMargin order={sale} />);
@@ -59,13 +58,12 @@ it("bills only the four remaining delivered valves and uses the order’s exact 
   expect(drawer.queryByText(/27\.50|135\.00|152\.00|Q1/)).toBeNull();
   expect(drawer.getByLabelText("Due Date")).toHaveValue(todayIsoDate());
   fireEvent.click(drawer.getByTestId("submit-create-invoice-btn"));
-  await waitFor(() => expect(writes).toHaveLength(2));
+  await waitFor(() => expect(writes).toHaveLength(1));
   expect(writes[0]).toMatchObject({
     company: "US01", customer_po: "D-84", invoice_id: "INV-SO-17-2", customer_id: "C1", ship_to_state: "WI", ship_to_city: "Waukesha",
-    lines: [{part_id: "V1", quantity: "4", unit_price: "50.00"}],
+    expected_version: 1, currency: "USD", lines: [{line_no: 1, part_id: "V1", quantity: "4", unit_price: "50.00"}],
   });
   expect(JSON.stringify(writes[0])).not.toMatch(/configuration|estimated_unit_cost|Q1/);
-  expect(writes[1]).toEqual({company: "US01", expected_version: 1, action: "link", document_id: "INV-SO-17-2"});
   expect(await screen.findByText("+$13.00")).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Invoice delivery" })).toBeNull();
   fireEvent.click(screen.getByRole("button", {name: "INV-SO-17-2"}));
@@ -82,7 +80,10 @@ it("bills completed labor as a service alongside delivered goods and keeps the c
     if (path.endsWith("/orders/SO-17/margin")) return ok({
       ...view, lines: [...view.lines, {line_no: 2, unbilled: "8", uncosted: "8"}],
     });
-    if (path.endsWith("/op/books.invoices.create")) writes.push(JSON.parse(String(init?.body)));
+    if (path.endsWith("/orders/SO-17/invoice")) {
+      writes.push(JSON.parse(String(init?.body)));
+      return ok({...view, can_invoice: false});
+    }
     return ok({});
   });
   renderLive("midwest", "enterprise_mfg", <OrderMargin order={order} kinds={new Map([["INSTALL", "service"]])}/>);
@@ -93,8 +94,72 @@ it("bills completed labor as a service alongside delivered goods and keeps the c
   fireEvent.click(drawer.getByTestId("submit-create-invoice-btn"));
   await waitFor(() => expect(writes[0]).toMatchObject({ lines: [
     {part_id: "V1", quantity: "4", is_service: false},
-    {part_id: "INSTALL", quantity: "8", is_service: true, unit_price: "95"},
+    {line_no: 2, part_id: "INSTALL", quantity: "8", is_service: true, unit_price: "95"},
   ] }));
+});
+
+it("keeps two visits on the same service code distinct when the second one was invoiced first", async () => {
+  const order: SalesOrderRecord = { ...sale, lines: [10, 20].map((line_no, i) => ({
+    line_no, item_id: "INSTALL", description: "Install the lights", qty_ordered: "2", qty_shipped: "2",
+    unit: "hr", unit_price: "95", configuration_json: { service_visit_id: String(101 + i) },
+  })) };
+  const posted = {
+    ...view, entries: [{ kind: "invoice", date: "2026-04-06", reference: "INV-SO-17-1", amount: "190", detail: "" }],
+    lines: [{ line_no: 10, unbilled: "2", uncosted: "2" }, { line_no: 20, unbilled: "0", uncosted: "2" }],
+  };
+  const invoices: Record<string, unknown>[] = [];
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const path = new URL(String(input), "http://localhost").pathname;
+    if (path.endsWith("/orders/SO-17/margin")) return ok(posted);
+    if (path.endsWith("/orders/SO-17/invoice")) {
+      invoices.push(JSON.parse(String(init?.body)));
+      return ok({...posted, can_invoice: false});
+    }
+    return ok({});
+  });
+  renderLive("midwest", "enterprise_mfg", <OrderMargin order={order} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Invoice delivery" }));
+  const drawer = within(await screen.findByTestId("create-invoice-drawer"));
+  expect(drawer.getByText("Job 101 · Order line 10")).toBeVisible();
+  expect(drawer.queryByText(/Job 102/)).toBeNull();
+  fireEvent.click(drawer.getByTestId("submit-create-invoice-btn"));
+  await waitFor(() => expect(invoices).toHaveLength(1));
+  expect(invoices[0]).toMatchObject({
+    invoice_id: "INV-SO-17-2", expected_version: 1,
+    lines: [{ line_no: 10, part_id: "INSTALL", quantity: "2", unit_price: "95", is_service: true }],
+  });
+  expect(JSON.stringify(invoices[0])).not.toMatch(/\bJob (101|102)\b|service_visit_id/);
+});
+
+it("retries the same replacement invoice if Books accepted it before the connection dropped", async () => {
+  const previous = {kind: "reversed", reference: "INV-SO-17-1", date: "2026-04-06", amount: "0", detail: "Reversed in Books"};
+  const initial = {...view, entries: [previous], invoiced: "0", lines: [{...view.lines[0], unbilled: "6"}]};
+  const posted = {...initial, version: 2, invoiced: "300", can_invoice: false,
+    entries: [previous, {...previous, kind: "invoice", reference: "INV-SO-17-2", amount: "300", detail: "V1 × 6"}],
+    lines: [{...view.lines[0], unbilled: "0"}]};
+  const attempts: Record<string, unknown>[] = [];
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const path = new URL(String(input), "http://localhost").pathname;
+    if (path.endsWith("/orders/SO-17/margin")) return ok(attempts.length ? posted : initial);
+    if (!path.endsWith("/orders/SO-17/invoice")) return ok({});
+    attempts.push(JSON.parse(String(init?.body)));
+    if (attempts.length === 1) throw new TypeError("Connection interrupted");
+    return ok(posted);
+  });
+  renderLive("midwest", "enterprise_mfg", <OrderMargin order={sale} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Invoice delivery" }));
+  const bill = within(await screen.findByTestId("create-invoice-drawer"));
+  expect(bill.getByLabelText("Invoice #")).toHaveValue("INV-SO-17-2");
+  const pay = bill.getByTestId("submit-create-invoice-btn");
+  fireEvent.click(pay);
+  await screen.findByRole("button", { name: "INV-SO-17-2" });
+  await waitFor(() => expect(pay).toBeEnabled());
+  fireEvent.click(pay);
+  await waitFor(() => expect(screen.queryByTestId("create-invoice-drawer")).toBeNull());
+  expect(attempts).toHaveLength(2);
+  expect(attempts[1]).toEqual(attempts[0]);
+  expect(screen.queryByRole("button", { name: "Invoice delivery" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Remove INV-SO-17-2" })).toBeNull();
 });
 
 it("recovers a posted invoice whose order link is missing and shows missing goods cost separately", async () => {

@@ -11,13 +11,14 @@ export type Entry = OpenApiSchemas["OrderMarginEntry"];
 type OrderKey = Pick<SalesOrderRecord, "id" | "company"> & Partial<Pick<SalesOrderRecord, "lines" | "billing_block">>;
 
 export function postedMargin(tenant: string, order: OrderKey) {
-  const path = "/tenants/" + encodeURIComponent(tenant) + "/sales/orders/" + encodeURIComponent(order.id) + "/margin";
+  const orderPath = "/tenants/" + encodeURIComponent(tenant) + "/sales/orders/" + encodeURIComponent(order.id);
+  const path = orderPath + "/margin";
   const options = queryOptions({
     queryKey: ["order-margin", tenant, order.company, order.id, order.lines, order.billing_block],
     staleTime: 0, refetchOnMount: "always", retry: false,
     queryFn: ({signal}) => apiRequest<Margin>(path, {query: { company: order.company }, signal}),
   });
-  return { path, options };
+  return { path, invoicePath: orderPath + "/invoice", options };
 }
 
 export function deliveryResult(view: Margin, sample: boolean) {

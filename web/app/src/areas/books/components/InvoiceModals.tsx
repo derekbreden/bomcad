@@ -110,6 +110,8 @@ interface InvoicePrefill {
   customerId: string;
   customerName: string;
   lines: Array<{
+    line_no?: number;
+    job?: string;
     part_id?: string;
     description: string;
     quantity: string;
@@ -130,6 +132,7 @@ export interface DeliveryInvoice extends InvoicePrefill {
   order: {
     id: string;
     invoiceId: string;
+    post: (payload: Record<string, unknown>) => Promise<void>;
     company: string;
     termsDays?: number;
     customerPo?: string;
@@ -139,6 +142,8 @@ export interface DeliveryInvoice extends InvoicePrefill {
 }
 
 interface DraftInvoiceLine {
+  line_no?: number;
+  job?: string;
   id: string;
   part_id: string;
   description: string;
@@ -267,6 +272,7 @@ export function CreateInvoiceModal({
         prefill.lines.length > 0
           ? prefill.lines.map((l, idx) => ({
               id: `prefill-${idx + 1}`,
+              line_no: l.line_no, job: l.job,
               part_id: l.part_id ?? "",
               description: l.description,
               quantity: l.quantity,
@@ -371,6 +377,7 @@ export function CreateInvoiceModal({
         const unitPriceNum = parseDecimal(l.unit_price);
         const qtyNum = parseDecimal(l.quantity);
         const lineObj: Record<string, unknown> = {
+          ...(order && { line_no: l.line_no }),
           part_id: l.part_id.trim(),
           description: l.description.trim(),
           quantity: order ? l.quantity : qtyNum.toString(),
@@ -431,7 +438,8 @@ export function CreateInvoiceModal({
     if (isLiveServerConnected) {
       setSubmitting(true);
       try {
-        await bomcadApi.booksOp(activeTenant, "books.invoices.create", payload);
+        if (order) await order.post(payload);
+        else await bomcadApi.booksOp(activeTenant, "books.invoices.create", payload);
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: ["books-invoices", activeTenant] }),
           queryClient.invalidateQueries({ queryKey: ["books-estimates", activeTenant] }),
@@ -625,6 +633,7 @@ export function CreateInvoiceModal({
                 <div key={line.id} style={{ display: "flex", gap: 12, alignItems: "baseline", justifyContent: "space-between", padding: "6px 0" }}>
                   <div style={{ minWidth: 0, overflowWrap: "anywhere" }}>
                     <strong>{line.description || line.part_id}</strong>
+                    {line.job && <div className="cell-muted">Job {line.job} · Order line {line.line_no}</div>}
                     <div>{line.quantity} × {money(line.unit_price)}</div>
                   </div>
                   <strong className="money">{money(parseDecimal(line.quantity) * parseDecimal(line.unit_price))}</strong>
