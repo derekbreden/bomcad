@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import { mountPlate, plateChecks, readPlate } from "./drawing";
+import pumpAdapter from "../../../data/Pump-adapter-B.plate.json";
 import pumpFlange from "../../../data/Pump-flange.dxf?raw";
 import { readDxf } from "./dxf";
 import { alignedPins, fitPattern, type Pattern } from "./mount";
@@ -36,6 +37,7 @@ it("maps a different blank from its own center, rotates and checks the source an
   expect(candidate.failure).toBeUndefined();
   expect(candidate.plate.holes).toHaveLength(9);
   expect(candidate.gapText).toBe("0.25 mm");
+  expect(readPlate(pumpAdapter)).toEqual({ ...candidate.plate, name: "Pump adapter", revision: "B" });
   const checked = fitPattern(candidate.plate, { ...moved, drill: false });
   expect(checked.plate).toEqual(candidate.plate);
   expect(checked.failure).toBeUndefined();

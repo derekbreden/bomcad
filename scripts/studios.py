@@ -199,12 +199,6 @@ def try_it(key):
       {workspace_entry(key)}
       <a class="text-link" href="../{invitation(key)}#get">Set up Bomcad</a>
     </div>'''
-    if key == "plate":
-        return f'''<div class="actions">{button}
-          <a class="text-link" href="../mounting-plate/Motor-mount-A.dxf" download>Profile A (.dxf)</a>
-          <a class="text-link" href="../mounting-plate/Motor-mount-B.plate.json" download>Design B (.json)</a>
-          <a class="text-link" href="../mounting-plate/Pump-flange.dxf" download>Pump flange (.dxf)</a></div>
-          <p class="free">No sign-up or installation · Files stay on this device</p>'''
     if key == "compare":
         files = bracket_link("A") + bracket_link("B")
         return f'<div class="actions">{button}{files}</div><p class="free">No sign-up or installation</p>'
@@ -476,6 +470,13 @@ def tour_page(slug):
             ("../" + trial(start), "Open sample Schedule F", "On line 21b, open the interest account. See the whole payment under Journal lines."),
             ("../" + trial("books"), "Open the sample checkbook", "Choose Write check to try a farm and household split."),
         ])
+    elif slug == "machining-quote":
+        link = "../" + trial(start)
+        entry = f'''<div class="actions">
+      <a class="button" href="{link}&amp;open=flange">Start the sample flange quote <span aria-hidden="true">→</span></a>
+      <a class="text-link" href="{link}&amp;open=design">Open your own drawing</a>
+    </div>
+    <p class="free">No sign-up or installation · Files stay on this device</p>'''
     else:
         entry = try_it(start)
     intro = f"""<header class="tour-intro">
@@ -485,18 +486,29 @@ def tour_page(slug):
     {entry}
   </header>"""
     sections = []
+    step_count = len(tour.steps) - (slug == "machining-quote")
     for i, (file, title, text) in enumerate(tour.steps):
         screen = model("../") if slug == "assembly-costing" and i == 0 else screenshot(file, title, eager=not i)
         section_id = ' id="bank-matching"' if file == "books-reconcile" else ""
         link = sample_link(file, start) if i else ""
         if slug == "checkbook" and file == "books-deposit":
             link = f' <a class="text-link" href="../{trial(start)}">Try a deposit in the sample register →</a>'
-        sequence = "" if slug == "farm-bookkeeping" else f" <span>/</span> {i+1} of {len(tour.steps)}"
+        fit_example = slug == "machining-quote" and file == "cad-plate-pattern"
+        files = ""
+        if fit_example:
+            link = f' <a class="text-link" href="../{trial(start)}">Open the original motor mount →</a>'
+            files = '''
+        <p class="actions">
+          <a class="text-link" href="../mounting-plate/Motor-mount-A.dxf" download>Motor mount A (.dxf)</a>
+          <a class="text-link" href="../mounting-plate/Motor-mount-B.plate.json" download>Motor mount B (.json)</a>
+          <a class="text-link" href="../mounting-plate/Pump-flange.dxf" download>Pump flange (.dxf)</a>
+        </p>'''
+        sequence = "" if slug == "farm-bookkeeping" or fit_example else f" <span>/</span> {i+1} of {step_count}"
         sections.append(f"""<section class="step"{section_id}>
       <div class="lesson">
         <p class="eyebrow">{company(start)}{sequence}</p>
         <h2>{escape(title)}</h2>
-        <p>{escape(text)}{link}</p>
+        <p>{escape(text)}{link}</p>{files}
       </div>
       <div class="illustration">{screen}</div>
     </section>""")

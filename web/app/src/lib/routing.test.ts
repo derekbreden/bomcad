@@ -94,11 +94,17 @@ describe("page addresses", () => {
     });
   });
 
-  it("opens a revision comparison without a file or vault identifier in the address", () => {
+  it("opens the plate editor, a drawing picker, or sample stock from its address", () => {
     expect(resolveRouteTarget("#engineering/parts?tab=plate")).toMatchObject({
       destination: "eng.parts", navHints: { "bomcad.parts.plate": "1" },
     });
-    expect(resolveRouteTarget("#engineering/parts?tab=compare")).toMatchObject({
+    expect(resolveRouteTarget("#engineering/parts?tab=plate&open=design")).toMatchObject({
+      destination: "eng.parts", navHints: { "bomcad.parts.plate": "file" },
+    });
+    expect(resolveRouteTarget("#engineering/parts?tab=plate&open=flange")).toMatchObject({
+      destination: "eng.parts", navHints: { "bomcad.parts.plate": "flange" },
+    });
+    expect(resolveRouteTarget("#engineering/parts?tab=compare&open=flange")).toMatchObject({
       destination: "eng.parts", navHints: { "bomcad.parts.compare": "1" },
     });
   });

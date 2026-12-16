@@ -1,0 +1,119 @@
+{
+  "units": "mm",
+  "name": "Pump adapter",
+  "revision": "B",
+  "material": "6061-T6",
+  "width": 160,
+  "height": 100,
+  "thickness": 8,
+  "minWall": 5,
+  "holes": [
+    {
+      "id": "H1",
+      "x": 16,
+      "y": 16,
+      "diameter": 6.6
+    },
+    {
+      "id": "H2",
+      "x": 144,
+      "y": 16,
+      "diameter": 6.6
+    },
+    {
+      "id": "H3",
+      "x": 144,
+      "y": 84,
+      "diameter": 6.6
+    },
+    {
+      "id": "H4",
+      "x": 16,
+      "y": 84,
+      "diameter": 6.6
+    },
+    {
+      "id": "H5",
+      "x": 80,
+      "y": 50,
+      "diameter": 36
+    },
+    {
+      "id": "H6",
+      "x": 98,
+      "y": 25,
+      "diameter": 5.5
+    },
+    {
+      "id": "H7",
+      "x": 98,
+      "y": 75,
+      "diameter": 5.5
+    },
+    {
+      "id": "H8",
+      "x": 62,
+      "y": 75,
+      "diameter": 5.5
+    },
+    {
+      "id": "H9",
+      "x": 62,
+      "y": 25,
+      "diameter": 5.5
+    }
+  ],
+  "fixture": {
+    "pins": [
+      {
+        "id": "P1",
+        "x": 16,
+        "y": 16,
+        "diameter": 6
+      },
+      {
+        "id": "P2",
+        "x": 144,
+        "y": 16,
+        "diameter": 6
+      },
+      {
+        "id": "P3",
+        "x": 144,
+        "y": 84,
+        "diameter": 6
+      },
+      {
+        "id": "P4",
+        "x": 16,
+        "y": 84,
+        "diameter": 6
+      },
+      {
+        "id": "P5",
+        "x": 98,
+        "y": 25,
+        "diameter": 5
+      },
+      {
+        "id": "P6",
+        "x": 98,
+        "y": 75,
+        "diameter": 5
+      },
+      {
+        "id": "P7",
+        "x": 62,
+        "y": 75,
+        "diameter": 5
+      },
+      {
+        "id": "P8",
+        "x": 62,
+        "y": 25,
+        "diameter": 5
+      }
+    ],
+    "minClearance": 0.15
+  }
+}

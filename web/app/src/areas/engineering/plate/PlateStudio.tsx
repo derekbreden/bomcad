@@ -24,7 +24,7 @@ type Props = {
   quantity?: number;
   link?: Link;
   vault?: Vault;
-  openDrawing?: boolean;
+  initialMode?: "design" | "files" | "job";
   workspaceEntry?: ReactNode;
   onClose?: (plate: Plate) => void;
   onApply?: (plate: Plate) => void;
@@ -83,13 +83,13 @@ function PlateJob({ plate, quantity, link }: { plate: Plate; quantity: number; l
   </div>;
 }
 
-export function PlateStudio({ initial, quantity, link, vault, openDrawing, workspaceEntry, onClose, onApply }: Props) {
+export function PlateStudio({ initial, quantity, link, vault, initialMode = "design", workspaceEntry, onClose, onApply }: Props) {
   const inline = !onClose;
   const [saved, setSaved] = useState(() => initial ?? mountPlate(inline));
   const [drag, setDrag] = useState<Plate>();
   const plate = drag ?? saved;
   const [history, setHistory] = useState<{ past: Plate[]; next: Plate[] }>({ past: [], next: [] });
-  const [mode, setMode] = useState<"design" | "files" | "job" | "pattern">(openDrawing ? "files" : "design");
+  const [mode, setMode] = useState<"design" | "files" | "job" | "pattern">(initialMode);
   const [showDrawing, setShowDrawing] = useState(false);
   const [solid, setSolid] = useState(false);
   const [selected, select] = useState(saved.holes[0]?.id ?? "");
@@ -262,8 +262,9 @@ export function PlateStudio({ initial, quantity, link, vault, openDrawing, works
     {design && footer}
     {design && canOutput && plate.material && workspaceEntry}
   </div>;
-  return createPortal(<DrawerModal open onClose={() => onClose(saved)} variant="modal" width="wide" title="Mounting plate"
-    subtitle={mode === "job" ? "Attach a working drawing to a proposed revision" : "Millimetres · Origin at bottom left"}
+  return createPortal(<DrawerModal open onClose={() => onClose(saved)} variant="modal" width="wide"
+    title={mode === "job" ? "Choose a stock blank" : "Mounting plate"}
+    subtitle={mode === "job" ? undefined : "Millimetres · Origin at bottom left"}
     footer={design ? footer : undefined}>
     {content}
   </DrawerModal>, document.body);

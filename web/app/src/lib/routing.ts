@@ -423,8 +423,10 @@ export function resolveRouteTarget(
       navHints: { "bomcad.inventory.tab": "opening" } };
   }
   if (sales === "eng.parts" && (tab === "compare" || tab === "plate")) {
+    const open = tab === "plate" ? queryParams.get("open") : null;
+    const hint = open === "design" ? "file" : open === "flange" ? "flange" : "1";
     return { destination: "eng.parts", area: "engineering", tenant, rawPath: cleaned,
-      navHints: { ["bomcad.parts." + tab]: tab === "plate" && queryParams.get("open") === "design" ? "file" : "1" } };
+      navHints: { ["bomcad.parts." + tab]: hint } };
   }
   if (sales === "eng.materials" && (tab === "change" || tab === "builds")) {
     return { destination: "eng.materials", area: "engineering", tenant, rawPath: cleaned,

@@ -3,10 +3,11 @@ import { boundsDimensionsMm, formatStudioDims } from "./dimensions";
 import { ModelPreview } from "./ModelPreview";
 import { previewFormats } from "./modelFile";
 import { PlateStudio } from "./plate/PlateStudio";
-import { plateKey, type Plate } from "./plate/drawing";
+import { plateKey, readPlate, type Plate } from "./plate/drawing";
 import { RevisionCompare } from "./RevisionCompare";
 import { localRevision, type RevisionFile } from "./revisionFiles";
 import { usePageAddress } from "../../lib/usePageAddress";
+import pumpAdapter from "../../data/Pump-adapter-B.plate.json";
 import { LinkedModelSpacing, monitorUrl } from "./ModelSpacing";
 import { inBrowserSample } from "../../lib/browserSample";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -908,10 +909,11 @@ export function PartsStageView() {
   const [frameSignal, setFrameSignal] = useState(0);
   const [preview, setPreview] = useState<File | null>(null);
   const [comparison, setComparison] = useState<{ earlier?: RevisionFile } | null>();
-  const [plateOpen, setPlateOpen] = useState<boolean | "file">();
+  const [plateOpen, setPlateOpen] = useState<"design" | "file" | "flange" | null>();
   const [draftPlate, setDraftPlate] = useState<{ tenant: string; company: string; value: Plate }>();
+  const plateEntry = plateOpen === "file" ? "&open=design" : plateOpen === "flange" ? "&open=flange" : "";
   usePageAddress(activeTenant, comparison === undefined && plateOpen === undefined ? undefined
-    : "#engineering/parts" + (comparison ? "?tab=compare" : plateOpen ? "?tab=plate" : ""));
+    : "#engineering/parts" + (comparison ? "?tab=compare" : plateOpen ? "?tab=plate" + plateEntry : ""));
   const openFile = useRef<HTMLInputElement>(null);
   const [localModelBytes, setLocalModelBytes] = useState<Uint8Array | null>(null);
   const [localModelName, setLocalModelName] = useState<string>("");
@@ -953,9 +955,12 @@ export function PartsStageView() {
   const [pendingFocusId, setPendingFocusId] = useState<string | null>(null);
 
   useNavHintListener(() => {
-    if (consumeNavHint("bomcad.parts.compare") === "1") { setPlateOpen(false); setComparison({}); }
+    if (consumeNavHint("bomcad.parts.compare") === "1") { setPlateOpen(null); setComparison({}); }
     const plate = consumeNavHint("bomcad.parts.plate");
-    if (plate === "1" || plate === "file") { setComparison(null); setPlateOpen(plate === "file" ? "file" : true); }
+    if (plate === "1" || plate === "file" || (plate === "flange" && inBrowserSample)) {
+      setComparison(null);
+      setPlateOpen(plate === "1" ? "design" : plate);
+    }
     if (consumeNavHint("bomcad.parts.focusPdm") === "1") {
       setStudioSubView("vault");
     }
@@ -2516,15 +2521,17 @@ export function PartsStageView() {
           <div className="studio-bar-right">
             {isLiveServerConnected && !inBrowserSample && previewChange}
             <button type="button" className="btn studio-action" aria-label="Design a mounting plate" title="Design a mounting plate"
-              onClick={() => setPlateOpen(true)}>
+              onClick={() => setPlateOpen("design")}>
               <DraftingCompass size={14} /><span className="studio-action-label">Design plate</span>
             </button>
             {plateOpen && <PlateStudio key={activeTenant + ":" + activeCompany + ":" + plateOpen}
-              openDrawing={plateOpen === "file"}
-              initial={draftPlate?.tenant === activeTenant && draftPlate.company === activeCompany ? draftPlate.value : undefined}
+              initialMode={plateOpen === "flange" ? "job" : plateOpen === "file" ? "files" : "design"}
+              initial={plateOpen === "flange" ? readPlate(pumpAdapter)
+                : draftPlate?.tenant === activeTenant && draftPlate.company === activeCompany ? draftPlate.value : undefined}
+              quantity={plateOpen === "flange" ? 12 : undefined}
               onClose={value => {
-                setDraftPlate({ tenant: activeTenant, company: activeCompany, value });
-                setPlateOpen(false);
+                if (plateOpen !== "flange") setDraftPlate({ tenant: activeTenant, company: activeCompany, value });
+                setPlateOpen(null);
               }}
               vault={liveAuthenticated && !inBrowserSample ? {
                 tenant: activeTenant, company: activeCompany, files: engineeringFiles, write: canEditEng,
