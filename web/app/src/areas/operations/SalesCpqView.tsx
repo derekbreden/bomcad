@@ -6394,6 +6394,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             const custObj = customerMap.get(activeSelectedOrder.customer_id);
             const orderTotal = computeOrderTotal(activeSelectedOrder);
             const account = activeDiagnostics?.customer;
+            const stockItem = activeSelectedOrder.lines.find(line => !nonStock(kinds.get(line.item_id)))?.item_id;
             const money = (amount: string) => formatMoney(amount, activeSelectedOrder.currency);
             const statusMeta = humanOrderStatus(activeSelectedOrder.status);
             const shipClosed = isOrderClosedStatus(activeSelectedOrder.status);
