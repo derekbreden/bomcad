@@ -24,7 +24,20 @@
 .queue-part label { font-size: 12px; }
 .queue-part input { margin-top: 4px; }
 .queue-trial { padding: 10px; border-radius: var(--radius-md); background: var(--accent-tint); }
+.supplier-bids { border-top: 1px solid var(--line-subtle); overflow-wrap: anywhere; }
+.supplier-bids summary { cursor: pointer; font-weight: 600; padding: 12px 0; color: var(--accent-ink); }
+.supplier-bids fieldset, .supplier-bid { min-width: 0; margin: 0; padding: 0; border: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.supplier-bid { border: 1px solid var(--line-default); padding: 12px; border-radius: var(--radius-md); gap: 9px; }
+.supplier-bids label { color: var(--ink-secondary); font-size: 12px; min-width: 0; }
+.supplier-bids label input { display: block; margin-top: 4px; color: var(--ink-primary); max-width: 100%; }
+.supplier-bids .queue-answer > :is(.select,.input) { flex: 1 1 160px; }
+.supplier-line { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .65fr) 158px; gap: 8px; align-items: end; }
+.supplier-bid .supplier-file { position: relative; overflow: hidden; justify-self: start; padding: 4px 0; font-weight: 600; color: var(--accent-ink); }
+.supplier-bid .supplier-file:focus-within { outline: 2px solid var(--accent-ink); outline-offset: 2px; }
+.supplier-bid .supplier-file input { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; }
 @container (max-width: 490px) {
+  .supplier-line { grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); }
+  .supplier-line > div { grid-column: 1 / -1; }
   .queue-part { grid-template-columns: minmax(0, 1fr) 105px; }
   .queue-part > div:first-child { grid-column: 1 / -1; }
   .queue-product { grid-template-columns: minmax(0, 1fr) 68px; }

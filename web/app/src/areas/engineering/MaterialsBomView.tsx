@@ -922,6 +922,7 @@ export function MaterialsBomView() {
       ) : null}
 
       {queueOpen && activeBom && canQueue && <BuildQueue key={activeTenant + "/" + bomPlantId}
+        vendors={liveVendors}
         source={{ company: activeCompany, plant: bomPlantId, date: planData.date, boms: liveBoms,
           items: liveItems, stock: multiPlantQuery.data!.parts as MultiPlantPartDto[] }}
         first={{ bomId: activeBom.id, name: "", quantity: buildQty }} close={() => setQueueTenant("")}/>}

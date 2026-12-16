@@ -1813,6 +1813,8 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
             { label: "Supplier", value: vendorName },
             { label: "Ordered", value: po.order_date, mono: true },
             { label: "Needed by", value: requiredDate || "—", mono: true },
+            ...(!confirmedDate && po.expected_date && po.expected_date !== requiredDate
+              ? [{ label: "Expected delivery", value: po.expected_date, mono: true }] : []),
             { label: "Supplier promised", value: confirmedDate || "Not yet", mono: true },
             { label: "Standing", value: delta.label, tone: delta.tone },
             ...(ackMeta ? [{ label: "Supplier reply", value: ackMeta.label, tone: ackMeta.tone }] : []),
@@ -4665,6 +4667,9 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                               <td data-label="Delivery">
                                 {delivery.requiredDate && (
                                   <div className="num">Needed {formatShortDate(delivery.requiredDate)}</div>
+                                )}
+                                {!delivery.confirmedDate && po.expected_date && po.expected_date !== delivery.requiredDate && (
+                                  <div className="num">Expected {formatShortDate(po.expected_date)}</div>
                                 )}
                                 {delivery.confirmedDate && (
                                   <div className="num">Promised {formatShortDate(delivery.confirmedDate)}</div>

@@ -5,16 +5,17 @@ import { inBrowserSample } from "../../lib/browserSample";
 import { formatMoney, formatShortDate } from "../../lib/format";
 import { sampleCompanies } from "../../lib/studios";
 import { useQuery } from "@tanstack/react-query";
-import type { CompanyRecord } from "../../types/domain";
+import type { CompanyRecord, VendorRecord } from "../../types/domain";
 import { bomcadApi } from "../../api/client";
 import { useAppState } from "../../state/AppStateContext";
 import { exportRowsToCsv, printLedgerTable } from "../books/components/booksExportUtils";
 import { planQueue, queueBoms, type BuildRequest, type QueueSource, type Receipts } from "./allocateBuilds";
+import { CompareSuppliers } from "./CompareSuppliers";
+import { supplierHeaders, supplierCell } from "./supplierOffers";
 import "./buildQueue.css";
 
 type Saved = { requests: BuildRequest[]; split: boolean };
 const amount = (value: number) => value.toLocaleString("en-US", { maximumFractionDigits: 4 });
-const safeCell = (value: string) => /^\s*[=+@-]/.test(value) ? "'" + value : value;
 
 function savedPlan(key: string, first: BuildRequest, example: boolean): Saved {
   try {
@@ -31,8 +32,8 @@ function savedPlan(key: string, first: BuildRequest, example: boolean): Saved {
   ] : [first], split: true };
 }
 
-export function BuildQueue({ source, first, close }: {
-  source: QueueSource; first: BuildRequest; close: () => void;
+export function BuildQueue({ source, first, close, vendors }: {
+  source: QueueSource; first: BuildRequest; close: () => void; vendors: VendorRecord[];
 }) {
   const { activeTenant, activeTenantObj, authUser, pushToast, liveAuthenticated } = useAppState();
   const { plant, company, date } = source;
@@ -59,6 +60,8 @@ export function BuildQueue({ source, first, close }: {
   const plan = typeof result === "string" ? null : result;
   const ready = plan?.rows.filter(row => row.quantity === row.ready).length ?? 0;
   const buy = plan?.shortages.filter(part => part.buy) ?? [];
+  const requestKey = JSON.stringify(["bomcad.supplier", key, currency,
+    buy.map(({ item, order }) => [item.id, item.name, item.base_unit, order])]);
   const total = buy.length && buy.every(line => line.estimate != null) ?
     buy.reduce((sum, line) => sum + line.estimate!, 0) / 100 : null;
   function save(rows: BuildRequest[], partial = split) {
@@ -78,8 +81,9 @@ export function BuildQueue({ source, first, close }: {
     save(rows);
   }
   function supplierList() {
-    exportRowsToCsv("Parts-to-quote.csv", ["Part", "Description", "Quantity", "Unit", "Unit price", "Available date"],
-      buy.map(line => [safeCell(line.item.id), safeCell(line.item.name), line.order, safeCell(line.item.base_unit), "", ""]));
+    if (!currency || testing) return;
+    exportRowsToCsv("Parts-to-quote.csv", supplierHeaders(currency),
+      buy.map(line => [supplierCell(line.item.id), supplierCell(line.item.name), line.order, supplierCell(line.item.base_unit), "", ""]));
   }
   const location = (activeTenantObj?.legal_name ?? activeTenant) + " · " + plant + " · " + formatShortDate(date, true);
   function print() {
@@ -100,7 +104,7 @@ export function BuildQueue({ source, first, close }: {
   return <DrawerModal title="Plan several builds" subtitle={location} open onClose={close}
     variant="drawer" width="xl" footer={<div className="drawer-actions-row">
       <button type="button" className="btn" onClick={close}>Close</button>
-      {buy.length > 0 && !testing && <button type="button" className="btn" onClick={supplierList}>Supplier CSV</button>}
+      {buy.length > 0 && !testing && currency && <button type="button" className="btn" onClick={supplierList}>Supplier CSV</button>}
       <button type="button" className="btn btn-primary" onClick={print} disabled={!plan || testing}>Print pick list</button>
     </div>}>
     <section className="build-queue">
@@ -162,6 +166,8 @@ export function BuildQueue({ source, first, close }: {
               [line.item.id]: (receipts[line.item.id] ?? 0) + line.order })}>Try receipt</button>
           </div>)}
           {total != null && <strong>Estimated purchases · {price(total)} at standard cost</strong>}
+          {buy.length > 0 && !testing && currency && <CompareSuppliers key={requestKey} storageKey={requestKey}
+            parts={buy} vendors={vendors} plant={plant} currency={currency} />}
         </div>
         <div className="queue-parts">
           <h3>How the jobs share stock</h3>

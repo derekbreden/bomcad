@@ -1,12 +1,14 @@
 import { test, expect } from "@playwright/test";
 import fs from "node:fs/promises";
 import { startLiveBomcadServer } from "./helpers/liveServer";
+import { formatShortDate, todayIsoDate } from "../src/lib/format";
+import type { PurchaseOrderRecord } from "../src/types/domain";
 
 test("a repair competes with the monitor order for the last three circuit boards", async ({ page }, info) => {
   const server = await startLiveBomcadServer();
   const button = (name: string) => page.getByRole("button", { name, exact: true });
   const field = (name: string) => page.getByLabel(name, { exact: true });
-  const status = page.locator(".queue-answer strong");
+  const status = page.locator(".queue-job ~ .queue-answer strong");
   const shot = (name: string) => page.screenshot({ path: info.outputPath(name + ".png") });
   try {
     await server.apiFetch("/tenants/seed-sample", { method: "POST", body: { sample: "hardware_d2c", slug: "telemetry" } });
@@ -34,9 +36,50 @@ test("a repair competes with the monitor order for the last three circuit boards
     const csv = await fs.readFile(saved, "utf8");
     expect(csv).toContain("SP-PCBA-01,LoRaWAN Mainboard Rev B,2,ea,,");
     expect(csv).not.toMatch(/Oak Valley|repair|57\.00|28\.50/);
+    const orders = async () => (await server.apiFetch<{ items: { data: PurchaseOrderRecord }[] }>(
+      "/tenants/telemetry/master/purchase-orders")).items.map(r => r.data);
+    const original = await orders();
+    const replies = page.locator(".supplier-bids");
+    await replies.locator("summary").click();
+    const bids = replies.locator(".supplier-bid");
+    const offer = async (index: number, vendor: string, price: string, days: number) => {
+      await button("Add supplier").click();
+      await field("Supplier " + (index + 1)).selectOption(vendor);
+      await bids.nth(index).locator("input[type=file]").setInputFiles({
+        name: vendor + ".csv", mimeType: "text/csv",
+        buffer: Buffer.from(csv.replace(",2,ea,,", ",2,ea," + price + "," + todayIsoDate(days))),
+      });
+    };
+    await offer(0, "V-MOLD", "27.00", 17);
+    await offer(1, "V-CIRCUIT", "29.00", 6);
+    await expect(replies).toContainText("Lowest on time at $58.00 · $4.00 more than the late offer");
+    await field("Needed by").fill(todayIsoDate(18));
+    await expect(replies).toContainText("Lowest on time at $54.00");
+    await field("Needed by").fill(todayIsoDate(14));
+    await expect(replies).toContainText("$4.00 more");
+    await replies.screenshot({ path: info.outputPath("compare.png") });
+    await bids.nth(1).getByText("Review draft PO").click();
+    expect(await orders()).toEqual(original);
+    await button("Save draft PO").click();
+    await expect(replies).toContainText("Saved draft");
+    const placed = (await orders()).filter(o => !original.some(p => p.id === o.id));
+    expect(placed).toHaveLength(1);
+    expect(placed[0]).toMatchObject({ vendor_id: "V-CIRCUIT", company: "SP01",
+      status: "draft", currency: "USD", expected_date: todayIsoDate(6), required_date: todayIsoDate(14),
+      lines: [{ item_id: "SP-PCBA-01", qty_ordered: "2", unit: "ea", required_date: todayIsoDate(14),
+        vendor_promise_date: todayIsoDate(6) }] });
+    expect(Number(placed[0].lines[0].unit_cost)).toBe(29);
     await page.setViewportSize({ width: 390, height: 844 });
+    await page.reload();
+    await expect(replies).toContainText(placed[0].id);
+    await expect(button("Review draft PO")).toHaveCount(0);
+    expect(await replies.evaluate(n => n.scrollWidth - n.clientWidth)).toBeLessThanOrEqual(1);
+    await replies.screenshot({ path: info.outputPath("chosen.png") });
+    await replies.locator("summary").click();
+    await field("Job 1").scrollIntoViewIfNeeded();
     await shot("rush");
     await button("Try receipt").click();
+    await expect(replies).toHaveCount(0);
     await expect(status).toHaveText(["2 of 2 can start", "3 of 3 can start"]);
     await expect(button("Print pick list")).toBeDisabled();
     await shot("receipt");
@@ -61,6 +104,15 @@ test("a repair competes with the monitor order for the last three circuit boards
     expect(pick).toContain("Waiting for parts");
     expect(pick).not.toContain("Pick 3 ea");
     expect(await stocks()).toEqual(before);
+    await button("Open in Purchasing").click();
+    const row = page.getByTestId("po-row-" + placed[0].id);
+    await expect(row).toHaveClass(/selected/);
+    await expect(row).toContainText("Draft");
+    await expect(row).toContainText("Needed " + formatShortDate(todayIsoDate(14)));
+    await expect(row).toContainText("Expected " + formatShortDate(todayIsoDate(6)));
+    await expect(row).not.toContainText("Promised");
+    await row.scrollIntoViewIfNeeded();
+    await shot("purchasing");
   } finally {
     await server.stop();
   }
