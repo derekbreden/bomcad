@@ -379,6 +379,10 @@ export function resolveRouteTarget(
   const tab = queryParams.get("tab");
   const sales = ROUTE_ALIAS_MAP[lower] ?? lower;
   const day = queryParams.get("day");
+  if (sales === "work.jobs" && tab === "recurring") {
+    return { destination: "work.jobs", area: "work", tenant, rawPath: cleaned,
+      navHints: { "bomcad.work.agreement": queryParams.get("agreement") || "all" } };
+  }
   if (sales === "work.jobs" && validDate(day)) {
     const crew = queryParams.get("crew");
     return { destination: "work.jobs", area: "work", tenant, rawPath: cleaned,
@@ -412,9 +416,9 @@ export function resolveRouteTarget(
     return { destination: "ops.inventory", area: "operations", tenant, rawPath: cleaned,
       navHints: { "bomcad.inventory.tab": "opening" } };
   }
-  if (sales === "eng.parts" && tab === "compare") {
+  if (sales === "eng.parts" && (tab === "compare" || tab === "plate")) {
     return { destination: "eng.parts", area: "engineering", tenant, rawPath: cleaned,
-      navHints: { "bomcad.parts.compare": "1" } };
+      navHints: { ["bomcad.parts." + tab]: "1" } };
   }
   if (sales === "eng.materials" && tab === "change") {
     return { destination: "eng.materials", area: "engineering", tenant, rawPath: cleaned,

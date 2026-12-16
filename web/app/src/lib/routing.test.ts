@@ -85,6 +85,9 @@ describe("page addresses", () => {
   });
 
   it("opens a revision comparison without a file or vault identifier in the address", () => {
+    expect(resolveRouteTarget("#engineering/parts?tab=plate")).toMatchObject({
+      destination: "eng.parts", navHints: { "bomcad.parts.plate": "1" },
+    });
     expect(resolveRouteTarget("#engineering/parts?tab=compare")).toMatchObject({
       destination: "eng.parts", navHints: { "bomcad.parts.compare": "1" },
     });

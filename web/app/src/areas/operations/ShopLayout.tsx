@@ -5,13 +5,14 @@ import { Box, Download, Printer, X } from "lucide-react";
 import { BomcadViewer3D } from "../../components/BomcadViewer3D";
 import { triggerBlobDownload } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
+import { PlateLink } from "../engineering/plate/PlateFiles";
 import { dimension } from "../engineering/ModelSpacing";
 import { reviewForStudy, useStudyDecision } from "../issues/StudyReview";
-import { approvedLayout, reproduceLayout, type Approval, type BenchOrder } from "./benchApproval";
+import { approvedLayout, reproduceLayout, type Approval, type DrawingApproval, type BenchOrder } from "./benchApproval";
 import { BenchDrawing } from "./BenchDrawing";
 import "./shopLayout.css";
 
-async function verifyApproval(build: BenchOrder, approval: Approval) {
+async function verifyApproval(build: BenchOrder, approval: DrawingApproval) {
   const { study } = build;
   const detail = await reviewForStudy(study.tenant, { ...study, ticketId: approval.key });
   const latest = approvedLayout(study.tenant, study.company, build, detail?.issue);
@@ -139,6 +140,18 @@ function ReviewedLayout({ build }: { build: BenchOrder }) {
   if (!approval || decision.error) return <p className="shop-stop">
     Layout withheld. Check the ticket for approval of revision {build.study.toRevision} and this batch.
   </p>;
+  if (approval.kind === "plate") {
+    const { study, jobId, order } = build;
+    return <div className="shop-link">
+      <PlateLink plate={approval.plate} label="Open approved plate" job={{
+        qty: study.quantity, label: [jobId ?? order.id, study.partId, "Rev " + study.toRevision,
+          study.evidence?.proposedPart].join(" · "),
+        approval: "Approved by " + approval.by + " · " + approval.key,
+        verify: () => verifyApproval(build, approval),
+      }}/>
+      <span>{approval.plate.name} · Rev {approval.plate.revision} · {approval.key}</span>
+    </div>;
+  }
   return <div className="shop-link">
     <button type="button" className="btn" aria-haspopup="dialog" onClick={() => setOpen(true)}>
       <Box size={15}/> Open approved layout
@@ -149,7 +162,7 @@ function ReviewedLayout({ build }: { build: BenchOrder }) {
 }
 
 export function ShopLayout(build: BenchOrder) {
-  if (!build.study.evidence?.layout) return build.study.evidence?.measurement
+  if (!build.study.evidence?.layout && !build.study.evidence?.plate) return build.study.evidence?.measurement
     ? <p className="shop-stop">This review has a measurement but no reproducible layout.</p> : null;
   return <ReviewedLayout key={build.order.id} build={build}/>;
 }

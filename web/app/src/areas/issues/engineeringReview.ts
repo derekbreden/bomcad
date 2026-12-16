@@ -1,4 +1,5 @@
 import type { IssueRecord, IssueWorkflow } from "../../api/issuesClient";
+import { plateIdentity, cuttingProblem, type Plate } from "../engineering/plate/drawing";
 import { layoutIdentity, type LayoutRecord } from "../engineering/layoutRecord";
 import type { QuoteStudy } from "../engineering/quoteStudy";
 import { fitReview, fitVerified } from "./fitReview";
@@ -17,6 +18,7 @@ export interface StudyEvidence {
   reason: string;
   measurement: string;
   layout?: LayoutRecord;
+  plate?: Plate;
   shortages: string;
   orderImpact: string;
   workOrders: string[];
@@ -55,7 +57,7 @@ export function changeIdentity(study: QuoteStudy) {
     study.quantity, study.currentMaterialCost, study.materialCost,
     study.components.map(c => [c.part_id, c.qty_required, c.qty_fixed, c.unit]),
     e && [e.effectiveDate, e.currentPart, e.proposedPart, e.currentQty, e.proposedQty, e.unit,
-      e.basis, e.reason, e.measurement, layoutIdentity(e.layout), e.shortages, e.orderImpact, e.workOrders, e.salesOrders,
+      e.basis, e.reason, e.measurement, layoutIdentity(e.layout), plateIdentity(e.plate), e.shortages, e.orderImpact, e.workOrders, e.salesOrders,
       e.repeatRequest, e.revisionOf],
   ]);
 }
@@ -70,6 +72,15 @@ export function affectedOrders(study: QuoteStudy) {
 }
 
 export function fitProblem(study: QuoteStudy) {
+  const plate = study.evidence?.plate;
+  if (plate) {
+    const problem = cuttingProblem(plate);
+    if (problem || !plate.material) return problem ?? "Enter the plate material.";
+    const component = study.components.find(c => c.part_id === study.evidence?.proposedPart);
+    if (!component || component.qty_fixed || component.unit !== "ea" || study.evidence?.layout ||
+        study.evidence?.currentPart !== study.evidence?.proposedPart ||
+        Number(component.qty_required) !== study.quantity) return "Check the plate blank and batch quantity.";
+  }
   const layout = study.evidence?.layout;
   if (!layout?.pair) return;
   const { gap, move } = layout;

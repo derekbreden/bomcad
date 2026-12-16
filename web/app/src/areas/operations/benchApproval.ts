@@ -15,9 +15,9 @@ export interface BenchOrder {
 }
 
 export function approvedLayout(tenant: string, company: string, { order, study }: BenchOrder, issue?: IssueRecord) {
-  const layout = study.evidence?.layout;
+  const { layout, plate } = study.evidence ?? {};
   const line = order.lines[0];
-  if (!issue || !layout || !line || !tenant || !company || tenant !== study.tenant ||
+  if (!issue || (!layout && !plate) || !line || !tenant || !company || tenant !== study.tenant ||
       company !== order.company || company !== study.company || study.plant && study.plant !== order.plant_id ||
       order.status === "cancelled" || order.status === "draft" || Number(line.qty_ordered) !== study.quantity || line.item_id === study.partId ||
       !line.configured_sku || line.item_id !== line.configured_sku ||
@@ -25,10 +25,13 @@ export function approvedLayout(tenant: string, company: string, { order, study }
       study.ticketId && issue.key !== study.ticketId) return;
   const signed = reviewEntries(issue).at(-1);
   if (!signed?.by || !signed.actorId || !signed.at) return;
-  return { layout, key: issue.key, by: signed.by, at: signed.at };
+  const signature = { key: issue.key, by: signed.by, at: signed.at };
+  if (plate) return { ...signature, kind: "plate" as const, plate };
+  if (layout) return { ...signature, kind: "layout" as const, layout };
 }
 
-export type Approval = NonNullable<ReturnType<typeof approvedLayout>>;
+export type DrawingApproval = NonNullable<ReturnType<typeof approvedLayout>>;
+export type Approval = Extract<DrawingApproval, { kind: "layout" }>;
 
 export async function reproduceLayout(study: QuoteStudy, saved: LayoutRecord, signal: AbortSignal) {
   const files = inBrowserSample ? sunpulse.files.files : (await bomcadApi.listTenantFiles(study.tenant)).files;

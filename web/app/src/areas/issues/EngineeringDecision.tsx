@@ -1,3 +1,4 @@
+import { PlateBrief } from "../engineering/plate/PlateFiles";
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, ArrowUpRight, CheckCircle2, RotateCcw, XCircle } from "lucide-react";
 import type { IssueDetail } from "../../api/issuesClient";
@@ -102,6 +103,8 @@ export function EngineeringDecision({ detail, study, lead, onSelect }: Props) {
       <p>{prior.signature.note}</p>
       {prior.study.evidence?.measurement && <small>Rev {prior.study.toRevision} · {prior.study.evidence.measurement}</small>}
     </div>}
+    {e?.plate && <PlateBrief plate={e.plate} previous={prior?.study.evidence?.plate} job={{ qty: quantity,
+      label: [study.partId, "Rev " + study.toRevision, e.proposedPart].join(" · ") }}/>}
     {layout?.pair ? <div className="review-fit" data-problem={!!fit}>
       <div><strong>{dimension(layout.gap)}</strong><span>Housing walls</span></div>
       <div><strong>{Number((clampCenters + layout.move.distance).toFixed(3))} mm centers</strong>

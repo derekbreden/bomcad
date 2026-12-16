@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useEffect, useCallback, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, Columns3, Download, GitBranch } from "lucide-react";
 import { bomcadApi } from "../../api/client";
@@ -14,6 +14,9 @@ import { buildPlan, effectiveOn, materialBasis, materialCost, stillValid, type B
 import { nextRevisionLabel, proposalKey, type ChangeProposal } from "./ecoDraft";
 import { findCadFileForPart, isCadModelFilename, isEngineeringVaultFile } from "./partFiles";
 import type { LayoutRecord } from "./layoutRecord";
+import { PlateBrief } from "./plate/PlateFiles";
+import { PlateStudio, plateLine } from "./plate/PlateStudio";
+import { cuttingProblem, plateKey, size, summarize, title, type PlateProposal } from "./plate/drawing";
 import { LinkedModelSpacing } from "./ModelSpacing";
 import { materialCatalog, type BuildPart } from "../operations/buildMaterials";
 import { BatchComparison } from "./BatchComparison";
@@ -127,21 +130,27 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
     return { ...input, itemById: catalog.items, bomByParent: catalog.children };
   }, [input, sources.items, sources.boms, bom.company, bom.plant_id]);
   const returned = useRestoredStudy(activeTenant, bom.company, bom.id);
-  const restored = returned && returned.fromRevision === bom.revision &&
+  const [proposal] = useState(() => client.getQueryData<PlateProposal>(plateKey(activeTenant, bom.company, bom.id)));
+  useEffect(() => {
+    client.removeQueries({ queryKey: plateKey(activeTenant, bom.company, bom.id) });
+  }, [client, activeTenant, bom.company, bom.id]);
+  const restored = !proposal && returned && returned.fromRevision === bom.revision &&
     components.some(line => line.component_item_id === returned.currentPart) ? returned : undefined;
   const [source, setSource] = useState(() => Math.max(0,
-    components.findIndex(line => line.component_item_id === (restored?.currentPart ?? selected))));
+    components.findIndex(line => line.component_item_id === (restored?.currentPart ?? proposal?.component ?? selected))));
   const original = components[source] ?? components[0];
   const part = original.component_item_id;
   const [substitute, setSubstitute] = useState(restored?.proposedPart ?? "");
   const [enteredQty, setEnteredQty] = useState(restored?.proposedQty);
-  const [batch, setBatch] = useState(String(restored?.quantity ?? buildQty));
+  const [batch, setBatch] = useState(String(restored?.quantity ?? proposal?.quantity ?? buildQty));
   const [comparing, setComparing] = useState(false);
   const [sizes, setSizes] = useState<string[]>();
   const [allowance, setAllowance] = useState(restored?.additionalBatchCost ?? "");
   const feedback = restored?.feedback;
   const [revision, setRevision] = useState(feedback && restored ? nextRevisionLabel(restored.toRevision) :
     restored?.toRevision ?? nextRevisionLabel(bom.revision || ""));
+  const [plate, setPlate] = useState(proposal?.plate ?? restored?.plate);
+  const [editingPlate, editPlate] = useState(false);
   const [measurement, setReading] = useState<string | null>(restored?.measurement ?? "");
   const [layout, setLayout] = useState(restored?.layout);
   const setMeasurement = useCallback((text: string | null, record?: LayoutRecord) => {
@@ -186,8 +195,11 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
   const lines = useMemo(() => changes(current.lines, projected.lines, selection), [current, projected, selection]);
   const revisionOk = Boolean(revision.trim()) && revision.trim().toLowerCase() !== bom.revision?.trim().toLowerCase() &&
     !(feedback && revision.trim().toLowerCase() === restored?.toRevision.trim().toLowerCase());
-  const proposed = changed || !!measurement || !!note.trim();
-  const canUseStudy = valid && revisionOk && measurement !== null && proposed && !impact.loading;
+  const allowPlate = !changed && !ambiguous && plateLine(bom, original, data.date);
+  const plateProblem = plate && (cuttingProblem(plate) || (!allowPlate || !plate.material ||
+    (proposal && proposal.component !== part) ? "Choose one matching plate blank per assembly." : undefined));
+  const proposed = changed || !!measurement || !!note.trim() || !!plate;
+  const canUseStudy = valid && !plateProblem && revisionOk && measurement !== null && proposed && !impact.loading;
   const files = useQuery({
     queryKey: ["tenant-files", activeTenant],
     queryFn: () => bomcadApi.listTenantFiles(activeTenant),
@@ -201,7 +213,7 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
   const pair = model?.sha256 === sunpulse.files.files[0].sha256 && bom.id === "BOM-SP-UNIT-01" &&
     Number(bom.base_qty) === 1 && !original.fixed_qty && part === "SP-CORE-01" && !replaced &&
     Number(original.qty_per) === 1 && newQty === 2 && !unavailable;
-  const change = changed ? (replaced ? "Replace " + part + " with " + target : "Revise " + part)
+  const change = plate ? "Machine " + part + " · " + title(plate) : changed ? (replaced ? "Replace " + part + " with " + target : "Revise " + part)
     + " · " + original.qty_per + " → " + qty + " " + original.unit + " " + basis : "";
   const heading = bom.parent_item_id + " · Rev " + (bom.revision || "—") + " → " + revision.trim();
   const pricing = "Materials for " + countOf(requested, "unit") + " · " + cost(currentCost) + " → " + cost(revisedCost)
@@ -209,13 +221,14 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
   const orderList = [impact.message, ...impact.work, ...impact.sales].join(" · ");
   const shortages = lines.filter(row => row.short || row.status === "Stock unknown")
     .map(row => row.line.id + " · " + row.detail).join(", ");
-  const summary = [note.trim(), change, measurement, pricing, orderList].filter(Boolean);
+  const summary = [note.trim(), change, plate && summarize(plate), measurement, pricing, orderList].filter(Boolean);
   const location = [bom.plant_id, bom.alt_bom ? "Alt " + bom.alt_bom : "", data.date].filter(Boolean).join(" · ");
   const assembly = data.itemById.get(bom.parent_item_id);
   const partName = assembly?.name?.trim() || bom.parent_item_id;
   const name = data.itemById.get(target)?.name?.trim() || target;
   const qtyLabel = original.unit?.toLowerCase() === "ea" ? qty : qty + " " + original.unit;
   const suggested = [partName, "Proposed revision " + revision.trim(),
+    plate && [title(plate), size(plate), plate.material].join(" · "),
     changed && name + " (" + qtyLabel + " " + basis + ")"].filter(Boolean).join(" · ");
   const [wording, setWording] = useState(() => restored?.description === suggested ? undefined : restored?.description);
   const terms = batchPrice(revisedCost, requested, canQuote ? allowance : "", canQuote ? assembly?.default_sell_price : undefined, price);
@@ -231,7 +244,7 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
     ...(terms.extra ? { additionalBatchCost: terms.extra.toFixed(2) } : {}),
     evidence: {
       revisionOf: restored?.revisionOf, repeatRequest: restored?.repeatRequest,
-      ...sizing.evidence, effectiveDate: data.date, reason: note.trim(), measurement: measurement ?? "", layout,
+      ...sizing.evidence, effectiveDate: data.date, reason: note.trim(), measurement: measurement ?? "", layout, plate,
       shortages, orderImpact: impact.message, workOrders: impact.work, salesOrders: impact.sales,
     },
   };
@@ -273,7 +286,7 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
   }
 
   function draftEco() {
-    if (!canDraft || !ready) return;
+    if (!canDraft || !ready || plate) return;
     const proposal: ChangeProposal = {
       title: changed ? change : "Revise " + bom.parent_item_id,
       reason: [location, ...summary, shortages].filter(Boolean).join(". "),
@@ -298,7 +311,7 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
           <Download size={14} /><span>Save brief</span>
         </button>
         {inBrowserSample && <a className="btn" target="_blank" rel="noreferrer" href="../?studio=bom&start=change#get">Use my own parts</a>}
-        {canDraft && <button type="button" className={canQuote ? "btn" : "btn btn-primary"} disabled={!ready}
+        {canDraft && !plate && <button type="button" className={canQuote ? "btn" : "btn btn-primary"} disabled={!ready}
           onClick={draftEco}><GitBranch size={14} /> Draft ECO</button>}
         {canQuote && !feedback && <button type="button" className="btn btn-primary study-quote" disabled={!canTransfer}
           onClick={() => draftQuote()}>Draft quote <ArrowRight size={14} /></button>}
@@ -307,7 +320,7 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
           {needsFit ? "Check fit" : "Review changes"} <ArrowRight size={14}/></button>}
       </>}>
       <div className="change-study">
-        {returned && !restored && <p role="alert">The BOM or original component changed. Review the current revision before proposing another change.</p>}
+        {!proposal && returned && !restored && <p role="alert">The BOM or original component changed. Review the current revision before proposing another change.</p>}
         {feedback && restored && <section className="review-return" aria-label="Requested correction">
           <strong>{restored.ticketId} · Rev {restored.toRevision} · {feedback.by}</strong>
           <p>{feedback.note}</p>
@@ -327,7 +340,7 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
         </div>
         <div className="study-components">
           <label>Current component
-            <select className="select" aria-label="Current component" value={source}
+            <select className="select" aria-label="Current component" value={source} disabled={!!plate}
               onChange={event => { setSource(Number(event.target.value)); setEnteredQty(undefined); setSubstitute(""); setMeasurement(""); }}>
               {components.map((line, index) => <option key={index} value={index}>
                 {describe(line.component_item_id, data)}{line.fixed_qty ? " · Per batch" : ""}
@@ -339,7 +352,7 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
             <strong>{original.qty_per} {original.unit}{original.fixed_qty ? " including waste" : ""}</strong>
           </label>
           <label>Proposed component
-            <select className="select" aria-label="Proposed component" value={unavailable ? "" : target}
+            <select className="select" aria-label="Proposed component" disabled={!!plate} value={unavailable ? "" : target}
               onChange={event => { setSubstitute(event.target.value); setMeasurement(""); }}>
               {unavailable && <option disabled value="">Choose a component</option>}
               <option value={part}>{describe(part, data)}</option>
@@ -348,12 +361,25 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
           </label>
           <div className="study-quantity">
             <label htmlFor="study-qty">Proposed quantity</label>
-            <input className="input" id="study-qty" type="number" step="any" min="0" value={qty}
+            <input className="input" id="study-qty" disabled={!!plate} type="number" step="any" min="0" value={qty}
               onChange={event => { setEnteredQty(event.target.value); setMeasurement(""); }} />
-            <button type="button" className="btn" aria-label="Increase proposed quantity by one" disabled={newQty + 1 > 1000000}
+            <button type="button" className="btn" aria-label="Increase proposed quantity by one" disabled={!!plate || newQty + 1 > 1000000}
               onClick={() => { setEnteredQty(String(Number((newQty + 1).toFixed(6)))); setMeasurement(""); }}>+1</button>
           </div>
         </div>
+        {plate && validBatch && <PlateBrief plate={plate} job={{ qty: requested, label: heading + " · " + part }}/>}
+        {(allowPlate || plate) && !layout && !measurement && <div className="plate-line">
+          <button type="button" className="btn-link" disabled={!validBatch} onClick={() => editPlate(true)}>
+            {plate ? "Edit plate" : "Design a mounting plate"}</button>
+          {plate && <button type="button" className="btn-link" onClick={() => {
+            setPlate(undefined); setWording(undefined);
+          }}>Remove drawing</button>}
+        </div>}
+        {editingPlate && <PlateStudio initial={plate} quantity={requested}
+          onClose={() => editPlate(false)} onApply={value => {
+            setPlate(value); setWording(undefined); editPlate(false);
+          }}/>}
+        {plateProblem && <p role="alert">{plateProblem}</p>}
         {!validBatch && <p role="alert">Choose 1 to 100,000 whole assemblies.</p>}
         {unavailable && <p role="alert">{substitute} is no longer an available replacement. Choose another component.</p>}
         {!validQty && <p role="alert">Enter a positive quantity up to 1,000,000 with at most {original.fixed_qty ? "four" : "six"} decimal places.</p>}
@@ -391,7 +417,7 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
               </tr>)}</tbody>
           </table>}
         </section>}
-        {!showOptions && fields && valid && proposed && <StudyPricing {...fields}
+        {!showOptions && fields && valid && proposed && <StudyPricing {...fields} showSetup={!!plate}
           suggested={suggested} description={wording ?? suggested} onDescription={setWording} />}
         <section>
           <h3>Open orders to review</h3>
@@ -403,7 +429,7 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
         </section>
         {!model && measurement &&
           <p>Recorded clearance · {measurement} <button type="button" className="btn-link" onClick={() => setMeasurement("")}>Remove</button></p>}
-        {model && <LinkedModelSpacing key={[model.file_id, source, target, qty].join("/")} file={model}
+        {model && !plate && <LinkedModelSpacing key={[model.file_id, source, target, qty].join("/")} file={model}
           pair={pair} recorded={measurement || undefined} saved={layout} onChange={setMeasurement} />}
         <label>Reason for the change
           <textarea className="input" rows={2} value={note} onChange={event => setNote(event.target.value)} />

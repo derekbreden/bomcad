@@ -2,6 +2,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import type { IssueRecord } from "../../api/issuesClient";
 import type { QuoteStudy } from "../engineering/quoteStudy";
+import { mountPlate } from "../engineering/plate/drawing";
 import { measureWith } from "../engineering/clearance";
 import { recordModel } from "../engineering/layoutRecord";
 import { reviewSnapshot } from "../issues/engineeringReview";
@@ -69,6 +70,7 @@ it("never uses a reopened, limited, rejected, blocked or unsigned review as a re
 
 it("derives dimensions from the released solids and keeps customer, pricing and private notes off the sheet", () => {
   const approval = approvedLayout(tenant, company, build, ticket)!;
+  if (approval.kind !== "layout") throw Error("Missing the model layout");
   const drawing = projectedLayout(preview, approval.layout);
   expect(drawing).toMatchObject({ width: 156, height: 56, pitch: 80 });
   expect(drawing.faces.spacing).toBe(approval.layout.gap.clearance_mm);
@@ -79,4 +81,19 @@ it("derives dimensions from the released solids and keeps customer, pricing and 
     "122 × 96 × 56 mm", "122 × 156 × 56 mm", "40 ea", "20 ea"]) expect(sheet).toHaveTextContent(fact);
   for (const secret of ["Secret customer", "HPR-834", "150.00", "2055", "Internal note", "Internal purpose", "Customer wording"])
     expect(sheet).not.toHaveTextContent(secret);
+});
+
+it("releases the exact pin pattern and hole locations approved for the order", () => {
+  const plate = mountPlate();
+  const evidence = { ...build.study.evidence!, plate, measurement: "", layout: undefined, currentPart: "SP-CLAMP-01",
+    proposedPart: "SP-CLAMP-01", proposedQty: "1" };
+  const study = { ...build.study, evidence };
+  const approval = { ...ticket, custom_fields: { ...ticket.custom_fields, change_study: reviewSnapshot(study) } };
+  const check = (drawing: typeof plate) => approvedLayout(tenant, company, {
+    ...build, study: { ...study, evidence: { ...evidence, plate: drawing } },
+  }, approval);
+  expect(check(plate)).toMatchObject({ kind: "plate", plate });
+  expect(check({ ...plate, material: "Brass" })).toBeUndefined();
+  expect(check({ ...plate, holes: plate.holes.map(h => ({ ...h, x: h.x + 0.01 })) })).toBeUndefined();
+  expect(check({ ...plate, fixture: { ...plate.fixture!, minClearance: 0.11 } })).toBeUndefined();
 });

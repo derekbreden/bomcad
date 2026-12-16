@@ -7,6 +7,7 @@ export interface PricingFields {
   choice?: PriceChoice;
   onPrice: (choice?: PriceChoice) => void;
   allowance: string;
+  showSetup?: boolean;
   onAllowance: (value: string) => void;
 }
 
@@ -16,7 +17,7 @@ interface Props extends PricingFields {
   onDescription: (wording?: string) => void;
 }
 
-export function Terms({ pricing, costKnown, choice, onPrice, allowance, onAllowance, compare }: PricingFields & { compare?: boolean }) {
+export function Terms({ pricing, costKnown, choice, onPrice, allowance, onAllowance, compare, showSetup }: PricingFields & { compare?: boolean }) {
   const { total, remainder, margin, listPrice, marginInput, priceInput } = pricing;
   const belowCost = remainder !== null && remainder < 0;
   const targetUnavailable = !costKnown && choice?.by === "margin";
@@ -33,7 +34,7 @@ export function Terms({ pricing, costKnown, choice, onPrice, allowance, onAllowa
         : <span>List price {formatMoney(listPrice)}</span>)}
     </div>
     <div className={compare ? "study-terms comparing" : "study-terms"}>
-      {(compare || allowance) && <label className="study-allowance">Fixed cost per batch
+      {(compare || allowance || showSetup) && <label className="study-allowance">Fixed cost per batch
         <input className="input" inputMode="decimal" placeholder="Setup, freight…" value={allowance}
           onChange={event => onAllowance(event.target.value)} />
       </label>}

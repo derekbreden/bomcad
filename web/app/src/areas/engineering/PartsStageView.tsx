@@ -2,6 +2,8 @@ import { cadFilenameStem, fileMatchesPartStrictly, findCadFileForPart, findItemF
 import { boundsDimensionsMm, formatStudioDims } from "./dimensions";
 import { ModelPreview } from "./ModelPreview";
 import { previewFormats } from "./modelFile";
+import { PlateStudio } from "./plate/PlateStudio";
+import { plateKey, type Plate } from "./plate/drawing";
 import { RevisionCompare } from "./RevisionCompare";
 import { localRevision, type RevisionFile } from "./revisionFiles";
 import { usePageAddress } from "../../lib/usePageAddress";
@@ -23,6 +25,7 @@ import {
   FolderSync,
   GitBranch,
   GitCompareArrows,
+  DraftingCompass,
   Layers,
   ListTree,
   Maximize2,
@@ -905,8 +908,10 @@ export function PartsStageView() {
   const [frameSignal, setFrameSignal] = useState(0);
   const [preview, setPreview] = useState<File | null>(null);
   const [comparison, setComparison] = useState<{ earlier?: RevisionFile } | null>();
-  usePageAddress(activeTenant, comparison === undefined ? undefined
-    : "#engineering/parts" + (comparison ? "?tab=compare" : ""));
+  const [plateOpen, setPlateOpen] = useState<boolean>();
+  const [draftPlate, setDraftPlate] = useState<{ tenant: string; company: string; value: Plate }>();
+  usePageAddress(activeTenant, comparison === undefined && plateOpen === undefined ? undefined
+    : "#engineering/parts" + (comparison ? "?tab=compare" : plateOpen ? "?tab=plate" : ""));
   const openFile = useRef<HTMLInputElement>(null);
   const [localModelBytes, setLocalModelBytes] = useState<Uint8Array | null>(null);
   const [localModelName, setLocalModelName] = useState<string>("");
@@ -948,7 +953,8 @@ export function PartsStageView() {
   const [pendingFocusId, setPendingFocusId] = useState<string | null>(null);
 
   useNavHintListener(() => {
-    if (consumeNavHint("bomcad.parts.compare") === "1") setComparison({});
+    if (consumeNavHint("bomcad.parts.compare") === "1") { setPlateOpen(false); setComparison({}); }
+    if (consumeNavHint("bomcad.parts.plate") === "1") { setComparison(null); setPlateOpen(true); }
     if (consumeNavHint("bomcad.parts.focusPdm") === "1") {
       setStudioSubView("vault");
     }
@@ -2508,6 +2514,30 @@ export function PartsStageView() {
 
           <div className="studio-bar-right">
             {isLiveServerConnected && !inBrowserSample && previewChange}
+            <button type="button" className="btn studio-action" aria-label="Design a mounting plate" title="Design a mounting plate"
+              onClick={() => setPlateOpen(true)}>
+              <DraftingCompass size={14} /><span className="studio-action-label">Design plate</span>
+            </button>
+            {plateOpen && <PlateStudio key={activeTenant + ":" + activeCompany}
+              initial={draftPlate?.tenant === activeTenant && draftPlate.company === activeCompany ? draftPlate.value : undefined}
+              onClose={value => {
+                setDraftPlate({ tenant: activeTenant, company: activeCompany, value });
+                setPlateOpen(false);
+              }}
+              vault={liveAuthenticated && !inBrowserSample ? {
+                tenant: activeTenant, company: activeCompany, files: engineeringFiles, write: canEditEng,
+              } : undefined}
+              link={{
+                preferred: studyBom?.id, boms: liveBoms.filter(b => b.company === activeCompany),
+                name: id => activeParts.find(p => p.id === id)?.name ?? id,
+                attach: (drawing, bom) => {
+                  queryClient.setQueryData(plateKey(activeTenant, activeCompany, bom.id), drawing);
+                  setCtxSelectedPartId(bom.parent_item_id);
+                  emitNavHints({ "bomcad.materials.tab": "change", "bomcad.materials.assembly": bom.id,
+                    "bomcad.materials.component": drawing.component });
+                  navigate("eng.materials");
+                },
+              }}/>}
             <button type="button" className="btn studio-action" aria-label="Compare revisions" title="Compare revisions"
               onClick={() => setComparison({ earlier: !inBrowserSample && activeLinkedFile && isCadModelFilename(activeLinkedFile.filename)
                 ? { source: activeLinkedFile } : undefined })}>
