@@ -790,11 +790,15 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   const switchCompany = useCallback((slug: string) => {
     const company = tenants.find(t => t.slug === slug);
     if (!company || activeTenantRef.current === slug) return;
+    if (!liveAuthenticated) {
+      setActiveTenant(slug);
+      return;
+    }
     const next = resolveRouteTarget(returnPage(company, owner.current));
     if (next.navHints) queueNavHints(next.navHints);
     setActiveTenant(slug);
     if (next.destination) navigate(next.destination);
-  }, [tenants, navigate, setActiveTenant]);
+  }, [tenants, navigate, setActiveTenant, liveAuthenticated]);
 
   const setArea = useCallback(
     (nextArea: BomcadArea) => {
