@@ -3,7 +3,7 @@ import { Download, PenLine } from "lucide-react";
 import type { IssueRecord } from "../../api/issuesClient";
 import { inBrowserSample } from "../../lib/browserSample";
 import { formatLocalTimestamp, triggerBlobDownload } from "../../lib/format";
-import { cost, currentApproval, sharingBudget, signedSteps, total, type Offer, type PurchaseEntry } from "./purchase";
+import { cost, currentApproval, sharingBudget, signedSteps, supplierRevision, total, type Offer, type PurchaseEntry } from "./purchase";
 import { PurchaseFields, purchaseDraft, purchaseFields } from "./PurchaseFields";
 import { purchaseCopy } from "./purchaseCopy";
 import { workBoard } from "./work";
@@ -72,10 +72,11 @@ function Differences({ previous, current, issue }: { previous: PurchaseEntry; cu
 
 type PurchaseSave = (patch: NonNullable<ReturnType<typeof purchaseFields>>, version: number) => void;
 
-export function EditPurchase({ issue, busy, cancel, save }: {
+export function EditPurchase({ issue, busy, cancel, save, proposal }: {
+  proposal?: Offer;
   issue: IssueRecord; busy: boolean; cancel: () => void; save: PurchaseSave;
 }) {
-  const [draft, setDraft] = useState(() => purchaseDraft(issue));
+  const [draft, setDraft] = useState(() => purchaseDraft(issue, proposal));
   const [version] = useState(issue.version);
   const patch = purchaseFields(draft);
   const stale = version !== issue.version;
@@ -84,7 +85,7 @@ export function EditPurchase({ issue, busy, cancel, save }: {
     ev.preventDefault();
     if (!stale && patch && !busy) save(patch, version);
   }}>
-    {latest && <p className="work-note">{latest.by} · {latest.note}</p>}
+    {latest && <p className="work-note">{proposal && <strong>Approval withdrawn · </strong>}{latest.by} · {latest.note}</p>}
     <PurchaseFields draft={draft} onChange={setDraft} />
     {stale && <p role="alert">The request changed. Cancel to review it before editing.</p>}
     <div className="drawer-actions-row">
@@ -94,9 +95,10 @@ export function EditPurchase({ issue, busy, cancel, save }: {
   </form>;
 }
 
-export function PurchaseDecision({ issue, offer, tenant, edit, refresh, related = [], onSelect }: {
+export function PurchaseDecision({ issue, offer, tenant, edit, refresh, related = [], onSelect, compare }: {
+  compare?: (replacement: Offer) => void;
   related?: IssueRecord[]; onSelect: (key: string) => void;
-  issue: IssueRecord; offer: Offer; tenant: string; edit?: () => void; refresh: () => void;
+  issue: IssueRecord; offer: Offer; tenant: string; edit?: (proposal?: Offer) => void; refresh: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -109,6 +111,7 @@ export function PurchaseDecision({ issue, offer, tenant, edit, refresh, related 
   const oldRevisions = [...new Set(previous.map(s => s.revision))].reverse();
   const balance = [...current].reverse().find(step => step.action === "Verify budget" || step.action === "Recheck budget")?.balance;
   const approved = currentApproval(issue);
+  const replacement = supplierRevision(issue);
   const others = sharingBudget(issue, related);
   const combined = others.reduce((sum, item) => sum + item.amount, total(offer));
 
@@ -154,7 +157,7 @@ export function PurchaseDecision({ issue, offer, tenant, edit, refresh, related 
       </button>)}
     </div>}
     {last && <Differences previous={last} current={offer} issue={issue} />}
-    {edit && draft && <button type="button" className="btn purchase-edit" onClick={edit}><PenLine size={13} /> Edit request</button>}
+    {edit && draft && <button type="button" className="btn purchase-edit" onClick={() => edit()}><PenLine size={13} /> Edit request</button>}
     {current.length > 0 && <Signatures entries={current} />}
     {approved && <div className="work-row">
       <button type="button" disabled={busy} className="btn btn-primary" onClick={() => void download()}>
@@ -162,6 +165,15 @@ export function PurchaseDecision({ issue, offer, tenant, edit, refresh, related 
       <small>Supplier terms and approval only</small>
       {error && <span role="alert">{error}</span>}
     </div>}
+    {replacement && ((approved && compare) || (draft && edit && last?.action === "Reopen")) &&
+      <div className="work-row purchase-incoming">
+        <div><small>Revised quote from {replacement.supplier}</small>
+          <h3>{replacement.quote} · {cost(replacement)}</h3>
+        </div>
+        {approved && compare
+          ? <button type="button" className="btn" onClick={() => compare(replacement)}>Compare revised quote</button>
+          : <button type="button" className="btn" onClick={() => edit?.(replacement)}>Use revised quote</button>}
+      </div>}
     {oldRevisions.map(rev => {
       const steps = previous.filter(step => step.revision === rev);
       const first = steps[0];
@@ -175,4 +187,50 @@ export function PurchaseDecision({ issue, offer, tenant, edit, refresh, related 
       </details>;
     })}
   </>;
+}
+
+export function ComparePurchase({ issue, approved, proposal, onCancel, onReopen, busy }: {
+  issue: IssueRecord; approved: PurchaseEntry; proposal: Offer;
+  onCancel: () => void; onReopen: (reason: string) => void; busy: boolean;
+}) {
+  const [reason, setReason] = useState("");
+  const [version] = useState(issue.version);
+  const stale = issue.version !== version;
+  const offer = approved.offer;
+  const balance = signedSteps(issue).at(-2)?.balance;
+  const change = total(proposal) - total(offer);
+  const remaining = balance == null ? undefined : balance - total(proposal);
+  return <form className="work-detail purchase-ticket" onSubmit={ev => {
+    ev.preventDefault();
+    if (!busy && !stale && reason.trim()) onReopen(reason.trim());
+  }}>
+    <div className="purchase-comparison">
+      <section>
+        <small>Approved by {approved.by}</small>
+        <h2>{cost(offer)}</h2>
+        <Breakdown offer={offer} />
+      </section>
+      <section>
+        <small>Proposed · {proposal.currency}</small>
+        <h2>{cost(proposal)}</h2>
+        <Breakdown offer={proposal} />
+      </section>
+    </div>
+    <div>
+      <h3>{change ? cost(offer, Math.abs(change)) + (change > 0 ? " more" : " less") : "No change in price"}</h3>
+      {remaining !== undefined && <p>
+        At the last budget check, this quote would {remaining >= 0
+          ? "leave " + cost(offer, remaining) + " available." : "exceed the budget by " + cost(offer, -remaining) + "."}
+      </p>}
+    </div>
+    <label className="purchase-reason">Reason for reopening (internal)
+      <textarea className="textarea" rows={2} required value={reason} onChange={ev => setReason(ev.target.value)} />
+    </label>
+    <p>Withdrawing approval keeps the signed copy of {offer.quote} in history. Review {proposal.quote} as a draft before sending it back for a budget check.</p>
+    {stale && <p role="alert">This request changed. Return to the decision and compare again.</p>}
+    <div className="drawer-actions-row">
+      <button type="submit" className="btn btn-primary" disabled={stale || busy || !reason.trim()}>Withdraw approval</button>
+      <button type="button" className="btn" disabled={busy} onClick={onCancel}>Keep approval</button>
+    </div>
+  </form>;
 }

@@ -4,8 +4,8 @@ import { useJobs, workBoard } from "./work";
 import { issueLink } from "./ticketAddress";
 import { emptyReference, linkedTicket, TicketPicker } from "./TicketPicker";
 import { BudgetCheck } from "./PurchaseFields";
-import { decisionOwner, EditPurchase, PurchaseDecision } from "./PurchaseDecision";
-import { cents, cost, purchase, signedSteps, total } from "./purchase";
+import { ComparePurchase, decisionOwner, EditPurchase, PurchaseDecision } from "./PurchaseDecision";
+import { cents, cost, currentApproval, purchase, signedSteps, total, type Offer } from "./purchase";
 import { EngineeringDecision } from "./EngineeringDecision";
 import { affectedOrders, fitProblem, reviewedStudy, reviewEntries, reviewStatus } from "./engineeringReview";
 import { startsHere } from "./ticketActions";
@@ -105,7 +105,8 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
   const jobs = useJobs(visitLinks.length > 0);
   const [expanded, setExpanded] = useState(false);
   const [commenting, setCommenting] = useState(false);
-  const [editingPurchase, setEditingPurchase] = useState(false);
+  const [editingPurchase, setEditingPurchase] = useState<Offer | boolean>(false);
+  const [comparing, setComparing] = useState<Offer>();
   const offer = issue && purchase(issue);
   const study = issue && reviewedStudy(issue);
   const compact = !!study || !!offer || visitLinks.length > 0 || project?.workflow.statuses.some(({ key }) =>
@@ -130,7 +131,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
   const [comment, setComment] = useState({ body: "", internal: false });
 
   useEffect(() => {
-    setExpanded(false); setCommenting(false); setEditingPurchase(false);
+    setExpanded(false); setCommenting(false); setEditingPurchase(false); setComparing(undefined);
     setCopyAddress("");
     setTransitionPrompt(null);
     setLinkForm(INITIAL_LINK_FORM);
@@ -203,6 +204,10 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
         ...(balance == null ? {} : { budget_available_cents: balance }),
       });
       setTransitionPrompt(null);
+      if (comparing && tr.name === "Reopen") {
+        setComparing(undefined);
+        if (updated.issue.version === issue.version + 1) setEditingPurchase(comparing);
+      }
       const outcome = updated.issue.resolution;
       const result = study ? reviewStatus(updated.issue) : outcome && outcome !== "done" ? RESOLUTION_LABELS[outcome] : formatIssueStatusLabel(updated.issue.status, statusNames);
       pushToast({ tone: "ok", title: `${updated.issue.key} · ${result}` });
@@ -439,10 +444,19 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
   </>;
 
   if (concise && detail && issue) {
+    const approval = offer && currentApproval(issue);
+    const reopen = canWrite && approval && visibleTransitions.find(tr => tr.name === "Reopen");
+    if (reopen && approval && comparing) {
+      return <DrawerModal open onClose={onClose} title="Compare supplier quotes" subtitle={issue.key + " · " + issue.title}
+        variant="drawer" width="lg" testId="issue-detail-drawer">
+        <ComparePurchase issue={issue} approved={approval} proposal={comparing} busy={!!busyAction}
+          onCancel={() => setComparing(undefined)} onReopen={reason => executeTransition(reopen, null, reason)} />
+      </DrawerModal>;
+    }
     if (offer && canWrite && editingPurchase && issue.status === "draft") {
       return <DrawerModal open onClose={onClose} title="Edit purchase request" subtitle={issue.key}
         variant="drawer" width="lg" testId="issue-detail-drawer">
-        <EditPurchase key={issue.key} issue={issue} busy={!!busyAction} cancel={() => setEditingPurchase(false)}
+        <EditPurchase key={issue.key} issue={issue} proposal={editingPurchase === true ? undefined : editingPurchase} busy={!!busyAction} cancel={() => setEditingPurchase(false)}
           save={(fields, version) => void runAction("Save purchase request", async () => {
             const updated = await workBoard.updateIssue(tenant, issue.key, {
               ...fields, expected_version: version, custom_fields: { ...issue.custom_fields, ...fields.custom_fields },
@@ -471,8 +485,9 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
             {linkButton}
           </div>
           {offer ? <PurchaseDecision key={issue.key} issue={issue} offer={offer} tenant={tenant}
-            related={relatedIssues} onSelect={onSelectIssue}
-            refresh={() => void detailQuery.refetch()} edit={canWrite ? () => { setTransitionPrompt(null); setEditingPurchase(true); } : undefined} />
+            related={relatedIssues} onSelect={onSelectIssue} refresh={() => void detailQuery.refetch()}
+            compare={reopen ? proposal => { setTransitionPrompt(null); setComparing(proposal); } : undefined}
+            edit={canWrite ? proposal => { setTransitionPrompt(null); setEditingPurchase(proposal ?? true); } : undefined} />
             : issue.description && <p>{issue.description}</p>}
           </>}
           {study && issue.blocked_by.length > 0 && <div className="work-row">{requirements}</div>}

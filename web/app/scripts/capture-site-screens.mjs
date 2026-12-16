@@ -51,7 +51,7 @@ print(sys.argv[2], im.size)
 
 async function startServer(workspace) {
   let web = DIST;
-  if (!only.size || [...only].some((name) => /^(cad-|eng-3d-studio|change|clearance)/.test(name))) {
+  if (!only.size || [...only].some((name) => /^(cad-|eng-3d-studio|change|clearance|capital)/.test(name))) {
     web = path.join(workspace, "web");
     fs.cpSync(DIST, web, { recursive: true });
     execFileSync("bash", ["scripts/stage-browser-sample.sh", path.join(web, "try"), DIST], { cwd: REPO });
@@ -187,14 +187,49 @@ try {
     before: (page) => page.getByText("Side gate locked", { exact: true }).first().click(),
     settle: 500,
   });
-  for (const [name, key, detail] of [["capital", "CAP", "capital-decision"], ["support", "SUP", "support-delivery"]]) {
-    await pair(name, "work/issues?project=" + key, sparkline, {
-      before: page => page.getByText(key + "-1", { exact: true }).first().waitFor(),
+  await pair("support", "work/issues?project=SUP", sparkline, {
+    before: page => page.getByText("SUP-1", { exact: true }).first().waitFor(),
+  });
+  await pair("support-delivery", "work/issues/SUP-1?project=SUP", sparkline, {
+    before: page => page.getByTestId("issue-detail-drawer").waitFor(),
+  });
+  await sequence(["capital", "capital-decision", "capital-comparison", "capital-budget", "capital-signed"],
+    "work/issues?project=CAP", null, "tickets", async (page, record) => {
+      const drawer = page.getByTestId("issue-detail-drawer");
+      const button = name => drawer.getByRole("button", { name, exact: true });
+      const confirm = drawer.getByTestId("issue-transition-confirm-btn");
+      const reason = drawer.locator("form textarea").first();
+      async function sign(action, note) {
+        await button(action).click();
+        await reason.fill(note);
+        await confirm.click();
+        await confirm.waitFor({ state: "hidden" });
+      }
+
+      const lift = page.getByTestId("issue-card-CAP-1");
+      await lift.waitFor();
+      await record("capital");
+      await lift.click();
+      await button("Approve purchase").waitFor();
+      await record("capital-decision");
+      await sign("Approve purchase", "Truck 6 is booked Monday. Defer the trailer.");
+      await button("Compare revised quote").click();
+      await drawer.getByLabel("Reason for reopening (internal)").fill("Review onsite installation and the two-year warranty.");
+      await record("capital-comparison");
+      await button("Withdraw approval").click();
+      await button("Save changes").click();
+      await sign("Submit request", "Keep the Friday slot and add the warranty.");
+      await button("Verify budget").click();
+      await drawer.getByLabel(/Available in Fleet equipment/).fill("5000");
+      await reason.fill("Checked the fleet account after the van repair.");
+      await confirm.scrollIntoViewIfNeeded();
+      await record("capital-budget");
+      await confirm.click();
+      await confirm.waitFor({ state: "hidden" });
+      await sign("Approve purchase", "Onsite work keeps the truck on its route.");
+      await button("Download approval").scrollIntoViewIfNeeded();
+      await record("capital-signed");
     });
-    await pair(detail, "work/issues/" + key + "-1?project=" + key, sparkline, {
-      before: page => page.getByTestId("issue-detail-drawer").waitFor(),
-    });
-  }
   const software = "work/issues?project=APP";
   const duplicate = (page) => page.getByText("Oakridge sees two copies of one photo", { exact: true }).first();
   await pair("software-board", software, sparkline, {

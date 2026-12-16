@@ -10,6 +10,11 @@
             "supplier": "Cedar Fleet Equipment", "quote": "CF-1048", "account": "Fleet equipment",
             "currency": "USD", "price_cents": 420000, "extras_cents": 60000,
             "terms": "One replacement lift with installation and removal of the failed unit."
+          },
+          "supplier_revision": {
+            "replaces": "CF-1048", "quote": "CF-1057", "supplier": "Cedar Fleet Equipment",
+            "currency": "USD", "price_cents": 420000, "extras_cents": 72550,
+            "terms": "One replacement lift with onsite installation, removal and a two-year warranty."
           }
         },
         "steps": [

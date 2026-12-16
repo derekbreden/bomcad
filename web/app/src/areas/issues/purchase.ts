@@ -119,3 +119,13 @@ export function sharingBudget(issue: IssueRecord, records: IssueRecord[]) {
   }
   return [...matches.values()];
 }
+
+export function supplierRevision(issue: IssueRecord): Offer | undefined {
+  const previous = purchase(issue);
+  const incoming = issue.custom_fields.supplier_revision as (Omit<Offer, "account"> & { replaces: string }) | undefined;
+  if (!previous || !incoming || incoming.replaces !== previous.quote || incoming.supplier !== previous.supplier ||
+    incoming.currency !== previous.currency || incoming.quote === previous.quote) return;
+  const { supplier, quote, currency, price_cents, extras_cents, terms } = incoming;
+  const proposal = { supplier, quote, currency, price_cents, extras_cents, terms, account: previous.account };
+  if (!offerError(proposal, issue.description)) return proposal;
+}

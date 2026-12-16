@@ -2,7 +2,7 @@ import { rememberPage, returnPage } from "./returnPage";
 import { describe, expect, it } from "vitest";
 import { DESTINATIONS } from "../types/domain";
 import { resolveRouteTarget } from "./routing";
-import { companyPages, findStudio, studioFor, studios, requestedStart, startsFor, startQuery } from "./studios";
+import { companyPages, findStudio, studioFor, studios, requestedStart, sampleStart, startsFor, startQuery } from "./studios";
 import { linkedSample, browserStart, initialSample, sampleAt, sampleCompany, samplePages } from "./browserSample";
 
 describe("Studio navigation", () => {
@@ -28,6 +28,14 @@ describe("Studio navigation", () => {
     ["operations/sales/quotes/Q-1", "ops.quotes", "bomcad.sales.focusQuoteId", "Q-1"],
   ])("opens a specific record from %s", (route, destination, key, id) => {
     expect(resolveRouteTarget(route)).toMatchObject({ destination, navHints: { [key]: id } });
+  });
+
+  it("opens the specific lift request from the capital purchases invitation", () => {
+    const start = requestedStart(new URLSearchParams("studio=tickets&start=capex"));
+    expect(resolveRouteTarget("#" + start?.route)).toMatchObject({
+      destination: "work.issues", navHints: { "bomcad.issues.focusIssueKey": "CAP-1" },
+    });
+    expect(sampleStart("work.issues", "#work/issues?project=CAP")).toBe(start);
   });
 
   it("opens a project board from the relevant work example", () => {

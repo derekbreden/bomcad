@@ -31,7 +31,7 @@
     <div class="studio-try"><a class="button" href="../try/?studio=tickets#work/jobs">Open the schedule <span aria-hidden="true">→</span></a><p class="free">Temporary sample · No sign-up</p></div>
   </header>
   <section class="demonstration" aria-label="Tickets examples">
-      <div role="tablist" class="selector" aria-label="Explore Tickets"><button type="button" role="tab" id="view-jobs" aria-controls="jobs" aria-selected="true">Crew schedule</button><button type="button" role="tab" id="view-work-issues" aria-controls="work-issues" aria-selected="false" tabindex="-1">Field issues</button><button type="button" role="tab" id="view-software-board" aria-controls="software-board" aria-selected="false" tabindex="-1">Software bugs</button><button type="button" role="tab" id="view-capital" aria-controls="capital" aria-selected="false" tabindex="-1">Capital requests</button><button type="button" role="tab" id="view-support" aria-controls="support" aria-selected="false" tabindex="-1">Customer support</button></div>
+      <div role="tablist" class="selector" aria-label="Explore Tickets"><button type="button" role="tab" id="view-jobs" aria-controls="jobs" aria-selected="true">Crew schedule</button><button type="button" role="tab" id="view-work-issues" aria-controls="work-issues" aria-selected="false" tabindex="-1">Field issues</button><button type="button" role="tab" id="view-software-board" aria-controls="software-board" aria-selected="false" tabindex="-1">Software bugs</button><button type="button" role="tab" id="view-capital-decision" aria-controls="capital-decision" aria-selected="false" tabindex="-1">Capital requests</button><button type="button" role="tab" id="view-support" aria-controls="support" aria-selected="false" tabindex="-1">Customer support</button></div>
       <figure id="jobs" role="tabpanel" aria-labelledby="view-jobs"
           data-trial="../try/?studio=tickets#work/jobs" data-get="../?studio=tickets#get" data-action="Open the schedule">
           <figcaption>Check the next visit, who’s going and the price the customer agreed to.</figcaption>
@@ -71,16 +71,16 @@
     </picture>
     <span class="expand" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg></span>
   </a>
-        </figure><figure id="capital" role="tabpanel" aria-labelledby="view-capital"
-          data-trial="../try/?studio=tickets&amp;start=capex#work/issues?project=CAP" data-get="../?studio=tickets&amp;start=capex#get" data-action="Review a purchase" hidden>
-          <figcaption>The crew wants a $4,800 lift. Compare the quote with the remaining fleet budget and record a decision. <a class="text-link" href="../try/?studio=tickets&amp;start=capex#work/issues?project=CAP">Review a purchase →</a></figcaption>
-          <a class="screen" href="../images/app/capital-light.webp" aria-label="Enlarge Sparkline Exterior · Capital requests"
+        </figure><figure id="capital-decision" role="tabpanel" aria-labelledby="view-capital-decision"
+          data-trial="../try/?studio=tickets&amp;start=capex#work/issues/CAP-1?project=CAP" data-get="../?studio=tickets&amp;start=capex#get" data-action="Review the lift request" hidden>
+          <figcaption>Decide whether to spend $4,800 on a truck lift. After approval, see what the supplier’s new warranty would cost. <a class="text-link" href="../try/?studio=tickets&amp;start=capex#work/issues/CAP-1?project=CAP">Review the lift request →</a></figcaption>
+          <a class="screen" href="../images/app/capital-decision-light.webp" aria-label="Enlarge Sparkline Exterior · Capital requests"
     style="--x:0;--y:0;--w:1600;--h:1000;--trim:0">
     <picture>
-      <source media="(max-width:40rem) and (prefers-color-scheme:dark)" srcset="../images/app/capital-mobile-dark.webp">
-      <source media="(max-width:40rem)" srcset="../images/app/capital-mobile-light.webp">
-      <source media="(prefers-color-scheme:dark)" srcset="../images/app/capital-dark.webp">
-      <img src="../images/app/capital-light.webp" width="1600" height="1000" loading="lazy" alt="Sparkline Exterior · Capital requests">
+      <source media="(max-width:40rem) and (prefers-color-scheme:dark)" srcset="../images/app/capital-decision-mobile-dark.webp">
+      <source media="(max-width:40rem)" srcset="../images/app/capital-decision-mobile-light.webp">
+      <source media="(prefers-color-scheme:dark)" srcset="../images/app/capital-decision-dark.webp">
+      <img src="../images/app/capital-decision-light.webp" width="1600" height="1000" loading="lazy" alt="Sparkline Exterior · Capital requests">
     </picture>
     <span class="expand" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg></span>
   </a>

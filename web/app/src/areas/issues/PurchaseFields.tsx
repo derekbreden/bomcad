@@ -3,8 +3,7 @@ import type { IssueRecord } from "../../api/issuesClient";
 import { cost, cents, currencies, maxCents, offerError, purchase, total, type Offer } from "./purchase";
 import "./purchase.css";
 
-export function purchaseDraft(issue?: IssueRecord) {
-  const offer = issue && purchase(issue);
+export function purchaseDraft(issue?: IssueRecord, offer = issue && purchase(issue)) {
   return {
     title: issue?.title ?? "", purpose: issue?.description ?? "",
     supplier: offer?.supplier ?? "", quote: offer?.quote ?? "", account: offer?.account ?? "",
