@@ -19,6 +19,7 @@ export function finding(visit) {
   if (outsidePaidPlacement(visit)) return "Query outside the tested placement";
   if (frames.at(-1)?.left) return "Chose another result";
   if (!report) return "Incomplete visit";
+  if (decisionFrame(visit)?.installer) return "Installer selected";
   if (report.outcome === "study limit" || decisionFrame(visit)?.documentLimit || (problems.length && !lost(visit))) return "Study limitation";
   const surface = frames[report.evidence - 1].surface;
   if (report.outcome === "done") {
@@ -70,8 +71,9 @@ function column(v, title, path, priority) {
   const important = decision || frames.length;
   const { conditional } = priority;
   const result = lost(v) ? "stopped" : conditional ? "conditional" : "";
-  const label = f => f === first ? "Download" : f.surface;
-  const points = frames.filter((f, i) => !i || f.surface !== frames[i - 1].surface || f === first);
+  const isDownload = f => f === first || f.installer;
+  const label = f => isDownload(f) ? "Download" : f.surface;
+  const points = frames.filter((f, i) => !i || f.surface !== frames[i - 1].surface || isDownload(f));
   const button = (f, text) => `<button data-frame="${f.id}">${html(text)}</button>`;
   const issue = (id, name) => id ? button(frames[id - 1], name + " · " + id) : "";
   const drawer = (heading, body) => body ? `<p><b>${heading}</b> ${html(body)}</p>` : "";

@@ -65,6 +65,7 @@ export function stopAt(visit) {
   const { frames } = visit;
   if (frames.at(-1)?.left) return "Search";
   const frame = decisionFrame(visit);
+  if (frame.installer) return "Download";
   if (frame.surface === "Mac" || frame.surface === "Preview")
     return frames.find(f => f.surface === frame.surface) === frame ? "First launch" : "App";
   if (frame.surface === "Document") return "Trial";
@@ -95,7 +96,8 @@ function limits({ frames, entry, supplied, build, report, problems }) {
   const documentLimit = frames.findLast(frame => frame.documentLimit)?.documentLimit;
   if (documentLimit) list.push(documentLimit);
   if (report?.outcome === "sample only") list.push("Only the sample was tried. Personal records are untested.");
-  if (problems.length || (report?.outcome === "study limit" && !frames.at(-1)?.left))
+  const installerSelected = decisionFrame({ frames, report })?.installer;
+  if (problems.length || (report?.outcome === "study limit" && !frames.at(-1)?.left && !installerSelected))
     list.push("Check the test computer before attributing a problem to the product.");
   return list;
 }
@@ -113,6 +115,7 @@ export function handoff(visit, dir, earlier) {
   if (first && first.visit !== basename(dir)) gaps.push("The earlier stop still needs an unaided check.");
   const next = first ? "Resolve first · " + first.step
     : !visit.report ? "Incomplete visit"
+    : decisionFrame(visit)?.installer ? "Verify transfer and installation"
     : visit.problems.length || visit.report.outcome === "study limit" || decisionFrame(visit)?.documentLimit ? "Check the test computer"
     : visit.report.outcome === "sample only" ? "Check whether the sample answered the need"
     : gaps.length ? "Verify without help" : "Check with a fresh reader";

@@ -1,7 +1,7 @@
 import { chromium } from "../../../web/app/node_modules/playwright/index.mjs";
 import { createReadStream, existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { join, resolve, sep } from "node:path";
+import { basename, join, resolve, sep } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { once } from "node:events";
 import { Desktop, Preview } from "./desktop.mjs";
@@ -11,9 +11,11 @@ const chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const siteOrigin = new URL(origin).origin;
 const documents = "https://downloads.test/";
 const phoneViewport = { width: 375, height: 812 };
-const desktopDownloads = new Set([download, new URL("Bomcad-windows-setup.exe", download).href,
-  new URL("Bomcad-windows.msi", download).href]);
-const desktopDownloadLimit = "Desktop download selected. Transfer and installation are outside this phone-browser visit.";
+const installerComputers = new Map([
+  [download, "a Mac"],
+  [new URL("Bomcad-windows-setup.exe", download).href, "a Windows PC"],
+  [new URL("Bomcad-windows.msi", download).href, "a Windows PC"],
+]);
 
 function asset(base, url) {
   const path = resolve(base, "." + decodeURIComponent(url.pathname));
@@ -167,8 +169,10 @@ export class Room {
         "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:",
       } }) : route.fulfill({ status: 404, body: "Download not found" });
     }
-    if (this.phone && req.isNavigationRequest() && desktopDownloads.has(url.href)) {
-      this.notice = this.documentLimit = desktopDownloadLimit;
+    const installerComputer = installerComputers.get(url.href);
+    if (installerComputer && req.isNavigationRequest() && (this.phone || url.href !== download)) {
+      this.installer = url.href;
+      this.notice = this.documentLimit = `Selected ${basename(url.pathname)}. Transfer and installation require ${installerComputer}.`;
       return route.fulfill({ status: 204 });
     }
     if (url.href === download) {
@@ -293,6 +297,7 @@ export class Room {
     }
     this.notice = "";
     this.documentLimit = undefined;
+    this.installer = undefined;
     const used = [];
     const initial = this.page.url();
     for (const action of actions) {
@@ -313,7 +318,7 @@ export class Room {
       : await (this.inApp ? this.desktop.page : this.page).screenshot({ type: "png", timeout: 5000 });
     if (data.toString("ascii", 1, 4) !== "PNG") throw Error("No screenshot returned.");
     const id = this.state.frames.length + 1;
-    const frame = { id, surface, url, file: id + ".png", notice: this.notice, documentLimit: this.documentLimit, left: !!this.left,
+    const frame = { id, surface, url, file: id + ".png", notice: this.notice, documentLimit: this.documentLimit, installer: this.installer, left: !!this.left,
       downloaded: !!this.downloaded, actions: used,
       elapsedMs: Math.round(performance.now() - this.started), ms: Math.round(performance.now() - start) };
     writeFileSync(join(this.dir, frame.file), data);

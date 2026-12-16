@@ -5,9 +5,9 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { digest } from "./build.mjs";
-import { results, origin, search, searchPage, readSearchCapture, readSponsoredOffer, recordedSearchCaptures } from "./search.mjs";
+import { results, origin, search, searchPage, download, readSearchCapture, readSponsoredOffer, recordedSearchCaptures } from "./search.mjs";
 import { finding, report } from "./report.mjs";
-import { brief, handoff, repeat, sameQuestion } from "./handoff.mjs";
+import { brief, handoff, repeat, sameQuestion, stopAt } from "./handoff.mjs";
 import { Preview } from "./desktop.mjs";
 import { Room } from "./room.mjs";
 
@@ -44,6 +44,39 @@ test("An old or changed download cannot start an app", t => {
   const expected = digest(file);
   writeFileSync(file, "modified");
   assert.throws(() => new Preview(dir).install(file, expected), /differs/);
+});
+
+test("An unsupported installer records the choice without downloading or reporting a broken link", async () => {
+  const route = async (phone, url) => {
+    const room = Object.assign(Object.create(Room.prototype), {
+      phone, state: { problems: [] }, build: { filename: "test.dmg", readyMs: 1 },
+      server: { address: () => ({ port: 31211 }) },
+    });
+    let response;
+    await room.route({
+      request: () => ({ method: () => "GET", url: () => url, isNavigationRequest: () => true }),
+      fulfill: fulfilled => { response = fulfilled; },
+    });
+    return { room, response };
+  };
+  for (const [phone, url] of [[false, new URL("Bomcad-windows-setup.exe", download).href],
+    [false, new URL("Bomcad-windows.msi", download).href], [true, download]]) {
+    const { room, response } = await route(phone, url);
+    assert.equal(response.status, 204);
+    assert.equal(room.installer, url);
+    assert.equal(room.downloaded, undefined);
+    assert.deepEqual(room.state.problems, []);
+    const visit = reader(["Search", "Site"], "study limit");
+    Object.assign(visit.frames.at(-1), { installer: room.installer, documentLimit: room.documentLimit });
+    assert.equal(stopAt(visit), "Download");
+    assert.equal(finding(visit), "Installer selected");
+    assert.deepEqual(handoff(visit, "visit"), { next: "Verify transfer and installation", first: undefined,
+      conditional: true, gaps: [room.documentLimit] });
+  }
+  const local = await route(false, download);
+  assert.equal(local.response.status, 302);
+  assert.equal(local.response.headers.location, local.room.localDownload);
+  assert.equal(local.room.installer, undefined);
 });
 
 test("Trial and preview downloads open the actual HTML in the isolated document viewer", async t => {
