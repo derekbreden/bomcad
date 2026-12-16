@@ -2,7 +2,7 @@ import { inBrowserSample } from "./lib/browserSample";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { App } from "./App";
+import { App, cacheWorkspacePages } from "./App";
 import "./styles/tokens.css";
 import "./styles/app.css";
 
@@ -22,8 +22,16 @@ if (
   window.location.protocol.startsWith("http")
 ) {
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("./sw.js").catch(() => {
-      // Service worker registration skipped in embedded/non-HTTPS contexts.
+    const worker = navigator.serviceWorker;
+    const cachePages = () => {
+      if (!worker.controller) return;
+      worker.removeEventListener("controllerchange", cachePages);
+      void cacheWorkspacePages();
+    };
+    worker.addEventListener("controllerchange", cachePages);
+    cachePages();
+    worker.register("./sw.js").catch(() => {
+      worker.removeEventListener("controllerchange", cachePages);
     });
   });
 }

@@ -108,7 +108,7 @@ describe("Bomcad", () => {
     fireEvent.click(screen.getByTestId("studio-switcher"));
     fireEvent.click(screen.getByTestId("studio-tickets"));
     fireEvent.click(screen.getByRole("button", { name: /Quality & Certs/i }));
-    expect(screen.getByTestId("coc-evidence-missing-badge")).toHaveTextContent("Pending");
+    expect(await screen.findByTestId("coc-evidence-missing-badge")).toHaveTextContent("Pending");
     expect(screen.queryByTestId("wo-cert-packet-btn-WO-8824")).not.toBeInTheDocument();
     expect(screen.getByTestId("wo-cert-packet-btn-WO-8821")).toBeEnabled();
 
@@ -407,7 +407,7 @@ describe("Bomcad", () => {
     });
   });
 
-  it("responds immediately to initial Mac hash (#mrp), bomcad:route, bomcad:display, and Tauri bomcad://deep-link events", async () => {
+  it("opens the initial Mac hash and responds to route, display and deep-link events", async () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline preview"));
     window.history.replaceState({}, "", "/?area=operations#mrp");
 
@@ -438,7 +438,7 @@ describe("Bomcad", () => {
 
     // Boots straight into Operations -> Planning (NOT hardcoded books.reports!)
     expect(
-      screen.getByRole("heading", { name: /^Planning$/i }),
+      await screen.findByRole("heading", { name: /^Planning$/i }),
     ).toBeInTheDocument();
 
     // Native Mac `bomcad:route` switches to Books -> Money Out immediately
@@ -507,7 +507,7 @@ describe("Bomcad", () => {
     // Switch to Engineering -> Parts & 3D -> an order for the part blocked in plant 2010 is refused
     fireEvent.click(screen.getByTestId("studio-switcher"));
     fireEvent.click(screen.getByTestId("studio-cad"));
-    fireEvent.click(screen.getByTestId("validate-plant-2010-order-btn"));
+    fireEvent.click(await screen.findByTestId("validate-plant-2010-order-btn"));
     await waitFor(() => {
       expect(screen.getByTestId("mmsta-fail-closed-banner")).toHaveTextContent("blocked for purchasing and production in plant 2010");
     });

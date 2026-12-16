@@ -1,5 +1,5 @@
 import { invitation } from "./lib/invitation";
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState, type ComponentType } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   bomcadApi,
@@ -20,25 +20,17 @@ import { Sidebar } from "./components/Sidebar";
 import { ToastStack } from "./components/ToastStack";
 import { Topbar } from "./components/Topbar";
 import { WelcomeSetupView } from "./components/WelcomeSetupView";
-import { PartsStageView } from "./areas/engineering/PartsStageView";
 import { CncGcodeView } from "./areas/engineering/CncGcodeView";
 import { MaterialsBomView } from "./areas/engineering/MaterialsBomView";
 import { FitChecksView } from "./areas/engineering/FitChecksView";
-import { ChangesEcoView } from "./areas/engineering/ChangesEcoView";
 import { OpsOverviewView } from "./areas/operations/OpsOverviewView";
 import { PendingReviewView } from "./areas/operations/PendingReviewView";
-import { PlanningApsView } from "./areas/operations/PlanningApsView";
 import { InventoryRemnantsView } from "./areas/operations/InventoryRemnantsView";
-import { ShopFloorMesView } from "./areas/operations/ShopFloorMesView";
-import { QualityCertsView } from "./areas/operations/QualityCertsView";
-import { SalesCpqView } from "./areas/operations/SalesCpqView";
 import { EscalationsView } from "./areas/operations/EscalationsView";
 import { inBrowserSample } from "./lib/browserSample";
 import { JobsView } from "./areas/issues/JobsView";
 import { ProjectsView } from "./areas/issues/ProjectsView";
 import { IssuesView } from "./areas/issues/IssuesView";
-import { MasterDataView } from "./areas/operations/MasterDataView";
-import { IntegrationsImportView } from "./areas/operations/IntegrationsImportView";
 import { BooksOverviewView } from "./areas/books/BooksOverviewView";
 import { MoneyInView } from "./areas/books/MoneyInView";
 import { MoneyOutView } from "./areas/books/MoneyOutView";
@@ -56,6 +48,40 @@ import {
 import type { TenantSummary } from "./types/domain";
 
 const HANA_PROBE_IGNORE_STATUSES = [404, 401];
+const workspaceLoads: (() => Promise<unknown>)[] = [];
+
+function PageUnavailable() {
+  return (
+    <div className="card-body">
+      <p role="alert">Couldn’t open this page.</p>
+      <button type="button" className="btn" onClick={() => window.location.reload()}>Reload Bomcad</button>
+    </div>
+  );
+}
+
+function page<Props extends object, Name extends string>(
+  load: () => Promise<Record<Name, ComponentType<Props>>>,
+  name: Name,
+) {
+  workspaceLoads.push(load);
+  return lazy<ComponentType<Props>>(() => load().then(
+    (module) => ({ default: module[name] }),
+    () => ({ default: PageUnavailable }),
+  ));
+}
+
+export function cacheWorkspacePages() {
+  return Promise.allSettled(workspaceLoads.map((load) => load()));
+}
+
+const PartsStageView = page(() => import("./areas/engineering/PartsStageView"), "PartsStageView");
+const ChangesEcoView = page(() => import("./areas/engineering/ChangesEcoView"), "ChangesEcoView");
+const PlanningApsView = page(() => import("./areas/operations/PlanningApsView"), "PlanningApsView");
+const ShopFloorMesView = page(() => import("./areas/operations/ShopFloorMesView"), "ShopFloorMesView");
+const QualityCertsView = page(() => import("./areas/operations/QualityCertsView"), "QualityCertsView");
+const SalesCpqView = page(() => import("./areas/operations/SalesCpqView"), "SalesCpqView");
+const MasterDataView = page(() => import("./areas/operations/MasterDataView"), "MasterDataView");
+const IntegrationsImportView = page(() => import("./areas/operations/IntegrationsImportView"), "IntegrationsImportView");
 
 function WorkspaceShell() {
   const {
@@ -329,7 +355,9 @@ function WorkspaceShell() {
             ) : showOnboardingGate ? (
               <WelcomeSetupView mode="onboarding" />
             ) : (
-              renderDestination()
+              <Suspense fallback={<div className="card-body cell-muted" role="status">Opening page…</div>}>
+                {renderDestination()}
+              </Suspense>
             )}
           </main>
         </div>
