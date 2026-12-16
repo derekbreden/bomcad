@@ -12,6 +12,7 @@ COPY crates/samples/src/*.json ./crates/samples/src/
 COPY crates/issues/workflows.json ./crates/issues/
 COPY crates/erp-core/calendars.json ./crates/erp-core/
 COPY examples/ranch-monitor/cad ./examples/ranch-monitor/cad
+COPY examples/bracket/*.step ./examples/bracket/
 COPY step/browser.js step/convert.cjs step/NOTICE.txt ./step/
 COPY web/app ./web/app
 RUN npm --prefix web/app run build

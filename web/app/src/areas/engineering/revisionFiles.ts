@@ -1,3 +1,4 @@
+import { bomcadApi } from "../../api/client";
 import type { TenantFileMeta } from "../../types/domain";
 import { loadModel } from "./ModelSpacing";
 import { type ModelUnit, type Geometry } from "./geometryEngine";
@@ -9,10 +10,22 @@ export interface RevisionFile {
   unitsRequired?: boolean;
 }
 
-export function localRevision(file: File, unit?: ModelUnit): RevisionFile {
-  if (/\.stl$/i.test(file.name)) return { source: file, unit, unitsRequired: true };
-  if (/\.glb$/i.test(file.name)) return { source: file, unit: unit ?? "m" };
-  return { source: file };
+export function localRevision(source: File | TenantFileMeta, unit?: ModelUnit): RevisionFile {
+  const name = source instanceof File ? source.name : source.filename;
+  if (/\.stl$/i.test(name)) return { source, unit, unitsRequired: true };
+  if (/\.glb$/i.test(name)) return { source, unit: unit ?? "m" };
+  return { source };
+}
+
+export const examples = [
+  { name: "Motor bracket A.step", href: "./step/bracket.step" },
+  { name: "Motor bracket B.step", href: "./step/bracket-b.step" },
+];
+
+export async function openExample({ name, href }: typeof examples[number]) {
+  const response = await fetch(href);
+  if (!response.ok) throw Error("Couldn’t load the bracket. Try reopening Bomcad.");
+  return localRevision(new File([await response.arrayBuffer()], name, { type: "model/step" }));
 }
 
 export function fileLabel(file: RevisionFile) {
@@ -23,10 +36,17 @@ export function fileLabel(file: RevisionFile) {
 
 export async function revisionBytes(tenant: string, file: RevisionFile, signal: AbortSignal): Promise<Geometry> {
   const { source, unit } = file;
-  if (!(source instanceof File)) {
-    return { bytes: await loadModel(tenant, source.file_id), format: "mesh" };
+  const name = source instanceof File ? source.name : source.filename;
+  const format = /\.stl$/i.test(name) ? "stl" : /\.glb$/i.test(name) ? "glb" : "mesh";
+  const bytes = source instanceof File ? (await readModel(source, signal)).bytes.buffer :
+    format === "mesh" ? await loadModel(tenant, source.file_id) :
+      await bomcadApi.fetchBinary(bomcadApi.getTenantFileUrl(tenant, source.file_id));
+  if (format === "glb" && unit !== "m" && bytes.byteLength >= 20) {
+    const size = new DataView(bytes).getUint32(12, true);
+    if (size <= bytes.byteLength - 20) {
+      const extras = JSON.parse(new TextDecoder().decode(new Uint8Array(bytes, 20, size))).asset?.extras;
+      if (extras?.bomcad || extras?.calipers) throw Error("This GLB encodes its scale. Keep the file units in metres.");
+    }
   }
-  const model = await readModel(source, signal);
-  const format = /\.stl$/i.test(model.name) ? "stl" : /\.glb$/i.test(model.name) ? "glb" : "mesh";
-  return { bytes: model.bytes.buffer, format, unit };
+  return { bytes, format, unit, label: name.replace(/\.stl$/i, "") };
 }

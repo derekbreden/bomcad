@@ -705,6 +705,10 @@ pub fn sanitize_cad_error(raw: &str, display_name: &str, temp_path: Option<&Path
 
 pub fn load_scene_from_bytes(bytes: &[u8], filename: &str) -> CadServiceResult<Scene> {
     let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".stl") {
+        return bomcad_io::decode(bytes, Format::Stl, &LoadOptions::default(), Some(Path::new(filename)))
+            .map_err(|error| CadServiceError::Validation(format!("failed decoding CAD model '{filename}': {error:#}")));
+    }
     let suffix = if lower.ends_with(".gcode.3mf") {
         ".3mf"
     } else if let Some(dot) = lower.rfind('.') {
@@ -818,6 +822,13 @@ pub(crate) fn resolve_default_plant(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stl_solid_identifies_the_vault_file() {
+        let triangle = b"solid sheet\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid sheet\n";
+        let model = load_scene_from_bytes(triangle, "Carriage-A.STL").unwrap();
+        assert_eq!(model.solids[0].name, "Carriage-A");
+    }
 
     #[test]
     fn sanitize_cad_error_strips_os_temp_paths_and_preserves_cause() {

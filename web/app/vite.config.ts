@@ -7,7 +7,10 @@ import react from "@vitejs/plugin-react";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const viewerDir = path.resolve(__dirname, "../viewer");
 const stepDir = path.resolve(__dirname, "../../step");
-const workerFiles = new Map([["browser.js", "browser.js"], ["convert.js", "convert.cjs"], ["NOTICE.txt", "NOTICE.txt"]]);
+const stepFiles = new Map([
+  ["browser.js", "browser.js"], ["convert.js", "convert.cjs"], ["NOTICE.txt", "NOTICE.txt"],
+  ["bracket.step", "../examples/bracket/bracket.step"], ["bracket-b.step", "../examples/bracket/bracket-b.step"],
+]);
 const readerFiles = new Set(["occt-import-js.js", "occt-import-js.wasm", "license.occt-import-js.txt", "license.occt.txt"]);
 
 const basePath = process.env.BOMCAD_BASE ?? "./";
@@ -25,6 +28,7 @@ const VIEWER_MIME_TYPES: Record<string, string> = {
   ".mesh": "application/octet-stream",
   ".glb": "model/gltf-binary",
   ".stl": "application/octet-stream",
+  ".step": "application/octet-stream",
 };
 
 function createViewerStaticMiddleware() {
@@ -42,7 +46,7 @@ function createViewerStaticMiddleware() {
     let candidate: string;
     if (pathname.startsWith("/step/")) {
       const name = pathname.slice(6);
-      const worker = workerFiles.get(name);
+      const worker = stepFiles.get(name);
       if (worker) candidate = path.join(stepDir, worker);
       else if (readerFiles.has(name)) candidate = path.join(stepDir, "node_modules/occt-import-js/dist", name);
       else return next();
@@ -110,7 +114,7 @@ function serveBomcadViewerPlugin(): Plugin {
       fs.rmSync(targetDir, { recursive: true, force: true });
       copyViewerDirectory(viewerDir, targetDir, true);
       fs.mkdirSync(path.join(outDir, "step"), { recursive: true });
-      for (const [target, source] of workerFiles) {
+      for (const [target, source] of stepFiles) {
         fs.copyFileSync(path.join(stepDir, source), path.join(outDir, "step", target));
       }
     },

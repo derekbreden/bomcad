@@ -5,7 +5,7 @@ import { DrawerModal } from "../../components/DrawerModal";
 import type { TenantFileMeta, ThemeMode } from "../../types/domain";
 import type { ModelUnit, Pair } from "./geometryEngine";
 import { previewFormats } from "./modelFile";
-import { fileLabel, localRevision, revisionBytes, type RevisionFile } from "./revisionFiles";
+import { examples, fileLabel, openExample, localRevision, revisionBytes, type RevisionFile } from "./revisionFiles";
 import { type Fit, type Review, type ReviewReply, type ReviewRequest } from "./revisionAnalysis";
 import { RevisionResults } from "./RevisionResults";
 import "./revisionCompare.css";
@@ -60,7 +60,7 @@ function Source({ slot, file, vault, onPick, onFiles }: {
       {vault.length > 0 && <select aria-label={slot + " vault model"} className="select revision-vault" value=""
         onChange={event => {
           const model = vault.find(f => f.file_id === event.target.value);
-          if (model) onPick({ source: model });
+          if (model) onPick(localRevision(model));
         }}>
         <option value="">{file ? "Vault" : "From vault"}</option>
         {vault.map(model => <option value={model.file_id} key={model.file_id}>
@@ -72,7 +72,21 @@ function Source({ slot, file, vault, onPick, onFiles }: {
 }
 
 export function RevisionCompare({ earlier, vault, theme, tenant, onClose }: Props) {
-  const [files, setFiles] = useState<{ Earlier?: RevisionFile; Later?: RevisionFile }>({ Earlier: earlier });
+  const [files, setFiles] = useState<{ Earlier?: RevisionFile; Later?: RevisionFile }>(() => ({
+    Earlier: earlier && localRevision(earlier.source, earlier.unit),
+  }));
+  const [loadingExample, setLoadingExample] = useState(false);
+  async function example() {
+    setLoadingExample(true);
+    try {
+      const [Earlier, Later] = await Promise.all(examples.map(openExample));
+      setFiles(current => current === files ? { Earlier, Later } : current);
+    } catch {
+      setError("Couldn’t load the example. You can still choose files on this device.");
+    } finally {
+      setLoadingExample(false);
+    }
+  }
   const [error, setError] = useState("");
   const [review, setReview] = useState<Review>();
   const [fit, setFit] = useState<Fit>();
@@ -156,7 +170,20 @@ export function RevisionCompare({ earlier, vault, theme, tenant, onClose }: Prop
         </div>
         {error ? <p role="alert">{error}</p> : needsUnit ?
           <p role="status">STL files don’t specify units. Choose the units used for export.</p> :
-          !pending ? <p>STEP, IGES, BREP, STL, GLB or Bomcad mesh. Drop both files together or choose them separately.</p> :
+          !pending ? <>
+            <p>STEP, IGES, BREP, STL, GLB or Bomcad mesh. Drop both files together or choose them separately.</p>
+            <div className="revision-example">
+              <div><strong>Try a motor bracket</strong>
+                <p>Check a new carriage position and a thicker cover.</p>
+                <div>{examples.map((model, i) => <a key={model.href} href={model.href} download={model.name}>
+                  Download {i ? "B" : "A"} · STEP</a>)}</div>
+              </div>
+              <button className="btn btn-primary" type="button" data-testid="compare-motor-bracket"
+                disabled={loadingExample} onClick={() => void example()}>
+                {loadingExample ? "Opening…" : "Compare motor bracket"}
+              </button>
+            </div>
+          </> :
           !review ? <p role="status">Measuring both models…</p> : left && right &&
           <RevisionResults review={review} left={left} right={right} theme={theme}
             onMatch={match} onMeasure={measure} fit={fit} measuringError={measuringError} />}

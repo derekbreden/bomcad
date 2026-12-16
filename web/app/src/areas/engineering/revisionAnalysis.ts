@@ -86,6 +86,8 @@ const priority: Record<RevisionChange, number> = { moved: 0, changed: 1, added: 
 export function openRevisions(engine: GeometryEngine, a: Geometry, b: Geometry) {
   const left = engine.open(a), right = engine.open(b);
   const earlier = engine.info(left), later = engine.info(right);
+  if (a.format === "stl" && a.label) earlier.solids[0].name = a.label;
+  if (b.format === "stl" && b.label) later.solids[0].name = b.label;
   let current = new Map<string, Body>();
   function compare(pairs = autoPairs(earlier, later)): Review {
     const preview = engine.compare(left, right, pairs);

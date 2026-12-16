@@ -20,6 +20,7 @@ export interface Geometry {
   bytes: ArrayBuffer;
   format: "mesh" | "stl" | "glb";
   unit?: ModelUnit;
+  label?: string;
 }
 export interface ModelInfo {
   digest: string;

@@ -48,6 +48,7 @@ mesh up to 32-bit float rounding.
 | file | size | what it declares |
 | --- | --- | --- |
 | [`bracket.step`](bracket.step) | 264 kB | STEP AP214 (`AUTOMOTIVE_DESIGN`), length unit `SI_UNIT(.MILLI.,.METRE.)`, one assembly `bracket_assembly` of ten named products, colours as sRGB `COLOUR_RGB`. STEP has no up axis; the geometry is +Z up. |
+| [`bracket-b.step`](bracket-b.step) | 264 kB | Revision B of the STEP assembly. The carriage placement shifts +14 mm along X and −1.5 mm along Z, turning a 1 mm gap into a 150 mm³ overlap with the plate. The cover thickens upwards from 3 to 3.75 mm, adding 2,625 mm³. |
 | [`bracket.mesh`](bracket.mesh) | 404 kB | bomcad scene file written by `step/import.mjs` from `bracket.step`: millimetres, +Z up, linear RGB. |
 | [`bracket.glb`](bracket.glb) | 369 kB | binary glTF 2.0, one named node per part. The glTF standard says metres and +Y up. This file stores vertex positions in **millimetres**, in the +Z-up model frame, with no scale anywhere; the root node `bracket_assembly` carries a −90° rotation about X (quaternion `[-0.7071, 0, 0, 0.7071]`) that turns +Z up into +Y up. A viewer that follows the standard shows a 120 m long assembly, +Y up. Material colours are linear, as glTF specifies. |
 | [`bracket.3mf`](bracket.3mf) | 119 kB | 3MF core, `unit="millimeter"`, +Z up (3MF's build-plate frame), one named object and one untransformed build item per part, no colours. |

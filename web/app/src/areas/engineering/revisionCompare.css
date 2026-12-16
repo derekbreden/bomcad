@@ -127,3 +127,15 @@
   .revision-key small { margin-left: 0; }
   .revision-viewport .btn svg { display: none; }
 }
+.revision-example {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-hairline);
+}
+.revision-example p { margin: 2px 0 8px; }
+.revision-example a { color: var(--accent-ink); text-decoration: none; margin-right: 16px; font-size: 12px; }
+.revision-example a:hover { text-decoration: underline; }

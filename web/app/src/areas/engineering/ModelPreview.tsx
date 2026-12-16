@@ -36,6 +36,7 @@ export function ModelPreview({ file, theme, onClose, onCompare }: PreviewProps) 
   const [info, setInfo] = useState<BomcadViewerLoadDetail>();
   const [selection, setSelection] = useState<BomcadViewerSelectDetail>();
   const [unit, setUnit] = useState<"in" | "mm">("mm");
+  const [confirmedUnit, setConfirmedUnit] = useState(false);
   const [inputUnit, setInputUnit] = useState<"m" | "mm" | "in" | undefined>(
     /\.glb$/i.test(file.name) ? "m" : /\.stl$/i.test(file.name) ? "mm" : undefined,
   );
@@ -57,12 +58,13 @@ export function ModelPreview({ file, theme, onClose, onCompare }: PreviewProps) 
             <strong>{selection?.solid || (info.format === "glb" ? countOf(info.solids?.length ?? 0, "mesh", "meshes") : countOf(info.solids?.length ?? 0, "solid"))}</strong>
             {size && <div>{formatStudioDims(size, unit)} {unit}</div>}
           </div>
-          {onCompare && <button className="btn" onClick={() => onCompare(inputUnit)}>Compare revisions</button>}
+          {onCompare && <button className="btn" onClick={() => onCompare(confirmedUnit ? inputUnit : undefined)}>Compare revisions</button>}
           {selection?.solid && <button className="btn" onClick={() => setSelection(undefined)}>Show all</button>}
           {inputUnit && <label>File units{" "}
             <select className="select" style={{ width: "auto" }} value={inputUnit}
               onChange={event => {
                 setSelection(undefined);
+                setConfirmedUnit(true);
                 setInputUnit(event.target.value as "m" | "mm" | "in");
               }}>
               <option value="m">m</option><option value="mm">mm</option><option value="in">in</option>
