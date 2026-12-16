@@ -192,6 +192,21 @@ pub fn get_md04(db: &TenantDb, caller: &MrpCaller, query: &Md04Query) -> MrpResu
             && caller.actor.can_access_scope(&company, Some(&plant))
     }).collect();
 
+    let mut transfer_blockers = BTreeMap::new();
+    for order in &output.planned_orders {
+        let bomcad_mrp::PlannedOrderKind::Transfer { source_plant } = &order.kind else { continue };
+        if !caller.actor.can_access_scope(&company, Some(source_plant)) {
+            transfer_blockers.insert(&order.id, "You need access to the supplying plant.".to_string());
+            continue;
+        }
+        if let Err(reason) = report.check_request(
+            order.part_id.as_str(), (source_plant.as_str(), order.plant.as_str()), order.qty,
+            planning_date, Some(order.due_date), Some(&order.id),
+        ) {
+            transfer_blockers.insert(&order.id, reason);
+        }
+    }
+
     let mut other_plants_availability = Vec::new();
     let mut other_plants_availability_by_part: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for part_id in &target_parts {
@@ -200,19 +215,25 @@ pub fn get_md04(db: &TenantDb, caller: &MrpCaller, query: &Md04Query) -> MrpResu
             .or_else(|| output.md04.get(part_id).map(|l| l.plant.clone()))
             .unwrap_or_else(|| hydrated.default_plant.clone());
 
-        let active_shortage = output.md04_for_plant_part(part_id, &active_plant)
-            .and_then(|list| list.firm_shortage())
-            .map_or(Decimal::ZERO, |(_, qty)| qty);
+        let shortage = output.md04_for_plant_part(part_id, &active_plant)
+            .and_then(|list| list.firm_shortage());
+        let active_shortage = shortage.map_or(Decimal::ZERO, |(_, qty)| qty);
+        let mut remaining = active_shortage;
 
         let mut part_rows = Vec::new();
-        for (sib_plant, sib_name) in &report.plant_names {
-            if sib_plant == active_plant.as_str() {
-                continue;
-            }
+        let mut sources = report.plant_names.iter()
+            .filter(|(plant, _)| plant.as_str() != active_plant.as_str())
+            .map(|(plant, name)| {
+                let route = report.route(part_id.as_str(), plant, active_plant.as_str(), planning_date);
+                (route.arrival(planning_date), plant, name)
+            }).collect::<Vec<_>>();
+        sources.sort_by_key(|(arrival, _, _)| *arrival);
+        for (arrival, sib_plant, sib_name) in sources {
             let stock = report.stock(part_id.as_str(), sib_plant);
             let net_available = stock.transferable();
-            let can_cover_shortage = active_shortage > Decimal::ZERO && net_available >= active_shortage;
-            let recommended_expedite_qty = active_shortage.min(net_available);
+            let can_cover_shortage = shortage.is_some_and(|(need, qty)| arrival <= need && net_available >= qty);
+            let recommended_expedite_qty = remaining.min(net_available);
+            remaining -= recommended_expedite_qty;
 
             let row = json!({
                 "part_id": part_id.as_str(),
@@ -223,6 +244,9 @@ pub fn get_md04(db: &TenantDb, caller: &MrpCaller, query: &Md04Query) -> MrpResu
                 "reserved_qty": stock.reserved.normalize().to_string(),
                 "safety_stock_qty": stock.safety_stock.normalize().to_string(),
                 "open_demand_qty": stock.open_demand_qty.normalize().to_string(),
+                "transfer_out_qty": stock.outbound.normalize().to_string(),
+                "earliest_arrival": arrival,
+                "need_date": shortage.map(|(date, _)| date),
                 "in_transit_in_qty": stock.in_transit().normalize().to_string(),
                 "net_available_qty": net_available.normalize().to_string(),
                 "active_plant_id": active_plant.as_str(),
@@ -245,6 +269,7 @@ pub fn get_md04(db: &TenantDb, caller: &MrpCaller, query: &Md04Query) -> MrpResu
         "pm_outages": hydrated.pm_outages,
         "excluded_q_stock_pools": hydrated.excluded_q_stock_count,
         "mrp": output,
+        "transfer_blockers": transfer_blockers,
         "other_plants_availability": other_plants_availability,
         "other_plants_availability_by_part": other_plants_availability_by_part,
         "active_inbound_transfers": active_inbound_transfers,
@@ -821,19 +846,25 @@ mod tests {
 
         let ops = OpsCaller { actor: &actor, is_agent: false };
         let inventory = || get_multi_plant_stock(&db, ops, &MultiPlantStockQuery {
+            utc_offset_minutes: None,
             company: Some("US01".into()),
             part_id: Some("BOLT-X".into()),
             shortages_only: None,
         }).unwrap();
-        let request = |from, to, qty| expedite_transfer(&db, ops, serde_json::from_value(json!({
+        let today = chrono::Utc::now().date_naive();
+        let route = bomcad_ops::service::transfers::TransferRoute::load(
+            &db, &co, "BOLT-X", "P200", "P100", today,
+        ).unwrap();
+        let arrival = route.arrival(today);
+        let request = |from, to, qty, due| expedite_transfer(&db, ops, serde_json::from_value(json!({
             "company": "US01", "from_plant_id": from, "to_plant_id": to,
-            "part_id": "BOLT-X", "qty": qty, "required_date": "2026-12-21"
-        })).unwrap()).unwrap().data;
+            "part_id": "BOLT-X", "qty": qty, "required_date": due
+        })).unwrap()).map(|outcome| outcome.data);
         assert_eq!(inventory()["parts"][0]["transfer_recommendations"][0]["suggested_transfer_qty"], "4");
-        let inbound = request("P100", "P200", "20");
-        assert_eq!(inbound["dispatched"], false);
-        assert_eq!(inventory()["parts"][0]["transfer_recommendations"][0]["suggested_transfer_qty"], "4");
-        let outgoing = request("P200", "P100", "4");
+        assert!(request("P100", "P200", "20", arrival).is_err());
+        assert!(request("P200", "P100", "5", arrival).is_err());
+        assert!(request("P200", "P100", "4", today).is_err());
+        let outgoing = request("P200", "P100", "4", route.arrival(today + chrono::Duration::days(7))).unwrap();
         assert_eq!(outgoing["dispatched"], false);
         let matrix = inventory();
         assert_eq!(matrix["parts"][0]["by_plant"][1]["available"], "20");
@@ -841,21 +872,48 @@ mod tests {
         assert_eq!(matrix["parts"][0]["transfer_recommendations"], json!([]));
         assert_eq!(plan()["other_plants_availability"][0]["net_available_qty"], "0");
 
-        let change = |action: &str, plant: &str| execute_exception(&db, &caller, serde_json::from_value(json!({
+        let change = |action: &str, plant: &str, target_date: NaiveDate| execute_exception(&db, &caller, serde_json::from_value(json!({
             "reference_id": outgoing["transfer_id"], "action": action, "plant": plant,
-            "company": "US01", "part_id": "BOLT-X", "target_date": "2026-12-18",
+            "company": "US01", "part_id": "BOLT-X", "target_date": target_date, "planning_date": today,
         })).unwrap());
-        assert!(change("expedite", "P200").is_err());
-        change("expedite", "P100").unwrap();
+        assert!(change("expedite", "P100", today).is_err());
+        change("expedite", "P100", arrival).unwrap();
         let scheduled = plan();
         let delivery = &scheduled["active_inbound_transfers"][0];
-        assert_eq!(delivery["due_date"], "2026-12-18");
+        assert_eq!(delivery["due_date"], arrival.to_string());
         assert_eq!(delivery["priority"], "expedite");
         assert_eq!(delivery["qty_in_transit"], "0");
-        change("cancel", "P100").unwrap();
-        assert!(change("expedite", "P100").is_err());
+        let later = route.dispatch(today + chrono::Duration::days(4));
+        change("defer", "P200", later).unwrap();
+        assert_eq!(plan()["active_inbound_transfers"][0]["due_date"], route.arrival(later).to_string());
+        change("cancel", "P100", arrival).unwrap();
+        assert!(change("expedite", "P100", arrival).is_err());
         assert_eq!(plan()["active_inbound_transfers"], json!([]));
         assert_eq!(inventory()["parts"][0]["by_plant"][1]["transferable_qty"], "4");
+
+        db.with_writer_tx(|tx| {
+            MasterStore::create(tx, &bomcad_master::PlannedOrderRecord {
+                id: "PLO-TRANSFER".into(),
+                company: co.clone(),
+                plant_id: PlantId::new("P100"),
+                part_id: PartId::new("BOLT-X"),
+                kind: bomcad_master::PlannedOrderKind::Transfer,
+                source_plant: Some(PlantId::new("P200")),
+                qty: Decimal::from(4),
+                start_date: today,
+                due_date: arrival,
+                firmed: true,
+                status: bomcad_master::PlannedOrderStatus::Firmed,
+                segment: None,
+                root_pegging_ref: None,
+                converted_ref: None,
+            })?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(inventory()["parts"][0]["by_plant"][1]["transfer_out_qty"], "4");
+        assert_eq!(inventory()["parts"][0]["by_plant"][0]["in_transit_in"], "0");
+        assert_eq!(plan()["other_plants_availability"][0]["recommended_expedite_qty"], "0");
+        assert!(request("P200", "P100", "1", arrival).is_err());
     }
 
     #[test]

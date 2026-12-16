@@ -11,10 +11,7 @@ use std::str::FromStr;
 
 use bomcad_books::owner_dashboard;
 use bomcad_configurator::run_cpq_configure;
-use bomcad_copilots::shortage::{
-    DeterministicShortageV2Request, RealVendorSourcing, VerifiedCrossPlantExcess,
-    analyze_shortages_deterministic_v2,
-};
+use bomcad_copilots::analyzers::{ShortageAnalyzerInput, run_shortage_analyzer};
 use bomcad_copilots::{
     ApprovalQueue, IncomingInvoicePayload, InvoiceMatchRequest, ProposalBus, ProposalKind,
     run_invoice_match_copilot,
@@ -22,26 +19,24 @@ use bomcad_copilots::{
 use bomcad_erp_core::contracts::{ProposalStatus, WorkspaceArea};
 use bomcad_erp_core::{
     Actor, CompanyCode, Currency, EventFilter, EventStore, InMemoryEventStore, PartId, PlantId,
-    Role, StorageLocation, Unit, VendorId,
+    Role, VendorId,
 };
 use bomcad_ledger::{RemnantLedger, StockBucket, StockLedger};
 use bomcad_master::{
     BomRecord, CustomerRecord, ItemRecord, ListQuery, MasterEntity, MasterStore,
-    PurchaseOrderRecord, PurchaseOrderStatus, SalesOrderRecord, SpecialProcurement, VendorRecord,
+    PurchaseOrderRecord, PurchaseOrderStatus, SalesOrderRecord, VendorRecord,
     WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
 };
 use bomcad_mcp::ToolResult;
 use bomcad_mrp::{
-    BomEdge, DemandSource, IndependentDemand, MakeOrBuy, MakeOrBuyV2, MrpPart, WhatIfDelta,
+    DemandSource, IndependentDemand, WhatIfDelta,
     build_md07_cockpit, run_what_if_v2_diff_with_aps,
 };
 use bomcad_ops::WorkCenterId;
 use bomcad_platform_db::TenantDb;
 use bomcad_procure::{MatchTolerance, PoLine, PoStatus, PurchaseOrder, reconcile_homesodamachine};
 use bomcad_quality::QualityEngine;
-use bomcad_sales::{
-    AtpQuery, GlobalAtpNetwork, PlantInventorySnapshot, TransferLane, evaluate_atp_ctp,
-};
+use bomcad_sales::workbench::{SalesAtpRequest, WorkbenchCaller, evaluate_sales_atp_on};
 use bomcad_sap_bridge::hana::HanaSandboxStore;
 use chrono::{NaiveDate, Utc};
 use rust_decimal::Decimal;
@@ -483,140 +478,27 @@ pub(crate) fn atp(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResu
     let requesting_company = opt_str(&args, "requesting_company")
         .map(CompanyCode::new)
         .unwrap_or_else(|| resolved.company.clone());
-    let requesting_plant = PlantId::new(requesting_plant_str);
-
-    let hydrated = hydrate_live_mrp_v2(
+    let actor = mcp_agent_actor();
+    let (promise, _) = evaluate_sales_atp_on(
         &resolved.db,
-        &requesting_company,
-        Some(requesting_plant_str),
+        &WorkbenchCaller { actor: &actor, display_name: &actor.display_name, is_agent: true },
+        SalesAtpRequest {
+            company: Some(requesting_company.to_string()),
+            requested_plant: Some(requesting_plant_str.to_owned()),
+            part_id: part_id_str.to_owned(),
+            qty_requested: quantity,
+            requested_date: Some(requested_date.to_string()),
+            allow_split,
+            allow_ctp,
+            sales_order_id: None,
+            sales_order_line: None,
+            utc_offset_minutes: None,
+        },
         request_date,
-        None,
-    )?;
-    let ledger = StockLedger::project(resolved.db.as_ref(), &requesting_company).map_err(|e| {
-        ToolResult::error(
-            format!("failed projecting StockLedger for ATP: {e}"),
-            "Ensure workspace.sqlite is healthy.",
-        )
-    })?;
-
-    let mut plant_ids: BTreeSet<PlantId> = BTreeSet::new();
-    plant_ids.insert(requesting_plant.clone());
-    for pl in &hydrated.plants {
-        plant_ids.insert(pl.plant_id.clone());
-    }
-    for pos in ledger.positions() {
-        plant_ids.insert(pos.key.plant.clone());
-    }
-
-    let mut network = GlobalAtpNetwork::new();
-    for pl_id in &plant_ids {
-        let cal = hydrated
-            .mrp_v2
-            .plant_calendars
-            .get(pl_id)
-            .cloned()
-            .unwrap_or_else(|| hydrated.mrp_v2.calendar.clone());
-        let mut snap = PlantInventorySnapshot::from_ledger(&ledger, pl_id.clone(), cal);
-        snap.scheduled_receipts = hydrated
-            .mrp_v2
-            .scheduled_receipts
-            .iter()
-            .filter(|r| &r.plant == pl_id)
-            .cloned()
-            .collect();
-        snap.mrp_parts = hydrated
-            .mrp_v2
-            .parts
-            .iter()
-            .filter(|p| &p.plant == pl_id)
-            .map(|p| MrpPart {
-                part_id: p.part_id.clone(),
-                plant: p.plant.clone(),
-                lead_days: p.lead_days,
-                safety_stock: p.safety_stock,
-                lot_sizing: p.lot_sizing,
-                make_or_buy: match p.make_or_buy {
-                    MakeOrBuyV2::Make => MakeOrBuy::Make,
-                    MakeOrBuyV2::Buy | MakeOrBuyV2::Transfer { .. } => MakeOrBuy::Buy,
-                },
-                unit_cost: p.unit_cost,
-            })
-            .collect();
-        snap.bom_edges = hydrated
-            .mrp_v2
-            .plant_bom_edges
-            .iter()
-            .filter(|e| &e.plant == pl_id)
-            .map(|e| BomEdge {
-                parent: e.parent.clone(),
-                child: e.child.clone(),
-                qty_per: e.qty_per,
-                scrap_rate: e.scrap_rate,
-            })
-            .collect();
-        snap.aps_config = hydrated.aps_config.clone();
-        network.add_plant(snap);
-    }
-
-    let mut seen_lanes: BTreeSet<(PlantId, PlantId)> = BTreeSet::new();
-    for item in hydrated.items_by_id.values() {
-        for (to_pl_str, settings) in &item.plant_mrp {
-            if matches!(settings.special_procurement, SpecialProcurement::StoTransfer40)
-                && let Some(ref src_pl) = settings.source_plant
-            {
-                let to_pl = PlantId::new(to_pl_str);
-                if src_pl != &to_pl && seen_lanes.insert((src_pl.clone(), to_pl.clone())) {
-                    network.add_lane(TransferLane {
-                        from_plant: src_pl.clone(),
-                        from_company: requesting_company.clone(),
-                        to_plant: to_pl,
-                        to_company: requesting_company.clone(),
-                        transit_working_days: settings.lead_time_days.max(1),
-                        customs_days: 0,
-                        transfer_cost_per_unit: Decimal::ZERO,
-                        currency: hydrated.currency,
-                        priority: 1,
-                    });
-                }
-            }
-        }
-    }
-    for src_pl in &plant_ids {
-        if src_pl != &requesting_plant
-            && seen_lanes.insert((src_pl.clone(), requesting_plant.clone()))
-        {
-            network.add_lane(TransferLane {
-                from_plant: src_pl.clone(),
-                from_company: requesting_company.clone(),
-                to_plant: requesting_plant.clone(),
-                to_company: requesting_company.clone(),
-                transit_working_days: 2,
-                customs_days: 0,
-                transfer_cost_per_unit: Decimal::ZERO,
-                currency: hydrated.currency,
-                priority: 10,
-            });
-        }
-    }
-
-    let query = AtpQuery {
-        request_id: format!("MCP-ATP-{part_id_str}"),
-        part_id: PartId::new(part_id_str),
-        requesting_company: requesting_company.clone(),
-        requesting_plant,
-        qty: quantity,
-        request_date,
-        requested_delivery_date: requested_date,
-        allow_split,
-        allow_ctp,
-    };
-
-    let promise = evaluate_atp_ctp(&network, &query).map_err(|e| {
-        ToolResult::error(
-            format!("ATP/CTP evaluation failed: {e}"),
-            "Check requesting_plant and part_id against workspace.sqlite.",
-        )
-    })?;
+    ).map_err(|e| ToolResult::error(
+        format!("ATP/CTP evaluation failed: {e}"),
+        "Check requesting_plant and part_id against workspace.sqlite.",
+    ))?;
     let mut val = serde_json::to_value(&promise).unwrap_or(Value::Null);
     if let Some(obj) = val.as_object_mut() {
         obj.insert("source_mode".to_string(), json!("tenant_db"));
@@ -688,162 +570,27 @@ pub(crate) fn reconcile_hsm(tools: &Tools, arguments: &Map<String, Value>) -> Ou
 pub(crate) fn copilot_shortage(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
     let args = normalize_tenant_arguments(tools, arguments)?;
     let resolved = require_live_tenant_db_read(tools, &args)?;
-    let plant_arg = opt_str(&args, "plant");
-    let planning_date =
-        parse_opt_date(&args, "planning_date")?.unwrap_or_else(|| Utc::now().date_naive());
-    let mut hydrated =
-        hydrate_live_mrp_v2(&resolved.db, &resolved.company, plant_arg, planning_date, None)?;
-    let baseline_mrp = run_live_mrp_v2(&hydrated, None)?;
-
-    if let (Some(pid), Some(qty)) = (
-        opt_str(&args, "rush_part_id"),
-        parse_opt_decimal(&args, "rush_qty")?,
-    ) {
-        let due = parse_opt_date(&args, "rush_due_date")?
-            .unwrap_or_else(|| planning_date + chrono::Duration::days(14));
-        hydrated.mrp_v2.independent_demands.push(IndependentDemand {
-            id: format!("SHORTAGE-RUSH-{pid}"),
-            part_id: PartId::new(pid),
-            plant: hydrated.default_plant.clone(),
-            source: DemandSource::SalesOrder,
-            due_date: due,
-            qty,
-        });
-    }
-    if let Some(extra_days) = args
-        .get("lead_time_delta_days")
-        .and_then(Value::as_u64)
-        .map(|n| n as u32)
-        && extra_days > 0
-    {
-        for p in &mut hydrated.mrp_v2.parts {
-            p.lead_days = p.lead_days.saturating_add(extra_days);
-        }
-    }
-
-    let mut part_vendors: BTreeMap<PartId, RealVendorSourcing> = BTreeMap::new();
-    for po in &hydrated.master_pos {
-        for line in &po.lines {
-            part_vendors
-                .entry(line.item_id.clone())
-                .or_insert_with(|| RealVendorSourcing {
-                    vendor_id: po.vendor_id.clone(),
-                    unit: line.unit,
-                    unit_cost: line.unit_cost,
-                    currency: po.currency,
-                    fx_rate_to_functional: Decimal::ONE,
-                    lead_days: hydrated
-                        .items_by_id
-                        .get(&line.item_id)
-                        .and_then(|it| it.plant_mrp.get(po.plant_id.as_str()))
-                        .map(|s| s.lead_time_days)
-                        .unwrap_or(10),
-                    description: Some(line.description.clone()),
-                    pir_breaks: Vec::new(),
-                });
-        }
-    }
-    for item in hydrated.items_by_id.values() {
-        if let Some(settings) = item.plant_mrp.get(hydrated.default_plant.as_str())
-            && let Some(ref vid) = settings.preferred_vendor_id
-        {
-            part_vendors
-                .entry(item.id.clone())
-                .or_insert_with(|| RealVendorSourcing {
-                    vendor_id: vid.clone(),
-                    unit: item.base_unit,
-                    unit_cost: item.standard_unit_cost_6dp.max(Decimal::ONE),
-                    currency: hydrated.currency,
-                    fx_rate_to_functional: Decimal::ONE,
-                    lead_days: settings.lead_time_days.max(1),
-                    description: Some(item.description.clone()),
-                    pir_breaks: Vec::new(),
-                });
-        }
-    }
-
-    // Verified cross-plant excess unrestricted stock, excluding ProjectQStock.
-    let ledger = StockLedger::project(resolved.db.as_ref(), &resolved.company).map_err(|e| {
-        ToolResult::error(
-            format!("failed projecting StockLedger for shortage copilot: {e}"),
-            "Ensure workspace.sqlite is healthy.",
-        )
-    })?;
-    type ExcessStockKey = (PlantId, PartId);
-    type ExcessStockTally = (Decimal, Decimal, Decimal, StorageLocation, Unit);
-    let mut excess_by_key: BTreeMap<ExcessStockKey, ExcessStockTally> = BTreeMap::new();
-    for pos in ledger.positions() {
-        let entry = excess_by_key
-            .entry((pos.key.plant.clone(), pos.key.part_id.clone()))
-            .or_insert_with(|| {
-                (
-                    Decimal::ZERO,
-                    Decimal::ZERO,
-                    Decimal::ZERO,
-                    pos.key.storage_location.clone(),
-                    pos.base_unit,
-                )
-            });
-        match pos.key.bucket {
-            StockBucket::Unrestricted => {
-                entry.0 += pos.on_hand;
-                entry.1 += pos.reserved;
-            }
-            StockBucket::ProjectQStock(_) => {
-                entry.2 += pos.on_hand;
-            }
-            _ => {}
-        }
-    }
-    let cross_plant_excess: Vec<VerifiedCrossPlantExcess> = excess_by_key
-        .into_iter()
-        .filter_map(|((pl, pid), (unr, res, q, sloc, unit))| {
-            let excess = (unr - res).max(Decimal::ZERO);
-            if excess > Decimal::ZERO {
-                Some(VerifiedCrossPlantExcess {
-                    from_company: resolved.company.clone(),
-                    from_plant: pl,
-                    from_storage_location: sloc.clone(),
-                    to_storage_location: sloc,
-                    part_id: pid,
-                    source_unrestricted_qty: unr,
-                    source_reserved_qty: res,
-                    excess_available_qty: excess,
-                    excluded_project_q_qty: q,
-                    unit,
-                    transit_working_days: 2,
-                    transfer_cost_per_unit: Decimal::ZERO,
-                    currency: hydrated.currency,
-                })
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    let agent = mcp_agent_actor();
-    let req = DeterministicShortageV2Request {
-        company: resolved.company.clone(),
-        plant: hydrated.default_plant.clone(),
-        scope_all_plants: plant_arg.is_none(),
-        functional_currency: hydrated.currency,
-        mrp_v2: hydrated.mrp_v2,
-        baseline_mrp: Some(baseline_mrp),
-        aps_config: hydrated.aps_config,
-        part_vendors,
-        cross_plant_excess,
-        explicit_expedite_quotes: Vec::new(),
-        substitute_candidates: Vec::new(),
-        fit_options: None,
-        tenant_slug: Some(resolved.tenant_slug.clone()),
-    };
-
-    let report = analyze_shortages_deterministic_v2(&req, &agent).map_err(|e| {
-        ToolResult::error(
-            format!("deterministic shortage analysis failed: {e}"),
-            "Check items, BOMs, and stock ledger in workspace.sqlite.",
-        )
-    })?;
+    let report = run_shortage_analyzer(
+        &resolved.db,
+        &mcp_agent_actor(),
+        &resolved.tenant_slug,
+        Path::new(args["tenant_dir"].as_str().expect("normalized tenant directory")),
+        None,
+        ShortageAnalyzerInput {
+            company: Some(resolved.company.to_string()),
+            plant: opt_str(&args, "plant").map(str::to_owned),
+            planning_date: opt_str(&args, "planning_date").map(str::to_owned),
+            rush_part_id: opt_str(&args, "rush_part_id").map(str::to_owned),
+            rush_qty: args.get("rush_qty").cloned(),
+            rush_due_date: opt_str(&args, "rush_due_date").map(str::to_owned),
+            lead_time_delta_days: args.get("lead_time_delta_days").and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok()),
+            ..Default::default()
+        },
+    ).map_err(|e| ToolResult::error(
+        format!("deterministic shortage analysis failed: {e}"),
+        "Check items, BOMs, and stock ledger in workspace.sqlite.",
+    ))?.report;
     let mut val = serde_json::to_value(&report).unwrap_or(Value::Null);
     if let Some(obj) = val.as_object_mut() {
         obj.insert("source_mode".to_string(), json!("tenant_db"));

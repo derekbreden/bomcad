@@ -103,7 +103,6 @@ pub(crate) struct HydratedMcpMrp {
     pub(crate) mrp_v2: MrpV2Input,
     pub(crate) aps_config: Option<ApsConfig>,
     pub(crate) excluded_q_stock_count: usize,
-    pub(crate) items_by_id: BTreeMap<PartId, ItemRecord>,
     pub(crate) master_pos: Vec<PurchaseOrderRecord>,
     pub(crate) plants: Vec<PlantRecord>,
 }
@@ -995,14 +994,19 @@ pub(crate) fn hydrate_live_mrp_v2(
             if !seg.is_unrestricted() {
                 mrp_v2.receipt_segments.insert(sto.sto_id.clone(), seg.clone());
             }
-            mrp_v2.scheduled_receipts.push(ScheduledReceipt {
-                id: sto.sto_id.clone(),
-                part_id: part_id.clone(),
-                plant: recv_plant.clone(),
-                source: SupplySource::StockTransferOrder,
-                due_date,
-                qty: open_qty,
-            });
+            let route = bomcad_ops::service::transfers::TransferRoute::new(
+                &plants, items_by_id.get(&part_id), sup_plant.as_str(), recv_plant.as_str(), planning_date,
+            );
+            for (due_date, qty) in route.receipts(planning_date, due_date, open_qty, qty_in_transit) {
+                mrp_v2.scheduled_receipts.push(ScheduledReceipt {
+                    id: sto.sto_id.clone(),
+                    part_id: part_id.clone(),
+                    plant: recv_plant.clone(),
+                    source: SupplySource::StockTransferOrder,
+                    due_date,
+                    qty,
+                });
+            }
             if qty_in_transit > Decimal::ZERO
                 && let Some(it_qty) = mrp_v2
                     .in_transit_stock
@@ -1012,20 +1016,7 @@ pub(crate) fn hydrate_live_mrp_v2(
             }
             let unshipped = (qty_ordered - qty_in_transit - qty_received).max(Decimal::ZERO);
             if unshipped > Decimal::ZERO && sup_plant != recv_plant {
-                let transit_days = items_by_id
-                    .get(&part_id)
-                    .and_then(|i| i.plant_mrp.get(recv_plant.as_str()))
-                    .map(|s| i64::from(s.lead_time_days))
-                    .unwrap_or(0);
-                let cal = mrp_v2
-                    .plant_calendars
-                    .get(&sup_plant)
-                    .unwrap_or(&mrp_v2.calendar);
-                let ship_date = if transit_days > 0 {
-                    cal.sub_working_days(due_date, transit_days)
-                } else {
-                    due_date
-                };
+                let ship_date = route.ship_by(due_date);
                 mrp_v2.wo_reservations.push(DependentReservation {
                     source: bomcad_mrp::ReservationSource::Transfer {
                         transfer_id: sto.sto_id.clone(),
@@ -1511,7 +1502,6 @@ pub(crate) fn hydrate_live_mrp_v2(
         mrp_v2,
         aps_config,
         excluded_q_stock_count,
-        items_by_id,
         master_pos,
         plants,
     })

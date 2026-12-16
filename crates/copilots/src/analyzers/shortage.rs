@@ -351,7 +351,12 @@ pub fn run_shortage_analyzer(
                 excess_available_qty: excess,
                 excluded_project_q_qty: excluded_q,
                 unit: *unit,
-                transit_working_days: 3,
+                arrival_by_plant: stock.plant_names.keys()
+                    .filter(|dest| dest.as_str() != donor_plant.as_str())
+                    .map(|dest| {
+                        let route = stock.route(part_id.as_str(), donor_plant.as_str(), dest, planning_date);
+                        (PlantId::new(dest), route.arrival(planning_date))
+                    }).collect(),
                 transfer_cost_per_unit: Decimal::ZERO,
                 currency: functional_currency,
             });

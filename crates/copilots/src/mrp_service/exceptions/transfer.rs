@@ -1,5 +1,6 @@
 use super::{ExceptionExecutionOutcome, MrpCaller, MrpError, MrpResult, enforce_tenant_write};
 use bomcad_erp_core::{EventEnvelope, Permission, PlantId};
+use bomcad_ops::service::transfers::TransferRoute;
 use bomcad_platform_db::{StoRow, TenantDb};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -12,6 +13,8 @@ pub(super) fn change_transfer(
     action: &str,
     target_date: Option<NaiveDate>,
     reason: &str,
+    planning_date: NaiveDate,
+    from_source: bool,
 ) -> MrpResult<ExceptionExecutionOutcome> {
     let destination = PlantId::new(&sto.receiving_plant);
     let source = PlantId::new(&sto.supplying_plant);
@@ -43,34 +46,31 @@ pub(super) fn change_transfer(
             "sto.cancelled"
         }
         "expedite" | "defer" | "reschedule" => {
-            let date = target_date.ok_or_else(|| {
-                MrpError::Validation(format!("Choose a delivery date for transfer {id}."))
+            let requested = target_date.ok_or_else(|| {
+                MrpError::Validation(format!("Choose a date for transfer {id}."))
             })?;
-            if let Some(due) = sto
-                .due_date
-                .as_deref()
-                .and_then(|s| s.parse::<NaiveDate>().ok())
-            {
-                if action == "defer" && date <= due || action == "expedite" && date > due {
+            let route = TransferRoute::load(
+                db, &sto.company, &sto.part_id, &sto.supplying_plant, &sto.receiving_plant, planning_date,
+            ).map_err(|err| MrpError::Internal(err.to_string()))?;
+            let (ship, date) = if from_source {
+                let first = route.dispatch(requested.max(planning_date));
+                if requested != first {
+                    return Err(MrpError::Validation(format!("Choose a shipping day on or after {first}.")));
+                }
+                (requested, route.arrival(requested))
+            } else {
+                let date = route.delivery(planning_date, Some(requested)).map_err(MrpError::Validation)?;
+                (route.ship_by(date), date)
+            };
+            if let Some(due) = sto.due_date.as_deref().and_then(|d| d.parse::<NaiveDate>().ok()) {
+                if action == "defer" && date <= due || action == "expedite" && date >= due {
                     return Err(MrpError::Validation(format!(
                         "Transfer {id} is due {due}. Choose {} date.",
-                        if action == "defer" {
-                            "a later"
-                        } else {
-                            "an earlier"
-                        }
+                        if action == "defer" { "a later" } else { "an earlier" },
                     )));
                 }
-                if let Some(start) = doc["start_date"]
-                    .as_str()
-                    .and_then(|s| s.parse::<NaiveDate>().ok())
-                {
-                    doc["start_date"] =
-                        json!(start.checked_add_signed(date - due).ok_or_else(|| {
-                            MrpError::Validation("Choose a valid delivery date.".into())
-                        })?);
-                }
             }
+            doc["start_date"] = json!(ship);
             sto.due_date = Some(date.to_string());
             doc["due_date"] = json!(date);
             doc["priority"] = json!(if action == "expedite" {
@@ -121,7 +121,7 @@ pub(super) fn change_transfer(
     Ok(ExceptionExecutionOutcome {
         entity_kind: "stock_transfer_order",
         resolved_id: sto.sto_id,
-        plant_id: Some(destination),
+        plant_id: Some(if from_source { source } else { destination }),
         event_id: Some(event_id),
         updated_doc: doc.clone(),
         created_order_id: None,

@@ -1449,7 +1449,7 @@ pub struct VerifiedCrossPlantExcess {
     #[serde(with = "rust_decimal::serde::str")]
     pub excluded_project_q_qty: Decimal,
     pub unit: Unit,
-    pub transit_working_days: u32,
+    pub arrival_by_plant: BTreeMap<PlantId, NaiveDate>,
     #[serde(with = "rust_decimal::serde::str")]
     pub transfer_cost_per_unit: Decimal,
     pub currency: Currency,
@@ -1850,8 +1850,9 @@ pub fn analyze_shortages_deterministic_v2(
             if rescue_qty <= Decimal::ZERO {
                 continue;
             }
-            let arrival_date = plant_cal
-                .add_working_days(req.mrp_v2.planning_date, i64::from(opt.transit_working_days));
+            let Some(&arrival_date) = opt.arrival_by_plant.get(shortage_plant) else {
+                continue;
+            };
             let deltas = [WhatIfDelta::AdjustPlantInitialStock {
                 part_id: shortage_part.clone(),
                 plant: shortage_plant.clone(),
@@ -1914,7 +1915,7 @@ pub fn analyze_shortages_deterministic_v2(
                     "source_reserved_qty": opt.source_reserved_qty.to_string(),
                     "source_excess_qty": excess.to_string(),
                     "excluded_project_q_qty": opt.excluded_project_q_qty.to_string(),
-                    "arrival_date": arrival_date.to_string(),
+                    "due_date": arrival_date.to_string(),
                     "transfer_cost_per_unit": opt.transfer_cost_per_unit.to_string(),
                     "currency": opt.currency.as_str(),
                 }),
@@ -2354,7 +2355,7 @@ mod deterministic_analyzer_tests {
                     excess_available_qty: dec("10"), // even if caller misreports, verified_excess_qty() recomputes 0!
                     excluded_project_q_qty: dec("50"),
                     unit: Unit::Ea,
-                    transit_working_days: 4,
+                    arrival_by_plant: BTreeMap::new(),
                     transfer_cost_per_unit: dec("5"),
                     currency: Currency::USD,
                 },
@@ -2634,7 +2635,7 @@ mod deterministic_analyzer_tests {
                 excess_available_qty: dec("15"),
                 excluded_project_q_qty: Decimal::ZERO,
                 unit: Unit::Ea,
-                transit_working_days: 2,
+                arrival_by_plant: BTreeMap::from([(PlantId::new("US-01"), d(2026, 6, 3))]),
                 transfer_cost_per_unit: dec("4"),
                 currency: Currency::USD,
             }],

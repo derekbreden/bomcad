@@ -605,14 +605,19 @@ pub fn hydrate_live_tenant_mrp(
                 .receipt_segments
                 .insert(sto.sto_id.clone(), seg.clone());
         }
-        mrp_input.scheduled_receipts.push(ScheduledReceipt {
-            id: sto.sto_id.clone(),
-            part_id: part_id.clone(),
-            plant: recv_plant.clone(),
-            source: SupplySource::StockTransferOrder,
-            due_date,
-            qty: open_qty,
-        });
+        let route = bomcad_ops::service::transfers::TransferRoute::new(
+            &plants, items_by_id.get(&part_id), sup_plant.as_str(), recv_plant.as_str(), planning_date,
+        );
+        for (due_date, qty) in route.receipts(planning_date, due_date, open_qty, effective_in_transit) {
+            mrp_input.scheduled_receipts.push(ScheduledReceipt {
+                id: sto.sto_id.clone(),
+                part_id: part_id.clone(),
+                plant: recv_plant.clone(),
+                source: SupplySource::StockTransferOrder,
+                due_date,
+                qty,
+            });
+        }
         if effective_in_transit > Decimal::ZERO
             && let Some(it_qty) = mrp_input
                 .in_transit_stock
@@ -622,20 +627,7 @@ pub fn hydrate_live_tenant_mrp(
         }
         let unshipped = (open_qty - effective_in_transit).max(Decimal::ZERO);
         if unshipped > Decimal::ZERO && sup_plant != recv_plant {
-            let transit_days = items_by_id
-                .get(&part_id)
-                .and_then(|i| i.plant_mrp.get(recv_plant.as_str()))
-                .map(|s| i64::from(s.lead_time_days))
-                .unwrap_or(0);
-            let cal = mrp_input
-                .plant_calendars
-                .get(&sup_plant)
-                .unwrap_or(&mrp_input.calendar);
-            let ship_date = if transit_days > 0 {
-                cal.sub_working_days(due_date, transit_days)
-            } else {
-                due_date
-            };
+            let ship_date = route.ship_by(due_date);
             mrp_input.wo_reservations.push(DependentReservation {
                 source: bomcad_mrp::ReservationSource::Transfer {
                     transfer_id: sto.sto_id.clone(),

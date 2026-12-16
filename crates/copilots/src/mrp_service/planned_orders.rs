@@ -16,6 +16,7 @@ use bomcad_master::{
 };
 use bomcad_mrp::{MrpOutput, PlannedOrderKind, PlanningSegment, run_mrp_v2};
 use bomcad_ops::service::OpsServiceError;
+use bomcad_ops::service::transfers::{plant_stock_report, save_transfer};
 use bomcad_ops::service::work_orders::evaluate_work_order_availability;
 use bomcad_ops::{
     ComponentReservation, CreateWorkOrderInput, OpsEngine, Routing, RoutingId, RoutingOperation,
@@ -649,7 +650,8 @@ pub(crate) fn convert_single_planned_order(
     };
 
     let mut pending_master_wo: Option<WorkOrderRecord> = None;
-    let (converted_kind, converted_id, created_doc): (&'static str, String, Value) =
+    let mut pending_transfer = None;
+    let (converted_kind, converted_id, mut created_doc): (&'static str, String, Value) =
         match target_norm.as_str() {
             "pr" | "purchase_requisition" => {
                 enforce_tenant_write_any(caller, company, Some(&plant_id), PERMS_CONVERT_TO_PR)?;
@@ -866,6 +868,15 @@ pub(crate) fn convert_single_planned_order(
                         plant_id.as_str()
                     )));
                 }
+                enforce_tenant_write_any(caller, company, Some(&supplying_plant), PERMS_CONVERT_TO_STO)?;
+                let expected = db.latest_seq()?;
+                let report = plant_stock_report(db, &caller.actor, company, Some(part_id.to_string()))
+                    .map_err(|err| MrpError::Internal(err.to_string()))?;
+                let lane = (supplying_plant.as_str(), plant_id.as_str());
+                let due_date = report.check_request(
+                    part_id.as_str(), lane, qty, planning_date, Some(due_date), Some(planned_order_id),
+                ).map_err(MrpError::Validation)?;
+                let start_date = report.route(part_id.as_str(), lane.0, lane.1, planning_date).ship_by(due_date);
                 let seq = db.next_sequence("STO")?;
                 let sto_id = format!("STO-{seq:06}");
                 let sto_payload = json!({
@@ -894,8 +905,6 @@ pub(crate) fn convert_single_planned_order(
                     "sto.created",
                     sto_payload.clone(),
                 );
-                let appended = db.append(&[ev])?;
-                let seq_num = appended.first().and_then(|e| e.seq).unwrap_or(0);
                 let sto_row = StoRow {
                     sto_id: sto_id.clone(),
                     company: company.clone(),
@@ -910,15 +919,11 @@ pub(crate) fn convert_single_planned_order(
                     segment: segment_str.clone(),
                     payload_json: serde_json::to_string(&sto_payload)
                         .unwrap_or_else(|_| "{}".to_string()),
-                    updated_seq: seq_num,
+                    updated_seq: 0,
                     updated_at: Utc::now().to_rfc3339(),
                 };
-                db.upsert_sto(&sto_row)?;
-                (
-                    "stock_transfer_order",
-                    sto_id,
-                    serde_json::to_value(&sto_row).unwrap_or(sto_payload),
-                )
+                pending_transfer = Some((ev, sto_row, expected, start_date));
+                ("stock_transfer_order", sto_id, sto_payload)
             }
             "wo" | "work_order" => {
                 enforce_tenant_write(caller, company, Some(&plant_id), Permission::WriteDraft)?;
@@ -1195,7 +1200,7 @@ pub(crate) fn convert_single_planned_order(
             PlannedOrderKind::Transfer { .. } => MasterPlannedOrderKind::Transfer,
         },
         qty,
-        start_date,
+        start_date: pending_transfer.as_ref().map_or(start_date, |(_, _, _, ship)| *ship),
         due_date,
         firmed: true,
         root_pegging_ref,
@@ -1207,6 +1212,10 @@ pub(crate) fn convert_single_planned_order(
         converted_ref: Some(converted_id.clone()),
     };
     db.with_writer_tx(|tx| {
+        if let Some((event, row, expected, _)) = pending_transfer {
+            let transfer = save_transfer(tx, event, row, Some(expected))?;
+            created_doc = serde_json::to_value(&transfer)?;
+        }
         if let Some(ref wo_rec) = pending_master_wo {
             MasterStore::create(tx, wo_rec)?;
         }
@@ -1894,7 +1903,26 @@ mod tests {
         })
         .expect("planner unfirm");
         convert_planned_order(&db, &buyer, "PLO-BUY-1", conv_req("pr")).expect("buyer convert PR");
-        convert_planned_order(&db, &planner, "PLO-STO-1", conv_req("sto")).expect("planner convert STO");
+        let convert = || convert_planned_order(&db, &planner, "PLO-STO-1", conv_req("sto"));
+        assert!(matches!(convert(), Err(MrpError::Validation(_))));
+        let company = CompanyCode::new("US01");
+        assert!(db.list_stos(&company, None, None).unwrap().is_empty());
+        let policy = bomcad_ledger::inventory_service::build_tenant_ledger_policy(&db, &company, "test").unwrap();
+        bomcad_ledger::LedgerService::post_movement(
+            &db, &Actor::system_admin("warehouse"), &policy,
+            bomcad_ledger::MovementRequest::goods_receipt_po(
+                company.clone(), PlantId::new("P200"), StorageLocation::new("WH"),
+                PartId::new("BUY-1"), Qty::new(Decimal::from(10), Unit::Ea), Decimal::ONE,
+                d(2026, 12, 14), "PO-STOCK",
+            ),
+        ).unwrap();
+        firm_planned_order(&db, &planner, "PLO-STO-1", FirmPlannedOrderRequest {
+            company: Some("US01".into()), planning_date: Some("2026-12-14".into()),
+            ..Default::default()
+        }).unwrap();
+        convert().expect("convert firm transfer without reserving it again");
+        let report = plant_stock_report(&db, &planner.actor, &company, None).unwrap();
+        assert_eq!(report.stock("BUY-1", "P200").outbound, Decimal::from(10));
     }
 
     #[test]
