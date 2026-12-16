@@ -21,6 +21,7 @@ type BoardActions = Pick<typeof issuesApi,
   "listProjects" | "createProject" | "updateProject" | "getBoard" | "getMetrics" |
   "listIssues" | "createIssue" | "getIssue" | "updateIssue" | "transitionIssue" | "addComment" |
   "addLink" | "removeLink" | "listSprints" | "createSprint" | "startSprint" | "completeSprint" | "releaseReview" | "decideRelease"
+  | "releaseFollowUps" | "recordDeployment" | "recordReleaseReply"
 >;
 
 const now = () => new Date().toISOString();
@@ -280,6 +281,9 @@ export function sampleIssues(today: string, profile: SampleProfile = "local_serv
       return structuredClone(sprint);
     },
     releaseReview: async (_, key, id) => release.read(key, id),
+    releaseFollowUps: async (_, key) => release.outstanding(key),
+    recordDeployment: async (_, key, id, request) => release.deploy(key, id, request),
+    recordReleaseReply: async (_, key, id, request) => release.reply(key, id, request),
     decideRelease: async (_, key, id, request) => release.decide(key, id, request),
     completeSprint: async (_, key, id, { rollover_sprint_id } = {}) => {
       const sprint = projectSprints(key).find((s) => s.id === id && s.state === "active");

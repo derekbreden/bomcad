@@ -204,6 +204,11 @@ export interface IssuePage {
 export type ReleaseTicket = OpenApiSchemas["ReleaseTicket"];
 export type ReleaseReview = OpenApiSchemas["ReleaseReview"];
 export type ReleaseDecision = OpenApiSchemas["ReleaseDecision"];
+export type ReleaseDelivery = OpenApiSchemas["ReleaseDelivery"];
+export type ReleaseFollowUps = OpenApiSchemas["ReleaseFollowUps"];
+export type RecordDeploymentRequest = OpenApiSchemas["RecordDeploymentRequest"];
+export type RecordReplyRequest = OpenApiSchemas["RecordReplyRequest"];
+export type ReportFollowUp = OpenApiSchemas["ReportFollowUp"];
 export type DecideReleaseRequest = OpenApiSchemas["DecideReleaseRequest"];
 
 export interface BoardColumn {
@@ -428,6 +433,17 @@ export const issuesApi = {
 
   releaseReview: (tenant: string, project: string, sprint: string) =>
     apiRequest<ReleaseReview>(`/tenants/${enc(tenant)}/issues/projects/${enc(project)}/sprints/${enc(sprint)}/release`),
+
+  releaseFollowUps: (tenant: string, project: string) =>
+    apiRequest<ReleaseFollowUps[]>(`/tenants/${enc(tenant)}/issues/projects/${enc(project)}/follow-ups`),
+
+  recordDeployment: (tenant: string, project: string, sprint: string, body: RecordDeploymentRequest) =>
+    apiRequest<ReleaseReview>(`/tenants/${enc(tenant)}/issues/projects/${enc(project)}/sprints/${enc(sprint)}/release/deployments`,
+      { method: "POST", body }),
+
+  recordReleaseReply: (tenant: string, project: string, sprint: string, body: RecordReplyRequest) =>
+    apiRequest<ReleaseReview>(`/tenants/${enc(tenant)}/issues/projects/${enc(project)}/sprints/${enc(sprint)}/release/replies`,
+      { method: "POST", body }),
 
   decideRelease: (tenant: string, project: string, sprint: string, body: DecideReleaseRequest) =>
     apiRequest<ReleaseReview>(`/tenants/${enc(tenant)}/issues/projects/${enc(project)}/sprints/${enc(sprint)}/release`,

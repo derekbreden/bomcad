@@ -37,3 +37,18 @@
   .release-actions, .release-load { gap: 5px; }
   .release-view .btn, .release-view .filter-chip { min-height: 32px; font-size: var(--fs-xs); padding-inline: 8px; }
 }
+.release-delivery { display: grid; gap: 12px; padding-block: 12px; border-block: 1px solid var(--line-default); }
+.release-delivery .release-head h3 { font-size: 16px; letter-spacing: -.015em; }
+.release-delivery .release-head p, .release-delivery .release-history { font-size: var(--fs-xs); }
+.release-delivery .release-history summary { font-size: var(--fs-sm); padding: 2px 0; }
+.delivery-due { color: var(--accent-ink); font-weight: 600; }
+.delivery-event { padding: 10px 0; margin-top: 8px; border-top: 1px solid var(--line-default); }
+.delivery-event > div { padding-left: 12px; border-left: 2px solid var(--line-default); }
+.delivery-draft { font-size: var(--fs-base); line-height: 1.6; user-select: all; }
+.delivery-covered { margin: 0; padding: 6px 0; min-width: 0; border: none; }
+.delivery-covered legend { font-weight: 600; padding: 0; }
+.release-form .delivery-confirm { display: flex; gap: 10px; align-items: center; min-height: 40px; cursor: pointer; }
+.release-form .delivery-confirm input { width: 16px; height: 16px; margin: 0; flex-shrink: 0; }
+.release-scope[open] .release-group { margin-top: 12px; }
+.report-status { padding: 10px 12px; border-radius: var(--radius-md); background: var(--bg-subtle); font-size: var(--fs-sm); }
+.report-status p { margin: 0; overflow-wrap: anywhere; }

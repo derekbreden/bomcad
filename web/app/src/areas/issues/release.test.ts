@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { IssueResolution, IssueSprint } from "../../api/issuesClient";
+import { todayIsoDate } from "../../lib/format";
 import { sampleIssues } from "./sampleIssues";
 import { currentDecision, customerReply, releaseChanges, supportHandoff } from "./release";
 
@@ -38,7 +39,7 @@ describe("Software releases", () => {
     const copy = await handoff();
     expect(copy).toContain("APP-2 · Follow APP-1");
     expect(customerReply(held, "APP-2")).not.toMatch(/APP|Maya|Oakridge|Leo|approved|Friday|private/i);
-    expect(customerReply(held, "APP-1")).toBe("");
+    expect(customerReply(held, "APP-1")).toContain("don’t have a confirmed date");
     expect(copy).toContain("APP-4 · Verification pending");
     expect(copy).not.toMatch(/Sensitive|Ana|Oakridge|Willow|Maya|Leo|Android|photos|https?|@/i);
     await issues.updateIssue(tenant, "APP-4", { expected_version: 1, sprint_id: "sprint-2" });
@@ -83,5 +84,73 @@ describe("Software releases", () => {
     await expect(resolve("APP-3", "fixed")).rejects.toThrow(/subtasks/);
     await expect(resolve("APP-3", "done")).rejects.toThrow(/subtasks/);
     expect((await resolve("APP-3", "duplicate")).issue.resolution).toBe("duplicate");
+  });
+
+  it("follows each report through a pilot, a wider release and a withdrawal without sharing private evidence", async () => {
+    const { issues, tenant, review, resolve, decide, handoff, reopen } = team();
+    const date = todayIsoDate();
+    const all = ["APP-1", "APP-2"];
+    const pending = () => issues.releaseFollowUps(tenant, "APP");
+    const deploy = (stamp: string, outcome: string, reports: string[], version = "1.4.1", day = date) =>
+      issues.recordDeployment(tenant, "APP", "sprint-1", { stamp, date: day, version, reports, outcome,
+        evidence: "Internal private logs", scope: "Oakridge account enabled" });
+    const reply = (stamp: string, report: string, confirmed = true) =>
+      issues.recordReleaseReply(tenant, "APP", "sprint-1", { stamp, date, channel: "phone", report,
+        note: "Call private line", confirmed });
+    await resolve("APP-2", "duplicate");
+    await resolve("APP-1", "fixed");
+    await resolve("APP-3", "fixed");
+    await resolve("APP-5", "done");
+    await resolve("APP-7", "done");
+    await resolve("APP-4", "done", "Passed on both devices");
+    const ready = await review();
+    await expect(deploy(ready.stamp, "full", all)).rejects.toThrow();
+    const go = await decide(ready.stamp, true);
+    expect(go.delivery.reports.map(r => r.report)).toEqual(all);
+    await expect(reply(go.stamp, "APP-1")).rejects.toThrow();
+    await expect(deploy(go.stamp, "full", ["APP-2"])).rejects.toThrow();
+    await expect(deploy(go.stamp, "partial", ["APP-3"])).rejects.toThrow();
+    await expect(deploy(go.stamp, "full", all, "1.4 Oakridge")).rejects.toThrow();
+    await expect(deploy(go.stamp, "full", all, "1", todayIsoDate(1))).rejects.toThrow();
+    const pilot = await deploy(go.stamp, "partial", ["APP-2"]);
+    expect(customerReply(pilot, "APP-2")).toContain("1.4.1");
+    expect(customerReply(pilot, "APP-1")).not.toContain("1.4.1");
+    expect(await pending()).toEqual([{ sprint_id: "sprint-1", ready: 1, corrections: 0, waiting: 1 }]);
+    await expect(reply(go.stamp, "APP-2")).rejects.toThrow();
+    await expect(reply(pilot.stamp, "APP-2", false)).rejects.toThrow();
+    const answered = await reply(pilot.stamp, "APP-2");
+    await expect(reply(answered.stamp, "APP-2")).rejects.toThrow();
+    await expect(deploy(pilot.stamp, "full", all)).rejects.toThrow();
+    const wider = await deploy(answered.stamp, "full", all);
+    expect(wider.delivery.reports.map(r => r.state)).toEqual(["ready", "answered"]);
+    expect(await handoff()).not.toMatch(/Oakridge|private|logs|Call|Passed on|account|Internal/i);
+    expect(customerReply(wider, "APP-1")).not.toMatch(/Oakridge|private|logs|Call|APP-|account|Internal/i);
+    const done = await reply(wider.stamp, "APP-1");
+    expect(await pending()).toEqual([]);
+    const failed = await deploy(done.stamp, "withdrawn", []);
+    expect(customerReply(failed, "APP-2")).toMatch(/disregard/);
+    expect((await pending())[0].corrections).toBe(2);
+    const corrected = await reply(failed.stamp, "APP-1");
+    expect(corrected.delivery.replies.at(-1)?.correction).toBe(true);
+    expect((await pending())[0].corrections).toBe(1);
+    const restored = await deploy(corrected.stamp, "full", all, "1.4.2");
+    expect((await pending())[0].ready).toBe(2);
+    await issues.completeSprint(tenant, "APP", "sprint-1");
+    await issues.startSprint(tenant, "APP", "sprint-2");
+    expect((await pending())[0].sprint_id).toBe("sprint-1");
+    await expect(reply(restored.stamp, "APP-1")).rejects.toThrow();
+    const final = await reply((await review()).stamp, "APP-1");
+    await reopen("APP-1");
+    await expect(reply(final.stamp, "APP-2")).rejects.toThrow();
+    expect((await pending())[0].corrections).toBe(2);
+    expect((await review()).delivery.can_record).toBe(false);
+    expect(customerReply(await review(), "APP-2")).not.toContain("1.4.2");
+  });
+
+  it("tracks a standalone customer bug without treating every internal bug as a report", async () => {
+    const { issue, issues, tenant, review } = team();
+    const bug = (await issue("APP-3")).issue;
+    await issues.updateIssue(tenant, bug.key, { expected_version: bug.version, labels: [...bug.labels, "Support"] });
+    expect((await review()).delivery.reports.map(r => r.report)).toEqual(["APP-1", "APP-2", "APP-3"]);
   });
 });

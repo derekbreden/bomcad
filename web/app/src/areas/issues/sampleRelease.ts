@@ -2,6 +2,7 @@ import type {
   DecideReleaseRequest, IssueDetail, IssueProject, IssueRecord, IssueSprint,
   ReleaseDecision, ReleaseReview, ReleaseTicket, TransitionIssueRequest,
 } from "../../api/issuesClient";
+import { sampleDelivery } from "./sampleDelivery";
 import { followsPreset } from "./issueLabels";
 import { isCheck, positiveResolution } from "./release";
 
@@ -11,6 +12,7 @@ function links(detail: IssueDetail, relation: "is_blocked_by" | "duplicates") {
 }
 
 export function sampleRelease(details: IssueDetail[], projects: IssueProject[], sprints: IssueSprint[]) {
+  const delivery = sampleDelivery(read, sprints);
   const history = new Map<string, ReleaseDecision[]>();
   const software = (key: string) => {
     const project = projects.find(p => p.key === key);
@@ -67,16 +69,18 @@ export function sampleRelease(details: IssueDetail[], projects: IssueProject[], 
         key: i.key, title: i.title, version: i.version, in_scope: scope.has(i.key),
         assignee_id: i.assignee_id ?? null, story_points: i.story_points ?? null,
         due_date: i.due_date ?? null, status: i.status, resolution: i.resolution ?? null,
-        check, verified_by: verified ? proof.by : null, verified_at: verified ? i.resolved_at ?? null : null,
+        check, support: i.labels.some(l => l.toLowerCase() === "support"), verified_by: verified ? proof.by : null, verified_at: verified ? i.resolved_at ?? null : null,
         requires, duplicate_of, parent, hold,
       });
     }
     const decisions = history.get(id) ?? [];
+    const can_go = !tickets.some(ticket => ticket.hold) && tickets.some(t =>
+      t.in_scope && !t.check && !t.parent && !t.duplicate_of.length && positiveResolution(t.resolution));
+    const approved = can_go && !!decisions[0]?.approved && JSON.stringify(decisions[0].tickets) === JSON.stringify(tickets);
+    const followUp = delivery.status(id, tickets, decisions.length, approved, !project.archived);
     return structuredClone({
-      stamp: JSON.stringify([key, sprint, tickets, decisions.length]), tickets, decisions,
-      can_decide: sprint.state === "active" && !project.archived,
-      can_go: !tickets.some(ticket => ticket.hold) && tickets.some(t =>
-        t.in_scope && !t.check && !t.parent && !t.duplicate_of.length && positiveResolution(t.resolution)),
+      stamp: JSON.stringify([key, sprint, tickets, decisions.length, followUp.deployments.length, followUp.replies.length]),
+      tickets, decisions, can_go, delivery: followUp, can_decide: sprint.state === "active" && !project.archived,
     });
   }
 
@@ -95,5 +99,5 @@ export function sampleRelease(details: IssueDetail[], projects: IssueProject[], 
     history.set(sprint, [decision, ...review.decisions]);
     return read(key, sprint);
   }
-  return { read, decide, verify };
+  return { read, decide, verify, ...delivery };
 }

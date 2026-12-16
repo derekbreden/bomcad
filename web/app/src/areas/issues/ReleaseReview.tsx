@@ -1,13 +1,14 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
-import type { IssueProject, IssueSprint, ReleaseReview, ReleaseTicket } from "../../api/issuesClient";
+import type { IssueProject, IssueSprint, ReleaseFollowUps, ReleaseReview, ReleaseTicket } from "../../api/issuesClient";
 import { DrawerModal } from "../../components/DrawerModal";
 import { countOf, formatShortDate } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
 import type { TenantMemberDto } from "../../types/domain";
 import { formatIssueStatusLabel, resolveIssueMemberName, RESOLUTION_LABELS } from "./issueLabels";
-import { currentDecision, customerReply, outsideSprint, positiveResolution, releaseChanges, supportHandoff } from "./release";
+import { currentDecision, customerReply, followUpLabel, outcomeLabel, outsideSprint, positiveResolution, releaseChanges, rollout, supportHandoff } from "./release";
+import { ReleaseDelivery, ReportHistory } from "./ReleaseDelivery";
 import { ReleasePlan } from "./ReleasePlan";
 import { workBoard } from "./work";
 import "./release.css";
@@ -16,6 +17,7 @@ type Team = {
   tenant: string; project: IssueProject; sprint: IssueSprint; sprints: IssueSprint[];
   members: TenantMemberDto[]; names: Map<string, string>; statusNames: Map<string, string>;
   canWrite: boolean; openTicket: (key: string) => void;
+  outstanding: ReleaseFollowUps[]; checkQueue: () => void;
   selectSprint: (id: string) => void; refresh: () => void;
 };
 
@@ -35,28 +37,67 @@ function decisionTitle(review: ReleaseReview) {
   return review.can_go ? "Ready for a decision" : "Not ready for release";
 }
 
-export function ReleasePanel(team: Team) {
-  const { tenant, project, sprint, sprints } = team;
-  const client = useQueryClient();
+function useRelease(tenant: string, project: string, sprint: string) {
   const { authUser } = useAppState();
-  const key = ["issues", tenant, "release", project.key, sprint.id, authUser?.email];
+  const client = useQueryClient();
+  const key = ["issues", tenant, "release", project, sprint, authUser?.email];
   const query = useQuery({
-    queryKey: key, queryFn: () => workBoard.releaseReview(tenant, project.key, sprint.id),
+    queryKey: key, queryFn: () => workBoard.releaseReview(tenant, project, sprint),
     retry: false, refetchOnMount: "always", refetchOnWindowFocus: "always",
   });
+  return { query, update: (review: ReleaseReview) => client.setQueryData(key, review) };
+}
+
+export function ReportStatus({ tenant, project, sprint, report, open }: {
+  tenant: string; project: string; sprint: string; report: string; open: () => void;
+}) {
+  const { query } = useRelease(tenant, project, sprint);
+  const review = query.data;
+  if (query.isError || !review?.delivery.deployments.length) return null;
+  const row = review.delivery.reports.find(r => r.report === report);
+  if (!row) return null;
+  const current = rollout(review);
+  const covered = current?.reports.includes(report) && row.eligible;
+  const replies = review.delivery.replies.filter(r => r.report === report);
+  return <div className="release-history report-status">
+    <div className="release-head">
+      <strong className={row.state === "correction" ? "work-hold" : ""}>
+        {followUpLabel(row.state)}{covered && current ? " · " + current.version : ""}
+      </strong>
+      <button type="button" className="btn btn-xs" onClick={open}>Open release</button>
+    </div>
+    {!!replies.length && <details>
+      <summary>Support replies · {replies.length}</summary>
+      {replies.map((reply, i) => <ReportHistory key={i} reply={reply} />)}
+    </details>}
+  </div>;
+}
+
+export function ReleasePanel(team: Team) {
+  const { tenant, project, sprint, sprints } = team;
+  const { query, update } = useRelease(tenant, project.key, sprint.id);
+  const other = team.outstanding.filter(p => p.sprint_id !== sprint.id);
   return <section className="release-view">
     <div className="release-meta">
       <select className="select inline-select" aria-label="Release sprint" value={sprint.id} onChange={e => team.selectSprint(e.target.value)}>
         {sprints.map(s => <option key={s.id} value={s.id}>{s.name} · {s.state}</option>)}
       </select>
       {sprint.end_date && <span>Target {formatShortDate(sprint.end_date, true)}</span>}
-      <button type="button" className="btn btn-icon" aria-label="Refresh release" onClick={() => void query.refetch()}
+      <button type="button" className="btn btn-icon" aria-label="Refresh release" onClick={() => { void query.refetch(); team.checkQueue(); }}
         disabled={query.isFetching}><RefreshCw size={14} /></button>
     </div>
+    {other.length > 0 && <div className="release-load">
+      <span>Other follow-ups</span>
+      {other.map(p => <button type="button" className="filter-chip" key={p.sprint_id}
+        onClick={() => team.selectSprint(p.sprint_id)}>
+        {sprints.find(s => s.id === p.sprint_id)?.name} · {[p.corrections && countOf(p.corrections, "correction"),
+          p.ready && countOf(p.ready, "reply", "replies"), p.waiting && p.waiting + " waiting"].filter(Boolean).join(" · ")}
+      </button>)}
+    </div>}
     {query.isError ? <p role="alert">Couldn’t load the release. <button className="btn-link" onClick={() => void query.refetch()}>Try again</button></p>
       : query.isPending ? <p role="status">Checking the sprint…</p>
       : <ReleaseScope {...team} review={query.data} busy={query.isFetching}
-          update={value => client.setQueryData(key, value)} />}
+          update={value => { update(value); team.checkQueue(); }} />}
   </section>;
 }
 
@@ -85,9 +126,9 @@ function ReleaseScope({ tenant, project, sprint, sprints, members, names, status
   const filter = owner !== undefined && assignments.has(owner) ? owner : undefined;
   const held = tickets.filter(t => t.hold);
   const checks = held.filter(t => t.check);
-  const reports = tickets.filter(t => t.duplicate_of.length);
+  const reports = review.delivery.reports;
   const handoff = supportHandoff(review, sprint);
-  const reply = replyTo || reports[0]?.key;
+  const reply = replyTo || reports[0]?.report;
   const teamMembers = new Map(members.filter(m => m.is_active).map(m => [m.user_id, m.display_name || m.email]));
   for (const { assignee_id: id } of tickets) {
     if (id && !names.has(id) && resolveIssueMemberName(id, names) === id) teamMembers.set(id, id);
@@ -157,16 +198,25 @@ function ReleaseScope({ tenant, project, sprint, sprints, members, names, status
       })}
     </section>;
   };
-  const title = decisionTitle(review);
+  const latestDeployment = rollout(review);
+  const title = latestDeployment ? outcomeLabel(latestDeployment.outcome) + " · " + latestDeployment.version : decisionTitle(review);
   const closed = tickets.filter(t => t.in_scope && !t.hold && positiveResolution(t.resolution));
   const headline = held.length ? [countOf(held.length, "blocker"), checks.length ? countOf(checks.length, "check") : "",
     open.length && workload(open) + " open", closed.length && workload(closed) + " done"].filter(Boolean).join(" · ")
     : review.can_go ? "All required work is closed" : "No completed work to release";
   const approval = review.can_go && !latest?.approved;
+  const scope = <>
+    {group("Verification", tickets.filter(t => t.check))}
+    {group("Work to finish", tickets.filter(t => t.hold && !t.check && !t.duplicate_of.length))}
+    {group("Linked reports", tickets.filter(t => !t.check && t.duplicate_of.length))}
+    {group("Completed", closed.filter(t => !t.check && !t.duplicate_of.length))}
+    {group("Outside this release", tickets.filter(t => !t.hold && !t.check && !t.duplicate_of.length &&
+      (!t.in_scope || !positiveResolution(t.resolution))))}
+  </>;
   return <>
     <div className="release-head"><div>
       <h2>{title}</h2>
-      <p>{headline}</p>
+      <p>{latestDeployment ? [latestDeployment.scope, formatShortDate(latestDeployment.date, true), latestDeployment.by].join(" · ") : headline}</p>
     </div>
     <div className="release-actions">
       {canWrite && review.can_decide && tickets.length > 0 && !latest?.approved &&
@@ -174,9 +224,10 @@ function ReleaseScope({ tenant, project, sprint, sprints, members, names, status
           {approval ? "Review for release" : latest ? "Update hold" : "Record hold"}</button>}
       {canWrite && review.can_decide && (approval || latest?.approved) &&
         <button className="btn" disabled={busy} onClick={() => start("hold")}>Record hold</button>}
-      {tickets.length > 0 && <button className="btn" disabled={busy} onClick={() => start("support")}>Support handoff</button>}
+      {(tickets.length > 0 || review.delivery.reports.length > 0) && <button className="btn" disabled={busy} onClick={() => start("support")}>Support handoff</button>}
     </div></div>
     {sprint.state === "active" && !review.can_decide && <p>Decision by {project.lead_id ? member(project.lead_id) : "the project lead"} or an administrator.</p>}
+    <ReleaseDelivery {...{ tenant, sprint, review, busy, canWrite, openTicket, update, member, refresh }} />
     {decisions.length > 0 && <section className="release-history">
       {changes.length > 0 && <p className="work-hold">{changes.join(" · ")}</p>}
       {decisions.map((d, index) => <details key={d.at + index}>
@@ -192,12 +243,10 @@ function ReleaseScope({ tenant, project, sprint, sprints, members, names, status
       {[...assignments].map(([id, rows]) => <button className="filter-chip" key={id} aria-pressed={id === filter}
         onClick={() => setOwner(filter === id ? undefined : id)}>{member(id)} · {workload(rows)}</button>)}
     </div>}
-    {group("Verification", tickets.filter(t => t.check))}
-    {group("Work to finish", tickets.filter(t => t.hold && !t.check && !t.duplicate_of.length))}
-    {group("Linked reports", tickets.filter(t => !t.check && t.duplicate_of.length))}
-    {group("Completed", closed.filter(t => !t.check && !t.duplicate_of.length))}
-    {group("Outside this release", tickets.filter(t => !t.hold && !t.check && !t.duplicate_of.length &&
-      (!t.in_scope || !positiveResolution(t.resolution))))}
+    {latestDeployment ? <details className="release-history release-scope">
+      <summary>Release scope · {countOf(tickets.filter(t => t.in_scope).length, "ticket")}</summary>
+      {scope}
+    </details> : scope}
     {plan && <ReleasePlan {...{ tenant, ticket: plan, sprint, sprints, refresh }} close={() => setPlan(undefined)}
       names={teamMembers} />}
     {dialog && <DrawerModal open onClose={close} title={dialog.mode === "support" ? "Support handoff" :
@@ -212,7 +261,7 @@ function ReleaseScope({ tenant, project, sprint, sprints, members, names, status
           {!!reports.length && <section className="work-detail work-line">
             <label>Customer reply
               <select className="select" value={reply} onChange={e => setReplyTo(e.target.value)}>
-                {reports.map(t => <option key={t.key} value={t.key}>{t.key}</option>)}
+                {reports.map(r => <option key={r.report} value={r.report}>{r.report}</option>)}
               </select>
             </label>
             <p className="release-reply">{customerReply(review, reply)}</p>

@@ -823,6 +823,12 @@ function TicketBoard() {
     queryFn: () => workBoard.getBoard(activeTenant, activeProjectKey, selectedSprintId || undefined),
     enabled: queriesEnabled && Boolean(activeProjectKey), retry: false,
   });
+  const followUps = useQuery({
+    queryKey: ["issues", activeTenant, "release-follow-ups", activeProjectKey],
+    queryFn: () => workBoard.releaseFollowUps(activeTenant, activeProjectKey),
+    enabled: queriesEnabled && software, retry: false, refetchOnWindowFocus: "always", refetchOnMount: "always",
+  });
+  const repliesDue = followUps.data?.reduce((sum, item) => sum + item.ready + item.corrections, 0);
   const sprintsQuery = useQuery({
     queryKey: ["issues", activeTenant, "sprints", activeProjectKey],
     queryFn: () => workBoard.listSprints(activeTenant, activeProjectKey),
@@ -1116,7 +1122,7 @@ function TicketBoard() {
       <div className="subtabs" role="tablist" aria-label="Ticket views">
         {([
           { id: "board", label: "Board", testId: "issues-tab-board" },
-          ...(software ? [{ id: "release", label: "Release", testId: "issues-tab-release" }] : []),
+          ...(software ? [{ id: "release", label: "Release", count: repliesDue, testId: "issues-tab-release" }] : []),
           { id: "backlog", label: "Backlog", testId: "issues-tab-backlog", count: board?.backlog_count },
           { id: "list", label: "List & Query", testId: "issues-tab-list" },
           { id: "metrics", label: "Metrics", testId: "issues-tab-metrics" },
@@ -1147,7 +1153,8 @@ function TicketBoard() {
               if (project !== activeProjectKey) { setSelectedProjectKey(project); setSelectedSprintId(""); setActiveTab("board"); }
               setSelectedIssueKey(key);
             }}
-            selectSprint={setSelectedSprintId} refresh={invalidateIssues} />
+            selectSprint={setSelectedSprintId} refresh={invalidateIssues}
+            outstanding={followUps.data ?? []} checkQueue={() => void followUps.refetch()} />
         : <section className="work-empty">
             <h2>Plan a release</h2>
             <p>Group the work and verification for one release in a sprint.</p>
@@ -1355,6 +1362,10 @@ function TicketBoard() {
         const project = next.split("-")[0];
         if (project !== activeProjectKey) { setSelectedProjectKey(project); setSelectedSprintId(""); }
         setSelectedIssueKey(next);
+      }} onRelease={sprint => {
+        setSelectedIssueKey(null);
+        setSelectedSprintId(sprint);
+        setActiveTab("release");
       }} onMutated={invalidateIssues} />
     </div>
   );

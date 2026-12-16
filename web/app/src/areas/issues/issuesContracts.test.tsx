@@ -16,6 +16,8 @@ import type {
   IssueRecord,
   IssueSprint,
   ProjectMetrics,
+  RecordDeploymentRequest,
+  RecordReplyRequest,
   TransitionIssueRequest,
 } from "../../api/issuesClient";
 import { READ_ONLY_CAPABILITIES, type TenantMemberDto, type TenantSummary } from "../../types/domain";
@@ -490,6 +492,7 @@ describe("Ticket board", () => {
       if (path.endsWith("/issues/projects")) return jsonResp([board.project]);
       if (path.endsWith("/board")) return jsonResp(board);
       if (path.endsWith("/sprints")) return jsonResp(await issues.listSprints(TENANT, "APP"));
+      if (path.endsWith("/follow-ups")) return jsonResp(await issues.releaseFollowUps(TENANT, "APP"));
       if (path.endsWith("/sprints/" + id + "/release")) {
         return jsonResp(method === "POST"
           ? await issues.decideRelease(TENANT, "APP", id, body as DecideReleaseRequest)
@@ -515,12 +518,75 @@ describe("Ticket board", () => {
     expect(preview).not.toHaveTextContent("APP-2");
   });
 
+  it("checks coverage again before copying a reply and requires a separate manual record", async () => {
+    const { issues } = browserWork();
+    const board = await issues.getBoard(TENANT, "APP");
+    const id = board.active_sprint!.id;
+    const review = () => issues.releaseReview(TENANT, "APP", id);
+    for (const key of ["APP-2", "APP-1", "APP-4", "APP-3", "APP-5", "APP-7"]) {
+      const issue = (await issues.getIssue(TENANT, key)).issue;
+      await issues.transitionIssue(TENANT, key, {
+        action: "Resolve", expected_version: issue.version, comment: "Tested mobile uploads.",
+        resolution: key === "APP-2" ? "duplicate" : key === "APP-1" ? "fixed" : "done",
+      });
+    }
+    await issues.decideRelease(TENANT, "APP", id, { stamp: (await review()).stamp, approved: true, reason: "Checks passed." });
+    mockIssuesFetch(async ({ path, body }) => {
+      if (path.endsWith("/issues/projects")) return jsonResp([board.project]);
+      if (path.endsWith("/board")) return jsonResp(board);
+      if (path.endsWith("/sprints")) return jsonResp(await issues.listSprints(TENANT, "APP"));
+      if (path.endsWith("/follow-ups")) return jsonResp(await issues.releaseFollowUps(TENANT, "APP"));
+      if (path.endsWith("/release")) return jsonResp(await review());
+      if (path.endsWith("/deployments")) return jsonResp(await issues.recordDeployment(TENANT, "APP", id, body as RecordDeploymentRequest));
+      if (path.endsWith("/replies")) return jsonResp(await issues.recordReleaseReply(TENANT, "APP", id, body as RecordReplyRequest));
+      return jsonResp({});
+    });
+    renderLiveIssues();
+    fireEvent.click(await screen.findByRole("tab", { name: "Release" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Record deployment" }));
+    const pilot = within(await screen.findByRole("dialog"));
+    fireEvent.change(pilot.getByRole("combobox", { name: "Result" }), { target: { value: "partial" } });
+    fireEvent.change(pilot.getByLabelText("Public version"), { target: { value: "1.4" } });
+    fireEvent.change(pilot.getByLabelText(/Who was affected/), { target: { value: "Private pilot" } });
+    fireEvent.change(pilot.getByLabelText(/Evidence/), { target: { value: "Internal build record" } });
+    fireEvent.click(pilot.getByRole("checkbox", { name: /APP-2/ }));
+    fireEvent.click(pilot.getByRole("button", { name: "Save deployment" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Follow up APP-2" }));
+    expect(screen.queryByRole("button", { name: "Follow up APP-1" })).toBeNull();
+    const follow = within(await screen.findByRole("dialog"));
+    expect(follow.getByText(/version 1.4/)).not.toHaveTextContent(/Private|APP-|Internal|Oakridge/);
+    fireEvent.change(follow.getByRole("combobox"), { target: { value: "phone" } });
+    fireEvent.change(follow.getByLabelText(/What did you tell/), { target: { value: "Spoke by phone." } });
+    const save = follow.getByRole("button", { name: "Record reply" });
+    expect(save).toBeDisabled();
+    fireEvent.click(follow.getByRole("checkbox"));
+    fireEvent.click(save);
+    await screen.findByText("Replied");
+    const full = await issues.recordDeployment(TENANT, "APP", id, {
+      stamp: (await review()).stamp, date: todayIsoDate(), version: "1.4", outcome: "full",
+      scope: "Every device", evidence: "Signed check", reports: ["APP-1", "APP-2"],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh release" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Follow up APP-1" }));
+    const stale = within(await screen.findByRole("dialog"));
+    await issues.recordDeployment(TENANT, "APP", id, {
+      stamp: full.stamp, date: todayIsoDate(), version: "1.4", outcome: "withdrawn",
+      scope: "Every device", evidence: "Reverted", reports: [],
+    });
+    fireEvent.click(stale.getByRole("button", { name: "Copy customer reply" }));
+    expect(await stale.findByRole("alert")).toHaveTextContent("The release changed");
+    expect(stale.queryByText(/version 1.4/)).toBeNull();
+    expect((await review()).delivery.replies).toHaveLength(1);
+  });
+
   it("includes a drawer subtask in both its parent’s board and a search for that sprint", async () => {
     const { issues } = browserWork();
     const requests = mockIssuesFetch(async ({ method, path, search, body }) => {
       if (path.endsWith("/issues/projects")) return jsonResp((await issues.listProjects(TENANT)).filter((p) => p.key === "APP"));
       if (path.endsWith("/board")) return jsonResp(await issues.getBoard(TENANT, "APP"));
       if (path.endsWith("/sprints")) return jsonResp(await issues.listSprints(TENANT, "APP"));
+      if (path.endsWith("/follow-ups")) return jsonResp(await issues.releaseFollowUps(TENANT, "APP"));
+      if (path.endsWith("/release")) return jsonResp(await issues.releaseReview(TENANT, "APP", "sprint-1"));
       if (path.endsWith("/issues/APP-4")) return jsonResp(await issues.getIssue(TENANT, "APP-4"));
       if (path.endsWith("/issues")) {
         if (method === "POST") return jsonResp(await issues.createIssue(TENANT, body as CreateIssueRequest), 201);
@@ -553,6 +619,7 @@ describe("Ticket board", () => {
       if (path.endsWith("/issues/projects")) return jsonResp((await issues.listProjects(TENANT)).filter(p => p.key === "APP"));
       if (path.endsWith("/board")) return jsonResp(await issues.getBoard(TENANT, "APP"));
       if (path.endsWith("/sprints")) return jsonResp(await issues.listSprints(TENANT, "APP"));
+      if (path.endsWith("/follow-ups")) return jsonResp(await issues.releaseFollowUps(TENANT, "APP"));
       return jsonResp({});
     });
     const width = vi.spyOn(window, "innerWidth", "get").mockReturnValue(320);
@@ -586,6 +653,8 @@ describe("Ticket board", () => {
       if (path.endsWith("/issues/projects")) return jsonResp((await issues.listProjects(TENANT)).filter((p) => p.key === "APP"));
       if (path.endsWith("/board")) return jsonResp(await issues.getBoard(TENANT, "APP"));
       if (path.endsWith("/sprints")) return jsonResp(await issues.listSprints(TENANT, "APP"));
+      if (path.endsWith("/follow-ups")) return jsonResp(await issues.releaseFollowUps(TENANT, "APP"));
+      if (path.endsWith("/release")) return jsonResp(await issues.releaseReview(TENANT, "APP", "sprint-1"));
       if (/issues\/APP-\d+$/.test(path)) return jsonResp(await issues.getIssue(TENANT, path.split("/").at(-1)!));
       return jsonResp({});
     });

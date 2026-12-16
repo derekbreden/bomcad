@@ -23,6 +23,7 @@ import { recordRoute } from "../../lib/records";
 import { useOpenRecord } from "../../components/RecordLink";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { TenantMemberDto } from "../../types/domain";
+import { ReportStatus } from "./ReleaseReview";
 import { isCheck, outsideSprint, positiveResolution } from "./release";
 import { actionEvidence, followsPreset, ISSUE_TYPE_LABELS, ISSUE_TYPE_OPTIONS, LINKED_ENTITY_LABELS, LINKED_ENTITY_OPTIONS, PRIORITY_LABELS, PRIORITY_OPTIONS, RELATION_LABELS, RESOLUTION_LABELS, RESOLUTION_OPTIONS, fileToBase64Payload, formatActivityAction, formatAttachmentBytes, formatDurationMinutes, formatIssueStatusLabel, formatShortIssueDate, isIssueOverdue, memberInitials, parseDurationToMinutes, priorityTone, resolveIssueMemberName, statusCategoryColor } from "./issueLabels";
 
@@ -84,10 +85,11 @@ export interface IssueDetailDrawerProps {
   canWrite: boolean;
   onClose: () => void;
   onSelectIssue: (issueKey: string) => void;
+  onRelease?: (sprint: string) => void;
   onMutated: () => void;
 }
 
-export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sprints, members, canWrite, onClose, onSelectIssue, onMutated }: IssueDetailDrawerProps) {
+export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sprints, members, canWrite, onClose, onSelectIssue, onRelease, onMutated }: IssueDetailDrawerProps) {
   const queryClient = useQueryClient();
   const { pushToast, reportApiError } = useAppState();
   const openRecord = useOpenRecord();
@@ -181,6 +183,8 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
   const checking = software && issue && isCheck(issue);
   const openSubtasks = software ? detail?.children.filter(c => c.issue_type === "subtask" && c.status_category !== "done") ?? [] : [];
   const duplicate = software && detail?.links.some(l => l.target.kind === "issue" && l.target.relation === "duplicates");
+  const original = software && detail?.links.some(l => l.target.kind === "issue" && l.target.relation === "duplicated_by");
+  const tracked = software && issue?.labels.some(l => l.toLowerCase() === "support");
   const visibleTransitions = useMemo(() => (detail ? detail.allowed_transitions.filter((tr) => !(caps.is_agent && tr.human_only)) : []), [detail, caps.is_agent]);
   const projectSprints = useMemo(() => (issue ? sprints.filter((s) => s.project_key === issue.project_key && (s.state !== "completed" || s.id === issue.sprint_id)) : sprints), [sprints, issue]);
 
@@ -671,6 +675,10 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
                 )}
               </div>
 
+              {onRelease && (duplicate || original || tracked) && issue.sprint_id && <ReportStatus
+                tenant={tenant} project={issue.project_key} sprint={issue.sprint_id} report={issue.key}
+                open={() => onRelease(issue.sprint_id!)} />}
+
               {(detail.links.length > 0 || linkForm.open) && (
               <section data-testid="issue-links-section" style={SECTION_STYLE}>
                 <div style={ROW_BETWEEN}>
@@ -1067,6 +1075,15 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
               </div>
 
               <div style={{ display: "flex", flexDirection: "column", gap: "6px", paddingTop: "8px", borderTop: BORDER }}>
+                {canWrite && software && !checking && !duplicate && issue.issue_type === "bug" &&
+                  !original &&
+                  <label className="work-line">
+                    <input type="checkbox" disabled={Boolean(busyAction)}
+                      checked={tracked}
+                      onChange={e => void patchIssue({ labels: e.target.checked ? [...issue.labels, "support"] :
+                        issue.labels.filter(l => l.toLowerCase() !== "support") }, "Track support follow-up")} />
+                    Follow up after deployment
+                  </label>}
                 <span style={META_LABEL}>Labels</span>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: "5px" }}>
                   {issue.labels.length === 0 ? (
