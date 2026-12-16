@@ -126,7 +126,8 @@ test("Captured searches preserve a refinement and the choice to leave", async t 
   writeFileSync(path, JSON.stringify({ ...original, proposedPosition: 2 }));
   room.searchCaptures = [readSearchCapture(path), refinement];
   const proposed = await route(search + "?q=" + encodeURIComponent(original.query));
-  assert.equal(proposed.body, page.body);
+  const withoutPageNumber = body => body.replace(/ data-search-page="\d+"/, "");
+  assert.equal(withoutPageNumber(proposed.body), withoutPageNumber(page.body));
   assert.equal(room.state.searches.at(-1).proposedPosition, 2);
   const sponsored = { ...original, proposedPosition: 2, list: [original.list[0], { ...original.list[1], sponsored: true }] };
   writeFileSync(path, JSON.stringify(sponsored));
@@ -377,6 +378,34 @@ test("An observed search choice supplies the reason when search is still first",
   assert.match(html, /Captured search · Part names/);
   assert.match(html, /Study results · Fasteners/);
   assert.match(html, /Sponsored replay · Proposed result at position 1 · Replacement part/);
+});
+
+test("A replay distinguishes seeing a sponsored result from selecting either copy of its link", t => {
+  const out = folder(t);
+  const url = origin + "checkbook/";
+  const list = [
+    { title: "Proposed checkbook", description: "", url, sponsored: true },
+    { title: "Checkbook guide", description: "", url },
+  ];
+  const page = searchPage("checkbook", list, 1);
+  assert.match(page, /href="https:\/\/bomcad\.com\/checkbook\/" data-search-position="1">Proposed checkbook/);
+  assert.match(page, /href="https:\/\/bomcad\.com\/checkbook\/" data-search-position="2">Checkbook guide/);
+
+  const seen = reader(["Search"], "done");
+  seen.searches = [{ query: "Parts", capturedAt: "2026-12-16T09:27:18Z", list, proposedPosition: 1 }];
+  const ordinary = structuredClone(seen);
+  ordinary.searchChoices = [{ search: 1, position: 2 }];
+  const paid = structuredClone(seen);
+  paid.searchChoices = [{ search: 1, position: 1 }];
+
+  const read = value => readFileSync(report(out, [{ dir: record(out, value) }]), "utf8");
+  const older = read(seen);
+  assert.match(older, /Sponsored replay · Proposed result at position 1/);
+  assert.doesNotMatch(older, /Selected (?:proposed sponsored )?result/);
+  const selectedOrdinary = read(ordinary);
+  assert.match(selectedOrdinary, /Selected result 2 · Checkbook guide/);
+  assert.doesNotMatch(selectedOrdinary, /Selected proposed sponsored result/);
+  assert.match(read(paid), /Selected proposed sponsored result 1 · Proposed checkbook/);
 });
 
 test("A captured choice without an ad does not block a paid acquisition visit", t => {

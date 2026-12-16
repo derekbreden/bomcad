@@ -64,6 +64,8 @@ background tab, records the web results and closes the tab. The reader sees the 
 in the usual study browser, including any searches they choose to try next.
 `visit.json` keeps each query, capture time and result list. If the browser stops returning
 results, the report records the interruption.
+The replay shows which result the reader selected at its displayed position, including when
+two results lead to the same page.
 
 Capture the visible results in a browser for the reader’s exact query. Keep the query,
 capture time in ISO format and ordered results in a JSON file. Each result has a

@@ -53,6 +53,13 @@ function column(v, title, path, priority) {
     if (capturedAt) parts.push(capturedAt.replace("T", " ").slice(0, 16) + " UTC");
     return `<aside>${html(parts.join(" · "))}</aside>`;
   }) : [];
+  const choices = (v.searchChoices ?? []).map(({ search, position }) => {
+    const shown = v.searches?.[search - 1];
+    const choice = shown?.list?.[position - 1];
+    if (!choice) return "";
+    const label = position === shown.proposedPosition && choice.sponsored ? "Selected proposed sponsored result" : "Selected result";
+    return `<aside>${label} ${position} · ${html(choice.title)}</aside>`;
+  });
   const pathTo = f => html([path, f.file].filter(Boolean).join("/"));
   const first = frames.find(f => f.downloaded);
   const app = frames.find(f => f.surface === build.mode);
@@ -84,6 +91,7 @@ function column(v, title, path, priority) {
       <h2>${html(finding(v))}</h2>
       ${offerTerms.join("")}
       ${searchLabels.join("")}
+      ${choices.join("")}
       ${conditional ? `<aside><strong>Conditional</strong> · ${html(priority.gaps.join(" "))}</aside>` : ""}
     </div>
     <nav>${points.map(f => button(f, label(f))).join('<span>›</span>')}</nav>

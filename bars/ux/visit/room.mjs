@@ -57,6 +57,24 @@ export class Room {
       acceptDownloads: true, serviceWorkers: "block",
     });
     this.context.setDefaultTimeout(8000);
+    await this.context.exposeBinding("recordVisitSearchChoice", ({ page, frame }, sourceUrl, pageNumber, position) => {
+      if (page !== this.page || frame !== page.mainFrame() || typeof sourceUrl !== "string" || !sourceUrl.startsWith(search)) return;
+      const shown = this.state.searches?.[pageNumber - 1];
+      const query = new URL(sourceUrl).searchParams.get("q")?.trim() ?? "";
+      if (shown?.query !== query || !shown.list[position - 1]) return;
+      this.state.searchChoices ??= [];
+      this.state.searchChoices.push({ search: pageNumber, position });
+      this.save();
+    });
+    await this.context.addInitScript(searchOrigin => {
+      if (location.origin + "/" !== searchOrigin) return;
+      document.addEventListener("click", event => {
+        if (!event.isTrusted || event.defaultPrevented || event.button !== 0) return;
+        const link = event.target.closest?.("a[data-search-position]");
+        if (link) window.recordVisitSearchChoice(location.href, Number(link.closest("main").dataset.searchPage),
+          Number(link.dataset.searchPosition));
+      });
+    }, search);
     await this.context.route("**/*", route => this.route(route).catch(error => {
       this.state.problems.push(error.message);
       return route.abort().catch(() => {});
@@ -129,7 +147,7 @@ export class Room {
       const list = unavailable ? [] : capture?.list ?? results(this.site, q, this.entry);
       this.state.searches ??= [];
       this.state.searches.push({ query: q, list, unavailable, capturedAt: capture?.capturedAt, proposedPosition: capture?.proposedPosition });
-      return route.fulfill({ contentType: "text/html", body: searchPage(q, list) });
+      return route.fulfill({ contentType: "text/html", body: searchPage(q, list, this.state.searches.length) });
     }
     if (url.origin + "/" === origin) {
       const path = asset(this.site, url);

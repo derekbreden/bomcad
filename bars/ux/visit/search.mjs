@@ -152,7 +152,7 @@ export function results(site, query, entry) {
   return list;
 }
 
-export function searchPage(query, list) {
+export function searchPage(query, list, page = 0) {
   return `<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escape(query)} · Search</title>
@@ -164,6 +164,6 @@ input{width:100%;font:inherit;border:none}button{background:none;border:0;color:
 article{margin:34px 0}.sponsored{display:block;font-size:14px;margin-bottom:4px}small{display:block;color:#576369}a{display:block;font-size:21px;color:#194bb2;text-decoration:none;margin:4px 0}
 a:hover{text-decoration:underline}@media(max-width:860px){form,main{margin:auto}}
 </style><header><form><input name="q" type="search" value="${escape(query)}" aria-label="Search"><button>Search</button></form></header>
-<main>${list.map(r => `<article>${r.sponsored ? '<strong class="sponsored">Sponsored</strong>' : ""}<small>${escape(new URL(r.url).hostname)}</small>
-<a href="${escape(r.url)}">${escape(r.title)}</a>${escape(r.description)}</article>`).join("") || "<p>No results on this page.</p>"}</main></html>`;
+<main data-search-page="${page}">${list.map((r, i) => `<article>${r.sponsored ? '<strong class="sponsored">Sponsored</strong>' : ""}<small>${escape(new URL(r.url).hostname)}</small>
+<a href="${escape(r.url)}" data-search-position="${i + 1}">${escape(r.title)}</a>${escape(r.description)}</article>`).join("") || "<p>No results on this page.</p>"}</main></html>`;
 }
