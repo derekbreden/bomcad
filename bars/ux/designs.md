@@ -35,6 +35,8 @@ The second entered a company name and chose Continue to invoices. The destinatio
 business type were available under Company setup. He said the name was all the setup he
 needed and reopened a $165 Open invoice for Blue Acorn Cottage. Both visits used the
 desktop preview, and both readers paused at the account name from the test Mac.
+The stock Mac study also took the shorter path and reopened a $245 Open invoice after
+relaunch. The study computer mounted and copied that build.
 
 A reader starting by name had finished a kitchen repair. The customer wanted a typed
 bill, so he searched “free electrician invoice template Mac no sign up.” He chose a
@@ -42,6 +44,13 @@ result offering parts and labor in the browser. On the same capture, the desktop
 for a parts-and-labor PDF lost to a browser form. The reader said an install was more
 than he wanted for one bill. A separate desktop check reopened the invoice and verified
 the saved customer PDF. The desktop offer lost before the landing page.
+
+On that same query, a working browser demo initially lost to Plainvo. Its description
+made the reader worry he could lose the bill after entering it. A description that
+promised a downloadable PDF earned a click at the same position with the same choices.
+That reader entered $24 in parts and 1.5 hours at $90 and downloaded his $159 invoice.
+Finder was outside the visit. A separate reproduction of his entries verified the
+one-page PDF and its total.
 
 For a garage workshop quote, Ray searched “free printable electrical estimate template
 Mac.” The same sponsored offer promised labor and materials, a printable customer copy and
@@ -184,6 +193,11 @@ prototype now leaves the paste fields empty during an example and removes its re
 download when either input changes. A fresh reader pasted invented checks and verified
 one match and the two leftovers on the corrected page.
 
+A reader starting by name searched “Excel bank reconciliation template free outstanding
+checks deposits in transit.” She chose Coraa for its separate timing lists, book
+adjustments and a difference she could trace. Her fallback was last month’s Excel sheet.
+The visit ended at the click, before she opened a workbook.
+
 ## Kelly needs to spot gaps before an ECO review
 
 QA asked again which drawing revision went with a special order. Kelly searched for an
@@ -215,6 +229,11 @@ of this search. In a matched visit, a local example earned the click by offering
 lookup by part and drawing revision. Kelly found different verified fixes for revisions
 B and C, then checked the passing retest in the source row for the revision C issue. She
 stopped at the example when she wanted to use a Jira export of her own.
+
+Moving the CSV choice to the example results let a reader see it when she wanted to
+bring her own rows. She stopped because she had no export with affected revisions on
+hand before review. A browser check opened the fictional CSV and kept the exact part
+and revision separate from similarly named rows.
 
 ## Jerry wants to trace a feed receipt before recommending a switch
 
@@ -442,6 +461,12 @@ A scripted check downloaded and reopened the [paper portal](evidence/tunnel/pape
 and verified its 50 mm scale line. The readers finished with useful dimensions and chose
 their own physical check. The calculations cover a rectangular car on a steady curve.
 Fit on a physical track remains untested.
+
+A reader starting by name had a 300 mm coach, 220 mm truck centers and a 500 mm curve.
+He chose a result that named model trains and showed the radius in millimeters. The
+visit ended at the click. The calculator's worked example shows both offsets separately.
+He still needed the coach width for the cut edges and planned to mark any rub in
+cardboard.
 
 ## Max needs to remember which print cleared the curve
 
