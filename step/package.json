@@ -1,6 +1,6 @@
 {
   "name": "bomcad-step",
-  "version": "2.4.5",
+  "version": "2.4.6",
   "private": true,
   "description": "Reads STEP, IGES and BREP files into the bomcad flat scene file.",
   "license": "MIT",

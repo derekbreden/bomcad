@@ -406,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "anyhow",
  "bomcad-compliance",
@@ -439,7 +439,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-auth"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "argon2",
  "bomcad-erp-core",
@@ -459,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-books"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "base64 0.22.1",
  "bomcad-compliance",
@@ -489,7 +489,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-cad-bridge"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "bomcad-erp-core",
  "bomcad-fit",
@@ -513,7 +513,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-compare"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "anyhow",
  "bomcad-io",
@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-compliance"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "base64 0.22.1",
  "bomcad-erp-core",
@@ -545,7 +545,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-compliance-global"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "base64 0.22.1",
  "bomcad-erp-core",
@@ -563,7 +563,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-configurator"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "bomcad-erp-core",
  "bomcad-fit",
@@ -583,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-copilots"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "bomcad-books",
  "bomcad-compare",
@@ -616,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-crm"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "bomcad-books",
  "bomcad-erp-core",
@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-docs"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "bomcad-books",
  "bomcad-docs-pdf",
@@ -657,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-docs-pdf"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "bomcad-erp-core",
  "bomcad-ops",
@@ -675,7 +675,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-ecm"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "bomcad-cad-bridge",
  "bomcad-compare",
@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-erp-core"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "chrono",
  "proptest",
@@ -715,7 +715,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-escalations"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "base64 0.22.1",
  "bomcad-erp-core",
@@ -732,7 +732,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-eto"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "bomcad-erp-core",
  "bomcad-finance",
@@ -750,7 +750,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-ffi"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "anyhow",
  "axum",
@@ -793,7 +793,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-field"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "bomcad-erp-core",
  "chrono",
@@ -805,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-finance"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "bomcad-erp-core",
  "chrono",
@@ -818,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-fit"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "anyhow",
  "bomcad-io",
@@ -832,7 +832,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-integrations"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -866,7 +866,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-io"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "anyhow",
  "bomcad-scene",
@@ -880,7 +880,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-issues"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "base64 0.22.1",
  "bomcad-erp-core",
@@ -896,7 +896,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-ledger"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "bomcad-erp-core",
  "bomcad-master",
@@ -912,7 +912,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-link"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "bomcad-pick",
  "serde_json",
@@ -920,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-maintenance"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "bomcad-erp-core",
  "bomcad-ledger",
@@ -939,7 +939,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-manifold"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "anyhow",
  "manifold-csg",
@@ -948,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-master"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "bomcad-erp-core",
  "bomcad-platform-db",
@@ -964,7 +964,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-mcp"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "getrandom 0.4.4",
  "serde_json",
@@ -972,7 +972,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-mes"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "bomcad-erp-core",
  "bomcad-field",
@@ -996,7 +996,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-mrp"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "bomcad-erp-core",
  "bomcad-master",
@@ -1011,7 +1011,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-ops"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "bomcad-erp-core",
  "bomcad-ledger",
@@ -1028,7 +1028,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-pick"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "anyhow",
  "bomcad-io",
@@ -1041,7 +1041,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-platform-db"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "bomcad-erp-core",
  "chrono",
@@ -1057,7 +1057,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-print"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1071,7 +1071,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-procure"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "bomcad-docs-pdf",
  "bomcad-erp-core",
@@ -1095,7 +1095,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-project"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "anyhow",
  "bomcad-io",
@@ -1109,7 +1109,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-quality"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "bomcad-erp-core",
  "bomcad-ledger",
@@ -1125,7 +1125,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-query"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "anyhow",
  "bomcad-manifold",
@@ -1137,7 +1137,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-remote"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1164,7 +1164,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-render"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -1184,7 +1184,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-sales"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "bomcad-configurator",
  "bomcad-docs-pdf",
@@ -1207,7 +1207,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-samples"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "bomcad-books",
  "bomcad-configurator",
@@ -1235,7 +1235,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-sap-bridge"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "bomcad-ecm",
  "bomcad-erp-core",
@@ -1268,14 +1268,14 @@ dependencies = [
 
 [[package]]
 name = "bomcad-scene"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "bomcad-server"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1322,7 +1322,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-service"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "anyhow",
  "bomcad-compare",
@@ -1342,7 +1342,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-stage-compare"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "anyhow",
  "bomcad-compare",
@@ -1357,7 +1357,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-stage-fit"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "anyhow",
  "bomcad-fit",
@@ -1373,7 +1373,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-stage-print"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "anyhow",
  "bomcad-print",
@@ -1386,7 +1386,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-tools"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "bomcad-books",
  "bomcad-cad-bridge",
@@ -1427,7 +1427,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-volttrack-sim"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "anyhow",
  "bomcad-compare",
@@ -1468,7 +1468,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-wasm"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "anyhow",
  "bomcad-compare",
@@ -1480,7 +1480,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-wire"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "axum",
  "bomcad-erp-core",
@@ -1503,7 +1503,7 @@ dependencies = [
 
 [[package]]
 name = "bomcad-wms"
-version = "2.4.5"
+version = "2.4.6"
 dependencies = [
  "bomcad-erp-core",
  "bomcad-ledger",

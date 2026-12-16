@@ -1,6 +1,6 @@
 {
   "name": "bomcad",
-  "version": "2.4.5",
+  "version": "2.4.6",
   "description": "Read Bomcad Engineering (3D CAD, BOM, fits, prints), Operations (MRP, 21-entity Master Data, FIFO stock), and Books (dual-basis statements, dimension P&L, bank lines, 1099s), and stage deterministically verified proposals into Pending Review with clickable deep links.",
   "author": {
     "name": "Derek Bredensteiner",
