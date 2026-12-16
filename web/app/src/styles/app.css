@@ -2924,10 +2924,34 @@ textarea {
 }
 
 .eco-needs {
-  margin: 4px 0 0;
-  padding-left: 18px;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
   font-size: var(--fs-sm);
   color: var(--ink-secondary);
+}
+
+.eco-needs > li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: space-between;
+}
+
+.eco-needs > li + li {
+  padding-top: 10px;
+  margin-top: 10px;
+  border-top: 1px solid var(--line-default);
+}
+
+.eco-requirement-text {
+  display: grid;
+  gap: 4px;
+  flex: 1 1 220px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .eco-card-note {
@@ -3040,6 +3064,10 @@ textarea {
   margin-left: auto;
   font-size: var(--fs-xs);
   color: var(--ink-muted);
+}
+
+.eco-check-required {
+  white-space: nowrap;
 }
 
 .eco-mention {

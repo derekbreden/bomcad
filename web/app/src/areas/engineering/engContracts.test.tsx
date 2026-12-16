@@ -1742,7 +1742,7 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
             approval_progress: {
               ready_to_approve: false, remaining_stages: [], incomplete_required_checklist_count: 0,
               missing_required_artifacts: currentStatus === "draft" ? ["cad_model", "drawing_pdf"] : ["drawing_pdf"],
-              missing_required_artifact_reasons: { cad_model: "Attach revised 3D CAD model for Rev B", drawing_pdf: "Attach revised 2D drawing PDF for Rev B" },
+              missing_required_artifact_reasons: [{ artifact: "drawing_pdf", reason: "Attach revised 2D drawing PDF for Rev B" }],
             },
           },
         });

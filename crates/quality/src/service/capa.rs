@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use bomcad_erp_core::{ErpError, EventEnvelope, EventStore, PartId, PlantId, Revision};
+use bomcad_erp_core::{ErpError, EventStore, InMemoryEventStore, PartId, PlantId, Revision};
 use bomcad_platform_db::TenantDb;
 use chrono::{Duration, Utc};
 use serde::Deserialize;
@@ -14,13 +14,14 @@ use crate::{
     OpenCapaInput,
 };
 
+use super::eco_link::{save_capa, stream_version};
 use super::ncr::{SpawnQualityEcoBody, spawn_eco_from_quality};
 use super::{
-    CapaMetaRecord, EVENT_CAPA_META, QUALITY_WRITER_ID, QualityCaller, QualityError, QualityMember,
-    QualityOutcome, QualityResult, build_member_display_name_map, default_plant,
-    enforce_capa_verify_close_role, enforce_quality_or_eng_write, enforce_quality_write_role,
-    enforce_tenant_read, hydrate_quality_engine, load_capa_meta, parse_flexible_date,
-    resolve_company_code, resolve_quality_actor_name, serialize_capa,
+    CapaMetaRecord, QUALITY_WRITER_ID, QualityCaller, QualityError, QualityMember, QualityOutcome,
+    QualityResult, build_member_display_name_map, default_plant, enforce_capa_verify_close_role,
+    enforce_quality_or_eng_write, enforce_quality_write_role, enforce_tenant_read,
+    hydrate_quality_engine, load_capa_meta, parse_flexible_date, resolve_company_code,
+    resolve_quality_actor_name, serialize_capa,
 };
 
 #[derive(Debug, Default, Deserialize)]
@@ -147,7 +148,12 @@ pub struct VerifyCloseCapaBody {
 }
 
 fn normalize_capa_action_type(raw: Option<&str>, default_type: &'static str) -> String {
-    match raw.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str() {
+    match raw
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "preventive" | "pa" | "preventative" => "preventive".to_string(),
         "corrective" | "ca" => "corrective".to_string(),
         _ => default_type.to_string(),
@@ -347,7 +353,12 @@ pub fn open_capa(
         .first()
         .and_then(|nid| qe.ncr(nid))
         .map(|n| n.plant.clone());
-    let plant = match req.plant.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let plant = match req
+        .plant
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(p) => PlantId::new(p),
         None => match ncr_plant {
             Some(p) => p,
@@ -431,7 +442,6 @@ pub fn open_capa(
         let linked_eco = raw
             .linked_eco_id
             .as_deref()
-            .or(req.linked_eco_id.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
@@ -526,12 +536,7 @@ pub fn open_capa(
             owner: default_owner.clone(),
             due_date: default_due_date,
             completed_at: None,
-            linked_eco_id: req
-                .linked_eco_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned),
+            linked_eco_id: None,
         });
     } else if actions.is_empty() && !preventive_strings.is_empty() {
         for desc in &preventive_strings {
@@ -549,9 +554,10 @@ pub fn open_capa(
         }
     }
 
+    let draft = InMemoryEventStore::new();
     let mut capa_record = qe
         .open_capa(
-            db,
+            &draft,
             &qe_actor,
             OpenCapaInput {
                 id: capa_id,
@@ -571,7 +577,7 @@ pub fn open_capa(
         let sanitized = sanitize_capa_8d(d8);
         if capa_8d_has_any_field(&sanitized) {
             capa_record = qe
-                .update_capa_8d(db, &qe_actor, &capa_record.id, sanitized)?
+                .update_capa_8d(&draft, &qe_actor, &capa_record.id, sanitized)?
                 .clone();
         }
     }
@@ -593,20 +599,15 @@ pub fn open_capa(
         linked_eco_id: top_linked_eco,
         action_types,
     };
-    if !capa_meta.action_types.is_empty() || capa_meta.linked_eco_id.is_some() {
-        let meta_env = EventEnvelope::new(
-            company.clone(),
-            Some(plant),
-            &caller.actor.id,
-            QUALITY_WRITER_ID,
-            "capa",
-            capa_record.id.as_str(),
-            EVENT_CAPA_META,
-            serde_json::to_value(&capa_meta)
-                .map_err(|e| QualityError::Internal(format!("serializing CAPA meta: {e}")))?,
-        );
-        db.append(&[meta_env])?;
-    }
+    save_capa(
+        db,
+        caller,
+        &qe,
+        &capa_record,
+        0,
+        &capa_meta,
+        draft.export_snapshot()?,
+    )?;
 
     let member_names = build_member_display_name_map(members, caller);
     Ok(QualityOutcome {
@@ -633,6 +634,8 @@ pub fn complete_capa_action(
     enforce_quality_write_role(caller)?;
     let company = resolve_company_code(db, &caller.actor, req.company.as_deref())?;
 
+    let version = stream_version(db, "capa", id.trim())?;
+    let draft = InMemoryEventStore::new();
     let mut qe = hydrate_quality_engine(db, &company, QUALITY_WRITER_ID)?;
     let capa_id = CapaId::new(id.trim());
     let existing = qe
@@ -654,7 +657,7 @@ pub fn complete_capa_action(
 
     let updated = qe
         .complete_corrective_action(
-            db,
+            &draft,
             &qe_actor,
             &capa_id,
             action_id.trim(),
@@ -663,27 +666,20 @@ pub fn complete_capa_action(
         )?
         .clone();
 
-    if let Some(ref eco_id) = linked_eco_id {
-        let prev_meta = load_capa_meta(db, &company)?.remove(capa_id.as_str());
-        let meta = CapaMetaRecord {
-            capa_id: capa_id.as_str().to_string(),
-            linked_eco_id: Some(eco_id.clone()),
-            action_types: prev_meta.map(|m| m.action_types).unwrap_or_default(),
-        };
-        let meta_env = EventEnvelope::new(
-            company.clone(),
-            Some(existing.plant),
-            &caller.actor.id,
-            QUALITY_WRITER_ID,
-            "capa",
-            capa_id.as_str(),
-            EVENT_CAPA_META,
-            serde_json::to_value(&meta)
-                .map_err(|e| QualityError::Internal(format!("serializing CAPA meta: {e}")))?,
-        );
-        db.append(&[meta_env])?;
-    }
-
+    let meta = CapaMetaRecord {
+        capa_id: id.trim().into(),
+        linked_eco_id: linked_eco_id.clone(),
+        ..Default::default()
+    };
+    save_capa(
+        db,
+        caller,
+        &qe,
+        &updated,
+        version,
+        &meta,
+        draft.export_snapshot()?,
+    )?;
     let capa_meta = load_capa_meta(db, &company)?;
     let member_names = build_member_display_name_map(members, caller);
     Ok(QualityOutcome {
@@ -711,6 +707,8 @@ pub fn update_capa_8d(
     enforce_quality_write_role(caller)?;
     let company = resolve_company_code(db, &caller.actor, req.company.as_deref())?;
 
+    let version = stream_version(db, "capa", id.trim())?;
+    let draft = InMemoryEventStore::new();
     let mut qe = hydrate_quality_engine(db, &company, QUALITY_WRITER_ID)?;
     let capa_id = CapaId::new(id.trim());
     let existing = qe
@@ -754,37 +752,26 @@ pub fn update_capa_8d(
     }
     let final_8d = merge_capa_8d(merged, flat_patch);
     let updated = if has_any_8d_patch {
-        qe.update_capa_8d(db, &qe_actor, &capa_id, final_8d)?.clone()
+        qe.update_capa_8d(&draft, &qe_actor, &capa_id, final_8d)?
+            .clone()
     } else {
         existing.clone()
     };
 
-    if let Some(raw_eco_id) = req.linked_eco_id {
-        let trimmed_eco = raw_eco_id.trim();
-        let existing_meta = load_capa_meta(db, &company)?;
-        let action_types = existing_meta
-            .get(capa_id.as_str())
-            .map(|m| m.action_types.clone())
-            .unwrap_or_default();
-        let meta = CapaMetaRecord {
-            capa_id: capa_id.as_str().to_string(),
-            linked_eco_id: Some(trimmed_eco.to_string()),
-            action_types,
-        };
-        let meta_env = EventEnvelope::new(
-            company.clone(),
-            Some(existing.plant),
-            &caller.actor.id,
-            QUALITY_WRITER_ID,
-            "capa",
-            capa_id.as_str(),
-            EVENT_CAPA_META,
-            serde_json::to_value(&meta)
-                .map_err(|e| QualityError::Internal(format!("serializing CAPA meta: {e}")))?,
-        );
-        db.append(&[meta_env])?;
-    }
-
+    let meta = CapaMetaRecord {
+        capa_id: id.trim().into(),
+        linked_eco_id: req.linked_eco_id,
+        ..Default::default()
+    };
+    save_capa(
+        db,
+        caller,
+        &qe,
+        &updated,
+        version,
+        &meta,
+        draft.export_snapshot()?,
+    )?;
     let capa_meta = load_capa_meta(db, &company)?;
     let member_names = build_member_display_name_map(members, caller);
     Ok(QualityOutcome {
@@ -1141,7 +1128,7 @@ mod tests {
                 owner: Some("qa-1".to_string()),
                 due_date: Some("2026-07-01".to_string()),
                 opened_at: Some("2026-06-01".to_string()),
-                linked_eco_id: Some("ECO-OLD-1".to_string()),
+                linked_eco_id: None,
                 disciplines_8d: Some(Capa8dDisciplines {
                     d1_team: Some("Kelly, Quinn".to_string()),
                     d2_problem_statement: Some("Chatter marks on bore".to_string()),
@@ -1150,7 +1137,20 @@ mod tests {
             },
         )
         .expect("open capa");
-        assert_eq!(open_out.data["capa"]["linked_eco_id"], "ECO-OLD-1");
+        let change = spawn_eco_from_capa(
+            &db,
+            &caller,
+            &[],
+            "CAPA-CLEAR-1",
+            SpawnQualityEcoBody {
+                company: Some("US01".into()),
+                part_id: Some("SLEEVE".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let eco = change.data["eco_id"].as_str().unwrap();
+        assert_eq!(change.data["capa"]["linked_eco_id"], eco);
         assert_eq!(
             open_out.data["capa"]["disciplines_8d"]["d1_team"],
             "Kelly, Quinn"
@@ -1170,6 +1170,8 @@ mod tests {
         )
         .expect("clear 8d field and linked eco");
         assert!(cleared_out.data["capa"]["linked_eco_id"].is_null());
+        let payload = db.get_eco(eco).unwrap().unwrap().payload_json;
+        assert!(serde_json::from_str::<Value>(&payload).unwrap()["source_capa_id"].is_null());
         assert!(cleared_out.data["capa"]["disciplines_8d"]["d1_team"].is_null());
         assert_eq!(
             cleared_out.data["capa"]["disciplines_8d"]["d2_problem_statement"],

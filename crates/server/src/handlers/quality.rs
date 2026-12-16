@@ -2,9 +2,10 @@ use axum::http::StatusCode;
 use bomcad_erp_core::{Permission, Role};
 use bomcad_quality::service::{
     self, CompleteCapaActionBody, CreateCapaBody, CreateGaugeBody, CreateInspectionBody,
-    CreateNcrBody, CreatePlanBody, DispositionNcrBody, ListCapasQuery, ListInspectionsQuery,
-    ListNcrsQuery, ListPlansQuery, QualityCaller, QualityCompanyQuery, QualityError, QualityMember,
-    SpawnQualityEcoBody, UpdateCapa8dBody, UpdateGaugeBody, VerifyCloseCapaBody,
+    CreateNcrBody, CreatePlanBody, DispositionNcrBody, LinkQualityRecord, ListCapasQuery,
+    ListInspectionsQuery, ListNcrsQuery, ListPlansQuery, QualityCaller, QualityCompanyQuery,
+    QualityError, QualityMember, SpawnQualityEcoBody, UpdateCapa8dBody, UpdateGaugeBody,
+    VerifyCloseCapaBody,
 };
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
@@ -302,6 +303,18 @@ impl ApiSchema for SpawnQualityEcoBody {
     }
 }
 
+impl ApiSchema for LinkQualityRecord {
+    fn schema(reg: &mut SchemaRegistry) -> JsonValue {
+        reg.register("LinkQualityRecord", |r| {
+            object_schema(vec![
+                ("company", String::schema(r), false),
+                ("ncr_id", String::schema(r), false),
+                ("capa_id", String::schema(r), false),
+            ])
+        })
+    }
+}
+
 impl ApiSchema for CreateCapaBody {
     fn schema(reg: &mut SchemaRegistry) -> JsonValue {
         reg.register("CreateCapaBody", |r| {
@@ -493,6 +506,17 @@ pub async fn post_ncr_spawn_eco(
         .map_err(map_quality_err)?;
     publish_events(&ctx, out.events);
     Ok(ApiCreated::new(out.data).with_tenant(ctx.tenant()))
+}
+
+pub async fn post_eco_link(
+    ctx: TenantContext,
+    PathParams(path): PathParams<QualityIdPath>,
+    JsonBody(req): JsonBody<LinkQualityRecord>,
+) -> ApiResult<JsonValue> {
+    let out = service::link_quality_record(&ctx.db, &quality_caller(&ctx), &path.id, req)
+        .map_err(map_quality_err)?;
+    publish_events(&ctx, out.events);
+    Ok(ApiOk::ok(out.data).with_tenant(ctx.tenant()))
 }
 
 pub async fn get_capas(

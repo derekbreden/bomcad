@@ -67,6 +67,7 @@ import type {
   TenantMemberDto,
 } from "../../types/domain";
 import { LinkedIssues } from "../issues/LinkedIssues";
+import { EcoRequirements, formatArtifactLabel } from "./EcoRequirements";
 import { DrawingViewerModal } from "./DrawingViewerModal";
 import { draftsToEcoRoutingChanges, EcoProcessField, type RoutingRedlineDraft } from "./ecoDraft";
 import {
@@ -188,25 +189,6 @@ function parseRevisionBomLine(raw: Record<string, unknown>): ParsedBomDiffLine |
   return { componentPartId: partId, qty: qtyVal, qtyText, unit, unitCost };
 }
 
-function formatArtifactLabel(code: string): string {
-  switch (code.trim().toLowerCase()) {
-    case "cad_model":
-      return "3D CAD model";
-    case "drawing_pdf":
-      return "2D drawing PDF";
-    case "capa_record":
-      return "linked CAPA";
-    case "ncr_record":
-      return "linked NCR";
-    case "inspection_plan":
-      return "inspection plan";
-    case "fit_check":
-      return "3D fit check";
-    default:
-      return code.replace(/_/g, " ");
-  }
-}
-
 const UUID_LIKE_PATTERN =
   /^(?:usr[-_])?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -240,6 +222,8 @@ const eventLabels: Record<string, string> = {
   updated: "Draft updated",
   workflow_snapshot_captured: "Review rules saved",
   sales_order_linked: "Sales order linked",
+  quality_linked: "Quality record linked",
+  quality_unlinked: "Quality record unlinked",
   comment_added: "Comment added",
 };
 
@@ -256,6 +240,7 @@ function summarizeAuditEvent(ev: EcoAuditEvent): string {
   if (typeof p.decision === "string" && p.decision.trim()) {
     parts.push(formatStatusLabel(p.decision));
   }
+  if (typeof p.record_id === "string") parts.push(p.record_id);
   if (typeof p.sales_order_id === "string") parts.push(p.sales_order_id);
   if (typeof p.note === "string" && p.note.trim()) parts.push(p.note.trim());
   if (typeof p.reason === "string" && p.reason.trim()) parts.push(formatEcoReason(p.reason.trim()));
@@ -749,6 +734,8 @@ export function EcoDetailDrawer({
   const [editAfterFileId, setEditAfterFileId] = useState("");
   const [editBomChanges, setEditBomChanges] = useState<EcoBomChangeDto[]>([]);
   const [editRoutingChanges, setEditRoutingChanges] = useState<RoutingRedlineDraft[]>([]);
+  const bomButton = useRef<HTMLButtonElement>(null);
+  const routingButton = useRef<HTMLButtonElement>(null);
   const editProcessInput = useRef<HTMLSelectElement>(null);
 
   // Push to Open Work Orders checklist
@@ -1403,39 +1390,8 @@ export function EcoDetailDrawer({
     remaining_stages: [],
     incomplete_required_checklist_count: 0,
   };
-  const missingArtifacts: string[] = Array.isArray(approvalProgress.missing_required_artifacts)
-    ? approvalProgress.missing_required_artifacts
-    : [];
-  const { missingArtifactReasonMap, extraArtifactReasons } = useMemo(() => {
-    const reasonMap = new Map<string, string>();
-    const extras: string[] = [];
-    const raw = (approvalProgress as { missing_required_artifact_reasons?: unknown })
-      .missing_required_artifact_reasons;
-    if (Array.isArray(raw)) {
-      for (const entry of raw) {
-        if (typeof entry === "string" && entry.trim()) {
-          extras.push(entry.trim());
-        } else if (entry && typeof entry === "object") {
-          const rec = entry as Record<string, unknown>;
-          const key = String(rec.artifact ?? rec.code ?? "").trim().toLowerCase();
-          const reason = String(rec.reason ?? rec.message ?? "").trim();
-          if (key && reason) reasonMap.set(key, reason);
-          else if (reason) extras.push(reason);
-        }
-      }
-    } else if (raw && typeof raw === "object") {
-      for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-        const key = k.trim().toLowerCase();
-        const reason = typeof v === "string" ? v.trim() : "";
-        if (key && reason) reasonMap.set(key, reason);
-      }
-    }
-    return { missingArtifactReasonMap: reasonMap, extraArtifactReasons: extras };
-  }, [approvalProgress]);
-  const hasMissingArtifacts =
-    missingArtifacts.length > 0 ||
-    missingArtifactReasonMap.size > 0 ||
-    extraArtifactReasons.length > 0;
+  const missingArtifacts = (approvalProgress.missing_required_artifacts ?? []).map((item) => item.trim().toLowerCase());
+  const hasMissingArtifacts = missingArtifacts.length > 0;
   const fitGateFailures: Array<Record<string, unknown>> = Array.isArray(detail?.fit_gate_failures)
     ? (detail.fit_gate_failures as Array<Record<string, unknown>>)
     : Array.isArray(approvalProgress.fit_gate_failures)
@@ -2291,46 +2247,26 @@ export function EcoDetailDrawer({
             )}
           </div>
 
-          {showSubmitMissingConfirm &&
-            hasMissingArtifacts &&
-            (statusLower === "draft" || statusLower === "changes_requested") && (
-              <div className="blocker-banner blocker-banner--warning" data-testid="eco-submit-missing-artifacts-confirm">
-                <div>
-                  <div className="blocker-banner-title">
-                    Submit without the {missingArtifacts.map(formatArtifactLabel).join(" and ") || "missing files"}?
-                  </div>
-                  <div className="blocker-banner-detail">Reviewers can start; approval waits until they're attached.</div>
-                </div>
-                <div className="blocker-banner-actions">
-                  {canUploadArtifact && (
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      data-testid="eco-submit-upload-first-btn"
-                      onClick={() =>
-                        openInlineArtifactUpload(missingArtifacts.some((a) => a.toLowerCase().includes("drawing")) ? "drawing" : "cad")
-                      }
-                    >
-                      <Upload size={12} />
-                      <span>Upload first</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn"
-                    disabled={busyAction !== null}
-                    data-testid="eco-submit-confirm-anyway-btn"
-                    onClick={() => void handleSubmitForReview(true)}
-                  >
-                    <Send size={12} />
-                    <span>{busyAction === "submit" ? "Submitting…" : "Submit anyway"}</span>
-                  </button>
-                  <button type="button" className="btn" onClick={() => setShowSubmitMissingConfirm(false)}>
-                    Cancel
-                  </button>
-                </div>
-              </div>
-            )}
+          {(hasMissingArtifacts || fitGateFailures.length > 0) && ["draft", "changes_requested", "in_review"].includes(statusLower) && (
+            <EcoRequirements
+              key={eco.eco_id}
+              eco={eco}
+              missing={missingArtifacts}
+              reasons={approvalProgress.missing_required_artifact_reasons}
+              fitFailures={fitGateFailures}
+              files={tenantFilesQuery.data?.files ?? []}
+              confirming={showSubmitMissingConfirm && canEditDraft}
+              busy={busyAction !== null}
+              onCancel={() => setShowSubmitMissingConfirm(false)}
+              onSubmit={() => void handleSubmitForReview(true)}
+              onClose={onClose}
+              onEdit={canEditDraft ? (focus) => {
+                if (!editingDraft) openEditDraft();
+                window.requestAnimationFrame(() => (focus === "bom" ? bomButton : routingButton).current?.focus());
+              } : undefined}
+              onUpload={canUploadArtifact ? openInlineArtifactUpload : undefined}
+            />
+          )}
 
           {selfApproval && (
             <div
@@ -2798,6 +2734,7 @@ export function EcoDetailDrawer({
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                     <strong style={{ fontSize: "var(--text-xs)" }}>BOM Redlines ({editBomChanges.length})</strong>
                     <button
+                      ref={bomButton}
                       type="button"
                       className="btn"
                       style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
@@ -2906,6 +2843,7 @@ export function EcoDetailDrawer({
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                     <strong style={{ fontSize: "var(--text-xs)" }}>Routing Changes ({editRoutingChanges.length})</strong>
                     <button
+                      ref={routingButton}
                       type="button"
                       className="btn"
                       style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
@@ -3066,48 +3004,6 @@ export function EcoDetailDrawer({
                   ))}
                 </datalist>
               </div>
-            </div>
-          )}
-
-          {(hasMissingArtifacts || fitGateFailures.length > 0) && statusLower !== "approved" && statusLower !== "implemented" && (
-            <div className="blocker-banner blocker-banner--warning" data-testid="eco-approval-needs">
-              <div>
-                <div className="blocker-banner-title">Approval also needs</div>
-                <ul className="eco-needs" data-testid="eco-missing-artifacts">
-                  {missingArtifacts.map((art) => (
-                    <li key={art}>{missingArtifactReasonMap.get(art.trim().toLowerCase()) ?? `The ${formatArtifactLabel(art)}`}</li>
-                  ))}
-                  {Array.from(missingArtifactReasonMap.entries())
-                    .filter(([k]) => !missingArtifacts.some((art) => art.trim().toLowerCase() === k))
-                    .map(([k, reason]) => (
-                      <li key={`reason-${k}`}>{reason}</li>
-                    ))}
-                  {extraArtifactReasons.map((reason, idx) => (
-                    <li key={`extra-${idx}`}>{reason}</li>
-                  ))}
-                  {fitGateFailures.map((f, idx) => (
-                    <li key={String(f.rule_id ?? idx)} data-testid="eco-fit-rule-failures">
-                      Fit rule <strong>{String(f.rule_name ?? f.rule_id ?? "")}</strong> to hold
-                      {f.reason ? `: ${String(f.reason)}` : ""}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-              {canUploadArtifact && hasMissingArtifacts && (
-                <div className="blocker-banner-actions">
-                  <button
-                    type="button"
-                    className="btn"
-                    data-testid="eco-banner-upload-artifact-btn"
-                    onClick={() =>
-                      openInlineArtifactUpload(missingArtifacts.some((a) => a.toLowerCase().includes("drawing")) ? "drawing" : "cad")
-                    }
-                  >
-                    <Upload size={12} />
-                    <span>Upload file</span>
-                  </button>
-                </div>
-              )}
             </div>
           )}
 

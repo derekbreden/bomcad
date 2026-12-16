@@ -2362,6 +2362,15 @@ export const bomcadApi = {
       `/tenants/${encodeURIComponent(tenant)}/ecm/ecos/${encodeURIComponent(ecoId)}/detail`,
       { query: company ? { company } : undefined },
     ),
+  linkEcoQualityRecord: (
+    tenant: string,
+    ecoId: string,
+    body: { company: string } & ({ ncr_id: string } | { capa_id: string }),
+  ) =>
+    apiRequest<{ eco_id: string; record_id: string }>(
+      `/tenants/${encodeURIComponent(tenant)}/ecm/ecos/${encodeURIComponent(ecoId)}/link-quality`,
+      { method: "POST", body },
+    ),
   patchEco: (tenant: string, ecoId: string, body: PatchEcoRequest) =>
     apiRequest<{ eco: EcoRecordDto }>(
       `/tenants/${encodeURIComponent(tenant)}/ecm/ecos/${encodeURIComponent(ecoId)}`,
@@ -2795,7 +2804,7 @@ export const bomcadApi = {
     ),
 
   patchQualityCapa8d: (tenant: string, capaId: string, payload: Record<string, unknown>) =>
-    apiRequest<QualityCapaDto>(
+    apiRequest<{ capa: QualityCapaDto }>(
       `/tenants/${encodeURIComponent(tenant)}/quality/capas/${encodeURIComponent(capaId)}/8d`,
       { method: "PATCH", body: payload },
     ),

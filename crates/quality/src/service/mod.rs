@@ -3,6 +3,7 @@
 
 pub mod capa;
 pub mod certification;
+mod eco_link;
 pub mod gauges;
 pub mod ncr;
 pub mod plans_inspections;
@@ -37,6 +38,7 @@ pub use capa::{
     UpdateCapa8dBody, VerifyCloseCapaBody, complete_capa_action, list_capas, open_capa,
     spawn_eco_from_capa, update_capa_8d, verify_close_capa,
 };
+pub use eco_link::{LinkQualityRecord, link_quality_record};
 pub use gauges::{
     CreateGaugeBody, QualityCompanyQuery, UpdateGaugeBody, create_gauge, list_gauges, update_gauge,
 };

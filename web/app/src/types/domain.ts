@@ -1966,6 +1966,7 @@ export interface QualityCapaDto {
 }
 
 export interface CreateQualityCapaRequest {
+  linked_eco_id?: string;
   company?: string;
   plant?: string;
   capa_id?: string;
@@ -3739,7 +3740,7 @@ export interface EcoApprovalProgressDto {
   incomplete_required_checklist_items?: string[];
   incomplete_required_checklist_count: number;
   missing_required_artifacts?: string[];
-  missing_required_artifact_reasons?: Record<string, string> | string[];
+  missing_required_artifact_reasons?: { artifact: string; reason: string }[];
   fit_gate_failures?: unknown[];
 }
 

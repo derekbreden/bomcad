@@ -1218,6 +1218,20 @@ pub(crate) fn spawn_eco_from_quality(
             format!("ECO-{}-{seq:04}", Utc::now().format("%Y"))
         }
     };
+    if db.get_eco(&eco_id)?.is_some() {
+        return Err(QualityError::Conflict(format!("Change order {eco_id} already exists.")));
+    }
+    if let Some(id) = source_ncr_id.as_ref()
+        && let Some(other) = load_ncr_meta(db, company)?.remove(id).and_then(|m| m.linked_eco_id)
+    {
+        return Err(QualityError::Conflict(format!("{id} is already linked to {other}.")));
+    }
+    if let Some(id) = source_capa_id.as_ref()
+        && let Some(other) = load_capa_meta(db, company)?.remove(id).and_then(|m| m.linked_eco_id)
+        && !other.is_empty()
+    {
+        return Err(QualityError::Conflict(format!("{id} is already linked to {other}.")));
+    }
     let title = req
         .title
         .as_deref()

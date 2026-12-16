@@ -11,7 +11,6 @@ import {
   Ruler,
   ShieldAlert,
   ShieldCheck,
-  Trash2,
   Upload,
   Wrench,
 } from "lucide-react";
@@ -21,7 +20,12 @@ import { LinkedIssues } from "../issues/LinkedIssues";
 import { OpenEscalationsChip } from "../../components/OpenEscalationsChip";
 import { RecordLink, useOpenRecord } from "../../components/RecordLink";
 import { RowActionMenu, type RowActionItem } from "../../components/RowActionMenu";
-import { blankAction, CapaActions, plannedActions, type ActionDraft } from "./CapaActions";
+import { NewCapaDrawer } from "./NewCapaDrawer";
+import { NewNcrDrawer } from "./NewNcrDrawer";
+import { InspectionPlanDrawer } from "./InspectionPlanDrawer";
+import {
+  CapaChangeField, readRecordPlant, refreshQualityLinks, reportsFor, useQualityPlants, useQualityReports, useQualityOrders,
+} from "./qualityRecords";
 import { InspectionDrawer } from "./InspectionDrawer";
 import { invalidateWorkOrders } from "../../api/invalidateWorkOrders";
 import { BomcadApiError, bomcadApi, formatApiError } from "../../api/client";
@@ -48,17 +52,13 @@ import { useShowSapCodes } from "../../lib/preferences";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
   CreateQualityInspectionRequest,
-  CreateQualityNcrRequest,
   ItemRecord,
   MrbDispositionKind,
-  PlantRecord,
   QualityCapaDto,
-  QualityCharacteristicDto,
   QualityGaugeDto,
   QualityNcrDto,
   QualityPlanDto,
   TenantFileMeta,
-  WorkOrderRecord,
 } from "../../types/domain";
 
 type QualitySubtab = "ncrs" | "capas" | "certs" | "plans_gauges";
@@ -83,12 +83,6 @@ function mapQualityTabHint(raw: string | null): QualitySubtab | null {
 }
 
 const QUALITY_ESCALATION_DEPARTMENTS = ["quality", "engineering"];
-
-function readRecordPlant(rec: { plant?: unknown; plant_id?: unknown } | null | undefined): string {
-  if (!rec) return "";
-  const raw = rec.plant ?? rec.plant_id;
-  return typeof raw === "string" ? raw.trim() : "";
-}
 
 interface Capa8dDraft {
   d1_team: string;
@@ -343,7 +337,6 @@ export function QualityCertsView() {
   const [lastCocError, setLastCocError] = useState<string | null>(null);
 
   // Local map of spawned ECOs per NCR so UI displays badge immediately even before refetch
-  const [ncrSpawnedEcos, setNcrSpawnedEcos] = useState<Record<string, string>>({});
   const [busyNcrId, setBusyNcrId] = useState<string | null>(null);
   const [busyCapaId, setBusyCapaId] = useState<string | null>(null);
   const [downloadingNcrPdfId, setDownloadingNcrPdfId] = useState<string | null>(null);
@@ -397,20 +390,7 @@ export function QualityCertsView() {
   const [mrbVendorRma, setMrbVendorRma] = useState("");
   const [submittingMrb, setSubmittingMrb] = useState(false);
 
-  // Drawer 6: Create CAPA (`POST /quality/capas`)
-  const [capaDrawerOpen, setCapaDrawerOpen] = useState(false);
-  const [capaNcrId, setCapaNcrId] = useState("");
-  const [capaPlant, setCapaPlant] = useState("");
-  const [capaRootCause, setCapaRootCause] = useState("");
-  const [capaContainment, setCapaContainment] = useState("");
-  const [capaOwner, setCapaOwner] = useState("");
-  const [capaDueDate, setCapaDueDate] = useState("");
-  const [capaActions, setCapaActions] = useState<ActionDraft[]>([]);
-  const [capaPreventiveActions, setCapaPreventiveActions] = useState<ActionDraft[]>([]);
-  const correctivePlan = { kind: "corrective", owner: capaOwner, target: capaDueDate, rows: capaActions } as const;
-  const preventivePlan = { kind: "preventive", owner: capaOwner, target: capaDueDate, rows: capaPreventiveActions } as const;
-  const [submittingCapa, setSubmittingCapa] = useState(false);
-
+  const [newCapaFor, setNewCapaFor] = useState<string | null>(null);
   // Drawer 7: Verify & Close CAPA (`POST /quality/capas/{id}/verify-close`) — verified effective starts unchecked.
   const [verifyCapaTarget, setVerifyCapaTarget] = useState<QualityCapaDto | null>(null);
   const [verifyMethod, setVerifyMethod] = useState("First-article dimensional audit on next production lot");
@@ -439,32 +419,10 @@ export function QualityCertsView() {
   const [gaugeError, setGaugeError] = useState("");
   const [submittingGauge, setSubmittingGauge] = useState(false);
 
-  // Drawer 2: Create Inspection Plan (`POST /quality/plans`)
-  const [planDrawerOpen, setPlanDrawerOpen] = useState(false);
-  const [planIdInput, setPlanIdInput] = useState("");
-  const [planPartId, setPlanPartId] = useState("");
-  const [planRevision, setPlanRevision] = useState("A");
-  const [planStage, setPlanStage] = useState("final");
-  const [planImportDrawingFileId, setPlanImportDrawingFileId] = useState("");
-  const [planChars, setPlanChars] = useState<QualityCharacteristicDto[]>([]);
-  const [submittingPlan, setSubmittingPlan] = useState(false);
-  const [planError, setPlanError] = useState("");
+  const [planDrawerOpen, setPlanDrawerOpen] = useState<{ part: string; revision: string } | null>(null);
   const [inspection, setInspection] = useState<{ woId: string; planId?: string } | null>(null);
 
-  // Drawer 4: Open NCR (`POST /quality/ncrs` — with quarantine quantity, lot, serial, unit cost & defect codes)
   const [ncrDrawerOpen, setNcrDrawerOpen] = useState(false);
-  const [ncrWoId, setNcrWoId] = useState("");
-  const [ncrPartId, setNcrPartId] = useState("");
-  const [ncrPlant, setNcrPlant] = useState("");
-  const [ncrSeverity, setNcrSeverity] = useState<"minor" | "major" | "critical">("major");
-  const [ncrAffectedQty, setNcrAffectedQty] = useState("1");
-  const [ncrLotId, setNcrLotId] = useState("");
-  const [ncrSerialNo, setNcrSerialNo] = useState("");
-  const [ncrUnitCost, setNcrUnitCost] = useState("");
-  const [ncrDefectCodes, setNcrDefectCodes] = useState("");
-  const [ncrDescription, setNcrDescription] = useState("");
-  const [submittingNcr, setSubmittingNcr] = useState(false);
-
   // Live Queries
   const gaugesQuery = useQuery({
     queryKey: ["quality-gauges", activeTenant, activeCompany],
@@ -487,19 +445,7 @@ export function QualityCertsView() {
     retry: false,
   });
 
-  const ncrsQuery = useQuery({
-    queryKey: ["quality-ncrs", activeTenant, activeCompany],
-    queryFn: () => bomcadApi.listQualityNcrs(activeTenant, { company: activeCompany }),
-    enabled: liveAuthenticated,
-    retry: false,
-  });
-
-  const capasQuery = useQuery({
-    queryKey: ["quality-capas", activeTenant, activeCompany],
-    queryFn: () => bomcadApi.listQualityCapas(activeTenant, { company: activeCompany }),
-    enabled: liveAuthenticated,
-    retry: false,
-  });
+  const { ncrsQuery, capasQuery } = useQualityReports();
 
   const filesQuery = useQuery({
     queryKey: ["tenant-files", activeTenant],
@@ -508,23 +454,8 @@ export function QualityCertsView() {
     retry: false,
   });
 
-  const workOrdersQuery = useQuery({
-    queryKey: ["master-work-orders", activeTenant, activeCompany],
-    queryFn: () =>
-      bomcadApi.listMaster<WorkOrderRecord>(activeTenant, "work-orders", {
-        company: activeCompany,
-      }),
-    enabled: liveAuthenticated,
-    retry: false,
-  });
-
-  const plantsQuery = useQuery({
-    queryKey: ["master", activeTenant, "plants"],
-    queryFn: () =>
-      bomcadApi.listMaster<PlantRecord>(activeTenant, "plants", { include_archived: false }),
-    enabled: liveAuthenticated,
-    retry: false,
-  });
+  const liveWorkOrders = useQualityOrders();
+  const tenantPlants = useQualityPlants();
 
   useQueryErrorToast("gauges", gaugesQuery.error, liveAuthenticated);
   useQueryErrorToast("inspections", inspectionsQuery.error, liveAuthenticated);
@@ -539,20 +470,6 @@ export function QualityCertsView() {
   }, [plansQuery.data, certificates]);
   const liveNcrs: QualityNcrDto[] = ncrsQuery.data?.ncrs ?? [];
   const liveCapas: QualityCapaDto[] = capasQuery.data?.capas ?? [];
-
-  const tenantPlants = useMemo(() => {
-    const byId = new Map<string, { id: string; name: string }>();
-    for (const entry of plantsQuery.data?.items ?? []) {
-      if (entry.archived) continue;
-      const rec = entry.data as Partial<PlantRecord> & { id?: string };
-      const id = String(rec?.plant_id ?? rec?.id ?? entry.id ?? "").trim();
-      if (!id || byId.has(id)) continue;
-      byId.set(id, { id, name: String(rec?.name ?? "").trim() });
-    }
-    return Array.from(byId.values()).sort((a, b) => a.id.localeCompare(b.id));
-  }, [plantsQuery.data]);
-
-  const primaryPlantId = tenantPlants[0]?.id ?? "";
 
   const plantNameById = useMemo(() => {
     const map = new Map<string, string>();
@@ -699,17 +616,12 @@ export function QualityCertsView() {
     const matchedId = matched.capa_id || matched.id || pendingFocusCapaId;
     setFocusedCapaId(matchedId);
     setPendingFocusCapaId(null);
-    const statusLower = String(matched.status ?? "open").toLowerCase();
-    const isClosed = statusLower.includes("closed") || statusLower.includes("verified");
-    if (!isClosed && canManageQuality) {
-      setCapa8dTarget(matched);
-      setCapa8dDraft(readCapa8d(matched));
-    }
     const rowEl = capaCardRefs.current.get(matchedId);
+    rowEl?.focus({ preventScroll: true });
     if (rowEl && typeof rowEl.scrollIntoView === "function") {
       rowEl.scrollIntoView({ block: "nearest" });
     }
-  }, [canManageQuality, liveCapas, pendingFocusCapaId]);
+  }, [liveCapas, pendingFocusCapaId]);
   const needsMemberLookup = useMemo(() => {
     if (!liveAuthenticated) return false;
     const isUnresolvedUuid = (name?: string | null, rawId?: string | null) => {
@@ -754,30 +666,6 @@ export function QualityCertsView() {
     return map;
   }, [membersQuery.data]);
   const liveTenantFiles: TenantFileMeta[] = filesQuery.data?.files ?? [];
-  const pdfDrawingFiles = useMemo<TenantFileMeta[]>(
-    () =>
-      liveTenantFiles.filter((f) => {
-        const isPdf =
-          f.filename.toLowerCase().endsWith(".pdf") ||
-          (f.mime_type || "").toLowerCase().includes("pdf");
-        if (!isPdf) return false;
-        const kind = (f.linked_entity_kind ?? "").toLowerCase();
-        return kind === "item" || kind === "part";
-      }),
-    [liveTenantFiles],
-  );
-  const selectedDrawingBalloonsQuery = useQuery({
-    queryKey: ["drawing-balloons", activeTenant, planImportDrawingFileId],
-    queryFn: () =>
-      bomcadApi.listDrawingBalloons(activeTenant, planImportDrawingFileId, activeCompany),
-    enabled: planDrawerOpen && liveAuthenticated && Boolean(planImportDrawingFileId),
-    retry: false,
-  });
-  const liveWorkOrders: WorkOrderRecord[] = useMemo(
-    () => (workOrdersQuery.data?.items ?? []).map((item) => item.data),
-    [workOrdersQuery.data],
-  );
-
   const qualityItemsQuery = useQuery({
     queryKey: ["master", activeTenant, "items"],
     queryFn: () => bomcadApi.listMaster<ItemRecord>(activeTenant, "items", { include_archived: false }),
@@ -989,58 +877,6 @@ export function QualityCertsView() {
     }
   };
 
-  const handleCreatePlan = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!planIdInput.trim() || !planPartId.trim() || (planChars.length === 0 && !planImportDrawingFileId)) {
-      setPlanError("Enter a plan ID and part ID, then choose a drawing or add a feature.");
-      return;
-    }
-    if (!isLiveServerConnected) {
-      pushToast({ tone: "info", title: `Preview inspection plan ${planIdInput} staged` });
-      setPlanDrawerOpen(false);
-      return;
-    }
-    setPlanError("");
-    setSubmittingPlan(true);
-    try {
-      const res = await bomcadApi.createQualityPlan(activeTenant, {
-        company: activeCompany,
-        plan_id: planIdInput.trim(),
-        part_id: planPartId.trim(),
-        revision: planRevision.trim() || "A",
-        stage: planStage,
-        import_from_drawing_file_id: planImportDrawingFileId || undefined,
-        characteristics: planChars
-          .filter((c) => c.id.trim() && c.label.trim())
-          .map((c) => ({
-            id: c.id.trim(),
-            label: c.label.trim(),
-            nominal_mm: String(c.nominal_mm),
-            tol_plus_mm: String(c.tol_plus_mm),
-            tol_minus_mm: String(c.tol_minus_mm),
-          })),
-      });
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["quality-plans", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["quality-inspections", activeTenant] }),
-      ]);
-      const totalChars = res.plan?.characteristics?.length ?? planChars.length;
-      pushToast({
-        tone: "ok",
-        title: `Created inspection plan ${planIdInput.trim()}`,
-        detail: `${totalChars} ballooned characteristic(s) on ${planPartId.trim()} Rev ${planRevision}${
-          planImportDrawingFileId ? " (imported from drawing balloons)" : ""
-        }.`,
-      });
-      setPlanImportDrawingFileId("");
-      setPlanDrawerOpen(false);
-    } catch (err) {
-      setPlanError(formatApiError(err).message);
-    } finally {
-      setSubmittingPlan(false);
-    }
-  };
-
   const handleRecordInspection = async (request: CreateQualityInspectionRequest) => {
     const { inspection } = await bomcadApi.createQualityInspection(activeTenant, request);
     await Promise.all([
@@ -1057,91 +893,6 @@ export function QualityCertsView() {
       title: `Inspection recorded for ${request.work_order_id}`,
       detail: inspection.passed ? undefined : "The inspection failed. Review the readings before release.",
     });
-  };
-
-  const handleCreateNcr = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!ncrPartId.trim() || !ncrDescription.trim()) {
-      pushToast({ tone: "error", title: "Part ID and non-conformance description are required" });
-      return;
-    }
-    const qtyNum = parseDecimal(ncrAffectedQty);
-    if (qtyNum <= 0) {
-      pushToast({ tone: "error", title: "Affected quantity must be greater than zero" });
-      return;
-    }
-    if (!isLiveServerConnected) {
-      pushToast({ tone: "info", title: `Preview NCR logged for ${ncrPartId}` });
-      setNcrDrawerOpen(false);
-      return;
-    }
-    const parsedDefectCodes = ncrDefectCodes
-      .split(",")
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0);
-    const cleanedUnitCost = ncrUnitCost.trim().replace(/[$,\s]/g, "");
-    const resolvedNcrPlant = ncrPlant.trim() || primaryPlantId;
-    const payload: CreateQualityNcrRequest = {
-      company: activeCompany,
-      opened_at: todayIsoDate(),
-      ...(resolvedNcrPlant ? { plant: resolvedNcrPlant } : {}),
-      work_order_id: ncrWoId.trim() || undefined,
-      part_id: ncrPartId.trim(),
-      severity: ncrSeverity,
-      description: ncrDescription.trim(),
-      affected_qty: String(qtyNum),
-      ...(ncrLotId.trim() ? { lot_id: ncrLotId.trim() } : {}),
-      ...(ncrSerialNo.trim() ? { serial_no: ncrSerialNo.trim() } : {}),
-      ...(cleanedUnitCost && !Number.isNaN(Number(cleanedUnitCost))
-        ? { unit_cost: cleanedUnitCost }
-        : {}),
-      ...(parsedDefectCodes.length > 0 ? { defect_codes: parsedDefectCodes } : {}),
-    };
-    setSubmittingNcr(true);
-    try {
-      const res = (await bomcadApi.createQualityNcr(activeTenant, payload)) as {
-        ncr: QualityNcrDto;
-        quarantine_warning?: string | null;
-        quarantined_in_stock_ledger?: boolean;
-        work_order_quality_hold_placed?: boolean;
-      };
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["quality-ncrs", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] }),
-        invalidateWorkOrders(queryClient, activeTenant),
-      ]);
-      const ncrData = res.ncr as Record<string, unknown> | undefined;
-      const quarantined = Boolean(
-        res.quarantined_in_stock_ledger ?? ncrData?.quarantined_in_stock_ledger,
-      );
-      const woHeld = Boolean(
-        res.work_order_quality_hold_placed ?? ncrData?.work_order_quality_hold_placed,
-      );
-      const quarantineWarning =
-        (typeof res.quarantine_warning === "string" && res.quarantine_warning.trim()) ||
-        (typeof ncrData?.quarantine_warning === "string" && ncrData.quarantine_warning.trim()) ||
-        "";
-      const detailParts = [
-        `${formatEnumLabel(ncrSeverity)} non-conformance on ${ncrPartId.trim()} (qty ${qtyNum})`,
-        quarantined
-          ? showSapCodes
-            ? "SAP 322 quarantine posted (GL 1340)"
-            : "Affected stock quarantined"
-          : "",
-        woHeld ? `WO ${ncrWoId.trim()} placed on Quality hold` : "",
-        quarantineWarning,
-      ].filter(Boolean);
-      pushToast({
-        tone: quarantineWarning ? "warn" : "ok",
-        title: `Logged NCR ${res.ncr?.ncr_id ?? ""}`,
-        detail: detailParts.join(" · "),
-      });
-      setNcrDrawerOpen(false);
-    } catch (err) {
-      reportApiError("Create NCR", err);
-    } finally {
-      setSubmittingNcr(false);
-    }
   };
 
   const handleDownloadNcrReportPdf = async (ncr: QualityNcrDto) => {
@@ -1201,7 +952,8 @@ export function QualityCertsView() {
       capa8dDraft.d7_preventive_measures,
       capa8dDraft.d8_team_recognition,
     ].some((v) => v.trim().length > 0);
-    if (!hasAnyField) {
+    const newChange = capa8dTarget.linked_eco_id ? undefined : capa8dDraft.linked_eco_id || undefined;
+    if (!hasAnyField && !newChange) {
       pushToast({ tone: "warn", title: "Enter at least one 8D discipline (D1–D8) before saving" });
       return;
     }
@@ -1209,7 +961,7 @@ export function QualityCertsView() {
     try {
       await bomcadApi.patchQualityCapa8d(activeTenant, capaId, {
         company: activeCompany,
-        ...(capa8dDraft.linked_eco_id.trim() ? { eco_id: capa8dDraft.linked_eco_id.trim() } : {}),
+        linked_eco_id: newChange,
         ...(capa8dDraft.d1_team.trim() ? { d1_team: capa8dDraft.d1_team.trim() } : {}),
         ...(capa8dDraft.d2_problem_statement.trim()
           ? { d2_problem_statement: capa8dDraft.d2_problem_statement.trim() }
@@ -1233,14 +985,11 @@ export function QualityCertsView() {
           ? { d8_team_recognition: capa8dDraft.d8_team_recognition.trim() }
           : {}),
       });
-      await queryClient.invalidateQueries({ queryKey: ["quality-capas", activeTenant] });
+      await refreshQualityLinks(queryClient, activeTenant);
       setCapa8dTarget(null);
       pushToast({
         tone: "ok",
-        title: `Saved 8D Disciplines on ${capaId}`,
-        detail: capa8dDraft.linked_eco_id.trim()
-          ? `Linked ECO ${capa8dDraft.linked_eco_id.trim()} recorded.`
-          : "Ready for 8D PDF export and effectiveness verification.",
+        title: `Saved 8D report for ${capaId}`,
       });
     } catch (err) {
       reportApiError(`Save 8D disciplines on ${capaId}`, err);
@@ -1324,8 +1073,29 @@ export function QualityCertsView() {
     }
   };
 
+  const linkChange = async (ecoId: string, record: { ncr_id: string } | { capa_id: string }) => {
+    const isNcr = "ncr_id" in record;
+    const id = isNcr ? record.ncr_id : record.capa_id;
+    const setBusy = isNcr ? setBusyNcrId : setBusyCapaId;
+    setBusy(id);
+    try {
+      await bomcadApi.linkEcoQualityRecord(activeTenant, ecoId, { company: activeCompany, ...record });
+      await refreshQualityLinks(queryClient, activeTenant);
+      pushToast({ tone: "ok", title: `Linked ${id} to ${ecoId}` });
+    } catch (err) {
+      reportApiError(`Link ${id} to ${ecoId}`, err);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const changeForReport = (ncr: QualityNcrDto) =>
+    liveCapas.find((capa) => capa.capa_id === ncr.capa_id)?.linked_eco_id;
+
   const handleSpawnEcoFromNcr = async (ncr: QualityNcrDto) => {
     const ncrId = ncr.ncr_id || ncr.id || "";
+    const related = changeForReport(ncr);
+    if (related) return linkChange(related, { ncr_id: ncrId });
     setBusyNcrId(ncrId);
     try {
       const res = await bomcadApi.spawnEcoFromNcr(activeTenant, ncrId, {
@@ -1333,11 +1103,7 @@ export function QualityCertsView() {
         part_id: ncr.part_id,
         title: `Review ${ncr.part_id} for ${ncrId}`,
       });
-      setNcrSpawnedEcos((prev) => ({ ...prev, [ncrId]: res.linked_eco_id }));
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["quality-ncrs", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["ecm-ecos", activeTenant] }),
-      ]);
+      await refreshQualityLinks(queryClient, activeTenant);
       pushToast({
         tone: "ok",
         title: `Started ${res.linked_eco_id}`,
@@ -1347,56 +1113,6 @@ export function QualityCertsView() {
       reportApiError(`Starting a change for ${ncrId}`, err);
     } finally {
       setBusyNcrId(null);
-    }
-  };
-
-  const handleCreateCapa = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!capaRootCause.trim()) {
-      pushToast({ tone: "warn", title: "Root cause analysis is required to open a CAPA" });
-      return;
-    }
-    const validCorrective = plannedActions(correctivePlan);
-    const validPreventive = plannedActions(preventivePlan);
-    const actions = [...validCorrective, ...validPreventive];
-    if (!actions.length) {
-      pushToast({ tone: "warn", title: "Enter a corrective or preventive action" });
-      return;
-    }
-    if (new Set(actions.map((action) => action.action_id)).size !== actions.length || actions.some((a) => !a.action_id)) {
-      pushToast({ tone: "warn", title: "Give each action a different ID" });
-      return;
-    }
-    setSubmittingCapa(true);
-    try {
-      const resolvedCapaPlant = capaPlant.trim() || primaryPlantId;
-      const res = await bomcadApi.createQualityCapa(activeTenant, {
-        company: activeCompany,
-        opened_at: todayIsoDate(),
-        ...(resolvedCapaPlant ? { plant: resolvedCapaPlant } : {}),
-        ncr_id: capaNcrId || undefined,
-        ncr_ids: capaNcrId ? [capaNcrId] : undefined,
-        root_cause: capaRootCause.trim(),
-        containment_action: capaContainment.trim() || undefined,
-        corrective_actions: validCorrective,
-        preventive_actions: validPreventive,
-        owner: capaOwner.trim() || undefined,
-        due_date: capaDueDate || undefined,
-      });
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["quality-capas", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["quality-ncrs", activeTenant] }),
-      ]);
-      setCapaDrawerOpen(false);
-      pushToast({
-        tone: "ok",
-        title: `Opened CAPA ${res.capa.capa_id}`,
-        detail: `Assigned to ${capaOwner || "Quality"} · ${validCorrective.length} corrective, ${validPreventive.length} preventive action(s).`,
-      });
-    } catch (err) {
-      reportApiError("Create CAPA", err);
-    } finally {
-      setSubmittingCapa(false);
     }
   };
 
@@ -1495,15 +1211,12 @@ export function QualityCertsView() {
     try {
       const res = await bomcadApi.spawnEcoFromCapa(activeTenant, capaId, {
         company: activeCompany,
-        title: `CAPA ${capaId} Engineering Corrective Action`,
+        title: `Review ${trimmedPart || resolveCapaPartId(capa)} for ${capaId}`,
         ...(trimmedPart ? { part_id: trimmedPart } : {}),
       });
       setSpawnEcoCapaTarget(null);
       setSpawnEcoPartId("");
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["quality-capas", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["ecm-ecos", activeTenant] }),
-      ]);
+      await refreshQualityLinks(queryClient, activeTenant);
       pushToast({
         tone: "ok",
         title: `Started ${res.linked_eco_id}`,
@@ -1867,74 +1580,8 @@ export function QualityCertsView() {
     return map;
   }, [liveWorkOrders]);
 
-  const openNcrDrawer = () => {
-    setNcrWoId("");
-    setNcrPartId("");
-    setNcrPlant(primaryPlantId);
-    setNcrSeverity("major");
-    setNcrDescription("");
-    setNcrAffectedQty("1");
-    setNcrLotId("");
-    setNcrSerialNo("");
-    setNcrUnitCost("");
-    setNcrDefectCodes("");
-    setNcrDrawerOpen(true);
-  };
-
-  const openCapaDrawer = (ncrId = "") => {
-    const linkedNcr = ncrId ? liveNcrs.find((n) => (n.ncr_id || n.id) === ncrId) : undefined;
-    setCapaNcrId(ncrId);
-    setCapaPlant(readRecordPlant(linkedNcr) || primaryPlantId);
-    setCapaOwner(authUser?.display_name || "");
-    setCapaDueDate(todayIsoDate(14));
-    setCapaActions([blankAction("corrective")]);
-    setCapaPreventiveActions([blankAction("preventive")]);
-    setCapaRootCause("");
-    setCapaContainment("");
-    setCapaDrawerOpen(true);
-  };
-
-  const renderPlantField = (opts: {
-    id: string;
-    testId: string;
-    value: string;
-    onChange: (next: string) => void;
-  }) => {
-    const resolvedValue = opts.value || primaryPlantId;
-    const hasCustom = Boolean(
-      resolvedValue.trim() && !tenantPlants.some((p) => p.id === resolvedValue.trim()),
-    );
-    return (
-      <div className="field">
-        <label htmlFor={opts.id}>Plant</label>
-        {tenantPlants.length > 0 ? (
-          <select
-            id={opts.id}
-            className="select mono"
-            data-testid={opts.testId}
-            value={resolvedValue}
-            onChange={(e) => opts.onChange(e.target.value)}
-          >
-            {hasCustom && <option value={resolvedValue}>{resolvedValue}</option>}
-            {tenantPlants.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name && p.name !== p.id ? `${p.id} — ${p.name}` : p.id}
-              </option>
-            ))}
-          </select>
-        ) : (
-          <input
-            id={opts.id}
-            className="input mono"
-            data-testid={opts.testId}
-            placeholder="Primary plant"
-            value={resolvedValue}
-            onChange={(e) => opts.onChange(e.target.value)}
-          />
-        )}
-      </div>
-    );
-  };
+  const openNcrDrawer = () => setNcrDrawerOpen(true);
+  const openCapaDrawer = (ncrId = "") => setNewCapaFor(ncrId);
 
   return (
     <>
@@ -2016,14 +1663,7 @@ export function QualityCertsView() {
                 data-testid="create-plan-btn"
                 onClick={() => {
                   const selected = liveWorkOrders.find((wo) => wo.id === activeSelectedWoId);
-                  setPlanPartId(selected?.item_id ?? "");
-                  setPlanRevision(selected?.revision ?? "");
-                  setPlanIdInput("");
-                  setPlanStage("final");
-                  setPlanImportDrawingFileId("");
-                  setPlanChars([]);
-                  setPlanError("");
-                  setPlanDrawerOpen(true);
+                  setPlanDrawerOpen({ part: selected?.item_id ?? "", revision: selected?.revision ?? "" });
                 }}
               >
                 <ClipboardCheck size={13} />
@@ -2320,7 +1960,6 @@ export function QualityCertsView() {
                       !ncr.disposition &&
                       String(ncr.status ?? "open").toLowerCase() !== "closed";
                     const linkedEco =
-                      ncrSpawnedEcos[ncrId] ||
                       (typeof ncr.linked_eco_id === "string" ? ncr.linked_eco_id.trim() : "");
                     const isBusy = busyNcrId === ncrId;
                     const isPdfBusy = downloadingNcrPdfId === ncrId;
@@ -2379,14 +2018,14 @@ export function QualityCertsView() {
                         : canManageQuality
                           ? [
                               {
-                                label: isBusy ? "Starting a change…" : "Start an engineering change",
+                                label: changeForReport(ncr) ? `Link to ${changeForReport(ncr)}` : "Start an engineering change",
                                 disabled: isBusy,
                                 testId: `ncr-spawn-eco-btn-${ncrId}`,
                                 onClick: () => void handleSpawnEcoFromNcr(ncr),
                               },
                             ]
                           : []),
-                      ...(canManageQuality
+                      ...(canManageQuality && !ncr.capa_id
                         ? [
                             {
                               label: "Open a corrective action",
@@ -2565,12 +2204,10 @@ export function QualityCertsView() {
                   (txt) => txt.trim() && !preventiveDescSet.has(txt.trim().toLowerCase()),
                 );
                 const linkedEco = capa.linked_eco_id || "";
-                const linkedNcrs =
-                  capa.ncr_ids && capa.ncr_ids.length > 0
-                    ? capa.ncr_ids
-                    : capa.ncr_id
-                      ? [capa.ncr_id]
-                      : [];
+                const linkedNcrs = reportsFor(capa);
+                const relatedChanges = [...new Set(liveNcrs.flatMap((ncr) =>
+                  ncr.linked_eco_id && linkedNcrs.includes(ncr.ncr_id) ? [ncr.linked_eco_id] : [],
+                ))];
                 const completed8d = countCompleted8d(capa);
                 const capaPlantCode = readRecordPlant(capa);
                 const isFocused = Boolean(
@@ -2585,6 +2222,7 @@ export function QualityCertsView() {
                       else capaCardRefs.current.delete(capaId);
                     }}
                     data-testid={`capa-row-${capaId}`}
+                    tabIndex={-1}
                     data-focused={isFocused ? "true" : undefined}
                     style={{
                       border: isFocused
@@ -2626,9 +2264,7 @@ export function QualityCertsView() {
                           {linkedEco && (
                             <span>
                               {" · "}
-                              <button type="button" className="record-link" onClick={() => openRecord("eco", linkedEco)}>
-                                {linkedEco}
-                              </button>
+                              <RecordLink kind="eco" id={linkedEco} />
                             </span>
                           )}
                         </div>
@@ -2666,16 +2302,20 @@ export function QualityCertsView() {
                               : []),
                             ...(linkedEco
                               ? [{ label: `Open ${linkedEco}`, testId: `capa-linked-eco-${capaId}`, onClick: () => openRecord("eco", linkedEco) }]
-                              : canManageQuality && !caps.is_agent
-                                ? [
+                              : !canManageQuality || caps.is_agent || isClosed ? []
+                              : relatedChanges.length
+                                ? relatedChanges.map((id) => ({
+                                    label: `Link to ${id}`, disabled: isBusy,
+                                    onClick: () => void linkChange(id, { capa_id: capaId }),
+                                  }))
+                                : [
                                     {
                                       label: isBusy ? "Starting a change…" : "Start an engineering change",
                                       disabled: isBusy,
                                       testId: `capa-spawn-eco-btn-${capaId}`,
                                       onClick: () => handleSpawnEcoFromCapa(capa),
                                     },
-                                  ]
-                                : []),
+                                  ]),
                             {
                               label: isPdfBusy ? "Preparing PDF…" : "Download 8D PDF",
                               disabled: isPdfBusy,
@@ -3140,366 +2780,22 @@ export function QualityCertsView() {
         </form>
       </DrawerModal>
 
-      {/* Drawer 2: Create Inspection Plan */}
-      <DrawerModal
-        open={planDrawerOpen}
-        onClose={() => setPlanDrawerOpen(false)}
-        title="New inspection plan"
-        width="lg"
-        testId="quality-plan-drawer"
-        footer={
-          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-            <button type="button" className="btn" onClick={() => setPlanDrawerOpen(false)}>
-              Cancel
-            </button>
-            <button
-              type="submit"
-              form="quality-plan-form"
-              className="btn btn-primary"
-              disabled={submittingPlan}
-            >
-              <ClipboardCheck size={13} />
-              <span>{submittingPlan ? "Creating…" : "Create Inspection Plan"}</span>
-            </button>
-          </div>
-        }
-      >
-        <form id="quality-plan-form" onSubmit={(e) => void handleCreatePlan(e)} className="form-grid">
-          {planError && <div role="alert" className="banner banner-error" style={{ gridColumn: "1 / -1" }}>{planError}</div>}
-          <div className="field">
-            <label htmlFor="plan-id">Plan ID</label>
-            <input
-              id="plan-id"
-              className="input mono"
-              required
-              value={planIdInput}
-              onChange={(e) => setPlanIdInput(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="plan-part">Part ID</label>
-            <input
-              id="plan-part"
-              className="input mono"
-              required
-              value={planPartId}
-              onChange={(e) => {
-                setPlanPartId(e.target.value);
-                setPlanImportDrawingFileId("");
-              }}
-              placeholder="e.g. PRT-MNT-401"
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="plan-rev">Revision</label>
-            <input
-              id="plan-rev"
-              className="input mono"
-              required
-              value={planRevision}
-              onChange={(e) => {
-                setPlanRevision(e.target.value);
-                setPlanImportDrawingFileId("");
-              }}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="plan-stage">Inspection Stage</label>
-            <select
-              id="plan-stage"
-              className="input"
-              value={planStage}
-              onChange={(e) => setPlanStage(e.target.value)}
-            >
-              <option value="receiving">Receiving</option>
-              <option value="in_process">In-Process</option>
-              <option value="final">Final / FAI</option>
-            </select>
-          </div>
+      {planDrawerOpen && (
+        <InspectionPlanDrawer
+          files={liveTenantFiles}
+          part={planDrawerOpen.part}
+          revision={planDrawerOpen.revision}
+          onClose={() => setPlanDrawerOpen(null)}
+        />
+      )}
 
-          <div className="field" style={{ gridColumn: "1 / -1" }}>
-            <label htmlFor="plan-import-drawing">Import Balloons from Drawing (optional)</label>
-            <select
-              id="plan-import-drawing"
-              className="input mono"
-              value={planImportDrawingFileId}
-              onChange={(e) => {
-                const fid = e.target.value;
-                setPlanImportDrawingFileId(fid);
-                const fileMeta = pdfDrawingFiles.find((f) => f.file_id === fid);
-                if (fileMeta?.linked_entity_id) setPlanPartId(fileMeta.linked_entity_id);
-                if (fileMeta?.revision) setPlanRevision(fileMeta.revision);
-              }}
-              data-testid="plan-import-drawing-select"
-            >
-              <option value="">None — enter characteristics manually</option>
-              {pdfDrawingFiles.map((f) => (
-                <option key={f.file_id} value={f.file_id}>
-                  {f.doc_number ? `${f.doc_number} · ` : ""}
-                  {f.filename}
-                  {f.revision ? ` (Rev ${f.revision})` : ""}
-                  {f.linked_entity_id ? ` — ${f.linked_entity_id}` : ""}
-                </option>
-              ))}
-            </select>
-            {planImportDrawingFileId && (
-              <div style={{ fontSize: "var(--text-xs)", color: "var(--accent-ink)", marginTop: 4 }}>
-                {selectedDrawingBalloonsQuery.isLoading
-                  ? "Reading the drawing's balloons…"
-                  : selectedDrawingBalloonsQuery.isError
-                    ? "Couldn’t read this drawing."
-                    : countOf(selectedDrawingBalloonsQuery.data?.balloons?.length ?? 0, "drawing balloon")}
-              </div>
-            )}
-          </div>
-
-          <div style={{ gridColumn: "1 / -1", display: "flex", flexDirection: "column", gap: 8 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <strong style={{ fontSize: "var(--text-sm)" }}>Drawing Characteristics (mm)</strong>
-              <button
-                type="button"
-                className="btn"
-                onClick={() =>
-                  setPlanChars((prev) => [
-                    ...prev,
-                    {
-                      id: `B${prev.length + 1}`,
-                      label: "",
-                      nominal_mm: "",
-                      tol_plus_mm: "",
-                      tol_minus_mm: "",
-                    },
-                  ])
-                }
-              >
-                <Plus size={12} />
-                <span>Add Characteristic</span>
-              </button>
-            </div>
-            {planChars.map((ch, idx) => (
-              <div
-                key={`char-${idx}`}
-                style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))", gap: 6, alignItems: "center" }}
-              >
-                <input
-                  className="input mono"
-                  value={ch.id}
-                  onChange={(e) =>
-                    setPlanChars((prev) => prev.map((r, i) => (i === idx ? { ...r, id: e.target.value } : r)))
-                  }
-                  required placeholder="Balloon ID"
-                  aria-label="Balloon ID"
-                />
-                <input
-                  className="input"
-                  value={ch.label}
-                  onChange={(e) =>
-                    setPlanChars((prev) => prev.map((r, i) => (i === idx ? { ...r, label: e.target.value } : r)))
-                  }
-                  required placeholder="Characteristic label"
-                  aria-label="Characteristic label"
-                />
-                <input
-                  className="input mono num"
-                  value={String(ch.nominal_mm)}
-                  onChange={(e) =>
-                    setPlanChars((prev) => prev.map((r, i) => (i === idx ? { ...r, nominal_mm: e.target.value } : r)))
-                  }
-                  required placeholder="Nominal mm"
-                  aria-label="Nominal mm"
-                  title="Nominal (mm)"
-                />
-                <input
-                  className="input mono num"
-                  value={String(ch.tol_plus_mm)}
-                  onChange={(e) =>
-                    setPlanChars((prev) => prev.map((r, i) => (i === idx ? { ...r, tol_plus_mm: e.target.value } : r)))
-                  }
-                  required placeholder="Plus tolerance mm"
-                  aria-label="Plus tolerance mm"
-                  title="+Tol (mm)"
-                />
-                <input
-                  className="input mono num"
-                  value={String(ch.tol_minus_mm)}
-                  onChange={(e) =>
-                    setPlanChars((prev) => prev.map((r, i) => (i === idx ? { ...r, tol_minus_mm: e.target.value } : r)))
-                  }
-                  required placeholder="Minus tolerance mm"
-                  aria-label="Minus tolerance mm"
-                  title="-Tol (mm)"
-                />
-                <button
-                  type="button"
-                  className="btn-icon"
-                  aria-label="Remove characteristic"
-                  onClick={() => setPlanChars((prev) => prev.filter((_, i) => i !== idx))}
-                >
-                  <Trash2 size={13} />
-                </button>
-              </div>
-            ))}
-          </div>
-        </form>
-      </DrawerModal>
-
-      {/* Drawer 4: Log NCR */}
-      <DrawerModal
-        open={ncrDrawerOpen}
-        onClose={() => setNcrDrawerOpen(false)}
-        title="Log non-conformance"
-        subtitle={`Opening date · ${formatShortDate(todayIsoDate(), true)}${showSapCodes ? " · SAP 322 / GL 1340" : ""}`}
-        width="md"
-        testId="quality-ncr-drawer"
-        footer={
-          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-            <button type="button" className="btn" onClick={() => setNcrDrawerOpen(false)}>
-              Cancel
-            </button>
-            <button
-              type="submit"
-              form="quality-ncr-form"
-              className="btn btn-primary"
-              data-testid="ncr-create-submit-btn"
-              disabled={submittingNcr}
-            >
-              <AlertOctagon size={13} />
-              <span>{submittingNcr ? "Saving…" : ncrWoId ? `Quarantine and hold ${ncrWoId}` : "Log NCR and quarantine"}</span>
-            </button>
-          </div>
-        }
-      >
-        <form id="quality-ncr-form" onSubmit={(e) => void handleCreateNcr(e)} className="form-grid">
-          <div className="field" style={{ gridColumn: "1 / -1" }}>
-            <label htmlFor="ncr-wo">Work order to hold</label>
-            <select
-              id="ncr-wo"
-              className="select"
-              data-testid="ncr-wo-input"
-              value={ncrWoId}
-              onChange={(e) => {
-                const order = liveWorkOrders.find((wo) => wo.id === e.target.value);
-                setNcrWoId(order?.id ?? "");
-                if (order) {
-                  setNcrPartId(order.item_id);
-                  setNcrPlant(order.plant_id?.trim() || primaryPlantId);
-                }
-              }}
-            >
-              <option value="">Stock only · no work order</option>
-              {liveWorkOrders.map((wo) => (
-                <option key={wo.id} value={wo.id}>{wo.id} · {wo.item_id}{wo.plant_id ? ` · ${wo.plant_id}` : ""}</option>
-              ))}
-            </select>
-          </div>
-          <div className="field">
-            <label htmlFor="ncr-part">Part ID</label>
-            <input
-              id="ncr-part"
-              list="ncr-parts"
-              className="input mono"
-              data-testid="ncr-part-input"
-              required
-              value={ncrPartId}
-              onChange={(e) => setNcrPartId(e.target.value)}
-            />
-            <datalist id="ncr-parts">
-              {qualityPartOptions.map((id) => <option key={id} value={id} />)}
-            </datalist>
-          </div>
-          {renderPlantField({
-            id: "ncr-plant",
-            testId: "ncr-plant-select",
-            value: ncrPlant,
-            onChange: setNcrPlant,
-          })}
-          <div className="field">
-            <label htmlFor="ncr-severity">Severity</label>
-            <select
-              id="ncr-severity"
-              className="input"
-              data-testid="ncr-severity-select"
-              value={ncrSeverity}
-              onChange={(e) => setNcrSeverity(e.target.value as typeof ncrSeverity)}
-            >
-              <option value="minor">Minor</option>
-              <option value="major">Major</option>
-              <option value="critical">Critical</option>
-            </select>
-          </div>
-          <div className="field">
-            <label htmlFor="ncr-qty">Affected Quantity</label>
-            <input
-              id="ncr-qty"
-              type="number"
-              min={0.0001}
-              step="any"
-              className="input mono num"
-              data-testid="ncr-affected-qty-input"
-              required
-              value={ncrAffectedQty}
-              onChange={(e) => setNcrAffectedQty(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="ncr-lot">Lot / Heat # (optional)</label>
-            <input
-              id="ncr-lot"
-              className="input mono"
-              data-testid="ncr-lot-input"
-              placeholder="e.g. HT-6061-2026A"
-              value={ncrLotId}
-              onChange={(e) => setNcrLotId(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="ncr-serial">Serial # (optional)</label>
-            <input
-              id="ncr-serial"
-              className="input mono"
-              data-testid="ncr-serial-input"
-              placeholder="e.g. SN-0014"
-              value={ncrSerialNo}
-              onChange={(e) => setNcrSerialNo(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="ncr-unit-cost">Unit Cost Override (optional)</label>
-            <input
-              id="ncr-unit-cost"
-              className="input mono num"
-              data-testid="ncr-unit-cost-input"
-              placeholder="Auto from item master"
-              value={ncrUnitCost}
-              onChange={(e) => setNcrUnitCost(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="ncr-defect-codes">Defect Codes (comma-separated)</label>
-            <input
-              id="ncr-defect-codes"
-              className="input mono"
-              data-testid="ncr-defect-codes-input"
-              placeholder="e.g. DIM-OOT, SURF-FINISH"
-              value={ncrDefectCodes}
-              onChange={(e) => setNcrDefectCodes(e.target.value)}
-            />
-          </div>
-          <div className="field" style={{ gridColumn: "1 / -1" }}>
-            <label htmlFor="ncr-desc">Non-Conformance Description</label>
-            <textarea
-              id="ncr-desc"
-              className="input"
-              data-testid="ncr-description-input"
-              rows={3}
-              required
-              value={ncrDescription}
-              onChange={(e) => setNcrDescription(e.target.value)}
-              placeholder="Describe out-of-tolerance feature, surface defect, or material discrepancy…"
-            />
-          </div>
-        </form>
-      </DrawerModal>
+      {ncrDrawerOpen && (
+        <NewNcrDrawer
+          qualityPartOptions={qualityPartOptions}
+          onCreated={() => setNcrDrawerOpen(false)}
+          onClose={() => setNcrDrawerOpen(false)}
+        />
+      )}
 
       {/* Drawer 5: MRB Disposition */}
       <DrawerModal
@@ -3615,115 +2911,9 @@ export function QualityCertsView() {
         </form>
       </DrawerModal>
 
-      {/* Drawer 6: Create CAPA */}
-      <DrawerModal
-        open={capaDrawerOpen}
-        onClose={() => setCapaDrawerOpen(false)}
-        title="Open corrective and preventive action"
-        subtitle={`Opening date · ${formatShortDate(todayIsoDate(), true)}`}
-        width="lg"
-        testId="quality-capa-drawer"
-        footer={
-          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-            <button type="button" className="btn" onClick={() => setCapaDrawerOpen(false)}>
-              Cancel
-            </button>
-            <button
-              type="submit"
-              form="quality-capa-form"
-              className="btn btn-primary"
-              disabled={submittingCapa}
-              data-testid="capa-create-submit-btn"
-            >
-              <ShieldCheck size={13} />
-              <span>{submittingCapa ? "Opening…" : "Open CAPA"}</span>
-            </button>
-          </div>
-        }
-      >
-        <form id="quality-capa-form" onSubmit={(e) => void handleCreateCapa(e)} className="form-grid">
-          <div className="field">
-            <label htmlFor="capa-ncr">Linked NCR (optional)</label>
-            <select
-              id="capa-ncr"
-              className="input mono"
-              value={capaNcrId}
-              onChange={(e) => {
-                const nid = e.target.value;
-                setCapaNcrId(nid);
-                const linked = nid ? liveNcrs.find((n) => (n.ncr_id || n.id || "") === nid) : undefined;
-                const linkedPlant = readRecordPlant(linked);
-                if (linkedPlant) {
-                  setCapaPlant(linkedPlant);
-                } else if (!nid && primaryPlantId) {
-                  setCapaPlant(primaryPlantId);
-                }
-              }}
-            >
-              <option value="">Standalone CAPA</option>
-              {liveNcrs.map((n) => {
-                const nid = n.ncr_id || n.id || "";
-                const nPlant = readRecordPlant(n);
-                return (
-                  <option key={nid} value={nid}>
-                    {nid} ({n.part_id}{nPlant ? ` · ${nPlant}` : ""})
-                  </option>
-                );
-              })}
-            </select>
-          </div>
-          {renderPlantField({
-            id: "capa-plant",
-            testId: "capa-plant-select",
-            value: capaPlant,
-            onChange: setCapaPlant,
-          })}
-          <div className="field">
-            <label htmlFor="capa-owner">CAPA Owner</label>
-            <input
-              id="capa-owner"
-              className="input"
-              value={capaOwner}
-              onChange={(e) => setCapaOwner(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="capa-due">Target Due Date</label>
-            <input
-              id="capa-due"
-              type="date"
-              className="input mono"
-              value={capaDueDate}
-              onChange={(e) => setCapaDueDate(e.target.value)}
-            />
-          </div>
-          <div className="field" style={{ gridColumn: "1 / -1" }}>
-            <label htmlFor="capa-root-cause">Root Cause Analysis</label>
-            <textarea
-              id="capa-root-cause"
-              className="input"
-              rows={2}
-              required
-              value={capaRootCause}
-              onChange={(e) => setCapaRootCause(e.target.value)}
-              placeholder="5-Why / Ishikawa root cause findings…"
-              data-testid="capa-root-cause-input"
-            />
-          </div>
-          <div className="field" style={{ gridColumn: "1 / -1" }}>
-            <label htmlFor="capa-containment">Immediate Containment Action</label>
-            <input
-              id="capa-containment"
-              className="input"
-              value={capaContainment}
-              onChange={(e) => setCapaContainment(e.target.value)}
-              placeholder="Quarantine lot, 100% sort, and hold open work orders"
-            />
-          </div>
-          <CapaActions {...correctivePlan} onChange={setCapaActions} />
-          <CapaActions {...preventivePlan} onChange={setCapaPreventiveActions} />
-        </form>
-      </DrawerModal>
+      {newCapaFor !== null && (
+        <NewCapaDrawer ncrId={newCapaFor} reports={liveNcrs} onClose={() => setNewCapaFor(null)} />
+      )}
 
       {/* Drawer 7: Verify & Close CAPA */}
       <DrawerModal
@@ -3844,7 +3034,7 @@ export function QualityCertsView() {
         open={Boolean(capa8dTarget)}
         onClose={() => setCapa8dTarget(null)}
         title={capa8dTarget ? `8D Disciplines · ${capa8dTarget.capa_id || capa8dTarget.id}` : "8D CAPA Disciplines"}
-        subtitle="Document D1–D8 problem-solving disciplines and Engineering ECO linkage for 8D PDF sign-off."
+        subtitle={capa8dTarget?.root_cause}
         width="lg"
         testId="capa-8d-drawer"
         footer={
@@ -3889,17 +3079,14 @@ export function QualityCertsView() {
               </span>
             </div>
           )}
-          <div className="field" style={{ gridColumn: "1 / -1" }}>
-            <label htmlFor="capa-8d-eco">Linked Engineering ECO ID (optional)</label>
-            <input
-              id="capa-8d-eco"
-              className="input mono"
-              data-testid="capa-8d-eco-input"
-              placeholder="e.g. ECO-2026-0012"
+          {capa8dTarget && (
+            <CapaChangeField
+              capa={capa8dTarget}
+              reports={liveNcrs}
               value={capa8dDraft.linked_eco_id}
-              onChange={(e) => setCapa8dDraft((d) => ({ ...d, linked_eco_id: e.target.value }))}
+              onChange={(linked_eco_id) => setCapa8dDraft((draft) => ({ ...draft, linked_eco_id }))}
             />
-          </div>
+          )}
           <div className="field" style={{ gridColumn: "1 / -1" }}>
             <label htmlFor="capa-8d-d1">D1 — Cross-Functional Team</label>
             <input
@@ -4047,7 +3234,6 @@ export function QualityCertsView() {
         {detailNcr && (() => {
           const ncrId = detailNcr.ncr_id || detailNcr.id || "";
           const linkedEco =
-            ncrSpawnedEcos[ncrId] ||
             (typeof detailNcr.linked_eco_id === "string" ? detailNcr.linked_eco_id.trim() : "");
           const linkedCapas = liveCapas.filter(
             (c) => c.ncr_id === ncrId || (Array.isArray(c.ncr_ids) && c.ncr_ids.includes(ncrId)),
@@ -4233,14 +3419,14 @@ export function QualityCertsView() {
                       disabled={busyNcrId === ncrId}
                       onClick={() => void handleSpawnEcoFromNcr(detailNcr)}
                     >
-                      <span>{busyNcrId === ncrId ? "Starting a change…" : "Start an engineering change"}</span>
+                      <span>{changeForReport(detailNcr) ? `Link to ${changeForReport(detailNcr)}` : "Start an engineering change"}</span>
                     </button>
                   ) : null}
                   {linkedCapas.map((c) => {
                     const cid = c.capa_id || c.id || "";
                     return <RecordLink key={cid} kind="capa" id={cid} onOpen={() => setDetailNcrId(null)} />;
                   })}
-                  {canManageQuality && (
+                  {canManageQuality && !linkedCapas.length && (
                     <button
                       type="button"
                       className="btn"

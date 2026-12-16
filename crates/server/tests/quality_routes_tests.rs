@@ -840,7 +840,7 @@ async fn end_to_end_quality_management_planner_governance_and_live_overview() {
         &r_8d_merge,
     );
 
-    let (st, _, r_capa_eco) = send_json(
+    let (st, _, duplicate) = send_json(
         &router,
         json_req(
             Method::POST,
@@ -851,15 +851,43 @@ async fn end_to_end_quality_management_planner_governance_and_live_overview() {
         ),
     )
     .await;
-    assert_eq!(st, StatusCode::CREATED, "{r_capa_eco}");
-    let capa_eco_id = r_capa_eco["data"]["eco_id"].as_str().unwrap().to_string();
+    assert_eq!(st, StatusCode::CONFLICT, "{duplicate}");
+    let path = format!("/api/tenants/qm-fresh/ecm/ecos/{ncr_eco_id}/link-quality");
+    let link = |cookie: &str, body| json_req(Method::POST, &path, None, Some(cookie), Some(body));
+    let body = json!({ "company": "QM01", "capa_id": capa_id });
+    let (st, _, _) = send_json(&router, link(&aud_cookie, body.clone())).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = send_json(&router, link(&qa_cookie, json!({
+        "company": "QM01", "capa_id": "CAPA-MISSING"
+    }))).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _, linked) = send_json(&router, link(&qa_cookie, body)).await;
+    assert_eq!(st, StatusCode::OK, "{linked}");
     assert_matches_openapi(
         &spec,
-        "/api/tenants/{tenant}/quality/capas/{id}/spawn-eco",
+        "/api/tenants/{tenant}/ecm/ecos/{id}/link-quality",
         Method::POST,
         st,
-        &r_capa_eco,
+        &linked,
     );
+    let capa_eco_id = ncr_eco_id;
+    let detail = db.get_eco(&capa_eco_id).unwrap().unwrap();
+    let eco: serde_json::Value = serde_json::from_str(&detail.payload_json).unwrap();
+    assert_eq!(eco["source_ncr_id"], ncr_id);
+    assert_eq!(eco["source_capa_id"], capa_id);
+
+    let (st, _, blocked) = send_json(
+        &router,
+        json_req(Method::POST, "/api/tenants/qm-fresh/quality/capas", None, Some(&eng_cookie),
+            Some(json!({ "company": "QM01", "plant": "QM01-01", "capa_id": "CAPA-CONFLICT",
+                "root_cause": "Worn insert", "corrective_action": "Replace insert", "linked_eco_id": capa_eco_id
+            }))),
+    ).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{blocked}");
+    assert!(db.query(&EventFilter {
+        aggregate_type: Some("capa".into()), aggregate_id: Some("CAPA-CONFLICT".into()),
+        ..Default::default()
+    }).unwrap().is_empty());
 
     let ev = load_quality_artifact_evidence_for_eco(
         &db,
