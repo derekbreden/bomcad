@@ -36,9 +36,9 @@ export function useRestoredStudy(tenant: string, company: string, bomId: string)
   const e = source?.evidence;
   if (!source || !e || source.tenant !== tenant || source.company !== company || source.bomId !== bomId) return;
   const { fromRevision, toRevision, quantity, description, unitPrice, targetMargin, ticketId } = source;
-  const { currentPart, proposedPart, proposedQty, reason, measurement } = e;
+  const { currentPart, proposedPart, proposedQty, reason, measurement, layout } = e;
   return { fromRevision, toRevision, quantity, ...(access ? { description, unitPrice, targetMargin } : {}), ticketId,
-    currentPart, proposedPart, proposedQty, reason, measurement };
+    currentPart, proposedPart, proposedQty, reason, measurement, layout };
 }
 
 async function assemblyReviews(tenant: string, partId: string) {

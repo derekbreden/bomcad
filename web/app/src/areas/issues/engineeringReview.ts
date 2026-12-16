@@ -1,8 +1,10 @@
 import type { IssueRecord, IssueWorkflow, WorkflowTransition } from "../../api/issuesClient";
+import { layoutIdentity, type LayoutRecord } from "../engineering/layoutRecord";
 import type { QuoteStudy } from "../engineering/quoteStudy";
 import presets from "../../../../../crates/issues/workflows.json";
 
 export interface StudyEvidence {
+  repeatRequest?: string;
   effectiveDate: string;
   currentPart: string;
   proposedPart: string;
@@ -12,6 +14,7 @@ export interface StudyEvidence {
   basis: string;
   reason: string;
   measurement: string;
+  layout?: LayoutRecord;
   shortages: string;
   orderImpact: string;
   workOrders: string[];
@@ -49,7 +52,7 @@ export function changeIdentity(study: QuoteStudy) {
     study.quantity, study.currentMaterialCost, study.materialCost,
     study.components.map(c => [c.part_id, c.qty_required, c.unit]),
     e && [e.effectiveDate, e.currentPart, e.proposedPart, e.currentQty, e.proposedQty, e.unit,
-      e.basis, e.reason, e.measurement, e.shortages, e.orderImpact, e.workOrders, e.salesOrders],
+      e.basis, e.reason, e.measurement, layoutIdentity(e.layout), e.shortages, e.orderImpact, e.workOrders, e.salesOrders, e.repeatRequest],
   ]);
 }
 

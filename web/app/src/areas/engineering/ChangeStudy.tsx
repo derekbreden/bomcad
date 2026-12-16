@@ -13,6 +13,7 @@ import type { BomLineRecord, BomRecord, ItemRecord } from "../../types/domain";
 import { buildPlan, effectiveOn, materialCost, stillValid, type BomExplosionLine, type BuildData } from "./buildPlan";
 import { nextRevisionLabel, proposalKey, type ChangeProposal } from "./ecoDraft";
 import { findCadFileForPart, isCadModelFilename, isEngineeringVaultFile } from "./partFiles";
+import type { LayoutRecord } from "./layoutRecord";
 import { LinkedModelSpacing } from "./ModelSpacing";
 import { priceStudy, quoteStudyKey, type PriceChoice, type QuoteStudy } from "./quoteStudy";
 import { StudyPricing } from "./StudyPricing";
@@ -121,7 +122,12 @@ export function ChangeStudy({ bom, selected, data, components, buildQty, canDraf
   const [enteredQty, setEnteredQty] = useState(restored?.proposedQty);
   const [batch, setBatch] = useState(String(restored?.quantity ?? buildQty));
   const [revision, setRevision] = useState(restored?.toRevision ?? nextRevisionLabel(bom.revision || ""));
-  const [measurement, setMeasurement] = useState<string | null>(restored?.measurement ?? "");
+  const [measurement, setReading] = useState<string | null>(restored?.measurement ?? "");
+  const [layout, setLayout] = useState(restored?.layout);
+  const setMeasurement = useCallback((text: string | null, record?: LayoutRecord) => {
+    setReading(text);
+    setLayout(record);
+  }, []);
   const [note, setNote] = useState(restored?.reason ?? "");
   const [price, setPrice] = useState<PriceChoice | undefined>(() => {
     if (restored?.targetMargin != null) return { by: "margin", value: String(restored.targetMargin) };
@@ -195,7 +201,7 @@ export function ChangeStudy({ bom, selected, data, components, buildQty, canDraf
     unitPrice: terms.unitPrice, components: projected.components,
     evidence: {
       effectiveDate: data.date, currentPart: part, proposedPart: target, currentQty: String(original.qty_per),
-      proposedQty: qty, unit: original.unit, basis, reason: note.trim(), measurement: measurement ?? "",
+      proposedQty: qty, unit: original.unit, basis, reason: note.trim(), measurement: measurement ?? "", layout,
       shortages, orderImpact: impact.message, workOrders: impact.work, salesOrders: impact.sales,
     },
   };
@@ -338,7 +344,7 @@ export function ChangeStudy({ bom, selected, data, components, buildQty, canDraf
         {!model && measurement &&
           <p>Recorded clearance · {measurement} <button type="button" className="btn-link" onClick={() => setMeasurement("")}>Remove</button></p>}
         {model && <LinkedModelSpacing key={[model.file_id, source, target, qty].join("/")} file={model}
-          pair={pair} recorded={measurement || undefined} onChange={setMeasurement} />}
+          pair={pair} recorded={measurement || undefined} saved={layout} onChange={setMeasurement} />}
         <label>Reason for the change
           <textarea className="input" rows={2} value={note} onChange={event => setNote(event.target.value)} />
         </label>

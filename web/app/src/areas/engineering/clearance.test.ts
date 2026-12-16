@@ -1,6 +1,7 @@
 import { beforeAll, expect, it, vi } from "vitest";
+import { recordModel } from "./layoutRecord";
 import { measureWith, openModel } from "./clearance";
-import { board, firstCore, housing, recordedSpacing, secondCore } from "./monitorLayout";
+import { board, firstCore, housing, secondCore } from "./monitorLayout";
 import sunpulse from "../../data/sunpulse.json";
 
 let model: ReturnType<typeof openModel>;
@@ -85,8 +86,21 @@ it("keeps one clamp and measures the gap, contact and overlap between two comple
   expect(() => openModel(scene, measure, true)).toThrow(/Sunpulse/);
 });
 
-it("restores a recorded nonstandard pitch without treating a measured gap as center spacing", () => {
-  expect(recordedSpacing("monitor.mesh · SP-CORE-01 × 2 · 81.25 mm centers · Housing walls 5.25 mm clear")).toBe(81.25);
-  expect(recordedSpacing("81 mm clear")).toBe(80);
-  expect(recordedSpacing()).toBe(80);
+it("reproduces the exact approved pair, checking the source, result and measured geometry", async () => {
+  const measured = await recordModel(monitor, measure, "FILE-1", true);
+  const { record } = await measured.read({ ...measured.layout.move, distance: 1.25 });
+  const restored = await recordModel(monitor.slice(0), measure, "FILE-1", true);
+  expect((await restored.reproduce(record)).after.clearance_mm).toBeCloseTo(5.25);
+  await expect(restored.reproduce({ ...record, sourceDigest: "stale" })).rejects.toThrow(/source model/);
+  await expect(restored.reproduce({ ...record, resultDigest: "wrong" })).rejects.toThrow(/reproduce/);
+  await expect(restored.reproduce({ ...record, gap: { ...record.gap, clearance_mm: 9 } })).rejects.toThrow(/reproduce/);
+  await expect(restored.reproduce({ ...record, move: { ...record.move, distance: -4 } })).rejects.toThrow(/reproduce/);
+});
+
+it("reproduces a custom offset on a user's assembly without assuming the monitor layout", async () => {
+  const measured = await recordModel(scene, measure, "MY-ASSEMBLY", false);
+  const { record } = await measured.read({ ...measured.layout.move, distance: -1 });
+  expect((await measured.reproduce(record)).after.clearance_mm).toBeCloseTo(1.2);
+  const differentFile = await recordModel(scene, measure, "OTHER", false);
+  await expect(differentFile.reproduce(record)).rejects.toThrow(/reproduce/);
 });

@@ -7,14 +7,15 @@ import { inBrowserSample } from "../../lib/browserSample";
 import { useAppState } from "../../state/AppStateContext";
 import type { TenantFileMeta } from "../../types/domain";
 import type { Gap, Layout, Move, Reading } from "./clearance";
-import { clampCenters, recordedSpacing } from "./monitorLayout";
+import { sameSolids, type LayoutRecord } from "./layoutRecord";
+import { clampCenters } from "./monitorLayout";
 import "./changeStudy.css";
 
 export const monitorUrl = new URL("../../../../../examples/ranch-monitor/cad/ranch-monitor.mesh", import.meta.url).href;
 
 const axes = ["X", "Y", "Z"];
 const amount = (x: number) => x > 0 && x < .001 ? "<0.001" : Number(x.toFixed(3)).toString();
-function dimension(gap: Gap) {
+export function dimension(gap: Gap) {
   if (gap.intersection_volume_mm3 === null) return amount(gap.surface_distance_mm) + " mm surface distance · overlap unknown";
   if (gap.intersection_volume_mm3 > 0) return amount(gap.intersection_volume_mm3) + " mm³ overlap";
   return gap.clearance_mm === 0 ? "Touching" : gap.clearance_mm === null ? "Unknown" : amount(gap.clearance_mm) + " mm clear";
@@ -23,24 +24,26 @@ function dimension(gap: Gap) {
 interface Response {
   id: number;
   layout?: Layout;
-  reading?: Reading;
+  reading?: Reading & { record: LayoutRecord };
   error?: string;
 }
 
 interface Props {
   name: string;
+  fileId?: string;
   pair?: boolean;
+  saved?: LayoutRecord;
   recorded?: string;
   load: () => Promise<ArrayBuffer>;
-  onChange?: (text: string | null) => void;
+  onChange?: (text: string | null, record?: LayoutRecord) => void;
 }
 
-function alignment(distance: number) {
+export function alignment(distance: number) {
   return distance === 0 ? "Aligned with the clamp holes" :
     "Each core sits " + amount(Math.abs(distance) / 2) + " mm off its clamp holes";
 }
 
-export function ModelSpacing({ name, load, onChange, recorded, pair = false }: Props) {
+export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, pair = false }: Props) {
   const [opened, setOpened] = useState(false);
   const [layout, setLayout] = useState<Layout>();
   const [move, setMove] = useState<Move>();
@@ -48,13 +51,13 @@ export function ModelSpacing({ name, load, onChange, recorded, pair = false }: P
   const [distance, setDistance] = useState(String(origin));
   const [original, setOriginal] = useState<ArrayBuffer>();
   const [view, setView] = useState("Two cores");
-  const [last, setLast] = useState<Reading>();
+  const [last, setLast] = useState<Response["reading"]>();
   const reading = last && move && last.move.moving === move.moving && last.move.fixed === move.fixed &&
     last.move.axis === move.axis && last.move.distance === move.distance ? last : undefined;
   const [error, setError] = useState("");
   const worker = useRef<Worker | undefined>(undefined);
   const request = useRef(0);
-  const opening = useRef("");
+  const opening = useRef<{ text: string; layout?: LayoutRecord }>({ text: "" });
   const section = useRef<HTMLElement>(null);
 
   useEffect(() => {
@@ -71,21 +74,23 @@ export function ModelSpacing({ name, load, onChange, recorded, pair = false }: P
         if (data.error) setError(data.error);
         if (data.layout) {
           setLayout(data.layout);
-          const spacing = pair ? recordedSpacing(opening.current) : 0;
-          setDistance(String(spacing));
-          setMove({ ...data.layout.move, distance: spacing - origin });
+          const previous = opening.current.layout;
+          const start = previous && previous.fileId === fileId && previous.pair === pair && sameSolids(data.layout, previous)
+            ? previous.move : data.layout.move;
+          setDistance(String(origin + start.distance));
+          setMove(start);
         }
         if (data.reading) setLast(data.reading);
       };
       if (pair) setOriginal(scene.slice(0));
-      thread.postMessage({ id: ++request.current, scene, pair }, [scene]);
+      thread.postMessage({ id: ++request.current, scene, pair, fileId }, [scene]);
     };
     start().catch(() => { if (!cancelled) setError("Couldn’t open the assembly for measurement."); });
     return () => {
       cancelled = true;
       worker.current?.terminate();
     };
-  }, [opened, load, pair, origin]);
+  }, [opened, load, pair, origin, fileId]);
 
   useEffect(() => {
     if (!move || !worker.current) return;
@@ -109,13 +114,13 @@ export function ModelSpacing({ name, load, onChange, recorded, pair = false }: P
     const { moving, fixed, distance, axis } = reading.move;
     if (pair) {
       onChange?.([name, "SP-CORE-01 × 2", amount(clampCenters + distance) + " mm centers",
-        "Housing walls " + dimension(reading.after), alignment(distance)].join(" · "));
+        "Housing walls " + dimension(reading.after), alignment(distance)].join(" · "), reading.record);
       return;
     }
     const shift = layout.names[moving] + " " + axes[axis] + " " + (distance > 0 ? "+" : "") + distance + " mm";
     onChange?.(distance === 0 ? "" : [
       name, shift + " against " + layout.names[fixed], dimension(reading.before) + " → " + dimension(reading.after),
-    ].join(" · "));
+    ].join(" · "), distance ? reading.record : undefined);
   }, [reading, layout, name, pair, onChange]);
 
   useEffect(() => {
@@ -144,12 +149,12 @@ export function ModelSpacing({ name, load, onChange, recorded, pair = false }: P
             setOriginal(undefined);
             setView("Two cores");
             setDistance(String(origin));
-            if (!reading) onChange?.(opening.current);
+            if (!reading) onChange?.(opening.current.text, opening.current.layout);
           }}>Close model</button> :
           <button type="button" className="btn" onClick={() => {
-            opening.current = recorded || "";
+            opening.current = { text: recorded || "", layout: saved };
             setOpened(true);
-            if (pair) onChange?.(null);
+            if (pair || saved) onChange?.(null);
           }}>
             <Ruler size={14} /> Check clearance
           </button>}
@@ -230,16 +235,16 @@ export function ModelSpacing({ name, load, onChange, recorded, pair = false }: P
   );
 }
 
-export function LinkedModelSpacing({ file, ...props }: { file: TenantFileMeta } & Omit<Props, "name" | "load">) {
+export async function loadModel(tenant: string, fileId: string) {
+  if (!inBrowserSample) return bomcadApi.fetchBinary(bomcadApi.getCadModelUrl(tenant, fileId));
+  const response = await fetch(monitorUrl);
+  if (!response.ok) throw Error("Missing sample");
+  return response.arrayBuffer();
+}
+
+export function LinkedModelSpacing({ file, ...props }: { file: TenantFileMeta } & Omit<Props, "name" | "load" | "fileId">) {
   const { activeTenant } = useAppState();
-  const load = useCallback(async () => {
-    if (inBrowserSample) {
-      const response = await fetch(monitorUrl);
-      if (!response.ok) throw Error("Missing sample");
-      return response.arrayBuffer();
-    }
-    return bomcadApi.fetchBinary(bomcadApi.getCadModelUrl(activeTenant, file.file_id));
-  }, [activeTenant, file.file_id]);
+  const load = useCallback(() => loadModel(activeTenant, file.file_id), [activeTenant, file.file_id]);
   return <ModelSpacing name={[file.filename, file.revision && "Rev " + file.revision].filter(Boolean).join(" · ")}
-    load={load} {...props} />;
+    fileId={file.file_id} load={load} {...props} />;
 }

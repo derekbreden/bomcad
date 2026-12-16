@@ -62,8 +62,3 @@ export function moveCore(xyz: Float32Array, name: string, spacingDelta: number) 
   const dy = name.startsWith(firstCore) ? -spacingDelta / 2 : spacingDelta / 2;
   for (let i = 1; i < xyz.length; i += 3) xyz[i] += dy;
 }
-
-export function recordedSpacing(reading?: string) {
-  const pitch = Number(reading?.match(/SP-CORE-01 × 2 · (\d+(?:\.\d+)?) mm centers ·/)?.[1]);
-  return Number.isFinite(pitch) && pitch > 0 ? pitch : clampCenters;
-}
