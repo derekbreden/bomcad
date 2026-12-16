@@ -11,6 +11,7 @@ import seed from "../../../../../crates/samples/src/software_project.json";
 import decisions from "../../../../../crates/samples/src/decision_projects.json";
 import presets from "../../../../../crates/issues/workflows.json";
 import { affectedOrders, isReviewWorkflow, reviewEntries, reviewMatches, reviewSnapshot, reviewedStudy } from "./engineeringReview";
+import { fitError, fitReview } from "./fitReview";
 import { checkPurchase, recordPurchase } from "./purchase";
 import { followsPreset } from "./issueLabels";
 import { blockerText, needsBlockerCleared, startsHere } from "./ticketActions";
@@ -164,7 +165,17 @@ export function sampleIssues(today: string, profile: SampleProfile = "local_serv
     }
     validate(detail.issue);
     checkPurchase(detail.issue, followsPreset(project.workflow, "capex"));
-    if ("review_log" in detail.issue.custom_fields) throw new Error("Only a review action can record a decision.");
+    const custom = detail.issue.custom_fields;
+    if ("review_log" in custom || "fit_verification" in custom) throw new Error("Only a review action can record a decision.");
+    if ("fit_review" in custom) {
+      const fit = fitReview(detail.issue);
+      if (!fit || !isReviewWorkflow(project.workflow) || detail.issue.issue_type !== "change_request" ||
+        !detail.issue.description.trim() || "change_study" in custom) {
+        throw new Error("File a separate change request describing the fit that failed.");
+      }
+      const error = fitError(fit);
+      if (error) throw new Error(error);
+    }
     const study = detail.issue.custom_fields.change_study as QuoteStudy | undefined;
     if (study) {
       if (!isReviewWorkflow(project.workflow) || detail.issue.issue_type !== "change_request" || study.company !== company ||
@@ -207,17 +218,28 @@ export function sampleIssues(today: string, profile: SampleProfile = "local_serv
     if (step.require_comment && !request.comment?.trim()) throw new Error("Add a note for this action.");
     if (request.comment && new TextEncoder().encode(request.comment.trim()).length > 16000) throw new Error("Shorten the note to 16,000 bytes or fewer.");
     const at = now();
+    const fit = fitReview(issue);
+    const proof = request.fit_verification;
+    if (fit && step.name === "Record verification") {
+      if (!proof) throw new Error("Measure the corrected revision in CAD before verification.");
+      const error = fitError(fit, proof);
+      if (error) throw new Error(error);
+    } else if (proof) {
+      throw new Error("Record measured revisions on a fit review during verification.");
+    }
     recordPurchase(issue, request, by, at);
     const study = reviewedStudy(issue);
-    if (study) {
+    if (study || fit) {
       const note = request.comment?.trim() ?? "";
-      if (step.name === "Approve one order") {
+      if (study && step.name === "Approve one order") {
         const [order, ...reason] = note.split("\n");
         if (!affectedOrders(study).includes(order) || !reason.join("").trim()) {
           throw new Error("Choose one affected order and explain the exception.");
         }
       }
-      issue.custom_fields.review_log = [...reviewEntries(issue), { action: step.name, by: "You", actorId: "You", at, note }];
+      issue.custom_fields.review_log = [...reviewEntries(issue), {
+        action: step.name, by, actorId: by, at, note, ...(proof && { fit_verification: structuredClone(proof) }),
+      }];
     }
     activity(detail, "transitioned", step.name, issue.status, step.to, by);
     setStatus(detail, step.to);
@@ -239,7 +261,7 @@ export function sampleIssues(today: string, profile: SampleProfile = "local_serv
       if (patch.workflow && projectIssues(key).length && followsPreset(patch.workflow, "capex") !== followsPreset(project.workflow, "capex")) {
         throw new Error("Keep purchase decisions on the capital purchases board.");
       }
-      if (patch.workflow && !isReviewWorkflow(patch.workflow) && projectIssues(key).some(reviewedStudy)) {
+      if (patch.workflow && !isReviewWorkflow(patch.workflow) && projectIssues(key).some(issue => reviewedStudy(issue) || fitReview(issue))) {
         throw new Error("Keep the engineering review actions on this project.");
       }
       Object.assign(project, patch, { version: project.version + 1, updated_at: now() });
@@ -320,10 +342,11 @@ export function sampleIssues(today: string, profile: SampleProfile = "local_serv
       const issue = detail.issue;
       checkVersion(issue, expected_version);
       const updated = { ...issue, ...patch, logged_minutes: issue.logged_minutes + add_logged_minutes, version: issue.version + 1, updated_at: now() };
-      if ((patch.custom_fields && (patch.custom_fields.change_study !== issue.custom_fields.change_study ||
-          patch.custom_fields.review_log !== issue.custom_fields.review_log)) || (reviewedStudy(issue) &&
+      if ("fit_verification" in updated.custom_fields || ["change_study", "fit_review", "review_log"].some(field =>
+        JSON.stringify(updated.custom_fields[field]) !== JSON.stringify(issue.custom_fields[field])) ||
+        ((reviewedStudy(issue) || fitReview(issue)) &&
           (issue.title !== updated.title || issue.description !== updated.description || issue.issue_type !== updated.issue_type))) {
-        throw new Error("Return the study for revision to request a new proposal.");
+        throw new Error("The submitted revision and signed decisions are read-only.");
       }
       checkPurchase(updated, followsPreset(projectFor(issue.project_key).workflow, "capex"), issue);
       if (patch.custom_fields) updated.custom_fields = structuredClone(patch.custom_fields);

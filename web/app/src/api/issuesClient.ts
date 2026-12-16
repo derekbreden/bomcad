@@ -1,3 +1,4 @@
+import type { FitVerification } from "../areas/issues/fitReview";
 import { apiDownloadBinary, apiRequest } from "./client";
 
 export type BoardKind = "kanban" | "scrum";
@@ -327,6 +328,7 @@ export interface TransitionIssueRequest {
   resolution?: IssueResolution | null;
   comment?: string | null;
   budget_available_cents?: number | null;
+  fit_verification?: FitVerification | null;
 }
 
 export interface AddCommentRequest {

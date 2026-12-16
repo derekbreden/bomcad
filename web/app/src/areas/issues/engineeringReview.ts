@@ -1,6 +1,7 @@
 import type { IssueRecord, IssueWorkflow } from "../../api/issuesClient";
 import { layoutIdentity, type LayoutRecord } from "../engineering/layoutRecord";
 import type { QuoteStudy } from "../engineering/quoteStudy";
+import { fitReview, fitVerified } from "./fitReview";
 import { followsPreset } from "./issueLabels";
 
 export interface StudyEvidence {
@@ -85,6 +86,10 @@ export function approvedChange(issue: IssueRecord, study: QuoteStudy) {
 }
 
 export function reviewAction(issue: IssueRecord, action: string) {
+  if (fitReview(issue)) {
+    if (action === "Approve one order" || action === "Return for revision") return false;
+    return action !== "Approve revision" || !!fitVerified(issue);
+  }
   if (!["Record verification", "Approve revision", "Approve one order"].includes(action)) return true;
   const study = reviewedStudy(issue);
   return !study || !fitProblem(study) && (action !== "Approve one order" || affectedOrders(study).length > 0);
