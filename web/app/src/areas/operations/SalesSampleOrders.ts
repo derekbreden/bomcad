@@ -86,17 +86,17 @@ export function refreshSampleSupply(client: QueryClient, tenant: string, company
   const base = original<Orders>(client, ordersKey);
   if (!base) return;
   const orders = next ?? sampleData<Orders>(client, ordersKey);
-  const added = orders.items.filter(o => !o.archived && o.data.company === company &&
-    o.data.status !== "cancelled" && !base.items.some(b => b.id === o.id)).reverse();
-  if (!added.length) return;
+  const entered = orders.items.filter(o => o.data.company === company && !base.items.some(b => b.id === o.id));
+  if (!entered.length) return;
+  const added = entered.filter(o => !o.archived && o.data.status !== "cancelled").reverse();
   const stock = sampleData<SampleSupply>(client, stockKey);
   const originalStock = original<SampleSupply>(client, stockKey);
-  const parts = stock.parts.map((row) => {
+  const parts: MultiPlantPartDto[] = stock.parts.map((row) => {
     const start = originalStock.parts.find((p) => p.part_id === row.part_id);
     return { ...row, by_plant: row.by_plant.map((p) => {
       const initial = start?.by_plant.find((b) => b.plant_id === p.plant_id);
       const change = Number(p.available) - Number(initial?.available ?? 0);
-      return { ...p, open_demand_qty: initial?.open_demand_qty ?? "0",
+      return { ...p, customer_orders: [...(initial?.customer_orders ?? [])], open_demand_qty: initial?.open_demand_qty ?? "0",
         net_atp: decimal(Number(initial?.net_atp ?? 0) + change),
         transferable_qty: decimal(Math.max(0, Number(initial?.transferable_qty ?? 0) + change)) };
     }) };
@@ -117,21 +117,31 @@ export function refreshSampleSupply(client: QueryClient, tenant: string, company
     const customer = customers.items.find((c) => c.data.id === order.customer_id)?.data;
     const exposure = [...base.items, ...added].reduce((sum, item) =>
       sum + (item.data.customer_id === order.customer_id ? value(item.data) : 0), 0);
-    const local = (part: string) => parts.find(p => p.part_id === part)?.by_plant.find(p => p.plant_id === order.plant_id);
+    const local = (part: string, plant = order.plant_id) =>
+      parts.find(p => p.part_id === part)?.by_plant.find(p => p.plant_id === plant);
     const study = studyOf(order);
     if (study && order.status === "confirmed" && !items.some(item => item.id === order.lines[0].item_id)) {
       const plan = buildMaterials(study, order.plant_id, items, boms, parts).plan(study.quantity);
       builds[id] = plan.parts;
       for (const part of plan.parts) allocate(local(part.item.id), part.required - part.make);
     }
+    const committed = ["confirmed", "in_production", "partially_shipped"].includes(order.status ?? "");
     const lines = order.lines.map((line) => {
-      const plant = local(line.item_id);
+      const override = line.configuration_json?.fulfillment_plant_id;
+      const plant = local(line.item_id, typeof override === "string" && override.trim() ? override.trim() : order.plant_id);
       const qty = Math.max(0, Number(line.qty_ordered) - Number(line.qty_shipped ?? 0));
       const ahead = Number(plant?.open_demand_qty ?? 0);
       const available = Math.max(0, Number(plant?.available ?? 0) - ahead);
       const kind = items.find(item => item.id === line.item_id)?.kind;
       const short = nonStock(kind) ? "0" : decimal(Math.max(0, qty - available));
-      if (!nonStock(kind)) allocate(plant, qty);
+      if (plant && qty > 0 && !nonStock(kind) && committed) {
+        allocate(plant, qty);
+        const requested = line.requested_date ?? order.requested_date;
+        const orders = plant.customer_orders ??= [];
+        const same = orders.find(o => o.order_id === id && o.requested_date === requested);
+        if (same) same.quantity = decimal(Number(same.quantity) + qty);
+        else orders.push({ order_id: id, customer: customer?.name ?? order.customer_id, requested_date: requested, quantity: decimal(qty) });
+      }
       const pending = qty > 0 && kind === "service" && visits.find(({visit}) => {
         const sold = visit.appointment?.sales_line;
         return sold?.order_id === id && sold.line_no === line.line_no && visit.status !== "completed";

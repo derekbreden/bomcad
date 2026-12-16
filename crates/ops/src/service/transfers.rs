@@ -18,8 +18,8 @@ use bomcad_ledger::inventory_service::{
 };
 use bomcad_ledger::{LedgerService, MovementRequest, MovementType, StockBucket, StockLedger};
 use bomcad_master::{
-    ItemKind, ItemRecord, PlannedOrderKind, PlannedOrderRecord, PlannedOrderStatus, PlantRecord,
-    PurchaseOrderRecord, PurchaseOrderStatus, SalesOrderRecord,
+    CustomerRecord, ItemKind, ItemRecord, PlannedOrderKind, PlannedOrderRecord, PlannedOrderStatus,
+    PlantRecord, PurchaseOrderRecord, PurchaseOrderStatus, SalesOrderRecord,
     SalesOrderStatus as MasterSalesOrderStatus, WorkOrderRecord,
     WorkOrderStatus as MasterWorkOrderStatus,
 };
@@ -55,6 +55,7 @@ pub struct PlantStock {
     pub outbound: Decimal,
     pub inbound: Decimal,
     sales_demand: Decimal,
+    customer_orders: BTreeMap<(String, String, Option<NaiveDate>), Decimal>,
     firm_transfers: BTreeMap<String, Decimal>,
     ledger_in_transit_in: Decimal,
     sto_in_transit_in: Decimal,
@@ -616,6 +617,14 @@ pub fn plant_stock_report(
             let stock = metrics.entry((pid, pl_id)).or_default();
             stock.open_demand_qty += open_qty;
             stock.sales_demand += open_qty;
+            if actor.can_access_scope(company, Some(&so.plant_id)) {
+                let key = (
+                    so.id.clone(),
+                    so.customer_id.to_string(),
+                    line.requested_date.or(so.requested_date),
+                );
+                *stock.customer_orders.entry(key).or_default() += open_qty;
+            }
         }
     }
 
@@ -655,6 +664,10 @@ pub fn get_multi_plant_stock(
         .map(|(plant_id, name)| json!({ "plant_id": plant_id, "name": name }))
         .collect();
 
+    let customers: BTreeMap<_, _> = list_all_master::<CustomerRecord>(db, &company)?
+        .into_iter()
+        .map(|customer| (customer.id.to_string(), customer.name))
+        .collect();
     let mut parts_json = Vec::new();
     for pid in part_ids {
         let mut total_unrestricted = Decimal::ZERO;
@@ -694,6 +707,14 @@ pub fn get_multi_plant_stock(
                 "transfer_in_qty": m.inbound.normalize().to_string(),
                 "open_wo_qty": m.open_wo_qty.normalize().to_string(),
                 "open_demand_qty": m.open_demand_qty.normalize().to_string(),
+                "customer_orders": m.customer_orders.iter().map(|((order, customer, requested), qty)| {
+                    json!({
+                        "order_id": order,
+                        "customer": customers.get(customer).unwrap_or(customer),
+                        "requested_date": requested,
+                        "quantity": qty.normalize().to_string(),
+                    })
+                }).collect::<Vec<_>>(),
                 "available": m.available().normalize().to_string(),
                 "transferable_qty": transferable.normalize().to_string(),
                 "net_atp": net_atp.normalize().to_string(),
@@ -1924,6 +1945,11 @@ mod tests {
         // P200 has 20 - 5 - 2 = 13 open WO supply and 10 - 2 = 8 overridden SO demand -> net_atp 5.
         assert_eq!(p200["open_wo_qty"], "13");
         assert_eq!(p200["open_demand_qty"], "8");
+        assert_eq!(p100["customer_orders"][0]["quantity"], "4");
+        assert_eq!(p200["customer_orders"], json!([{
+            "order_id":"SO-OVR-1", "customer":"CUST-1",
+            "requested_date":"2026-12-22", "quantity":"8"
+        }]));
         assert_eq!(p200["net_atp"], "5");
     }
 }

@@ -73,6 +73,7 @@ it("carries a shelf count, selling price and plant into an order and keeps the u
   expect(screen.getByTestId("shelf-search-input")).toHaveValue("TUBE");
   const row = await screen.findByTestId("shelf-row-TUBE");
   expect(row).toHaveTextContent("12 ea on hand");
+  expect(row).toHaveTextContent("7 for ");
   expect(row.querySelector('[data-label="Available"]')).toHaveTextContent(/^5 ea/);
   click("shelf-count-TUBE");
   fill("Quantity counted (ea)", "16");
@@ -88,6 +89,18 @@ it("carries a shelf count, selling price and plant into an order and keeps the u
   expect(client.getQueryData(["ledger-movements", slug, ""])).toMatchObject({
     movements: expect.arrayContaining([expect.objectContaining({sap_code: "101", reference: "DELIVERY-7", total_value: "15.00"})]),
   });
+  click("shelf-count-TUBE");
+  fill("Quantity counted (ea)", "7");
+  click("save-inventory-count");
+  const pickup = await screen.findByTestId("shelf-orders-TUBE");
+  expect(row.querySelector('[data-label="Available"]')).toHaveTextContent(/^0 ea/);
+  expect(row).toHaveTextContent("Committed");
+  expect(row).toHaveTextContent("7 for ");
+  fill("Find a part or location", firstOrder(client).id);
+  expect(pickup).toBeVisible();
+  fireEvent.click(pickup);
+  visit(client, "orders");
+  expect(await screen.findByTestId("sales-order-detail-panel")).toHaveTextContent(firstOrder(client).id);
   expect(fetch).not.toHaveBeenCalled();
 });
 

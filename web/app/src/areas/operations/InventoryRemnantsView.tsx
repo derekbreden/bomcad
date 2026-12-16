@@ -34,6 +34,7 @@ import { nonStock } from "./SalesQuoteModel";
 import { initialSampleParts, recordSampleMovement } from "./InventorySample";
 import { ReceivingAddress } from "./ReceivingAddress";
 import { InventoryCount, type CountItem } from "./InventoryCount";
+import { shelfAvailability, stockLabel } from "./shelfAvailability";
 import { CounterSaleDrawer, counterShelves, type CounterItem } from "./CounterSale";
 import { useTransferRequest } from "./useTransferRequest";
 import { DrawerModal } from "../../components/DrawerModal";
@@ -206,6 +207,7 @@ interface NonStockTraceDto {
 }
 
 interface MultiPlantByPlantDto {
+  customer_orders?: { order_id: string; customer: string; requested_date?: string | null; quantity: string }[];
   plant_id: string;
   plant_name: string;
   unrestricted: string;
@@ -556,6 +558,7 @@ function formatMovementLabel(typeOrCode: string, showHanaCodes = false): string 
     return showHanaCodes ? "Ship to Subcontractor (541)" : "Ship to Subcontractor";
   if (key === "601" || key.includes("DELIVERY"))
     return showHanaCodes ? "Customer Shipment (601)" : "Customer Shipment";
+  if (key === "561") return showHanaCodes ? "Opening stock (561)" : "Opening stock";
   if (key === "701") return showHanaCodes ? "Count increase (701)" : "Count increase";
   if (key === "702") return showHanaCodes ? "Count decrease (702)" : "Count decrease";
   if (key.includes("CYCLE") || key.includes("ADJUST")) return "Count adjustment";
@@ -762,6 +765,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     hanaMeta,
     isLiveServerConnected,
     liveAuthenticated,
+    clearInspected,
     inspect,
     navigate,
     pushToast,
@@ -1552,7 +1556,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   }, [multiPlantStockQuery.data]);
 
   // Joined stock-on-shelf dataset combining items, stock ledger, open POs, open WOs, and inbound STOs
-  const shelfRows = useMemo<ShelfPartRow[]>(() => {
+  const shelfRows = useMemo(() => {
     const byPart = new Map<string, ShelfPartRow>();
     const activePlant = shelfPlantFilter.trim();
 
@@ -1842,13 +1846,12 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
             .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }))
             .map(([plant, vals]) => ({ plant, onHand: vals.onHand, available: vals.available }))
         : [];
-      let status: ShelfPartRow["status"] = "in_stock";
-      if (row.available <= 0) {
-        status = "out_of_stock";
-      } else if (row.reorderPoint > 0 && row.available <= row.reorderPoint) {
-        status = "low_stock";
-      }
-      return { ...row, plantBreakdown, status };
+      const supply = multiPlantByPart.get(row.partId)?.by_plant.filter(p => !activePlant || p.plant_id === activePlant) ?? [];
+      const availability = shelfAvailability(plantBreakdown, supply);
+      const available = availability.free;
+      const status: ShelfPartRow["status"] = available <= 0 ? "out_of_stock"
+        : available <= row.reorderPoint ? "low_stock" : "in_stock";
+      return { ...row, plantBreakdown, status, available, availability };
     });
 
     out.sort((a, b) => {
@@ -1865,6 +1868,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     purchaseOrders,
     openWorkOrders,
     multiPlantParts,
+    multiPlantByPart,
     multiPlantActiveTransfers,
     vendorNameById,
     shelfPlantFilter,
@@ -1899,7 +1903,8 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       if (shelfFilter === "low_or_out" && row.status === "in_stock") return false;
       if (shelfFilter === "on_order" && row.onOrder <= 0) return false;
       if (!terms.length) return true;
-      const fields = [row.partId, row.sku, row.name, row.category, ...row.positions.flatMap(
+      const fields = [row.partId, row.sku, row.name, row.category,
+        ...row.availability.orders.flatMap(o => [o.order_id, o.customer]), ...row.positions.flatMap(
         p => [p.storageLocation, p.lotId, p.serialNo ?? "", p.plant],
       )].map(shelfSearchKey);
       return terms.every(q => fields.some(field => field.includes(q)));
@@ -3430,19 +3435,16 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     return price && parseDecimal(price) > 0 ? price : "";
   };
 
-  const inspectShelfRow = (row: ShelfPartRow) => {
+  const openShelfOrder = (id: string) => {
+    clearInspected();
+    emitNavHints({ "bomcad.sales.tab": "orders", "bomcad.sales.focusOrderId": id });
+    navigate("ops.sales");
+  };
+
+  const inspectShelfRow = (row: typeof shelfRows[number]) => {
     setSelectedId(row.partId);
-    const stock = multiPlantByPart.get(row.partId)?.by_plant.filter(
-      (p) => !shelfPlantFilter || p.plant_id === shelfPlantFilter,
-    ) ?? [];
-    const statusLabel =
-      row.status === "out_of_stock"
-        ? "Out of Stock"
-        : row.status === "low_stock"
-          ? "Low Stock"
-          : "In Stock";
-    const statusTone: StatusTone =
-      row.status === "out_of_stock" ? "red" : row.status === "low_stock" ? "amber" : "green";
+    const { orders, supply, buffer, other } = row.availability;
+    const statusTone: StatusTone = row.onHand <= 0 ? "red" : row.status === "in_stock" ? "green" : "amber";
 
     inspect({
       id: row.partId,
@@ -3450,22 +3452,23 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       area: "operations",
       title: row.name,
       subtitle: row.sku !== row.partId ? `SKU ${row.sku}` : undefined,
-      status: { label: statusLabel, tone: statusTone },
+      status: { label: stockLabel(row), tone: statusTone },
       deepLink: `bomcad://${activeTenant}/operations/inventory/${row.partId}`,
       sections: [
         {
-          title: "Stock Summary",
+          title: "Stock summary",
           items: [
             { label: "Part number", value: row.sku, mono: true },
             ...(sellingPrice(row.partId) ? [{
               label: "Selling price", value: formatMoney(sellingPrice(row.partId), companyCurrency), mono: true,
             }] : []),
-            { label: "On Hand", value: `${formatQty(row.onHand)} ${row.unit}`, mono: true },
-            { label: "Unreserved", value: `${formatQty(row.available)} ${row.unit}`, mono: true },
-            ...stock.map((p) => ({
-              label: `To spare at ${p.plant_id}`,
-              value: `${p.transferable_qty} ${row.unit} · ${p.open_demand_qty} needed · ${p.safety_stock} safety stock`,
-            })),
+            { label: "Available", value: `${formatQty(row.available)} ${row.unit}`, mono: true },
+            { label: "On hand", value: `${formatQty(row.onHand)} ${row.unit}`, mono: true },
+            ...(other > 0 ? [{ label: "Other demand", value: `${formatQty(other)} ${row.unit}` }] : []),
+            ...(buffer > 0 ? [{ label: "Safety stock", value: `${formatQty(buffer)} ${row.unit}` }] : []),
+            ...(supply.length > 1 ? supply.map(p => ({
+              label: `Available at ${p.plant_id}`, value: `${p.transferable_qty} ${row.unit}`,
+            })) : []),
             ...(row.quarantined > 0
               ? [
                   {
@@ -3496,6 +3499,15 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
             { label: "Shelf Value", value: formatMoney(row.totalValue), mono: true },
           ],
         },
+        ...orders.map(order => ({
+          title: order.customer,
+          items: [
+            { label: order.order_id, value: `${formatQty(parseDecimal(order.quantity))} ${row.unit}`, mono: true },
+            ...(order.requested_date ? [{ label: "Requested for", value: formatShortDate(order.requested_date, true) }] : []),
+            ...(supply.length > 1 ? [{ label: "Plant", value: order.plant }] : []),
+          ],
+          action: { label: "Open order", onClick: () => openShelfOrder(order.order_id) },
+        })),
         ...(row.positions.length > 0
           ? [
               {
@@ -3771,7 +3783,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                   <span className="metric-sep" aria-hidden="true">
                     ·
                   </span>
-                  <span style={{ color: "var(--warn-ink)" }}>{shelfStats.lowOrOut} below reorder point</span>
+                  <span style={{ color: "var(--warn-ink)" }}>{shelfStats.lowOrOut} low or out</span>
                 </>
               )}
               {shelfStats.onOrderSkuCount > 0 && (
@@ -4115,10 +4127,9 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                         : canPostStock ? receive : undefined;
                       const overflow: RowActionItem[] = [];
                       const mpPart = multiPlantByPart.get(row.partId);
-                      const supply = mpPart?.by_plant.filter((p) => !shelfPlantFilter || p.plant_id === shelfPlantFilter);
-                      const needed = supply?.reduce((sum, p) => sum + parseDecimal(p.open_demand_qty), 0) ?? 0;
-                      const spare = supply?.reduce((sum, p) => sum + parseDecimal(p.transferable_qty), 0) ?? 0;
-                      const buffer = supply?.reduce((sum, p) => sum + parseDecimal(p.safety_stock), 0) ?? 0;
+                      const { supply, needed, buffer, other, orders } = row.availability;
+                      const singleOrder = orders.length && orders.every(o => o.order_id === orders[0].order_id)
+                        ? orders[0].order_id : undefined;
                       const stocked = new Set(row.positions.filter((p) => parseDecimal(p.onHand) > 0).map((p) => p.plant));
                       const price = sellingPrice(row.partId);
                       const counter = canSellHere && itemEntryById.has(row.partId)
@@ -4135,6 +4146,13 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                             },
                           }
                         : undefined;
+                      const pickup = row.available === 0 && orders.length > 0 && row.onHand > 0;
+                      const counterAction: RowActionItem | undefined = pickup ? {
+                        label: singleOrder ? "Open order" : "View orders",
+                        testId: `shelf-orders-${row.partId}`,
+                        onClick: () => singleOrder ? openShelfOrder(singleOrder) : inspectShelfRow(row),
+                      } : sell;
+                      if (pickup && sell) overflow.push(sell);
                       const topTransferRec = mpPart?.transfer_recommendations?.[0] ?? null;
                       if (topTransferRec && canRequest) {
                         overflow.push({
@@ -4201,12 +4219,17 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                             data-label={shelfPlantFilter ? `Available at ${shelfPlantFilter}` : "Available"}
                           >
                             <div style={{ fontWeight: 650, whiteSpace: "nowrap" }}>
-                              {formatQty(supply?.length ? Math.min(spare, row.available) : row.available)} {row.unit}
+                              {formatQty(row.available)} {row.unit}
                             </div>
                             {(needed > 0 || buffer > 0) && (
                               <div className="cell-muted" style={{ fontSize: "var(--text-xs)", whiteSpace: "normal" }}>
                                 {formatQty(row.onHand)} {row.unit} on hand
-                                <br />{[needed > 0 && `${formatQty(needed)} needed`, buffer > 0 && `${formatQty(buffer)} buffer`].filter(Boolean).join(" · ")}
+                                <br />{[
+                                  orders.length === 1 && `${formatQty(parseDecimal(orders[0].quantity))} for ${orders[0].customer}`,
+                                  orders.length > 1 && `${formatQty(needed - other)} on sales orders`,
+                                  other > 0 && `${formatQty(other)} needed`,
+                                  buffer > 0 && `${formatQty(buffer)} safety stock`,
+                                ].filter(Boolean).join(" · ")}
                               </div>
                             )}
                             {row.quarantined > 0 && (
@@ -4271,9 +4294,9 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                             className="shelf-notes"
                           >
                             {row.status !== "in_stock" && (
-                              <span className={`status-signal ${row.status === "out_of_stock" ? "err" : "warn"}`}>
+                              <span className={`status-signal ${row.onHand <= 0 ? "err" : "warn"}`}>
                                 <span className="dot" />
-                                <span>{row.status === "out_of_stock" ? "Out of stock" : "Below reorder point"}</span>
+                                <span>{stockLabel(row)}</span>
                               </span>
                             )}
                             {row.positions
@@ -4330,10 +4353,10 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                             )}
                           </td>
                           <td className="row-actions align-right" style={{ whiteSpace: "nowrap" }} onClick={(e) => e.stopPropagation()}>
-                            {primary && sell && <button type="button" className="row-act-btn" title={sell.title}
-                              data-testid={sell.testId} onClick={sell.onClick}>{sell.label}</button>}
+                            {primary && counterAction && <button type="button" className="row-act-btn" title={counterAction.title}
+                              data-testid={counterAction.testId} onClick={counterAction.onClick}>{counterAction.label}</button>}
                             <RowActionMenu
-                              primary={primary ?? sell}
+                              primary={primary ?? counterAction}
                               secondary={secondary}
                               overflow={overflow}
                               menuLabel={`Actions for ${row.partId}`}
