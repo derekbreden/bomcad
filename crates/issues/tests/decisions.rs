@@ -407,7 +407,8 @@ fn only_a_recorded_human_verification_and_lead_decision_authorize_the_exact_buil
     let lead = actor("Pat", Role::Engineer);
     let engineer = actor("Mia", Role::Engineer);
     let agent = actor("Pat", Role::Agent);
-    let study = change_study();
+    let mut study = change_study();
+    study["materialBasis"] = json!([{"id":"BRACKET","unitCost":3.75,"quotedQty":20}]);
     assert!(approval(&db, &study).is_err());
     project(&db, &lead, "ENG", "engineering_quality");
     let submit = |body| Tickets::create_issue(&db, &engineer, request(body));
@@ -417,6 +418,7 @@ fn only_a_recorded_human_verification_and_lead_decision_authorize_the_exact_buil
 
     let submitted = submit(review_request(&study)).unwrap();
     let saved = &submitted.issue.custom_fields["change_study"];
+    assert_eq!(saved["materialBasis"], study["materialBasis"]);
     for field in ["unitPrice", "targetMargin", "description"] {
         assert!(saved.get(field).is_none());
     }
@@ -460,6 +462,7 @@ fn only_a_recorded_human_verification_and_lead_decision_authorize_the_exact_buil
     linked["unitPrice"] = json!("15.00");
     linked["targetMargin"] = json!(50);
     linked["description"] = json!("Customer wording");
+    linked["materialBasis"] = Value::Null;
     approval(&db, &linked).unwrap();
     for (key, value) in [
         ("tenant", json!("another")),
@@ -570,4 +573,44 @@ fn returned_changes_keep_the_evidence_and_one_order_exceptions_cannot_authorize_
     .unwrap();
     assert_eq!(limited.issue.resolution, Some(Resolution::LimitedApproval));
     assert!(approval(&db, &study).is_err());
+}
+
+#[test]
+fn a_failed_clamp_fit_can_be_returned_but_only_the_corrected_pair_can_be_released() {
+    let db = TenantDb::open_in_memory().unwrap();
+    let lead = actor("Pat", Role::Engineer);
+    project(&db, &lead, "ENG", "engineering_quality");
+    let mut study = change_study();
+    for (offset, gap, overlap) in [(-6, 0, 19), (-4, 0, 0), (2, 6, 0), (0, 0, 19)] {
+        study["evidence"]["layout"] = json!({
+            "pair":true,"move":{"distance":offset},
+            "gap":{"clearance_mm":gap,"intersection_volume_mm3":overlap}
+        });
+        let no_fit = Tickets::create_issue(&db, &lead, request(review_request(&study))).unwrap();
+        assert!(
+            !no_fit
+                .allowed_transitions
+                .iter()
+                .any(|action| action.name == "Record verification")
+        );
+        assert!(take(&db, &lead, &no_fit, "Record verification", "Ready").is_err());
+        let returned = take(
+            &db,
+            &lead,
+            &no_fit,
+            "Return for revision",
+            "Align the holes",
+        )
+        .unwrap();
+        assert_eq!(returned.issue.status, "returned");
+        assert!(approval(&db, &study).is_err());
+    }
+    study["evidence"]["layout"] = json!({
+        "pair":true,"move":{"distance":0},
+        "gap":{"clearance_mm":4,"intersection_volume_mm3":0}
+    });
+    let fits = Tickets::create_issue(&db, &lead, request(review_request(&study))).unwrap();
+    let verified = take(&db, &lead, &fits, "Record verification", "Aligned").unwrap();
+    take(&db, &lead, &verified, "Approve revision", "4 mm clear").unwrap();
+    approval(&db, &study).unwrap();
 }

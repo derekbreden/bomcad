@@ -129,6 +129,7 @@ pub fn require_study_approval(
         || ticket.resolution != Some(Resolution::Approved)
         || last_action != Some("Approve revision")
         || !ticket.blocked_by.is_empty()
+        || !fits_clamp(study)
     {
         return Err(ErpError::Validation(format!(
             "The project lead must approve this revision on {} before ordering.",
@@ -220,7 +221,10 @@ pub(crate) fn check_submission(
         ));
     }
     if let Some(fields) = study.as_object_mut() {
-        fields.retain(|key, _| key == "partName" || ENGINEERING_FIELDS.contains(&key.as_str()));
+        fields.retain(|key, _| {
+            matches!(key.as_str(), "partName" | "materialBasis")
+                || ENGINEERING_FIELDS.contains(&key.as_str())
+        });
     }
     if let Some(ticket) = matching_ticket(conn, &project.company, study)? {
         return Err(ErpError::Validation(format!(
@@ -261,12 +265,25 @@ fn order_ids(study: &Value) -> impl Iterator<Item = &str> {
         .filter_map(Value::as_str)
 }
 
+// The two-core fixture has fixed mounting holes. Other assemblies may have
+// intentional interference fits and remain the reviewer's decision.
+fn fits_clamp(study: &Value) -> bool {
+    let layout = &study["evidence"]["layout"];
+    layout["pair"] != true
+        || (layout["move"]["distance"].as_f64() == Some(0.0)
+            && layout["gap"]["intersection_volume_mm3"].as_f64() == Some(0.0)
+            && layout["gap"]["clearance_mm"]
+                .as_f64()
+                .is_some_and(|mm| mm > 0.0))
+}
+
 pub(crate) fn action_applies(issue: &Issue, action: &str) -> bool {
     let Some(study) = issue.custom_fields.get(STUDY) else {
         return true;
     };
     match action {
-        "Approve one order" => order_ids(study).next().is_some(),
+        "Approve one order" => fits_clamp(study) && order_ids(study).next().is_some(),
+        "Record verification" | "Approve revision" => fits_clamp(study),
         _ => true,
     }
 }

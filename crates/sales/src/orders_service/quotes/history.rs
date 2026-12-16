@@ -1,10 +1,11 @@
-//! Project a quote's current state and the reference supplied when the buyer accepted it.
+//! Keep the salesperson who sent the offer separate from whoever recorded the reply.
 use super::*;
 
 #[derive(Default)]
 pub(super) struct History {
     pub status: String,
     pub customer_po: Option<String>,
+    pub sent_by: Option<String>,
 }
 
 pub(super) fn read(db: &TenantDb, company: &CompanyCode) -> ErpResult<BTreeMap<String, History>> {
@@ -28,13 +29,7 @@ pub(super) fn read(db: &TenantDb, company: &CompanyCode) -> ErpResult<BTreeMap<S
                     ("new_quote_id", "draft"),
                 ] {
                     if let Some(id) = field(key) {
-                        quotes.insert(
-                            id.into(),
-                            History {
-                                status: status.into(),
-                                customer_po: None,
-                            },
-                        );
+                        quotes.entry(id.into()).or_default().status = status.into();
                     }
                 }
             }
@@ -42,6 +37,9 @@ pub(super) fn read(db: &TenantDb, company: &CompanyCode) -> ErpResult<BTreeMap<S
                 if let (Some(id), Some(status)) = (field("quote_id"), field("to_status")) {
                     let row = quotes.entry(id.into()).or_default();
                     row.status = status.to_ascii_lowercase();
+                    if row.status == "sent" {
+                        row.sent_by = Some(event.actor_id.clone());
+                    }
                     if row.status == "accepted" {
                         row.customer_po = field("customer_po").map(String::from);
                     }

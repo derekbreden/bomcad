@@ -448,6 +448,9 @@ pub(crate) fn quote_rows(
             if let Some(po) = statuses.get(&quote.id).and_then(|event| event.customer_po.as_ref()) {
                 row["customer_po"] = json!(po);
             }
+            if let Some(sender) = statuses.get(&quote.id).and_then(|event| event.sent_by.as_ref()) {
+                row["sent_by"] = json!(sender);
+            }
             Ok(row)
         })
         .collect()
@@ -472,7 +475,13 @@ pub fn list_quotes(
     let visible = list_all_master::<QuoteEstimateRecord>(db, &company)?
         .into_iter()
         .filter(|q| cust_filter.is_none_or(|cid| q.customer_id.as_str() == cid));
-    let quotes = quote_rows(db, &company, visible, query.utc_offset_minutes)?;
+    let mut quotes = quote_rows(db, &company, visible, query.utc_offset_minutes)?;
+    for quote in &mut quotes {
+        if let Some(sender) = quote["sent_by"].as_str() {
+            let mine = sender == caller.actor.id;
+            quote["sent_by_me"] = json!(mine);
+        }
+    }
 
     Ok(SalesOrdersOutcome::ok(json!({
         "company": company.as_str(),
@@ -1238,9 +1247,7 @@ pub fn render_quote_pdf_bytes(
     })?;
     let payment_terms = customer_record
         .as_ref()
-        .map(|c| c.payment_terms_days)
-        .filter(|days| *days > 0)
-        .map(|days| format!("Net {days}"));
+        .map(|c| bomcad_docs_pdf::payment_terms_label(c.payment_terms_days));
     let customer = match customer_record {
         Some(c) => {
             let addr = c.billing_address.as_ref().or(c.shipping_address.as_ref());
@@ -1379,6 +1386,7 @@ pub fn render_quote_pdf_bytes(
 #[cfg(test)]
 mod tests {
     mod dates;
+    mod history;
     mod revision;
 
     use bomcad_erp_core::{Actor, Role};
