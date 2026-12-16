@@ -37,12 +37,13 @@ const badge = (label, value) => `<div><dt>${label}</dt><dd>${html(value)}</dd></
 
 function column(v, title, path, priority) {
   const { frames, report: r, build } = v;
+  const offerTerms = v.sponsoredOffer?.queryTerms.map(group => group.join(" or ")).join(" · ");
   const searches = [...new Map(v.searches?.map(s => [s.query, s])).values()];
   const searchLabels = searches.some(s => s.capturedAt || s.unavailable) ? searches.map(search => {
     const { query, proposedPosition, capturedAt, unavailable } = search;
     const label = hasProposedAd(search) ? `Sponsored replay · Proposed result at position ${proposedPosition}`
       : proposedPosition ? `Search replay · Proposed result at position ${proposedPosition}`
-      : capturedAt ? "Captured search" : unavailable ? "Live results unavailable" : "Study results";
+      : capturedAt ? "Captured search" : unavailable ? "Search results unavailable" : "Study results";
     const parts = [label];
     if (searches.length > 1 || query !== v.intent?.query) parts.push(query);
     if (capturedAt) parts.push(capturedAt.replace("T", " ").slice(0, 16) + " UTC");
@@ -77,6 +78,7 @@ function column(v, title, path, priority) {
     <div>
       <div class="caption">${html(title)} · ${assisted ? "Assisted preview" : app ? build.mode : "Browser"}</div>
       <h2>${html(finding(v))}</h2>
+      ${offerTerms ? `<aside>Offer requires every term group · ${html(offerTerms)}</aside>` : ""}
       ${searchLabels.join("")}
       ${conditional ? `<aside><strong>Conditional</strong> · ${html(priority.gaps.join(" "))}</aside>` : ""}
     </div>

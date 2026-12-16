@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { hasProposedAd } from "./search.mjs";
+import { hasProposedAd, matchesSponsoredOffer } from "./search.mjs";
 
 const steps = ["Search", "Site", "Trial", "Download", "First launch", "App"];
 
@@ -11,6 +11,7 @@ export function decisionFrame({ frames, report }) {
 
 export function lost(visit) {
   const { frames, report, searches } = visit;
+  if (visit.paidSearch && !usedAd(visit)) return false;
   if (frames.at(-1)?.left) return true;
   if (!["left", "stuck"].includes(report?.outcome)) return false;
   const frame = decisionFrame(visit);
@@ -25,7 +26,8 @@ function earliest(...stops) {
 
 const usedAd = visit => visit.searches?.some(hasProposedAd) ?? false;
 const fromChannel = (stop, paid) => Boolean(stop?.paid) === paid ? stop : undefined;
-export const outsidePaidPlacement = visit => Boolean(visit.paidSearch) && !usedAd(visit);
+export const outsidePaidPlacement = visit => Boolean(visit.paidSearch) && !usedAd(visit) &&
+  !visit.searches?.some(search => search.unavailable && matchesSponsoredOffer(visit.sponsoredOffer, search.query));
 
 const circumstances = ["today", "query", "enough", "fallback"];
 

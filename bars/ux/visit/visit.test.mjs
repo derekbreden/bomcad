@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { digest } from "./build.mjs";
-import { results, origin, search, searchPage, readSearchCapture } from "./search.mjs";
+import { results, origin, search, searchPage, readSearchCapture, readSponsoredOffer } from "./search.mjs";
 import { finding, report } from "./report.mjs";
 import { brief, handoff, repeat, sameQuestion } from "./handoff.mjs";
 import { Preview } from "./desktop.mjs";
@@ -159,6 +159,76 @@ test("Live search keeps a captured query and records an unavailable refinement a
   Object.assign(visit, room.state);
   assert.equal(finding(visit), "Study limitation");
   assert.equal(handoff(visit, "missing").first, undefined);
+});
+
+test("A sponsored offer follows the reader’s exact capture across eligible wordings", async t => {
+  const path = join(folder(t), "offer.json");
+  const offer = {
+    title: "Fill in a free electrical estimate",
+    url: "https://www.bomcad.com/quoting-software/",
+    queryTerms: ["free", "mac", "estimate", "template", ["electrical", "electrician"]],
+  };
+  writeFileSync(path, JSON.stringify(offer));
+  const sponsoredOffer = readSponsoredOffer(path);
+  const alternatives = [{ title: "An editable worksheet", url: "https://estimate-guide.example/worksheet" },
+    { title: "Print a different estimate", url: "https://another.example/print" }];
+  const capturedAt = "2026-12-16T17:29:00.000Z";
+  const originalQuery = "free printable electrical estimate template Mac";
+  const saved = { query: originalQuery, capturedAt, list: alternatives };
+  const unchanged = structuredClone(saved);
+  const asked = [];
+  const room = Object.assign(Object.create(Room.prototype), {
+    state: { problems: [], paidSearch: true, sponsoredOffer }, searchCaptures: [saved],
+    liveSearch: async query => {
+      asked.push(query);
+      return { query, capturedAt, list: alternatives };
+    },
+    build: { filename: "test.dmg" }, server: { address: () => ({ port: 31211 }) },
+  });
+  const searchUrl = query => search + "?q=" + encodeURIComponent(query);
+  const route = async url => {
+    let response;
+    await room.route({
+      request: () => ({ method: () => "GET", url: () => url, isNavigationRequest: () => true }),
+      fulfill: fulfilled => { response = fulfilled; },
+    });
+    return response;
+  };
+  for (const query of [originalQuery, "Simple electrician estimate template MAC, free!"]) {
+    const { body } = await route(searchUrl(query));
+    assert.match(body, />Sponsored<[^]*Fill in a free electrical estimate[^]*An editable worksheet[^]*Print a different estimate/);
+    assert(body.includes(`value="${query}"`));
+    const observed = room.state.searches.at(-1);
+    assert.deepEqual(observed, { query, capturedAt, unavailable: false, proposedPosition: 1,
+      list: [{ title: offer.title, description: "", url: origin + "quoting-software/", sponsored: true }, ...alternatives] });
+  }
+  assert.deepEqual(asked, ["Simple electrician estimate template MAC, free!"]);
+  assert.deepEqual(room.searchCaptures[0], unchanged);
+
+  const unrelated = "free electrical estimate template machine";
+  const other = await route(searchUrl(unrelated));
+  assert.doesNotMatch(other.body, />Sponsored</);
+  assert.deepEqual(room.state.searches.at(-1).list, alternatives);
+  assert.equal((await route(alternatives[0].url)).status, 204);
+  assert(room.left);
+
+  room.liveSearch = undefined;
+  const uncaptured = "free Mac electrician estimate template";
+  const unavailable = await route(searchUrl(uncaptured));
+  assert.match(unavailable.body, /No results on this page/);
+  const missed = reader(["Search"], "left");
+  missed.frames[0].url = searchUrl(uncaptured);
+  Object.assign(missed, room.state, { searches: [room.state.searches.at(-1)] });
+  assert.equal(finding(missed), "Study limitation");
+  assert.equal(handoff(missed, "missing").first, undefined);
+
+  room.searchCaptures[0] = { ...saved, proposedPosition: 2 };
+  await route(searchUrl(originalQuery));
+  assert.equal(room.state.searches.at(-1).proposedPosition, 2);
+  assert.deepEqual(room.state.searches.at(-1).list, alternatives);
+
+  writeFileSync(path, JSON.stringify({ ...offer, queryTerms: ["Mac", []] }));
+  assert.throws(() => readSponsoredOffer(path), /group of alternative words/);
 });
 
 const visit = {

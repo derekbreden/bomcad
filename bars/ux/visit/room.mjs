@@ -5,7 +5,7 @@ import { join, resolve, sep } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { once } from "node:events";
 import { Desktop, Preview } from "./desktop.mjs";
-import { search, searchPage, origin, results, download, hasProposedAd } from "./search.mjs";
+import { search, searchPage, origin, results, download, hasProposedAd, matchesSponsoredOffer } from "./search.mjs";
 
 const chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const documents = "https://downloads.test/";
@@ -18,7 +18,7 @@ function asset(base, url) {
 }
 
 export class Room {
-  constructor(dir, home, entry = "match", searchCaptures = [], liveSearch) {
+  constructor(dir, home, entry = "match", searchCaptures = [], liveSearch, sponsoredOffer) {
     this.dir = dir;
     this.home = home;
     this.entry = entry;
@@ -28,8 +28,8 @@ export class Room {
     this.build = JSON.parse(readFileSync(join(home, "build.json")));
     this.desktop = this.build.mode === "Mac" ? new Desktop(home) : new Preview(home);
     this.documents = new Map();
-    const paidSearch = searchCaptures.some(hasProposedAd);
-    this.state = { frames: [], entry, build: this.build, problems: [], ...(paidSearch ? { paidSearch } : {}) };
+    const paidSearch = Boolean(sponsoredOffer) || searchCaptures.some(hasProposedAd);
+    this.state = { frames: [], entry, build: this.build, problems: [], sponsoredOffer, ...(paidSearch ? { paidSearch } : {}) };
     this.started = performance.now();
   }
 
@@ -114,7 +114,13 @@ export class Room {
         }
         if (!capture) this.fault("Live search results were unavailable.");
       }
-      const unavailable = this.captureUnavailable && !capture;
+      const offer = this.state.sponsoredOffer;
+      const eligible = matchesSponsoredOffer(offer, q);
+      if (eligible && capture && capture.proposedPosition === undefined) {
+        capture = { ...capture, list: [offer.result, ...capture.list], proposedPosition: 1 };
+      }
+      const unavailable = !capture && (this.captureUnavailable || eligible);
+      if (unavailable && !this.captureUnavailable) this.fault("Captured results for this sponsored placement were unavailable.");
       const list = unavailable ? [] : capture?.list ?? results(this.site, q, this.entry);
       this.state.searches ??= [];
       this.state.searches.push({ query: q, list, unavailable, capturedAt: capture?.capturedAt, proposedPosition: capture?.proposedPosition });

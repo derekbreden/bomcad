@@ -16,6 +16,27 @@ export function hasProposedAd({ list, proposedPosition }) {
   return proposedPosition > 0 && list?.[proposedPosition - 1]?.sponsored === true;
 }
 
+export function readSponsoredOffer(path) {
+  const offer = JSON.parse(readFileSync(path, "utf8"));
+  if (!Array.isArray(offer?.queryTerms) || !offer.queryTerms.length) {
+    throw Error("A sponsored offer needs query terms.");
+  }
+  const queryTerms = offer.queryTerms.map(term => {
+    const alternatives = Array.isArray(term) ? term : [term];
+    if (!alternatives.length || alternatives.some(word => typeof word !== "string" || !/^[\p{L}\p{N}]+$/u.test(word))) {
+      throw Error("Use a word or a group of alternative words for each query term.");
+    }
+    return alternatives.map(word => word.toLowerCase());
+  });
+  return { queryTerms, result: searchResult({ ...offer, sponsored: true }) };
+}
+
+export function matchesSponsoredOffer(offer, query) {
+  if (!offer) return false;
+  const terms = new Set(query.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []);
+  return offer.queryTerms.every(alternatives => alternatives.some(term => terms.has(term)));
+}
+
 function searchCapture({ query, capturedAt, list, proposedPosition }) {
   if (typeof query !== "string" || !query.trim() ||
       typeof capturedAt !== "string" || !Number.isFinite(Date.parse(capturedAt)) || !Array.isArray(list)) {
@@ -25,25 +46,26 @@ function searchCapture({ query, capturedAt, list, proposedPosition }) {
       (!Number.isInteger(proposedPosition) || proposedPosition < 1 || proposedPosition > list.length)) {
     throw Error("The proposed result must have a position in the result list.");
   }
+  return { query: query.trim(), capturedAt: new Date(capturedAt).toISOString(), list: list.map(searchResult), proposedPosition };
+}
+
+function searchResult(result) {
+  const { title, description = "", url: address, sponsored = false } = result ?? {};
+  if (typeof title !== "string" || !title.trim() || typeof description !== "string" || typeof address !== "string") {
+    throw Error("Each search result needs a title, URL and optional description.");
+  }
+  if (typeof sponsored !== "boolean") throw Error("Use a boolean to mark a sponsored result.");
+  const url = new URL(address);
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
+    throw Error("Search results need public web URLs.");
+  }
   const site = new URL(origin);
-  const entries = list.map(result => {
-    const { title, description = "", url: address, sponsored = false } = result ?? {};
-    if (typeof title !== "string" || !title.trim() || typeof description !== "string" || typeof address !== "string") {
-      throw Error("Each captured result needs a title, URL and optional description.");
-    }
-    if (typeof sponsored !== "boolean") throw Error("Use a boolean to mark a sponsored result.");
-    const url = new URL(address);
-    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
-      throw Error("Captured results need public web URLs.");
-    }
-    if (url.hostname === site.hostname || url.hostname === "www." + site.hostname) {
-      url.protocol = site.protocol;
-      url.hostname = site.hostname;
-      url.port = "";
-    }
-    return { title, description, url: url.href, ...(sponsored ? { sponsored } : {}) };
-  });
-  return { query: query.trim(), capturedAt: new Date(capturedAt).toISOString(), list: entries, proposedPosition };
+  if (url.hostname === site.hostname || url.hostname === "www." + site.hostname) {
+    url.protocol = site.protocol;
+    url.hostname = site.hostname;
+    url.port = "";
+  }
+  return { title, description, url: url.href, ...(sponsored ? { sponsored } : {}) };
 }
 
 function visibleResults() {

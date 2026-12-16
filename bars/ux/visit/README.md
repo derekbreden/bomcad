@@ -89,6 +89,31 @@ Compare offers at the same position, with the captured alternatives still in ord
 the offer through the page it opens and judge the result it promised. A reader who searches
 outside the tested placement gives evidence about the queries to target.
 
+Use `--sponsored-offer FILE` to try the same offer as a reader searches in their own words.
+This `estimate-offer.json` file scopes a printable estimate offer.
+
+```json
+{
+  "title": "Fill in a free electrical estimate",
+  "description": "Add your labor and parts in the browser and print a customer copy.",
+  "url": "https://bomcad.com/quoting-software/",
+  "queryTerms": ["free", "mac", "estimate", "template", ["electrical", "electrician"]]
+}
+```
+
+```sh
+node bars/ux/visit.mjs Ray --live-search BROWSER --sponsored-offer estimate-offer.json
+```
+
+The study matches whole words in any order and ignores case. Every term is required, and
+one word from each group of alternatives is enough. Here both “free electrician estimate
+template Mac” and “simple electrical estimate template Mac free” qualify. The reader’s
+exact query still supplies the other choices. The offer appears first among its captured
+results. A capture that already has a proposed result keeps that placement. For an
+isolated replay, supply the reader’s exact captures with `--search-results` in place of
+`--live-search`. The visit records the offer and its term groups so the report shows the
+study scope alongside what the reader actually searched for.
+
 ## Measuring the loop
 
 Every invocation starts with new output, a private home and an empty profile. The page

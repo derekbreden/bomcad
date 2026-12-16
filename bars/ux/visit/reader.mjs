@@ -8,7 +8,7 @@ import { captureSearch } from "./search.mjs";
 const [dir, home] = process.argv.slice(2);
 const study = JSON.parse(readFileSync(join(home, "study.json")));
 const liveSearch = study.searchBrowser && (query => captureSearch(query, study.searchBrowser));
-const room = new Room(dir, home, study.entry, study.searchCaptures, liveSearch);
+const room = new Room(dir, home, study.entry, study.searchCaptures, liveSearch, study.sponsoredOffer);
 Object.assign(room.state, { person: study.person, kind: "reader", supplied: Boolean(study.intent) });
 const elapsed = () => Date.now() - study.started;
 const text = value => ({ type: "text", text: value });

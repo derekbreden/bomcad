@@ -25,6 +25,12 @@ A repeat for “free electrician estimate template Mac” reopened the $447 cust
 A reader starting by name searched “simple electrician estimate template Mac free,”
 outside the exact placements supplied in that visit.
 
+The next study targeted Mac estimate searches that named an electrician or electrical
+work and asked for a template or printable copy. A name-only reader searched “free
+estimate template electrician Mac,” chose the sponsored offer and reopened an $855
+customer copy. He checked the labor and materials in the saved HTML. The system print
+dialog remains untested in that visit.
+
 ## Ruth needs to distinguish two checks for the same amount
 
 Ruth was checking a bank CSV against a client's Excel register. The captured results
