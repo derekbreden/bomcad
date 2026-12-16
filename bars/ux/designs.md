@@ -1,5 +1,29 @@
 # First-visit design experiments
 
+## Max needs both edges of a tunnel opening
+
+Max’s long HO passenger car rubs on a curved tunnel portal. His first useful result is
+two offsets from track center that he can mark on cardboard or in Tinkercad. The
+[captured search](evidence/tunnel/captured-results.png) offered several clearance calculators.
+Bomcad was absent. The replay ended after Max chose the result that described both
+swept distances.
+
+We gave five fresh readers the same situation, measured car and curve, and competing
+results. Each proposed result was inserted separately at the same position in the captured
+list.
+
+| What the result offered | What Max did |
+| --- | --- |
+| Captured results alone | Chose an existing calculator that named the inside and outside distances. The replay captured his choice at search. |
+| Distances for each edge of the opening | Entered his measurements. With 1 mm extra per side, he took away 26.9 mm inside and 26.2 mm outside from center, a total opening of 53.1 mm. He would use the marks for his cardboard check. |
+| [A full-size printable portal](evidence/tunnel/paper-in-search.png) | Chose the same existing calculator as the reader on the captured results alone. He wanted both distances to lay out his own opening. |
+| [Distances with an optional paper check](evidence/tunnel/cut-marks.png) | Both readers took the cut marks and finished. Each planned to check the car in cardboard and edit the opening in Tinkercad. |
+
+A scripted check downloaded and reopened the [paper portal](evidence/tunnel/paper-portal.png)
+and verified its 50 mm scale line. The readers finished with useful dimensions and chose
+their own physical check. The calculations cover a rectangular car on a steady curve.
+Natural ranking and the fit on a physical track remain open.
+
 ## Can Jo tell a caller to make the drive?
 
 Square says there’s one 700 × 32–47 Presta tube at Oak Street. Sam took a pickup call.
