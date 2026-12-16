@@ -28,6 +28,8 @@ pub struct ReleaseTicket {
     pub status: String,
     pub resolution: Option<Resolution>,
     pub check: bool,
+    #[serde(default)]
+    pub support: bool,
     pub verified_by: Option<String>,
     pub verified_at: Option<DateTime<Utc>>,
     pub requires: Vec<String>,
@@ -53,6 +55,7 @@ pub struct ReleaseReview {
     pub can_go: bool,
     pub tickets: Vec<ReleaseTicket>,
     pub decisions: Vec<ReleaseDecision>,
+    pub delivery: crate::ReleaseDelivery,
 }
 
 #[derive(Debug, Deserialize)]
@@ -226,6 +229,10 @@ fn evidence(
             status: issue.status,
             resolution: issue.resolution,
             check: qa,
+            support: issue
+                .labels
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case("support")),
             verified_by: verified.and_then(|e| e["by"].as_str()).map(str::to_owned),
             verified_at: verified.and(issue.resolved_at),
             requires,
@@ -263,7 +270,7 @@ fn evidence(
     Ok(tickets)
 }
 
-fn read(
+pub(crate) fn read(
     conn: &Connection,
     actor: &Actor,
     project_key: &str,
@@ -289,16 +296,10 @@ fn read(
             decisions.push(serde_json::from_str::<ReleaseDecision>(&row?)?);
         }
     }
-    let stamp = hex::encode(Sha256::digest(serde_json::to_vec(&(
-        &project.key,
-        &sprint,
-        &tickets,
-        decisions.len(),
-    ))?));
-    let can_decide = sprint.state == SprintState::Active
-        && !project.archived
-        && !is_agent_actor(actor)
+    let human = !project.archived && !is_agent_actor(actor);
+    let lead = human
         && (project.lead_id.as_ref() == Some(&actor.id) || actor.roles.contains(&Role::Admin));
+    let can_decide = sprint.state == SprintState::Active && lead;
     let can_go = !tickets.iter().any(|t| t.hold.is_some())
         && tickets.iter().any(|t| {
             t.in_scope
@@ -307,7 +308,29 @@ fn read(
                 && t.parent.is_none()
                 && positive(t.resolution)
         });
+    let approved = can_go
+        && decisions
+            .first()
+            .is_some_and(|d| d.approved && d.tickets == tickets);
+    let delivery = crate::delivery::delivery(
+        conn,
+        sprint_id,
+        &tickets,
+        &decisions,
+        approved,
+        approved && lead,
+        human,
+    )?;
+    let stamp = hex::encode(Sha256::digest(serde_json::to_vec(&(
+        &project.key,
+        &sprint,
+        &tickets,
+        decisions.len(),
+        delivery.deployments.len(),
+        delivery.replies.len(),
+    ))?));
     Ok(ReleaseReview {
+        delivery,
         stamp,
         tickets,
         decisions,

@@ -996,3 +996,141 @@ fn release_decisions_follow_verification_scope_and_reopens() {
     other.allowed_companies.push(bomcad_erp_core::CompanyCode::new("Z9"));
     assert!(Tickets::release_review(&db, &other, "MOB", &sprint.id).is_err());
 }
+
+#[test]
+fn release_delivery_follows_each_report_through_partial_rollout_failure_and_reopening() {
+    let db = TenantDb::open_in_memory().unwrap();
+    let lead = actor("Imani", Role::Engineer);
+    let rep = actor("Avi", Role::Engineer);
+    Tickets::create_project(
+        &db,
+        &lead,
+        request(json!({
+            "key":"MOB", "company":"US01", "name":"Mobile", "lead_id":lead.id,
+            "workflow_preset":"software", "board_kind":"scrum"
+        })),
+    )
+    .unwrap();
+    let sprint =
+        Tickets::create_sprint(&db, &lead, "MOB", request(json!({"name":"Friday"}))).unwrap();
+    Tickets::start_sprint(&db, &lead, "MOB", &sprint.id).unwrap();
+    let file = |title: &str, links: Value| {
+        Tickets::create_issue(&db,&rep,request(json!({
+        "project_key":"MOB","sprint_id":sprint.id,"title":title,"issue_type":"bug","initial_links":links
+    }))).unwrap().issue.key
+    };
+    let bug = file("First report", json!([]));
+    let duplicate = file(
+        "Another account",
+        json!([{"kind":"issue","relation":"duplicates","target_key":bug}]),
+    );
+    let resolve = |key: &str, resolution: &str| {
+        let version = Tickets::get_issue(&db, &rep, key).unwrap().issue.version;
+        Tickets::transition_issue(
+            &db,
+            &rep,
+            key,
+            request(json!({
+                "expected_version":version,"action":"Resolve","resolution":resolution
+            })),
+        )
+        .unwrap()
+    };
+    resolve(&duplicate, "duplicate");
+    let fixed = resolve(&bug, "fixed");
+    let review = || Tickets::release_review(&db, &lead, "MOB", &sprint.id).unwrap();
+    let approve = || {
+        Tickets::decide_release(
+            &db,
+            &lead,
+            "MOB",
+            &sprint.id,
+            request(json!({
+                "approved":true, "reason":"Verified on both devices", "stamp":review().stamp
+            })),
+        )
+        .unwrap()
+    };
+    let date = chrono::Local::now().date_naive();
+    let deploy = |actor: &Actor, stamp: &str, outcome: &str, reports: Value, version: &str| {
+        Tickets::record_deployment(
+            &db,
+            actor,
+            "MOB",
+            &sprint.id,
+            request(json!({
+                "version":version,"scope":"Enrolled devices", "evidence":"Build log and device checks",
+                "date":date,"stamp":stamp,"reports":reports,"outcome":outcome
+            })),
+        )
+    };
+    let reply = |stamp: &str, report: &str, confirmed: bool| {
+        Tickets::record_release_reply(
+            &db,
+            &rep,
+            "MOB",
+            &sprint.id,
+            request(json!({
+                "stamp":stamp,"date":date,"report":report,"channel":"email",
+                "note":"Confirmed receipt with customer","confirmed":confirmed
+            })),
+        )
+    };
+    let pending = || Tickets::release_follow_ups(&db, &rep, "MOB").unwrap();
+    let all = json!([bug, duplicate]);
+    assert!(deploy(&lead, &review().stamp, "full", all.clone(), "1").is_err());
+    let go = approve();
+    assert!(reply(&go.stamp, &bug, true).is_err());
+    assert!(deploy(&rep, &go.stamp, "full", all.clone(), "1").is_err());
+    assert!(deploy(&lead, &go.stamp, "full", json!([bug]), "1").is_err());
+    assert!(deploy(&lead, &go.stamp, "partial", json!(["SUP-1"]), "1").is_err());
+    assert!(deploy(&lead, &go.stamp, "full", all.clone(), "1 customer name").is_err());
+    let pilot = deploy(&lead, &go.stamp, "partial", json!([bug]), "1.1").unwrap();
+    assert_eq!(pilot.delivery.deployments[0].by, "Imani");
+    assert_eq!(pending()[0].ready, 1);
+    assert_eq!(pending()[0].waiting, 1);
+    assert!(reply(&go.stamp, &bug, true).is_err());
+    assert!(reply(&pilot.stamp, &duplicate, true).is_err());
+    assert!(reply(&pilot.stamp, &bug, false).is_err());
+    let answered = reply(&pilot.stamp, &bug, true).unwrap();
+    assert_eq!(answered.delivery.replies[0].actor_id, "Avi");
+    assert!(reply(&answered.stamp, &bug, true).is_err());
+    assert!(deploy(&lead, &pilot.stamp, "full", all.clone(), "1.1").is_err());
+    let full = deploy(&lead, &answered.stamp, "full", all.clone(), "1.1").unwrap();
+    assert_eq!(pending()[0].ready, 1);
+    reply(&full.stamp, &duplicate, true).unwrap();
+    assert!(pending().is_empty());
+    assert!(deploy(&lead, &review().stamp, "failed", all.clone(), "1.1").is_err());
+    let failed = deploy(&lead, &review().stamp, "withdrawn", json!([]), "1.1").unwrap();
+    assert_eq!(pending()[0].corrections, 2);
+    let corrected = reply(&failed.stamp, &bug, true).unwrap();
+    assert!(corrected.delivery.replies[2].correction);
+    assert_eq!(pending()[0].corrections, 1);
+    deploy(&lead, &corrected.stamp, "failed", json!([]), "1.2").unwrap();
+    let restored = deploy(&lead, &review().stamp, "full", all.clone(), "1.2").unwrap();
+    assert_eq!(pending()[0].ready, 2);
+    let last = reply(&restored.stamp, &bug, true).unwrap();
+    take(&db, &rep, &fixed, "Reopen", "Regression").unwrap();
+    assert!(reply(&last.stamp, &duplicate, true).is_err());
+    assert!(reply(&review().stamp, &duplicate, true).is_ok());
+    assert_eq!(pending()[0].corrections, 1);
+    resolve(&bug, "fixed");
+    let again = approve();
+    assert_eq!(again.delivery.deployments.len(), 5);
+    assert_eq!(again.delivery.deployments[0].decision, 1);
+    assert_eq!(again.delivery.replies.len(), 5);
+    assert_eq!(pending()[0].ready, 0);
+    assert_eq!(
+        deploy(&lead, &again.stamp, "full", all, "1.3")
+            .unwrap()
+            .delivery
+            .deployments[5]
+            .decision,
+        2
+    );
+    let mut outside = actor("Una", Role::Admin);
+    outside
+        .allowed_companies
+        .push(bomcad_erp_core::CompanyCode::new("Z9"));
+    assert!(Tickets::release_follow_ups(&db, &outside, "MOB").is_err());
+}

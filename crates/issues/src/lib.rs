@@ -6,6 +6,11 @@
 #![forbid(unsafe_code)]
 
 mod board;
+mod delivery;
+pub use delivery::{
+    Deployment, RecordDeploymentRequest, RecordReplyRequest, ReleaseDelivery, ReleaseFollowUps,
+    ReportFollowUp, ReportReply,
+};
 pub mod engine;
 mod fit;
 mod items;

@@ -9,6 +9,8 @@ use bomcad_issues::{
     IssueLink, IssuePage, IssueProject, IssueRelation, IssueType, LinkTarget, LinkedEntityKind,
     Priority, ProjectMetrics, Resolution, Sprint, SprintCompletionReport, SprintState,
     DecideReleaseRequest, ReleaseDecision, ReleaseReview, ReleaseTicket,
+    Deployment, RecordDeploymentRequest, RecordReplyRequest, ReleaseDelivery, ReleaseFollowUps,
+    ReportFollowUp, ReportReply,
     SprintVelocityEntry, StatusCategory, TransitionIssueRequest, UpdateIssueRequest,
     UpdateProjectRequest, Workflow, WorkflowPreset, WorkflowStatus, WorkflowTransition,
 };
@@ -155,6 +157,32 @@ pub async fn release_review(
     PathParams(path): PathParams<SprintPath>,
 ) -> ApiResult<ReleaseReview> {
     let review = IssueEngine::release_review(&ctx.db, ctx.actor(), &path.project_key, &path.sprint_id)?;
+    Ok(ApiOk::ok(review).with_tenant(ctx.tenant()))
+}
+
+pub async fn release_follow_ups(
+    ctx: TenantContext,
+    PathParams(path): PathParams<ProjectPath>,
+) -> ApiResult<Vec<ReleaseFollowUps>> {
+    let rows = IssueEngine::release_follow_ups(&ctx.db, ctx.actor(), &path.project_key)?;
+    Ok(ApiOk::ok(rows).with_tenant(ctx.tenant()))
+}
+
+pub async fn record_deployment(
+    ctx: TenantContext,
+    PathParams(path): PathParams<SprintPath>,
+    JsonBody(request): JsonBody<RecordDeploymentRequest>,
+) -> ApiResult<ReleaseReview> {
+    let review = IssueEngine::record_deployment(&ctx.db, ctx.actor(), &path.project_key, &path.sprint_id, request)?;
+    Ok(ApiOk::ok(review).with_tenant(ctx.tenant()))
+}
+
+pub async fn record_release_reply(
+    ctx: TenantContext,
+    PathParams(path): PathParams<SprintPath>,
+    JsonBody(request): JsonBody<RecordReplyRequest>,
+) -> ApiResult<ReleaseReview> {
+    let review = IssueEngine::record_release_reply(&ctx.db, ctx.actor(), &path.project_key, &path.sprint_id, request)?;
     Ok(ApiOk::ok(review).with_tenant(ctx.tenant()))
 }
 
@@ -497,6 +525,7 @@ impl_object_schema!(ReleaseTicket, "ReleaseTicket", {
     "status": String,
     "resolution": Option<Resolution>,
     "check": bool,
+    "support": bool,
     "verified_by": Option<String>,
     "verified_at": Option<DateTime<Utc>>,
     "requires": Vec<String>,
@@ -514,12 +543,80 @@ impl_object_schema!(ReleaseDecision, "ReleaseDecision", {
     "tickets": Vec<ReleaseTicket>,
 });
 
+impl_object_schema!(Deployment, "Deployment", {
+    "decision": u64,
+    "actor_id": String,
+    "by": String,
+    "at": DateTime<Utc>,
+    "date": NaiveDate,
+    "version": String,
+    "outcome": String,
+    "scope": String,
+    "evidence": String,
+    "reports": Vec<String>,
+});
+
+impl_object_schema!(RecordDeploymentRequest, "RecordDeploymentRequest", {
+    "stamp": String,
+    "date": NaiveDate,
+    "version": String,
+    "outcome": String,
+    "scope": String,
+    "evidence": String,
+    "reports": Vec<String>,
+});
+
+impl_object_schema!(ReportReply, "ReportReply", {
+    "actor_id": String,
+    "by": String,
+    "at": DateTime<Utc>,
+    "date": NaiveDate,
+    "deployment": u64,
+    "report": String,
+    "fix": String,
+    "correction": bool,
+    "channel": String,
+    "note": String,
+});
+
+impl_object_schema!(RecordReplyRequest, "RecordReplyRequest", {
+    "stamp": String,
+    "report": String,
+    "channel": String,
+    "date": NaiveDate,
+    "note": String,
+    "confirmed": bool,
+});
+
+impl_object_schema!(ReportFollowUp, "ReportFollowUp", {
+    "report": String,
+    "fix": String,
+    "eligible": bool,
+    "state": String,
+});
+
+impl_object_schema!(ReleaseDelivery, "ReleaseDelivery", {
+    "can_record": bool,
+    "can_reply": bool,
+    "deployments": Vec<Deployment>,
+    "replies": Vec<ReportReply>,
+    "reports": Vec<ReportFollowUp>,
+});
+
+impl_object_schema!(ReleaseFollowUps, "ReleaseFollowUps", {
+    "sprint_id": String,
+    "ready": u32,
+    "corrections": u32,
+    "waiting": u32,
+});
+
 impl_object_schema!(ReleaseReview, "ReleaseReview", {
     "stamp": String,
     "can_decide": bool,
     "can_go": bool,
     "tickets": Vec<ReleaseTicket>,
     "decisions": Vec<ReleaseDecision>,
+    "delivery": ReleaseDelivery,
 });
 
 impl_object_schema!(BoardColumn, "BoardColumn", {
