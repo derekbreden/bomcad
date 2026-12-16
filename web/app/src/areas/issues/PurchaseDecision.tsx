@@ -7,6 +7,7 @@ import { formatLocalTimestamp, triggerBlobDownload } from "../../lib/format";
 import { cost, currentApproval, signedSteps, supplierRevision, total, type Offer, type PurchaseEntry } from "./purchase";
 import { PurchaseFields, purchaseDraft, purchaseFields } from "./PurchaseFields";
 import { purchaseCopy } from "./purchaseCopy";
+import { PurchaseTiming } from "./PurchaseTiming";
 import { workBoard } from "./work";
 
 const signedAction: Record<string, string> = {
@@ -159,6 +160,7 @@ export function PurchaseDecision({ issue, offer, tenant, edit, refresh, budget, 
       </div>
     </div>
     <div className="purchase-breakdown"><Breakdown offer={offer} /></div>
+    {pending && <PurchaseTiming key={issue.key} company={issue.company} tenant={tenant} offer={offer} />}
     <div><small>Business case</small><p>{issue.description}</p></div>
     {budget && <div className="purchase-others">
       <div className="work-row">

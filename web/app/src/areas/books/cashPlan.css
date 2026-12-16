@@ -1,6 +1,6 @@
 .cash-plan {
   --cash-green: var(--accent-ink);
-  --cash-red: var(--danger-ink, #ba442e);
+  --cash-red: var(--err-ink);
   container: cash / inline-size;
   font-variant-numeric: tabular-nums;
   padding-bottom: 28px;

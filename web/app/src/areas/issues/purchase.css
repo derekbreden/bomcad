@@ -28,6 +28,19 @@
 .purchase-figures h3 { margin-block: 3px; }
 .purchase-figures > div + div { border-left: 1px solid var(--line-default); padding-left: 14px; }
 .purchase-breakdown strong { font-size: 15px; }
+.purchase-timing { border: 1px solid var(--line-default); border-radius: var(--radius-md); padding: 12px; }
+.purchase-timing summary { color: var(--accent-ink); font-weight: 560; cursor: pointer; }
+.purchase-timing > div, .timing-fields, .timing-fields label, .timing-result {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px;
+}
+.purchase-timing > div { margin-top: 10px; }
+.timing-fields { grid-template-columns: repeat(auto-fit, minmax(min(128px, 100%), 1fr)); }
+.timing-fields label { gap: 4px; }
+.timing-fields .input { min-width: 0; width: 100%; }
+.timing-delay { display: flex; align-items: center; gap: 6px; min-height: 30px; }
+.timing-result { background: var(--bg-subtle); padding: 12px; border-radius: var(--radius-md); font-variant-numeric: tabular-nums; }
+.timing-result .btn-link { justify-self: start; text-align: left; white-space: normal; }
+@media print { .purchase-timing { display: none; } }
 .purchase-signatures { gap: 8px; }
 .purchase-signatures li p { font-size: 12.5px; }
 .purchase-signatures b { font-weight: 560; }

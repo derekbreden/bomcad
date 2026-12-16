@@ -1,7 +1,37 @@
 import { describe, expect, it } from "vitest";
-import { cashProjection, dayPlus, emptyPlan, orchardSchedule, units, type CashSchedule } from "./cashPlan";
+import { cashProjection, dayPlus, emptyPlan, orchardSchedule, purchaseWindow, units, type CashSchedule } from "./cashPlan";
 
 describe("cash timing", () => {
+  it("waits for every later close to cover a purchase, including payroll and a delayed collection", () => {
+    const schedule: CashSchedule = {
+      as_of: "2026-12-15", through: "2027-03-15", opening: "6500", currency: "USD",
+      entries: [
+        { kind: "invoice", id: "a", label: "Shop", reference: "1", amount: "1100", date: "2026-12-29" },
+        { kind: "posted", id: "b", label: "Bonus", reference: "2", amount: "75", date: "2027-01-01" },
+        { kind: "invoice", id: "c", label: "Field", reference: "3", amount: "1200", date: "2027-03-06" },
+      ],
+    };
+    const plan = emptyPlan();
+    plan.items.push({ kind: "plan", id: "pay", label: "Payroll", reference: "", date: "2026-12-16",
+      amount: "-1800.00", end: "2026-12-16", every: 0 });
+    plan.reserve = "1000";
+    const current = cashProjection(schedule, plan)!;
+    expect(purchaseWindow(current, 480000, schedule.as_of)).toMatchObject({
+      from: "2026-12-29", gap: 110000, low: "2026-12-16", closing: -10000,
+    });
+    expect(purchaseWindow(current, 480000, "2026-12-29", 370000)).toMatchObject({ gap: 0, closing: 100000 });
+    expect(purchaseWindow(current, 480000, "2026-12-29", 370001)).toMatchObject({
+      from: undefined, before: { date: "2026-12-16" },
+    });
+    const delayed = cashProjection(schedule, plan, 14)!;
+    expect(purchaseWindow(delayed, 480000, "2026-12-29")?.from).toBe("2027-01-12");
+    expect(delayed.days.at(-1)?.closing).toBe(587500);
+    expect(purchaseWindow(delayed, 490000, "2027-01-12")?.from).toBeUndefined();
+    expect(purchaseWindow(delayed, 480000, "2026-12-14")).toBeNull();
+    expect(purchaseWindow(delayed, 480000, "2026-12-15", 480000)).toBeNull();
+    expect(delayed.days.map(d => d.baseline)).toEqual(current.days.map(d => d.baseline));
+    expect(plan.timing).toEqual({});
+  });
   it("keeps cents through a late collection, a year boundary and a different parts date", () => {
     const schedule = orchardSchedule("58754.05");
     const plan = emptyPlan();

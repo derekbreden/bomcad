@@ -48,14 +48,18 @@ export function units(text: string, currency: string) {
   return Number.isSafeInteger(n) ? n : NaN;
 }
 
-export function scheduleRows(schedule: CashSchedule, plan: CashPlan) {
+export function scheduleRows(schedule: CashSchedule, plan: CashPlan, collectionDelay = 0) {
   const { as_of: today, through, currency } = schedule;
   const resolve = (m: CashMovement) => {
     const change = plan.timing[movementKey(m)];
     const late = m.date < today;
     const expected = !late ? m.date : m.kind === "invoice" ? null : today;
     const proposed = change && change.original === m.date ? change.date : expected;
-    const chosen = proposed && proposed < today ? expected : proposed;
+    let chosen = proposed && proposed < today ? expected : proposed;
+    if (chosen && collectionDelay && m.kind === "invoice") {
+      const delayed = dayPlus(chosen, collectionDelay);
+      chosen = delayed <= through ? delayed : null;
+    }
     return { ...m, expected, chosen, key: movementKey(m), value: units(m.amount, currency) };
   };
   const rows = schedule.entries.map(resolve);
@@ -77,8 +81,8 @@ export function scheduleRows(schedule: CashSchedule, plan: CashPlan) {
 
 export type CashRow = ReturnType<typeof scheduleRows>[number];
 
-export function cashProjection(schedule: CashSchedule, plan: CashPlan) {
-  const rows = scheduleRows(schedule, plan);
+export function cashProjection(schedule: CashSchedule, plan: CashPlan, collectionDelay = 0) {
+  const rows = scheduleRows(schedule, plan, collectionDelay);
   const opening = units(schedule.opening, schedule.currency);
   const floor = units(plan.reserve, schedule.currency);
   let current = opening;
@@ -118,6 +122,25 @@ export function cashProjection(schedule: CashSchedule, plan: CashPlan) {
 }
 
 export type Projection = NonNullable<ReturnType<typeof cashProjection>>;
+
+export function purchaseWindow(projection: Projection, amount: number, date: string, deposit = 0) {
+  const { days, floor } = projection;
+  const selected = days.findIndex(day => day.date === date);
+  if (selected < 0 || !Number.isSafeInteger(amount) || amount <= 0 ||
+    !Number.isSafeInteger(deposit) || deposit < 0 || deposit >= amount || floor < 0) return null;
+  let from: string | undefined;
+  for (let i = days.length - 1; i >= 0; i--) {
+    if (days[i].closing - amount < floor) break;
+    from = days[i].date;
+  }
+  const after = days.slice(selected).reduce((a, b) => b.closing < a.closing ? b : a);
+  const prior = days.find(d => d.closing - deposit < floor);
+  const before = prior && prior.date < date ? prior : undefined;
+  const closing = after.closing - amount;
+  const gap = Math.max(0, floor - closing);
+  if (![closing, gap, ...(prior ? [prior.closing - deposit] : [])].every(Number.isSafeInteger)) return null;
+  return { from: prior ? undefined : from, before, low: after.date, closing, gap, prior };
+}
 
 export function orchardSchedule(opening: string): CashSchedule {
   const as_of = "2026-12-15";

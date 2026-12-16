@@ -1,9 +1,8 @@
 import { useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
 import { Plus, Printer } from "lucide-react";
-import { bomcadApi } from "../../api/client";
+import { useCashSchedule, readPlan } from "./useCashSchedule";
 import { DrawerModal } from "../../components/DrawerModal";
-import { currencyMinorUnits, formatMoney, formatShortDate, todayIsoDate } from "../../lib/format";
+import { currencyMinorUnits, formatMoney, formatShortDate } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
 import { printLedgerTable } from "./components/booksExportUtils";
 import {
@@ -16,49 +15,23 @@ const dateLabel = (date: string) => formatShortDate(date, true);
 type Money = (amount: number) => string;
 type Editor = CashRow | "add" | "reserve" | "reset";
 
-function planKey(tenant: string, company: string, viewer: string, account: string) {
-  return JSON.stringify(["bomcad.cash", tenant, company, viewer, account]);
-}
-
 export function CashPlanView({ account, name, sampleBalance }: {
   account: string; name: string; sampleBalance?: string;
 }) {
-  const { activeTenant, activeCompany, authUser, liveAuthenticated } = useAppState();
-  const today = todayIsoDate();
   const sample = useMemo(() => sampleBalance == null ? null : orchardSchedule(sampleBalance), [sampleBalance]);
-  const key = planKey(activeTenant, activeCompany ?? "", authUser?.email ?? "", account);
-  const query = useQuery({
-    queryKey: ["cash-plan", key, today],
-    queryFn: () => bomcadApi.booksOp<CashSchedule>(activeTenant, "books.cash.plan", {
-      company: activeCompany, account, as_of: today,
-    }),
-    enabled: !sample && liveAuthenticated && !!account,
-    refetchOnMount: "always", retry: false,
-  });
+  const { key, query, schedule } = useCashSchedule(account, sample);
   if (!sample && query.isError) return <p role="alert">Couldn’t read this account’s upcoming payments. <button
     className="btn-link" onClick={() => void query.refetch()}>Try again</button></p>;
-  const schedule = sample ?? (liveAuthenticated ? query.data : undefined);
   if (!schedule) return <p role="status">Reading the checkbook…</p>;
   return <Planner key={key} storageKey={key} schedule={schedule} account={name}
     sample={!!sample} refresh={sample ? undefined : () => void query.refetch()} />;
-}
-
-function readPlan(storage: Storage, key: string) {
-  const text = storage.getItem(key);
-  if (!text) return emptyPlan();
-  const value = JSON.parse(text) as CashPlan;
-  if (!value.timing || !Array.isArray(value.items) || typeof value.reserve !== "string") return emptyPlan();
-  return value;
 }
 
 function Planner({ schedule, account, storageKey, sample, refresh }: {
   schedule: CashSchedule; account: string; storageKey: string; sample: boolean; refresh?: () => void;
 }) {
   const { pushToast, activeTenantObj, activeTenant } = useAppState();
-  const [plan, setPlan] = useState(() => {
-    try { return readPlan(sample ? sessionStorage : localStorage, storageKey); }
-    catch { return emptyPlan(); }
-  });
+  const [plan, setPlan] = useState(() => readPlan(storageKey, sample));
   const [editing, edit] = useState<Editor | null>(null);
   const [tab, show] = useState<"payments" | "weeks">("payments");
   const [selected, select] = useState<number | null>(null);
