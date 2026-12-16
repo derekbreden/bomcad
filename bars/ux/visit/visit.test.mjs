@@ -9,6 +9,7 @@ import { results, origin, search, searchPage, download, readSearchCapture, readS
 import { finding, report } from "./report.mjs";
 import { brief, handoff, repeat, sameQuestion, stopAt } from "./handoff.mjs";
 import { Preview } from "./desktop.mjs";
+import { pdfViewer } from "./pdf.mjs";
 import { Room } from "./room.mjs";
 
 function folder(t) {
@@ -116,6 +117,41 @@ test("Trial and preview downloads open the actual HTML in the isolated document 
   });
   assert.equal(response.path, path);
   assert.match(response.headers["Content-Security-Policy"], /^sandbox; default-src 'none'/);
+});
+
+test("Only an explicitly opened study download supplies PDF bytes to the viewer", async () => {
+  let intercept;
+  let destination;
+  const room = Object.assign(Object.create(Room.prototype), {
+    documents: new Map(),
+    context: { newPage: () => ({
+      route: (_, handle) => { intercept = handle; },
+      goto: url => { destination = url; },
+    }) },
+  });
+  const name = "Garage & workshop.pdf";
+  const path = "/isolated/actual-download";
+  const download = url => ({ url: () => url, suggestedFilename: () => name, path: async () => path });
+  await room.keepDownload(download("blob:https://another.example/estimate"), new URL(origin).origin);
+  await assert.rejects(room.act("open " + name), /No such download/);
+  await room.keepDownload(download("blob:https://bomcad.com/estimate"), new URL(origin).origin);
+
+  function request(url, type = "document") {
+    return {
+      request: () => ({ url: () => url, method: () => "GET", resourceType: () => type,
+        isNavigationRequest: () => type === "document" }),
+      fulfill: response => response,
+      abort: () => "blocked",
+    };
+  }
+  assert.equal((await room.route(request(new URL("/" + encodeURIComponent(name), pdfViewer).href))).status, 404);
+  await room.act("open " + name);
+  assert.equal(destination, pdfViewer);
+  assert.match((await intercept(request(pdfViewer))).body, /Garage &amp; workshop\.pdf/);
+  assert.equal((await intercept(request(pdfViewer + "data", "fetch"))).path, path);
+  assert.equal(await intercept(request(pdfViewer + "data")), "blocked");
+  assert.equal(await intercept(request(pdfViewer + "other", "fetch")), "blocked");
+  assert.equal(await intercept(request("https://elsewhere.example/", "fetch")), "blocked");
 });
 
 test("Captured searches preserve a refinement and the choice to leave", async t => {
@@ -390,15 +426,15 @@ test("Exits, samples, assisted work, broken controls and scripts stay distinct",
   assert.equal(finding({ ...visit, report: null }), "Incomplete visit");
 });
 
-test("A saved PDF can be observed but an attempt to read it is a study limitation", async () => {
+test("An unsupported saved file can be observed but opening it is a study limitation", async () => {
   const room = Object.assign(Object.create(Room.prototype), { documents: new Map(), inApp: true });
   const source = "http://127.0.0.1:41121";
   await room.keepDownload({ url: () => "blob:" + source + "/estimate",
-    suggestedFilename: () => "Garage estimate.pdf", path: async () => "downloaded-pdf" }, source);
-  assert.match(room.notice, /^Downloaded Garage estimate\.pdf/);
+    suggestedFilename: () => "Garage estimate.xlsx", path: async () => "downloaded-sheet" }, source);
+  assert.match(room.notice, /^Downloaded Garage estimate\.xlsx/);
   assert.equal(room.documentLimit, undefined);
-  await room.act("open Garage estimate.pdf");
-  assert.match(room.notice, /^Opening Garage estimate\.pdf is outside the study\.$/);
+  await room.act("open Garage estimate.xlsx");
+  assert.match(room.notice, /^Opening Garage estimate\.xlsx is outside the study\.$/);
   assert.equal(room.inApp, true);
   const preview = reader(["Search", "Site", "Preview", "Preview"], "stuck");
   preview.frames.at(-1).documentLimit = room.documentLimit;

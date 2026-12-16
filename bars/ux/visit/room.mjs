@@ -5,6 +5,7 @@ import { basename, join, resolve, sep } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { once } from "node:events";
 import { Desktop, Preview } from "./desktop.mjs";
+import { isPdfViewer, openPdf, pdfReady } from "./pdf.mjs";
 import { search, searchPage, origin, results, download, hasProposedAd, matchesSponsoredOffer } from "./search.mjs";
 
 const chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
@@ -120,7 +121,7 @@ export class Room {
     if (new URL(downloaded.url()).origin !== sourceOrigin) return;
     const name = downloaded.suggestedFilename();
     const path = await downloaded.path();
-    const readable = /\.html?$/i.test(name);
+    const readable = /\.(?:html?|pdf)$/i.test(name);
     this.documents.set(name, readable ? path : null);
     this.notice = "Downloaded " + name + (readable ? "" : " · Opening this file is outside the study.");
   }
@@ -164,7 +165,8 @@ export class Room {
       return path ? route.fulfill({ path }) : route.fulfill({ status: 404, body: "Page not found" });
     }
     if (url.origin + "/" === documents) {
-      const path = this.documents.get(decodeURIComponent(url.pathname.slice(1)));
+      const name = decodeURIComponent(url.pathname.slice(1));
+      const path = /\.html?$/i.test(name) && this.documents.get(name);
       return path ? route.fulfill({ path, contentType: "text/html; charset=utf-8", headers: {
         "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:",
       } }) : route.fulfill({ status: 404, body: "Download not found" });
@@ -204,15 +206,21 @@ export class Room {
     const [op, ...rest] = action.split(" ");
     const value = rest.join(" ");
     if (op === "open" && this.documents.has(value)) {
-      if (!this.documents.get(value)) {
+      const path = this.documents.get(value);
+      if (!path) {
         this.documentLimit = "Opening " + value + " is outside the study.";
         this.notice = this.documentLimit;
         return;
       }
       this.inApp = false;
       this.page = await this.context.newPage();
-      await this.page.goto(documents + encodeURIComponent(value), { waitUntil: "domcontentloaded" });
-      this.notice = "Opened " + value;
+      if (/\.pdf$/i.test(value)) {
+        await openPdf(this.page, value, path);
+        this.notice = "Study PDF viewer · " + value;
+      } else {
+        await this.page.goto(documents + encodeURIComponent(value), { waitUntil: "domcontentloaded" });
+        this.notice = "Opened " + value;
+      }
       return;
     }
     if (op === "open" || op === "relaunch") {
@@ -243,6 +251,10 @@ export class Room {
     if (action === "wait") return wait(900);
     if (op === "search") {
       this.inApp = false;
+      while (isPdfViewer(this.page)) {
+        await this.page.close();
+        this.page = this.context.pages().at(-1) ?? await this.context.newPage();
+      }
       return this.page.goto(search + "?q=" + encodeURIComponent(value), {
         waitUntil: "domcontentloaded", timeout: this.liveSearch ? 30000 : undefined,
       });
@@ -312,8 +324,12 @@ export class Room {
       this.pending = null;
     }
     const url = this.inApp ? "" : this.page.url();
+    const pdf = !this.inApp && isPdfViewer(this.page);
+    if (pdf && !await pdfReady(this.page)) {
+      this.notice = this.documentLimit = "The saved PDF could not be displayed in the study viewer.";
+    }
     const surface = this.inApp ? this.build.mode : url.startsWith(search) ? "Search" :
-      url.startsWith(origin + "try/") ? "Trial" : url.startsWith(documents) ? "Document" : "Site";
+      url.startsWith(origin + "try/") ? "Trial" : pdf || url.startsWith(documents) ? "Document" : "Site";
     const data = this.inApp && !this.desktop.page ? Buffer.from(await this.desktop.send({ look: true }), "base64")
       : await (this.inApp ? this.desktop.page : this.page).screenshot({ type: "png", timeout: 5000 });
     if (data.toString("ascii", 1, 4) !== "PNG") throw Error("No screenshot returned.");
