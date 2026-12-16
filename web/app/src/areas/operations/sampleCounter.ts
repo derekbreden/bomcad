@@ -3,43 +3,10 @@ import { sampleCompanies } from "../../lib/studios";
 import { formatMoney, formatShortDate } from "../../lib/format";
 import type { StockMovementDto } from "../../types/domain";
 import { printLedgerTable } from "../books/components/booksExportUtils";
-import type { CounterCredit, CounterSale } from "../books/invoicePdf";
+import type { Receipt, SaleRequest } from "../../types/counter";
 import { cashChange, saleTotals } from "../books/receiptAmounts";
 import { sampleIssue } from "./InventorySample";
 import { refreshSampleSupply } from "./SalesSampleOrders";
-
-export interface Receipt {
-  invoice_id: string;
-  date: string;
-  counter_sale: CounterSale;
-  subtotal: string;
-  tax_amount: string;
-  grand_total: string;
-  amount_credited?: string;
-  amount_paid: string;
-  customer_id?: string;
-  customer_name: string;
-  lines: [{ description: string; quantity: string; unit_price: string }];
-}
-
-export interface SaleRequest {
-  receipt_id: string;
-  date: string;
-  currency: string;
-  company: string;
-  part_id: string;
-  plant: string;
-  storage_location: string;
-  lot_id?: string;
-  serial_no?: string;
-  quantity: string;
-  unit_price: string;
-  tax_rate: string;
-  amount_paid: string;
-  payment: CounterSale["payment"];
-  credit?: CounterCredit;
-  cash_tendered?: string;
-}
 
 type ShopReceipt = Receipt & { status: "paid"; due_date: string };
 

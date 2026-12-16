@@ -4,7 +4,7 @@ import { bomcadApi, formatApiError } from "../../../api/client";
 import { DrawerModal } from "../../../components/DrawerModal";
 import { formatMoney, formatShortDate, parseDecimal, todayIsoDate } from "../../../lib/format";
 import { useAppState } from "../../../state/AppStateContext";
-import type { CounterSale } from "../invoicePdf";
+import type { CounterSale } from "../../../types/counter";
 import { creditNumber, returnAmounts } from "../receiptAmounts";
 import { ContactPickerField, contactIdForName } from "./ContactsBookPanel";
 import "./creditForm.css";

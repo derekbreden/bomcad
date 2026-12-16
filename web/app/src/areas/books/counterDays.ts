@@ -1,5 +1,5 @@
 import { currencyMinorUnits } from "../../lib/format";
-import type { CounterSale } from "./invoicePdf";
+import type { CounterSale } from "../../types/counter";
 import { decimal } from "./receiptAmounts";
 
 interface Invoice {

@@ -1,5 +1,5 @@
 import { inBrowserSample } from "../../lib/browserSample";
-import { printShopReceipt, sellAtCounter, type Receipt, type SaleRequest } from "./sampleCounter";
+import { printShopReceipt, sellAtCounter } from "./sampleCounter";
 import { useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { bomcadApi, formatApiError } from "../../api/client";
@@ -8,7 +8,8 @@ import { cashChange, creditAmounts, saleTotals } from "../books/receiptAmounts";
 import { formatMoney, formatShortDate, todayIsoDate } from "../../lib/format";
 import { emitNavHints } from "../../lib/navHints";
 import { useAppState } from "../../state/AppStateContext";
-import { downloadInvoicePdf, type CounterSale } from "../books/invoicePdf";
+import { downloadInvoicePdf } from "../books/invoicePdf";
+import type { CounterSale, Receipt, SaleRequest } from "../../types/counter";
 import { CounterCreditPicker, CounterCreditSummary, useCounterCredits, type AvailableCredit } from "./CounterCreditPicker";
 import type { StockPositionRow } from "./InventoryRemnantsView";
 import "./StockEntry.css";

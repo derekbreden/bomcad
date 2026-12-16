@@ -5,7 +5,8 @@ import { todayIsoDate } from "../../lib/format";
 import { sampleCompanies } from "../../lib/studios";
 import type { LedgerMovementsResponse } from "../../types/domain";
 import { recordSampleMovement } from "./InventorySample";
-import { printShopReceipt, sellAtCounter, shopReceipts, type SaleRequest } from "./sampleCounter";
+import { printShopReceipt, sellAtCounter, shopReceipts } from "./sampleCounter";
+import type { SaleRequest } from "../../types/counter";
 import * as paper from "../books/components/booksExportUtils";
 
 const { slug, code } = sampleCompanies.smb_general;

@@ -9,7 +9,7 @@ import {
 } from "lucide-react";
 import { DrawerModal } from "../../../components/DrawerModal";
 import { bomcadApi, formatApiError } from "../../../api/client";
-import type { CounterSale } from "../invoicePdf";
+import type { CounterSale } from "../../../types/counter";
 import type { ItemRecord, PostalAddress } from "../../../types/domain";
 import { currencyMinorUnits, formatMoney, formatShortDate, parseDecimal, paymentTermsLabel, todayIsoDate } from "../../../lib/format";
 import {

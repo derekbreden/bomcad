@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { bomcadApi } from "../../api/client";
 import { currencyMinorUnits, formatMoney, formatShortDate } from "../../lib/format";
-import type { CounterCredit } from "../books/invoicePdf";
+import type { CounterCredit } from "../../types/counter";
 import { creditAmounts, decimal, moneyString } from "../books/receiptAmounts";
 
 interface Memo {
