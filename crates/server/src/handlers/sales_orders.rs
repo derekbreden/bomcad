@@ -23,7 +23,7 @@ use crate::envelope::{
     OptionalJsonBody, PathParams, QueryParams,
 };
 use crate::schema::{
-    ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, impl_object_schema, object_schema, qp_str,
+    ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, impl_object_schema, object_schema, qp_i32, qp_str,
 };
 
 #[derive(Debug, Deserialize)]
@@ -68,13 +68,13 @@ fn map_sales_err(err: SalesOrdersError) -> ApiError {
 
 impl QuerySchema for ListSalesQuotesQuery {
     fn query_params(reg: &mut SchemaRegistry) -> Vec<QueryParamSpec> {
-        vec![qp_str(reg, "company"), qp_str(reg, "customer_id")]
+        vec![qp_str(reg, "company"), qp_str(reg, "customer_id"), qp_i32(reg, "utc_offset_minutes")]
     }
 }
 
 impl QuerySchema for QuotePdfQuery {
     fn query_params(reg: &mut SchemaRegistry) -> Vec<QueryParamSpec> {
-        vec![qp_str(reg, "company")]
+        vec![qp_str(reg, "company"), qp_i32(reg, "utc_offset_minutes")]
     }
 }
 
@@ -127,6 +127,7 @@ impl ApiSchema for CreateSalesQuoteRequest {
                 ("customer_id", String::schema(r), true),
                 ("title", String::schema(r), true),
                 ("quote_date", String::schema(r), false),
+                ("utc_offset_minutes", i32::schema(r), false),
                 ("valid_until", String::schema(r), false),
                 ("mode", String::schema(r), false),
                 ("lines", Vec::<JsonValue>::schema(r), false),
@@ -145,6 +146,9 @@ impl ApiSchema for AwardSalesQuoteRequest {
                 ("company", String::schema(r), false),
                 ("plant", String::schema(r), false),
                 ("selected_qty", JsonValue::schema(r), true),
+                ("requested_ship_date", String::schema(r), false),
+                ("production_start", String::schema(r), false),
+                ("utc_offset_minutes", i32::schema(r), false),
                 ("customer_po", String::schema(r), false),
                 ("create_work_order", bool::schema(r), false),
                 ("deposit_pct", JsonValue::schema(r), false),
@@ -162,6 +166,7 @@ impl ApiSchema for ConvertEstimateToSalesOrderRequest {
                 ("plant", String::schema(r), false),
                 ("customer_id", String::schema(r), false),
                 ("customer_name", String::schema(r), false),
+                ("utc_offset_minutes", i32::schema(r), false),
                 ("currency", String::schema(r), false),
                 ("requested_ship_date", String::schema(r), false),
                 ("customer_po", String::schema(r), false),

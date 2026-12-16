@@ -44,6 +44,7 @@ pub struct ConvertEstimateLineInput {
 
 #[derive(Debug, Deserialize)]
 pub struct ConvertEstimateToSalesOrderRequest {
+    pub utc_offset_minutes: Option<i16>,
     #[serde(default)]
     pub company: Option<String>,
     #[serde(default)]
@@ -115,7 +116,7 @@ pub fn convert_estimate_to_sales_order(
         None => company_currency(db, &company)?,
     };
 
-    let today = Utc::now().date_naive();
+    let today = bomcad_erp_core::calendar::business_date(Utc::now(), req.utc_offset_minutes);
     let requested_date = parse_date_opt(req.requested_ship_date.as_deref(), "requested_ship_date")?
         .unwrap_or(today + chrono::Duration::days(14));
 
@@ -635,7 +636,7 @@ mod tests {
             "id": id,
             "company": "US01",
             "customer_id": "CUST-EST-1",
-            "quote_date": Utc::now().date_naive(),
+            "quote_date": bomcad_erp_core::calendar::business_date(Utc::now(), None),
             "valid_until": valid_until,
             "title": format!("Estimate {id}"),
             "status": status,
@@ -670,6 +671,7 @@ mod tests {
 
     fn sample_convert_req() -> ConvertEstimateToSalesOrderRequest {
         ConvertEstimateToSalesOrderRequest {
+            utc_offset_minutes: None,
             company: Some("US01".to_string()),
             plant: Some("P100".to_string()),
             customer_id: Some("CUST-EST-1".to_string()),
@@ -691,7 +693,7 @@ mod tests {
     fn convert_estimate_rejects_expired_declined_superseded_and_converted_without_creating_so() {
         let db = seed_estimate_db();
         let company = CompanyCode::new("US01");
-        let today = Utc::now().date_naive();
+        let today = bomcad_erp_core::calendar::business_date(Utc::now(), None);
         let past = today - chrono::Duration::days(2);
         let future = today + chrono::Duration::days(20);
 

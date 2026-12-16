@@ -370,7 +370,7 @@ pub fn get_customer_360_with_members(
             "utilization_pct": utilization_pct,
             "available_credit": available_credit,
         },
-        "quotes": crate::orders_service::quotes::quote_rows(db, &company, quotes)?,
+        "quotes": crate::orders_service::quotes::quote_rows(db, &company, quotes, None)?,
         "orders": orders,
         "open_invoices": open_invoices,
         "credit_history": credit_history,

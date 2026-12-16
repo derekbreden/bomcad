@@ -81,6 +81,52 @@ pub(super) struct RevisionOrder<'a> {
     pub requested: Option<NaiveDate>,
 }
 
+pub(super) fn order_dates(
+    quote: &QuoteEstimateRecord,
+    request: &AwardSalesQuoteRequest,
+    today: NaiveDate,
+    lead_days: i64,
+    selected_qty: Decimal,
+    revision: Option<&RevisionOrder<'_>>,
+) -> SalesOrdersResult<(NaiveDate, NaiveDate)> {
+    if let (Some(reviewed), Some(chosen)) = (
+        revision.and_then(|r| r.requested),
+        request.requested_ship_date,
+    ) && reviewed != chosen
+    {
+        return Err(SalesOrdersError::Validation(format!(
+            "This revision was accepted for {reviewed}. Keep that date or revise the quote."
+        )));
+    }
+    let quoted = quote
+        .lines
+        .first()
+        .and_then(|line| line.configuration_json.as_ref())
+        .and_then(|cfg| cfg["requested_ship_date"].as_str());
+    let days = quote
+        .qty_options
+        .iter()
+        .find(|opt| opt.qty == selected_qty)
+        .and_then(|opt| opt.lead_time_days)
+        .map_or(lead_days, |n| n.max(1) as i64);
+    let due = request
+        .requested_ship_date
+        .or(parse_date_opt(quoted, "requested ship date")?)
+        .unwrap_or_else(|| today + chrono::Duration::days(days));
+    if due < today {
+        return Err(SalesOrdersError::Validation(
+            "Choose today or a future requested ship date.".into(),
+        ));
+    }
+    let start = request.production_start.unwrap_or(today);
+    if start < today || start > due {
+        return Err(SalesOrdersError::Validation(
+            "Start production between today and the requested ship date.".into(),
+        ));
+    }
+    Ok((due, start))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BatchComponent {

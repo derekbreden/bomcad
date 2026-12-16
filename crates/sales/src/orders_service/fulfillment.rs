@@ -1,6 +1,8 @@
 //! Sales order fulfillment execution: multi-plant shipment with diagnostic guards,
 //! rescheduling, and cancellation.
 
+mod schedule;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_erp_core::{
@@ -594,7 +596,7 @@ pub fn reschedule_order(
     }
 
     let mut updated = stored.data;
-    updated.requested_date = Some(new_date);
+    let previous = updated.requested_date.replace(new_date);
     let new_date_str = new_date.to_string();
     for l in &mut updated.lines {
         l.requested_date = Some(new_date);
@@ -607,33 +609,24 @@ pub fn reschedule_order(
             );
         }
     }
-    db.with_writer_tx(|tx| MasterStore::update(tx, &updated, stored.version))?;
-
-    let ev = EventEnvelope::new(
-        company.clone(),
-        Some(updated.plant_id.clone()),
-        &caller.actor.id,
-        "sales",
-        "so",
-        so_id,
-        "so.rescheduled",
-        json!({
-            "sales_order_id": so_id,
-            "new_requested_date": new_date.to_string(),
-            "reason": req.reason.unwrap_or_else(|| "Rescheduled via API".to_string()),
-        }),
-    );
-    db.append(&[ev])?;
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("Requested ship date changed");
+    let jobs = schedule::save(db, caller, &updated, stored.version, previous, new_date, reason)?;
 
     let event = json!({
         "kind": "so.rescheduled",
+        "work_order_ids": jobs,
         "company": company.as_str(),
         "sales_order_id": updated.id,
         "requested_date": new_date.to_string(),
         "actor": caller.actor.id,
     });
     Ok(SalesOrdersOutcome::with_event(
-        json!({ "sales_order": updated }),
+        json!({ "sales_order": updated, "work_order_ids": jobs }),
         event,
     ))
 }

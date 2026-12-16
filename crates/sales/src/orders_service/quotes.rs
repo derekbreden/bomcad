@@ -10,6 +10,7 @@ use bomcad_docs_pdf::{
     PartyAddress, QtyBreakTier as PdfQtyBreakTier, QuoteKind, QuoteLineItem, QuotePdfDoc,
     QuotePricing, quote::QuoteState, render_quote_pdf,
 };
+use bomcad_erp_core::calendar::business_date;
 use bomcad_erp_core::{
     Authorizer, CompanyCode, CustomerId, ErpError, ErpResult, EventEnvelope, EventFilter, EventStore,
     FiscalPeriod, JournalEntry, JournalLine, PartId, Permission, PlantId, Qty, Revision, Unit,
@@ -53,6 +54,7 @@ fn default_qty_breaks() -> Vec<u32> {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ListSalesQuotesQuery {
+    pub utc_offset_minutes: Option<i16>,
     #[serde(default)]
     pub company: Option<String>,
     #[serde(default)]
@@ -61,6 +63,7 @@ pub struct ListSalesQuotesQuery {
 
 #[derive(Debug, Deserialize)]
 pub struct CreateSalesQuoteRequest {
+    pub utc_offset_minutes: Option<i16>,
     #[serde(default)]
     pub id: Option<String>,
     #[serde(default)]
@@ -85,6 +88,9 @@ pub struct CreateSalesQuoteRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct AwardSalesQuoteRequest {
+    pub utc_offset_minutes: Option<i16>,
+    pub requested_ship_date: Option<NaiveDate>,
+    pub production_start: Option<NaiveDate>,
     #[serde(default)]
     pub company: Option<String>,
     #[serde(default)]
@@ -102,6 +108,7 @@ pub struct AwardSalesQuoteRequest {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct QuotePdfQuery {
+    pub utc_offset_minutes: Option<i16>,
     #[serde(default)]
     pub company: Option<String>,
 }
@@ -421,8 +428,9 @@ pub(crate) fn quote_rows(
     db: &TenantDb,
     company: &CompanyCode,
     quotes: impl IntoIterator<Item = QuoteEstimateRecord>,
+    utc_offset_minutes: Option<i16>,
 ) -> ErpResult<Vec<Value>> {
-    let today = Utc::now().date_naive();
+    let today = business_date(Utc::now(), utc_offset_minutes);
     let statuses = history::read(db, company)?;
     quotes
         .into_iter()
@@ -464,7 +472,7 @@ pub fn list_quotes(
     let visible = list_all_master::<QuoteEstimateRecord>(db, &company)?
         .into_iter()
         .filter(|q| cust_filter.is_none_or(|cid| q.customer_id.as_str() == cid));
-    let quotes = quote_rows(db, &company, visible)?;
+    let quotes = quote_rows(db, &company, visible, query.utc_offset_minutes)?;
 
     Ok(SalesOrdersOutcome::ok(json!({
         "company": company.as_str(),
@@ -493,7 +501,7 @@ pub fn create_quote(
         ));
     }
 
-    let today = Utc::now().date_naive();
+    let today = business_date(Utc::now(), req.utc_offset_minutes);
     let quote_date = parse_date_opt(req.quote_date.as_deref(), "quote_date")?.unwrap_or(today);
     let valid_until = parse_date_opt(req.valid_until.as_deref(), "valid_until")?
         .or_else(|| Some(quote_date + chrono::Duration::days(30)));
@@ -585,10 +593,10 @@ pub fn award_quote(
         )));
     }
 
-    let (plant, mut lead_days) = configuration::award_schedule(db, &quote, req.plant.as_deref())?;
+    let (plant, lead_days) = configuration::award_schedule(db, &quote, req.plant.as_deref())?;
     Authorizer::check(caller.actor, Permission::WriteDraft, &company, Some(&plant))?;
 
-    let today = Utc::now().date_naive();
+    let today = business_date(Utc::now(), req.utc_offset_minutes);
     let prior_lifecycle_status =
         ensure_quote_awardable(db, &company, &quote.id, Some(&quote), today)?;
 
@@ -599,15 +607,16 @@ pub fn award_quote(
             "Create the work order for the approved batch with the sales order.".into(),
         ));
     }
-    if let Some(date) = revision.as_ref().and_then(|rev| rev.requested) {
-        lead_days = (date - today).num_days();
-    }
     let selected_qty = req.selected_qty.parse("selected_qty")?;
     if selected_qty <= Decimal::ZERO {
         return Err(SalesOrdersError::Validation(
             "selected_qty must be positive".into(),
         ));
     }
+
+    let (requested_date, production_start) = configuration::order_dates(
+        &quote, &req, today, lead_days, selected_qty, revision.as_ref(),
+    )?;
 
     let customer = db
         .with_reader(|conn| {
@@ -693,9 +702,6 @@ pub fn award_quote(
                 ))
             })?;
         opt.selected = true;
-        if let Some(ld) = opt.lead_time_days {
-            lead_days = ld.max(1) as i64;
-        }
         let first_ql = quote.lines.first();
         let is_mto = first_ql.is_some_and(configuration::is_configured);
         let raw_item_id = first_ql
@@ -734,7 +740,7 @@ pub fn award_quote(
             qty_shipped: Decimal::ZERO,
             unit: Unit::Ea,
             unit_price: eff_unit_price,
-            requested_date: Some(today + chrono::Duration::days(lead_days)),
+            requested_date: Some(requested_date),
             wbs_id: None,
             configuration_json: first_ql.and_then(|l| l.configuration_json.clone()),
             configured_sku: first_ql
@@ -789,7 +795,7 @@ pub fn award_quote(
                 qty_shipped: Decimal::ZERO,
                 unit: l.unit,
                 unit_price: l.unit_price,
-                requested_date: Some(today + chrono::Duration::days(lead_days)),
+                requested_date: Some(requested_date),
                 wbs_id: None,
                 configuration_json: l.configuration_json.clone(),
                 configured_sku: l
@@ -940,7 +946,6 @@ pub fn award_quote(
     let so_id = format!("SO-{}-{so_seq:04}", today.format("%Y"));
 
     let canonical_customer_id = customer.id.clone();
-    let requested_date = today + chrono::Duration::days(lead_days);
     let so_record = SalesOrderRecord {
         id: so_id.clone(),
         company: company.clone(),
@@ -985,7 +990,7 @@ pub fn award_quote(
                 wbs_id: None,
                 bom_id: None,
                 routing_id: Some(plan.routing_id.as_str().to_string()),
-                start_date: today,
+                start_date: production_start,
                 due_date: requested_date,
                 status: wo_status,
                 cad_commit: None,
@@ -1114,7 +1119,7 @@ pub fn award_quote(
                 functional_currency: currency,
                 fx_rate: Decimal::ONE,
                 standard_unit_cost: None,
-                planned_start: today,
+                planned_start: production_start,
                 planned_due: requested_date,
                 git_commit: None,
                 reservations: plan.reservations,
@@ -1323,7 +1328,7 @@ pub fn render_quote_pdf_bytes(
     let status = resolve_quote_lifecycle_status(
         &quote,
         statuses.get(&quote.id).map(|event| event.status.as_str()),
-        Utc::now().date_naive(),
+        business_date(Utc::now(), query.utc_offset_minutes),
     );
     let state = match status.as_str() {
         "draft" | "sent" => QuoteState::Open,
@@ -1373,6 +1378,7 @@ pub fn render_quote_pdf_bytes(
 
 #[cfg(test)]
 mod tests {
+    mod dates;
     mod revision;
 
     use bomcad_erp_core::{Actor, Role};
@@ -1473,7 +1479,7 @@ mod tests {
         award.plant = None;
         let result = award_quote(&db, caller, "QT-VALVE", award).unwrap();
         let order = &result.data["sales_order_record"];
-        assert_eq!(order["requested_date"], (Utc::now().date_naive() + chrono::Duration::days(8)).to_string());
+        assert_eq!(order["requested_date"], (business_date(Utc::now(), None) + chrono::Duration::days(8)).to_string());
         let line = &order["lines"][0];
         assert_eq!(line["qty_ordered"], "3");
         assert_eq!(line["unit_price"], "720.00");
@@ -1510,13 +1516,9 @@ mod tests {
             },
             "QT-DEP-SOD-1",
             AwardSalesQuoteRequest {
-                company: Some("US01".to_string()),
-                plant: Some("P100".to_string()),
-                selected_qty: FlexDec::Int(5),
                 customer_po: Some("PO-100".to_string()),
-                create_work_order: false,
                 deposit_pct: Some(FlexDec::Int(25)),
-                part_id: None,
+                ..default_award_req()
             },
         )
         .expect_err("sales rep cannot post cash deposit GL entry");
@@ -1543,13 +1545,9 @@ mod tests {
             },
             "QT-DEP-SOD-1",
             AwardSalesQuoteRequest {
-                company: Some("US01".to_string()),
-                plant: Some("P100".to_string()),
-                selected_qty: FlexDec::Int(5),
                 customer_po: Some("PO-100".to_string()),
-                create_work_order: false,
                 deposit_pct: Some(FlexDec::Int(0)),
-                part_id: None,
+                ..default_award_req()
             },
         )
         .expect("sales rep can award quote with zero deposit");
@@ -1565,13 +1563,9 @@ mod tests {
             },
             "QT-DEP-SOD-2",
             AwardSalesQuoteRequest {
-                company: Some("US01".to_string()),
-                plant: Some("P100".to_string()),
-                selected_qty: FlexDec::Int(5),
                 customer_po: Some("PO-200".to_string()),
-                create_work_order: false,
                 deposit_pct: Some(FlexDec::Int(25)),
-                part_id: None,
+                ..default_award_req()
             },
         )
         .expect("accountant can award quote with deposit");
@@ -1628,6 +1622,9 @@ mod tests {
 
     fn default_award_req() -> AwardSalesQuoteRequest {
         AwardSalesQuoteRequest {
+            requested_ship_date: None,
+            production_start: None,
+            utc_offset_minutes: None,
             company: Some("US01".to_string()),
             plant: Some("P100".to_string()),
             selected_qty: FlexDec::Int(5),
@@ -1641,7 +1638,7 @@ mod tests {
     #[test]
     fn award_quote_rejects_declined_and_superseded_with_conflict() {
         let db = seed_quote_fixture("QT-BASE");
-        let today = Utc::now().date_naive();
+        let today = business_date(Utc::now(), None);
         let future = Some(today + chrono::Duration::days(15));
         seed_quote_with_state(&db, "QT-DECLINED", QuoteStatus::Declined, future, None);
         seed_quote_with_state(&db, "QT-SUPER", QuoteStatus::Sent, future, None);
@@ -1699,7 +1696,7 @@ mod tests {
     #[test]
     fn award_quote_rejects_expired_quotes_with_validation() {
         let db = seed_quote_fixture("QT-BASE-EXP");
-        let today = Utc::now().date_naive();
+        let today = business_date(Utc::now(), None);
         let past = Some(today - chrono::Duration::days(1));
         let future = Some(today + chrono::Duration::days(10));
         seed_quote_with_state(&db, "QT-LAPSED", QuoteStatus::Sent, past, None);
@@ -1740,7 +1737,7 @@ mod tests {
     #[test]
     fn list_quotes_hydrates_lifecycle_status_for_lapsed_and_crm_states() {
         let db = seed_quote_fixture("QT-ACTIVE");
-        let today = Utc::now().date_naive();
+        let today = business_date(Utc::now(), None);
         let past = Some(today - chrono::Duration::days(2));
         let future = Some(today + chrono::Duration::days(20));
 
@@ -1782,7 +1779,7 @@ mod tests {
             },
             ListSalesQuotesQuery {
                 company: Some("US01".to_string()),
-                customer_id: None,
+                ..Default::default()
             },
         )
         .expect("list quotes");

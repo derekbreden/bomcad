@@ -3453,8 +3453,8 @@ fn apply_execution_order_projections_in_tx(
             let qty_scrap = get_decimal(inner, &["qty_scrapped", "scrap_qty"])
                 .unwrap_or(Decimal::ZERO);
             let start_date =
-                get_str(inner, &["start_date", "date"]).map(ToOwned::to_owned);
-            let due_date = get_str(inner, &["due_date"]).map(ToOwned::to_owned);
+                get_str(inner, &["planned_start", "start_date", "date"]).map(ToOwned::to_owned);
+            let due_date = get_str(inner, &["planned_due", "due_date"]).map(ToOwned::to_owned);
             let so_id = get_str(inner, &["sales_order_id"]).map(ToOwned::to_owned);
             let wbs_id = get_str(inner, &["wbs_id", "wbs"]).map(ToOwned::to_owned);
             let payload_json = serde_json::to_string(p).unwrap_or_else(|_| "{}".to_string());
@@ -3528,10 +3528,11 @@ fn apply_execution_order_projections_in_tx(
                 } else {
                     old_scrap
                 };
-                let next_start = get_str(p, &["start_date", "new_start_date"])
+                let schedule = p.get("record").unwrap_or(p);
+                let next_start = get_str(schedule, &["new_planned_start", "start_date", "new_start_date"])
                     .map(ToOwned::to_owned)
                     .or(old_start);
-                let next_due = get_str(p, &["due_date", "new_due_date"])
+                let next_due = get_str(schedule, &["new_planned_due", "due_date", "new_due_date"])
                     .map(ToOwned::to_owned)
                     .or(old_due);
                 let merged = merge_json_payload(&old_payload, p);
