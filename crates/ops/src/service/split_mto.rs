@@ -304,6 +304,22 @@ pub fn split_work_order(
         )));
     }
 
+    if let Some(sales_id) = orig_stored.data.sales_order_id.as_deref()
+        && let Some(sale) =
+            db.with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, sales_id))?
+        && sale.data.company == company
+        && sale.data.lines.iter().any(|line| {
+            line.item_id == orig_stored.data.item_id
+                && line
+                    .configuration_json
+                    .as_ref()
+                    .is_some_and(|config| config["study"].is_object())
+        })
+    {
+        return Err(OpsServiceError::Validation(
+            "Engineering approved this exact batch. Review separate production runs before splitting the order.".into(),
+        ));
+    }
     let split_qty = req.split_qty.parse("split_qty")?;
     let completed_qty = ops
         .work_order(&orig_wo_id)
@@ -387,6 +403,7 @@ pub fn split_work_order(
                     })?
                     .unwrap_or_else(|| res.part_id.as_str().to_string());
                 base_components.push(WorkOrderComponentRecord {
+                    qty_fixed: Decimal::ZERO,
                     part_id: res.part_id.clone(),
                     description,
                     qty_required: res.required_qty.value,
@@ -400,13 +417,15 @@ pub fn split_work_order(
     let mut parent_components = Vec::with_capacity(base_components.len());
     let mut child_components = Vec::with_capacity(base_components.len());
     for comp in base_components {
-        let qty_per_assembly = if orig_qty > Decimal::ZERO {
-            comp.qty_required / orig_qty
-        } else {
-            Decimal::ZERO
-        };
-        let child_req = (qty_per_assembly * split_qty).round_dp(6).normalize();
-        let new_parent_req = (comp.qty_required - child_req).round_dp(6).normalize();
+        if comp.qty_fixed < Decimal::ZERO || comp.qty_fixed > comp.qty_required {
+            return Err(OpsServiceError::Validation(format!(
+                "Check the fixed batch quantity for {} before splitting.", comp.part_id
+            )));
+        }
+        let variable = comp.qty_required - comp.qty_fixed;
+        let split_variable = (variable * split_qty / orig_qty).round_dp(4);
+        let child_req = (split_variable + comp.qty_fixed).normalize();
+        let new_parent_req = (comp.qty_required - split_variable).normalize();
         if new_parent_req < comp.qty_issued {
             return Err(OpsServiceError::Validation(format!(
                 "Cannot split {} units off work order '{}': component '{}' already has {} {} issued to WIP, exceeding the reduced parent requirement ({} {}). Return excess kitted stock before splitting.",
@@ -421,6 +440,7 @@ pub fn split_work_order(
         }
         if new_parent_req > Decimal::ZERO {
             parent_components.push(WorkOrderComponentRecord {
+                qty_fixed: comp.qty_fixed,
                 part_id: comp.part_id.clone(),
                 description: comp.description.clone(),
                 qty_required: new_parent_req,
@@ -430,6 +450,7 @@ pub fn split_work_order(
         }
         if child_req > Decimal::ZERO {
             child_components.push(WorkOrderComponentRecord {
+                qty_fixed: comp.qty_fixed,
                 part_id: comp.part_id,
                 description: comp.description,
                 qty_required: child_req,
@@ -737,9 +758,10 @@ mod tests {
                     priority: "normal".into(),
                     is_rush: false,
                     components: vec![WorkOrderComponentRecord {
+                        qty_fixed: Decimal::from(2),
                         part_id: PartId::new("MHC-CAST-01"),
                         description: "Casting".into(),
-                        qty_required: Decimal::from(20),
+                        qty_required: Decimal::from(22),
                         qty_issued: Decimal::ZERO,
                         unit: Unit::Ea,
                     }],
@@ -799,7 +821,17 @@ mod tests {
         assert_eq!(child_wo.plant, p200);
         assert_eq!(child_wo.reservations.len(), 1);
         assert_eq!(child_wo.reservations[0].part_id, PartId::new("MHC-CAST-01"));
-        assert_eq!(child_wo.reservations[0].required_qty.value, Decimal::from(8));
+        assert_eq!(
+            child_wo.reservations[0].required_qty.value,
+            Decimal::from(10)
+        );
+        let parent = db
+            .with_reader(|conn| MasterStore::get::<WorkOrderRecord>(conn, "WO-P200-01"))
+            .unwrap()
+            .unwrap()
+            .data;
+        assert_eq!(parent.components[0].qty_fixed, Decimal::from(2));
+        assert_eq!(parent.components[0].qty_required, Decimal::from(14));
         assert_eq!(
             child_wo.reservations[0].storage_location,
             StorageLocation::new("WH-STG")

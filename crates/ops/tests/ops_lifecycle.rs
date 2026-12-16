@@ -1951,6 +1951,7 @@ fn cnc_scrap_at_op2_remake_bar_stock_outside_process_remnant_and_job_costing_she
             &store,
             &admin,
             &wo_id,
+            &Default::default(),
             ScrapAndRemakeInput {
                 seq: 20,
                 scrap_qty: Decimal::ONE,

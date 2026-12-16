@@ -132,6 +132,8 @@ struct BatchComponent {
     unit: Unit,
     #[serde(with = "rust_decimal::serde::str")]
     qty_required: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    qty_fixed: Decimal,
 }
 
 fn batch_components(study: &Value) -> SalesOrdersResult<Vec<BatchComponent>> {
@@ -146,6 +148,9 @@ fn batch_components(study: &Value) -> SalesOrdersResult<Vec<BatchComponent>> {
             || !seen.insert(&part.part_id)
             || part.qty_required <= Decimal::ZERO
             || part.qty_required.round_dp(4) != part.qty_required
+            || part.qty_fixed < Decimal::ZERO
+            || part.qty_fixed.round_dp(4) != part.qty_fixed
+            || part.qty_fixed > part.qty_required
         {
             return Err(SalesOrdersError::Validation(format!(
                 "Check the batch quantity for {}.",

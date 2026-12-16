@@ -49,6 +49,7 @@ struct ReverseBomEdge {
     parent_part_id: String,
     parent_rev: String,
     qty_per: Decimal,
+    fixed_qty: bool,
     effective_qty_per: Decimal,
     unit: String,
 }
@@ -143,9 +144,8 @@ pub fn compute_item_where_used(
             if line.is_by_product || line.qty_per <= Decimal::ZERO {
                 continue;
             }
-            let norm_qty = (line.qty_per / base).round_dp(6);
-            let scrap_mult = Decimal::ONE + (line.component_scrap_pct / Decimal::from(100));
-            let eff_qty = (norm_qty * scrap_mult).round_dp(6);
+            let norm_qty = line.usage(base).round_dp(6);
+            let eff_qty = line.requirement(base, Decimal::ONE).round_dp(6);
             parents_by_child
                 .entry(line.component_item_id.as_str().to_string())
                 .or_default()
@@ -154,6 +154,7 @@ pub fn compute_item_where_used(
                     parent_part_id: bom.parent_item_id.as_str().to_string(),
                     parent_rev: bom.revision.as_str().to_string(),
                     qty_per: norm_qty,
+                    fixed_qty: line.fixed_qty,
                     effective_qty_per: eff_qty,
                     unit: line.unit.to_string(),
                 });
@@ -171,10 +172,9 @@ pub fn compute_item_where_used(
     let mut visited_edges: BTreeSet<(String, String, u32)> = BTreeSet::new();
     let mut expanded_nodes: BTreeSet<String> = BTreeSet::new();
     expanded_nodes.insert(root_part_id.clone());
-    let mut queue: VecDeque<(String, u32, Decimal)> = VecDeque::new();
-    queue.push_back((root_part_id.clone(), 0, Decimal::ONE));
+    let mut queue = VecDeque::from([(root_part_id.clone(), 0u32, Decimal::ONE, false)]);
 
-    while let Some((cur, depth, cum_qty)) = queue.pop_front() {
+    while let Some((cur, depth, cum_qty, batch)) = queue.pop_front() {
         if depth >= 16 {
             continue;
         }
@@ -184,7 +184,8 @@ pub fn compute_item_where_used(
                     continue;
                 }
                 let next_depth = depth + 1;
-                let next_cum = (cum_qty * edge.effective_qty_per).round_dp(6);
+                let next_cum = if batch { cum_qty } else { (cum_qty * edge.effective_qty_per).round_dp(6) };
+                let fixed = batch || edge.fixed_qty;
                 if visited_edges.insert((
                     edge.bom_id.clone(),
                     edge.parent_part_id.clone(),
@@ -222,6 +223,8 @@ pub fn compute_item_where_used(
                         "via_child_part_id": cur,
                         "depth": next_depth,
                         "qty_per": edge.qty_per.normalize().to_string(),
+                        "fixed_qty": edge.fixed_qty,
+                        "cumulative_fixed_qty": fixed,
                         "effective_qty_per": edge.effective_qty_per.normalize().to_string(),
                         "cumulative_qty_per": next_cum.normalize().to_string(),
                         "unit": edge.unit,
@@ -233,7 +236,7 @@ pub fn compute_item_where_used(
                     }));
                 }
                 if expanded_nodes.insert(edge.parent_part_id.clone()) {
-                    queue.push_back((edge.parent_part_id.clone(), next_depth, next_cum));
+                    queue.push_back((edge.parent_part_id.clone(), next_depth, next_cum, fixed));
                 }
             }
         }

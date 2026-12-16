@@ -126,6 +126,7 @@ interface EcoSpecialOrderImpactDto {
   missing_cost_parts?: string[];
   missing_lead_time_parts?: string[];
   material_cost_delta_per_unit?: string | null;
+  material_cost_delta_per_batch?: string | null;
   labor_cost_delta_per_unit?: string;
   setup_cost_delta_per_batch?: string;
   setup_minutes_delta?: string;
@@ -3893,7 +3894,7 @@ export function EcoDetailDrawer({
                             <td className="lead-on-phone">
                               <RecordLink kind="part" id={line.component_item_id} onOpen={onClose} />
                             </td>
-                            <td className="align-right mono num" data-label="Qty per">{line.qty_per}</td>
+                            <td className="align-right mono num" data-label="Qty per">{line.qty_per}{line.fixed_qty && " per batch"}</td>
                             <td className="mono" data-label="Unit">{line.unit}</td>
                             <td className="mono" data-label="Operation">{line.operation_seq ?? "—"}</td>
                           </tr>
@@ -4148,6 +4149,9 @@ export function EcoDetailDrawer({
                       <div className="inline-metric num" style={{ flexWrap: "wrap", gap: "4px 18px" }}>
                         {specialOrderImpact.material_cost_delta_per_unit != null && (
                           <span>Material {change(specialOrderImpact.material_cost_delta_per_unit)} each</span>
+                        )}
+                        {specialOrderImpact.material_cost_delta_per_batch != null && Number(specialOrderImpact.material_cost_delta_per_batch) !== 0 && (
+                          <span>Material {change(specialOrderImpact.material_cost_delta_per_batch)} per batch</span>
                         )}
                         {eco.routing_changes?.length ? (
                           <span>Labor {change(specialOrderImpact.labor_cost_delta_per_unit)} each, setup {change(specialOrderImpact.setup_cost_delta_per_batch)}</span>
@@ -4428,8 +4432,9 @@ export function EcoDetailDrawer({
                         </td>
                         <td className="mono" data-label="Level">{p.depth}</td>
                         <td className="align-right mono num" data-label="Per assembly">
-                          {p.qty_per} {p.unit}
-                          {p.cumulative_qty_per && p.cumulative_qty_per !== p.qty_per ? ` (${p.cumulative_qty_per} in all)` : ""}
+                          {p.qty_per} {p.unit}{p.fixed_qty && " per batch"}
+                          {p.cumulative_qty_per && (p.cumulative_qty_per !== p.qty_per || (p.cumulative_fixed_qty && !p.fixed_qty)) ?
+                            ` (${p.cumulative_qty_per} in all${p.cumulative_fixed_qty ? " per batch" : ""})` : ""}
                         </td>
                         <td className="align-right num" data-label="Open orders">
                           {countOf(p.open_work_orders, "work order")}, {countOf(p.open_sales_orders, "sales order")}

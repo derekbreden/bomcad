@@ -130,7 +130,7 @@ function supply(need: Requirement, { stockByPart, itemById }: BuildData): BomExp
 /** Both the released assembly and the proposed revision use this same plant and cost basis. */
 export function buildPlan(root: BomRecord, quantity: number, data: BuildData) {
   const needs = new Map<string, Requirement>();
-  const direct = new Map<string, { part_id: string; unit: string; amount: number }>();
+  const direct = new Map<string, { part_id: string; unit: string; amount: number; fixedAmount: number }>();
   const path = new Set<string>();
   const fixedLines = new Set<BomLineRecord>();
   let inactiveDatuvCount = 0;
@@ -168,7 +168,8 @@ export function buildPlan(root: BomRecord, quantity: number, data: BuildData) {
       if (issued) {
         const issueKey = id + "|" + unit;
         const amount = materialQty((direct.get(issueKey)?.amount ?? 0) + demand);
-        direct.set(issueKey, { part_id: id, unit, amount });
+        const fixedAmount = materialQty((direct.get(issueKey)?.fixedAmount ?? 0) + (fixed ? demand : 0));
+        direct.set(issueKey, { part_id: id, unit, amount, fixedAmount });
       }
       const key = plantId + "|" + id;
       const prior = needs.get(key);
@@ -188,6 +189,8 @@ export function buildPlan(root: BomRecord, quantity: number, data: BuildData) {
     path.delete(bom.parent_item_id);
   };
   expand(root, 1, false);
-  const components = Array.from(direct.values(), ({ part_id, unit, amount }) => ({ part_id, unit, qty_required: String(amount) }));
+  const components = Array.from(direct.values(), ({ part_id, unit, amount, fixedAmount }) => ({
+    part_id, unit, qty_required: String(amount), ...(fixedAmount ? { qty_fixed: String(fixedAmount) } : {}),
+  }));
   return { lines: Array.from(needs.values(), need => supply(need, data)), inactiveDatuvCount, components };
 }

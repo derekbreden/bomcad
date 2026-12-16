@@ -1708,7 +1708,8 @@ export function ChangesEcoView() {
                 {row.action !== "remove" && (
                   <>
                     <div className="field">
-                      <label>Qty Per Assembly</label>
+                      <label>{currentPartBomLines.some(l => l.component_item_id === row.part_id && l.fixed_qty)
+                        ? "Quantity per batch" : "Qty Per Assembly"}</label>
                       <input
                         className="input mono num"
                         value={row.qty_per}
@@ -2862,7 +2863,7 @@ export function ChangesEcoView() {
               <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
                 {currentPartBomLines.map((ln, idx) => (
                   <span key={`${ln.component_item_id}-${idx}`} className="badge badge-neutral mono">
-                    {ln.component_item_id} × {ln.qty_per} {ln.unit}
+                    {ln.component_item_id} × {ln.qty_per} {ln.unit}{ln.fixed_qty && " per batch"}
                   </span>
                 ))}
               </div>
@@ -2945,7 +2946,7 @@ export function ChangesEcoView() {
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
                     {currentPartBomLines.map((ln, idx) => (
                       <span key={`${ln.component_item_id}-${idx}`} className="badge badge-neutral mono">
-                        {ln.component_item_id} × {ln.qty_per} {ln.unit}
+                        {ln.component_item_id} × {ln.qty_per} {ln.unit}{ln.fixed_qty && " per batch"}
                       </span>
                     ))}
                   </div>

@@ -138,7 +138,9 @@ fn valid_component(item: &Value) -> bool {
         && item["qty_required"]
             .as_str()
             .and_then(|q| q.parse::<f64>().ok())
-            .is_some_and(|qty| qty.is_finite() && qty > 0.)
+            .is_some_and(|qty| qty.is_finite() && qty > 0. && item.get("qty_fixed").is_none_or(|fixed| {
+                fixed.as_str().and_then(|q| q.parse::<f64>().ok()).is_some_and(|n| n > 0. && n <= qty)
+            }))
 }
 
 fn valid_evidence(e: &Value) -> bool {

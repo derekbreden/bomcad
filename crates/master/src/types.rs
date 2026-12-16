@@ -1734,6 +1734,9 @@ impl WorkOrderStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkOrderComponentRecord {
+    /// Portion of qty_required to reserve in full on each distinct production run.
+    #[serde(default, with = "rust_decimal::serde::str", skip_serializing_if = "Decimal::is_zero")]
+    pub qty_fixed: Decimal,
     pub part_id: PartId,
     pub description: String,
     #[serde(with = "rust_decimal::serde::str")]

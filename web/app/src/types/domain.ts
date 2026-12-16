@@ -1029,6 +1029,7 @@ export type WorkOrderStatus =
 
 export interface WorkOrderComponentRecord {
   part_id: string;
+  qty_fixed?: string;
   description: string;
   qty_required: string;
   qty_issued?: string;
@@ -3321,6 +3322,8 @@ export interface ItemWhereUsedParentEntry {
   qty_per: string;
   effective_qty_per: string;
   cumulative_qty_per: string;
+  fixed_qty?: boolean;
+  cumulative_fixed_qty?: boolean;
   unit: string;
   bom_id: string;
   open_work_orders: number;
@@ -3339,6 +3342,7 @@ export interface ItemWhereUsedResponse {
 // --- Sales Workbench (Shari) ---
 
 export interface SalesOrderReadinessEntry {
+  tax_exempt?: boolean;
   price_pending?: boolean;
   shipment_holds?: { line_no: number | null; title: string; scheduled_for: string | null }[];
   awaiting_production_until?: string | null;
@@ -3353,6 +3357,7 @@ export interface SalesOrderReadinessEntry {
 }
 
 export interface SalesOrdersReadinessSummaryResponse {
+  pickup_receipts?: Record<string, Pick<import("./counter").Receipt, "invoice_id" | "date" | "tax_amount" | "grand_total">>;
   company: string;
   open_orders: number;
   ready_to_ship: number;

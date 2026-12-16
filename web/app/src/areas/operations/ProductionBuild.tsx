@@ -171,7 +171,8 @@ function Production({ order, study }: { order: SalesOrderRecord; study: QuoteStu
   const matched = parent.item_id !== study.partId && parent.item_id === order.lines[0].configured_sku &&
     parent.revision === study.toRevision && Number(parent.qty_ordered) === study.quantity &&
     study.components.length === parent.components?.length && study.components.every(c => parent.components?.some(p =>
-      p.part_id === c.part_id && Number(p.qty_required) === Number(c.qty_required) && p.unit === c.unit));
+      p.part_id === c.part_id && Number(p.qty_required) === Number(c.qty_required)
+      && Number(p.qty_fixed ?? 0) === Number(c.qty_fixed ?? 0) && p.unit === c.unit));
   const post: Post = async action => {
     if (busy) return;
     setBusy(true);

@@ -393,6 +393,7 @@ fn hydrate_wo_pick_components(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| leaf.part_id.as_str().to_string());
             WorkOrderComponentRecord {
+                qty_fixed: Decimal::ZERO,
                 part_id: leaf.part_id,
                 description,
                 qty_required: leaf.qty_required,

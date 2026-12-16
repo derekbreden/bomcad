@@ -61,10 +61,14 @@ export function buildMaterials(study: BatchRequirements, plant: string, catalog:
     const revised = { ...root, lines: root.lines.map(l => l === lines[0]
       ? { ...l, component_item_id: e.proposedPart, qty_per: e.proposedQty } : l) };
     const size = (qty: number) => buildPlan(revised, qty, data);
-    const saved = new Map(study.components.map(c => [c.part_id + "|" + c.unit, Number(c.qty_required)]));
+    const saved = new Map(study.components.map(c => [c.part_id + "|" + c.unit, c]));
     const evaluated = size(study.quantity).components;
     if (evaluated.length === saved.size &&
-      evaluated.every(c => saved.get(c.part_id + "|" + c.unit) === Number(c.qty_required))) return size;
+      evaluated.every(c => {
+        const reviewed = saved.get(c.part_id + "|" + c.unit);
+        return reviewed && Number(reviewed.qty_required) === Number(c.qty_required)
+          && Number(reviewed.qty_fixed ?? 0) === Number(c.qty_fixed ?? 0);
+      })) return size;
   }
   const resize = sizing();
 

@@ -175,7 +175,7 @@ fn collect_bom_descendants_recursive(
         if comp.is_empty() || ancestors.contains(comp) {
             continue;
         }
-        let comp_qty = ((parent_multiplier * line.qty_per) / base).round_dp(6);
+        let comp_qty = line.requirement(base, parent_multiplier).round_dp(6);
         *out.entry(comp.to_string()).or_insert(Decimal::ZERO) += comp_qty;
         ancestors.insert(comp.to_string());
         collect_bom_descendants_recursive(
@@ -192,6 +192,8 @@ fn collect_bom_descendants_recursive(
 
 fn collect_configured_bom_components(
     val: &Value,
+    ordered: Decimal,
+    remaining: Decimal,
     primary_bom_by_parent: &BTreeMap<String, &BomRecord>,
     out: &mut BTreeMap<String, Decimal>,
 ) {
@@ -217,17 +219,25 @@ fn collect_configured_bom_components(
         let Some(comp_id) = comp else {
             continue;
         };
-        let qty = obj
-            .get("qty_per")
-            .or_else(|| obj.get("qty"))
-            .and_then(|v| {
+        let amount = |key: &str| {
+            obj.get(key).and_then(|v| {
                 v.as_str()
                     .and_then(|s| s.trim().parse::<Decimal>().ok())
                     .or_else(|| v.as_i64().map(Decimal::from))
                     .or_else(|| v.as_f64().and_then(|f| Decimal::try_from(f).ok()))
             })
-            .filter(|q| *q > Decimal::ZERO)
-            .unwrap_or(Decimal::ONE);
+        };
+        let qty = if remaining.is_zero() || ordered.is_zero() {
+            Decimal::ZERO
+        } else if let Some(total) = amount("qty_required") {
+            let fixed = amount("qty_fixed").unwrap_or_default().min(total);
+            fixed + (total - fixed) * remaining / ordered
+        } else {
+            amount("qty_per")
+                .or_else(|| amount("qty"))
+                .unwrap_or(Decimal::ONE)
+                * remaining
+        };
         *out.entry(comp_id.to_string()).or_insert(Decimal::ZERO) += qty;
         let mut ancestors = BTreeSet::new();
         ancestors.insert(comp_id.to_string());
@@ -464,24 +474,12 @@ pub fn compute_special_order_eco_impact(
         }
     }
 
-    let mut current_bom_qty_by_comp: BTreeMap<String, Decimal> = BTreeMap::new();
-    if let Some(parent_bom) = primary_bom_by_parent.get(eco.part_id.as_str()) {
-        let base = if parent_bom.base_qty > Decimal::ZERO {
-            parent_bom.base_qty
-        } else {
-            Decimal::ONE
-        };
-        for line in &parent_bom.lines {
-            let per_unit = (line.qty_per / base).round_dp(6);
-            *current_bom_qty_by_comp
-                .entry(line.component_item_id.as_str().to_string())
-                .or_insert(Decimal::ZERO) += per_unit;
-        }
-    }
-
+    let source = primary_bom_by_parent.get(eco.part_id.as_str());
+    let base = source.map_or(Decimal::ONE, |bom| bom.base_qty);
     let mut material_changes: Vec<Value> = Vec::new();
     let mut material_delta_per_unit_exact = Some(Decimal::ZERO);
-    let mut extra_qty_per_unit_by_part: BTreeMap<String, Decimal> = BTreeMap::new();
+    let mut material_delta_per_batch = Some(Decimal::ZERO);
+    let mut extra_materials: BTreeMap<String, (Decimal, Decimal)> = BTreeMap::new();
     let mut missing_cost_parts = BTreeSet::new();
     let mut missing_lead_time_parts = BTreeSet::new();
     let unit_cost = |id: &str| item_by_id.get(id).map(|item| item.standard_unit_cost_6dp);
@@ -493,19 +491,36 @@ pub fn compute_special_order_eco_impact(
 
     for ch in &eco.bom_changes {
         let comp_id = ch.part_id.as_str().trim();
-        let current = current_bom_qty_by_comp.get(comp_id).copied();
+        let line = source.and_then(|bom| {
+            bom.lines
+                .iter()
+                .rev()
+                .find(|l| l.component_item_id == ch.part_id)
+        });
+        let fixed = line.is_some_and(|l| l.fixed_qty);
+        let current = line.map(|l| l.requirement(base, Decimal::ONE));
+        let usage = |qty| match line {
+            Some(l) => {
+                let mut changed = l.clone();
+                changed.qty_per = qty;
+                changed.requirement(base, Decimal::ONE)
+            }
+            None if base > Decimal::ZERO => qty / base,
+            None => qty,
+        };
+        let requested = ch.qty_per.map(usage);
         let (action, new_id, old_qty, new_qty) =
             match ch.action.trim().to_ascii_lowercase().as_str() {
                 "add" => (
                     "add",
                     comp_id,
                     Decimal::ZERO,
-                    ch.qty_per.unwrap_or(Decimal::ONE),
+                    usage(ch.qty_per.unwrap_or(Decimal::ONE)),
                 ),
                 "remove" => (
                     "remove",
                     comp_id,
-                    ch.qty_per.or(current).unwrap_or(Decimal::ONE),
+                    current.or(requested).unwrap_or(Decimal::ONE),
                     Decimal::ZERO,
                 ),
                 "replace_part" | "replace" => {
@@ -514,12 +529,12 @@ pub fn compute_special_order_eco_impact(
                         .as_ref()
                         .map(|id| id.as_str().trim())
                         .unwrap_or("");
-                    let old = current.or(ch.qty_per).unwrap_or(Decimal::ONE);
-                    ("replace", repl, old, ch.qty_per.unwrap_or(old))
+                    let old = current.or(requested).unwrap_or(Decimal::ONE);
+                    ("replace", repl, old, requested.unwrap_or(old))
                 }
                 "change_qty" | "update_qty" => {
                     let old = current.unwrap_or(Decimal::ZERO);
-                    ("change_qty", comp_id, old, ch.qty_per.unwrap_or(old))
+                    ("change_qty", comp_id, old, requested.unwrap_or(old))
                 }
                 _ => continue,
             };
@@ -548,14 +563,20 @@ pub fn compute_special_order_eco_impact(
                 .map(|(new, old)| new - old)
         }
         .map(|d| d.round_dp(6));
-        material_delta_per_unit_exact = material_delta_per_unit_exact
-            .zip(cost_delta)
-            .map(|(a, b)| a + b);
+        let delta = if fixed {
+            &mut material_delta_per_batch
+        } else {
+            &mut material_delta_per_unit_exact
+        };
+        *delta = delta.zip(cost_delta).map(|(a, b)| a + b);
 
         let lead = if extra > Decimal::ZERO {
-            *extra_qty_per_unit_by_part
-                .entry(new_id.to_string())
-                .or_default() += extra;
+            let (each, batch) = extra_materials.entry(new_id.to_string()).or_default();
+            if fixed {
+                *batch += extra;
+            } else {
+                *each += extra;
+            }
             lead_time(new_id, None)
         } else {
             Some(0)
@@ -569,7 +590,9 @@ pub fn compute_special_order_eco_impact(
             "new_qty": new_qty.normalize().to_string(),
             "qty_delta": qty_delta.normalize().to_string(),
             "unit_cost": unit_cost(new_id).map(fmt_money_2dp),
-            "cost_delta_per_unit": cost_delta.map(fmt_money_2dp),
+            "fixed_qty": fixed,
+            "cost_delta_per_unit": (!fixed).then_some(cost_delta).flatten().map(fmt_money_2dp),
+            "cost_delta_per_batch": fixed.then_some(cost_delta).flatten().map(fmt_money_2dp),
             "lead_time_days": lead,
             "available_unrestricted_stock": avail.normalize().to_string(),
             "note": ch.note,
@@ -755,7 +778,7 @@ pub fn compute_special_order_eco_impact(
                 ancestors.insert(line.item_id.as_str().to_string());
                 collect_bom_descendants_recursive(
                     line.item_id.as_str(),
-                    Decimal::ONE,
+                    open_line_qty,
                     &primary_bom_by_parent,
                     &mut ancestors,
                     &mut descendants,
@@ -768,7 +791,7 @@ pub fn compute_special_order_eco_impact(
                         sku_anc.insert(s.to_string());
                         collect_bom_descendants_recursive(
                             s,
-                            Decimal::ONE,
+                            open_line_qty,
                             &primary_bom_by_parent,
                             &mut sku_anc,
                             &mut descendants,
@@ -779,7 +802,8 @@ pub fn compute_special_order_eco_impact(
                 if let Some(ref cfg_bom) = line.configured_bom_json {
                     collect_configured_bom_components(
                         cfg_bom,
-                        &primary_bom_by_parent,
+                        line.qty_ordered,
+                        open_line_qty,                        &primary_bom_by_parent,
                         &mut descendants,
                     );
                 }
@@ -788,7 +812,7 @@ pub fn compute_special_order_eco_impact(
                     && eco_part_mult > Decimal::ZERO
                 {
                     matched_any_line = true;
-                    (open_line_qty * eco_part_mult).round_dp(6)
+                    eco_part_mult.round_dp(6)
                 } else if affected_part_ids.contains(line.item_id.as_str())
                     || line
                         .configured_sku
@@ -859,7 +883,7 @@ pub fn compute_special_order_eco_impact(
             .then(a.so.id.cmp(&b.so.id))
     });
 
-    let mut remaining_unrestricted_by_part: BTreeMap<String, Decimal> = extra_qty_per_unit_by_part
+    let mut remaining_unrestricted_by_part: BTreeMap<String, Decimal> = extra_materials
         .keys()
         .map(|part_id| {
             let avail = stock_ledger.part_summary(&PartId::new(part_id)).available;
@@ -883,15 +907,29 @@ pub fn compute_special_order_eco_impact(
             .map(|l| (l.qty_ordered * l.unit_price).round_dp(2))
             .sum();
 
-        let material_ext = material_delta_per_unit_exact.map(|d| (d * impacted_qty).round_dp(2));
+        let batches = Decimal::from(
+            all_work_orders
+                .iter()
+                .filter(|wo| {
+                    wo.sales_order_id.as_deref() == Some(so.id.as_str())
+                        && wo.item_id == eco.part_id
+                        && wo.qty_completed < wo.qty_ordered
+                        && !matches!(wo.status.as_str(), "cancelled" | "closed" | "completed")
+                })
+                .count()
+                .max(1),
+        );
+        let material_ext = material_delta_per_unit_exact
+            .zip(material_delta_per_batch)
+            .map(|(each, batch)| (each * impacted_qty + batch * batches).round_dp(2));
         let labor_ext = (labor_cost_delta_per_unit_exact * impacted_qty).round_dp(2);
         let setup_ext = setup_cost_delta_per_batch_exact.round_dp(2);
         let total_cost_delta = material_ext.map(|m| (m + labor_ext + setup_ext).round_dp(2));
 
         let mut so_material_lead_time_days = Some(0u32);
         let mut short_components: Vec<Value> = Vec::new();
-        for (part_id, extra_per_unit) in &extra_qty_per_unit_by_part {
-            let req_qty = (*extra_per_unit * impacted_qty).max(Decimal::ZERO);
+        for (part_id, (each, batch)) in &extra_materials {
+            let req_qty = (*each * impacted_qty + *batch * batches).max(Decimal::ZERO);
             if req_qty <= Decimal::ZERO {
                 continue;
             }
@@ -1009,9 +1047,9 @@ pub fn compute_special_order_eco_impact(
     }
 
     if impacted_sales_orders.is_empty() {
-        for (part_id, extra) in &extra_qty_per_unit_by_part {
+        for (part_id, (each, batch)) in &extra_materials {
             let avail = stock_ledger.part_summary(&PartId::new(part_id)).available;
-            if avail < *extra {
+            if avail < *each + *batch {
                 let lt = lead_time(part_id, None);
                 if lt.is_none() {
                     missing_lead_time_parts.insert(part_id.clone());
@@ -1046,6 +1084,7 @@ pub fn compute_special_order_eco_impact(
         "missing_cost_parts": missing_cost_parts,
         "missing_lead_time_parts": missing_lead_time_parts,
         "material_cost_delta_per_unit": material_delta_per_unit_exact.map(fmt_money_2dp),
+        "material_cost_delta_per_batch": material_delta_per_batch.map(fmt_money_2dp),
         "labor_cost_delta_per_unit": fmt_money_2dp(labor_cost_delta_per_unit_exact),
         "setup_cost_delta_per_batch": fmt_money_2dp(setup_cost_delta_per_batch_exact),
         "setup_minutes_delta": setup_minutes_delta.normalize().to_string(),

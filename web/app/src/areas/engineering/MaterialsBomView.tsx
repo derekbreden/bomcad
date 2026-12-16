@@ -1668,11 +1668,11 @@ export function MaterialsBomView() {
                       <td className="mono">{entry.parent_rev || "A"}</td>
                       <td className="align-right mono num">
                         <div>
-                          {entry.qty_per} {entry.unit}
+                          {entry.qty_per} {entry.unit}{entry.fixed_qty && " per batch"}
                         </div>
-                        {entry.depth > 1 && entry.cumulative_qty_per && entry.cumulative_qty_per !== entry.qty_per && (
+                        {entry.depth > 1 && entry.cumulative_qty_per && (entry.cumulative_fixed_qty || entry.cumulative_qty_per !== entry.qty_per) && (
                           <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                            cum {entry.cumulative_qty_per}
+                            {entry.cumulative_qty_per} in all{entry.cumulative_fixed_qty && " per batch"}
                           </div>
                         )}
                       </td>

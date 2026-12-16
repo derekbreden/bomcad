@@ -1309,6 +1309,7 @@ pub(crate) fn seed_enterprise_mfg_workspace(
                 .map(|it| it.name.clone())
                 .unwrap_or_else(|| line.component_item_id.as_str().to_string());
             WorkOrderComponentRecord {
+                qty_fixed: Decimal::ZERO,
                 part_id: line.component_item_id.clone(),
                 description: desc,
                 qty_required: (line.qty_per * wo_qty).normalize(),

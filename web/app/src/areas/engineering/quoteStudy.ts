@@ -8,7 +8,7 @@ export interface QuoteStudy {
   bomId: string;
   plant?: string;
   effectiveDate: string;
-  components: { part_id: string; qty_required: string; unit: string }[];
+  components: { part_id: string; qty_required: string; qty_fixed?: string; unit: string }[];
   partId: string;
   partName: string;
   unit: string;

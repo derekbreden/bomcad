@@ -10,7 +10,7 @@ const proposal: QuoteStudy = {
   tenant: "factory", company, plant, effectiveDate: date, bomId: "BOM-1", partId: "UNIT", partName: "Meter",
   fromRevision: "A", toRevision: "B", unit: "ea", change: "Use two clips", quantity: 20, description: "Meter with two clips",
   materialCost: 60, currentMaterialCost: 40, unitPrice: "8.00", targetMargin: 25, additionalBatchCost: "60.00",
-  components: [{part_id: "CLIP", qty_required: "40", unit: "ea"}, {part_id: "CRATE", qty_required: "1", unit: "ea"}],
+  components: [{part_id: "CLIP", qty_required: "40", unit: "ea"}, {part_id: "CRATE", qty_required: "1", qty_fixed: "1", unit: "ea"}],
   evidence: {
     effectiveDate: date, currentPart: "CLIP", proposedPart: "CLIP", currentQty: "1", proposedQty: "2",
     unit: "ea", basis: "per assembly", reason: "", measurement: "", shortages: "", orderImpact: "",

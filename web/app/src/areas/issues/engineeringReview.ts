@@ -53,7 +53,7 @@ export function changeIdentity(study: QuoteStudy) {
     study.tenant, study.company, study.bomId, study.plant, study.effectiveDate,
     study.partId, study.unit, study.fromRevision, study.toRevision, study.change,
     study.quantity, study.currentMaterialCost, study.materialCost,
-    study.components.map(c => [c.part_id, c.qty_required, c.unit]),
+    study.components.map(c => [c.part_id, c.qty_required, c.qty_fixed, c.unit]),
     e && [e.effectiveDate, e.currentPart, e.proposedPart, e.currentQty, e.proposedQty, e.unit,
       e.basis, e.reason, e.measurement, layoutIdentity(e.layout), e.shortages, e.orderImpact, e.workOrders, e.salesOrders,
       e.repeatRequest, e.revisionOf],

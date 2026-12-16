@@ -118,7 +118,8 @@ export function EngineeringDecision({ detail, study, lead, onSelect }: Props) {
       <details>
         <summary>{study.components.length} {study.components.length === 1 ? "component" : "components"} for this batch</summary>
         <dl>{study.components.map(c => <div key={c.part_id + c.unit}>
-          <dt>{c.part_id}</dt><dd>{c.qty_required} {c.unit}</dd>
+          <dt>{c.part_id}</dt><dd>{c.qty_required} {c.unit}{c.qty_fixed && (Number(c.qty_fixed) === Number(c.qty_required)
+            ? " per batch" : " including " + c.qty_fixed + " per batch")}</dd>
         </div>)}</dl>
       </details>
       {e && <button type="button" className={returned ? "btn btn-primary" : "btn-link"} onClick={goToStudy}>

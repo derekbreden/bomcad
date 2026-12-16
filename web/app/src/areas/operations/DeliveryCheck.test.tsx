@@ -133,7 +133,7 @@ it("preserves fixed parts and scrap when resizing and refuses a changed basis", 
   const lines = boms.find(b => b.parent_item_id === root)!.lines;
   lines.find(l => l.component_item_id === clamp)!.fixed_qty = true;
   lines.find(l => l.component_item_id === core)!.component_scrap_pct = "25";
-  const fixed = { ...study, components: [{part_id: core, qty_required: "30", unit: "ea"}, {part_id: clamp, qty_required: "1", unit: "ea"}]};
+  const fixed = { ...study, components: [{part_id: core, qty_required: "30", unit: "ea"}, {part_id: clamp, qty_required: "1", qty_fixed: "1", unit: "ea"}]};
   const parts = materials(fixed).plan(4).parts;
   expect(parts.find(p => p.item.id === clamp)?.required).toBe(1);
   expect(parts.find(p => p.item.id === core)?.required).toBe(10);

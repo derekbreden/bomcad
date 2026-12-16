@@ -301,6 +301,7 @@ pub fn list_work_orders(
             .reservations
             .iter()
             .map(|r| WorkOrderComponentRecord {
+                qty_fixed: Decimal::ZERO,
                 part_id: r.part_id.clone(),
                 description: r.part_id.as_str().to_string(),
                 qty_required: r.required_qty.value,
@@ -764,7 +765,17 @@ pub fn update_work_order_components(
                 }
                 _ => Decimal::ZERO,
             };
+            let qty_fixed = updated.components.iter()
+                .find(|old| old.part_id.as_str() == pid && old.unit == unit)
+                .map(|old| old.qty_fixed)
+                .unwrap_or(Decimal::ZERO);
+            if qty_fixed > qty_required {
+                return Err(OpsServiceError::Validation(format!(
+                    "{pid} requires at least {qty_fixed} per work order. Revise the BOM to change its fixed quantity."
+                )));
+            }
             parsed.push(WorkOrderComponentRecord {
+                qty_fixed,
                 part_id: PartId::new(pid),
                 description,
                 qty_required,
@@ -1035,6 +1046,7 @@ pub fn evaluate_work_order_availability(
                     })
                     .unwrap_or_else(|| r.part_id.as_str().to_string());
                 WorkOrderComponentRecord {
+                    qty_fixed: Decimal::ZERO,
                     part_id: r.part_id.clone(),
                     description: desc,
                     qty_required: r.required_qty.value,

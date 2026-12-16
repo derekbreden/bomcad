@@ -68,175 +68,8 @@ pub struct ImplementEcoRequest {
     pub routing_changes: Vec<EcoRoutingChangeRecord>,
 }
 
-fn append_cutover_note(desc: &mut String, note: &str) {
-    if !desc.contains("ECO CUTOVER:") {
-        *desc = format!("{} {note}", desc.trim());
-    }
-}
-
-fn apply_eco_bom_redlines_to_wo_components(
-    wo_id: &str,
-    components: &mut Vec<WorkOrderComponentRecord>,
-    bom_changes: &[EcoBomChangeRecord],
-    order_qty: Decimal,
-    item_name_by_id: &BTreeMap<String, String>,
-) -> Vec<Value> {
-    let mut warnings = Vec::new();
-    for ch in bom_changes {
-        let target_part = ch.part_id.as_str().trim();
-        if target_part.is_empty() {
-            continue;
-        }
-        match ch.action.trim().to_ascii_lowercase().as_str() {
-            "add" => {
-                let req_qty = ch.qty_per.unwrap_or(Decimal::ONE) * order_qty;
-                if let Some(existing) = components.iter_mut().find(|c| c.part_id.as_str() == target_part) {
-                    existing.qty_required = req_qty.max(existing.qty_issued);
-                    if let Some(u) = ch.unit { existing.unit = u; }
-                } else {
-                    let desc = item_name_by_id
-                        .get(target_part)
-                        .cloned()
-                        .unwrap_or_else(|| target_part.to_string());
-                    components.push(WorkOrderComponentRecord {
-                        part_id: PartId::new(target_part),
-                        description: desc,
-                        qty_required: req_qty,
-                        qty_issued: Decimal::ZERO,
-                        unit: ch.unit.unwrap_or(Unit::Ea),
-                    });
-                }
-            }
-            "remove" => {
-                let mut kept = Vec::with_capacity(components.len());
-                for mut c in std::mem::take(components) {
-                    if c.part_id.as_str() == target_part {
-                        if c.qty_issued > Decimal::ZERO {
-                            // Preserve component lines that already have issued WIP for return or scrap disposition.
-                            c.qty_required = c.qty_issued;
-                            append_cutover_note(
-                                &mut c.description,
-                                "[ECO CUTOVER: MIGO 262 return / scrap disposition required — component removed]",
-                            );
-                            warnings.push(json!({
-                                "work_order_id": wo_id, "action": "remove", "part_id": target_part,
-                                "qty_issued": c.qty_issued.to_string(), "unit": c.unit,
-                                "required_action": "migo_262_return_or_scrap_disposition",
-                                "message": format!(
-                                    "WO '{}' already has {} {} of '{}' issued to WIP — preserved line for MIGO 262 return / scrap disposition instead of silent deletion",
-                                    wo_id, c.qty_issued, c.unit, target_part
-                                ),
-                            }));
-                            kept.push(c);
-                        }
-                    } else {
-                        kept.push(c);
-                    }
-                }
-                *components = kept;
-            }
-            "change_qty" | "update_qty" => {
-                if let Some(q) = ch.qty_per {
-                    let req_qty = q * order_qty;
-                    for c in components.iter_mut().filter(|c| c.part_id.as_str() == target_part) {
-                        if c.qty_issued > req_qty {
-                            let over_issued = c.qty_issued - req_qty;
-                            c.qty_required = c.qty_issued;
-                            append_cutover_note(
-                                &mut c.description,
-                                &format!(
-                                    "[ECO CUTOVER: MIGO 262 return of {} {} recommended — new required qty is {}]",
-                                    over_issued, c.unit, req_qty
-                                ),
-                            );
-                            warnings.push(json!({
-                                "work_order_id": wo_id, "action": "change_qty", "part_id": target_part,
-                                "qty_issued": c.qty_issued.to_string(),
-                                "new_qty_required": req_qty.to_string(),
-                                "over_issued_qty": over_issued.to_string(), "unit": c.unit,
-                                "required_action": "migo_262_return_excess",
-                                "message": format!(
-                                    "WO '{}' already has {} {} of '{}' issued (exceeds new requirement {}) — capped qty_required at issued qty",
-                                    wo_id, c.qty_issued, c.unit, target_part, req_qty
-                                ),
-                            }));
-                        } else {
-                            c.qty_required = req_qty;
-                        }
-                        if let Some(u) = ch.unit { c.unit = u; }
-                    }
-                }
-            }
-            "replace_part" | "replace" => {
-                if let Some(repl) = ch
-                    .replacement_part_id
-                    .as_ref()
-                    .map(|p| p.as_str().trim())
-                    .filter(|s| !s.is_empty())
-                {
-                    let repl_desc = item_name_by_id
-                        .get(repl)
-                        .cloned()
-                        .unwrap_or_else(|| repl.to_string());
-                    let mut additions: Vec<WorkOrderComponentRecord> = Vec::new();
-                    for c in components.iter_mut().filter(|c| c.part_id.as_str() == target_part) {
-                        if c.qty_issued > Decimal::ZERO {
-                            // Preserve the issued old part line intact for WIP accounting and MIGO 262 returns.
-                            let new_total_req = ch.qty_per.map(|q| q * order_qty).unwrap_or(c.qty_required);
-                            let remaining_qty = if new_total_req > c.qty_issued {
-                                new_total_req - c.qty_issued
-                            } else {
-                                new_total_req
-                            };
-                            let (issued_qty, line_unit) = (c.qty_issued, ch.unit.unwrap_or(c.unit));
-                            c.qty_required = issued_qty;
-                            append_cutover_note(
-                                &mut c.description,
-                                &format!("[ECO CUTOVER: MIGO 262 return / MRB disposition required — replaced by {repl}]"),
-                            );
-                            additions.push(WorkOrderComponentRecord {
-                                part_id: PartId::new(repl),
-                                description: repl_desc.clone(),
-                                qty_required: remaining_qty,
-                                qty_issued: Decimal::ZERO,
-                                unit: line_unit,
-                            });
-                            warnings.push(json!({
-                                "work_order_id": wo_id, "action": "replace_part",
-                                "old_part_id": target_part, "replacement_part_id": repl,
-                                "qty_issued": issued_qty.to_string(),
-                                "remaining_qty_required": remaining_qty.to_string(),
-                                "unit": line_unit,
-                                "required_action": "migo_262_return_or_mrb_disposition",
-                                "message": format!(
-                                    "WO '{}' already has {} {} of '{}' issued — preserved old line (capped at issued qty) and appended replacement '{}' for {} {}",
-                                    wo_id, issued_qty, line_unit, target_part, repl, remaining_qty, line_unit
-                                ),
-                            }));
-                        } else {
-                            c.part_id = PartId::new(repl);
-                            c.description = repl_desc.clone();
-                            if let Some(q) = ch.qty_per { c.qty_required = q * order_qty; }
-                            if let Some(u) = ch.unit { c.unit = u; }
-                        }
-                    }
-                    for add_line in additions {
-                        if let Some(existing_new) = components
-                            .iter_mut()
-                            .find(|c| c.part_id == add_line.part_id && c.qty_issued.is_zero())
-                        {
-                            existing_new.qty_required += add_line.qty_required;
-                        } else {
-                            components.push(add_line);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    warnings
-}
+mod production;
+use production::apply_eco_bom_redlines_to_wo_components;
 
 fn select_single_bom_for_work_order<'a>(
     boms: &'a [BomRecord],
@@ -351,6 +184,7 @@ fn merge_ops_issued_into_wo_components(
                 .cloned()
                 .unwrap_or_else(|| part_id.clone());
             components.push(WorkOrderComponentRecord {
+                qty_fixed: Decimal::ZERO,
                 part_id: PartId::new(&part_id),
                 description: desc,
                 qty_required: ops_required.max(ops_issued),
@@ -473,48 +307,22 @@ pub fn push_work_orders(
 
         for (wo_id, mut stored) in eligible_wos {
             let ops_wo = ops.work_order(&WorkOrderId::new(&wo_id));
-            let order_qty = stored.data.qty_ordered.max(Decimal::ONE);
-            if stored.data.components.is_empty()
-                && let Some(matched_bom) =
-                    select_single_bom_for_work_order(&boms, &stored.data, &eco, today)
-            {
-                let active: Vec<&BomLineRecord> = matched_bom
-                    .lines
-                    .iter()
-                    .filter(|l| {
-                        l.effective_from.is_none_or(|d| d <= today)
-                            && l.effective_to.is_none_or(|d| d >= today)
-                    })
-                    .collect();
-                let seed_lines = if active.is_empty() {
-                    matched_bom.lines.iter().collect()
-                } else {
-                    active
-                };
-                let base_qty = if matched_bom.base_qty > Decimal::ZERO {
-                    matched_bom.base_qty
-                } else {
-                    Decimal::ONE
-                };
-                for bl in seed_lines {
-                    let cid = bl.component_item_id.as_str();
-                    let desc = item_name_by_id
-                        .get(cid)
-                        .cloned()
-                        .unwrap_or_else(|| cid.to_string());
-                    let qty_required = if base_qty == Decimal::ONE {
-                        bl.qty_per * order_qty
-                    } else {
-                        ((bl.qty_per * order_qty) / base_qty).round_dp(6)
-                    };
-                    stored.data.components.push(WorkOrderComponentRecord {
-                        part_id: bl.component_item_id.clone(),
-                        description: desc,
-                        qty_required,
-                        qty_issued: Decimal::ZERO,
-                        unit: bl.unit,
-                    });
-                }
+            let order_qty = stored.data.qty_ordered;
+            let source = select_single_bom_for_work_order(&boms, &stored.data, &eco, today);
+            if stored.data.components.is_empty() && let Some(bom) = source {
+                let leaves = bomcad_ops::service::hydration::collect_effective_bom_leaves(
+                    &boms, &items, &company, Some(&bom.plant_id), &bom.parent_item_id,
+                    Some(&bom.revision), Some(&bom.id), today, order_qty,
+                );
+                stored.data.components = leaves.into_iter().map(|leaf| WorkOrderComponentRecord {
+                    description: item_name_by_id.get(leaf.part_id.as_str())
+                        .cloned().unwrap_or_else(|| leaf.part_id.to_string()),
+                    part_id: leaf.part_id,
+                    qty_fixed: leaf.qty_fixed,
+                    qty_required: leaf.qty_required,
+                    qty_issued: Decimal::ZERO,
+                    unit: leaf.unit,
+                }).collect();
             }
             merge_ops_issued_into_wo_components(
                 &mut stored.data.components,
@@ -526,6 +334,7 @@ pub fn push_work_orders(
                 &mut stored.data.components,
                 &eco.bom_changes,
                 order_qty,
+                source,
                 &item_name_by_id,
             ));
             stored.data.revision = eco.to_rev.clone();
@@ -1009,7 +818,8 @@ pub fn implement_eco(
                     replaced_by_map.insert(part_str.to_string(), repl_str.clone());
                     new_or_replacement_parts.push((
                         PartId::new(repl_str),
-                        ch.qty_per.unwrap_or(Decimal::ONE),
+                        ch.qty_per.or_else(|| source_boms.iter().flat_map(|b| &b.lines)
+                            .find(|l| l.component_item_id == ch.part_id).map(|l| l.qty_per)).unwrap_or(Decimal::ONE),
                         ch.unit,
                         Some(part_str.to_string()),
                     ));
@@ -1272,7 +1082,20 @@ pub fn implement_eco(
             ),
         };
         for pr_plant in &plant_scope.target_plants {
-            let from_wo = plant_scope.wo_qty_by_plant.get(pr_plant).copied().unwrap_or(Decimal::ZERO) * *qty_per;
+            let source_line = old_part_opt.as_deref().and_then(|old| {
+                source_boms.iter().find(|b| &b.plant_id == pr_plant)
+                    .and_then(|b| b.lines.iter().rev().find(|l| l.component_item_id.as_str() == old).map(|l| (*b, l)))
+            });
+            let from_wo = if let Some((bom, line)) = source_line {
+                let mut revised = line.clone();
+                revised.qty_per = *qty_per;
+                master_wos.iter().filter(|wo| {
+                    wo.item_id == eco.part_id && !is_closed_master_wo(wo.status)
+                        && normalize_plant_id(&wo.plant_id).as_ref().unwrap_or(&plant_scope.primary_plant) == pr_plant
+                }).map(|wo| revised.requirement(bom.base_qty, wo.qty_ordered - wo.qty_completed)).sum()
+            } else {
+                plant_scope.wo_qty_by_plant.get(pr_plant).copied().unwrap_or(Decimal::ZERO) * *qty_per
+            };
             let from_po = old_part_opt
                 .as_deref()
                 .and_then(|old_p| plant_scope.po_qty_by_plant_part.get(&(pr_plant.clone(), old_p.to_string())).copied())
@@ -1877,6 +1700,37 @@ mod tests {
                 work_order_ids: ids.iter().map(|s| (*s).to_string()).collect(),
             })
         })
+    }
+
+    #[test]
+    fn fixed_replacement_draws_two_per_order_in_push_and_purchasing() {
+        let (db, company) = setup_multi_plant_db();
+        let bom: BomRecord = serde_json::from_value(json!({
+            "id": "FIXTURE", "company": "US01", "plant_id": "P200", "parent_item_id": "ASM-BRK",
+            "revision": "A", "base_qty": "10",
+            "lines": [{ "component_item_id": "BOLT-M6", "qty_per": "1", "fixed_qty": true, "unit": "ea" }],
+        })).unwrap();
+        db.with_writer_tx(|tx| MasterStore::create(tx, &bom).map(|_| ()))
+            .unwrap();
+        seed_wo(&db, "SHORT", "P200", "ASM-BRK", "1");
+        seed_wo(&db, "LONG", "P200", "ASM-BRK", "500");
+        seed_eco(&db, "M8", "ASM-BRK", "2");
+        let actor = Actor {
+            id: "planner".into(),
+            display_name: "Planner".into(),
+            roles: vec![Role::Engineer, Role::Planner],
+            allowed_companies: vec![company.clone()],
+            allowed_plants: vec![PlantId::new("P200")],
+        };
+        run_push(&db, &actor, "M8", &["SHORT", "LONG"]).unwrap();
+        for wo in list_all_master::<WorkOrderRecord>(&db, &company).unwrap() {
+            assert_eq!(wo.components[0].part_id, PartId::new("BOLT-M8"));
+            assert_eq!(wo.components[0].qty_required, Decimal::TWO);
+            assert_eq!(wo.components[0].qty_fixed, Decimal::TWO);
+        }
+        run_implement(&db, &actor, "M8").unwrap();
+        let prs = list_all_master::<PurchaseRequisitionRecord>(&db, &company).unwrap();
+        assert_eq!(prs[0].qty, Decimal::from(4));
     }
 
     #[test]

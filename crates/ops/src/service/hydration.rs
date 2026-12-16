@@ -231,7 +231,7 @@ pub fn build_wo_components_and_reservations_from_configured_bom(
         })
         .collect();
 
-    let mut aggregated: BTreeMap<String, (String, Decimal, Unit, Decimal)> = BTreeMap::new();
+    let mut aggregated: BTreeMap<String, (String, Decimal, Unit, Decimal, Decimal)> = BTreeMap::new();
     let mut order_keys: Vec<String> = Vec::new();
     for raw in lines {
         let Some(obj) = raw.as_object() else {
@@ -248,6 +248,8 @@ pub fn build_wo_components_and_reservations_from_configured_bom(
             continue;
         };
 
+        let fixed_line = obj.get("fixed_qty").and_then(Value::as_bool) == Some(true);
+        let units = if fixed_line { Decimal::ONE } else { qty_ordered };
         let (req_qty, unit_str_opt) = if let Some(qty_val) = obj.get("qty") {
             let per = json_value_to_decimal(qty_val).unwrap_or(Decimal::ZERO);
             let u = qty_val
@@ -255,11 +257,11 @@ pub fn build_wo_components_and_reservations_from_configured_bom(
                 .and_then(|m| m.get("unit"))
                 .and_then(Value::as_str)
                 .or_else(|| obj.get("unit").and_then(Value::as_str));
-            ((per * qty_ordered).round_dp(4), u)
+            ((per * units).round_dp(4), u)
         } else if let Some(per_val) = obj.get("qty_per") {
             let per = json_value_to_decimal(per_val).unwrap_or(Decimal::ZERO);
             (
-                (per * qty_ordered).round_dp(4),
+                (per * units).round_dp(4),
                 obj.get("unit").and_then(Value::as_str),
             )
         } else if let Some(req_val) = obj.get("qty_required") {
@@ -291,22 +293,30 @@ pub fn build_wo_components_and_reservations_from_configured_bom(
             .or_else(|| item_costs.get(part_str).copied())
             .unwrap_or(Decimal::ZERO);
 
+        let fixed = if fixed_line { req_qty } else {
+            obj.get("qty_fixed").and_then(json_value_to_decimal).unwrap_or(Decimal::ZERO)
+        };
+        if fixed < Decimal::ZERO || fixed > req_qty || fixed.round_dp(4) != fixed {
+            return Err(OpsServiceError::Validation(format!("Check the batch total for {part_str}.")));
+        }
         if let Some(entry) = aggregated.get_mut(part_str) {
             entry.1 = (entry.1 + req_qty).round_dp(4);
+            entry.4 += fixed;
         } else {
             order_keys.push(part_str.to_string());
-            aggregated.insert(part_str.to_string(), (desc, req_qty, unit, unit_cost));
+            aggregated.insert(part_str.to_string(), (desc, req_qty, unit, unit_cost, fixed));
         }
     }
 
     let mut components = Vec::with_capacity(order_keys.len());
     let mut reservations = Vec::with_capacity(order_keys.len());
     for part_str in order_keys {
-        if let Some((description, qty_required, unit, unit_standard_cost)) =
+        if let Some((description, qty_required, unit, unit_standard_cost, qty_fixed)) =
             aggregated.remove(&part_str)
         {
             let pid = PartId::new(&part_str);
             components.push(WorkOrderComponentRecord {
+                qty_fixed,
                 part_id: pid.clone(),
                 description,
                 qty_required,
@@ -507,6 +517,7 @@ pub fn sync_wo_to_master(db: &TenantDb, ops: &OpsEngine, order: &WorkOrder) {
                         })
                         .unwrap_or_else(|| res.part_id.as_str().to_string());
                     stored.data.components.push(WorkOrderComponentRecord {
+                        qty_fixed: Decimal::ZERO,
                         part_id: res.part_id.clone(),
                         description,
                         qty_required: res.required_qty.value,
@@ -583,6 +594,7 @@ const MAX_BOM_EXPLOSION_DEPTH: usize = 16;
 /// Leaf component produced by recursively exploding an effective BOM through phantom subassemblies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExplodedBomLeaf {
+    pub qty_fixed: Decimal,
     pub part_id: PartId,
     pub qty_required: Decimal,
     pub unit: Unit,
@@ -715,6 +727,7 @@ pub fn collect_effective_bom_leaves(
         explicit_bom_id: Option<&str>,
         ref_date: NaiveDate,
         parent_qty: Decimal,
+        parent_fixed: bool,
         parent_op_seq: Option<u32>,
         depth: usize,
         visited: &mut BTreeSet<String>,
@@ -765,6 +778,8 @@ pub fn collect_effective_bom_leaves(
             if line_qty <= Decimal::ZERO {
                 continue;
             }
+            let fixed = parent_fixed || line.fixed_qty;
+            let qty_fixed = if fixed { line_qty } else { Decimal::ZERO };
             let effective_op_seq = line.operation_seq.or(parent_op_seq);
             let child_item = items_by_id.get(line.component_item_id.as_str()).copied();
             let child_is_phantom = line.is_phantom
@@ -789,6 +804,7 @@ pub fn collect_effective_bom_leaves(
                     None,
                     ref_date,
                     line_qty,
+                    fixed,
                     effective_op_seq,
                     depth + 1,
                     visited,
@@ -798,6 +814,7 @@ pub fn collect_effective_bom_leaves(
                 );
             } else if let Some(&idx) = index_by_part.get(&line.component_item_id) {
                 leaves[idx].qty_required += line_qty;
+                leaves[idx].qty_fixed += qty_fixed;
                 if leaves[idx].operation_seq.is_none() {
                     leaves[idx].operation_seq = effective_op_seq;
                 }
@@ -805,6 +822,7 @@ pub fn collect_effective_bom_leaves(
                 let idx = leaves.len();
                 index_by_part.insert(line.component_item_id.clone(), idx);
                 leaves.push(ExplodedBomLeaf {
+                    qty_fixed,
                     part_id: line.component_item_id.clone(),
                     qty_required: line_qty,
                     unit: line.unit,
@@ -826,6 +844,7 @@ pub fn collect_effective_bom_leaves(
         bom_id,
         ref_date,
         parent_qty,
+        false,
         None,
         0,
         &mut visited,
@@ -838,6 +857,7 @@ pub fn collect_effective_bom_leaves(
         .into_iter()
         .filter_map(|mut leaf| {
             leaf.qty_required = leaf.qty_required.round_dp(4).normalize();
+            leaf.qty_fixed = leaf.qty_fixed.round_dp(4).normalize();
             (leaf.qty_required > Decimal::ZERO).then_some(leaf)
         })
         .collect()
@@ -892,6 +912,7 @@ pub fn build_wo_components_from_bom_for_order(
                 .cloned()
                 .unwrap_or_else(|| leaf.part_id.as_str().to_string());
             WorkOrderComponentRecord {
+                qty_fixed: leaf.qty_fixed,
                 part_id: leaf.part_id,
                 description,
                 qty_required: leaf.qty_required,
@@ -1621,6 +1642,8 @@ mod tests {
             assert_eq!(leaves.len(), 2);
             assert_eq!(leaves[0].part_id, PartId::new("MASK"));
             assert_eq!(leaves[0].qty_required, Decimal::from(2));
+            assert_eq!(leaves[0].qty_fixed, Decimal::from(2));
+            assert!(leaves[1].qty_fixed.is_zero());
             assert_eq!(leaves[1].qty_required, Decimal::from(qty * 6));
         }
     }

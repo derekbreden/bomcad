@@ -1416,7 +1416,13 @@ pub fn scrap_remake(
         Permission::PostStock,
     )?;
 
-    let out = ops.record_scrap_and_remake(db, caller.actor, &req.work_order_id, req.input)?;
+    let mut fixed_materials = BTreeMap::new();
+    if let Some(job) = db.with_reader(|conn| MasterStore::get::<WorkOrderRecord>(conn, req.work_order_id.as_str()))? {
+        for component in job.data.components {
+            *fixed_materials.entry(component.part_id).or_insert(Decimal::ZERO) += component.qty_fixed;
+        }
+    }
+    let out = ops.record_scrap_and_remake(db, caller.actor, &req.work_order_id, &fixed_materials, req.input)?;
 
     append_journal_entries_to_db(
         db,
@@ -1589,6 +1595,7 @@ mod tests {
             &p100,
             "WO-KIT-AUTO",
             vec![WorkOrderComponentRecord {
+                qty_fixed: Decimal::ZERO,
                 part_id: PartId::new("COMP-BOLT"),
                 description: "Bolt".into(),
                 qty_required: Decimal::from(10),
@@ -1660,6 +1667,7 @@ mod tests {
             "WO-KIT-SHORT",
             vec![
                 WorkOrderComponentRecord {
+                    qty_fixed: Decimal::ZERO,
                     part_id: PartId::new("COMP-IN-STOCK"),
                     description: "Available Part".into(),
                     qty_required: Decimal::from(5),
@@ -1667,6 +1675,7 @@ mod tests {
                     unit: Unit::Ea,
                 },
                 WorkOrderComponentRecord {
+                    qty_fixed: Decimal::ZERO,
                     part_id: PartId::new("COMP-MISSING"),
                     description: "Short Part".into(),
                     qty_required: Decimal::from(8),

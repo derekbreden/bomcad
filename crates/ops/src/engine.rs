@@ -2524,6 +2524,7 @@ impl OpsEngine {
         store: &dyn EventStore,
         actor: &Actor,
         work_order_id: &WorkOrderId,
+        fixed_materials: &BTreeMap<PartId, Decimal>,
         input: ScrapAndRemakeInput,
     ) -> ErpResult<ScrapRemakeOutcome> {
         let order = self.orders.get(work_order_id).ok_or_else(|| {
@@ -2670,7 +2671,8 @@ impl OpsEngine {
             }
         } else if gross_prior_units > Decimal::ZERO {
             for res in &order.reservations {
-                let per_unit = res.required_qty.value / gross_prior_units;
+                let fixed = fixed_materials.get(&res.part_id).copied().unwrap_or(Decimal::ZERO);
+                let per_unit = (res.required_qty.value - fixed).max(Decimal::ZERO) / gross_prior_units;
                 let add_val = (per_unit * input.scrap_qty)
                     .round_dp_with_strategy(4, RoundingStrategy::MidpointNearestEven)
                     .normalize();
@@ -4537,6 +4539,7 @@ mod tests {
             &plant,
             id,
             vec![WorkOrderComponentRecord {
+                qty_fixed: Decimal::ZERO,
                 part_id: PartId::new("COMP-BAR"),
                 description: "Alloy Bar".into(),
                 qty_required: Decimal::from(10),
@@ -4640,6 +4643,7 @@ mod tests {
             &p100,
             "WO-BF-SCRAP",
             vec![WorkOrderComponentRecord {
+                qty_fixed: Decimal::ZERO,
                 part_id: PartId::new("COMP-BAR"),
                 description: "Alloy Bar".into(),
                 qty_required: Decimal::from(10),
@@ -4746,6 +4750,7 @@ mod tests {
             &p100,
             "WO-BF-SHORT",
             vec![WorkOrderComponentRecord {
+                qty_fixed: Decimal::ZERO,
                 part_id: PartId::new("COMP-BAR"),
                 description: "Alloy Bar".into(),
                 qty_required: Decimal::from(10),

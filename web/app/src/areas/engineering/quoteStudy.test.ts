@@ -66,7 +66,7 @@ it("carries exact batch requirements once, including fixed lines, scrap and rele
   expect(plan.components).toEqual([
     { part_id: "CLIP", qty_required: "4.8", unit: "ea" },
     { part_id: "HOUSING", qty_required: "6", unit: "ea" },
-    { part_id: "CRATE", qty_required: "2", unit: "ea" },
+    { part_id: "CRATE", qty_required: "2", qty_fixed: "2", unit: "ea" },
   ]);
   expect(plan.lines.find(row => row.id === "CLIP")?.requiredQty).toEqual(4.8);
   expect(plan.lines.find(row => row.id === "INSERT")?.requiredQty).toEqual(6);
@@ -84,7 +84,7 @@ it("uses one fixed total across repeated phantom paths and counts it again in a 
     const plan = buildPlan(root, count, {
       date: "2026-12-15", itemById: new Map(), stockByPart: new Map(), bomByParent: new Map([["FORMAT", format]]),
     });
-    expect(plan.components).toEqual([{part_id: "MASK", unit: "ea", qty_required: String(2 * count + 2.0001)}]);
+    expect(plan.components).toEqual([{part_id: "MASK", unit: "ea", qty_fixed: "2.0001", qty_required: String(2 * count + 2.0001)}]);
     const [need] = plan.lines;
     expect(componentUsage(need)).toBe("2 ea each + 2.0001 ea per batch");
     expect(coveredAssemblies({ ...need, usableQty: 12 })).toBe(4);

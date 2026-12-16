@@ -256,6 +256,7 @@ fn build_wo_components_from_active_bom(
             })
             .unwrap_or_else(|| part_id.as_str().to_string());
         WorkOrderComponentRecord {
+            qty_fixed: leaf.qty_fixed,
             part_id,
             description,
             qty_required: leaf.qty_required,
