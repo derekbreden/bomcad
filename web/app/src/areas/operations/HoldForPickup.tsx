@@ -34,6 +34,7 @@ export function HoldForPickup({ company, currency, item, plant, quantity, price,
   const live = !inBrowserSample;
   const [id] = useState(() => "SO-" + crypto.randomUUID().slice(0, 8).toUpperCase());
   const [pickupDay, setDay] = useState(todayIsoDate);
+  const [note, setNote] = useState("");
   const [search, setSearch] = useState("");
   const [customer, setCustomer] = useState<CustomerRecord>();
   const [adding, setAdding] = useState(false);
@@ -65,7 +66,7 @@ export function HoldForPickup({ company, currency, item, plant, quantity, price,
         order_date: today, requested_date: pickupDay, payment_terms_days: 0,
         lines: [{ line_no: 1, item_id: item.partId, description: item.name, qty_ordered: quantity, qty_shipped: "0",
           unit: item.unit, unit_price: price, requested_date: pickupDay,
-          configuration_json: { pickup_hold: tax ? { tax_rate: tax } : {} } }],
+          configuration_json: { pickup_hold: { tax_rate: tax || undefined, staff_note: note.trim() || undefined } } }],
       };
       if (live) {
         await bomcadApi.holdSalesOrder(tenant, order);
@@ -111,6 +112,9 @@ export function HoldForPickup({ company, currency, item, plant, quantity, price,
               <input className="input" inputMode="decimal" value={rate} placeholder="At pickup" onChange={e => setRate(e.target.value)} />
             </label>}
         </div>
+        <label className="field">Staff note (optional)
+          <textarea className="input" rows={2} maxLength={240} value={note} onChange={e => setNote(e.target.value)} />
+        </label>
         <div className="stock-entry-summary">
           <span>{tax ? "Due at pickup" : "Before tax"}</span>
           <strong className="money">{total ? formatMoney(total.paid, currency) : "—"}</strong>

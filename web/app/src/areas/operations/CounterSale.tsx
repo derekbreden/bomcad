@@ -189,6 +189,13 @@ export function CounterSaleDrawer(props: Props) {
       reportApiError("Download receipt", err);
     }
   };
+  const finish = () => {
+    onClose();
+    if (sale && pickup) {
+      emitNavHints({ "bomcad.inventory.tab": "shelf" });
+      navigate("ops.inventory");
+    }
+  };
   const viewSale = (receipt: Receipt) => {
     emitNavHints({ "bomcad.books.focusInvoiceId": receipt.invoice_id, "bomcad.books.invoiceDate": receipt.date });
     onClose();
@@ -227,7 +234,7 @@ export function CounterSaleDrawer(props: Props) {
     ) : !pickup && shelf && <div className="cell-muted">{shelf.available} {item.unit} available for sale</div>}
   </>;
   return (
-    <DrawerModal open width="sm" onClose={() => { if (!busy) onClose(); }}
+    <DrawerModal open width="sm" onClose={() => { if (!busy) finish(); }}
       title={sale ? "Paid receipt" : pickup ? "Order pickup" : holding && !pending ? "Hold for pickup" : "Counter sale"}
       subtitle={[pickup?.orderId, sale?.invoice_id, formatShortDate(sale?.date ?? pending?.date ?? date, true)].filter(Boolean).join(" · ")}>
       {sale && line ? (
@@ -262,7 +269,7 @@ export function CounterSaleDrawer(props: Props) {
           </div>
           <div className="stock-entry-row">
             <button type="button" className="btn btn-ghost" onClick={() => viewSale(sale)}>Open in Books</button>
-            <button type="button" className="btn" onClick={onClose}>Done</button>
+            <button type="button" className="btn" onClick={finish}>Done</button>
           </div>
         </div>
       ) : pending && !taxChanged ? (

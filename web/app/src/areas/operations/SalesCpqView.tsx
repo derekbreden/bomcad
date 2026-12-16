@@ -6292,7 +6292,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             </div>
           )}
 
-          {orderDrawerOpen && activeSelectedOrder && selectedSoEntry && (() => {
+          {orderDrawerOpen && !pickupTarget && activeSelectedOrder && selectedSoEntry && (() => {
             const custName = activeDiagnostics?.customer?.name || resolveCustomerName(activeSelectedOrder.customer_id, activeSelectedOrder);
             const custObj = customerMap.get(activeSelectedOrder.customer_id);
             const orderTotal = computeOrderTotal(activeSelectedOrder);

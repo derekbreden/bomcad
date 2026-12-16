@@ -2608,6 +2608,7 @@ export type LedgerMovementsQuery = {
 
 export interface StockMovementDto {
   id: string;
+  counter_receipt?: { id: string; date: string; order_id?: string | null };
   seq: number;
   date: string;
   recorded_at: string;

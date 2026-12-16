@@ -78,7 +78,10 @@ function checkoutFromHold(key: string, diagnostics: SalesOrderDiagnosticsRespons
 export function pickupHold(order?: { lines: { configuration_json?: Record<string, unknown> | null }[] } | null) {
   const hold = order?.lines.length === 1 && order.lines[0].configuration_json?.pickup_hold;
   if (!hold || typeof hold !== "object" || Array.isArray(hold)) return;
-  return { taxRate: "tax_rate" in hold && typeof hold.tax_rate === "string" ? hold.tax_rate : undefined };
+  return {
+    taxRate: "tax_rate" in hold && typeof hold.tax_rate === "string" ? hold.tax_rate : undefined,
+    staffNote: "staff_note" in hold && typeof hold.staff_note === "string" ? hold.staff_note : undefined,
+  };
 }
 
 export function samePickup(checkout: PickupCheckout, current?: PickupCheckout) {

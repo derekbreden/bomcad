@@ -514,7 +514,12 @@ function isOpenTransferStatus(status?: string): boolean {
   );
 }
 
-function formatMovementLabel(typeOrCode: string, showHanaCodes = false): string {
+function formatMovementLabel(movement: StockMovementDto, showHanaCodes = false): string {
+  const typeOrCode = movement.sap_code || movement.movement_type;
+  if (movement.counter_receipt) {
+    const label = movement.counter_receipt.order_id ? "Order pickup" : "Counter sale";
+    return showHanaCodes ? label + " (" + movement.sap_code + ")" : label;
+  }
   const key = typeOrCode.trim().toUpperCase();
   if (key === "101" || key.includes("GOODSRECEIPTPO"))
     return showHanaCodes ? "Receive Stock (101)" : "Receive Stock";
@@ -4010,7 +4015,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                       const front = hold && (!primary || (activeTenantProfile === "smb_general" && !row.isManufactured))
                         ? hold : primary;
                       if (hold && primary) overflow.push(front === hold ? primary : hold);
-                      if (pickup && sell) overflow.push(sell);
+                      if (pickup && sell && !counter) overflow.push(sell);
                       if (!pickup && openOrders) overflow.push(openOrders);
                       const topTransferRec = mpPart?.transfer_recommendations?.[0] ?? null;
                       if (topTransferRec && canRequest) {
@@ -5263,6 +5268,14 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                 <tbody>
                   {movementsList.map((m) => {
                     const qtyNum = parseDecimal(m.qty);
+                    const label = formatMovementLabel(m, profileConfig.showHanaTabs);
+                    const receipt = m.counter_receipt;
+                    const orderId = receipt?.order_id || m.order_id;
+                    const openReceipt = () => {
+                      if (!receipt) return;
+                      emitNavHints({ "bomcad.books.focusInvoiceId": receipt.id, "bomcad.books.invoiceDate": receipt.date });
+                      navigate("books.money-in");
+                    };
                     return (
                       <tr
                         key={m.id}
@@ -5275,9 +5288,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                             area: "operations",
                             title: `${m.part_id} (${m.qty} ${m.unit})`,
                             status: {
-                              label: m.reversed
-                                ? "Reversed"
-                                : formatMovementLabel(m.sap_code || m.movement_type, profileConfig.showHanaTabs),
+                              label: m.reversed ? "Reversed" : label,
                               tone: m.reversed ? "red" : qtyNum >= 0 ? "green" : "orange",
                             },
                             deepLink: `bomcad://${activeTenant}/operations/inventory/movements/${m.id}`,
@@ -5292,10 +5303,12 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                                   { label: "Quantity", value: `${m.qty} ${m.unit}`, mono: true },
                                   { label: "Unit Cost", value: formatMoney(m.unit_cost, m.currency), mono: true },
                                   { label: "Total Value", value: formatMoney(m.total_value, m.currency), mono: true },
-                                  ...(m.reference ? [{ label: "Reference", value: m.reference, mono: true }] : []),
-                                  ...(m.order_id ? [{ label: "Order", value: m.order_id, mono: true }] : []),
+                                  ...(receipt ? [{ label: "Receipt", value: receipt.id, mono: true }]
+                                    : m.reference ? [{ label: "Reference", value: m.reference, mono: true }] : []),
+                                  ...(orderId ? [{ label: "Order", value: orderId, mono: true }] : []),
                                   ...(m.reason ? [{ label: "Reason", value: m.reason }] : []),
                                 ],
+                                actions: receipt ? [{ label: "Open receipt in Books", onClick: openReceipt }] : undefined,
                               },
                             ],
                           });
@@ -5304,7 +5317,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                         <td className="mono date-cell">{m.date}</td>
                         <td data-label="Type / Code">
                           <span className={`badge ${qtyNum >= 0 ? "badge-green" : "badge-orange"}`}>
-                            {formatMovementLabel(m.sap_code || m.movement_type, profileConfig.showHanaTabs)}
+                            {label}
                           </span>
                         </td>
                         <td data-label="Part" className="mono" style={{ fontWeight: 700 }}>
@@ -5318,7 +5331,9 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                         </td>
                         <td data-label="Unit Cost" className="align-right money">{formatMoney(m.unit_cost, m.currency)}</td>
                         <td data-label="Reference" className="mono" style={{ color: "var(--text-secondary)" }}>
-                          {m.reference || m.order_id || "—"}
+                          {receipt ? <button type="button" className="btn-link" aria-label={`Open receipt ${receipt.id}`}
+                            onClick={e => { e.stopPropagation(); openReceipt(); }}>{receipt.id}</button>
+                            : m.reference || m.order_id || "—"}
                         </td>
                       </tr>
                     );

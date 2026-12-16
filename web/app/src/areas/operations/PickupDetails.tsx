@@ -6,6 +6,8 @@ import { formatMoney, formatShortDate } from "../../lib/format";
 import type { CustomerRecord, SalesOrderRecord } from "../../types/domain";
 import { saleTotals } from "../books/receiptAmounts";
 import { pickupHold, type PickupCheckout } from "./counterCheckout";
+import { useAppState } from "../../state/AppStateContext";
+import { printPickupTag } from "./pickupTag";
 import "./StockEntry.css";
 
 interface Props {
@@ -25,6 +27,7 @@ interface Props {
 
 export function PickupDetails({ tenant, order, name, customer, offer, pending, busy, blockers,
   onClose, onCollect, onRelease, onShelf }: Props) {
+  const { pushToast } = useAppState();
   const line = order.lines[0];
   const lookup = useQuery({
     queryKey: ["pickup-customer", tenant, order.company, order.customer_id],
@@ -38,7 +41,8 @@ export function PickupDetails({ tenant, order, name, customer, offer, pending, b
   });
   const contact = customer ?? lookup.data;
   const exempt = offer?.taxExempt ?? contact?.tax_exempt;
-  const tax = exempt ? "0" : pickupHold(order)?.taxRate;
+  const hold = pickupHold(order);
+  const tax = exempt ? "0" : hold?.taxRate;
   const totals = saleTotals(line.qty_ordered, line.unit_price, tax ?? "0", order.currency);
   const money = (value: string) => formatMoney(value, order.currency);
   return <DrawerModal open title={name} subtitle={"Pickup " + formatShortDate(order.requested_date, true) + " · " + order.id}
@@ -53,6 +57,7 @@ export function PickupDetails({ tenant, order, name, customer, offer, pending, b
         <div className="cell-muted">{line.item_id}{offer?.item.shelves.length === 1 &&
           " · " + offer.item.shelves[0].storageLocation}</div>
       </div>
+      {hold?.staffNote && <div className="pickup-note"><div className="cell-muted">Staff note</div>{hold.staffNote}</div>}
       {totals && <>
         <div className="stock-entry-row">
           <span>{line.qty_ordered} {line.unit} × {money(line.unit_price)}</span>
@@ -75,6 +80,11 @@ export function PickupDetails({ tenant, order, name, customer, offer, pending, b
         </button>
       </> : busy ? <span role="status">Checking availability…</span> :
         <div role="status">{blockers.join(" ") || "Pickup payment is unavailable. Check the order and stock."}</div>}
+      {!pending && <button type="button" className="btn" disabled={busy} onClick={() => {
+        if (!printPickupTag(order, contact?.name || name)) pushToast({
+          tone: "warn", title: "Couldn’t open the tag", detail: "Allow pop-ups and try again.",
+        });
+      }}>Print pickup tag</button>}
       <div className="stock-entry-row">
         <button type="button" className="btn" data-testid="so-view-stock" onClick={onShelf}>View on shelf</button>
         {onRelease && !pending && <button type="button" className="btn btn-ghost" disabled={busy}

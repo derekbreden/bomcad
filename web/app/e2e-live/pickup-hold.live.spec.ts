@@ -47,6 +47,9 @@ test("a clerk can release the last vase or collect the agreed amount after reope
       expect(summary.by_order[id]).toMatchObject({ error_count: 0, warning_count: 0 });
       await page.reload();
       await expect(shelf).toContainText("1 for " + who);
+      await page.getByRole("button", { name: "Actions for VASE" }).click();
+      await expect(page.getByRole("menuitem", { name: "Sell", exact: true })).toHaveCount(0);
+      await page.keyboard.press("Escape");
       await page.getByTestId("shelf-orders-VASE").click();
       await expect(panel).toContainText(id);
       await expect(panel).toContainText("Ready for pickup");
@@ -79,7 +82,15 @@ test("a clerk can release the last vase or collect the agreed amount after reope
     await page.getByLabel("Phone", { exact: true }).fill("319-555-0104");
     await page.getByRole("button", { name: "Save customer" }).click();
     await expect(form).toContainText(/Due at pickup\s*\$116\.10/);
+    await form.getByLabel("Staff note").fill("Bring the padded crate & dolly.");
     const order = await hold("Keisha Ray");
+    await expect(panel).toContainText("Bring the padded crate & dolly.");
+    await panel.getByRole("button", { name: "Print pickup tag" }).click();
+    const tag = await page.locator("iframe").last().evaluate(el => (el as HTMLIFrameElement).contentDocument?.body.innerText);
+    expect(tag).toContain("Keisha R.");
+    expect(tag).toContain(order);
+    expect(tag).toContain("Blue stoneware vase");
+    expect(tag).not.toMatch(/319-555|\$|Ray|dolly|108\.00|116\.10/);
     await expect(panel.getByRole("link", { name: "319-555-0104" })).toHaveAttribute("href", "tel:319-555-0104");
     await capture("ready-for-pickup");
     await panel.getByRole("button", { name: "Collect payment at pickup" }).click();
@@ -91,12 +102,12 @@ test("a clerk can release the last vase or collect the agreed amount after reope
     await expect(receipt).toContainText(order);
     await expect(receipt).toContainText(/Total paid\s*\$116\.10/);
     await capture("paid");
-    await receipt.getByRole("button", { name: "Open in Books" }).click();
-    const opened = page.getByTestId("properties-inspector");
-    await expect(opened).toContainText(order);
-    await expect(opened).toContainText("Keisha Ray");
-    await expect(opened).toContainText(/Balance due\s*\$0\.00/);
-    await capture("in-books");
+    await expect(panel).toHaveCount(0);
+    await expect(receipt).not.toContainText("dolly");
+    await receipt.getByRole("button", { name: "Done" }).click();
+    await expect(shelf).toBeVisible();
+    await expect(page.getByText("Delivered margin", { exact: true })).toHaveCount(0);
+    await capture("after-collection");
     await audit.assertClean(page);
   } finally {
     await server.stop();

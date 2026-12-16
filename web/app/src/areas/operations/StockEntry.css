@@ -27,6 +27,8 @@
   min-width: 0;
   font-size: 14px;
 }
+.stock-entry textarea.input { height: auto; resize: vertical; }
+.stock-entry .pickup-note { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; }
 .stock-entry strong { color: var(--text-primary); font-size: 14px; overflow-wrap: anywhere; }
 .stock-entry .count-previous strong { line-height: 36px; }
 .stock-entry .stock-entry-row, .stock-entry .stock-entry-summary, .stock-entry .stock-entry-actions {

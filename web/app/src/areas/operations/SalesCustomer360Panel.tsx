@@ -7,6 +7,7 @@ import {
 } from "lucide-react";
 import { bomcadApi } from "../../api/client";
 import { pickupHold } from "./counterCheckout";
+import { saleTotals } from "../books/receiptAmounts";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
@@ -868,7 +869,7 @@ export function SalesCustomer360Panel({
                 </dd>
               </div>
               <div>
-                <dt>Open orders</dt>
+                <dt>Open orders{c360.orders.some(o => pickupHold(o)) && " before tax"}</dt>
                 <dd className="money">{formatMoney(c360.credit.open_so_backlog)}</dd>
               </div>
               <div>
@@ -938,6 +939,11 @@ export function SalesCustomer360Panel({
                       const tot = (o.lines ?? []).reduce((sum, l) => sum + parseDecimal(l.qty_ordered) * parseDecimal(l.unit_price), 0);
                       const ordStatusLower = (o.status ?? "confirmed").toLowerCase();
                       const isClosedOrder = ["shipped", "invoiced", "completed", "closed", "cancelled", "canceled"].includes(ordStatusLower);
+                      const hold = isClosedOrder ? undefined : pickupHold(o);
+                      const tax = c360.customer.tax_exempt ? "0" : hold?.taxRate;
+                      const item = o.lines?.[0];
+                      const due = hold && item && tax !== undefined
+                        ? saleTotals(item.qty_ordered, item.unit_price, tax, o.currency)?.paid : undefined;
                       const readiness = readinessByOrder[o.id];
                       const ordCreditLower = (o.credit_status ?? "").toLowerCase();
                       const isBlockedOrder =
@@ -952,7 +958,7 @@ export function SalesCustomer360Panel({
                         <button key={o.id} type="button" className="customer-record-row" onClick={() => onOpenOrder(o.id)}>
                           <span>
                             <span className="mono">{o.id}</span>
-                            <span className="cell-muted"> · {formatShortDate(o.order_date, true)}</span>
+                            <span className="cell-muted"> · {hold ? "Pickup " + formatShortDate(o.requested_date, true) : formatShortDate(o.order_date, true)}</span>
                           </span>
                           <span className="customer-record-right">
                             {!isClosedOrder && readiness?.awaiting_production_until ? (
@@ -970,9 +976,9 @@ export function SalesCustomer360Panel({
                                 <span>Blocked</span>
                               </span>
                             ) : (
-                              <span className="cell-muted">{!isClosedOrder && pickupHold(o) ? "Held for pickup" : formatStatusLabel(o.status ?? "confirmed")}</span>
+                              <span className="cell-muted">{hold ? (due ? "Due at pickup" : "Held · Before tax") : formatStatusLabel(o.status ?? "confirmed")}</span>
                             )}
-                            <span className="money">{formatMoney(tot, o.currency)}</span>
+                            <span className="money">{formatMoney(due ?? tot, o.currency)}</span>
                           </span>
                         </button>
                       );
