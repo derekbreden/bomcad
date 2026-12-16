@@ -272,7 +272,16 @@ The study could not open that filename. He returned to Saved estimates and reope
 the draft with both lines. With Open editable file above the
 filename, a 375-pixel browser check kept the whole control in view and reopened the
 actual downloaded draft through it. A clean browser opened the reviewed $895 copy
-with the same job and line items. A fresh phone visit still has to make that choice.
+with the same job and line items.
+
+On a repeat with the working-file picker available, a fresh Ray chose Open editable
+file, picked the saved Garage workshop estimate and saw $570 in labor and $285 in
+materials again. The form warned that it could not save the copy to the device. A
+separate check reproduced the warning with identical saved data written in a different
+JSON field order. The store compares the record and revisions directly so it can recognize
+the same copy while leaving a newer edit intact. The same $570 download opened without
+the warning and was still in Saved estimates after a reload. Opening that download after
+editing the estimate to $660 left the $660 record in Saved estimates.
 
 A reader who expected to revise his price chose the PDF offer but downloaded the editable
 $1,185 draft and found it again by job name. In a separate visit, the customer needed a

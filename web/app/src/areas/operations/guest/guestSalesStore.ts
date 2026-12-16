@@ -1,5 +1,5 @@
 import {
-  guestSalesFile, newGuestSale, parseGuestSalesFile, type GuestSalesKind, type GuestSalesRecord,
+  guestSalesFile, newGuestSale, parseGuestSalesFile, salesFieldsEqual, type GuestSalesKind, type GuestSalesRecord,
 } from "./guestSalesRecord";
 
 const prefix = "bomcad:sales-document:";
@@ -61,13 +61,28 @@ export function openRecentGuestSale(kind: GuestSalesKind) {
   return newGuestSale(kind);
 }
 
+function sameGuestSale(a: GuestSalesRecord, b: GuestSalesRecord) {
+  return a.id === b.id && a.kind === b.kind && a.sourceEstimate === b.sourceEstimate
+    && a.updatedAt === b.updatedAt && salesFieldsEqual(a.draft, b.draft)
+    && a.revisions.length === b.revisions.length && a.revisions.every((revision, index) => {
+      const other = b.revisions[index];
+      return revision.revision === other.revision && revision.savedAt === other.savedAt
+        && salesFieldsEqual(revision.fields, other.fields);
+    });
+}
+
 export function writeGuestSale(record: GuestSalesRecord, previous?: GuestSalesRecord): boolean {
   try {
     const key = prefix + record.id;
     const current = localStorage.getItem(key);
     const next = guestSalesFile(record);
-    if (current && current !== next && (!previous || current !== guestSalesFile(previous))) return false;
-    if (current !== next) localStorage.setItem(key, next);
+    let shouldWrite = current !== next;
+    if (current && shouldWrite && (!previous || current !== guestSalesFile(previous))) {
+      const saved = parseGuestSalesFile(current);
+      shouldWrite = !sameGuestSale(saved, record);
+      if (shouldWrite && (!previous || !sameGuestSale(saved, previous))) return false;
+    }
+    if (shouldWrite) localStorage.setItem(key, next);
     rememberOpenGuestSale(record);
     return true;
   } catch {
