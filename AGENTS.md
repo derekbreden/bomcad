@@ -2,6 +2,15 @@
 
 The [README](README.md) says what Bomcad is and where each part lives.
 
+## Start with the job
+
+Give people a direct way into the work they came to do. When their own inputs are enough,
+open the real workflow and let them finish, keep the result, and recover editable work
+without an account. When the answer depends on current company records, take them to the
+relevant action in their workspace. If they choose to bring work into a workspace, carry
+its inputs, identity and history with it. Use the same workflow rules and outputs wherever
+the job starts.
+
 [Jo](bars/ux/personas.md#jo) has one bike tube left. A caller wants to know whether to
 drive across town for it. Suppose the other clerk has already promised it to someone else.
 The count is still right. The answer to the caller changes.

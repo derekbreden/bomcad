@@ -1,6 +1,14 @@
 # Bomcad
 
-[Bomcad](https://bomcad.com) is open-source software for the work you do, from designing a product to getting paid. Start with any studio. Open another in the same company to work with the same records.
+[Bomcad](https://bomcad.com) is open-source software for designing, building and getting paid. Start with the job in front of you.
+
+- [Write an electrical estimate](https://bomcad.com/quoting-software/) or [make an invoice](https://bomcad.com/invoice-maker/). Keep a customer PDF and an editable copy. Bring the same job into your workspace when you need it there.
+- [Open and measure a STEP file](https://bomcad.com/step-viewer/) on your device.
+- [Design a mounting plate](https://bomcad.com/mounting-plate/). Download the DXF to cut it and keep the drawing to edit it again.
+
+These tools open in your browser without an account. For your stock, books, crew schedules and other shared records, open the job in your company workspace. Use the [free desktop app](https://bomcad.com/#get), [run a team server](https://bomcad.com/reference/team-server/), or [ask about managed hosting](https://bomcad.com/#hosting).
+
+## Studios
 
 | Studio | What you can do |
 | --- | --- |
@@ -10,7 +18,7 @@
 | **[Tickets](https://bomcad.com/tickets/)** | Dispatch crews, track a software release, review a capital request or follow a support ticket through delivery. |
 | **[Sales](https://bomcad.com/sales/)** | Price a quote, accept an order, check availability, split a delivery and follow it through shipment. |
 
-Try [counting stock](https://bomcad.com/try/?studio=bom&start=inventory#operations/inventory), [planning a software release](https://bomcad.com/try/?studio=tickets&start=software#work/issues?project=APP) or [pricing a job](https://bomcad.com/try/?studio=sales&start=quotes#operations/quotes) in a temporary browser sample. No account or installation is required.
+Explore a [sample company](https://bomcad.com/samples/) to try a stock lookup, a software release or a sales order before bringing your own records.
 
 ![Bomcad showing the pump mount in the Mac app](docs/images/hero-3d-1600.webp)
 

@@ -29,10 +29,11 @@ handle a return a month into using Bomcad is a separate question.
 ## What it asks
 
 1. **It starts where they start.** Someone searching in their own words can recognize their
-   problem in what they find. They can tell whether Bomcad fits, what starting costs them,
-   what to download, whether it is signed and what their team needs. Each step keeps the
-   promise that earned it. From download through first launch and an empty company, they
-   can reach their first useful record without a guide.
+   problem in what they find. When their own inputs are enough, the offer opens the work.
+   They can finish, keep a usable result and return to editable work without an account.
+   When the job needs company records, they can tell what to open or bring with them.
+   From a signed download through first launch and an empty company, they can reach
+   their first useful record without a guide. Each step keeps the promise that earned it.
 2. **The front line first.** What most people do most days comes first, on the site and in the app:
    a sales order before a view only the head of a large company wants, the checkbook before the
    year-end pack. Jerry sees where he enters his own records and where he reviews them, however they
@@ -104,6 +105,12 @@ Mark where the person stopped in red. Mark a step nobody tried as untested and t
 before trusting anything beyond it. Everything reached through help or a shortcut is
 yellow at best, even if the reader loves it. A person who doubles back and finds their
 own way has done it unaided.
+
+Judge the result where it is used. Can they find and open the customer PDF in the phone’s
+files, or the cut profile in the shop’s drawing tool? Give the return its own reason to
+happen. After the customer calls, can they find the same work and save a revision? When
+they choose a workspace, can they resume that revision after setup and see the record it
+became? Record what each visit demonstrates.
 
 The download link could be broken in all three. When making a trial faster, ask whose
 time you saved. Build a fresh copy quickly enough to try another idea while keeping the

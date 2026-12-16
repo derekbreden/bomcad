@@ -17,8 +17,11 @@ Follow their choices from there. They can pick a different result, leave at the 
 doubt, try a sample, download, or discover they already have what they need.
 
 Stop at the first useful result or wherever they'd give up. If they came to keep a
-record, can they find it again? Let daily use, a return visit or a complicated job
-have a separate trial when that's the question. Keep the first decision intact.
+record, use the file or decision they actually kept. On a return visit, give the reader a
+reason to find the work again and start with the original tab closed. Let them choose
+between the records on the device and the file they took. For a workspace visit, start
+where they would choose to bring the job in. Try the existing-company and first-company
+routes where the product offers them. Keep the first decision intact.
 
 ## Running a visit
 
@@ -36,6 +39,11 @@ offer, clearly labeled. Compare offers at the same position against the same cap
 Follow the click to see whether the page and first use deliver what the ad promised.
 A query outside the placement can suggest a different promise, or a reason to let the
 person keep doing what works for them.
+
+Use the shipped destination and the device the person would use to settle questions
+about downloads, file pickers, printing or sign-in. Record a browser replay's limits.
+When a paid offer reaches a real business, follow the first completed job and the reason
+they return. A hosted invitation follows that same job when the person chooses it.
 
 For a quick design trial, add `--preview`. A reader who chooses to download gets
 the current interface in Chrome with a fresh local server. Use the default Mac
