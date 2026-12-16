@@ -195,6 +195,9 @@ export function ChartOfAccountsPanel({
       queryClient.invalidateQueries({ queryKey: ["master-accounts", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["trial-balance", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["schedule-f", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["finance-journal", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["books-overview-statements", activeTenant] }),
     ]);
   };
 

@@ -120,15 +120,15 @@ function IncomeCard({ today, basis, current, isFarm, openReport }: {
   isFarm: boolean;
   openReport: () => void;
 }) {
-  const { activeTenant, liveAuthenticated } = useAppState();
+  const { activeTenant, activeCompany, liveAuthenticated } = useAppState();
   const report = useReportPeriod(activeTenant, isFarm);
   const year = today.slice(0, 4);
   const from = `${year}-01-01`;
   const yearEnd = `${year}-12-31`;
   const [compare, setCompare] = useState(false);
   const annual = useQuery({
-    queryKey: ["statements", activeTenant, basis, from, yearEnd],
-    queryFn: () => bomcadApi.getStatements(activeTenant, { basis, from, to: yearEnd }),
+    queryKey: ["statements", activeTenant, activeCompany, basis, from, yearEnd],
+    queryFn: () => bomcadApi.getStatements(activeTenant, { company: activeCompany, basis, from, to: yearEnd }),
     enabled: compare && liveAuthenticated,
     refetchInterval: false,
     retry: false,
@@ -255,7 +255,7 @@ export function BooksOverviewView({ offlineQueuedCount }: { offlineQueuedCount: 
   const importLabel = `Import ${importSourcesLabel(booksDefaults.importSources)}`;
   const today = todayIsoDate();
   const year = today.slice(0, 4);
-  const company = activeTenantObj?.companies?.[0];
+  const company = activeCompany || activeTenantObj?.companies?.[0];
 
   const [importOpen, setImportOpen] = useState(false);
   const [taxInfoOpen, setTaxInfoOpen] = useState(false);
@@ -287,9 +287,9 @@ export function BooksOverviewView({ offlineQueuedCount }: { offlineQueuedCount: 
     }
   });
 
-  const overviewParams = { area: "books", as_of: today };
+  const overviewParams = { area: "books", company, as_of: today };
   const overviewQuery = useQuery({
-    queryKey: ["overview", activeTenant, "books", today],
+    queryKey: ["overview", activeTenant, "books", company, today],
     queryFn: () => bomcadApi.getOverview(activeTenant, overviewParams),
     enabled: liveAuthenticated,
     retry: false,
@@ -302,15 +302,16 @@ export function BooksOverviewView({ offlineQueuedCount }: { offlineQueuedCount: 
       : booksDefaults.basis;
 
   const statementsQuery = useQuery({
-    queryKey: ["books-overview-statements", activeTenant, basis, today],
-    queryFn: () => bomcadApi.getStatements(activeTenant, { basis, from: `${year}-01-01`, to: today }),
+    queryKey: ["books-overview-statements", activeTenant, company, basis, today],
+    queryFn: () => bomcadApi.getStatements(activeTenant, { company, basis, from: `${year}-01-01`, to: today }),
     enabled: liveAuthenticated,
     retry: false,
   });
   const recentQuery = useQuery({
-    queryKey: ["finance-journal", activeTenant, CHECKING, "recent"],
+    queryKey: ["finance-journal", activeTenant, company, CHECKING, "recent"],
     queryFn: () =>
       bomcadApi.getFinanceJournal(activeTenant, {
+        company,
         account: CHECKING,
         include_reversed: false,
         order: "desc",
@@ -325,9 +326,9 @@ export function BooksOverviewView({ offlineQueuedCount }: { offlineQueuedCount: 
     enabled: liveAuthenticated,
   });
   const bankLinesQuery = useQuery({
-    queryKey: ["books-statements", activeTenant, CHECKING],
+    queryKey: ["books-statements", activeTenant, company, CHECKING],
     queryFn: () =>
-      bomcadApi.booksOp<unknown>(activeTenant, "books.statements.list", { account_code: CHECKING }),
+      bomcadApi.booksOp<unknown>(activeTenant, "books.statements.list", { company, account_code: CHECKING }),
     enabled: liveAuthenticated,
     retry: false,
   });
@@ -338,7 +339,7 @@ export function BooksOverviewView({ offlineQueuedCount }: { offlineQueuedCount: 
     retry: false,
   });
   const reconHistoryQuery = useQuery({
-    queryKey: ["paper-reconcile-history", activeTenant, CHECKING],
+    queryKey: ["paper-reconcile-history", activeTenant, company, CHECKING],
     queryFn: () => bomcadApi.getPaperReconcileHistory(activeTenant, CHECKING, company),
     enabled: liveAuthenticated,
     retry: false,
@@ -434,6 +435,7 @@ export function BooksOverviewView({ offlineQueuedCount }: { offlineQueuedCount: 
     : (PREVIEW_CHECKBOOK_ENTRIES[CHECKING] ?? []);
   const recent = toRecentLines(recentEntries, checkPayees);
   const checkingName =
+    String(asRecord(statementsQuery.data?.account_names)[CHECKING] ?? "").trim() ||
     recentEntries.flatMap((e) => e.lines).find((l) => l.account === CHECKING)?.account_name?.trim() ||
     "Checking";
 

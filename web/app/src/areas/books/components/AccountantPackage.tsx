@@ -44,7 +44,7 @@ export function useAccountantPackage({ company, companyName, profile, extended, 
     } catch (err) {
       if (id === request.current) {
         if (isLiveServerConnected) reportApiError("Download the package for your CPA", err);
-        else pushToast({ tone: "info", title: "Connect to your company to send your books to a CPA" });
+        else pushToast({ tone: "info", title: "Connect to your company to download the CPA package" });
       }
     } finally {
       if (id === request.current) setPending(false);

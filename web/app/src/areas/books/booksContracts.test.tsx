@@ -1076,7 +1076,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     expect(screen.getByTestId("pnl-net-income")).toHaveTextContent("$38,250.00");
 
     // CPA package download passes tenant profile (`profile=ag_farm`)
-    fireEvent.click(screen.getByRole("button", { name: /Send to CPA/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Download CPA package/i }));
     await waitFor(() => {
       expect(requests.some((r) => r.path.endsWith("/exports/accountant/download"))).toBe(true);
     });
@@ -1309,16 +1309,16 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     });
     expect(screen.getByTestId("gl-account-select")).toHaveValue("6400");
 
-    // Year-end close runs in the order the work does: adjust, send to the CPA, post the CPA's
+    // Year-end close runs in the order the work does: adjust, download the package, post the CPA's
     // adjustments (with Period 13 beside that import), then lock the year
     fireEvent.click(screen.getByTestId("tab-cpa-close"));
     const adjustStep = screen.getByTestId("year-end-step-1");
     expect(within(adjustStep).getByTestId("open-manual-je-btn")).toBeInTheDocument();
     expect(within(adjustStep).getByTestId("open-period-close-btn")).toBeInTheDocument();
-    const sendStep = screen.getByTestId("year-end-step-2");
-    expect(within(sendStep).getByTestId("books-download-cpa-zip-btn")).toBeInTheDocument();
-    expect(within(sendStep).getByTestId("cpa-zip-extended-toggle")).toBeChecked();
-    expect(within(sendStep).queryByTestId("cpa-import-period-13-toggle")).toBeNull();
+    const packageStep = screen.getByTestId("year-end-step-2");
+    expect(within(packageStep).getByRole("button", { name: "Download CPA package" })).toBeVisible();
+    expect(within(packageStep).getByTestId("cpa-zip-extended-toggle")).toBeChecked();
+    expect(within(packageStep).queryByTestId("cpa-import-period-13-toggle")).toBeNull();
     const importStep = screen.getByTestId("year-end-step-3");
     expect(within(importStep).getByTestId("cpa-import-csv-input")).toBeInTheDocument();
     expect(within(importStep).getByTestId("cpa-import-period-13-toggle")).toBeInTheDocument();
@@ -3648,13 +3648,12 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       return jsonResp({ ok: true, data: {} });
     });
 
-    // Separate retained_earnings fallback maps to code 3100 and Equity header cites Retained Earnings 3100
     const repSeparate = renderLiveView("callahan-farm", "ag_farm", <ReportsCpaView />);
     fireEvent.click(screen.getByRole("tab", { name: /Balance Sheet/i }));
     await waitFor(() => {
       expect(screen.getByTestId("bs-retained-earnings")).toHaveTextContent("$18,000.00");
     });
-    expect(repSeparate.container.textContent).toContain("Retained Earnings 3100");
+    expect(screen.getByRole("cell", { name: "Equity" })).toBeVisible();
     expect(screen.getByTestId("bs-retained-earnings").closest("tr")?.textContent).toContain("3100");
     expect(screen.getByTestId("bs-retained-earnings").closest("tr")?.textContent).toContain("Retained Earnings");
     repSeparate.unmount();

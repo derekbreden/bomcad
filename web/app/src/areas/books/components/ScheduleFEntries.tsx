@@ -102,12 +102,12 @@ export function ScheduleFEntries({ trace, dates, sample, basis, onClose }: {
   basis: Basis;
   onClose: () => void;
 }) {
-  const { activeTenant, liveAuthenticated } = useAppState();
+  const { activeTenant, activeCompany, liveAuthenticated } = useAppState();
   const { accountCode, accountName, line, amount } = trace;
   const entries = useQuery({
-    queryKey: ["statements", activeTenant, "account-activity", basis, dates.from, dates.to, accountCode],
+    queryKey: ["statements", activeTenant, activeCompany, "account-activity", basis, dates.from, dates.to, accountCode],
     queryFn: () => bomcadApi.booksOp<Posting[]>(activeTenant, "books.reports.account_activity", {
-      account: accountCode, from: dates.from, to: dates.to, basis,
+      company: activeCompany, account: accountCode, from: dates.from, to: dates.to, basis,
     }),
     enabled: !sample && liveAuthenticated, retry: false,
   });

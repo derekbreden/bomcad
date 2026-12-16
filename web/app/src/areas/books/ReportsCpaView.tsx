@@ -47,6 +47,10 @@ import { LoadErrorBanner } from "./components/LoadErrorBanner";
 import { CompanyTaxInfoModal, TaxYearSelect } from "./components/CompanyTaxInfoModal";
 import { useAccountantPackage } from "./components/AccountantPackage";
 import { formatReportDates, useReportPeriod } from "./reportPeriod";
+import {
+  BalanceSheetRows, CashFlowRows, ProfitLossRows, balanceSheetRows, cashFlowRows,
+  type BalanceSheetModel, type CashFlowModel, type StatementLine,
+} from "./StatementRows";
 import "./scheduleF.css";
 import { GeneralLedgerPanel } from "./components/GeneralLedgerPanel";
 import { JournalEntrySelect } from "./components/JournalEntrySelect";
@@ -80,27 +84,8 @@ import { getProfileConfig, isHanaActiveFromCoverage } from "../../lib/profiles";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { HanaTenantMeta } from "../../types/domain";
 
-interface StatementLine {
-  code: string;
-  name: string;
-  amount: number;
-}
-
-interface CashFlowModel {
-  netIncome: number;
-  operatingAdjustments: number;
-  operatingCashFlow: number;
-  investingCashFlow: number;
-  financingCashFlow: number;
-  beginningBankCash: number;
-  netChangeInCash: number;
-  endingBankCash: number;
-  glTotalBankCash: number;
-  bankBalances: Array<{ code: string; balance: number }>;
-  reconcilesToGl: boolean;
-}
-
-interface StatementsModel {
+interface StatementsModel extends BalanceSheetModel {
+  accountNames: ReadonlyMap<string, string>;
   revenue: StatementLine[];
   cogs: StatementLine[];
   variances: StatementLine[];
@@ -113,17 +98,7 @@ interface StatementsModel {
   totalOpex: number;
   totalFxGainLoss: number;
   netIncome: number;
-  currentAssets: StatementLine[];
-  fixedAssets: StatementLine[];
-  totalAssets: number;
-  currentLiabilities: StatementLine[];
-  longTermLiabilities: StatementLine[];
-  totalLiabilities: number;
   equityAccounts: StatementLine[];
-  otherEquityAccounts: StatementLine[];
-  retainedEarningsAccounts: StatementLine[];
-  currentPeriodNetIncome: number;
-  totalEquity: number;
   balanceSheetBasis: "cash" | "accrual";
   isBalanced: boolean;
   cashFlow: CashFlowModel;
@@ -190,13 +165,6 @@ function parseAccountingBasis(raw: unknown): "cash" | "accrual" | null {
   if (norm === "cash") return "cash";
   if (norm === "accrual") return "accrual";
   return null;
-}
-
-function defaultEquityAccountName(code: string): string {
-  if (code === "3000") return "Owner's Capital";
-  if (code === "3100" || code === "3200") return "Retained Earnings";
-  if (code === "3300") return "Owner's Draw";
-  return `GL Account ${code}`;
 }
 
 function isRetainedEarningsLine(line: StatementLine): boolean {
@@ -497,10 +465,10 @@ function extractLiveStatements(
   const cf = raw.cash_flow as Record<string, unknown> | undefined;
   if (!income || !bs) return null;
 
-  const nameByCode = new Map<string, string>();
+  const nameByCode = new Map(Object.entries((raw.account_names ?? {}) as Record<string, string>));
   const typeByCode = new Map<string, string>();
   for (const line of tb?.lines ?? []) {
-    nameByCode.set(line.account, line.name);
+    if (line.name && !nameByCode.has(line.account)) nameByCode.set(line.account, line.name);
     typeByCode.set(line.account, line.account_type);
   }
 
@@ -574,7 +542,7 @@ function extractLiveStatements(
   )
     .map(([code, val]) => ({
       code,
-      name: nameByCode.get(code) ?? defaultEquityAccountName(code),
+      name: nameByCode.get(code) ?? `GL Account ${code}`,
       amount: normalizeZero(parseDecimal(val)),
     }))
     .sort((a, b) => a.code.localeCompare(b.code));
@@ -614,16 +582,14 @@ function extractLiveStatements(
   const mapClassified = (list: unknown): StatementLine[] =>
     Array.isArray(list)
       ? (list as Array<Record<string, unknown>>)
-          .map((item) => ({
-            code: String(item.account_code ?? item.code ?? ""),
-            name: String(
-              item.account_name ??
-                item.name ??
-                nameByCode.get(String(item.account_code ?? "")) ??
-                `GL Account ${String(item.account_code ?? "")}`,
-            ),
-            amount: normalizeZero(parseDecimal((item.balance ?? item.amount ?? "0") as string | number)),
-          }))
+          .map((item) => {
+            const code = String(item.account_code ?? item.code ?? "");
+            return {
+              code,
+              name: String(nameByCode.get(code) ?? item.account_name ?? item.name ?? `GL Account ${code}`),
+              amount: normalizeZero(parseDecimal((item.balance ?? item.amount ?? "0") as string | number)),
+            };
+          })
           .filter((l) => l.code.length > 0)
           .sort((a, b) => a.code.localeCompare(b.code))
       : [];
@@ -683,9 +649,7 @@ function extractLiveStatements(
         netChangeInCash: parseDecimal(cf.net_change_in_cash as string),
         endingBankCash: parseDecimal(cf.ending_bank_cash as string),
         glTotalBankCash: parseDecimal(cf.gl_total_bank_cash as string),
-        bankBalances: Object.entries(bankBalMap)
-          .map(([code, val]) => ({ code, balance: parseDecimal(val) }))
-          .sort((a, b) => a.code.localeCompare(b.code)),
+        bankBalances: mapEntries(bankBalMap),
         reconcilesToGl: Boolean(cf.reconciles_to_gl ?? true),
       }
     : {
@@ -702,9 +666,7 @@ function extractLiveStatements(
         glTotalBankCash: assetsAll
           .filter((a) => a.code === "1100" || a.code === "1110")
           .reduce((s, a) => s + a.amount, 0),
-        bankBalances: assetsAll
-          .filter((a) => a.code === "1100" || a.code === "1110")
-          .map((a) => ({ code: a.code, balance: a.amount })),
+        bankBalances: assetsAll.filter((a) => a.code === "1100" || a.code === "1110"),
         reconcilesToGl: true,
       };
 
@@ -718,6 +680,7 @@ function extractLiveStatements(
       : fx.reduce((s, f) => s + f.amount, 0);
 
   return {
+    accountNames: nameByCode,
     revenue: revenue.sort((a, b) => a.code.localeCompare(b.code)),
     cogs: cogs.sort((a, b) => a.code.localeCompare(b.code)),
     variances: variances.sort((a, b) => a.code.localeCompare(b.code)),
@@ -791,6 +754,7 @@ function buildDemoStatements(basis: "cash" | "accrual"): StatementsModel {
   const netChangeInCash = operatingCashFlow + investingCashFlow + financingCashFlow;
 
   return {
+    accountNames: new Map(DEMO_ACCOUNT_LINES.map(({ code, name }) => [code, name])),
     revenue,
     cogs,
     variances: [],
@@ -826,7 +790,7 @@ function buildDemoStatements(basis: "cash" | "accrual"): StatementsModel {
       netChangeInCash,
       endingBankCash,
       glTotalBankCash: endingBankCash,
-      bankBalances: bankAccounts.map((a) => ({ code: a.code, balance: a.amount })),
+      bankBalances: bankAccounts,
       reconcilesToGl: true,
     } satisfies CashFlowModel,
   };
@@ -1305,9 +1269,10 @@ function CompanyReports() {
   const scheduleFTaxYear = sample ? Number(fromDate.slice(0,4)) : typeof range.period === "number" ? range.period : undefined;
 
   const scheduleFQuery = useQuery({
-    queryKey: ["schedule-f", activeTenant, fromDate, toDate, scheduleFTaxYear ?? "all", basis],
+    queryKey: ["schedule-f", activeTenant, activeCompany, fromDate, toDate, scheduleFTaxYear ?? "all", basis],
     queryFn: () =>
       bomcadApi.getScheduleF(activeTenant, {
+        company: activeCompany,
         ...(fromDate ? { from: fromDate } : {}),
         ...(toDate ? { to: toDate } : {}),
         ...(scheduleFTaxYear !== undefined ? { tax_year: scheduleFTaxYear } : {}),
@@ -2045,6 +2010,12 @@ function CompanyReports() {
     </div>
   );
 
+  const viewRegister = (code: string) => {
+    appState.setInspectorOpen(false);
+    setGlAccountFilter(code);
+    setReportTab("general-ledger");
+  };
+
   const inspectGlLine = (line: StatementLine, group: string) => {
     inspect({
       id: `GL-${line.code}`,
@@ -2065,6 +2036,9 @@ function CompanyReports() {
             { label: "Basis", value: basis.toUpperCase(), mono: true },
             { label: "Amount", value: formatMoney(line.amount), mono: true },
           ],
+          actions: liveAuthenticated && model?.accountNames.has(line.code)
+            ? [{ label: "View in General Ledger", onClick: () => viewRegister(line.code) }]
+            : undefined,
         },
       ],
     });
@@ -2272,19 +2246,7 @@ function CompanyReports() {
   const handleExportBalanceSheetCsv = () => {
     if (!model) return;
     const bsBasisShort = model.balanceSheetBasis === "cash" ? "Cash" : "Accrual";
-    const rows: Array<Array<string | number>> = [
-      ...model.currentAssets.map((a) => ["Current Assets", a.code, a.name, a.amount.toFixed(2)]),
-      ...model.fixedAssets.map((a) => ["Fixed Assets", a.code, a.name, a.amount.toFixed(2)]),
-      ["Total", "", "Total Assets", model.totalAssets.toFixed(2)],
-      ...model.currentLiabilities.map((l) => ["Current Liabilities", l.code, l.name, l.amount.toFixed(2)]),
-      ...model.longTermLiabilities.map((l) => ["Long-Term Liabilities", l.code, l.name, l.amount.toFixed(2)]),
-      ["Total", "", "Total Liabilities", model.totalLiabilities.toFixed(2)],
-      ...model.otherEquityAccounts.map((e) => ["Equity", e.code, e.name, e.amount.toFixed(2)]),
-      ...model.retainedEarningsAccounts.map((e) => ["Equity", e.code, e.name, e.amount.toFixed(2)]),
-      ["Equity", "NET", "Current Period Net Income", model.currentPeriodNetIncome.toFixed(2)],
-      ["Total", "", "Total Equity", model.totalEquity.toFixed(2)],
-      ["Total", "", "Total Liabilities & Equity", (model.totalLiabilities + model.totalEquity).toFixed(2)],
-    ];
+    const rows = balanceSheetRows(model).map(({ section, code, name, amount }) => [section, code, name, amount.toFixed(2)]);
     exportRowsToCsv(
       `balance-sheet-${model.balanceSheetBasis}-${toDate}.csv`,
       ["Section", "GL Code", "Account", `Balance (${bsBasisShort})`],
@@ -2296,19 +2258,7 @@ function CompanyReports() {
   const handlePrintBalanceSheet = () => {
     if (!model) return;
     const bsBasisLabel = model.balanceSheetBasis === "cash" ? "Cash Basis" : "Accrual Basis";
-    const rows: string[][] = [
-      ...model.currentAssets.map((a) => [a.code, a.name, formatMoney(a.amount)]),
-      ...model.fixedAssets.map((a) => [a.code, a.name, formatMoney(a.amount)]),
-      ["", "Total Assets", formatMoney(model.totalAssets)],
-      ...model.currentLiabilities.map((l) => [l.code, l.name, formatMoney(l.amount)]),
-      ...model.longTermLiabilities.map((l) => [l.code, l.name, formatMoney(l.amount)]),
-      ["", "Total Liabilities", formatMoney(model.totalLiabilities)],
-      ...model.otherEquityAccounts.map((e) => [e.code, e.name, formatMoney(e.amount)]),
-      ...model.retainedEarningsAccounts.map((e) => [e.code, e.name, formatMoney(e.amount)]),
-      ["NET", "Current Period Net Income", formatMoney(model.currentPeriodNetIncome)],
-      ["", "Total Equity", formatMoney(model.totalEquity)],
-      ["", "Total Liabilities & Equity", formatMoney(model.totalLiabilities + model.totalEquity)],
-    ];
+    const rows = balanceSheetRows(model).map(({ code, name, amount }) => [code, name, formatMoney(amount)]);
     printLedgerTable({
       title: `Balance sheet as of ${formatShortDate(toDate, true)}`,
       subtitle: `${companyName} · ${bsBasisLabel}`,
@@ -2362,35 +2312,14 @@ function CompanyReports() {
 
   const handleExportCashFlowCsv = () => {
     if (!model) return;
-    const cf = model.cashFlow;
-    const rows: Array<Array<string | number>> = [
-      ["Net Income", cf.netIncome.toFixed(2)],
-      ["Operating Working-Capital & Non-Cash Adjustments", cf.operatingAdjustments.toFixed(2)],
-      ["Net Cash Provided by Operating Activities", cf.operatingCashFlow.toFixed(2)],
-      ["Investing Activities (Equipment & Fixed Assets)", cf.investingCashFlow.toFixed(2)],
-      ["Financing Activities (Loans, LOC & Owner Draws)", cf.financingCashFlow.toFixed(2)],
-      [`Net Change in Cash (${fromDate} to ${toDate})`, cf.netChangeInCash.toFixed(2)],
-      ["Beginning Bank Cash", cf.beginningBankCash.toFixed(2)],
-      ...cf.bankBalances.map((b) => [`GL ${b.code} Bank Balance`, b.balance.toFixed(2)]),
-      ["Ending Bank Cash", cf.endingBankCash.toFixed(2)],
-    ];
+    const rows = cashFlowRows(model.cashFlow, fromDate, toDate).map(row => [row.label, row.amount.toFixed(2)]);
     exportRowsToCsv(`cash-flow-${fromDate}-to-${toDate}.csv`, ["Line Item", "Amount"], rows);
     pushToast({ tone: "ok", title: "Exported Cash Flow CSV" });
   };
 
   const handlePrintCashFlow = () => {
     if (!model) return;
-    const cf = model.cashFlow;
-    const rows: string[][] = [
-      ["Net Income", formatMoney(cf.netIncome)],
-      ["Operating Adjustments", formatMoney(cf.operatingAdjustments)],
-      ["Net Cash from Operating Activities", formatMoney(cf.operatingCashFlow)],
-      ["Investing Activities", formatMoney(cf.investingCashFlow)],
-      ["Financing Activities", formatMoney(cf.financingCashFlow)],
-      ["Net Change in Cash", formatMoney(cf.netChangeInCash)],
-      ["Beginning Bank Cash", formatMoney(cf.beginningBankCash)],
-      ["Ending Bank Cash", formatMoney(cf.endingBankCash)],
-    ];
+    const rows = cashFlowRows(model.cashFlow, fromDate, toDate).map(row => [row.label, formatMoney(row.amount)]);
     printLedgerTable({
       title: "Statement of Cash Flows",
       subtitle: `${companyName} · ${formatShortDate(fromDate, true)} to ${formatShortDate(toDate, true)}`,
@@ -2786,7 +2715,7 @@ function CompanyReports() {
               data-testid="books-download-cpa-zip-btn"
               title={`Download ${profileConfig.copy.taxScheduleLabel} and statements for ${formatReportDates(range.dates)}`}
             >
-              {downloadingZip ? "Preparing package…" : "Send to CPA"}
+              {downloadingZip ? "Preparing package…" : "Download CPA package"}
             </button>
           )}
         </div>
@@ -2875,10 +2804,7 @@ function CompanyReports() {
         <ChartOfAccountsPanel
           asOf={toDate}
           isAgProfile={booksDefaults.scheduleF}
-          onViewRegister={(accountCode) => {
-            setGlAccountFilter(accountCode);
-            setReportTab("general-ledger");
-          }}
+          onViewRegister={viewRegister}
         />
       )}
 
@@ -2889,6 +2815,7 @@ function CompanyReports() {
           dates={dates}
           invalid={range.invalid}
           companyName={companyName}
+          statementAccounts={model?.accountNames}
           selectedAccount={glAccountFilter}
           onSelectAccount={setGlAccountFilter}
         />
@@ -2961,7 +2888,7 @@ function CompanyReports() {
               </YearEndStep>
               <YearEndStep
                 step={2}
-                title={`Send ${closeYear} to your CPA`}
+                title={`Prepare ${closeYear} for your CPA`}
                 detail={`${profileConfig.copy.taxScheduleLabel} and the statements behind it, Jan 1 to Dec 31, ${closeYear}.`}
                 below={
                   <label className="books-check-line">
@@ -2997,7 +2924,7 @@ function CompanyReports() {
                     data-testid="books-download-cpa-zip-btn"
                   >
                     <Download size={13} />
-                    <span>{downloadingZip ? "Preparing…" : "Send to CPA"}</span>
+                    <span>{downloadingZip ? "Preparing…" : "Download CPA package"}</span>
                   </button>
                 )}
               </YearEndStep>
@@ -3380,13 +3307,7 @@ function CompanyReports() {
                   <tr className="stmt-section-row">
                     <td colSpan={3}>Revenue / Income ({formatAccountCount(model.revenue.length)})</td>
                   </tr>
-                  {model.revenue.map((line) => (
-                    <tr key={line.code} onClick={() => inspectGlLine(line, "Revenue")}>
-                      <td className="mono">{line.code}</td>
-                      <td>{line.name}</td>
-                      <td className="align-right money">{formatMoney(line.amount)}</td>
-                    </tr>
-                  ))}
+                  <ProfitLossRows lines={model.revenue} group="Revenue" inspect={inspectGlLine} />
                   <tr className="stmt-subtotal-row">
                     <td />
                     <td>Total Revenue</td>
@@ -3396,13 +3317,7 @@ function CompanyReports() {
                   <tr className="stmt-section-row">
                     <td colSpan={3}>Cost of Goods Sold ({formatAccountCount(model.cogs.length)})</td>
                   </tr>
-                  {model.cogs.map((line) => (
-                    <tr key={line.code} onClick={() => inspectGlLine(line, "COGS")}>
-                      <td className="mono">{line.code}</td>
-                      <td>{line.name}</td>
-                      <td className="align-right money">{formatMoney(line.amount)}</td>
-                    </tr>
-                  ))}
+                  <ProfitLossRows lines={model.cogs} group="COGS" inspect={inspectGlLine} />
                   <tr className="stmt-subtotal-row">
                     <td />
                     <td>Total COGS</td>
@@ -3421,13 +3336,7 @@ function CompanyReports() {
                           Manufacturing &amp; Costing Variances ({formatAccountCount(model.variances.length)})
                         </td>
                       </tr>
-                      {model.variances.map((line) => (
-                        <tr key={line.code} onClick={() => inspectGlLine(line, "Variance")}>
-                          <td className="mono">{line.code}</td>
-                          <td>{line.name}</td>
-                          <td className="align-right money">{formatMoney(line.amount)}</td>
-                        </tr>
-                      ))}
+                      <ProfitLossRows lines={model.variances} group="Variance" inspect={inspectGlLine} />
                       <tr className="stmt-subtotal-row" data-testid="pnl-total-variances">
                         <td />
                         <td>Total Variances</td>
@@ -3439,13 +3348,7 @@ function CompanyReports() {
                   <tr className="stmt-section-row">
                     <td colSpan={3}>Operating Expenses ({formatAccountCount(model.opex.length)})</td>
                   </tr>
-                  {model.opex.map((line) => (
-                    <tr key={line.code} onClick={() => inspectGlLine(line, "Operating Expense")}>
-                      <td className="mono">{line.code}</td>
-                      <td>{line.name}</td>
-                      <td className="align-right money">{formatMoney(line.amount)}</td>
-                    </tr>
-                  ))}
+                  <ProfitLossRows lines={model.opex} group="Operating Expense" inspect={inspectGlLine} />
                   <tr className="stmt-subtotal-row" data-testid="pnl-total-opex">
                     <td />
                     <td>Total Operating Expenses</td>
@@ -3457,13 +3360,7 @@ function CompanyReports() {
                       <tr className="stmt-section-row">
                         <td colSpan={3}>FX Gain / (Loss) ({formatAccountCount(model.fx.length)})</td>
                       </tr>
-                      {model.fx.map((line) => (
-                        <tr key={line.code} onClick={() => inspectGlLine(line, "FX Gain / Loss")}>
-                          <td className="mono">{line.code}</td>
-                          <td>{line.name}</td>
-                          <td className="align-right money">{formatMoney(line.amount)}</td>
-                        </tr>
-                      ))}
+                      <ProfitLossRows lines={model.fx} group="FX Gain / Loss" inspect={inspectGlLine} />
                       <tr className="stmt-subtotal-row" data-testid="pnl-total-fx">
                         <td />
                         <td>Total FX Gain / (Loss)</td>
@@ -3547,110 +3444,7 @@ function CompanyReports() {
                   </tr>
                 </thead>
                 <tbody>
-                  <tr className="stmt-section-row">
-                    <td colSpan={3}>Assets — Current Assets</td>
-                  </tr>
-                  {model.currentAssets.map((a) => (
-                    <tr key={a.code} onClick={() => inspectGlLine(a, "Current Asset")}>
-                      <td className="mono">{a.code}</td>
-                      <td>{a.name}</td>
-                      <td className="align-right money">{formatMoney(a.amount)}</td>
-                    </tr>
-                  ))}
-                  <tr className="stmt-section-row">
-                    <td colSpan={3}>Assets — Fixed Assets & Accumulated Depreciation</td>
-                  </tr>
-                  {model.fixedAssets.map((a) => (
-                    <tr key={a.code} onClick={() => inspectGlLine(a, "Fixed Asset")}>
-                      <td className="mono">{a.code}</td>
-                      <td>{a.name}</td>
-                      <td className={`align-right money ${a.amount < 0 ? "money-neg" : ""}`}>{formatMoney(a.amount)}</td>
-                    </tr>
-                  ))}
-                  <tr className="stmt-grand-row">
-                    <td />
-                    <td>Total Assets</td>
-                    <td className="align-right money">{formatMoney(model.totalAssets)}</td>
-                  </tr>
-
-                  <tr className="stmt-section-row" data-testid="bs-current-liabilities-section">
-                    <td colSpan={3}>
-                      {isAgFarm
-                        ? "Liabilities — Current (AP 2100, CC 2050, Operating LOC 2510/2310, Payroll & Tax 2200/2230)"
-                        : "Liabilities — Current (AP 2100/2000, CC 2050, Tax 2200/2230, Tips 2250, LOC 2310/2510, Def Rev 2400)"}
-                    </td>
-                  </tr>
-                  {model.currentLiabilities.map((l) => (
-                    <tr key={l.code} data-testid={`bs-current-liab-${l.code}`} onClick={() => inspectGlLine(l, "Current Liability")}>
-                      <td className="mono">{l.code}</td>
-                      <td>{l.name}</td>
-                      <td className="align-right money">{formatMoney(l.amount)}</td>
-                    </tr>
-                  ))}
-                  <tr className="stmt-section-row" data-testid="bs-long-term-liabilities-section">
-                    <td colSpan={3}>Liabilities — Long-Term Debt (Equipment &amp; Term Loans 2500 / 2520 / 2600)</td>
-                  </tr>
-                  {model.longTermLiabilities.map((l) => (
-                    <tr key={l.code} data-testid={`bs-long-term-liab-${l.code}`} onClick={() => inspectGlLine(l, "Long-Term Liability")}>
-                      <td className="mono">{l.code}</td>
-                      <td>{l.name}</td>
-                      <td className="align-right money">{formatMoney(l.amount)}</td>
-                    </tr>
-                  ))}
-                  <tr className="stmt-subtotal-row">
-                    <td />
-                    <td>Total Liabilities</td>
-                    <td className="align-right money">{formatMoney(model.totalLiabilities)}</td>
-                  </tr>
-
-                  <tr className="stmt-section-row">
-                    <td colSpan={3}>
-                      Equity (Capital 3000, Retained Earnings 3100, Owner&apos;s Draw 3300, Current Period Net Income)
-                    </td>
-                  </tr>
-                  {model.otherEquityAccounts.map((e) => (
-                    <tr key={e.code} onClick={() => inspectGlLine(e, "Equity")}>
-                      <td className="mono">{e.code}</td>
-                      <td>{e.name}</td>
-                      <td className={`align-right money ${normalizeZero(e.amount) < 0 ? "money-neg" : ""}`}>
-                        {formatMoney(e.amount)}
-                      </td>
-                    </tr>
-                  ))}
-                  {model.retainedEarningsAccounts.map((e, idx) => (
-                    <tr key={e.code} onClick={() => inspectGlLine(e, "Equity")}>
-                      <td className="mono">{e.code}</td>
-                      <td>{e.name}</td>
-                      <td
-                        className={`align-right money ${normalizeZero(e.amount) < 0 ? "money-neg" : ""}`}
-                        data-testid={idx === 0 ? "bs-retained-earnings" : undefined}
-                      >
-                        {formatMoney(e.amount)}
-                      </td>
-                    </tr>
-                  ))}
-                  <tr onClick={() => inspectGlLine({ code: "NI", name: "Current Period Net Income", amount: model.currentPeriodNetIncome }, "Equity")}>
-                    <td className="mono">NET</td>
-                    <td>Current Period Net Income</td>
-                    <td
-                      className={`align-right money ${
-                        normalizeZero(model.currentPeriodNetIncome) < 0 ? "money-neg" : "money-pos"
-                      }`}
-                      data-testid="bs-current-period-net-income"
-                    >
-                      {formatMoney(model.currentPeriodNetIncome)}
-                    </td>
-                  </tr>
-                  <tr className="stmt-subtotal-row">
-                    <td />
-                    <td>Total Equity</td>
-                    <td className="align-right money">{formatMoney(model.totalEquity)}</td>
-                  </tr>
-                  <tr className="stmt-grand-row">
-                    <td />
-                    <td>Total Liabilities & Equity</td>
-                    <td className="align-right money">{formatMoney(model.totalLiabilities + model.totalEquity)}</td>
-                  </tr>
+                  <BalanceSheetRows rows={balanceSheetRows(model)} inspect={inspectGlLine} />
                 </tbody>
               </table>
             </div>
@@ -3981,7 +3775,7 @@ function CompanyReports() {
               {model && !model.cashFlow.reconcilesToGl && (
                 <span className="status-signal err">
                   <span className="dot" />
-                  <span>Doesn't agree with the cash accounts</span>
+                  <span>Cash accounts total {formatMoney(model.cashFlow.glTotalBankCash)}</span>
                 </span>
               )}
               {!nothingRecorded && (
@@ -4018,52 +3812,7 @@ function CompanyReports() {
             <div className="table-wrap">
               <table className="data-table">
                 <tbody>
-                  <tr>
-                    <td>Net Income</td>
-                    <td className="align-right money">{formatMoney(model.cashFlow.netIncome)}</td>
-                  </tr>
-                  <tr>
-                    <td>Operating Working-Capital & Non-Cash Adjustments</td>
-                    <td className={`align-right money ${model.cashFlow.operatingAdjustments < 0 ? "money-neg" : ""}`}>
-                      {formatMoney(model.cashFlow.operatingAdjustments)}
-                    </td>
-                  </tr>
-                  <tr className="stmt-subtotal-row">
-                    <td>Net Cash Provided by Operating Activities</td>
-                    <td className="align-right money">{formatMoney(model.cashFlow.operatingCashFlow)}</td>
-                  </tr>
-                  <tr>
-                    <td>Investing Activities (Equipment & Fixed Assets)</td>
-                    <td className={`align-right money ${model.cashFlow.investingCashFlow < 0 ? "money-neg" : ""}`}>
-                      {formatMoney(model.cashFlow.investingCashFlow)}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td>Financing Activities (Loans, LOC & Owner Draws)</td>
-                    <td className={`align-right money ${model.cashFlow.financingCashFlow < 0 ? "money-neg" : ""}`}>
-                      {formatMoney(model.cashFlow.financingCashFlow)}
-                    </td>
-                  </tr>
-                  <tr className="stmt-subtotal-row">
-                    <td>Net Change in Cash ({fromDate} → {toDate})</td>
-                    <td className={`align-right money ${model.cashFlow.netChangeInCash < 0 ? "money-neg" : "money-pos"}`}>
-                      {formatMoney(model.cashFlow.netChangeInCash)}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td>Beginning Bank Cash</td>
-                    <td className="align-right money">{formatMoney(model.cashFlow.beginningBankCash)}</td>
-                  </tr>
-                  {model.cashFlow.bankBalances.map((b) => (
-                    <tr key={b.code}>
-                      <td className="mono" style={{ paddingLeft: 24 }}>GL {b.code} Bank Balance</td>
-                      <td className="align-right money">{formatMoney(b.balance)}</td>
-                    </tr>
-                  ))}
-                  <tr className="stmt-grand-row" data-testid="cash-flow-ending-cash">
-                    <td>Ending Bank Cash (Reconciled to GL {formatMoney(model.cashFlow.glTotalBankCash)})</td>
-                    <td className="align-right money">{formatMoney(model.cashFlow.endingBankCash)}</td>
-                  </tr>
+                  <CashFlowRows rows={cashFlowRows(model.cashFlow, fromDate, toDate)} />
                 </tbody>
               </table>
             </div>
@@ -4184,7 +3933,7 @@ function CompanyReports() {
                       onClick={() => inspectGlLine({ code: r.code, name: r.name, amount: r.dr - r.cr }, r.type)}
                     >
                       <td className="mono inline-on-phone">{r.code}</td>
-                      <td className="inline-on-phone">{r.name}</td>
+                      <td className="inline-on-phone"><button type="button" className="account-trace">{r.name}</button></td>
                       <td className="cell-muted inline-on-phone">{r.type}</td>
                       <td className="align-right money" data-label="Debit">{r.dr > 0 ? formatMoney(r.dr) : "—"}</td>
                       <td className="align-right money" data-label="Credit">{r.cr > 0 ? formatMoney(r.cr) : "—"}</td>

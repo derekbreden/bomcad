@@ -83,12 +83,16 @@ describe("Report activity", () => {
 
   it("shows the settling check with the earlier bill on a cash report and scopes ledger lines to the same dates", async () => {
     const queries: URLSearchParams[] = [];
+    const schedules: URLSearchParams[] = [];
     const activity: unknown[] = [];
     const csv = vi.spyOn(downloads, "exportRowsToCsv").mockImplementation(() => {});
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
       const ok = (data: unknown) => jsonResp({ ok: true, data });
-      if (url.pathname.endsWith("/finance/schedule-f")) return ok(orchard.report.cash);
+      if (url.pathname.endsWith("/finance/schedule-f")) {
+        schedules.push(url.searchParams);
+        return ok(orchard.report.cash);
+      }
       if (url.pathname.endsWith("/books.reports.account_activity")) {
         activity.push(JSON.parse(String(init?.body)));
         return ok([{ entry: check, amount: "3450.00", sources: [{ entry: bill, amount: "3450.00" }] }]);
@@ -105,7 +109,8 @@ describe("Report activity", () => {
     const drawer = within(screen.getByTestId("schedule-f-entries"));
     expect(await drawer.findByText(/Dec 7, 2026 · Check #1418/)).toBeVisible();
     expect(drawer.getByText(/Cover crop seed & spring/)).toBeVisible();
-    expect(activity).toEqual([{ ...day, account: "6260", basis: "cash" }]);
+    expect(schedules[0].get("company")).toBe("US01");
+    expect(activity).toEqual([{ ...day, company: "US01", account: "6260", basis: "cash" }]);
     fireEvent.keyDown(document, { key: "Escape" });
     fireEvent.click(screen.getByTestId("tab-general-ledger"));
     await screen.findByTestId("gl-expand-" + check.id);

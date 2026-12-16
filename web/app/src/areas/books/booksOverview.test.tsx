@@ -35,6 +35,7 @@ describe("Books overview", () => {
           basis: url.searchParams.get("basis"),
           from: url.searchParams.get("from"),
           to: url.searchParams.get("to"),
+          account_names: { "1100": "Lakeview checking" },
           balance_sheet: { assets: { "1100": full ? "1200" : "58754.05", "1120": full ? "500" : "75" } },
           depreciation_expense: full ? "6145.05" : "0.00",
           income_statement: { total_revenue: "24083", net_income: full ? "11727.38" : "17872.43" },
@@ -61,8 +62,9 @@ describe("Books overview", () => {
     expect(card.getByText("Expenses").closest("tr")).toHaveTextContent("$6,210.57$12,355.62");
     expect(card.getByText("Includes depreciation").closest("tr")).toHaveTextContent("$0.00$6,145.05");
     expect(statements).toHaveLength(2);
-    expect(Object.fromEntries(statements[1])).toEqual({ basis: "cash", from: "2026-01-01", to: "2026-12-31" });
+    expect(Object.fromEntries(statements[1])).toEqual({ company: "US01", basis: "cash", from: "2026-01-01", to: "2026-12-31" });
     expect(overviewDates).toEqual(["2026-12-15"]);
+    expect(screen.getByText("Lakeview checking")).toBeVisible();
     expect(screen.getByTestId("books-checking-balance")).toHaveTextContent("$58,754.05");
     expect(screen.getByTestId("books-attention-undeposited")).toHaveTextContent("$75.00");
     fireEvent.click(card.getByRole("button", { name: "Show only through Dec 15" }));

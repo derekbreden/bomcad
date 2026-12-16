@@ -491,7 +491,7 @@ test.describe("Callahan Creek Grain & Cattle LLC", () => {
         res.url().includes("profile=ag_farm"),
     );
     const cpaDownloadPromise = page.waitForEvent("download");
-    await page.getByRole("button", { name: "Send to CPA" }).click();
+    await page.getByRole("button", { name: "Download CPA package" }).click();
 
     const cpaZipResp = await cpaZipPromise;
     expect(cpaZipResp.status()).toBe(200);

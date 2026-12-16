@@ -29,6 +29,7 @@ import { formatReportDates } from "../reportPeriod";
 import "./generalLedger.css";
 
 export interface GeneralLedgerPanelProps {
+  statementAccounts?: ReadonlyMap<string, string>;
   selectedAccount: string;
   onSelectAccount: (code: string) => void;
   dates: { from: string; to: string };
@@ -63,6 +64,7 @@ function buildPreviewGlEntries(): JournalEntryView[] {
 }
 
 export function GeneralLedgerPanel({
+  statementAccounts,
   selectedAccount,
   onSelectAccount,
   dates,
@@ -99,8 +101,11 @@ export function GeneralLedgerPanel({
   const accountsQuery = useRegisterAccounts(toDate);
   const accountChoices = useMemo<AccountChoice[]>(() => {
     if (isLiveServerConnected) {
-      return (accountsQuery.data ?? [])
-        .map((a) => ({ code: a.code, name: a.name ?? a.code }))
+      const names = new Map(statementAccounts);
+      for (const { code, name } of accountsQuery.data ?? []) {
+        if (name) names.set(code, name);
+      }
+      return Array.from(names, ([code, name]) => ({ code, name }))
         .sort((a, b) => a.code.localeCompare(b.code));
     }
     return [
@@ -113,7 +118,7 @@ export function GeneralLedgerPanel({
       { code: "6320", name: "Office & Shop Supplies" },
       { code: "6400", name: "Fuel & Oil" },
     ];
-  }, [accountsQuery.data, isLiveServerConnected]);
+  }, [accountsQuery.data, isLiveServerConnected, statementAccounts]);
 
   const filters = {
     company: activeCompany,
@@ -584,7 +589,7 @@ export function GeneralLedgerPanel({
                           </>
                         )}
                         <td className="align-right row-actions" onClick={(e) => e.stopPropagation()}>
-                          {!entry.is_reversed && !entry.reverses_entry_id ? (
+                          {!entry.is_reversed && !entry.reverses_entry_id && !entry.source_event_id ? (
                             <button
                               type="button"
                               className="btn btn-ghost"

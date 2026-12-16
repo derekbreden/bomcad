@@ -12,7 +12,7 @@ use bomcad_erp_core::{
     PeriodStatus, WbsId, accounts,
 };
 use bomcad_finance::{
-    BalanceSheet, IncomeStatement, PostedJournal, TrialBalance,
+    BalanceSheet, ChartOfAccounts, IncomeStatement, PostedJournal, TrialBalance,
     build_income_statement_from_accounts,
 };
 use bomcad_master::{
@@ -189,6 +189,8 @@ pub struct BooksFinancialStatements {
     pub basis: AccountingBasis,
     #[serde(default)]
     pub balance_sheet_basis: AccountingBasis,
+    /// Names for code-keyed balances, including accounts outside this fiscal year's trial balance.
+    pub account_names: BTreeMap<AccountCode, String>,
     pub trial_balance: TrialBalance,
     pub income_statement: IncomeStatement,
     pub balance_sheet: BalanceSheet,
@@ -876,6 +878,7 @@ pub fn classify_liability_class(acct: Option<&BooksAccount>, code: &str) -> &'st
 pub fn build_classified_balance_sheet(
     bs: &BalanceSheet,
     catalog: &BTreeMap<AccountCode, BooksAccount>,
+    coa: &ChartOfAccounts,
     is_ag_farm: bool,
 ) -> ClassifiedBalanceSheet {
     let ccy = bs.functional_currency;
@@ -890,9 +893,7 @@ pub fn build_classified_balance_sheet(
         let bal = norm_zero(*amt, ccy);
         let row = ClassifiedBalanceSheetLine {
             account_code: code.clone(),
-            account_name: acct
-                .map(|a| a.name.clone())
-                .unwrap_or_else(|| code.as_str().to_string()),
+            account_name: coa.name_or_code(code),
             account_role: acct.map(|a| a.role).unwrap_or(AccountRole::Other),
             classification: cls.to_string(),
             balance: bal,
@@ -921,9 +922,7 @@ pub fn build_classified_balance_sheet(
         let bal = norm_zero(*amt, ccy);
         let row = ClassifiedBalanceSheetLine {
             account_code: code.clone(),
-            account_name: acct
-                .map(|a| a.name.clone())
-                .unwrap_or_else(|| code.as_str().to_string()),
+            account_name: coa.name_or_code(code),
             account_role: acct.map(|a| a.role).unwrap_or(AccountRole::Other),
             classification: cls.to_string(),
             balance: bal,
@@ -1043,9 +1042,7 @@ pub fn extract_form_4797_dispositions(
         let part = form_4797_part_label(acct, code.as_str(), hint);
         rows.push(Form4797DispositionLine {
             account_code: code.clone(),
-            account_name: acct
-                .map(|a| a.name.clone())
-                .unwrap_or_else(|| code.as_str().to_string()),
+            account_name: coa.name_or_code(code),
             tax_line_hint: hint.unwrap_or(&part).to_string(),
             form_part: part,
             net_amount: norm,
@@ -1162,9 +1159,7 @@ pub fn build_schedule_f_report_from_is(
             .or_default()
             .push(ScheduleFAccountDetail {
                 account_code: code.clone(),
-                account_name: acct
-                    .map(|a| a.name.clone())
-                    .unwrap_or_else(|| code.as_str().to_string()),
+                account_name: coa.name_or_code(code),
                 amount: norm_zero(*amt, ccy),
             });
     }
@@ -1196,11 +1191,10 @@ pub fn build_schedule_f_report_from_is(
             let default_taxable: Vec<ScheduleFAccountDetail> = gross_accounts
                 .into_iter()
                 .filter(|detail| {
-                    let hint = catalog
-                        .get(&detail.account_code)
-                        .and_then(|a| a.tax_line_hint.as_deref())
-                        .unwrap_or("");
-                    !is_non_taxable(&detail.account_name) && !is_non_taxable(hint)
+                    let account = catalog.get(&detail.account_code);
+                    let name = account.map_or(detail.account_code.as_str(), |a| a.name.as_str());
+                    let hint = account.and_then(|a| a.tax_line_hint.as_deref());
+                    !is_non_taxable(name) && !hint.is_some_and(is_non_taxable)
                 })
                 .collect();
             if !default_taxable.is_empty() {
@@ -1920,13 +1914,25 @@ pub fn financial_statements(
         None
     };
     let balance_sheet_classification =
-        Some(build_classified_balance_sheet(&bs, &catalog, is_ag_farm));
+        Some(build_classified_balance_sheet(&bs, &catalog, engine.coa(), is_ag_farm));
+    let account_names = is.account_balances.keys()
+        .chain(bs.assets.keys())
+        .chain(bs.liabilities.keys())
+        .chain(bs.equity_accounts.keys())
+        .cloned()
+        .chain(cf.bank_account_balances.keys().map(AccountCode::new))
+        .map(|code| {
+            let name = engine.coa().name_or_code(&code);
+            (code, name)
+        })
+        .collect();
 
     Ok(BooksFinancialStatements {
         from,
         to,
         basis,
         balance_sheet_basis: basis,
+        account_names,
         trial_balance: tb,
         income_statement: is,
         balance_sheet: bs,

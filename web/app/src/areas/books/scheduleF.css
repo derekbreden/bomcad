@@ -136,6 +136,7 @@
 }
 
 .account-trace {
+  overflow-wrap: anywhere;
   color: var(--accent-ink);
   cursor: pointer;
   padding: 0;

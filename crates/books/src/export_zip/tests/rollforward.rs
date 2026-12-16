@@ -201,7 +201,7 @@ fn customer_cash_cannot_cover_a_loss_or_erase_an_unrelated_supplier_credit() {
 }
 
 #[test]
-fn small_business_export_includes_automated_stock_accounts_outside_the_manual_chart() {
+fn statements_and_exports_name_stock_accounts_outside_the_manual_chart() {
     use std::sync::Arc;
 
     use bomcad_erp_core::CompanyCode;
@@ -222,6 +222,11 @@ fn small_business_export_includes_automated_stock_accounts_outside_the_manual_ch
         db, company, dir.path().join("attachments"), Some(profile),
     )
     .unwrap();
+    crate::rename_account(&ws, crate::RenameAccountRequest {
+        code: "1120".into(),
+        new_name: "Front counter till".into(),
+        sign_off: ActionSignOff::owner_confirmed("owner"),
+    }).unwrap();
     let manual = load_accounts_catalog(&ws).unwrap();
     for code in ["1300", "2110", "5120"] {
         assert!(!manual.contains_key(&AccountCode::from(code)));
@@ -236,6 +241,23 @@ fn small_business_export_includes_automated_stock_accounts_outside_the_manual_ch
     post(&ws, date, "CREDIT", &[("4000", "12"), ("1200", "-12")]);
     post(&ws, date, "RESTOCK", &[("1300", "8"), ("5000", "-8")]);
     post(&ws, nd(2026, 8, 4), "COUNT", &[("5120", "10"), ("1300", "-10")]);
+
+    for basis in [AccountingBasis::Accrual, AccountingBasis::Cash] {
+        let statements = financial_statements(&ws, date, nd(2026, 9, 30), basis).unwrap();
+        let sheet = statements.balance_sheet_classification.unwrap();
+        let named = |code: &str, name: &str| {
+            assert_eq!(statements.account_names[&AccountCode::from(code)], name);
+            let line = sheet.current_assets.iter().chain(&sheet.current_liabilities)
+                .find(|line| line.account_code.as_str() == code).unwrap();
+            assert_eq!(line.account_name, name);
+            line.balance
+        };
+        assert_eq!(named("1120", "Front counter till"), dec("45"));
+        assert_eq!(named("1300", "Raw Material Inventory"), dec("116"));
+        if basis == AccountingBasis::Accrual {
+            assert_eq!(named("2110", "GR/IR Clearing"), dec("48"));
+        }
+    }
 
     let artifact = build_accountant_zip_bytes_extended(
         &ws, date, nd(2026, 9, 30), "smb_general", true,
@@ -258,6 +280,7 @@ fn small_business_export_includes_automated_stock_accounts_outside_the_manual_ch
     assert!(pl.contains("Inventory and Production Variances,5120,Scrap and Cycle-Count Variance,"), "{pl}");
     assert!(pl.contains("Net Income,,Net Accrual Income,,1.00"), "{pl}");
     let bs = csv("03_balance_sheet.csv");
+    assert!(bs.contains("Asset,1120,Front counter till,Asset,45.00"), "{bs}");
     assert!(bs.contains("Asset,1300,Raw Material Inventory,Asset,116.00"), "{bs}");
     assert!(bs.contains("Liability,2110,GR/IR Clearing,Clearing,48.00"), "{bs}");
     let gl = csv("05_general_ledger_detail.csv");
@@ -266,4 +289,23 @@ fn small_business_export_includes_automated_stock_accounts_outside_the_manual_ch
     let bridge = csv("11_cash_to_accrual_bridge.csv");
     assert!(bridge.contains(",5120,Scrap and Cycle-Count Variance,-10.00,"), "{bridge}");
     assert_eq!(load_accounts_catalog(&ws).unwrap(), manual);
+}
+
+#[test]
+fn a_multi_year_report_keeps_the_name_of_last_years_sales() {
+    let (_dir, ws) = shop();
+    let start = nd(2025, 12, 31);
+    post(&ws, start, "MARKET", &[("1100", "36"), ("4000", "-36")]);
+    crate::rename_account(&ws, crate::RenameAccountRequest {
+        code: "4000".into(),
+        new_name: "Farmers market sales".into(),
+        sign_off: ActionSignOff::owner_confirmed("owner"),
+    }).unwrap();
+    for basis in [AccountingBasis::Accrual, AccountingBasis::Cash] {
+        let statements = financial_statements(&ws, start, nd(2026, 1, 1), basis).unwrap();
+        let sales = AccountCode::from("4000");
+        assert!(!statements.trial_balance.lines.iter().any(|line| line.account == sales));
+        assert_eq!(statements.income_statement.account_balances[&sales], dec("36"));
+        assert_eq!(statements.account_names[&sales], "Farmers market sales");
+    }
 }

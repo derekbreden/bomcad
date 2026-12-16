@@ -112,7 +112,7 @@ test("prepare the farm package with an open check and link it without leaving re
     const { bankHistory, before, button } = await registerNote(server, page);
     await page.goto(server.url + "/?tenant=creek#books/reports");
     await page.getByRole("group", { name: "Tax year" }).getByRole("button", { name: "2026" }).click();
-    await button("Send to CPA").click();
+    await button("Download CPA package").click();
     const review = page.getByTestId("cpa-loan-review");
     await expect(review).toContainText("Check 341");
     await expect(review).toContainText("$1,000.00 principal");
@@ -125,7 +125,7 @@ test("prepare the farm package with an open check and link it without leaving re
     await page.setViewportSize({ width: 390, height: 844 });
     await page.screenshot({ path: info.outputPath("package.png") });
     await download("Download with review notes", "pending.zip");
-    await button("Send to CPA").click();
+    await button("Download CPA package").click();
     await button("Review check 341").click();
     const choice = page.getByRole("checkbox", { name: /Check 341/ });
     await expect(choice).not.toBeChecked();
@@ -136,7 +136,7 @@ test("prepare the farm package with an open check and link it without leaving re
     await button("Link check 341").click();
     await expect(review).toContainText("included in the loan schedule");
     await download("Download package", "ready.zip");
-    await download("Send to CPA", "repeat.zip");
+    await download("Download CPA package", "repeat.zip");
     expect(await bankHistory()).toEqual(before);
     await expect(page).toHaveURL(/#books\/reports/);
   } finally {
