@@ -1,6 +1,7 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { countOf, formatMoney, normalizeZero } from "../../lib/format";
 import { stockQty } from "../operations/planningStock";
+import { durationLabel } from "./machineTime";
 import { batchPrice, batchSize, type QuoteStudy } from "./quoteStudy";
 import type { batchPlan, BatchOption } from "./batchOptions";
 import { Terms, type PricingFields } from "./StudyPricing";
@@ -32,7 +33,7 @@ export function BatchComparison({ study, plan, fields, entries, onChange, onSele
   const shortage = ids.filter(id => options.some(o => o?.parts?.get(id)?.replenish));
   const visible = all || ids.length <= 5 ? ids : shortage.length ? shortage : ids.slice(0, 3);
   const prices = options.map(option => option && batchPrice(option.materials, option.quantity,
-    fields?.allowance ?? "", fields?.pricing.listPrice, fields?.choice));
+    fields?.allowance ?? "", fields?.pricing.listPrice, fields?.choice, fields?.time));
   const batches = options.flatMap((option, i): QuoteStudy[] => {
     const price = prices[i];
     if (!option || !price?.unitPrice || price.extra === null || !study.evidence) return [];
@@ -40,6 +41,8 @@ export function BatchComparison({ study, plan, fields, entries, onChange, onSele
       .map(p => p.item.id + " · Short " + stockQty(p.shortage)).join(", ") : "Stock unavailable";
     return [{
       ...study, ...option.build, unitPrice: price.unitPrice, targetMargin: price.targetMargin,
+      additionalBatchCost: price.extra || price.machine ? price.extra.toFixed(2) : undefined,
+      machineTime: price.machine?.estimate,
       evidence: { ...study.evidence, shortages },
     }];
   });
@@ -80,7 +83,11 @@ export function BatchComparison({ study, plan, fields, entries, onChange, onSele
       </tr></thead>
       <tbody>
         {row("Materials", o => amount(o.materials))}
-        {!!fields?.pricing.extra && row("Batch cost", (_, i) => amount(prices[i]!.cost))}
+        {fields?.time && row("Machine time", (_, i) => {
+          const run = prices[i]?.machine;
+          return run ? <>{durationLabel(run.minutes)}<small>{formatMoney(run.charge)}</small></> : "—";
+        })}
+        {(!!fields?.time || !!fields?.pricing.extra) && row("Batch cost", (_, i) => amount(prices[i]!.cost))}
         {row("Cost per unit", (o, i) => {
           const cost = prices[i]!.cost;
           return cost === null ? "Pending" : formatMoney(cost / o.quantity);

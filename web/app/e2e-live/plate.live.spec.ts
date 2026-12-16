@@ -49,7 +49,7 @@ async function verifySolid(bytes: Buffer, drawing: Plate) {
   }
 }
 
-test("a shop prices twelve plates and gets precisely the drawing that engineering reviewed", async ({page}, info) => {
+test("a shop offers three quantities, makes twelve reviewed plates and prices eight more", async ({page}, info) => {
   const server = await startLiveBomcadServer();
   try {
     await server.apiFetch("/tenants/seed-sample", { method: "POST", body: { sample: "hardware_d2c", slug: "shop" } });
@@ -114,22 +114,40 @@ test("a shop prices twelve plates and gets precisely the drawing that engineerin
     const preview = page.getByRole("dialog", {name: "Preview change"});
     await expect(preview.getByLabel("Study batch")).toHaveValue("12");
     await expect(preview).toContainText("Motor mount · Rev C");
-    await preview.getByLabel("Fixed cost per batch").fill("48");
+    await preview.getByLabel("Reason for the change").fill("Internal fixture notes.");
+    await button("Add machine time").click();
+    await preview.getByLabel("Setup min").fill("24");
+    await preview.getByLabel("Min per unit").fill("2");
+    await preview.getByLabel("Rate $/hr").fill("60");
     await preview.getByLabel("Target margin (%)").fill("30");
     await expect(preview.getByLabel("Unit price", {exact:true})).toHaveValue("20.00");
-    await preview.getByLabel("Reason for the change").fill("Internal fixture notes.");
     await shot("study");
-    await button("Draft quote").click();
+    await button("Compare batches").click();
+    const options = page.getByRole("region", {name: "Batch comparison"});
+    for (const [i, q] of ["1", "12", "50"].entries()) await options.getByLabel("Batch option " + (i + 1)).fill(q);
+    for (const price of ["$51.43", "$240.00", "$891.50"]) await expect(options).toContainText(price);
+    await page.setViewportSize({width:1440, height:1100});
+    await options.screenshot({path: info.outputPath("compare.png")});
+    await button("Offer these quantities").click();
     await page.getByTestId("std-quote-customer-select").selectOption("C-RANCH");
-    await expect(page.getByTestId("quote-price-0")).toHaveValue("20.00");
+    await expect(field("Unit price for 12")).toHaveValue("20.00");
+    await expect(field("Unit price for 50")).toHaveValue("17.83");
+    await shot("pricing");
     await page.getByTestId("save-standard-quote-btn").click();
     await expect(page.locator(".sq-paper")).toContainText("Motor mount · Rev C");
     await expect(page.locator(".sq-paper")).toContainText("$240.00");
-    await expect(page.locator(".sq-paper")).not.toContainText("Internal fixture");
+    await expect(page.locator(".sq-paper")).not.toContainText(/Internal fixture|shop rate|machine time|minute/i);
+    await page.getByText("Machine time · Internal").click();
+    await expect(page.getByLabel("Internal machining estimate")).toContainText("2 h 4 min");
+    const customerDocument = page.waitForEvent("download");
+    await button("Download PDF").click();
+    await (await customerDocument).saveAs(info.outputPath("customer.pdf"));
     await shot("offer");
+    await page.setViewportSize({width:1440, height:900});
     await button("Record as sent").click();
     await button("I sent this quote").click();
     await button("Record acceptance").click();
+    await page.getByRole("radio", {name: /12 ea/}).check();
     await page.getByLabel("Customer reference or PO").fill("RANCH-788");
     await button("Customer accepted").click();
     await button("Send for verification").click();
@@ -153,7 +171,11 @@ test("a shop prices twelve plates and gets precisely the drawing that engineerin
     expect(response.ok(), JSON.stringify(body.error)).toBe(true);
     const order = body.data.sales_order_record;
     const work = body.data.work_order;
-    expect(order.lines[0].configuration_json.study.evidence.plate).toEqual(proposed);
+    const configuration = order.lines[0].configuration_json;
+    expect(configuration.study.evidence.plate).toEqual(proposed);
+    expect(configuration.study).not.toHaveProperty("machineTime");
+    expect(configuration.machine_time).toEqual({setupMinutes:"24", cycleMinutes:"2", hourlyRate:"60.00", fixedCost:"0.00"});
+    expect(configuration.additional_batch_cost).toBe("48.00");
     expect(order.lines[0].item_id).not.toBe("MOTOR-160");
     await button("Open approved plate").click();
     const sheet = page.getByRole("article");
@@ -179,6 +201,18 @@ test("a shop prices twelve plates and gets precisely the drawing that engineerin
     const released = await server.apiFetch<{data: ItemRecord}>(api + "master/items/" + assembly.id);
     expect(released.data.revision).toBe("A");
     await shot("built");
+    await page.getByTestId("so-quote-again").click();
+    await expect(field("Setup min")).toHaveValue("24");
+    await expect(field("Min per unit")).toHaveValue("2");
+    await expect(field("Rate $/hr")).toHaveValue("60.00");
+    await page.getByTestId("quote-qty-0").fill("8");
+    await expect(page.getByTestId("quote-price-0")).toHaveValue("21.43");
+    await expect(page.locator(".sq-margin")).toContainText("40 min for 8");
+    await shot("repeat");
+    await page.getByTestId("save-standard-quote-btn").click();
+    await expect(page.locator(".sq-paper")).toContainText("$171.44");
+    await expect(page.locator(".sq-paper")).not.toContainText(/Internal fixture|machine time/i);
+    await expect(button("Send for verification")).toBeVisible();
   } finally {
     await server.stop();
   }

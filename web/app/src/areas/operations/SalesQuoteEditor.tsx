@@ -5,6 +5,8 @@ import { bomcadApi, formatApiError } from "../../api/client";
 import { NewCustomer, NewQuoteItem } from "./SalesQuoteRecords";
 import { formatMoney, todayIsoDate } from "../../lib/format";
 import type { ItemRecord, BomRecord, QuoteLineRecord, SalesOrderRecord, SalesPriceLookupResponse } from "../../types/domain";
+import { MachiningFields } from "../engineering/MachiningFields";
+import { machineCost, savedMachine, type MachineTime } from "../engineering/machineTime";
 import { batchPrice, type QuoteStudy } from "../engineering/quoteStudy";
 import { PriceComparison, PreviousOrder, RepeatTarget, type PriorOrder } from "./PreviousOrder";
 import { useOrderReport } from "./BatchHistory";
@@ -89,10 +91,12 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
     revision.partName, "Rev " + revision.toRevision, original && original.status !== "draft" && "Update to " + original.id,
   ].filter(Boolean).join(" · ") : "");
   const [chosenTarget, setChosenTarget] = useState<number>();
-  const [extra, setExtra] = useState(() => proposed ? String(proposed.configuration_json?.additional_batch_cost ?? "") : original
-    ? String(original.lines[0]?.configuration_json?.additional_batch_cost ?? "")
-    : repeat ? "" : draft?.additionalBatchCost ?? "");
-  const offer = useBatchOffer(batches, extra);
+  const basis = proposed?.configuration_json ?? original?.lines[0]?.configuration_json ?? repeat?.lines[0]?.configuration_json;
+  const savedTime = revision && (savedMachine(basis) ?? draft?.machineTime);
+  const [time, setTime] = useState<MachineTime | undefined>(savedTime);
+  const [fixed, setFixed] = useState(() => savedTime ? Number(savedTime.fixedCost) ? savedTime.fixedCost : ""
+    : repeat ? "" : String(basis?.additional_batch_cost ?? draft?.additionalBatchCost ?? ""));
+  const offer = useBatchOffer(batches, fixed, time);
   const [shipDate, setShipDate] = useState(reply ? reply.ship || requestedShipDate(reply.quote) || "" : original && requestedShipDate(original) || "");
   const [reference, setReference] = useState("");
   const [validUntil, setValidUntil] = useState(() => original?.validUntil || validForMonth());
@@ -130,8 +134,10 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
   }
   const budget = !!repeat && entries[0]?.previousLine != null;
   const previousBudget = previous?.extra || previous?.allowance;
+  const machine = study && time ? machineCost(study.quantity, fixed, time) : undefined;
+  const extra = study && time ? machine?.total.toFixed(2) ?? "" : fixed;
   const target = study && study.targetMargin !== null && study.materialCost !== null
-    ? batchPrice(study.materialCost, study.quantity, extra, undefined, {by: "margin", value: String(study.targetMargin)})
+    ? batchPrice(study.materialCost, study.quantity, fixed, undefined, {by: "margin", value: String(study.targetMargin)}, time)
     : undefined;
   const request = entries.map((entry) => ({
     company, customer_id: customerId || undefined, part_id: entry.part,
@@ -160,7 +166,7 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
     const unitCost = entry.recorded ? Number(entry.recorded.amount) / Number(entry.recorded.quantity) : currentCost;
     const invalidCost = !item && !!entry.cost && (!/^\d+(?:\.\d{1,6})?$/.test(entry.cost) || !Number.isFinite(unitCost * quantity));
     const direct = i === 0 && study ? study.materialCost ?? NaN : quantity * unitCost;
-    const cost = direct + (i === 0 && (budget || study) ? Number(extra) : 0);
+    const cost = i === 0 && study && time && !machine ? NaN : direct + (i === 0 && (budget || study) ? Number(extra) : 0);
     const total = quoteAmount(unit * quantity);
     const valid = !!entry.description.trim() && quantity > 0 && Number.isFinite(total)
       && /^\d+(\.\d{1,2})?$/.test(chosen) && !lookup.isFetching;
@@ -174,6 +180,7 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
   const complete = priced.every((p) => p.valid);
   const issue = problem || offer?.issue || (!customer ? "Choose a customer." : validUntil < today ? "Choose a current or future date."
     : shipDate && shipDate < today ? "Choose today or a future ship date."
+    : study && time && !machine ? "Check the machine time, hourly rate and other fixed costs."
     : (study || budget) && extra && (!/^\d+(\.\d{1,2})?$/.test(extra) || !Number.isFinite(Number(extra))) ? "Enter other costs in dollars and cents."
     : priced.some(p => p.stale) ? "The delivery changed. Switch to the current cost before saving."
     : priced.some(p => p.invalidCost) ? "Check the private cost per unit. Use a positive amount or zero, or leave it blank."
@@ -208,7 +215,7 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
       qty: entry.quantity, unit: normalizeOrderUnit(entry.unit), unit_price: priced[i].unit.toFixed(2),
       line_total: priced[i].total.toFixed(2), taxable: true,
       ...(i === 0 && study ? revisionLine({
-        ...study, targetMargin: chosenTarget ?? study.targetMargin, description: entry.description.trim(), unitPrice: priced[i].unit.toFixed(2),
+        ...study, machineTime: machine?.estimate, targetMargin: chosenTarget ?? study.targetMargin, description: entry.description.trim(), unitPrice: priced[i].unit.toFixed(2),
       }, extra, shipDate) : (!live || !entry.part) && Number.isFinite(priced[i].unitCost)
         ? { configuration_json: { estimated_unit_cost: (priced[i].cost / amount(entry.quantity)).toFixed(6) } } : {}),
     }));
@@ -229,7 +236,8 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
     setSaving(true);
     try {
       if (original && study) await checkCorrection(tenant, original, study);
-      const sample = { ...payload, id: `QT-${String(Date.now()).slice(-6)}`, status:"draft", offer_key:newSampleKey() };
+      const sample = { ...payload, id: `QT-${String(Date.now()).slice(-6)}`, status:"draft", offer_key:live ? undefined : newSampleKey(),
+        payment_terms_days:customer.payment_terms_days ?? 30, offer_buyer:customer.name };
       const key = ["sales-quotes", tenant, company];
       const revision = reply && !live ? sampleRevision(queryClient.getQueryData<{quotes:Record<string,unknown>[]}>(key)?.quotes ?? [], reply, sample) : undefined;
       const saved = live ? reply ? await bomcadApi.reviseQuote(tenant, reply.quote.id, {
@@ -432,18 +440,20 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
       </fieldset>
       <aside className="sq-summary">
         <h2>{customer?.name || "Quote total"}</h2>
-        {offer ? <OfferCosts offer={offer} extra={extra} setExtra={setExtra}/> : <>
+        {offer ? <OfferCosts offer={offer} extra={fixed} setExtra={setFixed} time={time} onTime={setTime}/> : <>
         <strong className="sq-total">{complete ? formatMoney(subtotal) : "—"}</strong>
         <small>{entries.length} {entries.length === 1 ? "item" : "items"} · before tax</small>
         <div className="sq-margin">
           <h3><LockKeyhole size={13} /> Internal estimate</h3>
           {(study || budget) && <>
             {study && <dl><dt>Materials · Rev {study.toRevision}</dt><dd>{study.materialCost !== null ? formatMoney(study.materialCost) : "Unknown"}</dd></dl>}
-            <label className="sq-field sq-extra">Other costs for this batch
-              <input className="input" inputMode="decimal" placeholder="Labor, setup, freight…" value={extra} onChange={e => setExtra(e.target.value)}/>
+            {study && <MachiningFields time={time} onTime={setTime} fixed={fixed} quantity={study.quantity}/>}
+            <label className="sq-field sq-extra">{time ? "Other fixed costs" : "Other costs for this batch"}
+              <input className="input" inputMode="decimal" placeholder={time ? "Tooling, freight…" : "Labor, setup, freight…"}
+                value={fixed} onChange={e => setFixed(e.target.value)}/>
             </label>
-            {previous && !previous.status && !extra && !!previousBudget &&
-              <button type="button" className="btn-link sq-repeat-fees" onClick={() => setExtra(previousBudget.toFixed(2))}>
+            {previous && !previous.status && !extra && !time && !savedTime && !!previousBudget &&
+              <button type="button" className="btn-link sq-repeat-fees" onClick={() => setFixed(previousBudget.toFixed(2))}>
                 Allow {formatMoney(previousBudget)} once, {previous.missingAllowance ? "as estimated" : "as last time"}
               </button>}
           </>}
@@ -456,7 +466,7 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
             <button type="button" className="btn-link sq-reprice" onClick={() => update(0, {price: target.unitPrice})}>
               Use {formatMoney(target.unitPrice)} each for {study.targetMargin}% on this build
             </button>}
-          {study && !extra && <small>Excludes labor, setup and freight.</small>}
+          {study && !extra && !time && <small>Excludes labor, setup and freight.</small>}
           {prior && <small>This batch needs a new engineering review.</small>}
           {repeat?.currency === "USD" && <RepeatTarget previous={previous} target={study?.targetMargin}
             entries={entries} cost={cost} totals={priced.map(p => p.total)} onPrice={(i, price, target) => {

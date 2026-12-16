@@ -1,3 +1,4 @@
+import { MachineSummary } from "../engineering/MachiningFields";
 import { PlateLink } from "../engineering/plate/PlateFiles";
 import { BuyerCopy, ImportReply, type ReplyInput } from "./buyer/BuyerCopy";
 import { buyerDocument } from "./buyer/document";
@@ -254,6 +255,8 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
             )}
           </div>
         )}
+        {canWrite && !confirm && <MachineSummary lines={quote.qtyOptions.length && !accepted ?
+          quote.qtyOptions.flatMap(o => o.batch ? [o.batch] : []) : quote.lines}/>}
         {study && !confirm && <div className="sq-study">
           <strong>{study.partId} · Rev {study.toRevision}</strong>
           {accepted && <small>Accepted · {accepted.qty} {study.unit} at {formatMoney(accepted.unitPrice)} each · {formatMoney(accepted.totalPrice)}</small>}

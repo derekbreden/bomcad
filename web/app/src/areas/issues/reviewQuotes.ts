@@ -3,6 +3,7 @@ import { useState } from "react";
 import { bomcadApi } from "../../api/client";
 import { inBrowserSample } from "../../lib/browserSample";
 import { useAppState } from "../../state/AppStateContext";
+import { savedMachine } from "../engineering/machineTime";
 import type { QuoteStudy } from "../engineering/quoteStudy";
 import { changeIdentity, priorProposal } from "./engineeringReview";
 import { resolveIssueMemberName } from "./issueLabels";
@@ -27,7 +28,7 @@ function linkedQuotes(rows: Record<string, unknown>[], study: QuoteStudy, key: s
       const candidate = line?.configuration_json?.study as QuoteStudy | undefined;
       if (candidate && match(study, key, candidate)) {
         const additionalBatchCost = line.configuration_json.additional_batch_cost;
-        matches.set(row.id, { study: { ...candidate, additionalBatchCost }, row });
+        matches.set(row.id, { study: { ...candidate, additionalBatchCost, machineTime: savedMachine(line.configuration_json) }, row });
       }
     }
   }

@@ -1,0 +1,16 @@
+.machine-start { display: inline-flex; justify-self: start; gap: 5px; align-items: center; }
+.machine-time { display: grid; gap: 6px; text-align: left; min-width: 0; }
+.machine-time .machine-title { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+.machine-time .machine-inputs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.machine-time .machine-inputs label { display: grid; justify-content: stretch; gap: 4px; min-width: 0; font-size: 12px; align-content: end; }
+.machine-time .input { font-variant-numeric: tabular-nums; width: 100%; min-width: 0; text-align: right; padding-inline: 6px; }
+.machine-result { color: var(--text-secondary); font-size: 12px; }
+.sq-margin .machine-time { margin-block: 8px; color: var(--text-primary); }
+.sq-margin .machine-start { margin-block: 8px; }
+.sq-margin .machine-time .input { font-size: 13px; }
+.machine-summary { display: grid; gap: 6px; padding-block-start: 7px; }
+.machine-summary dl > div { display: contents; }
+.sq-study:has(.machine-summary) summary { cursor: pointer; font-weight: 550; }
+.offer-cost .machine-run { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; font-size: 13px; }
+.offer-cost .machine-run small { margin: 0; }
+.sq-margin:has(.machine-time) .offer-cost { padding-block: 8px; gap: 5px; }

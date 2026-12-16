@@ -35,9 +35,9 @@ export function useRestoredStudy(tenant: string, company: string, bomId: string)
   }, [client, tenant, company, bomId]);
   const e = source?.evidence;
   if (!source || !e || source.tenant !== tenant || source.company !== company || source.bomId !== bomId) return;
-  const { fromRevision, toRevision, quantity, description, unitPrice, targetMargin, additionalBatchCost, ticketId } = source;
+  const { fromRevision, toRevision, quantity, description, unitPrice, targetMargin, additionalBatchCost, machineTime, ticketId } = source;
   const { currentPart, proposedPart, proposedQty, reason, measurement, layout, plate } = e;
-  return { fromRevision, toRevision, quantity, ...(access ? { description, unitPrice, targetMargin, additionalBatchCost } : {}), ticketId,
+  return { fromRevision, toRevision, quantity, ...(access ? { description, unitPrice, targetMargin, additionalBatchCost, machineTime } : {}), ticketId,
     currentPart, proposedPart, proposedQty, reason, measurement, layout, plate, feedback: source.feedback,
     repeatRequest: e.repeatRequest, revisionOf: source.feedback ? ticketId : e.revisionOf };
 }

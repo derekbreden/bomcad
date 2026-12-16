@@ -25,6 +25,7 @@ import { batchPrice, batchSize, quoteStudyKey, type PriceChoice, type QuoteStudy
 import { StudyPricing } from "./StudyPricing";
 import { changeIdentity, StudyReview, useRestoredStudy } from "../issues/StudyReview";
 import { fitProblem } from "../issues/engineeringReview";
+import type { MachineTime } from "./machineTime";
 import "./changeStudy.css";
 
 type Props = {
@@ -145,11 +146,14 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
   const [batch, setBatch] = useState(String(restored?.quantity ?? proposal?.quantity ?? buildQty));
   const [comparing, setComparing] = useState(false);
   const [sizes, setSizes] = useState<string[]>();
-  const [allowance, setAllowance] = useState(restored?.additionalBatchCost ?? "");
+  const [time, setTime] = useState<MachineTime | undefined>(restored?.machineTime);
+  const [allowance, setAllowance] = useState(restored?.machineTime?.fixedCost ?? restored?.additionalBatchCost ?? "");
   const feedback = restored?.feedback;
   const [revision, setRevision] = useState(feedback && restored ? nextRevisionLabel(restored.toRevision) :
     restored?.toRevision ?? nextRevisionLabel(bom.revision || ""));
-  const [plate, setPlate] = useState(proposal?.plate ?? restored?.plate);
+  const [drawing, setDrawing] = useState(proposal ? { plate: proposal.plate, component: proposal.component }
+    : restored?.plate ? { plate: restored.plate, component: restored.currentPart } : undefined);
+  const plate = drawing?.plate;
   const [editingPlate, editPlate] = useState(false);
   const [measurement, setReading] = useState<string | null>(restored?.measurement ?? "");
   const [layout, setLayout] = useState(restored?.layout);
@@ -197,7 +201,7 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
     !(feedback && revision.trim().toLowerCase() === restored?.toRevision.trim().toLowerCase());
   const allowPlate = !changed && !ambiguous && plateLine(bom, original, data.date);
   const plateProblem = plate && (cuttingProblem(plate) || (!allowPlate || !plate.material ||
-    (proposal && proposal.component !== part) ? "Choose one matching plate blank per assembly." : undefined));
+    drawing?.component !== part ? "Choose one matching plate blank per assembly." : undefined));
   const proposed = changed || !!measurement || !!note.trim() || !!plate;
   const canUseStudy = valid && !plateProblem && revisionOk && measurement !== null && proposed && !impact.loading;
   const files = useQuery({
@@ -231,9 +235,9 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
     plate && [title(plate), size(plate), plate.material].join(" · "),
     changed && name + " (" + qtyLabel + " " + basis + ")"].filter(Boolean).join(" · ");
   const [wording, setWording] = useState(() => restored?.description === suggested ? undefined : restored?.description);
-  const terms = batchPrice(revisedCost, requested, canQuote ? allowance : "", canQuote ? assembly?.default_sell_price : undefined, price);
+  const terms = batchPrice(revisedCost, requested, canQuote ? allowance : "", canQuote ? assembly?.default_sell_price : undefined, price, canQuote ? time : undefined);
   const fields = canQuote ? { pricing: terms, costKnown: revisedCost !== null, choice: price, onPrice: setPrice,
-    allowance, onAllowance: setAllowance } : undefined;
+    allowance, onAllowance: setAllowance, quantity: requested, time, onTime: setTime } : undefined;
   const study: QuoteStudy = {
     ...sizing, tenant: activeTenant, partName, unit: assembly?.base_unit || "ea", toRevision: revision.trim(),
     change: change || (measurement ? "Check model clearance" : heading),
@@ -241,7 +245,8 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
     currentMaterialCost: currentCost, materialCost: revisedCost, targetMargin: terms.targetMargin,
     materialBasis: materialBasis(projected.lines),
     unitPrice: terms.unitPrice,
-    ...(terms.extra ? { additionalBatchCost: terms.extra.toFixed(2) } : {}),
+    ...(terms.machine ? { machineTime: terms.machine.estimate } : {}),
+    ...(terms.extra || terms.machine ? { additionalBatchCost: terms.extra!.toFixed(2) } : {}),
     evidence: {
       revisionOf: restored?.revisionOf, repeatRequest: restored?.repeatRequest,
       ...sizing.evidence, effectiveDate: data.date, reason: note.trim(), measurement: measurement ?? "", layout, plate,
@@ -273,8 +278,9 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
     const text = [
       activeTenantObj?.legal_name, "Proposed engineering change", heading, location, "",
       ...summary, "",
-      ...(canQuote && terms.total !== null ? [
-        ...(terms.extra ? ["Fixed cost per batch · " + formatMoney(terms.extra)] : []),
+      ...(canQuote && terms.total !== null && terms.extra !== null ? [
+        ...(terms.machine ? ["Machining · " + terms.machine.minutes + " min · " + formatMoney(terms.machine.charge)] : []),
+        ...(Number(allowance) ? ["Fixed cost per batch · " + formatMoney(allowance)] : []),
         study.description, countOf(requested, "unit") + " × " + formatMoney(study.unitPrice) + " = " + formatMoney(terms.total),
         terms.margin === null ? "Margin pending" : (terms.extra ? "After costs · " : "After materials · ") + terms.margin.toFixed(1) + "%", "",
       ] : []),
@@ -372,12 +378,12 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
           <button type="button" className="btn-link" disabled={!validBatch} onClick={() => editPlate(true)}>
             {plate ? "Edit plate" : "Design a mounting plate"}</button>
           {plate && <button type="button" className="btn-link" onClick={() => {
-            setPlate(undefined); setWording(undefined);
+            setDrawing(undefined); setWording(undefined);
           }}>Remove drawing</button>}
         </div>}
         {editingPlate && <PlateStudio initial={plate} quantity={requested}
           onClose={() => editPlate(false)} onApply={value => {
-            setPlate(value); setWording(undefined); editPlate(false);
+            setDrawing({ plate: value, component: drawing?.component ?? part }); setWording(undefined); editPlate(false);
           }}/>}
         {plateProblem && <p role="alert">{plateProblem}</p>}
         {!validBatch && <p role="alert">Choose 1 to 100,000 whole assemblies.</p>}

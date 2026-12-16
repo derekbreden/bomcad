@@ -1,7 +1,9 @@
 import { formatMoney, normalizeZero } from "../../lib/format";
+import { MachiningFields, type TimeFields } from "./MachiningFields";
 import type { batchPrice, PriceChoice } from "./quoteStudy";
 
-export interface PricingFields {
+export interface PricingFields extends TimeFields {
+  quantity: number;
   pricing: ReturnType<typeof batchPrice>;
   costKnown: boolean;
   choice?: PriceChoice;
@@ -17,11 +19,11 @@ interface Props extends PricingFields {
   onDescription: (wording?: string) => void;
 }
 
-export function Terms({ pricing, costKnown, choice, onPrice, allowance, onAllowance, compare, showSetup }: PricingFields & { compare?: boolean }) {
+export function Terms({ pricing, costKnown, choice, onPrice, allowance, onAllowance, compare, showSetup, quantity, time, onTime }: PricingFields & { compare?: boolean }) {
   const { total, remainder, margin, listPrice, marginInput, priceInput } = pricing;
   const belowCost = remainder !== null && remainder < 0;
   const targetUnavailable = !costKnown && choice?.by === "margin";
-  const warning = pricing.extra === null ? "Enter a batch cost in dollars and cents." : total !== null ? "" : targetUnavailable
+  const warning = pricing.extra === null ? time ? "" : "Enter a batch cost in dollars and cents." : total !== null ? "" : targetUnavailable
     ? "Enter a unit price while material costs are pending."
     : choice?.by === "margin" ? pricing.targetMargin === null
       ? "Enter a margin from 0 to 99.99%." : "Enter a positive unit price."
@@ -33,9 +35,10 @@ export function Terms({ pricing, costKnown, choice, onPrice, allowance, onAllowa
         ? <button className="btn-link" type="button" onClick={() => onPrice()}>Use list price {formatMoney(listPrice)}</button>
         : <span>List price {formatMoney(listPrice)}</span>)}
     </div>
+    <MachiningFields time={time} onTime={onTime} fixed={allowance} quantity={compare ? undefined : quantity}/>
     <div className={compare ? "study-terms comparing" : "study-terms"}>
-      {(compare || allowance || showSetup) && <label className="study-allowance">Fixed cost per batch
-        <input className="input" inputMode="decimal" placeholder="Setup, freight…" value={allowance}
+      {(compare || allowance || showSetup || time) && <label className="study-allowance">{time ? "Other fixed costs" : "Fixed cost per batch"}
+        <input className="input" inputMode="decimal" placeholder={time ? "Tooling, freight…" : "Setup, freight…"} value={allowance}
           onChange={event => onAllowance(event.target.value)} />
       </label>}
       <label>Target margin (%)

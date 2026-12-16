@@ -1,24 +1,29 @@
 import { useState } from "react";
 import { Check, LockKeyhole } from "lucide-react";
 import { formatMoney } from "../../lib/format";
+import { MachiningFields, type TimeFields } from "../engineering/MachiningFields";
+import { durationLabel, type MachineTime } from "../engineering/machineTime";
 import { batchPrice, type QuoteStudy } from "../engineering/quoteStudy";
 import { DeliveryCheck } from "./DeliveryCheck";
 import { revisionLine } from "./SalesStudy";
 import type { UnifiedQuoteRow } from "./SalesQuoteModel";
 import "./batchOffer.css";
 
-type Choice = { study: QuoteStudy; offered: boolean; price: string };
+type Choice = { study: QuoteStudy; offered: boolean; price: string | null };
 
-export function useBatchOffer(batches: QuoteStudy[] | undefined, extra: string) {
-  const [rows, setRows] = useState(() => batches?.map(study => ({study, offered:true, price:study.unitPrice})));
+export function useBatchOffer(batches: QuoteStudy[] | undefined, extra: string, time?: MachineTime) {
+  const [rows, setRows] = useState<Choice[] | undefined>(() => batches?.map(study => ({
+    study, offered: true, price: study.machineTime && study.targetMargin != null ? null : study.unitPrice,
+  })));
   if (!rows) return;
   const choices = rows.map(row => {
     const { quantity, materialCost, targetMargin } = row.study;
-    const valid = /^\d+(\.\d{1,2})?$/.test(row.price);
-    const pricing = batchPrice(materialCost, quantity, extra, undefined, {by:"unit", value:valid ? row.price : ""});
     const target = targetMargin == null ? "" :
-      batchPrice(materialCost, quantity, extra, undefined, {by:"margin", value:String(targetMargin)}).unitPrice;
-    return { ...row, pricing, target };
+      batchPrice(materialCost, quantity, extra, undefined, {by:"margin", value:String(targetMargin)}, time).unitPrice;
+    const price = row.price ?? target;
+    const valid = /^\d+(\.\d{1,2})?$/.test(price);
+    const pricing = batchPrice(materialCost, quantity, extra, undefined, {by:"unit", value:valid ? price : ""}, time);
+    return { ...row, price, pricing, target };
   });
   const selected = choices.filter(c => c.offered);
   const issue = selected.length < 2 ? "Offer at least two quantities." :
@@ -29,7 +34,7 @@ export function useBatchOffer(batches: QuoteStudy[] | undefined, extra: string) 
     choices, selected, issue, update,
     options(description: string, date: string) {
       return selected.map(({study, pricing}) => {
-        const line = {...study, unitPrice:pricing.unitPrice, description};
+        const line = {...study, unitPrice:pricing.unitPrice, description, machineTime:pricing.machine?.estimate};
         const quantity = String(line.quantity);
         const total = pricing.total!.toFixed(2);
         return {
@@ -37,7 +42,7 @@ export function useBatchOffer(batches: QuoteStudy[] | undefined, extra: string) 
           unit_price: line.unitPrice, total_price: total, selected: false,
           batch: {
             line_no: 10, item_id: study.partId, description, qty: quantity, unit: study.unit, taxable:true,
-            unit_price: line.unitPrice, line_total: total, ...revisionLine(line, extra, date),
+            unit_price: line.unitPrice, line_total: total, ...revisionLine(line, pricing.machine ? pricing.machine.total.toFixed(2) : extra, date),
           },
         };
       });
@@ -62,25 +67,29 @@ export function OfferChoices({ offer }: { offer: Offer }) {
           aria-label={"Unit price for " + study.quantity} value={price} onChange={e => offer.update(i, {price:e.target.value})}/>
         <strong>{offered && pricing.total != null ? formatMoney(pricing.total) : "—"}</strong>
         {offered && target && target !== pricing.unitPrice && <button type="button" className="btn-link"
-          onClick={() => offer.update(i,{price:target})}>Use {formatMoney(target)} for {study.targetMargin}%</button>}
+          onClick={() => offer.update(i,{price:null})}>Use {formatMoney(target)} for {study.targetMargin}%</button>}
       </div>)}
   </section>;
 }
 
-export function OfferCosts({offer, extra, setExtra}: {offer:Offer; extra:string; setExtra:(value:string) => void}) {
+export function OfferCosts({offer, extra, setExtra, time, onTime}: TimeFields & {offer:Offer; extra:string; setExtra:(value:string) => void}) {
   return <>
     <strong className="sq-total">{offer.selected.length} options</strong>
     <small>Customer chooses one quantity.</small>
     <div className="sq-margin">
       <h3><LockKeyhole size={13}/> Internal estimates</h3>
-      <label className="sq-field sq-extra">Other costs per batch
-        <input className="input" inputMode="decimal" value={extra} placeholder="Setup, freight…" onChange={e => setExtra(e.target.value)}/>
+      <MachiningFields time={time} onTime={onTime} fixed={extra}/>
+      <label className="sq-field sq-extra">{time ? "Other fixed costs" : "Other costs per batch"}
+        <input className="input" inputMode="decimal" value={extra} placeholder={time ? "Tooling, freight…" : "Setup, freight…"} onChange={e => setExtra(e.target.value)}/>
       </label>
       {offer.selected.map(({study, pricing}) => <div className="offer-cost" key={study.quantity}>
-        <strong>{study.quantity} {study.unit}</strong>
+        <div className="machine-run">
+          <strong>{study.quantity} {study.unit}</strong>
+          {pricing.machine && <small>{durationLabel(pricing.machine.minutes)} · {formatMoney(pricing.machine.charge)}</small>}
+        </div>
         <dl>
-          <dt>{extra ? "Estimated cost" : "Materials"}</dt><dd>{pricing.cost == null ? "—" : formatMoney(pricing.cost)}</dd>
-          <dt>{extra ? "After costs" : "After materials"}</dt>
+          <dt>{extra || time ? "Estimated cost" : "Materials"}</dt><dd>{pricing.cost == null ? "—" : formatMoney(pricing.cost)}</dd>
+          <dt>{extra || time ? "After costs" : "After materials"}</dt>
           <dd className={(pricing.remainder ?? 0) < 0 ? "sq-warning" : ""}>
             {pricing.margin == null || pricing.remainder == null ? "—" :
               formatMoney(pricing.remainder) + " · " + pricing.margin.toFixed(1) + "%"}

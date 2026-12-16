@@ -1,7 +1,8 @@
 import { expect, it } from "vitest";
 import type { BomRecord } from "../../types/domain";
 import { buildPlan, componentUsage, coveredAssemblies } from "./buildPlan";
-import { priceStudy } from "./quoteStudy";
+import { machineCost } from "./machineTime";
+import { batchPrice, priceStudy } from "./quoteStudy";
 
 it("carries the assembly's list price and the amount left after buying materials", () => {
   expect(priceStudy(2055, 20, "189.00")).toMatchObject({
@@ -91,4 +92,20 @@ it("uses one fixed total across repeated phantom paths and counts it again in a 
     expect(coveredAssemblies({ ...need, usableQty: 12.0001 })).toBe(5);
     expect(coveredAssemblies({ ...need, usableQty: 2, qtyPerAssembly: 0 })).toBe(0);
   }
+});
+
+it("prices one setup and every machining cycle before rounding the run and applying a minimum margin", () => {
+  const time = { setupMinutes: "30", cycleMinutes: "2.5", hourlyRate: "96" };
+  const target = { by: "margin", value: "30" } as const;
+  const quote = (qty: number) => batchPrice(10 * qty, qty, "12", undefined, target, time);
+  expect(quote(1)).toMatchObject({ extra:64, cost:74, unitPrice:"105.72", machine:{ minutes:32.5, charge:52 } });
+  expect(quote(12)).toMatchObject({ extra:108, cost:228, unitPrice:"27.15", machine:{ minutes:60, charge:96 } });
+  expect(quote(50)).toMatchObject({ extra:260, cost:760, unitPrice:"21.72", machine:{ minutes:155, charge:248 } });
+  expect(quote(100000).margin).toBeGreaterThanOrEqual(30);
+  expect(machineCost(5, "0", {setupMinutes:"",cycleMinutes:".06",hourlyRate:"1"})).toMatchObject({ charge:.01 });
+  expect(machineCost(4, "0", {setupMinutes:"",cycleMinutes:".06",hourlyRate:"1"})).toMatchObject({ charge:0 });
+  for (const bad of [{cycleMinutes:"3.1111"}, {hourlyRate:"-2"}, {hourlyRate:"1.234"}, {hourlyRate:""}, {setupMinutes:"x"}]) {
+    expect(batchPrice(12, 5, "", undefined, target, { ...time, ...bad })).toMatchObject({ unitPrice:"", extra:null });
+  }
+  expect(batchPrice(null, 5, "", undefined, target, time)).toMatchObject({ unitPrice:"", extra:68, cost:null });
 });
