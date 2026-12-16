@@ -11,7 +11,7 @@ use bomcad_sales::orders_service::margin::{
     MarginQuery, OrderMargin, post_delivery_invoice,
     OrderReceivable, change_order_margin, order_margin,
 };
-use bomcad_sales::orders_service::pickup::{PickupRequest, pick_up_order};
+use bomcad_sales::orders_service::pickup::{PickupRequest, hold_order, pick_up_order};
 use bomcad_sales::orders_service::quotes::{
     AwardSalesQuoteRequest, CreateSalesQuoteRequest, ListSalesQuotesQuery, QuotePdfQuery,
     award_quote, create_quote, evaluate_quote_matrix, list_quotes, render_quote_pdf_bytes,
@@ -79,6 +79,42 @@ impl QuerySchema for ListSalesQuotesQuery {
 impl QuerySchema for QuotePdfQuery {
     fn query_params(reg: &mut SchemaRegistry) -> Vec<QueryParamSpec> {
         vec![qp_str(reg, "company"), qp_i32(reg, "utc_offset_minutes")]
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub struct HoldRequest(bomcad_master::SalesOrderRecord);
+
+impl ApiSchema for HoldRequest {
+    fn schema(reg: &mut SchemaRegistry) -> JsonValue {
+        reg.register("HoldRequest", |r| {
+            let terms = object_schema(vec![("tax_rate", String::schema(r), false)]);
+            let config = object_schema(vec![("pickup_hold", terms, true)]);
+            let line = object_schema(vec![
+                ("line_no", u32::schema(r), true),
+                ("item_id", String::schema(r), true),
+                ("description", String::schema(r), true),
+                ("qty_ordered", String::schema(r), true),
+                ("qty_shipped", String::schema(r), false),
+                ("unit", String::schema(r), true),
+                ("unit_price", String::schema(r), true),
+                ("requested_date", chrono::NaiveDate::schema(r), false),
+                ("configuration_json", config, true),
+            ]);
+            object_schema(vec![
+                ("id", String::schema(r), true),
+                ("company", String::schema(r), true),
+                ("plant_id", String::schema(r), true),
+                ("customer_id", String::schema(r), true),
+                ("order_date", chrono::NaiveDate::schema(r), true),
+                ("requested_date", chrono::NaiveDate::schema(r), true),
+                ("currency", String::schema(r), true),
+                ("payment_terms_days", serde_json::json!({"type":"integer", "enum":[0]}), false),
+                ("status", crate::schema::string_enum(&["confirmed"]), true),
+                ("lines", serde_json::json!({"type":"array","minItems":1,"maxItems":1,"items":line}), true),
+            ])
+        })
     }
 }
 
@@ -303,6 +339,7 @@ impl_object_schema!(MarginLine, "OrderMarginLine", {
     "billing": LineBilling => opt,
     "line_no": u32,
     "estimated_unit_cost": String => opt,
+    "delivered_cost": String => opt,
     "unbilled": String,
     "uncosted": String,
 });
@@ -369,6 +406,19 @@ pub async fn post_sales_delivery_invoice(
     ).map_err(map_sales_err)?;
     ctx.publish_event(serde_json::json!({"kind":"so.margin_changed","sales_order_id":path.id}));
     Ok(ApiOk::ok(view).with_tenant(ctx.tenant()))
+}
+
+pub async fn post_order_hold(
+    ctx: TenantContext,
+    PathParams(path): PathParams<SalesOrderIdPath>,
+    JsonBody(HoldRequest(order)): JsonBody<HoldRequest>,
+) -> ApiCreatedResult<JsonValue> {
+    if order.id != path.id {
+        return Err(ApiError::validation("Check the order number before placing the hold."));
+    }
+    let outcome = hold_order(&ctx.db, sales_caller(&ctx), order).map_err(map_sales_err)?;
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
+    Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_order_pickup(
