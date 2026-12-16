@@ -131,6 +131,20 @@ and left the change for a future call. The staged page took one click out of the
 path. Neither reader searched for the saved draft or made a revision. Both noticed the
 test Mac’s account name when their new company opened.
 
+In a repeat, the private preview’s profile carried the reader’s fictional name. He chose
+Blank quote without pausing over the account. He stopped briefly when adding a materials
+row made the summary change from $570 to a dash. The labor line still showed $570. He
+priced the materials, saved $955 and reopened both lines and Revise quote. The site and
+interface matched the earlier visit. The preview server was rebuilt from the same source.
+
+The summary keeps the subtotal of priced lines while another line is incomplete. In a
+local check, $570 stayed visible and Save stayed disabled until the materials price took
+the total to $955. A fresh reader given the same starting circumstances added an unpriced
+line and went straight to entering the materials price. He saved and reopened his $1,245
+quote. On the reopened quote, Preview PDF arrived while he was choosing Revise quote and
+his first click opened the PDF. His next click opened both editable lines. He stopped in
+the editor before saving a revision.
+
 A reader starting by name searched “simple electrician estimate template free printable”
 after chasing a carbon copy. The Mac revision offer stayed out. He picked a result listing
 the circuit, cable, outlets and a signature box. The visit ended at the click. He would
@@ -408,6 +422,14 @@ December 16 next call, then found it again in Today and overdue. He took the fil
 back to his spreadsheet so he could mark calls complete, and kept SAP as the order
 record. A separate browser check verified the exact values in the copied row.
 
+A reader starting by name received a second internal request for the same ETA and searched
+“material shortage tracking spreadsheet template expedite follow up.” He chose Netray for
+its Excel export. Its related shortage worksheet gave him the affected order and supplier
+promise. He still wanted the requester and next chase. In a matched sponsored replay, the
+result listed material, production order, requester, need date, latest promise and next chase.
+He stopped at search and planned to put the headings in his existing workbook, using SAP for
+order status. A separate check verified the staged row’s clipboard and CSV.
+
 ## Which export report belongs on Ada’s issue?
 
 When Nia already believed both reports belonged together, she found Linear’s command for
@@ -653,5 +675,9 @@ He checked the business name, job, line items and $325 total in the file and cho
 A reader starting by name reopened his $505 copy and wanted to find it by customer. In
 the follow-up, Ray picked the filename that started with the customer and reopened
 the $745 copy. The browser drafts were temporary in both visits.
-A separate scripted check [rendered the document passed to Print](evidence/estimates/printed-garage-estimate.png).
-The system print dialog remains untested.
+A separate scripted check followed Print or save PDF from the quoting guide in a disposable
+Chrome session. The macOS save panel suggested `Bomcad`, while the HTML download used the
+customer’s name and estimate number. After entering a filename, the check reopened the
+one-page PDF with the same customer, both lines, $572.50, validity date and signature line.
+With the printable copy’s name passed to Print, the Chrome save panel proposed that same
+customer and estimate number. The second check ended at the filename field.
