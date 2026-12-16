@@ -2562,6 +2562,7 @@ mod deterministic_analyzer_tests {
             plant: PlantId::new("US-01"),
             parent: PartId::new("VALVE-ASM"),
             child: PartId::new("BODY-CAST"),
+            fixed_qty: false,
             qty_per: dec("2"),
             scrap_rate: Decimal::ZERO,
         }];

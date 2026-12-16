@@ -11,6 +11,8 @@ pub struct BomEdge {
     pub child: PartId,
     #[serde(with = "rust_decimal::serde::str")]
     pub qty_per: Decimal,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fixed_qty: bool,
     /// Optional component scrap allowance as a decimal fraction (e.g. `0.05` = 5% scrap).
     #[serde(default, with = "rust_decimal::serde::str")]
     pub scrap_rate: Decimal,
@@ -22,6 +24,7 @@ impl BomEdge {
             parent: parent.into(),
             child: child.into(),
             qty_per,
+            fixed_qty: false,
             scrap_rate: Decimal::ZERO,
         }
     }
@@ -36,6 +39,7 @@ impl BomEdge {
             parent: parent.into(),
             child: child.into(),
             qty_per: -yield_qty_per.abs(),
+            fixed_qty: false,
             scrap_rate: Decimal::ZERO,
         }
     }
@@ -54,6 +58,12 @@ impl BomEdge {
     /// (by-product negative yields are returned as-is without scrap inflation).
     /// Returns an error on Decimal overflow.
     pub fn checked_effective_qty_per(&self) -> ErpResult<Decimal> {
+        if self.fixed_qty && (self.qty_per <= Decimal::ZERO || !self.scrap_rate.is_zero()) {
+            return Err(ErpError::Validation(format!(
+                "{} requires a positive batch total with waste included.",
+                self.child
+            )));
+        }
         if self.qty_per < Decimal::ZERO {
             return Ok(self.qty_per);
         }
@@ -347,6 +357,8 @@ pub struct PlantBomEdge {
     pub child: PartId,
     #[serde(with = "rust_decimal::serde::str")]
     pub qty_per: Decimal,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fixed_qty: bool,
     /// Optional component scrap allowance as a decimal fraction (e.g. `0.05` = 5% scrap).
     #[serde(default, with = "rust_decimal::serde::str")]
     pub scrap_rate: Decimal,
@@ -364,6 +376,7 @@ impl PlantBomEdge {
             parent: parent.into(),
             child: child.into(),
             qty_per,
+            fixed_qty: false,
             scrap_rate: Decimal::ZERO,
         }
     }
@@ -380,6 +393,7 @@ impl PlantBomEdge {
             parent: parent.into(),
             child: child.into(),
             qty_per: -yield_qty_per.abs(),
+            fixed_qty: false,
             scrap_rate: Decimal::ZERO,
         }
     }
@@ -394,6 +408,12 @@ impl PlantBomEdge {
     }
 
     pub fn checked_effective_qty_per(&self) -> ErpResult<Decimal> {
+        if self.fixed_qty && (self.qty_per <= Decimal::ZERO || !self.scrap_rate.is_zero()) {
+            return Err(ErpError::Validation(format!(
+                "{} requires a positive batch total with waste included.",
+                self.child
+            )));
+        }
         if self.qty_per < Decimal::ZERO {
             return Ok(self.qty_per);
         }
@@ -430,6 +450,7 @@ pub struct MultiPlantDagEdge {
     pub to: (PartId, PlantId),
     pub kind: MultiPlantEdgeKind,
     pub effective_qty_per: Decimal,
+    pub fixed_qty: bool,
 }
 
 /// Combined multi-plant BOM + STO (`SOBSL=40`) + Discontinuation Low-Level Code DAG.
@@ -443,7 +464,7 @@ pub struct MultiPlantDagEdge {
 pub struct MultiPlantBom {
     pub node_to_idx: BTreeMap<(PartId, PlantId), u32>,
     pub idx_to_node: Vec<(PartId, PlantId)>,
-    pub bom_children: Vec<Vec<(u32, Decimal)>>,
+    pub bom_children: Vec<Vec<(u32, Decimal, bool)>>,
     pub llc: Vec<u32>,
     pub max_llc: u32,
     pub level_nodes: Vec<Vec<u32>>,
@@ -484,7 +505,7 @@ impl MultiPlantBom {
 
         let n = idx_to_node.len();
         let mut all_adj: Vec<Vec<u32>> = vec![Vec::new(); n];
-        let mut bom_children: Vec<Vec<(u32, Decimal)>> = vec![Vec::new(); n];
+        let mut bom_children: Vec<Vec<(u32, Decimal, bool)>> = vec![Vec::new(); n];
         let mut in_degree: Vec<u32> = vec![0; n];
 
         for e in edges {
@@ -504,7 +525,7 @@ impl MultiPlantBom {
             all_adj[u as usize].push(v);
             in_degree[v as usize] += 1;
             if e.kind == MultiPlantEdgeKind::Bom {
-                bom_children[u as usize].push((v, e.effective_qty_per));
+                bom_children[u as usize].push((v, e.effective_qty_per, e.fixed_qty));
             }
         }
 

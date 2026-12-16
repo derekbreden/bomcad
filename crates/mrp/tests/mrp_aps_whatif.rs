@@ -1980,6 +1980,7 @@ fn rt5_p6_p1_02_fast_mrp_rejects_overflowing_quantities_costs_scrap_instead_of_p
         bom_edges: vec![BomEdge {
             parent: p_a.clone(),
             child: p_b.clone(),
+            fixed_qty: false,
             qty_per: Decimal::ONE,
             scrap_rate: Decimal::ZERO,
         }],
@@ -2072,6 +2073,7 @@ fn rt5_p6_p1_02_fast_mrp_rejects_overflowing_quantities_costs_scrap_instead_of_p
     let bad_edge = vec![FastBomEdge {
         parent: 0,
         child: 1,
+        fixed_qty: false,
         qty_per_milli: i64::MAX,
         scrap_bps: 1_000,
     }];
@@ -2116,6 +2118,7 @@ fn rt5_p7_p1_01_fast_mrp_run_no_wrap_or_panic_and_aligned_input_validation() {
         bom_edges: vec![BomEdge {
             parent: p_a.clone(),
             child: p_b.clone(),
+            fixed_qty: false,
             qty_per: Decimal::from(1_000_000i64),
             scrap_rate: Decimal::ZERO,
         }],

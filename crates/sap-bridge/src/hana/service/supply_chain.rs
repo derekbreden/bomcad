@@ -416,6 +416,7 @@ pub fn get_mrp_plan(db: &TenantDb, query: &MrpPlanQuery) -> HanaServiceResult<Va
             parent: PartId::from(e.parent_matnr.as_str()),
             child: PartId::from(e.child_matnr.as_str()),
             item_no: Some(e.posnr.clone()),
+            fixed_qty: false,
             qty_per: e.qty_per,
             scrap_rate: Decimal::ZERO,
             valid_from: e.valid_from,

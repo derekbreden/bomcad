@@ -153,7 +153,7 @@ pub fn hydrate_live_tenant_mrp(
                     phantom_children_from_bom
                         .insert((line.component_item_id.clone(), bom.plant_id.clone()));
                 }
-                let raw_qty = (line.qty_per / base_qty).normalize();
+                let raw_qty = line.usage(base_qty).normalize();
                 let effective_qty = if line.is_by_product && raw_qty > Decimal::ZERO {
                     -raw_qty
                 } else {
@@ -179,6 +179,7 @@ pub fn hydrate_live_tenant_mrp(
                         parent: bom.parent_item_id.clone(),
                         child: line.component_item_id.clone(),
                         item_no: Some(format!("{:04}", (idx + 1) * 10)),
+                        fixed_qty: line.fixed_qty,
                         qty_per: effective_qty,
                         scrap_rate,
                         valid_from: eff_from,
@@ -195,6 +196,7 @@ pub fn hydrate_live_tenant_mrp(
                         plant: bom.plant_id.clone(),
                         parent: bom.parent_item_id.clone(),
                         child: line.component_item_id.clone(),
+                        fixed_qty: line.fixed_qty,
                         qty_per: effective_qty,
                         scrap_rate,
                     });

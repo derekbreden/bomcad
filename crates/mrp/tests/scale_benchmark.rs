@@ -109,6 +109,7 @@ fn generate_industrial_dataset(
                 edges.push(FastBomEdge {
                     parent: p as u32,
                     child: child as u32,
+                    fixed_qty: false,
                     qty_per_milli: qty_units * MILLI_SCALE,
                     scrap_bps,
                 });

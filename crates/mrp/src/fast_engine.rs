@@ -61,6 +61,7 @@ pub struct FastBomEdge {
     pub child: u32,
     /// Quantity per parent scaled by [`MILLI_SCALE`] (`1_000` = 1.000).
     pub qty_per_milli: i64,
+    pub fixed_qty: bool,
     /// Scrap allowance in basis points (`0` = 0%, `500` = 5.00%).
     pub scrap_bps: u16,
 }
@@ -127,6 +128,7 @@ pub struct FastMrpEngine {
     pub rev_parents: Vec<u32>,
     /// Effective child qty per parent unit in milli-units (including scrap bps).
     pub rev_eff_milli: Vec<i64>,
+    pub rev_fixed: Vec<bool>,
     pub llc: Vec<u32>,
     pub max_llc: u32,
     pub level_offsets: Vec<usize>,
@@ -190,6 +192,7 @@ impl FastMrpEngine {
         let mut fwd_children = vec![0u32; m];
         let mut rev_parents = vec![0u32; m];
         let mut rev_eff_milli = vec![0i64; m];
+        let mut rev_fixed = vec![false; m];
 
         let mut f_cur = fwd_offsets[..n].to_vec();
         let mut r_cur = rev_offsets[..n].to_vec();
@@ -226,6 +229,7 @@ impl FastMrpEngine {
                 })?
             };
             rev_eff_milli[rs] = eff;
+            rev_fixed[rs] = e.fixed_qty;
         }
 
         // 3. Kahn's topological sort computing Low-Level Code (LLC) with cycle detection.
@@ -300,6 +304,7 @@ impl FastMrpEngine {
             rev_offsets,
             rev_parents,
             rev_eff_milli,
+            rev_fixed,
             llc,
             max_llc,
             level_offsets,
@@ -481,6 +486,12 @@ impl FastMrpEngine {
                         e.parent, e.child, e.scrap_rate
                     ))
                 })?;
+            if e.fixed_qty && (!e.scrap_rate.is_zero() || e.qty_per.round_dp(3) != e.qty_per) {
+                return Err(ErpError::Validation(format!(
+                    "Use full planning for the precise fixed total of {}.",
+                    e.child
+                )));
+            }
             let qty_per_milli = checked_decimal_to_milli(
                 e.qty_per,
                 &format!("BOM edge {} -> {} qty_per", e.parent, e.child),
@@ -489,6 +500,7 @@ impl FastMrpEngine {
                 parent: p_idx,
                 child: c_idx,
                 qty_per_milli,
+                fixed_qty: e.fixed_qty,
                 scrap_bps: bps,
             });
         }
@@ -648,7 +660,8 @@ impl FastMrpEngine {
                             has_activity = true;
                             for ord in parent_slice {
                                 let dep_b = (ord.start_bucket.max(0) as usize).min(h - 1);
-                                let prod = (ord.qty_milli as i128).checked_mul(eff as i128);
+                                let multiplier = if self.rev_fixed[edge_i] { MILLI_SCALE } else { ord.qty_milli };
+                                let prod = (multiplier as i128).checked_mul(eff as i128);
                                 let dep_qty: i128 = match prod {
                                     Some(v) => v / (MILLI_SCALE as i128),
                                     None if fail_on_overflow => {

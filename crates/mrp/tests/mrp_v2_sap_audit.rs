@@ -1660,3 +1660,74 @@ fn rayon_parallel_multiplant_mrp_matches_sequential_bit_for_bit() {
     assert_eq!(legacy_seq.md04_by_key, legacy_par.md04_by_key);
     assert_eq!(legacy_seq.total_planned_spend, legacy_par.total_planned_spend);
 }
+
+#[test]
+fn fixed_material_follows_each_order_through_shared_phantoms_and_dated_boms() {
+    use bomcad_mrp::sap_extensions::{DateEffectiveBomEdge, explode_date_effective_bom_with_alpgr};
+
+    let mut input = MrpV2Input::new(d(2027, 1, 4), BusinessCalendar::standard_mon_fri("US"));
+    for id in ["PANEL", "SIDE", "MASK", "CLEANER", "SHEET"] {
+        let kind = if matches!(id, "PANEL" | "SIDE") {
+            MakeOrBuyV2::Make
+        } else {
+            MakeOrBuyV2::Buy
+        };
+        input
+            .parts
+            .push(MrpPartV2::new(id, "P1", kind, 1, Decimal::ONE).with_phantom(id == "SIDE"));
+    }
+    for (parent, child, amount, fixed) in [
+        ("PANEL", "SIDE", "1", false),
+        ("PANEL", "SIDE", "2", false),
+        ("PANEL", "CLEANER", "0.125", true),
+        ("SIDE", "MASK", "2", true),
+        ("SIDE", "SHEET", "1", false),
+    ] {
+        let mut line = DateEffectiveBomEdge::new("P1", parent, child, dec(amount))
+            .with_phantom(child == "SIDE");
+        line.fixed_qty = fixed;
+        line.valid_from = Some(d(2027, 1, 1));
+        input.date_effective_bom.push(line);
+    }
+    let single = explode_date_effective_bom_with_alpgr(
+        &input.date_effective_bom,
+        d(2027, 2, 10),
+        dec("501"),
+    )
+    .unwrap();
+    assert_eq!(single.qty_for_part(&PartId::new("MASK")), dec("2"));
+    assert_eq!(single.qty_for_part(&PartId::new("CLEANER")), dec("0.125"));
+    assert_eq!(single.qty_for_part(&PartId::new("SHEET")), dec("1503"));
+
+    for (day, qty) in [(10, 1), (19, 500)] {
+        input.independent_demands.push(IndependentDemand {
+            id: format!("SO-{day}"),
+            part_id: PartId::new("PANEL"),
+            plant: PlantId::new("P1"),
+            source: DemandSource::SalesOrder,
+            due_date: d(2027, 2, day),
+            qty: Decimal::from(qty),
+        });
+    }
+    for dated in [true, false] {
+        if !dated {
+            input.plant_bom_edges = input
+                .date_effective_bom
+                .drain(..)
+                .map(|e| e.to_plant_bom_edge())
+                .collect();
+        }
+        let orders = run_mrp_v2(&input).unwrap().planned_orders;
+        let planned = |id: &str| {
+            orders
+                .iter()
+                .filter(|p| p.part_id.as_str() == id)
+                .map(|p| p.qty)
+                .sum::<Decimal>()
+        };
+        assert_eq!(planned("MASK"), dec("4"));
+        assert_eq!(planned("CLEANER"), dec("0.25"));
+        assert_eq!(planned("SHEET"), dec("1503"));
+        assert_eq!(planned("SIDE"), Decimal::ZERO);
+    }
+}

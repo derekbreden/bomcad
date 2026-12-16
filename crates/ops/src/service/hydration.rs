@@ -589,7 +589,7 @@ pub struct ExplodedBomLeaf {
     pub operation_seq: Option<u32>,
 }
 
-fn is_bom_line_in_effectivity_window(line: &BomLineRecord, ref_date: NaiveDate) -> bool {
+pub fn is_bom_line_in_effectivity_window(line: &BomLineRecord, ref_date: NaiveDate) -> bool {
     if line.is_optional || line.is_by_product || line.qty_per <= Decimal::ZERO {
         return false;
     }

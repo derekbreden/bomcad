@@ -349,39 +349,46 @@ pub fn evaluate_sales_atp_on(
         }));
         snap = snap.with_scheduled_receipts(p_receipts);
 
-        let plant_boms: Vec<&BomRecord> = {
-            let exact: Vec<&BomRecord> = boms.iter().filter(|b| &b.plant_id == pid).collect();
-            if exact.is_empty() {
-                boms.iter().collect()
-            } else {
-                exact
-            }
-        };
-        let mut bom_edges: Vec<BomEdge> = Vec::new();
-        let mut parents_with_bom: BTreeSet<PartId> = BTreeSet::new();
-        let mut seen_edges: BTreeSet<(PartId, PartId)> = BTreeSet::new();
-        for bom in plant_boms {
+        let mut bom_edges = Vec::<BomEdge>::new();
+        let mut parents_with_bom = BTreeSet::new();
+        let candidates: BTreeSet<_> = boms
+            .iter()
+            .filter(|b| &b.plant_id == pid)
+            .map(|b| &b.parent_item_id)
+            .collect();
+        for parent in candidates {
+            let rev = items
+                .iter()
+                .find(|item| &item.id == parent)
+                .and_then(|item| item.revision.as_ref());
+            let Some(bom) = bomcad_ops::service::hydration::select_effective_bom(
+                &boms,
+                &company,
+                Some(pid),
+                parent,
+                rev,
+                None,
+                requested_date,
+            ) else {
+                continue;
+            };
             for line in &bom.lines {
-                if bom.parent_item_id == line.component_item_id
-                    || line.qty_per <= Decimal::ZERO
-                    || line.is_by_product
+                if parent == &line.component_item_id
+                    || !bomcad_ops::service::hydration::is_bom_line_in_effectivity_window(
+                        line,
+                        requested_date,
+                    )
                 {
                     continue;
                 }
-                if seen_edges.insert((bom.parent_item_id.clone(), line.component_item_id.clone())) {
-                    parents_with_bom.insert(bom.parent_item_id.clone());
-                    let scrap_frac =
-                        (line.component_scrap_pct.max(Decimal::ZERO) / Decimal::from(100))
-                            .normalize();
-                    bom_edges.push(
-                        BomEdge::new(
-                            bom.parent_item_id.clone(),
-                            line.component_item_id.clone(),
-                            line.qty_per,
-                        )
-                        .with_scrap_rate(scrap_frac),
-                    );
-                }
+                parents_with_bom.insert(parent.clone());
+                bom_edges.push(BomEdge {
+                    parent: parent.clone(),
+                    child: line.component_item_id.clone(),
+                    qty_per: line.usage(bom.base_qty),
+                    fixed_qty: line.fixed_qty,
+                    scrap_rate: bomcad_mrp::scrap_fraction(line.component_scrap_pct),
+                });
             }
         }
 

@@ -916,6 +916,7 @@ pub(crate) fn compile_multiplant_plan(input: &MrpV2Input) -> ErpResult<CompiledM
             to: (de.child.clone(), de.plant.clone()),
             kind: MultiPlantEdgeKind::Bom,
             effective_qty_per: eff,
+            fixed_qty: de.fixed_qty,
         });
     }
 
@@ -931,6 +932,7 @@ pub(crate) fn compile_multiplant_plan(input: &MrpV2Input) -> ErpResult<CompiledM
             to: (pe.child.clone(), pe.plant.clone()),
             kind: MultiPlantEdgeKind::Bom,
             effective_qty_per: eff,
+            fixed_qty: pe.fixed_qty,
         });
     }
 
@@ -1017,6 +1019,7 @@ pub(crate) fn compile_multiplant_plan(input: &MrpV2Input) -> ErpResult<CompiledM
                 to: (e.child.clone(), child_plant),
                 kind: MultiPlantEdgeKind::Bom,
                 effective_qty_per: eff,
+                fixed_qty: e.fixed_qty,
             });
         }
     }
@@ -1049,6 +1052,7 @@ pub(crate) fn compile_multiplant_plan(input: &MrpV2Input) -> ErpResult<CompiledM
                     to: source_node,
                     kind: MultiPlantEdgeKind::StockTransfer,
                     effective_qty_per: Decimal::ONE,
+                    fixed_qty: false,
                 });
             }
         }
@@ -1066,6 +1070,7 @@ pub(crate) fn compile_multiplant_plan(input: &MrpV2Input) -> ErpResult<CompiledM
                 to: followup_node,
                 kind: MultiPlantEdgeKind::Discontinuation,
                 effective_qty_per: Decimal::ONE,
+                fixed_qty: false,
             });
         }
     }
@@ -1574,14 +1579,32 @@ fn plan_single_segment(
             })?;
         }
         let children = &plan.bom.bom_children[node_idx as usize];
+        let dated = plan
+            .date_effective_bom_by_parent
+            .get(&(part.part_id.clone(), part.plant.clone()));
+        let mut fixed_orders = BTreeSet::new();
         for dem in &demands {
             let covered = avail.min(dem.qty);
             avail -= covered;
             let uncovered = dem.qty - covered;
             if uncovered > Decimal::ZERO {
-                for &(child_idx, eff_qty_per) in children {
+                for (index, &(child_idx, eff_qty_per, fixed_qty)) in children.iter().enumerate() {
+                    if dated
+                        .and_then(|lines| lines.get(index))
+                        .is_some_and(|line| !line.is_active_on(dem.date))
+                    {
+                        continue;
+                    }
+                    let order = dem
+                        .parent_planned_order_id
+                        .as_deref()
+                        .unwrap_or(&dem.reference_id);
+                    if fixed_qty && !fixed_orders.insert((order, index)) {
+                        continue;
+                    }
                     let (child_part, child_plant) = &plan.bom.idx_to_node[child_idx as usize];
-                    let child_qty = uncovered.checked_mul(eff_qty_per).ok_or_else(|| {
+                    let count = if fixed_qty { Decimal::ONE } else { uncovered };
+                    let child_qty = count.checked_mul(eff_qty_per).ok_or_else(|| {
                         ErpError::Validation(format!(
                             "numeric overflow blowing through phantom {} -> {}",
                             part.part_id, child_part
@@ -2782,7 +2805,7 @@ fn plan_single_segment(
                     outcome,
                 )?;
             } else {
-                for &(child_idx, eff_qty_per) in children {
+                for &(child_idx, eff_qty_per, fixed_qty) in children {
                     let (child_part_id, child_plant_id) = &plan.bom.idx_to_node[child_idx as usize];
                     let child_seg =
                         resolve_child_segment(plan, child_part_id, child_plant_id, &key.segment);
@@ -2835,7 +2858,8 @@ fn plan_single_segment(
                         continue;
                     }
 
-                    let total_comp_for_plo = plo.qty.checked_mul(eff_qty_per).ok_or_else(|| {
+                    let count = if fixed_qty { Decimal::ONE } else { plo.qty };
+                    let total_comp_for_plo = count.checked_mul(eff_qty_per).ok_or_else(|| {
                         ErpError::Validation(format!(
                             "numeric overflow exploding BOM demand {} -> {}",
                             part.part_id, child_part_id
@@ -2859,14 +2883,29 @@ fn plan_single_segment(
                         subcon_components.push((child_part_id.clone(), net_comp_for_plo));
                     }
 
-                    for link in &pegged_list {
-                        let raw_child_qty =
-                            link.pegged_qty.checked_mul(eff_qty_per).ok_or_else(|| {
-                                ErpError::Validation(format!(
-                                    "numeric overflow exploding BOM demand {} -> {}",
-                                    part.part_id, child_part_id
-                                ))
-                            })?;
+                    let fixed_shares = if fixed_qty {
+                        let mut weights: Vec<_> =
+                            pegged_list.iter().map(|link| link.pegged_qty).collect();
+                        if unpegged_surplus > Decimal::ZERO {
+                            weights.push(unpegged_surplus);
+                        }
+                        split_qty_by_weights(total_comp_for_plo, &weights)?
+                    } else {
+                        Vec::new()
+                    };
+                    let requirement = |index: usize, units: Decimal| {
+                        if fixed_qty {
+                            return Ok(fixed_shares[index]);
+                        }
+                        units.checked_mul(eff_qty_per).ok_or_else(|| {
+                            ErpError::Validation(format!(
+                                "numeric overflow exploding BOM demand {} -> {}",
+                                part.part_id, child_part_id
+                            ))
+                        })
+                    };
+                    for (index, link) in pegged_list.iter().enumerate() {
+                        let raw_child_qty = requirement(index, link.pegged_qty)?;
                         let cover = o_stock_credit.min(raw_child_qty);
                         o_stock_credit -= cover;
                         let child_qty = raw_child_qty - cover;
@@ -2894,13 +2933,7 @@ fn plan_single_segment(
                     }
 
                     if unpegged_surplus > Decimal::ZERO {
-                        let raw_child_qty =
-                            unpegged_surplus.checked_mul(eff_qty_per).ok_or_else(|| {
-                                ErpError::Validation(format!(
-                                    "numeric overflow exploding surplus BOM demand {} -> {}",
-                                    part.part_id, child_part_id
-                                ))
-                            })?;
+                        let raw_child_qty = requirement(pegged_list.len(), unpegged_surplus)?;
                         let cover = o_stock_credit.min(raw_child_qty);
                         o_stock_credit -= cover;
                         let child_qty = raw_child_qty - cover;
@@ -3573,7 +3606,8 @@ fn explode_live_date_effective_for_order(
 
     for e in regular {
         let eff_per = e.checked_effective_qty_per()?;
-        let total = plo.qty.checked_mul(eff_per).ok_or_else(|| {
+        let count = if e.fixed_qty { Decimal::ONE } else { plo.qty };
+        let total = count.checked_mul(eff_per).ok_or_else(|| {
             ErpError::Validation(format!(
                 "numeric overflow exploding date-effective BOM edge {} -> {}",
                 e.parent, e.child

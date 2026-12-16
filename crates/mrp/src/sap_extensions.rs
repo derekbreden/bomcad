@@ -199,6 +199,8 @@ pub struct DateEffectiveBomEdge {
     pub item_no: Option<String>,
     #[serde(with = "rust_decimal::serde::str")]
     pub qty_per: Decimal,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fixed_qty: bool,
     #[serde(default, with = "rust_decimal::serde::str")]
     pub scrap_rate: Decimal,
     /// Valid-from date (`STPO.DATUV`). Inclusive.
@@ -244,6 +246,7 @@ impl DateEffectiveBomEdge {
             child: child.into(),
             item_no: None,
             qty_per,
+            fixed_qty: false,
             scrap_rate: Decimal::ZERO,
             valid_from: None,
             valid_to: None,
@@ -310,6 +313,23 @@ impl DateEffectiveBomEdge {
     }
 
     pub fn checked_effective_qty_per(&self) -> ErpResult<Decimal> {
+        if self.fixed_qty && (self.qty_per <= Decimal::ZERO || !self.scrap_rate.is_zero()) {
+            return Err(ErpError::Validation(format!(
+                "{} requires a positive batch total with waste included.",
+                self.child
+            )));
+        }
+        if self.fixed_qty
+            && self
+                .alt_item_group
+                .as_deref()
+                .is_some_and(|g| !g.trim().is_empty())
+        {
+            return Err(ErpError::Validation(format!(
+                "{} needs a required component for a fixed batch quantity.",
+                self.child
+            )));
+        }
         if self.qty_per.is_zero() {
             return Err(ErpError::Validation(format!(
                 "BOM edge {} -> {} must have non-zero qty_per, got {}",
@@ -346,6 +366,7 @@ impl DateEffectiveBomEdge {
             parent: self.parent.clone(),
             child: self.child.clone(),
             qty_per: self.qty_per,
+            fixed_qty: self.fixed_qty,
             scrap_rate: self.scrap_rate,
         }
     }
@@ -564,6 +585,7 @@ pub fn explode_date_effective_bom_with_alpgr(
             true,
             &mut Vec::new(),
             &mut path,
+            &mut BTreeSet::new(),
             &mut requirements,
             &mut alt_item_allocations,
             &mut blown_through_phantoms,
@@ -629,6 +651,7 @@ pub fn explode_date_effective_bom_for_parent(
         recurse_non_phantoms,
         &mut Vec::new(),
         &mut path,
+        &mut BTreeSet::new(),
         &mut requirements,
         &mut alt_item_allocations,
         &mut blown_through_phantoms,
@@ -663,6 +686,7 @@ fn explode_recursive(
     recurse_non_phantoms: bool,
     via_phantoms: &mut Vec<PartId>,
     path: &mut BTreeSet<(PartId, PlantId)>,
+    fixed_lines: &mut BTreeSet<usize>,
     requirements: &mut Vec<ExplodedComponentRequirement>,
     alt_item_allocations: &mut Vec<AltItemGroupAllocation>,
     blown_through_phantoms: &mut BTreeSet<PartId>,
@@ -670,7 +694,11 @@ fn explode_recursive(
     let outgoing: Vec<&DateEffectiveBomEdge> = active_edges
         .iter()
         .copied()
-        .filter(|e| &e.parent == parent && &e.plant == plant)
+        .enumerate()
+        .filter(|(index, e)| {
+            &e.parent == parent && &e.plant == plant && (!e.fixed_qty || fixed_lines.insert(*index))
+        })
+        .map(|(_, e)| e)
         .collect();
 
     if outgoing.is_empty() {
@@ -696,7 +724,8 @@ fn explode_recursive(
     // 1. Standard non-ALPGR edges (including phantom blow-through).
     for e in regular_edges {
         let eff_per = e.checked_effective_qty_per()?;
-        let child_qty = parent_qty.checked_mul(eff_per).ok_or_else(|| {
+        let count = if e.fixed_qty { Decimal::ONE } else { parent_qty };
+        let child_qty = count.checked_mul(eff_per).ok_or_else(|| {
             ErpError::Validation(format!(
                 "numeric overflow exploding BOM edge {} -> {}",
                 e.parent, e.child
@@ -725,6 +754,7 @@ fn explode_recursive(
                 recurse_non_phantoms,
                 via_phantoms,
                 path,
+                fixed_lines,
                 requirements,
                 alt_item_allocations,
                 blown_through_phantoms,
@@ -757,6 +787,7 @@ fn explode_recursive(
                     true,
                     &mut empty_phantoms,
                     path,
+                    fixed_lines,
                     requirements,
                     alt_item_allocations,
                     blown_through_phantoms,
@@ -849,6 +880,7 @@ fn explode_recursive(
                     recurse_non_phantoms,
                     via_phantoms,
                     path,
+                    fixed_lines,
                     requirements,
                     alt_item_allocations,
                     blown_through_phantoms,
@@ -881,6 +913,7 @@ fn explode_recursive(
                         true,
                         &mut empty_phantoms,
                         path,
+                        fixed_lines,
                         requirements,
                         alt_item_allocations,
                         blown_through_phantoms,

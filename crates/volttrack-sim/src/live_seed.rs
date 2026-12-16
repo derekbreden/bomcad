@@ -521,12 +521,13 @@ pub fn hydrate_volttrack_mrp(
             if line.qty_per <= Decimal::ZERO {
                 continue;
             }
-            let effective_qty = (line.qty_per / base_qty).normalize();
+            let effective_qty = line.usage(base_qty).normalize();
             let scrap_rate = bomcad_mrp::scrap_fraction(line.component_scrap_pct);
             planning.plant_bom_edges.push(PlantBomEdge {
                 plant: bom.plant_id.clone(),
                 parent: bom.parent_item_id.clone(),
                 child: line.component_item_id.clone(),
+                fixed_qty: line.fixed_qty,
                 qty_per: effective_qty,
                 scrap_rate,
             });
