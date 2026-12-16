@@ -252,7 +252,7 @@ WORKFLOWS = {
         ),
     ),
     "farm-bookkeeping": Workflow(
-        "books", "Free farm bookkeeping for Mac with Schedule F", "From the farm checkbook to Schedule F",
+        "books", "Free farm bookkeeping with Schedule F", "From the farm checkbook to Schedule F",
         "Free on your Mac or Windows PC, with no subscription. Try a check for farm and household purchases and see what reaches Schedule F.",
         "pcmars quickbooks farm accounting tax return diesel feed fuel interest agriculture loans crop livestock schedule f accountant cpa",
         (

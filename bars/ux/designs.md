@@ -58,6 +58,16 @@ reopened the $1,305 revision. He had to check which copy was newer when the brow
 added a number to its filename. A separate browser check reopened both versions after
 the prototype gave each one a revision number in its filename and save message.
 
+A reader starting by name searched “simple electrician estimate and invoice template
+Mac free.” He wanted the same parts and hours to carry from the quote to the bill. The
+working-file offer stayed out of those results. He chose Invoice Simple and the replay
+ended at the click. A disposable desktop check mapped two Sales quote lines to catalog
+items and carried them through an order and delivery to the invoice. The customer,
+descriptions, quantities and rates carried over. The tax amount had to be entered at
+billing. In a matched search, a reader saw an ad describing that path and chose Invoice
+Simple again after reading about the additional steps. A Books estimate can carry its
+estimated tax to the invoice directly, and its new-estimate form takes one scope line.
+
 ## Ruth needs to distinguish two checks for the same amount
 
 Ruth was checking a bank CSV against a client's Excel register. She chose
@@ -154,6 +164,13 @@ bookkeeping software Mac Schedule F,” chose the sponsored split-check offer an
 his own sample check. He saw the full $150 leave Farm Checking and traced $125 from
 Schedule F line 16 to the same check. He would show the example to a neighbor. Personal
 records on a Mac and live ad placements remain untested.
+
+A reader on a phone-sized browser chose the sponsored split-check result. The farm
+guide's Mac breadcrumb sent him to Download to check for Windows. After he confirmed
+Windows support he returned to the sample and traced his feed expense. In a replay
+with the same circumstances and results, the platform-neutral breadcrumb let Jerry go
+straight to the sample. He traced $120 of feed back to his check, then looked up the
+Windows download for his own records at home. He stopped at the installer offer.
 
 ## Which earlier fix applies to Shari’s blocked order?
 
@@ -328,6 +345,13 @@ page, planned to stay in Square, and would still check the drawer for callers.
 The proposed result was inserted for the study. The reader reached an answer about an
 existing tool. Square was never opened past the search result, so the study observed no
 change to its settings.
+
+A new reader using a phone-sized browser searched for Square’s low-stock alerts for
+bike-shop tube sizes. The captured results led with Square’s instructions. Her job was
+to set a warning in her current register, so the replay kept those results as shown.
+The separate [inventory guide](../../docs/parts-inventory/index.html) opens a stock
+sample. Its desktop download page offers the browser trial on a first visit and offers
+a return to the sample company when opened from the sample itself.
 
 ## A written price for a customer tomorrow
 

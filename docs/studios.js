@@ -55,7 +55,11 @@ if (heading && task?.studio === chosen) {
   const back = document.querySelector(".back-to-sample");
   const query = new URLSearchParams({ studio: chosen, start: choice });
   back.href = "try/?" + query + "#" + task.route;
-  back.textContent = "Return to " + task.company + " →";
+  const from = document.referrer ? new URL(document.referrer) : null;
+  const sample = new URL(back.href);
+  if (from?.origin === sample.origin && from.pathname === sample.pathname) {
+    back.textContent = "Return to " + task.company + " →";
+  }
   back.hidden = false;
   const invite = document.getElementById("invitation");
   const url = new URL(invite.href);

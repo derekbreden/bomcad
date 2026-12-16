@@ -14,8 +14,10 @@ try {
     if (res.status() >= 400 && res.url().startsWith(base.href)) errors.push(res.status() + " " + res.url());
   });
   await page.goto(base.href);
-  const studios = await page.locator(".entrances a[data-key]").evaluateAll(nodes => nodes.map(a => a.dataset.key));
-  assert.deepEqual(studios, ["bom", "cad", "books", "tickets", "sales"]);
+  const homeStudios = await page.locator(".first-jobs a[data-trial]").evaluateAll(links =>
+    links.map(link => new URL(link.href).searchParams.get("studio")));
+  const studios = [...new Set(homeStudios)].sort();
+  assert.deepEqual(studios, ["bom", "books", "cad", "sales", "tickets"]);
   for (const studio of studios) {
     await page.goto(new URL(studio + "/", base).href);
     for (const tab of await page.getByRole("tab").all()) {
@@ -24,12 +26,19 @@ try {
       const visible = await panel.getAttribute("data-trial");
       const expected = new URL(visible, page.url());
       const action = page.locator(".studio-try .button");
-      assert.equal(new URL(await action.getAttribute("href"), page.url()).href, expected.href);
+      const actionTarget = await panel.getAttribute("data-action-href") || visible;
+      assert.equal(new URL(await action.getAttribute("href"), page.url()).href, new URL(actionTarget, page.url()).href);
       assert.equal(new URL(await page.locator(".install .button").getAttribute("href"), page.url()).href, expected.href);
       assert((await action.innerText()).startsWith(await panel.getAttribute("data-action")));
       await panel.locator("img").first().evaluate(img => img.decode());
     }
     console.log(studio, "examples and trial buttons agree");
+    await page.goto(new URL("?studio=" + studio + "#get", base).href);
+    const browserChoice = page.locator(".back-to-sample");
+    await browserChoice.waitFor();
+    assert.equal(await browserChoice.innerText(), "Try in the browser →", studio);
+    assert.equal(new URL(await browserChoice.getAttribute("href"), page.url()).hash,
+      "#" + tasks.find(task => task.id === studio).route);
   }
 
   const company = page.locator(".sample-company");
@@ -55,19 +64,64 @@ try {
       const next = page.getByRole("link", { name: "Use my own parts" });
       assert.equal(await next.getAttribute("href"), await own.getAttribute("href"));
       const [options] = await Promise.all([page.waitForEvent("popup"), next.click()]);
-      await options.locator(".back-to-sample").waitFor();
+      const popupTrial = options.locator(".back-to-sample");
+      await popupTrial.waitFor();
       assert.equal(new URL(options.url()).search, "?" + query);
+      assert.equal(await options.evaluate(() => document.referrer), "");
+      assert.equal(await popupTrial.innerText(), "Try in the browser →");
       await options.close();
-      await page.goto(new URL(await next.getAttribute("href"), page.url()).href);
-    } else await own.click();
+    }
+    const close = page.getByRole("dialog").getByRole("button", { name: "Close", exact: true }).first();
+    if (await close.isVisible()) await close.click();
+    await own.click();
     const back = page.locator(".back-to-sample");
     await back.waitFor();
-    assert((await back.innerText()).includes(name), task.id);
+    assert.equal(await back.innerText(), "Return to " + name + " →", task.id);
     assert.equal(new URL(await back.getAttribute("href"), page.url()).hash, "#" + task.route);
     const subject = new URL(await page.locator("#invitation").getAttribute("href")).searchParams.get("subject");
     assert.equal(subject, "Hosted Bomcad · " + (studio === task.id ? task.studio : task.label));
     console.log(task.label, name, "→", subject);
   }
+
+  await page.setViewportSize({ width: 375, height: 812 });
+  const inventoryDownload = new URL("?studio=bom&start=inventory#get", base);
+  const inventoryTrial = new URL("try/?studio=bom&start=inventory#operations/inventory", base);
+  const sampleChoice = page.locator(".back-to-sample");
+  const checkInventoryChoice = async label => {
+    await sampleChoice.waitFor();
+    assert.equal(await sampleChoice.innerText(), label);
+    assert.equal(new URL(await sampleChoice.getAttribute("href"), page.url()).href, inventoryTrial.href);
+    assert(await sampleChoice.evaluate(link => {
+      const {left, right} = link.getBoundingClientRect();
+      return left >= 0 && right <= innerWidth;
+    }));
+  };
+  await page.goto(inventoryDownload.href);
+  assert.equal(await page.evaluate(() => document.referrer), "");
+  await checkInventoryChoice("Try in the browser →");
+  await page.goto(new URL("parts-inventory/", base).href);
+  await page.locator("header.site .install").getByRole("link", { name: "Download", exact: true }).click();
+  await checkInventoryChoice("Try in the browser →");
+  const phoneGet = page.getByRole("link", { name: "Get Bomcad", exact: true });
+  await sampleChoice.click();
+  await phoneGet.click();
+  await checkInventoryChoice("Return to Midwest Hydraulic Controls →");
+  console.log("Inventory download at 375 px → browser trial from a direct link and guide, return from the sample");
+
+  await sampleChoice.click();
+  await page.getByRole("button", { name: "Toggle navigation sidebar", exact: true }).click();
+  await page.getByTestId("sidebar-ops.planning").click();
+  await page.waitForURL(url => url.hash === "#operations/planning");
+  assert.equal(new URL(await phoneGet.getAttribute("href"), page.url()).search, "?studio=bom&start=planning");
+  await phoneGet.click();
+  await sampleChoice.waitFor();
+  assert.equal(await sampleChoice.innerText(), "Return to Midwest Hydraulic Controls →");
+  assert.equal(new URL(await sampleChoice.getAttribute("href"), page.url()).hash, "#operations/planning");
+  const planningReferrer = new URL(await page.evaluate(() => document.referrer));
+  assert.equal(planningReferrer.pathname, new URL("try/", base).pathname);
+  assert.notEqual(planningReferrer.searchParams.get("start"), "planning");
+  console.log("Inventory → Planning at 375 px → return to the active sample task");
+
   await page.setViewportSize({ width: 320, height: 800 });
   await page.goto(new URL("service-invoices/", base).href);
   await page.locator("main a.button[href*='try/']").first().click();
