@@ -3,9 +3,9 @@ import { ChevronLeft, ChevronRight, Route } from "lucide-react";
 import { DrawerModal } from "../../components/DrawerModal";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { countOf, formatShortDate, todayIsoDate } from "../../lib/format";
-import { dayAfter } from "./visitDates";
+import { dayAfter, visitTime } from "./visitDates";
 import { CrewRoute, useCrewRoutes } from "./CrewRoute";
-import { jobStatus, sampleWork, visitTime, type Job, type VisitAssignment, type useWork } from "./work";
+import { jobStatus, sampleWork, type Job, type VisitAssignment, type useWork } from "./work";
 
 const weekday = new Intl.DateTimeFormat("en", { weekday: "short", timeZone: "UTC" });
 const weekOf = (date: string) => dayAfter(date, -((new Date(date + "T00:00:00Z").getUTCDay() + 6) % 7));
@@ -45,7 +45,8 @@ export function EditVisit({ work, job, onClose }: { work: Work; job: Job; onClos
       <button className="btn btn-ghost" disabled={busy} onClick={onClose}>Cancel</button>
       <button className="btn btn-primary" disabled={busy} type="submit" form={form}>{busy ? "Saving…" : "Save visit"}</button>
     </>}>
-    <form className="work-form" id={form} onSubmit={e => { e.preventDefault(); void save(new FormData(e.currentTarget)); }}>
+    <form className="work-form" id={form} onChange={() => setError("")}
+      onSubmit={e => { e.preventDefault(); void save(new FormData(e.currentTarget)); }}>
       <label className="field">Visit date<input className="input" type="date" name="date" defaultValue={visit.visit_date} required /></label>
       <label className="field">Start time (optional)<input className="input" type="time" name="time" defaultValue={visit.appointment?.start_time?.slice(0,5)} /></label>
       <label className="field">Assigned to<input className="input" name="crew" defaultValue={visit.crew_id} list={form+"-crews"} placeholder="Unassigned" /></label>
@@ -77,9 +78,12 @@ export function VisitCalendar({ work, openJob, day, crew, onChange }: {
   const scheduled = onDay.filter(({visit}) => visit.status === "scheduled" && !visit.billed_invoice_id);
   const schedule = useCrewRoutes(work, crew, onDay);
   const assigned = schedule.routes.size > 0;
+  const choose = (ids: string[]) => {
+    setSelected(ids); setError(""); setNotice("");
+  };
   const pick = (date: string, nextCrew = crew) => {
     if (!date || busy) return;
-    setSelected([]); onChange({ day: date, crew: nextCrew }); setTarget(dayAfter(date, 1)); setError(""); setNotice("");
+    choose([]); onChange({ day: date, crew: nextCrew }); setTarget(dayAfter(date, 1));
   };
   const move = async () => {
     if (!selected.length || !target || day === target || busy) return;
@@ -135,7 +139,7 @@ export function VisitCalendar({ work, openJob, day, crew, onChange }: {
       <div className="work-row">
         <h3>{formatShortDate(day, true)} · {countOf(onDay.length, "visit")}</h3>
         {work.canSchedule && scheduled.length > 0 && <button className="btn-link" disabled={busy} onClick={() =>
-          setSelected(selected.length === scheduled.length ? [] : scheduled.map(({visit}) => visit.visit_id))}>
+          choose(selected.length === scheduled.length ? [] : scheduled.map(({visit}) => visit.visit_id))}>
           {selected.length === scheduled.length ? "Clear selection" : "Select scheduled visits"}
         </button>}
       </div>
@@ -148,9 +152,9 @@ export function VisitCalendar({ work, openJob, day, crew, onChange }: {
         const location = crew && schedule.locations.get(visit.visit_id);
         return <div className="visit-shift" key={visit.visit_id}>
           {work.canSchedule && visit.status === "scheduled" && <input type="checkbox" disabled={busy} aria-label={`Move ${job.customer}`}
-            checked={selected.includes(visit.visit_id)} onChange={e => setSelected(e.target.checked ? [...selected, visit.visit_id] : selected.filter(id => id !== visit.visit_id))} />}
+            checked={selected.includes(visit.visit_id)} onChange={e => choose(e.target.checked ? [...selected, visit.visit_id] : selected.filter(id => id !== visit.visit_id))} />}
           <button className="work-row work-entry" disabled={busy} onClick={() => openJob(job)}>
-            <span><strong>{job.name}</strong><small>{job.customer}{!crew && " · " + (visit.crew_id || "Unassigned")}</small>
+            <span><strong>{job.name}</strong><small>{job.customer}{!crew && " · " + (visit.crew_id || "Unassigned")}{selected.includes(visit.visit_id) && " · Job " + visit.visit_id}</small>
               {location && <small>{location}</small>}</span>
             <span><strong>{visitTime(visit) || "Time open"}</strong><small>{jobStatus(job)}</small></span>
             <ChevronRight size={14} />
@@ -158,7 +162,7 @@ export function VisitCalendar({ work, openJob, day, crew, onChange }: {
         </div>;
       })}
       {selected.length > 0 && <div className="work-note work-row">
-        <label className="visit-controls">Move to <input className="input" type="date" value={target} disabled={busy} onChange={e => setTarget(e.target.value)} /></label>
+        <label className="visit-controls">Move to <input className="input" type="date" value={target} disabled={busy} onChange={e => { setTarget(e.target.value); setError(""); }} /></label>
         <button className="btn btn-primary" disabled={busy || !target || target === day} onClick={() => void move()}>
           {busy ? "Moving…" : `Move ${countOf(selected.length, "visit")}`}
         </button>

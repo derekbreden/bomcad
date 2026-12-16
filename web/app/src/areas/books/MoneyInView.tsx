@@ -19,6 +19,7 @@ import {
   Users,
 } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
+import { useOpenRecord } from "../../components/RecordLink";
 import { OpenEscalationsChip } from "../../components/OpenEscalationsChip";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { bomcadApi } from "../../api/client";
@@ -80,7 +81,7 @@ interface RichInvoiceRow extends Omit<DemoInvoice, "status"> {
   counterSale?: CounterSale;
   paid?: string;
   credited?: string;
-  lines?: { part_id: string; description: string; quantity: string; unit_price: string }[];
+  lines?: { part_id: string; description: string; quantity: string; unit_price: string; is_service?: boolean }[];
   activity?: { date: string; kind: keyof typeof activityLabels; reference: string; amount: string }[];
   payments?: { date: string; amount: string }[];
   customerId?: string;
@@ -183,6 +184,7 @@ function formatInvoiceSource(inv: Record<string, unknown>, invoiceId: string): s
   if (inv.visit_id) return "Job " + inv.visit_id;
   if (inv.estimate_id) return "Estimate";
   if (inv.shipment_id) return "Shipment";
+  if (Array.isArray(inv.lines) && inv.lines.length && inv.lines.every(line => line.is_service)) return "Service";
   if (invoiceId.toUpperCase().startsWith("BATCH-") || inv.batch_id) return "Batch";
   const revAcct = String(inv.revenue_account ?? "").trim();
   if (revAcct === "4050" || revAcct === "4010") return "Service";
@@ -279,9 +281,11 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
     inspectorOpen,
     inspected,
     inspect,
+    clearInspected,
     pushToast,
     reportApiError,
   } = useAppState();
+  const openRecord = useOpenRecord();
   const caps = useCapabilities();
   const canPostAr = caps.can_post_invoice || caps.can_post_journal;
   const canPostCashReceipt =
@@ -308,6 +312,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
   const [postedInvoiceId, setPostedInvoiceId] = useState("");
   const [asOf, setAsOf] = useState(todayIsoDate);
   const includePosting = (date: string) => setAsOf(current => current < date ? date : current);
+  const showPosting = (date: string, id: string) => { includePosting(date); setPostedInvoiceId(id); };
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
   useNavHintListener(() => {
@@ -404,7 +409,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
   }, [masterCompaniesQuery.data, activeTenantObj]);
 
   const service = moneyInTabs.includes("visits");
-  const jobs = useJobs(service && (subtab === "batch" || subtab === "visits"));
+  const jobs = useJobs(subtab === "invoices" || (service && (subtab === "batch" || subtab === "visits")));
   const routesQuery = useQuery({
     queryKey: ["books-routes", activeTenant],
     queryFn: () => bomcadApi.booksOp<LiveServiceRouteRaw[]>(activeTenant, "books.service.routes.list", {}),
@@ -460,12 +465,37 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
   const receipt = returnId && invoices.find(i => i.id === returnId);
   const source = useCreditFor ? invoices.find(i => i.id === useCreditFor) : undefined;
   const account = source && accounts.get(source.id);
+  const handleDownloadInvoicePdf = useCallback(async (inv: RichInvoiceRow, gift = false) => {
+    if (!isLiveServerConnected) {
+      pushToast({
+        tone: "info",
+        title: `Invoice PDF prepared for ${inv.id}`,
+        detail: "Connect to your workspace to download the invoice PDF.",
+      });
+      return;
+    }
+    try {
+      const kind = gift ? "gift-receipt" : inv.counterSale ? "receipt" : inv.status === "Exchanged"
+        ? "exchange" : parseDecimal(inv.total) < 0 ? "credit-memo" : "invoice";
+      await downloadInvoicePdf(activeTenant, inv.id, asOf, kind, inv.counterSale?.company);
+      pushToast({ tone: "ok", title: `Downloaded PDF for ${inv.id}` });
+    } catch (err) {
+      reportApiError(`Download PDF for ${inv.id}`, err);
+    }
+  }, [activeTenant, asOf, isLiveServerConnected, pushToast, reportApiError]);
+
   const selectInvoice = useCallback((inv: RichInvoiceRow) => {
     setSelectedId(inv.id);
     if (sampleWork) {
       setDraftVisitId(inv.id);
       return;
     }
+    if (jobs.isLoading && inv.lines?.some(line => line.is_service)) {
+      setPostedInvoiceId(inv.id);
+      return;
+    }
+    const visits = jobs.data?.filter(({ visit }) =>
+      visit.billed_invoice_id === inv.id && visit.customer_id === inv.customerId) ?? [];
     const memo = parseDecimal(inv.total) < 0;
     const exchange = inv.status === "Exchanged";
     const activity = inv.activity?.filter(entry => !inv.counterSale || entry.kind !== "payment");
@@ -484,6 +514,10 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
       sections: [
         {
           title: kind + " " + inv.id,
+          action: liveAuthenticated ? {
+            label: inv.counterSale ? "Receipt PDF" : "Download PDF",
+            onClick: () => void handleDownloadInvoicePdf(inv),
+          } : undefined,
           items: [
             { label: "Issued", value: formatShortDate(inv.issueDate, true) },
             { label: exchange ? "Customer charge" : memo ? "Credit issued" : inv.counterSale ? "Receipt total" : "Invoice total", value: amount(inv.total), mono: true },
@@ -509,6 +543,17 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
             value: r.quantity + (inv.counterSale?.unit === "ea" ? "" : " " + inv.counterSale?.unit),
           })),
         }] : []),
+        ...visits.map(({ visit, name, location }) => ({
+          title: "Visit · " + formatShortDate(visit.visit_date, true) + " · Job " + visit.visit_id,
+          items: [
+            { label: "Service", value: name },
+            ...(location ? [{ label: "Service address", value: location }] : []),
+          ],
+          action: {
+            label: "Open job " + visit.visit_id,
+            onClick: () => { clearInspected(); openRecord("service_visit", visit.visit_id); },
+          },
+        })),
         ...(activity?.length ? [{
           title: "Account activity",
           items: activity.map(entry => ({
@@ -519,20 +564,20 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
         ...(inv.lines?.length ? [{
           title: memo || exchange ? "Details" : inv.counterSale ? "Items" : "Invoice items",
           items: inv.lines.map(line => ({
-            label: [line.part_id, line.description].filter(Boolean).join(" · "),
+            label: [!line.is_service && line.part_id, line.description].filter(Boolean).join(" · "),
             value: line.quantity + " × " + amount(line.unit_price),
           })),
         }] : []),
       ],
     });
-  }, [activeTenant, inspect]);
+  }, [activeTenant, clearInspected, inspect, jobs.data, jobs.isLoading, liveAuthenticated, openRecord, handleDownloadInvoicePdf]);
   useEffect(() => {
-    if (!postedInvoiceId || invoicesQuery.isLoading || (!liveAuthenticated && !inBrowserSample)) return;
+    if (!postedInvoiceId || invoicesQuery.isLoading || jobs.isLoading || (!liveAuthenticated && !inBrowserSample)) return;
     const posted = invoices.find((inv) => inv.id === postedInvoiceId);
     if (posted) selectInvoice(posted);
     else pushToast({ tone: "warn", title: "Couldn’t open invoice " + postedInvoiceId });
     setPostedInvoiceId("");
-  }, [postedInvoiceId, invoicesQuery.isLoading, liveAuthenticated, invoices, selectInvoice, pushToast]);
+  }, [postedInvoiceId, invoicesQuery.isLoading, jobs.isLoading, liveAuthenticated, invoices, selectInvoice, pushToast]);
 
   const openInvoice = subtab === "invoices" && inspectorOpen && inspected?.id === selectedId;
   usePageAddress(activeTenant, !liveAuthenticated || postedInvoiceId ? undefined
@@ -650,25 +695,6 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
       reportApiError(`Convert estimate ${est.estimate_id} to Sales Order`, err);
     } finally {
       setConvertingEstId(null);
-    }
-  };
-
-  const handleDownloadInvoicePdf = async (inv: RichInvoiceRow, gift = false) => {
-    if (!isLiveServerConnected) {
-      pushToast({
-        tone: "info",
-        title: `Invoice PDF prepared for ${inv.id}`,
-        detail: "Connect to your workspace to download the invoice PDF.",
-      });
-      return;
-    }
-    try {
-      const kind = gift ? "gift-receipt" : inv.counterSale ? "receipt" : inv.status === "Exchanged"
-        ? "exchange" : parseDecimal(inv.total) < 0 ? "credit-memo" : "invoice";
-      await downloadInvoicePdf(activeTenant, inv.id, asOf, kind, inv.counterSale?.company);
-      pushToast({ tone: "ok", title: `Downloaded PDF for ${inv.id}` });
-    } catch (err) {
-      reportApiError(`Download PDF for ${inv.id}`, err);
     }
   };
 
@@ -846,7 +872,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
         },
       },
     ],
-    [activeTenant, isLiveServerConnected, isAgFarm, canPostCashReceipt, canIssueCreditNote, asOf, accounts],
+    [handleDownloadInvoicePdf, isAgFarm, canPostCashReceipt, canIssueCreditNote, accounts],
   );
 
   return (
@@ -906,7 +932,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
 
       {subtab === "invoices" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-          <ServiceDrafts selected={draftVisitId} onSelect={setDraftVisitId} onPosted={includePosting}
+          <ServiceDrafts selected={draftVisitId} onSelect={setDraftVisitId} onPosted={showPosting}
             issued={inBrowserSample ? invoices.find(inv => inv.id === draftVisitId) : undefined} />
           {(!inBrowserSample || invoices.length > 0) && <div className="card">
             <div className="card-header">
@@ -1086,10 +1112,10 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
       />
 
       {receipt && <ReturnSale receipt={receipt} onClose={() => setReturnId(undefined)}
-        onPosted={(date, id) => { includePosting(date); setPostedInvoiceId(id); }} />}
+        onPosted={showPosting} />}
 
       {source && account && <ApplyCredit account={account} source={source} currency={resolvedCompanyMeta.currency}
-        onPosted={(date, id) => { includePosting(date); setPostedInvoiceId(id); }}
+        onPosted={showPosting}
         onClose={() => setUseCreditFor(undefined)} />}
 
       <RecordPaymentModal
@@ -1128,7 +1154,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
           setCreditInvoice(null);
         }}
         defaultInvoice={creditInvoice}
-        onPosted={(date, id) => { includePosting(date); setPostedInvoiceId(id); }}
+        onPosted={showPosting}
       />
     </>
   );

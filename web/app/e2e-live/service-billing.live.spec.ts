@@ -41,7 +41,7 @@ test("Friday billing and the crew use the same booked stop as the job draft", as
     await page.locator("#visit-notes").fill("Rosa let us in at 6. Crew 1 left at 6:40, interior and exterior done.");
     await page.locator("#visit-mins").fill("40");
     await page.getByLabel("Mileage").fill("3.5");
-    await expect(page.getByLabel("Save photo as proof of service")).toBeChecked();
+    await expect(page.getByLabel("Save attachment as")).toHaveValue("visit_proof");
     await page.screenshot({ path: info.outputPath("crew.png") });
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(page.locator("#visit-notes")).toBeVisible();

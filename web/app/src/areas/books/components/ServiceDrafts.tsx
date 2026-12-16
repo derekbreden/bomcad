@@ -9,6 +9,7 @@ import { inBrowserSample } from "../../../lib/browserSample";
 import { formatMoney, formatShortDate, parseDecimal, todayIsoDate } from "../../../lib/format";
 import { useAppState, useCapabilities } from "../../../state/AppStateContext";
 import { visitTerms } from "../../issues/visitDates";
+import { VisitProof } from "../../issues/VisitProof";
 import { sampleWork, useJobs, visitWhen, type Job } from "../../issues/work";
 import "../../issues/work.css";
 
@@ -27,9 +28,9 @@ interface PostedInvoice {
 }
 
 function ServiceInvoice({ job, issued, onClose, onPosted }: {
-  job: Job; issued?: PostedInvoice; onClose: () => void; onPosted: (date: string) => void;
+  job: Job; issued?: PostedInvoice; onClose: () => void; onPosted: (date: string, id: string) => void;
 }) {
-  const { activeTenant, activeTenantObj, pushToast } = useAppState();
+  const { activeTenant, activeTenantObj } = useAppState();
   const caps = useCapabilities();
   const canPost = !issued && (inBrowserSample || (!caps.is_agent && (caps.can_post_invoice || caps.can_post_journal)));
   const [date, setDate] = useState(() => issued?.issueDate ?? [todayIsoDate(), job.visit.visit_date].sort()[1]);
@@ -52,8 +53,7 @@ function ServiceInvoice({ job, issued, onClose, onPosted }: {
       if (!posted) throw new Error("This visit has no invoiceable charges.");
       await Promise.all(["books-invoices", "books-visits", "books-routes", "statements", "overview", "service-jobs", "books-service-profitability"].map((name) =>
         client.invalidateQueries({ queryKey: [name, activeTenant] })));
-      onPosted(date);
-      pushToast({ tone: "ok", title: `Posted ${posted.invoice_id} · ${amount(job.total)}` });
+      onPosted(date, posted.invoice_id);
       onClose();
     } catch (err) {
       setError(formatApiError(err).message);
@@ -128,6 +128,7 @@ function ServiceInvoice({ job, issued, onClose, onPosted }: {
           ))}
           {issued && <div className="work-row"><h3>Balance due</h3><strong>{amount(issued.balanceDue)}</strong></div>}
         </div>
+        <VisitProof job={job} />
         <button className="work-related" onClick={() => { onClose(); openRecord("service_visit", visit.visit_id); }}>
           <span><small>Open job {visit.visit_id} · {visitWhen(visit)}</small>{job.name}</span><ArrowRight size={16} />
         </button>
@@ -138,7 +139,7 @@ function ServiceInvoice({ job, issued, onClose, onPosted }: {
 }
 
 export function ServiceDrafts({ selected, onSelect, issued, onPosted }: {
-  onPosted: (date: string) => void;
+  onPosted: (date: string, id: string) => void;
   selected: string; onSelect: (id: string) => void; issued?: PostedInvoice;
 }) {
   const { navigate } = useAppState();

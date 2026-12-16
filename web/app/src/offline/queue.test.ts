@@ -154,7 +154,7 @@ describe("Offline IndexedDB PWA Queue (bomcad_offline_v1)", () => {
     expect(await listQueuedMutations("callahan-farm")).toHaveLength(1);
   });
 
-  it("routes default receipt attachments to books.receipts.ingest and visit_proof attachments to books.service.visits.attach_photo (C7)", async () => {
+  it("keeps private photos on the visit, separate from receipts and customer proof", async () => {
     const calls: Array<{ url: string; idempotencyKey: string | null; body: Record<string, unknown> }> = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const headers = init?.headers as Headers | undefined;
@@ -199,20 +199,29 @@ describe("Offline IndexedDB PWA Queue (bomcad_offline_v1)", () => {
       },
     });
     await bomcadApi.deliverOfflineMutation(proofVisit);
+    const privateVisit = await enqueueOfflineServiceVisit({
+      tenant: "greenline-lawn", existingVisitId: "101", routeId: "RTE-2", propertyName: "Lot 2",
+      visitDate: "2026-06-12", attachmentKind: "private_photo", attachment: proofVisit.attachment,
+    });
+    await bomcadApi.deliverOfflineMutation(privateVisit);
 
     expect(calls.map((c) => new URL(c.url).pathname)).toEqual([
       "/api/tenants/greenline-lawn/books/op/books.service.visits.record",
       "/api/tenants/greenline-lawn/books/op/books.receipts.ingest",
       "/api/tenants/greenline-lawn/books/op/books.service.visits.record",
       "/api/tenants/greenline-lawn/books/op/books.service.visits.attach_photo",
+      "/api/tenants/greenline-lawn/books/op/books.service.visits.record",
+      "/api/tenants/greenline-lawn/books/op/books.service.visits.attach_photo",
     ]);
     expect(calls[1].idempotencyKey).toBe("VIS-REC-1-receipt");
     expect(calls[3].body).toEqual({
       visit_id: "VIS-PRF-1",
+      kind: "after",
       filename: "gate-closed.jpg",
       mime_type: "image/jpeg",
       content_base64: "BBBB",
     });
+    expect(calls[5].body).toMatchObject({ visit_id: "101", kind: "private" });
   });
 
   it("persists and loads tenant-scoped offline routes in separate bomcad_route_cache_v1 IDB", async () => {

@@ -20,6 +20,9 @@ it("keeps recurring visits in time order and moves a crew together or leaves its
   const ids = [early.visit_id, late.visit_id];
   expect(onDay(input.visit_date)).toEqual(ids);
   expect(() => board.move(ids, input.visit_date, "2029-03-21")).toThrow(/already has this visit/);
+  const conflict = board.schedule({ ...input, name: "East windows", customer: "Murray", visit_date: "2029-03-17" });
+  expect(() => board.move(ids, input.visit_date, conflict.visit_date))
+    .toThrow(`West is already booked at 9:00 AM on 2029-03-17 for East windows (job ${conflict.visit_id}). Choose another time or crew for Storefront (job ${late.visit_id}).`);
   expect(onDay(input.visit_date)).toEqual(ids);
   board.move(ids, input.visit_date, "2029-03-15");
   expect(onDay("2029-03-15")).toEqual(ids);

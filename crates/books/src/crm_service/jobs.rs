@@ -283,6 +283,7 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
         customer_id: route.customer_id,
         property_id: route.property_id,
         visit_date: req.visit_date,
+        service_location: None,
         status: VisitStatus::Scheduled,
         crew_id: crew.or(route.assigned_crew_id),
         crew_headcount: 1,
@@ -364,15 +365,25 @@ fn check_slot(others: &[RouteVisit], visit: &RouteVisit) -> ErpResult<()> {
             .as_ref()
             .zip(other.crew_id.as_ref())
             .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
-        if time.is_some() && time == other_time && same_crew {
+        if let Some(time) = time
+            && Some(time) == other_time
+            && same_crew
+        {
             return Err(ErpError::Validation(format!(
-                "{} (job {}) already occupies that slot on {}. Choose another time or crew.",
+                "{} is already booked at {} on {} for {} (job {}). Choose another time or crew for {} (job {}).",
+                visit.crew_id.as_deref().unwrap_or_default(),
+                time.format("%-I:%M %p"),
+                other.visit_date,
                 other
                     .appointment
                     .as_ref()
-                    .map_or("Another visit", |a| a.name.as_str()),
+                    .map_or("another visit", |a| a.name.as_str()),
                 other.visit_id,
-                other.visit_date
+                visit
+                    .appointment
+                    .as_ref()
+                    .map_or("this visit", |a| a.name.as_str()),
+                visit.visit_id,
             )));
         }
     }
@@ -494,6 +505,11 @@ pub fn complete_visit(ws: &BooksWorkspace, req: CompleteVisit) -> ErpResult<Rout
         ));
     }
     check_completion_date(visit.visit_date)?;
+    visit.service_location = Some(service_location(
+        ws,
+        &visit.customer_id,
+        &visit.property_id,
+    )?);
     let expected = [(
         "books_route_visit",
         visit.visit_id.as_str(),
@@ -507,7 +523,7 @@ pub fn complete_visit(ws: &BooksWorkspace, req: CompleteVisit) -> ErpResult<Rout
         "books_route_visit",
         &visit.visit_id,
         "books.route_visit_completed",
-        serde_json::json!({ "visit_id": visit.visit_id }),
+        serde_json::json!({ "visit_id": visit.visit_id, "service_location": visit.service_location }),
     );
     if let Some(db) = ws.tenant_db() {
         db.with_writer_tx(|tx| {
@@ -593,10 +609,10 @@ pub fn list_jobs(ws: &BooksWorkspace) -> ErpResult<Vec<Job>> {
             name,
             customer: customer.name.clone(),
             terms_days: customer.payment_terms_days,
-            location: site
-                .map(|p| p.label.clone())
-                .filter(|s| s != &customer.name)
-                .unwrap_or_default(),
+            location: visit
+                .service_location
+                .clone()
+                .unwrap_or_else(|| customer.service_location(&visit.property_id)),
             subtotal,
             tax_amount,
             total: subtotal + tax_amount,

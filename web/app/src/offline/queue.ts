@@ -19,14 +19,13 @@ export const ROUTE_CACHE_DB_VERSION = 1;
 export const ROUTE_CACHE_STORE_NAME = "route_snapshots";
 
 export type OfflineMutationStatus = "queued" | "syncing" | "failed";
-export type OfflineAttachmentKind = "receipt" | "visit_proof";
+export type OfflineAttachmentKind = "receipt" | "visit_proof" | "private_photo";
 
 export interface OfflinePhotoAttachment {
   filename: string;
   mimeType: string;
   sizeBytes: number;
   contentBase64: string;
-  /** Default `"receipt"` (`books.receipts.ingest`); `"visit_proof"` routes to `books.service.visits.attach_photo` (C7). */
   kind?: OfflineAttachmentKind;
 }
 
@@ -43,7 +42,6 @@ export interface OfflineQueuedMutation {
   label: string;
   payload: Record<string, unknown>;
   attachment?: OfflinePhotoAttachment;
-  /** Explicit attachment delivery kind (`"receipt"` default -> `books.receipts.ingest`; `"visit_proof"` -> `books.service.visits.attach_photo`). */
   attachmentKind?: OfflineAttachmentKind;
   status: OfflineMutationStatus;
   attempts: number;
@@ -227,8 +225,6 @@ export async function clearOfflineQueue(): Promise<void> {
 
 /**
  * Flushes queued mutations sequentially and idempotently in FIFO order (scoped to `tenant` when provided).
- * If an item includes a photo attachment, `send` delivers the visit AND either ingests a receipt
- * (`books.receipts.ingest`, default) or attaches visit proof (`books.service.visits.attach_photo`).
  */
 export async function flushOfflineQueue(
   send: MutationSender,

@@ -191,6 +191,11 @@ pub fn record_route_visit(
         customer_id: route.customer_id.clone(),
         property_id: route.property_id.clone(),
         visit_date: req.visit_date,
+        service_location: Some(service_location(
+            ws,
+            &route.customer_id,
+            &route.property_id,
+        )?),
         status: req.status,
         add_on_lines: norm_addons,
         crew_id: crew.or_else(|| route.assigned_crew_id.clone()),

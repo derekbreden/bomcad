@@ -1,4 +1,12 @@
 import { countOf } from "../../lib/format";
+import type { Visit } from "./work";
+
+export function visitTime(visit: Visit) {
+  const time = visit.appointment?.start_time;
+  if (!time) return "";
+  const [hour, minute] = time.split(":").map(Number);
+  return `${hour % 12 || 12}:${String(minute).padStart(2, "0")} ${hour < 12 ? "AM" : "PM"}`;
+}
 
 export function visitTerms(days: number) {
   return days === 0 ? "Due on receipt" : `Due in ${countOf(days, "day")}`;

@@ -188,10 +188,8 @@ test.describe("Greenline Turf & Seasonal Care", () => {
     await page.getByLabel("Add-on unit price").fill("35.00");
     await page.locator("#visit-notes").fill("Back gate latched; fresh 3.5-inch stripes");
 
-    await page
-      .getByLabel("Save photo as proof of service")
-      .check();
-    const visitPhotoInput = page.locator('input[type="file"][accept="image/*,application/pdf"]');
+    await page.getByLabel("Save attachment as").selectOption("visit_proof");
+    const visitPhotoInput = page.locator('form input[type="file"][accept="image/*"]');
     const fakeJpeg = Buffer.from("\xff\xd8\xff\xe0GREENLINE_YARD_PROOF_STRIPES\xff\xd9", "latin1");
     await visitPhotoInput.setInputFiles({
       name: "henderson_gate_latched.jpg",

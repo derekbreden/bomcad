@@ -4,11 +4,13 @@ import { useOpenRecord } from "../../../components/RecordLink";
 import type { DemoRecurringRoute } from "../../../data/demoWorkspace";
 import { countOf, fileToBase64, formatMoney, parseDecimal, todayIsoDate } from "../../../lib/format";
 import { captureReceiptNative, hasNativeReceiptCamera } from "../../../lib/nativeBridge";
-import type { OfflinePhotoAttachment } from "../../../offline/queue";
+import type { OfflineAttachmentKind, OfflinePhotoAttachment } from "../../../offline/queue";
 import type { OfflineSyncState } from "../../../offline/useOfflineSync";
 import { useAppState, useCapabilities } from "../../../state/AppStateContext";
 import type { VisitAddOnLine, VisitStatus } from "../../../types/domain";
-import { jobStatus, visitTime, visitWhen, type Job } from "../../issues/work";
+import { visitTime } from "../../issues/visitDates";
+import { jobStatus, visitWhen, type Job } from "../../issues/work";
+import { VisitProof } from "../../issues/VisitProof";
 import type { LiveServiceCustomer, LiveServiceRouteRaw } from "./ServiceCrmPanel";
 import "../../issues/work.css";
 
@@ -103,6 +105,9 @@ export function ServiceFieldVisits({ customers, routes, preview, jobs, focus, of
           </button>)}
           <button type="button" className="btn-link" onClick={() => navigate("work.jobs")}>Schedule a separate visit in Jobs</button>
         </div> : (job || route) && <VisitForm key={date + selected} date={date} job={job} route={route} offlineSync={offlineSync} />}
+        {job && <button type="button" className="work-related" onClick={() => openRecord("service_visit", job.visit.visit_id)}>
+          <span>Open job {job.visit.visit_id}<small>{job.customer} · {visitWhen(job.visit)}</small></span>→
+        </button>}
       </div>
     </section>
     <div className="work-form">
@@ -128,9 +133,6 @@ export function ServiceFieldVisits({ customers, routes, preview, jobs, focus, of
           <button type="button" className="btn-link" onClick={() => navigate("work.jobs")}>Open jobs</button>
         </div>
         <VisitList jobs={booked} selected={job?.visit.visit_id} pick={pick} />
-        {job && <button type="button" className="work-related" onClick={() => openRecord("service_visit", job.visit.visit_id)}>
-          <span>Open job {job.visit.visit_id}<small>{job.customer} · {visitWhen(job.visit)}</small></span>→
-        </button>}
       </section>}
     </div>
   </div>;
@@ -174,7 +176,7 @@ function VisitForm({ date, job, route, offlineSync }: {
   const [notes, setNotes] = useState("");
   const [extras, setExtras] = useState<VisitAddOnLine[]>([]);
   const [photo, setPhoto] = useState<OfflinePhotoAttachment>();
-  const [proof, setProof] = useState(!!job);
+  const [kind, setKind] = useState<OfflineAttachmentKind>(job ? "visit_proof" : "receipt");
   const [product, setProduct] = useState("");
   const [registration, setRegistration] = useState("");
   const [rate, setRate] = useState("");
@@ -214,7 +216,7 @@ function VisitForm({ date, job, route, offlineSync }: {
         crewId: !visit || changedCrew ? crew.trim() : undefined,
         durationMinutes: changedTime ? Number(minutes) : undefined,
         mileage: changedMiles ? miles.trim() || "0" : undefined,
-        attachment: photo, attachmentKind: photo ? proof ? "visit_proof" : "receipt" : undefined,
+        attachment: photo, attachmentKind: photo ? kind : undefined,
       });
       if (res.mode === "failed") {
         pushToast({ tone: "warn", title: "Couldn’t save this visit", detail: "Review the change waiting to sync." });
@@ -234,6 +236,7 @@ function VisitForm({ date, job, route, offlineSync }: {
       <span>{job.name}{job.location && ` · ${job.location}`}</span>
       <small>{visitWhen(visit)} · {visit.billed_invoice_id ? "Invoice " + visit.billed_invoice_id : jobStatus(job)}</small>
       {visit.notes && <div style={{ whiteSpace: "pre-wrap" }}>{visit.notes}</div>}
+      <VisitProof job={job} />
     </div> : <label className="field" htmlFor="visit-status">Visit outcome
       <select className="select" id="visit-status" required value={outcome} onChange={event => setOutcome(event.target.value as VisitStatus)}>
         {future ? <option value="" disabled>Choose a reason to skip</option>
@@ -272,10 +275,19 @@ function VisitForm({ date, job, route, offlineSync }: {
         <label className="field">Application rate<input className="input" value={rate} onChange={event => setRate(event.target.value)} /></label>
       </div>
     </details>
-    <label><input type="checkbox" checked={proof} onChange={event => setProof(event.target.checked)} /> Save photo as proof of service</label>
+    <label className="field">Save attachment as
+      <select className="select" value={kind} onChange={event => {
+        if (photo?.mimeType === "application/pdf") setPhoto(undefined);
+        setKind(event.target.value as OfflineAttachmentKind);
+      }}>
+        <option value="visit_proof">Proof of service</option>
+        <option value="private_photo">Private visit photo</option>
+        <option value="receipt">Expense receipt</option>
+      </select>
+    </label>
     <div className="work-row">
-      <label className="btn"><Camera size={14} />{photo ? "Photo: " + photo.filename : proof ? "Add photo" : "Add expense receipt"}
-        <input type="file" accept="image/*,application/pdf" hidden onChange={event => { void photoFrom(event.target.files?.[0]); event.target.value = ""; }} />
+      <label className="btn"><Camera size={14} />{photo ? photo.filename : kind === "receipt" ? "Add expense receipt" : "Add photo"}
+        <input type="file" accept={kind === "receipt" ? "image/*,application/pdf" : "image/*"} hidden onChange={event => { void photoFrom(event.target.files?.[0]); event.target.value = ""; }} />
       </label>
       {hasNativeReceiptCamera() && <button type="button" className="btn" onClick={() => void takePhoto()}>Take photo</button>}
       <button type="submit" className="btn btn-primary" disabled={busy || (visit ? !hasEntry : !outcome)}>

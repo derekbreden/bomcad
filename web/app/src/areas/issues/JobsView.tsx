@@ -1,4 +1,5 @@
 import { VisitCalendar, EditVisit } from "./VisitCalendar";
+import { VisitProof } from "./VisitProof";
 import { useEffect, useState } from "react";
 import { ArrowLeft, ArrowRight, CalendarDays, Check, ChevronRight, Plus, Search } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../api/client";
@@ -163,8 +164,11 @@ function JobDetail({ job, work, onComplete, onSchedule }: { onSchedule: () => vo
         {visit.appointment?.crew_instructions && <div><small>Crew instructions</small><p>{visit.appointment.crew_instructions}</p></div>}
         {visit.notes && <div><small>Private visit notes</small><p>{visit.notes}</p></div>}
       </div>}
-      {work.crewNotes && !visit.billed_invoice_id && (scheduled || complete) && <button type="button" className="btn-link"
-        style={{ justifySelf: "start" }} onClick={() => work.crewNotes?.(visit)}>Crew notes &amp; time</button>}
+      {(work.crewNotes || complete || !!visit.photos?.length) && <div className="work-row">
+        {work.crewNotes && (scheduled || complete) && <button type="button" className="btn-link"
+          onClick={() => work.crewNotes?.(visit)}>Crew notes &amp; time</button>}
+        <VisitProof job={job} />
+      </div>}
       {issues.map((issue) => <div key={issue.key} className="work-line work-row">
         <div>
           <small>{issue.key} · {issue.open ? "Open" : "Resolved"}</small><h3>{issue.title}</h3>

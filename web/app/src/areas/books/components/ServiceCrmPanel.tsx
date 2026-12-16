@@ -24,6 +24,7 @@ import { LOCAL_JURISDICTION_PRESETS, US_STATES_TAX_TABLE } from "../../../lib/st
 import { visitTerms } from "../../issues/visitDates";
 import { emitNavHints } from "../../../lib/navHints";
 import { ScheduleVisit } from "../../issues/ScheduleVisit";
+import { VisitProof } from "../../issues/VisitProof";
 import { jobStatus, useWork, visitWhen, type Visit } from "../../issues/work";
 import { useAppState } from "../../../state/AppStateContext";
 import "../../issues/work.css";
@@ -369,9 +370,9 @@ export function ServiceCrmPanel({ customers, onVisit }: ServiceCrmPanelProps) {
                       {liveAuthenticated && <td data-label="Booked visits">
                         {next && <div>
                           <button type="button" className="btn-link" onClick={() => calendar(next)}>
-                            {visitWhen(next)}
+                            {[visitWhen(next), next.crew_id].filter(Boolean).join(" · ")}
                           </button>
-                          <div className="cell-muted">{[countOf(booked.length, "visit"), next.crew_id].filter(Boolean).join(" · ")}</div>
+                          <div className="cell-muted">{countOf(booked.length, "visit")}</div>
                         </div>}
                         {canManage && c.active !== false && <button type="button" className="btn-link"
                           onClick={() => setBooking({ customerId: c.customer_id, propertyId: p.property_id || undefined })}>
@@ -409,8 +410,9 @@ export function ServiceCrmPanel({ customers, onVisit }: ServiceCrmPanelProps) {
                     </div>}
                   </td>
                   <td data-label="Status">{jobStatus(job)}</td>
-                  <td data-label="Invoice">{v.billed_invoice_id ?? (v.status === "completed" ? "Draft" : "—")}</td>
-                  <td data-label="Photo">{!!v.photos?.length && countOf(v.photos.length, "photo")}
+                  <td data-label="Invoice">{v.status === "completed" ?
+                    <button type="button" className="btn-link" onClick={() => work.reviewInvoice(v)}>{v.billed_invoice_id ?? "Review draft"}</button> : "—"}</td>
+                  <td data-label="Photo"><VisitProof job={job} />
                     {canLog && <label className="btn btn-ghost">
                       <Camera size={12} />
                       {attachingVisitId === v.visit_id ? "Uploading…" : "Add photo"}

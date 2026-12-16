@@ -5,7 +5,8 @@ import { DrawerModal } from "../../components/DrawerModal";
 import { countOf } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
 import type { LiveServiceCustomer } from "../books/components/ServiceCrmPanel";
-import { jobStatus, serviceLocation, useServiceCustomers, visitTime, type Job, type useWork } from "./work";
+import { visitTime } from "./visitDates";
+import { jobStatus, serviceLocation, useServiceCustomers, type Job, type useWork } from "./work";
 
 const dateLabel = new Intl.DateTimeFormat("en-US", { dateStyle: "full", timeZone: "UTC" });
 const preparedAt = new Intl.DateTimeFormat("en-US", {

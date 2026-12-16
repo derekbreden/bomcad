@@ -564,6 +564,9 @@ export function PropertiesInspector() {
                       </div>
                     ))}
                   </div>
+                  {section.action && <button type="button" className="btn-link" onClick={section.action.onClick}>
+                    {section.action.label}
+                  </button>}
                 </section>
               </div>
             ))}

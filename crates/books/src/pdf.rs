@@ -19,7 +19,7 @@ use crate::builds_sales::{
     BooksInvoice, BooksShipment, EstimateMode, InvoiceLineInput, InvoiceLineV2,
     list_customer_invoices, list_estimates, list_shipments,
 };
-use crate::crm_service::list_service_customers;
+use crate::crm_service::{list_route_visits, list_service_customers, service_location};
 use crate::types::round_ccy;
 use crate::vault::BooksWorkspace;
 use bomcad_master::{CustomerRecord, ListQuery, MasterStore, PostalAddress};
@@ -549,12 +549,44 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
 
     // FROM & BILL TO address blocks.
     let from_lines = build_from_lines(&branding, &legal_name);
-    let mut bill_to_lines = customer_on_file(ws, &inv.customer_id, &inv.customer_name)
+    let bill_to_lines = customer_on_file(ws, &inv.customer_id, &inv.customer_name)
         .0
         .display_lines();
-    bill_to_lines.push(format!("Customer ID: {}", inv.customer_id));
-    let recipient = if credit || exchange { "CUSTOMER" } else { "BILL TO" };
+    let recipient = if credit || exchange {
+        "CUSTOMER"
+    } else {
+        "BILL TO"
+    };
     doc.draw_two_column_cards("FROM", &from_lines, recipient, &bill_to_lines);
+
+    if inv.lines.iter().any(|line| line.is_service) {
+        let mut sites = std::collections::BTreeMap::<String, Vec<String>>::new();
+        for visit in list_route_visits(ws)? {
+            if visit.billed_invoice_id.as_ref() != Some(&inv.invoice_id)
+                || visit.customer_id != inv.customer_id
+            {
+                continue;
+            }
+            let location = match visit.service_location {
+                Some(site) => site,
+                None => service_location(ws, &visit.customer_id, &visit.property_id)?,
+            };
+            sites
+                .entry(location)
+                .or_default()
+                .push(format!("Job {} · {}", visit.visit_id, visit.visit_date));
+        }
+        for (location, visits) in sites {
+            for batch in visits.chunks(24) {
+                let mut lines = Vec::new();
+                if !location.is_empty() {
+                    lines.push(location.clone());
+                }
+                lines.push(batch.join("     "));
+                doc.draw_card("SERVICE VISITS", &lines);
+            }
+        }
+    }
 
     if let Some(ref ship) = linked_shipment {
         let mut trace = vec![
@@ -667,7 +699,7 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
     if inv.open_amount > Decimal::ZERO {
         let mut remit_lines = vec![match branding.remit_to_note.trim() {
             "" => format!(
-                "Remit payment to {legal_name} ({terms_label}). Please reference Invoice {} on checks or ACH transfers.",
+                "Remit payment to {legal_name} ({terms_label}). Please include invoice {} with your payment.",
                 inv.invoice_id
             ),
             note => note.to_string(),
@@ -804,6 +836,71 @@ mod tests {
             "currency": "USD", "fiscal_year_start_month": 1, "country_iso2": "US"
         })).unwrap();
         BooksWorkspace::create_blank(tmp.path().join("shop"), company).unwrap()
+    }
+
+    #[test]
+    fn invoice_prints_only_the_service_visits_billed_on_that_copy() {
+        use crate::crm_service::{batch_invoice_completed_visits, complete_visit, schedule_visit};
+        use serde_json::{from_value, json};
+        let tmp = TempDir::new().unwrap();
+        let ws = credit_workspace(&tmp);
+        let owner = ActionSignOff::owner_confirmed("owner");
+        upsert_service_customer(&ws, from_value(json!({
+            "customer_id": "FIG-ACCOUNT", "name": "Fig Cafe", "sign_off": owner,
+            "properties": [
+                {"property_id": "FIRST", "label": "Uptown", "street": "310 Grove", "city": "Omaha",
+                 "gate_code": "0815", "notes": "Ask for the key"},
+                {"property_id": "SECOND", "label": "77 Center"}
+            ]
+        })).unwrap()).unwrap();
+        for (day, site) in [(7, "FIRST"), (8, "SECOND"), (9, "FIRST")] {
+            let visit = schedule_visit(&ws, from_value(json!({
+                "source": "job", "name": "Front windows", "price": "78", "visit_date": nd(2025, 12, day),
+                "customer_id": "FIG-ACCOUNT", "property_id": site, "sign_off": owner,
+                "notes": "Broken latch", "crew_instructions": "Side door"
+            })).unwrap()).unwrap();
+            complete_visit(
+                &ws,
+                from_value(json!({"visit_id": visit.visit_id, "sign_off": owner})).unwrap(),
+            )
+            .unwrap();
+        }
+        let batch = batch_invoice_completed_visits(
+            &ws,
+            from_value(json!({
+                "batch_id": "FRIDAY", "invoice_date": "2025-12-15", "sign_off": owner
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(batch.invoice_count, 2);
+        let text = extract_pdf_text(
+            &render_domestic_invoice_pdf(&ws, &batch.invoices[0].invoice_id).unwrap(),
+        );
+        for expected in [
+            "Fig Cafe",
+            "Uptown",
+            "310 Grove, Omaha",
+            "Job 101",
+            "Job 103",
+            "2025-12-07",
+            "2025-12-09",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        for private in [
+            "FIG-ACCOUNT",
+            "FIRST",
+            "77 Center",
+            "Job 102",
+            "0815",
+            "Ask for",
+            "Broken latch",
+            "Side door",
+            "ACH",
+        ] {
+            assert!(!text.contains(private), "{text}");
+        }
     }
 
     fn memo(id: &str, amount: &str) -> crate::RecordCustomerCreditV3Request {

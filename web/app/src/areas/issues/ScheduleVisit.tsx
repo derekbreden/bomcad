@@ -127,7 +127,7 @@ export function ScheduleVisit({ work, previous, onClose, onSaved, date, crew, in
         <button className="btn btn-ghost" disabled={busy} onClick={onClose}>Cancel</button>
         <button className="btn btn-primary" form={formId} disabled={busy || !customerReady || !ready || !first}>{busy ? "Scheduling…" : repeat && ready ? `Schedule ${count} visits` : "Schedule visit"}</button>
       </>}>
-      <form id={formId} className="work-form" onSubmit={(e) => void submit(e)}>
+      <form id={formId} className="work-form" onChange={() => setError("")} onSubmit={(e) => void submit(e)}>
         {!previous && <>
           <label className="field">Job name<input className="input" name="job" autoFocus required maxLength={160} pattern=".*\S.*" /></label>
           {customers.isError ? <p role="alert">Couldn’t load customers. <button type="button" className="btn-link" onClick={() => void customers.refetch()}>Try again</button></p>

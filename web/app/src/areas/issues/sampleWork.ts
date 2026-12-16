@@ -1,4 +1,4 @@
-import { dayAfter, visitDates } from "./visitDates";
+import { dayAfter, visitDates, visitTime } from "./visitDates";
 import { sampleIssues } from "./sampleIssues";
 import { todayIsoDate } from "../../lib/format";
 import type { LiveServiceCustomer } from "../books/components/ServiceCrmPanel";
@@ -29,7 +29,7 @@ export function browserWork() {
         throw new Error(`Job ${visit.visit_id} already has this visit on ${date}. Choose a different date or start time.`);
       }
       if (sameTime && appointment?.start_time && crew_id && crew_id.toLowerCase() === visit.crew_id?.toLowerCase()) {
-        throw new Error(`${name} (job ${visit.visit_id}) already occupies that slot on ${date}. Choose another time or crew.`);
+        throw new Error(`${crew_id} is already booked at ${visitTime(visit)} on ${date} for ${name} (job ${visit.visit_id}). Choose another time or crew for ${job.name} (job ${job.visit.visit_id}).`);
       }
     }
   };

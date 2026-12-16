@@ -219,6 +219,9 @@ pub struct RouteVisit {
     pub customer_id: String,
     pub property_id: String,
     pub visit_date: NaiveDate,
+    /// Site at the time of service, independent of later changes to the customer book.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_location: Option<String>,
     pub status: VisitStatus,
     #[serde(default)]
     pub add_on_lines: Vec<VisitAddOnLine>,
@@ -762,6 +765,8 @@ fn visit_snapshot(ws: &BooksWorkspace) -> ErpResult<(Vec<RouteVisit>, BTreeMap<S
             "books.route_visit_completed" => {
                 if let Some(visit) = map.get_mut(&ev.aggregate_id) {
                     visit.status = VisitStatus::Completed;
+                    visit.service_location =
+                        ev.payload["service_location"].as_str().map(str::to_owned);
                 }
             }
             "books.route_visit_billed" => {

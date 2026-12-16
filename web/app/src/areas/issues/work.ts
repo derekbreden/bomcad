@@ -8,14 +8,21 @@ import { sampleCompanies } from "../../lib/studios";
 import { emitNavHints } from "../../lib/navHints";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { LiveServiceCustomer } from "../books/components/ServiceCrmPanel";
+import { visitTime } from "./visitDates";
 
 export const sampleWork = inBrowserSample ? import("./sampleWork").then(({ browserWork }) => browserWork()) : undefined;
 
-const trialEngineering = inBrowserSample
-  ? import("./sampleIssues").then(({ sampleIssues }) => sampleIssues(todayIsoDate(), "hardware_d2c"))
-  : undefined;
+const trialEngineering = new Map<string, Promise<ReturnType<typeof import("./sampleIssues").sampleIssues>>>();
 function trialBoard(tenant: string) {
-  return tenant === sampleCompanies.hardware_d2c.slug ? trialEngineering! : sampleWork!;
+  const profile = (["hardware_d2c", "enterprise_mfg"] as const)
+    .find(key => sampleCompanies[key].slug === tenant);
+  if (!profile) return sampleWork!;
+  let board = trialEngineering.get(tenant);
+  if (!board) {
+    board = import("./sampleIssues").then(({ sampleIssues }) => sampleIssues(todayIsoDate(), profile));
+    trialEngineering.set(tenant, board);
+  }
+  return board;
 }
 
 type Board = Awaited<NonNullable<typeof sampleWork>>["issues"];
@@ -62,7 +69,7 @@ export interface Visit {
   duration_minutes: number;
   mileage?: string;
   add_on_lines?: { description: string; quantity: string; unit_price: string; taxable?: boolean }[];
-  photos?: { photo_id: string }[];
+  photos?: { photo_id: string; attachment_id: string; kind: string }[];
   billed_invoice_id?: string;
   billed_invoice_date?: string;
   appointment?: { project_key?: string; start_time?: string; crew_instructions?: string };
@@ -80,13 +87,6 @@ export interface Job {
   tax_amount: string;
   total: string;
   issues: { key: string; title: string; open: boolean; note?: string; description: string }[];
-}
-
-export function visitTime(visit: Visit) {
-  const time = visit.appointment?.start_time;
-  if (!time) return "";
-  const [hour, minute] = time.split(":").map(Number);
-  return `${hour % 12 || 12}:${String(minute).padStart(2, "0")} ${hour < 12 ? "AM" : "PM"}`;
 }
 
 export function visitWhen(visit: Visit) {

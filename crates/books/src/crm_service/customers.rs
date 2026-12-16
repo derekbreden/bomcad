@@ -482,3 +482,42 @@ pub fn list_service_customers(ws: &BooksWorkspace) -> ErpResult<Vec<ServiceCusto
         .map(|entry| entry.customer)
         .collect())
 }
+
+impl ServiceCustomer {
+    pub(super) fn service_location(&self, property_id: &str) -> String {
+        let Some(site) = self
+            .properties
+            .iter()
+            .find(|p| p.property_id == property_id)
+        else {
+            return String::new();
+        };
+        let join = |parts: &[&str], separator: &str| {
+            parts
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(separator)
+        };
+        let region = join(&[&site.state, &site.postal_code], " ");
+        let address = join(&[&site.street, &site.city, &region], ", ");
+        let label = site.label.trim();
+        if [site.street.trim(), &address, self.name.trim()].contains(&label) {
+            address
+        } else {
+            join(&[label, &address], " · ")
+        }
+    }
+}
+
+pub(crate) fn service_location(
+    ws: &BooksWorkspace,
+    customer_id: &str,
+    property_id: &str,
+) -> ErpResult<String> {
+    Ok(customer_accounts(ws)?
+        .get(customer_id)
+        .map(|a| a.customer.service_location(property_id))
+        .unwrap_or_default())
+}

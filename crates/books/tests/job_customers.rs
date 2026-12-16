@@ -93,6 +93,43 @@ fn the_quoted_customer_keeps_their_account_and_terms_through_invoicing() {
 }
 
 #[test]
+fn moving_the_customer_later_keeps_the_completed_visit_at_its_original_site() {
+    let (_dir, ws) = shop();
+    let mut booking = appointment();
+    booking["visit_date"] = json!(chrono::Local::now().date_naive());
+    booking["location"] = json!("Garden room");
+    let visit = schedule_visit(&ws, from_value(booking).unwrap()).unwrap();
+    let change_street = |street: &str| {
+        ws.tenant_db()
+            .unwrap()
+            .with_writer_tx(|tx| {
+                let mut customer = MasterStore::get::<CustomerRecord>(tx, "HOME")?.unwrap();
+                let site = &mut customer.data.properties[0];
+                site.street = street.into();
+                site.city = "Lincoln".into();
+                site.state = "NE".into();
+                site.postal_code = "68508".into();
+                site.gate_code = Some("7719".into());
+                site.notes = Some("Ask Tony for the key".into());
+                MasterStore::update(tx, &customer.data, customer.version)?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    change_street("40 Maple");
+    let address = "Garden room · 40 Maple, Lincoln, NE 68508";
+    assert_eq!(list_jobs(&ws).unwrap()[0].location, address);
+    let completed = complete_visit(
+        &ws,
+        from_value(json!({"visit_id":visit.visit_id,"sign_off":owner()})).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(completed.service_location.as_deref(), Some(address));
+    change_street("72 Broad");
+    assert_eq!(list_jobs(&ws).unwrap()[0].location, address);
+}
+
+#[test]
 fn only_a_visit_that_has_taken_place_can_reach_friday_billing() {
     let (_dir, ws) = shop();
     let today = chrono::Local::now().date_naive();
@@ -159,7 +196,12 @@ fn a_name_match_or_a_taken_slot_cannot_create_a_customer_or_location() {
     let mut second = appointment();
     second["location"] = json!("47 Pine");
     second["visit_date"] = json!("2026-12-23");
-    assert!(schedule_visit(&ws, from_value(second.clone()).unwrap()).is_err());
+    let warning = schedule_visit(&ws, from_value(second.clone()).unwrap())
+        .unwrap_err()
+        .to_string();
+    for expected in ["West", "9:00 AM", "2026-12-23", "job 102", "job 104"] {
+        assert!(warning.contains(expected), "{warning}");
+    }
     assert_eq!(account(&ws).properties.len(), 1);
     assert_eq!(list_jobs(&ws).unwrap().len(), 3);
     second["start_time"] = json!("11:00:00");

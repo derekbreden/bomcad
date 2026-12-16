@@ -3203,7 +3203,6 @@ export const bomcadApi = {
       { method: "POST", body: payload },
     ),
 
-  // Offline Queue Flush Sender (C7: preserves default `books.receipts.ingest` & routes `"visit_proof"` to `books.service.visits.attach_photo`)
   deliverOfflineMutation: async (item: OfflineQueuedMutation): Promise<void> => {
     await apiRequest(item.endpoint, {
       method: "POST",
@@ -3213,13 +3212,14 @@ export const bomcadApi = {
     if (item.attachment) {
       const tenantSlug = item.tenantSlug ?? item.tenant;
       const kind = item.attachmentKind ?? item.attachment.kind ?? "receipt";
-      if (kind === "visit_proof") {
+      if (kind === "visit_proof" || kind === "private_photo") {
         await apiRequest(
           `/tenants/${encodeURIComponent(tenantSlug)}/books/op/books.service.visits.attach_photo`,
           {
             method: "POST",
             body: {
               visit_id: String(item.payload.visit_id ?? item.id),
+              kind: kind === "private_photo" ? "private" : "after",
               filename: item.attachment.filename,
               mime_type: item.attachment.mimeType,
               content_base64: item.attachment.contentBase64,
