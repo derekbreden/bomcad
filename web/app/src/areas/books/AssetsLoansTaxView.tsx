@@ -8,7 +8,6 @@ import {
   DEMO_FIXED_ASSETS,
   DEMO_LOANS,
   type DemoFixedAsset,
-  type DemoLoan,
 } from "../../data/demoWorkspace";
 import { formatFuelKind, formatMacrsClass } from "../../lib/enumLabels";
 import { formatMoney, formatShortDate, normalizeZero, parseDecimal } from "../../lib/format";
@@ -25,7 +24,7 @@ import {
 } from "./components/AssetLoanFuelModals";
 import { defaultTaxYear, TaxYearSelect } from "./components/CompanyTaxInfoModal";
 import { LoadErrorBanner } from "./components/LoadErrorBanner";
-import { LoanActivityModal, type LoanPayment, type LoanRow, frequencyLabel, paymentReference } from "./components/LoanActivityModal";
+import { LoanActivityModal, extractLiveLoans, type LoanPayment, type LoanRow, frequencyLabel, paymentReference } from "./components/LoanActivityModal";
 import { PayrollPanel } from "./components/PayrollPanel";
 import { SalesTaxPanel } from "./components/SalesTaxPanel";
 
@@ -159,43 +158,6 @@ function extractLiveAssets(raw: unknown): RichFixedAsset[] | null {
       decliningBalancePct:
         typeof a.declining_balance_pct === "number" ? a.declining_balance_pct : undefined,
       cullHistory,
-    };
-  });
-}
-
-function extractLiveLoans(raw: unknown): LoanRow[] | null {
-  const list = Array.isArray(raw)
-    ? raw
-    : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).loans)
-      ? ((raw as Record<string, unknown>).loans as unknown[])
-      : null;
-  if (!list) return null;
-  return (list as Array<Record<string, unknown>>).map((l, idx) => {
-    const rawKind = String(l.loan_kind ?? "Term Loan").toLowerCase();
-    const kind: DemoLoan["kind"] =
-      rawKind.includes("line") || rawKind.includes("loc") ? "Line of Credit" : "Term Loan";
-    const principalRaw = String(
-      l.current_principal_balance ??
-        l.current_principal ??
-        l.principal_balance ??
-        l.original_principal ??
-        "0.00",
-    );
-    return {
-      id: String(l.loan_id ?? l.id ?? `LN-${idx + 1}`),
-      lender: String(l.lender_name ?? "Lender"),
-      glAccount: String(l.liability_account ?? (kind === "Line of Credit" ? "2310" : "2500")),
-      kind,
-      principalRemaining: principalRaw,
-      aprPct: String(l.apr_percent ?? l.apr ?? "0.00"),
-      scheduledPayment: String(l.scheduled_payment ?? "0"),
-      paymentFrequency: (l.payment_frequency ?? "monthly") as LoanRow["paymentFrequency"],
-      availablePayments: Array.isArray(l.available_payments) ? l.available_payments : [],
-      nextDueDate: String(l.next_due_date ?? ""),
-      maturityDate: String(l.maturity_date ?? ""),
-      originalPrincipal: String(l.original_principal ?? principalRaw),
-      startDate: String(l.origination_date ?? ""),
-      notes: typeof l.notes === "string" ? l.notes.trim() : "",
     };
   });
 }

@@ -124,6 +124,8 @@ fn a_cleared_split_check_updates_the_note_and_its_schedule_without_changing_the_
     assert!(closing.is_completed);
     register(&ws, "COMBINE");
     let before = package(&ws, "2026-12-31");
+    assert!(before[3].contains(",8000.00,review_payment,2026-12-04 Check 341 (principal 1000.00 + interest 320.00)"));
+    assert!(!package(&ws, "2026-12-03")[3].contains("Check 341"));
     let checks = list_checks(&ws).unwrap();
     assert_eq!(checks[0].status, CheckStatus::Cleared);
     let summary = loan_summaries(&ws).unwrap().remove(0);
@@ -160,6 +162,7 @@ fn a_cleared_split_check_updates_the_note_and_its_schedule_without_changing_the_
     assert_eq!(list_loan_payments(&ws, None, Some(2026)).unwrap(), linked);
     assert_eq!(master_balance(&ws, "COMBINE"), Decimal::from(7000));
     let after = package(&ws, "2026-12-31");
+    assert!(!after[3].contains("Check 341"));
     assert_eq!(before[0..3], after[0..3]);
     assert!(after[0].contains(",7000.00,"));
     assert!(after[2].contains(",320.00,320.00,6215"));

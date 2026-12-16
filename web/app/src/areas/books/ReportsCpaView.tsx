@@ -45,6 +45,7 @@ import { exportRowsToCsv, printLedgerTable } from "./components/booksExportUtils
 import { ChartOfAccountsPanel } from "./components/ChartOfAccountsPanel";
 import { LoadErrorBanner } from "./components/LoadErrorBanner";
 import { CompanyTaxInfoModal, TaxYearSelect } from "./components/CompanyTaxInfoModal";
+import { useAccountantPackage } from "./components/AccountantPackage";
 import { formatReportDates, useReportPeriod } from "./reportPeriod";
 import "./scheduleF.css";
 import { GeneralLedgerPanel } from "./components/GeneralLedgerPanel";
@@ -73,7 +74,6 @@ import {
   normalizeZero,
   parseDecimal,
   todayIsoDate,
-  triggerBlobDownload,
 } from "../../lib/format";
 import { useShowSapCodes } from "../../lib/preferences";
 import { getProfileConfig, isHanaActiveFromCoverage } from "../../lib/profiles";
@@ -1139,7 +1139,6 @@ function CompanyReports() {
   const dates = sample?.report[basis] ?? range.dates;
   const { from: fromDate, to: toDate } = dates;
   const excludedYear = range.excludedPosting?.slice(0, 4);
-  const [downloadingZip, setDownloadingZip] = useState(false);
   const [extendedZip, setExtendedZip] = useState<boolean>(booksDefaults.cpaExtendedSchedules);
   const [cpaImportPeriod13, setCpaImportPeriod13] = useState(false);
 
@@ -2442,29 +2441,9 @@ function CompanyReports() {
     });
   };
 
-  const handleDownloadCpaZip = async (range: { from: string; to: string } = { from: fromDate, to: toDate }) => {
-    setDownloadingZip(true);
-    const cpaProfileParam = profileConfig.cpaZipProfileParam;
-    try {
-      const res = await bomcadApi.downloadCpaZip(activeTenant, {
-        from: range.from,
-        to: range.to,
-        profile: cpaProfileParam,
-        ...(extendedZip ? { extended: true } : {}),
-      });
-      const filename = `${companyName.replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "")}-CPA-${range.from}-to-${range.to}.zip`;
-      triggerBlobDownload(res.blob, filename);
-      pushToast({ tone: "ok", title: `CPA package · ${formatReportDates(range)}`, detail: filename });
-    } catch (err) {
-      if (isLiveServerConnected) {
-        reportApiError("Download the package for your CPA", err);
-      } else {
-        pushToast({ tone: "info", title: "Connect to your company to send your books to a CPA" });
-      }
-    } finally {
-      setDownloadingZip(false);
-    }
-  };
+  const { prepare: handleDownloadCpaZip, pending: downloadingZip, review: packageReview } = useAccountantPackage({
+    company: activeCompany, companyName, profile: profileConfig.cpaZipProfileParam, extended: extendedZip, dates,
+  });
 
   const handleImportCpaCsv = async (file: File | null) => {
     if (!file) return;
@@ -2715,6 +2694,7 @@ function CompanyReports() {
   const openTrace = sample || liveAuthenticated ? setTrace : undefined;
   return (
     <>
+      {packageReview}
       {trace && <ScheduleFEntries trace={trace} dates={dates} sample={sample} basis={basis} onClose={() => setTrace(null)} />}
       {!daily && <div className="page-header">
         <div className="page-header-left">

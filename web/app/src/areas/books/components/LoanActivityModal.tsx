@@ -35,6 +35,43 @@ export interface LoanRow extends DemoLoan {
   availablePayments: LoanPayment[];
 }
 
+export function extractLiveLoans(raw: unknown): LoanRow[] | null {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).loans)
+      ? ((raw as Record<string, unknown>).loans as unknown[])
+      : null;
+  if (!list) return null;
+  return (list as Array<Record<string, unknown>>).map((l, idx) => {
+    const rawKind = String(l.loan_kind ?? "Term Loan").toLowerCase();
+    const kind: DemoLoan["kind"] =
+      rawKind.includes("line") || rawKind.includes("loc") ? "Line of Credit" : "Term Loan";
+    const principalRaw = String(
+      l.current_principal_balance ??
+        l.current_principal ??
+        l.principal_balance ??
+        l.original_principal ??
+        "0.00",
+    );
+    return {
+      id: String(l.loan_id ?? l.id ?? `LN-${idx + 1}`),
+      lender: String(l.lender_name ?? "Lender"),
+      glAccount: String(l.liability_account ?? (kind === "Line of Credit" ? "2310" : "2500")),
+      kind,
+      principalRemaining: principalRaw,
+      aprPct: String(l.apr_percent ?? l.apr ?? "0.00"),
+      scheduledPayment: String(l.scheduled_payment ?? "0"),
+      paymentFrequency: (l.payment_frequency ?? "monthly") as LoanRow["paymentFrequency"],
+      availablePayments: Array.isArray(l.available_payments) ? l.available_payments : [],
+      nextDueDate: String(l.next_due_date ?? ""),
+      maturityDate: String(l.maturity_date ?? ""),
+      originalPrincipal: String(l.original_principal ?? principalRaw),
+      startDate: String(l.origination_date ?? ""),
+      notes: typeof l.notes === "string" ? l.notes.trim() : "",
+    };
+  });
+}
+
 export function frequencyLabel(loan: LoanRow) {
   const period = { monthly: "monthly", quarterly: "quarterly", semi_annual: "twice a year", annual: "yearly" };
   return period[loan.paymentFrequency];
@@ -64,7 +101,8 @@ function cents(value: string) {
   return Math.round(parseDecimal(value) * 100);
 }
 
-export function LoanActivityModal({ loan, onClose, onSaved }: {
+export function LoanActivityModal({ loan, onClose, onSaved, linkOnly }: {
+  linkOnly?: boolean;
   loan: LoanRow;
   onClose: () => void;
   onSaved: () => void;
@@ -182,7 +220,7 @@ export function LoanActivityModal({ loan, onClose, onSaved }: {
           <div>{line ? "Estimated interest" : "Scheduled payment"}<strong>{formatMoney(loan.scheduledPayment)} {frequencyLabel(loan)}</strong></div>
           {loan.startDate && <div>Opened<strong>{formatShortDate(loan.startDate, true)}</strong></div>}
         </div>
-        <div className="subtabs" role="tablist" aria-label="Loan activity">
+        {!linkOnly && <div className="subtabs" role="tablist" aria-label="Loan activity">
           {(["existing", "pay", ...(line ? ["draw"] as const : []), "schedule"] as const).map((key) => (
             <button key={key} type="button" className={`subtab${tab === key ? " active" : ""}`}
               role="tab" aria-selected={tab === key} disabled={saving} onClick={() => setTab(key)}>
@@ -190,7 +228,7 @@ export function LoanActivityModal({ loan, onClose, onSaved }: {
               {key === "existing" && loan.availablePayments.length > 0 && <span className="tab-count">{loan.availablePayments.length}</span>}
             </button>
           ))}
-        </div>
+        </div>}
         {tab === "schedule" ? (
           <div className="table-wrap">
             {schedule.isError ? (

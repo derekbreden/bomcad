@@ -50,7 +50,7 @@ use crate::ag_domain::{
 use crate::assets_loans::{
     Form1099Type, Iris1099Row, LoanKind, build_1099_iris_export, collect_1099_summary_and_journals,
     form_1099_threshold, list_fixed_assets, list_loan_draws,
-    list_loan_payments, list_loans,
+    list_loan_payments, loan_summaries,
 };
 use crate::banking::{
     PaperReconcileStatusRequest, bank_statement_document, list_statement_lines, statement_dates,
@@ -2708,7 +2708,7 @@ fn build_loan_loc_interest_csv(
     from: NaiveDate,
     to: NaiveDate,
 ) -> ErpResult<String> {
-    let loans = list_loans(ws)?;
+    let loans = loan_summaries(ws)?;
     let all_draws = list_loan_draws(ws, None, None)?;
     let all_payments = list_loan_payments(ws, None, None)?;
     let ccy = ws.currency();
@@ -2726,10 +2726,28 @@ fn build_loan_loc_interest_csv(
         "period_interest_paid",
         "ending_principal_balance",
         "status",
+        "possible_checkbook_payments_excluded_from_schedule",
     ])
     .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
 
-    for loan in loans.into_iter().filter(|l| l.origination_date <= to) {
+    for summary in loans.into_iter().filter(|l| l.loan.origination_date <= to) {
+        let loan = summary.loan;
+        let pending = summary
+            .available_payments
+            .iter()
+            .filter(|payment| payment.date <= to)
+            .filter_map(|payment| {
+                let check = payment.checkbook.as_ref()?;
+                Some(format!(
+                    "{} {} (principal {} + interest {})",
+                    payment.date,
+                    check.reference,
+                    fmt_money_2(payment.principal_amount),
+                    fmt_money_2(payment.interest_amount)
+                ))
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
         let period_draws: Decimal = all_draws
             .iter()
             .filter(|d| d.loan_id == loan.loan_id && d.date >= from && d.date <= to)
@@ -2758,7 +2776,9 @@ fn build_loan_loc_interest_csv(
         let ending_principal =
             round_ccy(loan.original_principal + cum_draws_to - cum_principal_to, ccy)
                 .max(Decimal::ZERO);
-        let status_as_of = if loan.loan_kind == LoanKind::TermLoan && ending_principal.is_zero() {
+        let status_as_of = if !pending.is_empty() {
+            "review_payment"
+        } else if loan.loan_kind == LoanKind::TermLoan && ending_principal.is_zero() {
             "paid_off"
         } else {
             "active"
@@ -2779,6 +2799,7 @@ fn build_loan_loc_interest_csv(
             &fmt_money_2(period_interest),
             &fmt_money_2(ending_principal),
             status_as_of,
+            &pending,
         ])
         .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
     }
