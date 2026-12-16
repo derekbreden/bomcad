@@ -9,6 +9,7 @@ import {
   FileUp,
   Plus,
   RotateCw,
+  Search,
   Trash2,
   ZoomIn,
   ZoomOut,
@@ -33,6 +34,7 @@ import type { JournalEntryView } from "../../../types/domain";
 import { AccountSearchSelect, pickDefaultAccount } from "./SearchSelect";
 import { getHumanEntryDescription, type JournalEntryWithHumanDesc } from "./booksExportUtils";
 import { JournalEntrySelect } from "./JournalEntrySelect";
+import { statementAmount } from "./statementAmount";
 import "./receiptReview.css";
 
 export interface ApprovedReceiptSplit {
@@ -223,6 +225,13 @@ function extractApprovedTotal(r: Record<string, unknown>): string | null {
     if (normalizeZero(sum) > 0) return sum.toFixed(2);
   }
   return null;
+}
+
+function receiptTotalText(total: string | null | undefined): string | null {
+  const value = total?.trim() ?? "";
+  if (!/^-?\$?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)$/.test(value)) return null;
+  const amount = Number(value.replace(/[$,]/g, ""));
+  return Number.isFinite(amount) ? formatMoney(amount) : null;
 }
 
 function extractLiveReceipts(raw: unknown): LiveReceiptRecord[] {
@@ -593,6 +602,7 @@ export function ReceiptInboxPanel({ coaAccounts }: ReceiptInboxPanelProps) {
   >({});
   const [loadingEntryId, setLoadingEntryId] = useState<string | null>(null);
 
+  const [totalFilter, setTotalFilter] = useState("");
   const [capturingNative, setCapturingNative] = useState(false);
   const [draggingFiles, setDraggingFiles] = useState(false);
   const [uploadingBatch, setUploadingBatch] = useState(false);
@@ -866,8 +876,22 @@ export function ReceiptInboxPanel({ coaAccounts }: ReceiptInboxPanelProps) {
     });
   };
 
-  const toReviewCount = liveReceipts.filter((r) => r.status !== "approved").length;
   const canUpload = caps.can_post_journal;
+  const filteringByTotal = totalFilter.trim().length > 0;
+  const matchingTotal = receiptTotalText(statementAmount(totalFilter));
+  const receiptRows = liveReceipts.flatMap((rec) => {
+    const localMeta = approvedMetaById[rec.receipt_id];
+    const isApproved = rec.status === "approved" || Boolean(localMeta);
+    const journalId = rec.linked_journal_id || localMeta?.journalId;
+    const postedEntry = journalId ? postedJournalById.get(journalId) : undefined;
+    const postedTotal = isApproved
+      ? (rec.approved_total ?? localMeta?.total ?? (postedEntry ? computePostedReceiptTotal(postedEntry) : null))
+      : null;
+    const displayTotal = receiptTotalText(postedTotal ?? rec.extracted.total);
+    if (filteringByTotal && (matchingTotal === null || displayTotal !== matchingTotal)) return [];
+    return [{ rec, localMeta, isApproved, postedEntry, postedTotal, displayTotal }];
+  });
+  const toReviewCount = receiptRows.filter(({ rec }) => rec.status !== "approved").length;
 
   return (
     <>
@@ -875,6 +899,20 @@ export function ReceiptInboxPanel({ coaAccounts }: ReceiptInboxPanelProps) {
         <div className="card-header">
           <h2 className="card-title">Receipts</h2>
           <div className="card-header-side">
+            {liveReceipts.length > 0 && (
+              <label className="table-search" style={{ width: 168 }}>
+                <Search size={13} aria-hidden="true" style={{ flexShrink: 0 }} />
+                <input
+                  type="search"
+                  inputMode="decimal"
+                  placeholder="Filter by total…"
+                  aria-label="Filter receipts by total"
+                  aria-invalid={filteringByTotal && matchingTotal === null}
+                  value={totalFilter}
+                  onChange={(e) => setTotalFilter(e.target.value)}
+                />
+              </label>
+            )}
             {toReviewCount > 0 && (
               <span className="cell-muted">{countOf(toReviewCount, "receipt")} to review</span>
             )}
@@ -897,7 +935,12 @@ export function ReceiptInboxPanel({ coaAccounts }: ReceiptInboxPanelProps) {
             {receiptsQuery.isLoading ? "Loading receipts…" : "No receipts uploaded yet."}
           </div>
         )}
-        {liveReceipts.length > 0 && (
+        {filteringByTotal && receiptRows.length === 0 && liveReceipts.length > 0 && (
+          <div className="card-body cell-muted" role="status">
+            {matchingTotal === null ? "Enter a total such as 47.83." : "No receipts with that total."}
+          </div>
+        )}
+        {receiptRows.length > 0 && (
           <div className="table-wrap">
             <table className="data-table stack-on-phone">
               <thead>
@@ -911,20 +954,7 @@ export function ReceiptInboxPanel({ coaAccounts }: ReceiptInboxPanelProps) {
                 </tr>
               </thead>
               <tbody>
-                {liveReceipts.map((rec) => {
-                    const localMeta = approvedMetaById[rec.receipt_id];
-                    const isApproved = rec.status === "approved" || Boolean(localMeta);
-                    const postedEntry = rec.linked_journal_id
-                      ? postedJournalById.get(rec.linked_journal_id)
-                      : localMeta?.journalId
-                        ? postedJournalById.get(localMeta.journalId)
-                        : undefined;
-                    const postedTotal = isApproved
-                      ? (rec.approved_total ??
-                          localMeta?.total ??
-                          (postedEntry ? computePostedReceiptTotal(postedEntry) : null))
-                      : null;
-                    const displayTotal = postedTotal ?? rec.extracted.total;
+                {receiptRows.map(({ rec, localMeta, isApproved, postedEntry, postedTotal, displayTotal }) => {
                     const approvedVendor = isApproved
                       ? (rec.approved_vendor?.trim() ||
                           localMeta?.vendor?.trim() ||
@@ -1067,7 +1097,7 @@ export function ReceiptInboxPanel({ coaAccounts }: ReceiptInboxPanelProps) {
                               : undefined
                         }
                       >
-                        <div>{displayTotal ? formatMoney(displayTotal) : "—"}</div>
+                        <div>{displayTotal ?? "—"}</div>
                       </td>
                       <td className="nowrap" data-label="Status">
                         <span className={`status-signal ${rec.status === "approved" ? "ok" : "warn"}`}>

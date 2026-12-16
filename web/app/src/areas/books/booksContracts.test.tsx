@@ -4003,7 +4003,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     });
   });
 
-  it("ReceiptInboxPanel lists receipts by date, vendor and total, previews approved receipts and shows the image above the receipt's text, folded, in View entry", async () => {
+  it("filters receipts by their displayed total and opens the selected original", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
@@ -4028,7 +4028,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
                 approved_date: "2026-06-14",
                 approved_total: "315.40",
                 ocr_raw_text: "MIDWEST IMPLMT\nFILTER KIT 315.40",
-                extracted: { vendor: "Midwest Implement", date: "2026-06-14", total: "315.40", suggested_category: "6280" },
+                extracted: { vendor: "Midwest Implement", date: "2026-06-14", total: "47.83", suggested_category: "6280" },
               },
               {
                 receipt_id: "RCP-PEND-2",
@@ -4037,8 +4037,21 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
                 filename: "shop-supplies.png",
                 mime_type: "image/png",
                 status: "needs_review",
-                extracted: { vendor: "Tractor Supply", date: "2026-06-15", total: "89.95", suggested_category: "6280" },
+                extracted: { vendor: "Tractor Supply", date: "2026-06-15", total: "47.83", suggested_category: "6280" },
               },
+              ...[
+                { id: "DUPLICATE-TOTAL", vendor: "Ridge Hardware", total: "47.8300" },
+                { id: "LARGER-TOTAL", vendor: "Central Supply", total: "147.83" },
+                { id: "ZERO-TOTAL", vendor: "Pine Supply", total: "0.00" },
+                { id: "UNKNOWN-TOTAL", vendor: "Cedar Parts", total: null },
+              ].map(({ id, vendor, total }) => ({
+                receipt_id: id,
+                attachment_id: "ATT-" + id,
+                filename: id.toLowerCase() + ".png",
+                mime_type: "image/png",
+                status: "needs_review",
+                extracted: { vendor, date: "2026-06-16", total, suggested_category: "6280" },
+              })),
             ],
           },
         });
@@ -4091,6 +4104,31 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     expect(inbox).toHaveTextContent("Jun 14, 2026");
     expect(inbox).not.toHaveTextContent("RCP-APP-1");
     expect(inbox).not.toHaveTextContent("tractor-parts.jpg");
+
+    const totalFilter = within(inbox).getByRole("searchbox", { name: "Filter receipts by total" });
+    const filter = (value: string) => fireEvent.change(totalFilter, { target: { value } });
+    for (const amount of ["47.83", "$47.83"]) {
+      filter(amount);
+      expect(within(inbox).getAllByText("$47.83")).toHaveLength(2);
+      expect(within(inbox).getByText("2 receipts to review")).toBeVisible();
+      expect(within(inbox).getByRole("row", { name: /Jun 15, 2026.*Tractor Supply.*To review/ })).toBeVisible();
+      expect(within(inbox).getByRole("row", { name: /Jun 16, 2026.*Ridge Hardware.*To review/ })).toBeVisible();
+      expect(within(inbox).queryByText("Central Supply")).toBeNull();
+      expect(within(inbox).queryByText("Midwest Implement")).toBeNull();
+    }
+    filter("unknown");
+    expect(within(inbox).getByRole("status")).toHaveTextContent("Enter a total");
+    expect(within(inbox).queryByText("Pine Supply")).toBeNull();
+    filter("0");
+    expect(within(inbox).getByText("Pine Supply")).toBeVisible();
+    expect(within(inbox).queryByText("Cedar Parts")).toBeNull();
+    filter("47.84");
+    expect(within(inbox).getByRole("status")).toHaveTextContent("No receipts with that total");
+    filter("");
+    expect(within(inbox).getByText("Cedar Parts")).toBeVisible();
+    expect(within(inbox).getByText("Central Supply")).toBeVisible();
+
+    filter("315.40");
     const viewReceiptBtn = await screen.findByTestId("view-receipt-file-RCP-APP-1");
     fireEvent.click(viewReceiptBtn);
     const previewModal = await screen.findByTestId("receipt-file-preview-modal");
@@ -4121,10 +4159,13 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     fireEvent.click(within(entryDrawer).getAllByRole("button", { name: /^Close$/i })[0]);
 
     // Pending receipt approve drawer displays readable code — name label in split account selector
+    filter("$47.83");
     fireEvent.click(screen.getByTestId("approve-receipt-btn-RCP-PEND-2"));
     const approveDrawer = await screen.findByTestId("approve-receipt-drawer");
+    expect(await within(approveDrawer).findByAltText("shop-supplies.png")).toBeVisible();
     const splitAcct = within(approveDrawer).getByTestId("receipt-split-account-0") as HTMLInputElement;
     expect(splitAcct.value).toBe("6280 — Farm Supplies");
+    expect(requests.filter((r) => r.path.endsWith("/books/op/books.receipts.list"))).toHaveLength(1);
   });
 
   it("opens farm registers first and starts each new invoice on the invoices tab with a blank customer", async () => {

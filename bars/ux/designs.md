@@ -201,6 +201,11 @@ chose Open invoices because the repair was already done. After relaunching the p
 reopened his $159 invoice for Blue Acorn Cottage and checked that the labor, outlet and
 open balance were still there.
 
+A new reader on a phone had finished the garage job and searched “free invoice maker on
+phone no signup.” He picked the result that offered a PDF he could keep before emailing
+it. The printable-estimate offer did not appear. The visit ended at the click and he
+would use a photo of the carbon invoice for that day.
+
 ## Ruth needs to distinguish two checks for the same amount
 
 Ruth was checking a bank CSV against a client's Excel register. She chose
@@ -269,6 +274,11 @@ click produced no file in the test. The receipt stayed unposted.
 Upload receipts now sits in the same Books overview header for a new company and one
 with records. In a clean Mac build, one click from the empty overview opened Bills &
 receipts with the file chooser available. The check used the same role that can upload.
+
+The Receipts list now filters by the amount shown in the table. In a private check, both
+`47.83` and `$47.83` kept the two matching receipts and their different vendors and dates
+at desktop width and 375 pixels. Review reopened the selected original. Clearing the
+filter returned the $147.83 receipt, and filtering used the rows already on screen.
 
 ## Kelly needs to spot gaps before an ECO review
 
