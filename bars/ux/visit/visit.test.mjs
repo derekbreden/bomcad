@@ -105,6 +105,13 @@ test("A captured search keeps the observed order and a choice to leave", async t
   const alternative = await route(original.list[0].url);
   assert.equal(alternative.status, 204);
   assert(room.left);
+  writeFileSync(path, JSON.stringify({ ...original, proposedPosition: 2 }));
+  room.searchCapture = readSearchCapture(path);
+  const proposed = await route(search + "?q=" + encodeURIComponent(original.query));
+  assert.equal(proposed.body, page.body);
+  assert.equal(room.state.searches.at(-1).proposedPosition, 2);
+  writeFileSync(path, JSON.stringify({ ...original, proposedPosition: 3 }));
+  assert.throws(() => readSearchCapture(path), /position in the result list/);
   writeFileSync(path, JSON.stringify({ ...original, list: [{ title: "Local file", url: "file:///tmp/example" }] }));
   assert.throws(() => readSearchCapture(path), /public web URLs/);
 });
@@ -190,7 +197,7 @@ test("An earlier exit takes priority even when the next comparison starts from t
   assert.throws(() => repeat({ ...original, kind: "script" }, dir, out), /completed reader/);
 });
 
-test("An observed search choice supplies the reason when search is still first", () => {
+test("An observed search choice supplies the reason when search is still first", t => {
   const previous = { step: "Search", visit: "controlled", screen: 2, reason: "Unrelated examples" };
   const replay = reader(["Search", "Search"], "study limit");
   replay.frames[0].url = search + "?q=Parts";
@@ -201,6 +208,13 @@ test("An observed search choice supplies the reason when search is still first",
   assert.equal(next.first.step, "Search");
   assert.equal(next.first.visit, "captured");
   assert.equal(next.first.reason, replay.frames[0].note);
+  const out = folder(t);
+  const captured = record(out, replay);
+  replay.searches[0].proposedPosition = 2;
+  assert.equal(handoff(replay, "proposed", next.first).first.visit, "captured");
+  const html = readFileSync(report(out, [{ dir: captured }, { dir: record(out, replay) }]), "utf8");
+  assert.match(html, /Captured search · 2026/);
+  assert.match(html, /Search replay · Proposed result at position 2/);
 });
 
 test("Recovering alone, a skipped step and broken controls do not establish a product failure", () => {

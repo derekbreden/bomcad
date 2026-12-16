@@ -6,10 +6,14 @@ export const origin = "https://bomcad.com/";
 export const download = "https://github.com/derekbreden/bomcad/releases/latest/download/Bomcad-mac.dmg";
 
 export function readSearchCapture(path) {
-  const { query, capturedAt, list } = JSON.parse(readFileSync(path, "utf8"));
+  const { query, capturedAt, list, proposedPosition } = JSON.parse(readFileSync(path, "utf8"));
   if (typeof query !== "string" || !query.trim() ||
       typeof capturedAt !== "string" || !Number.isFinite(Date.parse(capturedAt)) || !Array.isArray(list)) {
     throw Error("A search capture needs the query, capture time and ordered results.");
+  }
+  if (proposedPosition !== undefined &&
+      (!Number.isInteger(proposedPosition) || proposedPosition < 1 || proposedPosition > list.length)) {
+    throw Error("The proposed result must have a position in the result list.");
   }
   const site = new URL(origin);
   const entries = list.map(result => {
@@ -28,7 +32,7 @@ export function readSearchCapture(path) {
     }
     return { title, description, url: url.href };
   });
-  return { query: query.trim(), capturedAt: new Date(capturedAt).toISOString(), list: entries };
+  return { query: query.trim(), capturedAt: new Date(capturedAt).toISOString(), list: entries, proposedPosition };
 }
 
 // Synthetic alternatives are exits. There is no second product under evaluation.

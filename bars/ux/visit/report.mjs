@@ -37,6 +37,8 @@ const badge = (label, value) => `<div><dt>${label}</dt><dd>${html(value)}</dd></
 function column(v, title, path, priority) {
   const { frames, report: r, build } = v;
   const capture = v.searches?.find(s => s.capturedAt);
+  const searchLabel = capture?.proposedPosition
+    ? `Search replay · Proposed result at position ${capture.proposedPosition}` : "Captured search";
   const pathTo = f => html([path, f.file].filter(Boolean).join("/"));
   const first = frames.find(f => f.downloaded);
   const app = frames.find(f => f.surface === build.mode);
@@ -66,7 +68,7 @@ function column(v, title, path, priority) {
     <div>
       <div class="caption">${html(title)} · ${assisted ? "Assisted preview" : app ? build.mode : "Browser"}</div>
       <h2>${html(finding(v))}</h2>
-      ${capture ? `<aside>Captured search · ${html(capture.capturedAt.replace("T", " ").slice(0, 16))} UTC</aside>` : ""}
+      ${capture ? `<aside>${html(searchLabel)} · ${html(capture.capturedAt.replace("T", " ").slice(0, 16))} UTC</aside>` : ""}
       ${conditional ? `<aside><strong>Conditional</strong> · ${html(priority.gaps.join(" "))}</aside>` : ""}
     </div>
     <nav>${points.map(f => button(f, label(f))).join('<span>›</span>')}</nav>
@@ -129,7 +131,7 @@ ${visits.map((v, i) => column(v, labels[i],
   relative(output, sources[i].dir).split("/").map(encodeURIComponent).join("/"), priorities[i])).join("")}
 </div>
 <footer>${visits.some(v => v.searches?.some(s => s.capturedAt))
-  ? "Captured searches replay the recorded results in order. Bomcad links open the prepared site. "
+  ? "Replays keep the captured results in order. A proposed result appears at its study position. Bomcad links open the prepared site. "
   : ""}Controlled searches use the ${base.entry === "home" ? "home page" : "closest matching page"} with its local title and description alongside study alternatives. Times start with the build request and include model time. Select any screen to see it full size.</footer></main>
 <script>
 for(const article of document.querySelectorAll("article")){

@@ -102,7 +102,7 @@ export class Room {
       const capture = q.trim() === this.searchCapture?.query ? this.searchCapture : undefined;
       const list = capture?.list ?? results(this.site, q, this.entry);
       this.state.searches ??= [];
-      this.state.searches.push({ query: q, list, capturedAt: capture?.capturedAt });
+      this.state.searches.push({ query: q, list, capturedAt: capture?.capturedAt, proposedPosition: capture?.proposedPosition });
       return route.fulfill({ contentType: "text/html", body: searchPage(q, list) });
     }
     if (url.origin + "/" === origin) {

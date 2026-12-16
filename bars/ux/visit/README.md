@@ -70,6 +70,11 @@ The replay preserves which results appeared and their order. A Bomcad result ope
 prepared checkout. Choosing another result ends the visit at that choice, as a controlled
 visit does. A different query uses the controlled search. The report shows the capture time.
 
+To try an offer among those same results, insert it in a copy of the capture and set
+`proposedPosition` to its one-based position in the list. Keep the original capture for
+the live result order. The reader sees the offer as a result. The replay identifies its
+position as part of the study.
+
 ## Measuring the loop
 
 Every invocation starts with new output, a private home and an empty profile. The page

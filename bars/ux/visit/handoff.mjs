@@ -87,7 +87,7 @@ export function handoff(visit, dir, earlier) {
   const current = stopped(visit, dir);
   const searchUrl = current?.step === "Search" && decisionFrame(visit)?.url;
   const captured = searchUrl && visit.searches?.some(search =>
-    search.capturedAt && search.query === new URL(searchUrl).searchParams.get("q"));
+    search.capturedAt && !search.proposedPosition && search.query === new URL(searchUrl).searchParams.get("q"));
   const first = earliest(captured && current, earlier, visit.priority?.first, current);
   const gaps = limits(visit);
   if (first && first.visit !== basename(dir)) gaps.push("The earlier stop still needs an unaided check.");
