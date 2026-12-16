@@ -85,6 +85,11 @@ it("confirms one shipment against actual cost, preserving the unmodified revisio
     {lines: [{qty: "1", unit_cost: "95.250000"}]},
   ]);
   expect(client.getQueryData(readyKey)).toMatchObject({can_ship: false, order: {status: "shipped"}});
+  await waitFor(() => {
+    expect(screen.getByRole("region", { name: "Build for this order" })).toHaveTextContent("$95.25 materials");
+    expect(screen.queryByText(/Reopen this order/)).not.toBeInTheDocument();
+  });
+  expect(screen.queryByRole("button", { name: "Build 1 unit" })).not.toBeInTheDocument();
   expect(balance(variant)).toBe(0);
   expect(balance("SP-UNIT-01")).toBe(12);
   expect(client.getQueryData(ledgerKey)).toMatchObject({total_value: "2194.50"});

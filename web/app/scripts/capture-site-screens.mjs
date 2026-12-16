@@ -111,6 +111,15 @@ try {
     return { context, page };
   }
 
+  async function capture(page, viewport, file) {
+    await page.screenshot({
+      path: path.join(workspace, `${file}.png`),
+      animations: "disabled",
+      style: ".toast-stack { visibility: hidden !important }",
+    });
+    saveWebp(path.join(workspace, `${file}.png`), file, viewport === PHONE ? 780 : 1600);
+  }
+
   async function shoot(name, viewport, route, tenant, { settle = 0, before, studio } = {}) {
     for (const theme of ["light", "dark"]) {
       const file = `${name}-${theme}`;
@@ -118,10 +127,7 @@ try {
       const { context, page } = await open(viewport, theme, route, tenant, studio);
       if (before) await before(page);
       if (settle) await page.waitForTimeout(settle);
-      await page.evaluate(() => document.querySelectorAll(".toast-stack").forEach((el) => el.remove()));
-      const png = path.join(workspace, `${file}.png`);
-      await page.screenshot({ path: png });
-      saveWebp(png, file, viewport === PHONE ? 780 : 1600);
+      await capture(page, viewport, file);
       await context.close();
     }
   }
@@ -238,6 +244,68 @@ try {
     },
     settle: 500,
   });
+  for (const viewport of [DESKTOP, PHONE]) {
+    for (const theme of ["light", "dark"]) {
+      const suffix = `${viewport === PHONE ? "-mobile" : ""}-${theme}`;
+      const needs = name => wanted(name) || wanted(name + suffix);
+      if (!["change-price", "change-review", "change-build", "change-margin"].some(needs)) continue;
+      const { context, page } = await open(viewport, theme, "engineering/materials?tab=change", null, "bom");
+      const click = name => page.getByRole("button", { name, exact: true }).click();
+      const record = async (name, area) => {
+        if (!needs(name)) return;
+        await area.evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
+        await capture(page, viewport, name + suffix);
+      };
+      await study(page);
+      await click("Check clearance");
+      await page.getByText("4 mm clear", { exact: true }).waitFor();
+      await click("Close model");
+      await page.getByLabel("Unit price", { exact: true }).fill("150.00");
+      await page.getByLabel("Reason for the change").fill("Check the second enclosure on the clamp.");
+      await page.getByLabel("Customer description").fill("Ranch water monitor with two sealed telemetry cores");
+      await click("Draft quote");
+      await page.getByTestId("std-quote-customer-select").selectOption("C-RANCH");
+      await record("change-price", page.getByTestId("quote-price-0"));
+      await page.getByTestId("save-standard-quote-btn").click();
+      await click("Record as sent");
+      await click("I sent this quote");
+      await click("Record acceptance");
+      await page.getByLabel("Customer reference or PO").fill("HPR-834");
+      await click("Customer accepted");
+      await click("Send for verification");
+      const confirm = page.getByTestId("issue-transition-confirm-btn");
+      for (const [action, note] of [
+        ["Record verification", "Checked both enclosures on the clamp at 80 mm centers."],
+        ["Approve revision", "Release the twenty monitors to production."],
+      ]) {
+        await click(action);
+        await page.locator("form:has([data-testid=issue-transition-confirm-btn]) textarea").fill(note);
+        await confirm.click();
+        await confirm.waitFor({ state: "hidden" });
+      }
+      const review = page.getByRole("region", { name: "Engineering review" });
+      await review.getByText(/Revision approved/).first().waitFor();
+      await record("change-review", review);
+      await click("Return to quote");
+      await click("Create order");
+      await page.locator('button[form="award-quote-form"]').click();
+      const build = page.getByRole("region", { name: "Build for this order" });
+      await build.getByLabel("Unit cost").fill("30");
+      await record("change-build", build);
+      await click("Receive 37");
+      await click("Build 20 units");
+      await build.getByText(/20 units built/).waitFor();
+      await click("Ship order");
+      await click("Confirm shipment");
+      const margin = page.getByRole("region", { name: "Order margin" });
+      await margin.getByText(/1,062\.00/).first().waitFor();
+      await build.getByText(/20 units built/).waitFor();
+      const toggle = margin.locator(".om-heading");
+      if (await toggle.getAttribute("aria-expanded") === "false") await toggle.click();
+      await record("change-margin", margin);
+      await context.close();
+    }
+  }
   await pair("assembly", "engineering/materials", sunpulse, { before: (page) => assembly(page, 1) });
   await pair("assembly-run", "engineering/materials", sunpulse, { before: (page) => assembly(page, 50) });
   await pair("assembly-uses", "engineering/materials", sunpulse, {

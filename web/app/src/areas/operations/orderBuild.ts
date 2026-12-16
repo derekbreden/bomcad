@@ -27,7 +27,7 @@ export function orderBuild(client: QueryClient, tenant: string, order: SalesOrde
   }
   const saved = read<Master<SalesOrderRecord>>(client, ["master-sales-orders", tenant]).items
     .find(row => !row.archived && row.data.company === company && row.data.id === order.id)?.data;
-  if (!saved || saved.status !== "confirmed" || saved.lines[0]?.item_id !== line.item_id ||
+  if (!saved || saved.lines[0]?.item_id !== line.item_id ||
       saved.plant_id !== plant || saved.lines[0]?.qty_ordered !== line.qty_ordered) {
     throw new Error("Reopen this order to check its current status.");
   }
@@ -41,6 +41,9 @@ export function orderBuild(client: QueryClient, tenant: string, order: SalesOrde
   if (!source || !location) throw new Error("Check this assembly and its stock location.");
   const receipt = history.find(m => m.reference === order.id && m.part_id === line.item_id &&
     m.movement_type === "GoodsReceipt" && !m.reversed);
+  if (!receipt && saved.status !== "confirmed") {
+    throw new Error("Reopen this order to check its current status.");
+  }
   const items = catalog.items.filter(r => !r.archived).map(r => r.data);
   const common = { tenant, company, plant, location, currency: order.currency, receipt: order.id };
   if (!receipt && catalog.items.some(row => row.data.id === line.item_id)) {

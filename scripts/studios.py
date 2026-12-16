@@ -163,6 +163,12 @@ def try_it(key, *, bracket=False):
 
 # The desktop image is 1600 by 1000. Drawers and dialogs start at their own edge.
 CROPS = {
+    "change": (690, 0, 910, 995),
+    "clearance": (690, 246, 910, 515),
+    "change-price": (282, 58, 1300, 735),
+    "change-review": (700, 0, 900, 985),
+    "change-build": (845, 0, 755, 850),
+    "change-margin": (845, 0, 755, 890),
     "assembly": (283, 58, 1300, 625),
     "assembly-run": (283, 58, 1300, 625),
     "assembly-uses": (700, 0, 900, 485),

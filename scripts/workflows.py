@@ -124,13 +124,16 @@ class Workflow(NamedTuple):
 
 WORKFLOWS = {
     "change-preview": Workflow(
-        "bom", "Design change", "Will it fit? What will it cost?",
-        "Try a change to the Ranch Water Monitor. Check the fit and the cost of twenty units before committing to a revision.",
-        "ECO engineering change order clearance test interference check design CAD assembly BOM cost revision compare",
+        "bom", "Design change", "Can we fit a second core and still make money?",
+        "High Plains wants 20 Ranch Water Monitors with twice the telemetry hardware. Try the new layout, quote the batch and see what’s left after the goods ship.",
+        "ECO engineering change order clearance test interference check design CAD assembly BOM cost revision quote estimate build shipment margin profit compare",
         (
             ("change", "Add a second core", "Set the batch to 20. Choose the sealed telemetry core and change its quantity to 2. Materials rise by $930. See which parts are short and which orders need review."),
-            ("clearance", "Move the bracket", "Choose Check clearance. Move the bracket +1 mm along X and check the overlap with the pump. Reset it to see the original gap."),
-            ("assembly-uses", "Take it to review", "Save the brief to share the quantities, cost and measurement. Check Where used on the parts list. In your own company you can start an engineering change for review."),
+            ("clearance", "Check the two housings", "Choose Check clearance. The clamp holds the cores 80 mm apart, leaving a 4 mm gap between the walls. Try 76 mm to make them touch, then 74 mm to see the overlap. Choose Clamp centers to restore the fit."),
+            ("change-price", "Quote $150 each", "Close the model. Set the unit price to $150 and enter a reason for the change. Draft a quote for High Plains Ranch Supply. The customer sees $3,000. Your estimate shows $2,055 for materials, leaving $945 before labor, freight and other costs."),
+            ("change-review", "Get approval for revision B", "Review the sample quote. Record it as sent, then record acceptance with PO HPR-834. Send the change for verification. Check the 4 mm gap on the ticket, record verification and approve the revision. Each decision keeps its own note."),
+            ("change-build", "Build 20 and keep 15 boards in reserve", "Return to the quote and create the order. You need 40 boards and have 18. Keep the safety stock, set the unit cost to $30 and receive 37 boards. Build the 20 monitors. The original 12 monitors stay on the shelf."),
+            ("change-margin", "Trace the extra $117", "Choose Ship order and confirm the shipment. Open Order margin. The sample values the goods at $1,938, leaving $1,062 of the $3,000 sale. That’s $117 more than you expected. Try recording freight to see how much of the gain you keep."),
         ),
         start="change",
     ),
