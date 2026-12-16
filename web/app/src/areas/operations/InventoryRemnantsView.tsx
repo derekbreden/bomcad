@@ -2,7 +2,7 @@ import { PriceTags } from "./PriceTags";
 import { priceUnit, unitOptions } from "../../lib/stockUnits";
 import { sampleCompanies } from "../../lib/studios";
 import { inBrowserSample } from "../../lib/browserSample";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import {
@@ -1108,6 +1108,60 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     retry: false,
   });
 
+  const canRefreshShelf = isLiveServerConnected && liveAuthenticated && !inBrowserSample;
+  const shelfCompany = JSON.stringify([activeTenant, activeCompany, authUser?.email]);
+  const shelfView = JSON.stringify([subtab, shelfPlantFilter, shelfFilter, shelfSearch]);
+  const shelfRequest = useRef<symbol>(undefined);
+  const [shelfCheck, setShelfCheck] = useState<{ company: string; status: "checking" | "failed" | "changed" }>();
+  useLayoutEffect(() => {
+    setShelfCheck(check => {
+      if (!check || check.company !== shelfCompany || !canRefreshShelf) return undefined;
+      return check.status === "checking" ? { ...check, status: "changed" } : check;
+    });
+    return () => { shelfRequest.current = undefined; };
+  }, [canRefreshShelf, shelfCompany, shelfView]);
+
+  const shelfReads = [itemsQuery, stockQuery, multiPlantStockQuery];
+  const checkingShelf = shelfCheck?.status === "checking" || shelfReads.some(read => read.isFetching);
+  const shelfUnavailable = shelfReads.some(read => read.isError || read.isPaused);
+  const lastStockCheck = Math.min(stockQuery.dataUpdatedAt, multiPlantStockQuery.dataUpdatedAt);
+  const shelfCheckFailed = shelfCheck?.status === "failed" || shelfCheck?.status === "changed"
+    || (shelfCheck?.status !== "checking" && shelfUnavailable);
+  let shelfCheckText = "Checking stock…";
+  if (shelfCheck?.status === "changed") {
+    shelfCheckText = "Counts may be out of date. Refresh stock to check this view.";
+  } else if (shelfCheckFailed) {
+    shelfCheckText = lastStockCheck ? "Couldn’t refresh stock. Counts may be out of date." : "Couldn’t check stock.";
+  } else if (!checkingShelf && lastStockCheck) {
+    shelfCheckText = "Last stock check " + new Date(lastStockCheck).toLocaleString(undefined, {
+      month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit",
+    });
+  }
+
+  const refreshShelf = async () => {
+    const request = Symbol();
+    shelfRequest.current = request;
+    setShelfCheck({ company: shelfCompany, status: "checking" });
+    try {
+      const [items, ledger, supply] = await Promise.all([
+        shelf.items.queryFn(), shelf.ledger.queryFn(), shelf.supply.queryFn(),
+      ]);
+      if (shelfRequest.current !== request) return;
+      if (!Array.isArray(ledger.positions) || !Array.isArray(supply.parts)) {
+        throw new Error("Stock counts are unavailable.");
+      }
+      const checkedAt = { updatedAt: Date.now() };
+      queryClient.setQueryData(shelf.items.queryKey, items, checkedAt);
+      queryClient.setQueryData(shelf.ledger.queryKey, ledger, checkedAt);
+      queryClient.setQueryData(shelf.supply.queryKey, supply, checkedAt);
+      setShelfCheck(undefined);
+    } catch {
+      if (shelfRequest.current === request) setShelfCheck({ company: shelfCompany, status: "failed" });
+    } finally {
+      if (shelfRequest.current === request) shelfRequest.current = undefined;
+    }
+  };
+
   const remnantsQuery = useQuery({
     queryKey: ["ledger-remnants", activeTenant],
     queryFn: () => bomcadApi.getRemnants(activeTenant, { company: activeCompany }),
@@ -1149,7 +1203,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     retry: false,
   });
 
-  useQueryErrorToast("the stock ledger", stockQuery.error, liveAuthenticated && subtab === "shelf");
+  useQueryErrorToast("the stock ledger", stockQuery.error, inBrowserSample && liveAuthenticated && subtab === "shelf");
   useQueryErrorToast("purchase orders", posQuery.error, liveAuthenticated && subtab === "purchasing");
   useQueryErrorToast("bar remnants", remnantsQuery.error, liveAuthenticated && subtab === "remnants");
   useQueryErrorToast("stock movements", movementsQuery.error, liveAuthenticated && subtab === "movements");
@@ -3701,6 +3755,10 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
           )}
         </div>
         <div className="page-actions" style={{ flexWrap: "wrap" }}>
+          {subtab === "shelf" && canRefreshShelf && <button type="button" className="btn"
+            onClick={() => void refreshShelf()} disabled={checkingShelf}>
+            <RefreshCw size={13} />Refresh stock
+          </button>}
           {subtab === "shelf" && canAddItem && !shelfLoading && !itemsQuery.isError && !stockQuery.isError && (
             <button className="btn" onClick={() => setImportingStock(true)}><Upload size={13} />Import opening stock</button>
           )}
@@ -3871,6 +3929,8 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
 
       {subtab === "shelf" && (
         <div data-testid="inv-shelf-panel" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
+          {canRefreshShelf && <div className="cell-muted" role={shelfCheckFailed ? "alert" : "status"}
+            style={shelfCheckFailed ? { color: "var(--warn-ink)" } : undefined}>{shelfCheckText}</div>}
           {replacement && canSellHere && <ChooseReplacement id={replacement} company={activeCompany} currency={companyCurrency}
             pending={!!waiting} loading={shelfLoading} failed={itemsQuery.isError || stockQuery.isError}
             find={search => findForSale(search, "", new Set())}

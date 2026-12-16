@@ -845,6 +845,11 @@ The two sign-ins shared a company on a disposable local server. The published te
 requires a reachable HTTPS server and company membership. Jo’s visit ended before either
 step.
 
+With Refresh stock in the same view, the clerk kept her valve search and saw three.
+When one of the count requests failed during another recheck, the shelf kept three and
+said the count might be out of date. A successful retry showed two. These were two
+scripted logins on the same disposable server.
+
 ## A written price for a customer tomorrow
 
 Ray already knows that adding Morgan’s garage outlet will cost $320 in labor and $145 in

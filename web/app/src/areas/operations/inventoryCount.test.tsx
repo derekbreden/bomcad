@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { bomcadApi, BomcadApiError } from "../../api/client";
 import { jsonResp, renderLive } from "../../test/liveView";
@@ -169,6 +169,39 @@ it("keeps viewing stock independent of posting permission", async () => {
   await screen.findByTestId("shelf-row-M8");
   expect(screen.queryByTestId("shelf-count-M8")).toBeNull();
   expect(screen.queryByTestId("shelf-add-item")).toBeNull();
+});
+
+it("refreshes the visible shelf only when every count input succeeds for the same view", async () => {
+  const rows = [{ ...each }];
+  shelf(rows, { can_post_stock: false });
+  const row = await screen.findByTestId("shelf-row-M8");
+  const refresh = screen.getByRole("button", { name: "Refresh stock" });
+  await screen.findByText(/Last stock check/);
+  enter("Find a part or location", "blue");
+  expect(row).toHaveTextContent("35 ea");
+  rows[0] = { ...each, on_hand: "43", available: "33" };
+
+  vi.spyOn(bomcadApi, "getMultiPlantStock").mockRejectedValueOnce(new Error("Stock unavailable."));
+  fireEvent.click(refresh);
+  expect(await screen.findByText("Couldn’t refresh stock. Counts may be out of date.")).toBeVisible();
+  expect(row).toHaveTextContent("35 ea");
+
+  let finishRead: (() => void) | undefined;
+  vi.spyOn(bomcadApi, "getStockLedger").mockImplementationOnce(() => new Promise(resolve => {
+    finishRead = () => resolve({ positions: rows });
+  }));
+  fireEvent.click(refresh);
+  expect(refresh).toBeDisabled();
+  expect(screen.getByText("Checking stock…")).toBeVisible();
+  enter("Find a part or location", "M8");
+  expect(screen.getByText("Counts may be out of date. Refresh stock to check this view.")).toBeVisible();
+  await act(async () => { finishRead?.(); });
+  expect(row).toHaveTextContent("35 ea");
+
+  fireEvent.click(refresh);
+  await screen.findByText(/Last stock check/);
+  expect(row).toHaveTextContent("33 ea");
+  expect(screen.getByLabelText("Find a part or location")).toHaveValue("M8");
 });
 
 it("keeps fractional counts exact", () => {
