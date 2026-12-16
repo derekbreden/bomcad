@@ -9,6 +9,7 @@ import type { StockPositionRow } from "./InventoryRemnantsView";
 afterEach(() => {
   cleanup();
   sessionStorage.clear();
+  localStorage.clear();
   vi.restoreAllMocks();
 });
 
@@ -26,6 +27,43 @@ function open(stock = item, order = vi.fn()) {
   return renderLive("cycles", "smb_general", <CounterSaleDrawer item={stock} company="US01" currency="USD"
     onOrder={order} onSaved={vi.fn()} onClose={vi.fn()} />);
 }
+
+it("keeps an explicit till rate across sales and holds, with one-off overrides and a clear action", () => {
+  const first = open();
+  const field = () => screen.getByLabelText("Sales tax (%)");
+  expect(field()).toHaveValue("");
+  enter("Sales tax (%)", "100.01");
+  expect(screen.queryByRole("button", { name: "Save till rate" })).toBeNull();
+  enter("Sales tax (%)", "7.5");
+  fireEvent.click(screen.getByRole("button", { name: "Save till rate" }));
+  expect(screen.getByRole("button", { name: "Clear saved 7.5%" })).toBeVisible();
+  first.unmount();
+  const second = open();
+  expect(field()).toHaveValue("7.5");
+  fireEvent.click(screen.getByRole("button", { name: "Hold for pickup" }));
+  expect(field()).toHaveValue("7.5");
+  enter("Sales tax (%)", "0");
+  second.unmount();
+  const elsewhere = open({ ...item, shelves: item.shelves.map(row => ({...row, plant: "West"})) });
+  expect(field()).toHaveValue("");
+  elsewhere.unmount();
+  const third = open();
+  expect(field()).toHaveValue("7.5");
+  fireEvent.click(screen.getByRole("button", { name: "Clear saved 7.5%" }));
+  expect(field()).toHaveValue("7.5");
+  third.unmount();
+  open();
+  expect(field()).toHaveValue("");
+});
+
+it("keeps the sale available when this browser cannot save the rate", () => {
+  open();
+  enter("Sales tax (%)", "7.5");
+  vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("storage unavailable"); });
+  fireEvent.click(screen.getByRole("button", { name: "Save till rate" }));
+  expect(screen.getByRole("alert")).toHaveTextContent("Couldn’t save the rate");
+  expect(screen.getByRole("button", { name: "Record cash sale" })).toBeEnabled();
+});
 
 it("rounds the subtotal and then the tax to even in the company's currency", () => {
   expect(saleTotals("1", "0.10", "5", "USD")).toEqual({ subtotal: "0.10", tax: "0.00", paid: "0.10" });

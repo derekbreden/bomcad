@@ -1,3 +1,4 @@
+import { TillTax, useTillTax } from "./TillTax";
 import { HoldForPickup } from "./HoldForPickup";
 import { inBrowserSample } from "../../lib/browserSample";
 import { pickupAtCounter, printShopReceipt, sellAtCounter, sellBasket } from "./sampleCounter";
@@ -80,9 +81,12 @@ export function CounterSaleDrawer(props: Props) {
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
   const [error, setError] = useState("");
-  const [enteredRate, setRate] = useState(pickup?.taxRate ?? "");
+  const selectedShelf = rows[0].location && item.shelves[Number(rows[0].location)];
+  const singlePlant = item.shelves.every(shelf => shelf.plant === item.shelves[0].plant);
+  const plant = selectedShelf ? selectedShelf.plant : singlePlant ? item.shelves[0]?.plant : undefined;
+  const tax = useTillTax(activeTenant, company, plant, pickup);
   const [holding, setHolding] = useState("hold" in props && !!props.hold);
-  const rate = pickup?.taxExempt ? "0" : enteredRate;
+  const rate = pickup?.taxExempt ? "0" : tax.rate;
   const replacement = "replacementCredit" in props ? props.replacementCredit : undefined;
   const [payment, setPayment] = useState<CounterSale["payment"]>(replacement ? "credit" : "cash");
   const [selectedCredit, setSelectedCredit] = useState<AvailableCredit | undefined>(replacement);
@@ -287,7 +291,7 @@ export function CounterSaleDrawer(props: Props) {
           onPick={option => { setRows([...rows, basketRow(option)]); setError(""); cancelAdd(); }} />
       ) : holding && "onOrder" in props ? (
         <HoldForPickup company={company} currency={currency} item={item} plant={stock?.plant}
-          quantity={quantity} price={price} rate={rate} setRate={setRate} busy={busy} setBusy={setBusy}
+          quantity={quantity} price={price} taxField={tax} busy={busy} setBusy={setBusy}
           onBack={() => props.hold ? onClose() : setHolding(false)}
           onSaved={() => { props.onSaved(); onClose(); }}>
           {items}
@@ -301,9 +305,7 @@ export function CounterSaleDrawer(props: Props) {
               <div className="stock-entry-pair">
                 {pickup?.taxExempt ? <div className="field">Sales tax
                   <strong>Tax exempt · 0%</strong>
-                </div> : <label className="field">Sales tax (%)
-                  <input className="input" required inputMode="decimal" value={rate} placeholder="0 for no tax" onChange={e => setRate(e.target.value)} />
-                </label>}
+                </div> : <TillTax field={tax} />}
                 <label className="field">Payment method
                   <select className="select" value={payment} onChange={e => {
                     setPayment(e.target.value as CounterSale["payment"]);
@@ -355,12 +357,13 @@ export function CounterSaleDrawer(props: Props) {
             </fieldset>
           ) : <><strong>{item.name}</strong><p role="alert">No stock available for this sale.</p></>}
           {error && <p role="alert">{error}</p>}
-          {"onOrder" in props && !multiple && item.shelves.some(row => Number(row.available) > 0) && (
+          {"onOrder" in props && !multiple && !replacement && item.shelves.some(row => Number(row.available) > 0) && (
             <button type="button" className="btn" disabled={busy} onClick={() => setHolding(true)}>Hold for pickup</button>
           )}
           <div className="stock-entry-row">
-            {multiple ? <span aria-live="polite">{quantitySummary(rows.map(row => ({ unit: row.item.unit, quantity: row.quantity })))}</span> : "onOrder" in props
-              ? <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => item === first ? props.onOrder(stock?.plant) : props.onOrder(stock?.plant, item.partId)}>Create sales order</button>
+            {multiple ? <span aria-live="polite">{quantitySummary(rows.map(row => ({ unit: row.item.unit, quantity: row.quantity })))}</span>
+              : replacement ? <button type="button" className="btn btn-ghost" disabled={busy} onClick={onClose}>Cancel</button>
+              : "onOrder" in props ? <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => item === first ? props.onOrder(stock?.plant) : props.onOrder(stock?.plant, item.partId)}>Create sales order</button>
               : <button type="button" className="btn btn-ghost" disabled={busy} onClick={onClose}>Back to order</button>}
             {!!item.shelves.length && <button className="btn btn-primary" type="submit" disabled={!valid || busy}>
               {busy ? "Recording…" : pickup ? "Complete pickup" : tender === "cash" ? "Record cash sale" :

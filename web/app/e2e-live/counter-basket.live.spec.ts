@@ -30,6 +30,7 @@ test("two planters share one payment and a return restores just the second item"
     await page.getByTestId("shelf-sell-POT-10").click();
     const form = page.getByRole("dialog", { name: "Counter sale" });
     await form.getByLabel("Sales tax (%)").fill("7.5");
+    await form.getByRole("button", { name: "Save till rate" }).click();
     await form.getByLabel("Payment method").selectOption("card");
     await form.getByRole("button", { name: "Add another item" }).click();
     await form.getByLabel("Add another item").fill("blue 6");
@@ -117,8 +118,9 @@ test("two planters share one payment and a return restores just the second item"
     await capture("replacement");
     await picker.getByRole("button", { name: /Large blue planter/ }).click();
     await expect(form.getByLabel("Payment method")).toHaveValue("credit");
-    await form.getByLabel("Sales tax (%)").fill("7.5");
+    await expect(form.getByLabel("Sales tax (%)")).toHaveValue("7.5");
     await expect(form).toContainText("Hannah Bell");
+    await expect(form.getByRole("button", { name: /Hold for pickup|Create sales order/ })).toHaveCount(0);
     await expect(form).toContainText(/Balance due\s*\$15\.05/);
     await form.getByLabel("Pay balance by").selectOption("cash");
     await form.getByLabel("Cash received").fill("20");

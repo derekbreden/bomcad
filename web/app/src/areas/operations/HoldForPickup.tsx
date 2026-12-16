@@ -9,6 +9,7 @@ import { saleTotals } from "../books/receiptAmounts";
 import type { CounterItem } from "./CounterSale";
 import { refreshShipment } from "./counterCheckout";
 import { NewCustomer, salesCustomersKey } from "./SalesQuoteRecords";
+import { TillTax, type useTillTax } from "./TillTax";
 import { saveSampleOrder } from "./SalesSampleOrders";
 
 interface Props {
@@ -18,8 +19,7 @@ interface Props {
   plant?: string;
   quantity: string;
   price: string;
-  rate: string;
-  setRate: (value: string) => void;
+  taxField: ReturnType<typeof useTillTax>;
   onBack: () => void;
   onSaved: () => void;
   busy: boolean;
@@ -27,7 +27,7 @@ interface Props {
   children: ReactNode;
 }
 
-export function HoldForPickup({ company, currency, item, plant, quantity, price, rate, setRate,
+export function HoldForPickup({ company, currency, item, plant, quantity, price, taxField,
   onBack, onSaved, busy, setBusy, children }: Props) {
   const { activeTenant: tenant, pushToast } = useAppState();
   const client = useQueryClient();
@@ -52,7 +52,8 @@ export function HoldForPickup({ company, currency, item, plant, quantity, price,
   const matches = accounts.filter(c => live || [c.name, c.code, c.phone, c.email].some(value =>
     value?.toLowerCase().includes(text.toLowerCase()))).slice(0, 8);
   const today = todayIsoDate();
-  const tax = customer?.tax_exempt ? "0" : rate.trim();
+  const tax = customer?.tax_exempt ? "0" : taxField.rate.trim();
+  const needsCustomer = !customer && text && !matches.length && (!live || customers.isSuccess) && !customers.isFetching;
   const total = saleTotals(quantity, price, tax || "0", currency);
   const ready = customer && plant && total && pickupDay >= today;
   const save = async () => {
@@ -101,16 +102,14 @@ export function HoldForPickup({ company, currency, item, plant, quantity, price,
           </button>)}
           {customers.isError && <div role="alert">Couldn’t look up customers. <button type="button" className="btn-link"
             onClick={() => void customers.refetch()}>Try again</button></div>}
-          <button type="button" className="btn-link" onClick={() => setAdding(true)}>New customer</button>
+          {!needsCustomer && <button type="button" className="btn-link" onClick={() => setAdding(true)}>New customer</button>}
         </>}
         <div className="stock-entry-pair">
           <label className="field">Pickup date
             <input className="input" required type="date" min={today} value={pickupDay} onChange={e => setDay(e.target.value)} />
           </label>
           {customer?.tax_exempt ? <div className="field">Sales tax<strong>Tax exempt · 0%</strong></div> :
-            <label className="field">Sales tax (%)
-              <input className="input" inputMode="decimal" value={rate} placeholder="At pickup" onChange={e => setRate(e.target.value)} />
-            </label>}
+            <TillTax field={taxField} hold />}
         </div>
         <label className="field">Staff note (optional)
           <textarea className="input" rows={2} maxLength={240} value={note} onChange={e => setNote(e.target.value)} />
@@ -123,7 +122,11 @@ export function HoldForPickup({ company, currency, item, plant, quantity, price,
         {error && <p role="alert">{error}</p>}
         <div className="stock-entry-row">
           <button className="btn btn-ghost" type="button" onClick={onBack}>Back</button>
-          <button className="btn btn-primary" type="submit" disabled={!ready || busy}>{busy ? "Saving…" : "Set aside"}</button>
+          {needsCustomer ? <button className="btn btn-primary" type="button" onClick={() => setAdding(true)}>
+            New customer
+          </button> : <button className="btn btn-primary" type="submit" disabled={!ready || busy}>
+            {busy ? "Saving…" : "Set aside"}
+          </button>}
         </div>
       </fieldset>
     </form>
