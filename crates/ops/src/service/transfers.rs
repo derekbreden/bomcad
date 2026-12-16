@@ -1,9 +1,14 @@
 //! Multi-plant stock visibility matrix and inter-plant Stock Transfer Order (STO) execution.
 
+mod route;
+pub use route::TransferRoute;
+
 use std::collections::{BTreeMap, BTreeSet};
 
+use bomcad_erp_core::calendar::business_date;
 use bomcad_erp_core::{
-    Actor, CompanyCode, EventEnvelope, EventStore, PartId, Permission, PlantId, Qty, StorageLocation,
+    Actor, CompanyCode, EventEnvelope, EventStore, PartId, Permission, PlantId, Qty,
+    StorageLocation,
 };
 use bomcad_ledger::inventory_service::{
     FlexDec, apply_sto_receipt_to_row, apply_sto_ship_to_row, build_tenant_ledger_policy,
@@ -13,12 +18,13 @@ use bomcad_ledger::inventory_service::{
 };
 use bomcad_ledger::{LedgerService, MovementRequest, MovementType, StockBucket, StockLedger};
 use bomcad_master::{
-    ItemKind, ItemRecord, PlantRecord, PurchaseOrderRecord, PurchaseOrderStatus, SalesOrderRecord,
+    ItemKind, ItemRecord, PlannedOrderKind, PlannedOrderRecord, PlannedOrderStatus, PlantRecord,
+    PurchaseOrderRecord, PurchaseOrderStatus, SalesOrderRecord,
     SalesOrderStatus as MasterSalesOrderStatus, WorkOrderRecord,
     WorkOrderStatus as MasterWorkOrderStatus,
 };
 use bomcad_platform_db::{StoRow, TenantDb};
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -30,6 +36,7 @@ use super::{OpsCaller, OpsOutcome, OpsServiceError, OpsServiceResult, PERMS_EXPE
 
 #[derive(Debug, Default, Deserialize)]
 pub struct MultiPlantStockQuery {
+    pub utc_offset_minutes: Option<i16>,
     #[serde(default)]
     pub company: Option<String>,
     #[serde(default)]
@@ -45,6 +52,10 @@ pub struct PlantStock {
     pub reserved: Decimal,
     pub safety_stock: Decimal,
     pub open_demand_qty: Decimal,
+    pub outbound: Decimal,
+    pub inbound: Decimal,
+    sales_demand: Decimal,
+    firm_transfers: BTreeMap<String, Decimal>,
     ledger_in_transit_in: Decimal,
     sto_in_transit_in: Decimal,
     sto_in_transit_out: Decimal,
@@ -70,27 +81,92 @@ impl PlantStock {
         self.after_commitments().max(Decimal::ZERO)
     }
 
+    pub fn production_demand(&self) -> Decimal {
+        self.open_demand_qty - self.sales_demand - self.outbound
+    }
+
+    pub fn check_transfer(
+        &self,
+        plant: &str,
+        part: &str,
+        qty: Decimal,
+        own_order: Decimal,
+    ) -> Result<(), String> {
+        let spare = (self.after_commitments() + own_order).max(Decimal::ZERO);
+        if qty <= Decimal::ZERO || qty > spare {
+            return Err(format!(
+                "{plant} can send {} of {part}. Of {} on hand, {} are reserved or committed and {} are safety stock.",
+                spare.normalize(),
+                self.unrestricted.normalize(),
+                (self.reserved + self.open_demand_qty - own_order).normalize(),
+                self.safety_stock.normalize(),
+            ));
+        }
+        Ok(())
+    }
+
     fn projected(&self) -> Decimal {
-        self.after_commitments() + self.in_transit() + self.open_po_qty + self.open_wo_qty
+        self.after_commitments()
+            + self.in_transit()
+            + self.inbound
+            + self.open_po_qty
+            + self.open_wo_qty
     }
 }
 
 pub struct PlantStockReport {
     pub plant_names: BTreeMap<String, String>,
     pub active_transfers: Vec<Value>,
-    item_names: BTreeMap<String, String>,
+    plants: Vec<PlantRecord>,
+    items: BTreeMap<String, ItemRecord>,
     part_ids: BTreeSet<String>,
     metrics: BTreeMap<(String, String), PlantStock>,
 }
 
 impl PlantStockReport {
+    pub fn route(&self, part: &str, from: &str, to: &str, day: NaiveDate) -> TransferRoute {
+        TransferRoute::new(&self.plants, self.items.get(part), from, to, day)
+    }
+
+    pub fn check_request(
+        &self,
+        part: &str,
+        (from, to): (&str, &str),
+        qty: Decimal,
+        day: NaiveDate,
+        requested: Option<NaiveDate>,
+        planned_order: Option<&str>,
+    ) -> Result<NaiveDate, String> {
+        for plant in [from, to] {
+            if !self.plants.iter().any(|p| p.plant_id.as_str() == plant) {
+                return Err(format!("Plant '{plant}' was not found in this company."));
+            }
+        }
+        let stock = self.stock(part, from);
+        let own = planned_order
+            .and_then(|id| stock.firm_transfers.get(id).copied())
+            .unwrap_or_default();
+        stock.check_transfer(from, part, qty, own)?;
+        self.route(part, from, to, day).delivery(day, requested)
+    }
+
+    pub fn commitments(&self) -> impl Iterator<Item = (&str, &str, &PlantStock)> {
+        self.metrics
+            .iter()
+            .map(|((part, plant), stock)| (part.as_str(), plant.as_str(), stock))
+    }
+
     pub fn stock(&self, part: &str, plant: &str) -> PlantStock {
-        self.metrics.get(&(part.into(), plant.into())).cloned().unwrap_or_default()
+        self.metrics
+            .get(&(part.into(), plant.into()))
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
 #[derive(Debug, Deserialize)]
 pub struct ExpediteTransferBody {
+    pub utc_offset_minutes: Option<i16>,
     #[serde(default)]
     pub company: Option<String>,
     pub from_plant_id: String,
@@ -119,13 +195,10 @@ pub struct ExpediteTransferBody {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ShipTransferBody {
+    pub utc_offset_minutes: Option<i16>,
     #[serde(default)]
     pub company: Option<String>,
-    #[serde(
-        default,
-        alias = "from_storage_location",
-        alias = "storage_location"
-    )]
+    #[serde(default, alias = "from_storage_location", alias = "storage_location")]
     pub source_storage_location: Option<String>,
     #[serde(default, alias = "to_storage_location")]
     pub dest_storage_location: Option<String>,
@@ -137,9 +210,14 @@ pub struct ShipTransferBody {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ReceiveTransferBody {
+    pub utc_offset_minutes: Option<i16>,
     #[serde(default)]
     pub company: Option<String>,
-    #[serde(default, alias = "dest_storage_location", alias = "to_storage_location")]
+    #[serde(
+        default,
+        alias = "dest_storage_location",
+        alias = "to_storage_location"
+    )]
     pub storage_location: Option<String>,
     #[serde(default, alias = "quantity")]
     pub qty: Option<FlexDec>,
@@ -163,16 +241,16 @@ pub fn plant_stock_report(
     }
 
     let items = list_all_master::<ItemRecord>(db, company)?;
-    let mut item_names: BTreeMap<String, String> = BTreeMap::new();
     let mut part_ids: BTreeSet<String> = BTreeSet::new();
     let mut metrics: BTreeMap<(String, String), PlantStock> = BTreeMap::new();
     for item in &items {
         let pid = item.id.as_str().to_string();
-        item_names.insert(pid.clone(), item.name.clone());
         if part_filter.as_deref().is_none_or(|f| f == pid) {
             for (plant, cfg) in &item.plant_mrp {
-                metrics.entry((pid.clone(), plant.clone())).or_default().safety_stock =
-                    cfg.safety_stock.max(Decimal::ZERO);
+                metrics
+                    .entry((pid.clone(), plant.clone()))
+                    .or_default()
+                    .safety_stock = cfg.safety_stock.max(Decimal::ZERO);
             }
         }
         if part_filter.as_deref().is_none_or(|f| f == pid)
@@ -187,9 +265,7 @@ pub fn plant_stock_report(
 
     let ledger = StockLedger::project(db, company)?;
     for pos in ledger.positions() {
-        if !actor
-            .can_access_scope(&pos.key.company, Some(&pos.key.plant))
-        {
+        if !actor.can_access_scope(&pos.key.company, Some(&pos.key.plant)) {
             continue;
         }
         let pid = pos.key.part_id.as_str().to_string();
@@ -214,6 +290,39 @@ pub fn plant_stock_report(
                 entry.ledger_in_transit_in += pos.on_hand;
             }
             _ => {}
+        }
+    }
+
+    for plan in list_all_master::<PlannedOrderRecord>(db, company)? {
+        if !plan.firmed
+            || plan.status != PlannedOrderStatus::Firmed
+            || plan.kind != PlannedOrderKind::Transfer
+            || plan.converted_ref.is_some()
+            || part_filter
+                .as_deref()
+                .is_some_and(|f| f != plan.part_id.as_str())
+        {
+            continue;
+        }
+        let Some(source) = plan.source_plant.filter(|s| s != &plan.plant_id) else {
+            continue;
+        };
+        let part = plan.part_id.as_str().to_string();
+        let qty = plan.qty.max(Decimal::ZERO);
+        part_ids.insert(part.clone());
+        if actor.can_access_scope(company, Some(&source)) {
+            let stock = metrics
+                .entry((part.clone(), source.to_string()))
+                .or_default();
+            stock.open_demand_qty += qty;
+            stock.outbound += qty;
+            stock.firm_transfers.insert(plan.id, qty);
+        }
+        if actor.can_access_scope(company, Some(&plan.plant_id)) {
+            metrics
+                .entry((part, plan.plant_id.to_string()))
+                .or_default()
+                .inbound += qty;
         }
     }
 
@@ -264,7 +373,7 @@ pub fn plant_stock_report(
                 .entry((sto.part_id.clone(), sto.receiving_plant.clone()))
                 .or_default();
             rec_entry.sto_in_transit_in += effective_in_transit;
-            rec_entry.open_po_qty += unshipped;
+            rec_entry.inbound += unshipped;
         }
         if sup_ok {
             plant_names
@@ -275,6 +384,7 @@ pub fn plant_stock_report(
                 .or_default();
             sup_entry.sto_in_transit_out += effective_in_transit;
             sup_entry.open_demand_qty += unshipped;
+            sup_entry.outbound += unshipped;
         }
 
         let extra: Value = serde_json::from_str(&sto.payload_json).unwrap_or_else(|_| json!({}));
@@ -498,14 +608,21 @@ pub fn plant_stock_report(
                 .entry(pl_id.clone())
                 .or_insert_with(|| pl_id.clone());
             part_ids.insert(pid.clone());
-            metrics
-                .entry((pid, pl_id))
-                .or_default()
-                .open_demand_qty += open_qty;
+            let stock = metrics.entry((pid, pl_id)).or_default();
+            stock.open_demand_qty += open_qty;
+            stock.sales_demand += open_qty;
         }
     }
 
-    Ok(PlantStockReport { plant_names, active_transfers, item_names, part_ids, metrics })
+    let items = items.into_iter().map(|i| (i.id.to_string(), i)).collect();
+    Ok(PlantStockReport {
+        plants: plant_records,
+        plant_names,
+        active_transfers,
+        items,
+        part_ids,
+        metrics,
+    })
 }
 
 pub fn get_multi_plant_stock(
@@ -521,7 +638,13 @@ pub fn get_multi_plant_stock(
     let shortages_only = query.shortages_only.unwrap_or(false);
 
     let report = plant_stock_report(db, caller.actor, &company, part_filter)?;
-    let PlantStockReport { plant_names, item_names, part_ids, .. } = &report;
+    let today = business_date(Utc::now(), query.utc_offset_minutes);
+    let PlantStockReport {
+        plant_names,
+        items,
+        part_ids,
+        ..
+    } = &report;
     let plants_json: Vec<Value> = plant_names
         .iter()
         .map(|(plant_id, name)| json!({ "plant_id": plant_id, "name": name }))
@@ -562,6 +685,8 @@ pub fn get_multi_plant_stock(
                 "in_transit_in": m.in_transit().normalize().to_string(),
                 "in_transit_out": m.sto_in_transit_out.normalize().to_string(),
                 "open_po_qty": m.open_po_qty.normalize().to_string(),
+                "transfer_out_qty": m.outbound.normalize().to_string(),
+                "transfer_in_qty": m.inbound.normalize().to_string(),
                 "open_wo_qty": m.open_wo_qty.normalize().to_string(),
                 "open_demand_qty": m.open_demand_qty.normalize().to_string(),
                 "available": m.available().normalize().to_string(),
@@ -579,6 +704,9 @@ pub fn get_multi_plant_stock(
 
         let mut transfer_recommendations = Vec::new();
         for (to_plant_id, shortage_qty) in &deficits {
+            surpluses.sort_by_cached_key(|(from, _)| {
+                report.route(pid, from, to_plant_id, today).arrival(today)
+            });
             let mut remaining = *shortage_qty;
             for (from_plant_id, donor_avail) in &mut surpluses {
                 if remaining <= Decimal::ZERO {
@@ -591,7 +719,10 @@ pub fn get_multi_plant_stock(
                 let suggested = remaining.min(*donor_avail);
                 *donor_avail -= suggested;
                 remaining -= suggested;
+                let route = report.route(pid, from_plant_id, to_plant_id, today);
                 transfer_recommendations.push(json!({
+                    "earliest_arrival": route.arrival(today),
+                    "ship_date": route.dispatch(today),
                     "from_plant_id": from_plant_id,
                     "to_plant_id": to_plant_id,
                     "transferable_qty": transferable_snapshot.normalize().to_string(),
@@ -601,10 +732,7 @@ pub fn get_multi_plant_stock(
             }
         }
 
-        let name = item_names
-            .get(pid)
-            .cloned()
-            .unwrap_or_else(|| pid.clone());
+        let name = items.get(pid).map(|item| &item.name).unwrap_or(pid);
         parts_json.push(json!({
             "part_id": pid,
             "name": name,
@@ -622,6 +750,40 @@ pub fn get_multi_plant_stock(
         "parts": parts_json,
         "active_transfers": report.active_transfers,
     }))
+}
+
+/// Commit the document and event together. A concurrent stock change invalidates an unshipped request.
+pub fn save_transfer(
+    tx: &rusqlite::Transaction<'_>,
+    event: EventEnvelope,
+    mut row: StoRow,
+    expected_seq: Option<u64>,
+) -> bomcad_erp_core::ErpResult<StoRow> {
+    use bomcad_erp_core::ErpError;
+    if let Some(expected) = expected_seq {
+        let actual = tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| {
+            r.get::<_, u64>(0)
+        })?;
+        if actual != expected {
+            return Err(ErpError::ConcurrencyConflict {
+                aggregate: row.sto_id.clone(),
+                expected,
+                actual,
+            });
+        }
+    }
+    if TenantDb::get_sto_in_tx(tx, &row.sto_id)?.is_some() {
+        return Err(ErpError::Validation(format!(
+            "Transfer {} already exists.",
+            row.sto_id
+        )));
+    }
+    row.updated_seq = TenantDb::append_events_in_tx(tx, &[event])?
+        .first()
+        .and_then(|event| event.seq)
+        .ok_or_else(|| ErpError::Validation("Could not save the transfer.".into()))?;
+    TenantDb::upsert_sto_in_tx(tx, &row)?;
+    Ok(row)
 }
 
 pub fn expedite_transfer(
@@ -647,7 +809,9 @@ pub fn expedite_transfer(
         ));
     }
     if part_id_str.is_empty() {
-        return Err(OpsServiceError::Validation("Choose a part to transfer.".into()));
+        return Err(OpsServiceError::Validation(
+            "Choose a part to transfer.".into(),
+        ));
     }
     let qty = req.qty.parse("qty")?;
     if qty <= Decimal::ZERO {
@@ -667,28 +831,36 @@ pub fn expedite_transfer(
     let from_plant = PlantId::new(&from_plant_str);
     let to_plant = PlantId::new(&to_plant_str);
     let part_id = PartId::new(&part_id_str);
-    enforce_write_any(lcaller, &company, Some(&from_plant), PERMS_EXPEDITE_TRANSFER)?;
+    enforce_write_any(
+        lcaller,
+        &company,
+        Some(&from_plant),
+        PERMS_EXPEDITE_TRANSFER,
+    )?;
     enforce_write_any(lcaller, &company, Some(&to_plant), PERMS_EXPEDITE_TRANSFER)?;
 
-    let mut plants = list_all_master::<PlantRecord>(db, &company)?;
-    plants.sort_by(|a, b| a.plant_id.as_str().cmp(b.plant_id.as_str()));
-    let plant_id_set: BTreeSet<&str> = plants.iter().map(|p| p.plant_id.as_str()).collect();
-    if !plant_id_set.contains(from_plant_str.as_str()) {
-        return Err(OpsServiceError::Validation(format!(
-            "Source plant '{from_plant_str}' was not found in company '{}'.",
-            company.as_str()
-        )));
+    let should_dispatch = req.dispatch_now.unwrap_or(false);
+    if should_dispatch && (caller.is_agent || !caller.actor.has_permission(Permission::PostStock)) {
+        return Err(OpsServiceError::Forbidden(
+            "Ask the warehouse to ship this transfer. Your account can request stock but cannot ship it.".into(),
+        ));
     }
-    if !plant_id_set.contains(to_plant_str.as_str()) {
-        return Err(OpsServiceError::Validation(format!(
-            "Destination plant '{to_plant_str}' was not found in company '{}'.",
-            company.as_str()
-        )));
-    }
-
-    let today = Utc::now().date_naive();
-    let required_date = parse_date_opt(req.required_date.as_deref(), "required_date")?.unwrap_or(today);
-    let posting_date = parse_date_opt(req.posting_date.as_deref(), "posting_date")?.unwrap_or(today);
+    let today = business_date(Utc::now(), req.utc_offset_minutes);
+    let posting_date =
+        parse_date_opt(req.posting_date.as_deref(), "posting_date")?.unwrap_or(today);
+    let expected_seq = (!should_dispatch).then(|| db.latest_seq()).transpose()?;
+    let report = plant_stock_report(db, caller.actor, &company, Some(part_id_str.clone()))?;
+    let route = report.route(&part_id_str, &from_plant_str, &to_plant_str, today);
+    let required_date = report
+        .check_request(
+            &part_id_str,
+            (&from_plant_str, &to_plant_str),
+            qty,
+            today.max(posting_date),
+            parse_date_opt(req.required_date.as_deref(), "required_date")?,
+            None,
+        )
+        .map_err(OpsServiceError::Validation)?;
 
     let ledger = StockLedger::project(db, &company)?;
     let sloc_hint = trim_non_empty(req.storage_location.as_deref());
@@ -714,26 +886,12 @@ pub fn expedite_transfer(
     });
     let available_at_from: Decimal = source_positions.iter().map(|p| p.available()).sum();
 
-    let can_post_stock = !caller.is_agent && caller.actor.has_permission(Permission::PostStock);
-    let should_dispatch = match req.dispatch_now {
-        Some(true) => {
-            if !can_post_stock {
-                return Err(OpsServiceError::Forbidden(
-                    "Ask the warehouse to ship this transfer. Your account can request stock but cannot ship it."
-                        .into(),
-                ));
-            }
-            if available_at_from < qty {
-                return Err(OpsServiceError::Validation(format!(
-                    "Source plant '{from_plant_str}' has only {} unrestricted available units of '{part_id_str}'; cannot dispatch {}.",
-                    available_at_from.normalize(),
-                    qty.normalize()
-                )));
-            }
-            true
-        }
-        Some(false) | None => false,
-    };
+    if qty > available_at_from {
+        return Err(OpsServiceError::Validation(format!(
+            "Only {} units of {part_id_str} are available at the selected source location.",
+            available_at_from.normalize()
+        )));
+    }
 
     let seq = db.next_sequence(&format!("STO-EXP-{}", company.as_str()))?;
     let transfer_id = format!("STO-EXP-{seq:04}");
@@ -820,6 +978,7 @@ pub fn expedite_transfer(
         "qty_ordered": qty.normalize().to_string(),
         "qty_in_transit": if should_dispatch { qty.normalize().to_string() } else { "0".to_string() },
         "qty_received": "0",
+        "start_date": if should_dispatch { posting_date } else { route.ship_by(required_date) },
         "due_date": required_date.to_string(),
         "status": status,
         "priority": priority,
@@ -842,9 +1001,6 @@ pub fn expedite_transfer(
         "ops.transfer_expedited",
         sto_payload.clone(),
     );
-    let appended = db.append(&[ev])?;
-    let seq_num = appended.first().and_then(|e| e.seq).unwrap_or(0);
-
     let sto_row = StoRow {
         sto_id: transfer_id.clone(),
         company: company.clone(),
@@ -862,10 +1018,10 @@ pub fn expedite_transfer(
         status: status.to_string(),
         segment: None,
         payload_json: serde_json::to_string(&sto_payload).unwrap_or_else(|_| "{}".to_string()),
-        updated_seq: seq_num,
+        updated_seq: 0,
         updated_at: Utc::now().to_rfc3339(),
     };
-    db.upsert_sto(&sto_row)?;
+    let sto_row = db.with_writer_tx(|tx| save_transfer(tx, ev, sto_row, expected_seq))?;
 
     let movement_id = movement_ids.first().cloned();
     Ok(OpsOutcome::with_event(
@@ -950,8 +1106,19 @@ pub fn ship_transfer(
         )));
     }
 
-    let today = Utc::now().date_naive();
-    let posting_date = parse_date_opt(req.posting_date.as_deref(), "posting_date")?.unwrap_or(today);
+    let report = plant_stock_report(db, caller.actor, &company, Some(sto.part_id.clone()))?;
+    report
+        .stock(&sto.part_id, &sto.supplying_plant)
+        .check_transfer(
+            &sto.supplying_plant,
+            &sto.part_id,
+            ship_qty,
+            remaining_unshipped,
+        )
+        .map_err(OpsServiceError::Validation)?;
+    let today = business_date(Utc::now(), req.utc_offset_minutes);
+    let posting_date =
+        parse_date_opt(req.posting_date.as_deref(), "posting_date")?.unwrap_or(today);
 
     let ledger = StockLedger::project(db, &company)?;
     let source_sloc_hint = trim_non_empty(req.source_storage_location.as_deref());
@@ -1194,8 +1361,9 @@ pub fn receive_transfer(
         )));
     }
 
-    let today = Utc::now().date_naive();
-    let posting_date = parse_date_opt(req.posting_date.as_deref(), "posting_date")?.unwrap_or(today);
+    let today = business_date(Utc::now(), req.utc_offset_minutes);
+    let posting_date =
+        parse_date_opt(req.posting_date.as_deref(), "posting_date")?.unwrap_or(today);
 
     let ledger = StockLedger::project(db, &company)?;
     let mut in_transit_positions: Vec<_> = ledger
@@ -1432,12 +1600,13 @@ mod tests {
             &db,
             caller,
             ExpediteTransferBody {
+                utc_offset_minutes: None,
                 company: Some("US01".into()),
                 from_plant_id: "P100".into(),
                 to_plant_id: "P200".into(),
                 part_id: "SHAFT-10".into(),
                 qty: FlexDec::Int(10),
-                required_date: Some("2026-12-20".into()),
+                required_date: None,
                 posting_date: Some("2026-12-14".into()),
                 priority: None,
                 linked_work_order_id: None,
@@ -1455,6 +1624,7 @@ mod tests {
             caller,
             &sto1_id,
             ShipTransferBody {
+                utc_offset_minutes: None,
                 company: Some("US01".into()),
                 source_storage_location: Some("WH-MKE".into()),
                 dest_storage_location: Some("WH-STG".into()),
@@ -1469,12 +1639,13 @@ mod tests {
             &db,
             caller,
             ExpediteTransferBody {
+                utc_offset_minutes: None,
                 company: Some("US01".into()),
                 from_plant_id: "P100".into(),
                 to_plant_id: "P200".into(),
                 part_id: "SHAFT-10".into(),
                 qty: FlexDec::Int(10),
-                required_date: Some("2026-12-20".into()),
+                required_date: None,
                 posting_date: Some("2026-12-14".into()),
                 priority: None,
                 linked_work_order_id: None,
@@ -1493,12 +1664,13 @@ mod tests {
             &db,
             caller,
             ExpediteTransferBody {
+                utc_offset_minutes: None,
                 company: Some("US01".into()),
                 from_plant_id: "P100".into(),
                 to_plant_id: "P200".into(),
                 part_id: "SHAFT-10".into(),
                 qty: FlexDec::Int(5),
-                required_date: Some("2026-12-20".into()),
+                required_date: None,
                 posting_date: Some("2026-12-14".into()),
                 priority: None,
                 linked_work_order_id: None,
@@ -1518,6 +1690,7 @@ mod tests {
             caller,
             &sto1_id,
             ReceiveTransferBody {
+                utc_offset_minutes: None,
                 company: Some("US01".into()),
                 storage_location: Some("WH-STG".into()),
                 qty: Some(FlexDec::Int(8)),
@@ -1533,6 +1706,7 @@ mod tests {
             caller,
             &sto3_id,
             ReceiveTransferBody {
+                utc_offset_minutes: None,
                 company: Some("US01".into()),
                 storage_location: Some("WH-STG".into()),
                 qty: Some(FlexDec::Int(2)),
@@ -1548,6 +1722,7 @@ mod tests {
             caller,
             &sto1_id,
             ReceiveTransferBody {
+                utc_offset_minutes: None,
                 company: Some("US01".into()),
                 storage_location: Some("WH-STG".into()),
                 qty: None,
@@ -1564,6 +1739,7 @@ mod tests {
             caller,
             &sto2_id,
             ReceiveTransferBody {
+                utc_offset_minutes: None,
                 company: Some("US01".into()),
                 storage_location: Some("WH-STG".into()),
                 qty: Some(FlexDec::Int(10)),
@@ -1718,6 +1894,7 @@ mod tests {
             &db,
             caller,
             &MultiPlantStockQuery {
+                utc_offset_minutes: None,
                 company: Some("US01".into()),
                 part_id: Some("PUMP-200".into()),
                 shortages_only: None,

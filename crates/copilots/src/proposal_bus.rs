@@ -7596,7 +7596,7 @@ fn execute_bus_proposal_internal(
                     let requested = due_date.as_deref().map(str::parse::<NaiveDate>).transpose()
                         .map_err(|_| ErpError::Validation("Enter a valid transfer arrival date.".into()))?;
                     let arrival = stock.check_request(
-                        part_id, from_pl.as_str(), to_pl.as_str(), qty, ship_day, requested,
+                        part_id, (from_pl.as_str(), to_pl.as_str()), qty, ship_day, requested, None,
                     ).map_err(ErpError::Validation)?;
                     due_date = Some(arrival.to_string());
                 } else {
@@ -7650,7 +7650,7 @@ fn execute_bus_proposal_internal(
                     updated_seq: 0,
                     updated_at: Utc::now().to_rfc3339(),
                 };
-                bomcad_ops::service::transfers::save_transfer(db, env, row, expected_seq)?;
+                db.with_writer_tx(|tx| bomcad_ops::service::transfers::save_transfer(tx, env, row, expected_seq))?;
                 persisted_sto = true;
             } else {
                 store.append(&[env])?;

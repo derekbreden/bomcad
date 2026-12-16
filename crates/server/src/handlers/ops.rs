@@ -13,7 +13,7 @@ use crate::envelope::{
     PathParams, QueryParams,
 };
 use crate::schema::{
-    ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema, qp_bool, qp_str,
+    ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema, qp_bool, qp_i32, qp_str,
 };
 
 #[derive(Debug, Deserialize)]
@@ -51,6 +51,7 @@ impl QuerySchema for MultiPlantStockQuery {
             qp_str(reg, "company"),
             qp_str(reg, "part_id"),
             qp_bool(reg, "shortages_only"),
+            qp_i32(reg, "utc_offset_minutes"),
         ]
     }
 }
@@ -65,6 +66,7 @@ impl ApiSchema for ExpediteTransferBody {
                 ("part_id", String::schema(r), true),
                 ("qty", JsonValue::schema(r), true),
                 ("required_date", String::schema(r), false),
+                ("utc_offset_minutes", i32::schema(r), false),
                 ("posting_date", String::schema(r), false),
                 ("priority", String::schema(r), false),
                 ("linked_work_order_id", String::schema(r), false),
@@ -86,6 +88,7 @@ impl ApiSchema for ShipTransferBody {
                 ("source_storage_location", String::schema(r), false),
                 ("dest_storage_location", String::schema(r), false),
                 ("qty", JsonValue::schema(r), false),
+                ("utc_offset_minutes", i32::schema(r), false),
                 ("posting_date", String::schema(r), false),
             ])
         })
@@ -99,6 +102,7 @@ impl ApiSchema for ReceiveTransferBody {
                 ("company", String::schema(r), false),
                 ("storage_location", String::schema(r), false),
                 ("qty", JsonValue::schema(r), false),
+                ("utc_offset_minutes", i32::schema(r), false),
                 ("posting_date", String::schema(r), false),
             ])
         })
