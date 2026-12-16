@@ -58,7 +58,7 @@ export function repeatStudy(
   return {
     ...study, ...revised, unitPrice: "",
     evidence: {
-      ...source.evidence, repeatRequest, effectiveDate,
+      ...source.evidence, repeatRequest, effectiveDate, revisionOf: undefined,
       reason: "New batch of " + source.partId + " revision " + source.toRevision + " from order " + order.id + ".",
       workOrders: [], salesOrders: [], shortages: "", orderImpact: "",
     },

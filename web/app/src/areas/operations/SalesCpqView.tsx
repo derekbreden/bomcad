@@ -87,7 +87,9 @@ import { NewQuoteItem } from "./SalesQuoteRecords";
 import { quoteStudyKey, type QuoteStudy } from "../engineering/quoteStudy";
 import { usePageAddress } from "../../lib/usePageAddress";
 import { reviewForStudy } from "../issues/StudyReview";
+import { approvedChange } from "../issues/engineeringReview";
 import { requestedShipDate, studyOf } from "./SalesStudy";
+import { follows, useQuoteCorrections } from "./quoteCorrections";
 import { leadDays, OrderDates, ProductionDates } from "./SalesSchedule";
 import { SalesQuoteEditor } from "./SalesQuoteEditor";
 import { recordSampleQuote, sampleQuoteOrder, saveSampleOrder } from "./SalesSampleOrders";
@@ -1649,7 +1651,9 @@ function normalizeSalesRoleKey(raw: string): string {
 // ============================================================================
 
 export function SalesCpqView({ workspace = "orders" }: { workspace?: SalesWorkspaceName }) {
-  return <SalesWorkspace key={workspace} workspace={workspace} />;
+  const { activeTenant, activeCompany, liveAuthenticated } = useAppState();
+  const scope = JSON.stringify([workspace, activeTenant, activeCompany, liveAuthenticated]);
+  return <SalesWorkspace key={scope} workspace={workspace} />;
 }
 
 function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
@@ -1739,7 +1743,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     profileConfig.showHanaTabs &&
     (isOfflineBkq || (isLiveServerConnected && hanaMeta.active));
 
-  const [subtab, setSubtab] = useState<SalesSubtab>(workspace === "orders" && shouldDefaultHana ? "hana-sd" : workspace);
+  const [selectedTab, setSubtab] = useState<SalesSubtab>();
+  const subtab = selectedTab ?? (workspace === "orders" && shouldDefaultHana ? "hana-sd" : workspace);
 
   // --------------------------------------------------------------------------
   // Tab 1: Front-Line Sales Orders state
@@ -1909,7 +1914,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   const [quoteBuilderOpen, setQuoteBuilderOpen] = useState(false);
   const [editingQuote, setEditingQuote] = useState<QuoteStart | { order: ExtendedSalesOrderRecord } | null>(null);
   const canStartSale = inBrowserSample || caps.can_write_sales;
-  const [quoteStudy, setQuoteStudy] = useState<QuoteStudy>();
+  const [quoteStudy, setQuoteStudy] = useState<{ study: QuoteStudy; original?: UnifiedQuoteRow }>();
 
   // CNC quantity-break quoting state.
   const [quoteNumber, setQuoteNumber] = useState("");
@@ -2062,7 +2067,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         const key = quoteStudyKey(activeTenant, activeCompany);
         const study = queryClient.getQueryData<QuoteStudy>(key);
         if (study && study.tenant === activeTenant && study.company === activeCompany && canStartSale) {
-          setQuoteStudy(study);
+          setQuoteStudy({ study });
           setFocusedQuoteId(null);
           setSubtab("quotes");
           setEditingQuote("change");
@@ -2071,46 +2076,6 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
       } else if (id) openQuote(id);
     }
   });
-
-  // Reset tenant-scoped defaults ONLY when switching workspace / profile after mount
-  const tenantKeyRef = useRef(
-    `${activeTenant}|${activeCompany}|${activeTenantProfile}|${String(isLiveServerConnected)}|${String(hanaMeta.active)}|${String(profileConfig.showHanaTabs)}`,
-  );
-  useEffect(() => {
-    const nextKey = `${activeTenant}|${activeCompany}|${activeTenantProfile}|${String(isLiveServerConnected)}|${String(hanaMeta.active)}|${String(profileConfig.showHanaTabs)}`;
-    if (tenantKeyRef.current === nextKey) return;
-    setQuoteStudy(undefined);
-    tenantKeyRef.current = nextKey;
-    const wantHana =
-      profileConfig.showHanaTabs &&
-      ((!isLiveServerConnected && isHanaSandboxTenant(activeTenant)) ||
-        (isLiveServerConnected && hanaMeta.active));
-    setSubtab(workspace === "orders" && wantHana ? "hana-sd" : workspace);
-    setEditingQuote(null);
-    pendingFocusOrderRef.current = null;
-    setSelectedSoId(null);
-    setSelectedCustomerId(null);
-    setOrderDrawerOpen(false);
-    setOrdersPlantFilter("all");
-    setOrdersDeptFilter("all");
-    setOrdersSort({ col: "default", dir: "asc" });
-    setFocusedQuoteId(null);
-    setAwardQuoteTarget(null);
-    setStockPick(null);
-    setReviseQuoteTarget(null);
-    setQuoteBuilderOpen(false);
-    setSoModalOpen(false);
-    setCustomer("");
-    setSelectedFamilyId("");
-    setConfigCustomerId("");
-    setConfigQty("1");
-    setSavedQuote(null);
-    setStagedApprovalBanner(null);
-    setReleasedMtoWoBanner(null);
-    setCreatedEcoBanner(null);
-    setPreviewOrders(buildPreviewSalesOrders(activeCompany));
-    setQtyBreaksInput(isLiveServerConnected ? "1, 10, 50, 250" : "10, 25, 50, 100");
-  }, [workspace, activeTenant, activeCompany, activeTenantProfile, isLiveServerConnected, hanaMeta.active, profileConfig.showHanaTabs]);
 
   useEffect(() => {
     if (subtab === "hana-sd" && !profileConfig.showHanaTabs) {
@@ -4603,6 +4568,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         status: qStatus,
         totalDisplay,
         customerPo: typeof q.customer_po === "string" ? q.customer_po : undefined,
+        sentByMe: q.sent_by_me === true,
         convertedSoId: q.converted_so_id ? String(q.converted_so_id) : undefined,
         qtyOptions,
         lines,
@@ -4666,6 +4632,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   }, [quotesQuery.data, booksEstimatesQuery.data, customerMap]);
 
   const focusedQuote = unifiedQuotes.find((quote) => quote.id === focusedQuoteId);
+  const corrections = useQuoteCorrections(activeTenant, activeCompany, unifiedQuotes, subtab === "quotes" && canStartSale);
   const currentRecord = workspace === "quotes" ? focusedQuoteId : orderDrawerOpen ? selectedSoId : null;
   usePageAddress(activeTenant, subtab === workspace && !editingQuote ?
     "#operations/" + workspace + (currentRecord ? "/" + encodeURIComponent(currentRecord) : "") : undefined);
@@ -4719,7 +4686,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
       if (inBrowserSample) {
         const study = studyOf(awardQuoteTarget);
         const reviewed = study && (await reviewForStudy(activeTenant, study))?.issue;
-        if (study && (reviewed?.resolution !== "approved" || reviewed.blocked_by.length)) {
+        if (study && (!reviewed || !approvedChange(reviewed, study))) {
           throw new Error("Review the engineering decision before placing this order.");
         }
         createdSoId = sampleQuoteOrder(queryClient, activeTenant, activeCompany, awardQuoteTarget,
@@ -6859,7 +6826,9 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                     {inBrowserSample ? <SampleBuild order={activeSelectedOrder}/> :
                       !shipClosed && !!activeSelectedOrder.lines[0]?.configuration_json?.study &&
                         <ProductionBuild key={"build-" + activeSelectedOrder.id} order={activeSelectedOrder}/>}
-                    <OrderMargin key={activeSelectedOrder.id} order={activeSelectedOrder}/>
+                    <OrderMargin key={activeSelectedOrder.id} order={activeSelectedOrder} history={{
+                      orders: salesOrderEntries.map(e => e.data), quotes: unifiedQuotes, onOrder: openOrder, onQuote: openQuote,
+                    }}/>
                     {stagedApprovalBanner &&
                       stagedApprovalBanner.orderId === activeSelectedOrder.id && (() => {
                         const stagedIds =
@@ -8212,7 +8181,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             <SalesQuoteEditor
               source={typeof editingQuote === "string" ? editingQuote : "blank"}
               repeat={typeof editingQuote === "object" ? editingQuote.order : undefined}
-              study={editingQuote === "change" ? quoteStudy : undefined}
+              study={editingQuote === "change" ? quoteStudy?.study : undefined}
+              original={editingQuote === "change" ? quoteStudy?.original : undefined}
               canAddItems={canEditCatalog}
               tenant={activeTenant}
               company={activeCompany}
@@ -8220,13 +8190,22 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               customers={liveCustomers.filter((c) => !c.archived).map((c) => ({ ...c.data, id: c.id }))}
               items={liveItems.filter((item) => !item.archived).map((item) => ({ ...item.data, id: item.id }))}
               onConfigure={() => setSubtab("configurator")}
-              onCancel={() => typeof editingQuote === "object" ? openOrder(editingQuote.order.id) : setEditingQuote(null)}
+              onCancel={() => typeof editingQuote === "object" ? openOrder(editingQuote.order.id) :
+                editingQuote === "change" && quoteStudy?.original ? openQuote(quoteStudy.original.id) : setEditingQuote(null)}
               onSaved={openQuote}
             />
           ) : focusedQuote ? (
             <SalesQuoteReview
               key={focusedQuote.id}
               quote={focusedQuote}
+              correction={corrections.get(focusedQuote.id)}
+              original={unifiedQuotes.find(q => q.id === follows(focusedQuote) && q.customerId === focusedQuote.customerId && studyOf(q))}
+              onOpenQuote={openQuote}
+              onCorrect={study => {
+                setQuoteStudy({ study, original: focusedQuote });
+                setFocusedQuoteId(null);
+                setEditingQuote("change");
+              }}
               tenant={activeTenant}
               company={activeCompany}
               seller={activeTenantObj?.legal_name || activeCompany}
@@ -8255,6 +8234,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
           ) : (
             <SalesQuotes
               quotes={unifiedQuotes}
+              corrections={corrections}
               sampleDesign={liveItems.some((item) => item.id === "SP-UNIT-01") ? "Water monitor" : "30 valves"}
               live={isLiveServerConnected}
               canWrite={canStartSale}
@@ -10953,7 +10933,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         </form>
       </DrawerModal>
 
-      {addAwardPart && awardQuoteTarget && <NewQuoteItem tenant={activeTenant} company={activeCompany}
+      {addAwardPart && awardQuoteTarget && <NewQuoteItem live={isLiveServerConnected} lockUnit tenant={activeTenant} company={activeCompany}
         name={missingAwardItems[0]?.description ?? awardQuoteTarget.title}
         unit={missingAwardItems[0]?.unit} price={missingAwardItems[0]?.unit_price}
         onClose={() => setAddAwardPart(false)} onCreated={(item) => {
@@ -11014,7 +10994,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                 {liveItems.filter((it) => !it.archived).map(({ id, data }) => <option key={id} value={id}>{id} · {data.name}</option>)}
                 {awardPartId && !liveItems.some((it) => it.id === awardPartId) && <option value={awardPartId}>{awardPartId}</option>}
               </select>
-              {!inBrowserSample && canEditCatalog && missingAwardItems.length <= 1 && <button type="button" className="btn-link"
+              {(inBrowserSample || canEditCatalog) && missingAwardItems.length <= 1 && <button type="button" className="btn-link"
                 onClick={() => setAddAwardPart(true)}>+ New catalog item</button>}
             </div>
           )}

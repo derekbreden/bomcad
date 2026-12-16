@@ -10,6 +10,10 @@ import { requiredParts, requestedShipDate, studyOf } from "./SalesStudy";
 import { StudyReview, useStudyDecision } from "../issues/StudyReview";
 import { quoteStage, salesQuoteLabel } from "./SalesQuotes";
 import { quoteDraft, sampleQuoteDocument } from "./SalesQuoteDocument";
+import type { QuoteStudy } from "../engineering/quoteStudy";
+import { approvedChange } from "../issues/engineeringReview";
+import type { Correction } from "./quoteCorrections";
+import { CorrectionTerms, QuoteCorrection } from "./QuoteCorrection";
 
 type RecordAction = "send" | "accept" | "expire";
 interface ReviewProps {
@@ -17,6 +21,10 @@ interface ReviewProps {
   company: string;
   seller: string;
   quote: UnifiedQuoteRow;
+  original?: UnifiedQuoteRow;
+  correction?: Correction;
+  onOpenQuote: (id: string) => void;
+  onCorrect: (study: QuoteStudy) => void;
   email: string;
   live: boolean;
   canWrite: boolean;
@@ -34,7 +42,7 @@ interface ReviewProps {
   onHistory: () => void;
 }
 
-export function SalesQuoteReview({ tenant, company, seller, quote, email, live, canWrite, canRevise, canOrder, canCreateItem, busy, onRecord, onOrder, plants, onCheck, onOpenOrder, onRevise, onHistory }: ReviewProps) {
+export function SalesQuoteReview({ tenant, company, seller, quote, original, correction, onOpenQuote, onCorrect, email, live, canWrite, canRevise, canOrder, canCreateItem, busy, onRecord, onOrder, plants, onCheck, onOpenOrder, onRevise, onHistory }: ReviewProps) {
   const [recipient, setRecipient] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<RecordAction | null>(null);
   const [notes, setNotes] = useState("");
@@ -46,7 +54,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, email, live, 
   const demand = requiredParts(quote);
   const study = studyOf(quote);
   const decision = useStudyDecision(tenant, study);
-  const approved = decision.data?.issue.resolution === "approved" && !decision.data.issue.blocked_by.length && !decision.isFetching && !decision.isError;
+  const approved = study && decision.data && approvedChange(decision.data.issue, study) && !decision.isFetching && !decision.isError;
   const shipDate = requestedShipDate(quote);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -99,7 +107,8 @@ export function SalesQuoteReview({ tenant, company, seller, quote, email, live, 
           <span className={`sq-status is-${stage}`} data-testid={`quote-status-${quote.id}`}>{label}</span>
           <SourceOrder quote={quote} onOpen={onOpenOrder}/>
           {active && <button type="button" className="btn-link" onClick={onHistory}><History size={14}/> History</button>}
-          {active && canRevise && stage !== "converted" && stage !== "accepted" && quote.status !== "superseded" && (
+          {original && <button type="button" className="btn-link" onClick={() => onOpenQuote(original.id)}>Original quote · {original.id}</button>}
+          {active && canRevise && !correction && stage !== "converted" && stage !== "accepted" && quote.status !== "superseded" && (
             <button type="button" className="btn-link" data-testid={`quote-revise-${quote.id}`} onClick={onRevise}>Revise quote</button>
           )}
           {saved && previewUrl && (
@@ -108,7 +117,10 @@ export function SalesQuoteReview({ tenant, company, seller, quote, email, live, 
             </button>
           )}
         </div>
-        {study && stage !== "closed" && stage !== "converted" && !estimate &&
+        {correction && <QuoteCorrection quote={quote} change={correction} onOpen={onOpenQuote} onCorrect={canWrite ? onCorrect : undefined}/>}
+        {study && original && !correction && <CorrectionTerms original={original} quote={quote} revised={study} price={formatMoney(quote.lines[0].unit_price)}
+          total={quote.totalDisplay} shipDate={shipDate || ""} validUntil={quote.validUntil || ""}/>}
+        {study && !correction && stage !== "closed" && stage !== "converted" && !estimate &&
           <DeliveryCheck key={quote.id} study={study} tenant={tenant} company={company} live={live}
             plant={plant || study.plant} requested={shipDate} onCheck={onCheck}/>}
         {preview && saved && previewUrl ? (
@@ -156,10 +168,10 @@ export function SalesQuoteReview({ tenant, company, seller, quote, email, live, 
             ))}
           </ol>
         )}
-        <h2>{estimate ? "Customer estimate"
+        <h2>{correction ? "Original offer" : estimate ? "Customer estimate"
           : stage === "draft" ? "Share with customer" : stage === "sent" ? "Customer reply"
             : stage === "accepted" ? study && !approved ? "Awaiting engineering" : "Ready for an order" : stage === "converted" ? "Order created" : label}</h2>
-        {active && stage === "draft" && <label className="sq-field">Email address
+        {active && !correction && stage === "draft" && <label className="sq-field">Email address
           <input className="input" type="email" value={recipient ?? email} placeholder="Optional" onChange={(e) => setRecipient(e.target.value)}/>
         </label>}
         {doc.isError ? <p role="alert">Couldn’t load the document. <button className="btn-link" onClick={() => void doc.refetch()}>Try again</button></p>
@@ -167,7 +179,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, email, live, 
               onClick={() => { if (saved) triggerBlobDownload(saved.blob, saved.filename); }}>
             <Download size={14} />{!saved ? "Preparing document…" : live ? "Download PDF" : "Download printable quote"}
           </button>}
-        {active && stage === "draft" && (
+        {active && !correction && stage === "draft" && (
           <>
             <button type="button" className="btn" disabled={!saved} onClick={() => void draft()}><Mail size={14}/> Save email draft with PDF</button>
             {file && navigator.canShare({files: [file]}) && <button type="button" className="btn" onClick={() => void share()}><Share2 size={14}/> Share PDF…</button>}
@@ -176,7 +188,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, email, live, 
         )}
         {!live && <small>Print the downloaded file or save it as a PDF. This quote stays in the sample.</small>}
         {error && <p role="alert">{error}</p>}
-        {!estimate && canWrite && (stage === "draft" || stage === "sent") && (
+        {!estimate && !correction && canWrite && (stage === "draft" || stage === "sent") && (
           <div className="sq-record-action">
             {confirm ? (
               <>
@@ -207,7 +219,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, email, live, 
           <small>Build {study.quantity} {study.unit}{shipDate && " · Requested " + formatShortDate(shipDate, true)}</small>
           <StudyReview study={study} quoteId={quote.id}/>
         </div>}
-        {!confirm && stage !== "closed" && stage !== "converted" && !estimate && (demand.size > 0 || (study && !routing && plants.length > 1)) && (
+        {!correction && !confirm && stage !== "closed" && stage !== "converted" && !estimate && (demand.size > 0 || (study && !routing && plants.length > 1)) && (
           <section className="sq-supply">
             <strong>Check availability</strong>
             {plants.length > 1 && !routing && <label className="sq-field">Ship from
@@ -230,7 +242,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, email, live, 
             ))}
           </section>
         )}
-        {canOrder && (!study || (approved && stage === "accepted")) && !confirm && (
+        {canOrder && !correction && (!study || (approved && stage === "accepted")) && !confirm && (
           study && !canCreateItem ? <p>A teammate who can add catalog items and create orders can start this build.</p> :
           <button className={stage === "accepted" ? "btn btn-primary" : "btn-link"}
             data-testid={`quote-award-${quote.id}`} onClick={() => onOrder(plant, reference || quote.customerPo || "", checkedDate)}>Create order <ArrowRight size={14}/></button>

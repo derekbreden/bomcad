@@ -5,7 +5,7 @@ import sunpulse from "../../data/sunpulse.json";
 import type { SalesOrderRecord } from "../../types/domain";
 import type { QuoteStudy } from "../engineering/quoteStudy";
 import type { LayoutRecord } from "../engineering/layoutRecord";
-import { reviewEntries, reviewMatches } from "../issues/engineeringReview";
+import { approvedChange, reviewEntries, reviewMatches } from "../issues/engineeringReview";
 import { loadModel } from "../engineering/ModelSpacing";
 
 export interface BenchOrder {
@@ -21,11 +21,10 @@ export function approvedLayout(tenant: string, company: string, { order, study }
       company !== order.company || company !== study.company || study.plant && study.plant !== order.plant_id ||
       order.status === "cancelled" || order.status === "draft" || Number(line.qty_ordered) !== study.quantity || line.item_id === study.partId ||
       !line.configured_sku || line.item_id !== line.configured_sku ||
-      issue.issue_type !== "change_request" || issue.status !== "closed" ||
-      issue.resolution !== "approved" || issue.blocked_by?.length || !reviewMatches(issue, study) ||
+      issue.issue_type !== "change_request" || !approvedChange(issue, study) || !reviewMatches(issue, study) ||
       study.ticketId && issue.key !== study.ticketId) return;
   const signed = reviewEntries(issue).at(-1);
-  if (signed?.action !== "Approve revision" || !signed.by || !signed.actorId || !signed.at) return;
+  if (!signed?.by || !signed.actorId || !signed.at) return;
   return { layout, key: issue.key, by: signed.by, at: signed.at };
 }
 

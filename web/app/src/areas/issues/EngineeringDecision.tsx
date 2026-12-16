@@ -7,7 +7,9 @@ import { useAppState } from "../../state/AppStateContext";
 import type { QuoteStudy } from "../engineering/quoteStudy";
 import { restoreKey } from "./StudyReview";
 import { useReviewQuotes } from "./reviewQuotes";
-import { affectedOrders, reviewEntries, reviewStatus } from "./engineeringReview";
+import { affectedOrders, fitProblem, needsRevision, reviewEntries, reviewStatus } from "./engineeringReview";
+import { alignment, dimension } from "../engineering/ModelSpacing";
+import { clampCenters } from "../engineering/monitorLayout";
 
 const recorded = (at: string) => new Date(at).toLocaleString(undefined, {
   month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit",
@@ -38,16 +40,20 @@ export function EngineeringDecision({ detail, study, lead, onSelect }: Props) {
   const { issue, links, activity } = detail;
   const client = useQueryClient();
   const { activeTenant, navigate } = useAppState();
-  const { id: quote, ids, select, restored } = useReviewQuotes(issue.key, study);
+  const { id: quote, ids, select, restored, prior, sender } = useReviewQuotes(issue.key, study);
   const {
     bomId, company, currentMaterialCost, materialCost, partId, fromRevision, toRevision, quantity, evidence: e,
   } = study;
   const signed = reviewEntries(issue);
-  const returned = issue.status === "returned";
+  const returned = needsRevision(issue);
+  const fit = fitProblem(study);
+  const layout = e?.layout;
   const author = activity.find(entry => entry.action === "created")?.actor_name;
   const goToStudy = () => {
     if (!e) return;
-    client.setQueryData(restoreKey(activeTenant, company, bomId), { ...restored, ticketId: issue.key });
+    client.setQueryData(restoreKey(activeTenant, company, bomId), {
+      ...restored, ticketId: issue.key, feedback: returned ? signed.at(-1) : undefined,
+    });
     emitNavHints({ "bomcad.materials.tab": "change", "bomcad.materials.assembly": bomId, "bomcad.materials.component": e.currentPart });
     navigate("eng.materials");
   };
@@ -91,7 +97,21 @@ export function EngineeringDecision({ detail, study, lead, onSelect }: Props) {
         <strong>{formatSignedMoney(materialCost - currentMaterialCost)} per batch</strong>}
     </div>
     {!e && <p>{study.change}</p>}
-    {e?.measurement && <div className="work-note"><strong>Model check</strong><p>{e.measurement}</p></div>}
+    {prior && <div className="review-return">
+      <strong>{prior.key} · Requested by {prior.signature.by}</strong>
+      <p>{prior.signature.note}</p>
+      {prior.study.evidence?.measurement && <small>Rev {prior.study.toRevision} · {prior.study.evidence.measurement}</small>}
+    </div>}
+    {layout?.pair ? <div className="review-fit" data-problem={!!fit}>
+      <div><strong>{dimension(layout.gap)}</strong><span>Housing walls</span></div>
+      <div><strong>{Number((clampCenters + layout.move.distance).toFixed(3))} mm centers</strong>
+        <span>{alignment(layout.move.distance)}</span></div>
+      {fit && <p>{fit} Check the mounting holes at {clampCenters} mm centers.</p>}
+    </div> : e?.measurement && <div className="work-note"><strong>Model check</strong><p>{e.measurement}</p></div>}
+    {quote && (returned || prior) && <div className="work-row">
+      <span>Sales follow-up · {quote}{sender && " · " + sender}</span>
+      {returned && <span className="work-hold">Order on hold</span>}
+    </div>}
     {e?.shortages && <p><strong className="work-hold">Supply to check</strong> · {e.shortages}</p>}
     {e && <p>{[e.orderImpact, ...affectedOrders(study)].filter(Boolean).join(" · ")}</p>}
     <div className="work-row">

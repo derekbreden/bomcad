@@ -11,16 +11,19 @@ import { repeatEntries, repeatProblem, repeatReference, repeatStudy } from "./re
 import { useCatalog, usePlantStock } from "./useMaterialRecords";
 import type { MultiPlantPartDto } from "./InventoryRemnantsView";
 import { DeliveryCheck } from "./DeliveryCheck";
-import { revisionLine, studyOf } from "./SalesStudy";
+import { requestedShipDate, revisionLine, studyOf } from "./SalesStudy";
+import { checkCorrection } from "./quoteCorrections";
+import { CorrectionTerms } from "./QuoteCorrection";
 import { normalizeOrderUnit } from "./SalesQuoteModel";
 import { makeEntry, readInquiry, readQuoteSheet, type QuoteEntry } from "./SalesQuoteInput";
-import type { QuoteStart, SalesCustomer, SalesItem } from "./SalesQuoteModel";
+import type { QuoteStart, SalesCustomer, SalesItem, UnifiedQuoteRow } from "./SalesQuoteModel";
 
 interface EditorProps {
   tenant: string;
   company: string;
   source: QuoteStart;
   study?: QuoteStudy;
+  original?: UnifiedQuoteRow;
   repeat?: SalesOrderRecord;
   live: boolean;
   canAddItems: boolean;
@@ -42,13 +45,14 @@ function amount(value: string | null): number {
   return Number(value);
 }
 
-export function SalesQuoteEditor({ tenant, company, source, study: draft, repeat, live, canAddItems, customers: savedCustomers, items: savedItems, onCancel, onConfigure, onSaved }: EditorProps) {
+export function SalesQuoteEditor({ tenant, company, source, study: draft, original, repeat, live, canAddItems, customers: savedCustomers, items: savedItems, onCancel, onConfigure, onSaved }: EditorProps) {
   const queryClient = useQueryClient();
   const samplePrices = live ? undefined : queryClient.getQueryData<SalesPriceLookupResponse[]>(["sales-sample-prices", tenant]);
   const [newItemFor, setNewItemFor] = useState<number | null>(null);
   const [createdItems, setCreatedItems] = useState<SalesItem[]>([]);
   const items = [...createdItems.filter((item) => !savedItems.some((s) => s.id === item.id)), ...savedItems];
   const [addCustomer, setAddCustomer] = useState(false);
+  const [sender, setSender] = useState<ReturnType<typeof readInquiry>["sender"]>();
   const [created, setCreated] = useState<SalesCustomer>();
   const customers = created && !savedCustomers.some((c) => c.id === created.id)
     ? [created, ...savedCustomers] : savedCustomers;
@@ -57,16 +61,18 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, repeat
   const prior = studyOf(repeat);
   const previousExtra = Number(repeat?.lines[0]?.configuration_json?.additional_batch_cost);
   const revision = draft ?? prior;
-  const [customerId, setCustomerId] = useState(repeat?.customer_id ?? (live ? "" : customers[0]?.id ?? ""));
+  const [customerId, setCustomerId] = useState(original?.customerId ?? repeat?.customer_id ?? (!live && (draft || source === "design") ? customers[0]?.id ?? "" : ""));
   const [title, setTitle] = useState(revision ? revision.partName + " · Rev " + revision.toRevision : "");
-  const [extra, setExtra] = useState("");
-  const [shipDate, setShipDate] = useState("");
+  const [extra, setExtra] = useState(String(original?.lines[0]?.configuration_json?.additional_batch_cost ?? ""));
+  const [shipDate, setShipDate] = useState(original && requestedShipDate(original) || "");
   const [reference, setReference] = useState("");
-  const [validUntil, setValidUntil] = useState(validForMonth);
-  const [notes, setNotes] = useState("");
+  const [validUntil, setValidUntil] = useState(() => original?.validUntil || validForMonth());
+  const [notes, setNotes] = useState(original?.notes || "");
   const [entries, setEntries] = useState<QuoteEntry[]>(() => repeat ? repeatEntries(repeat) : [
     draft ? { part: draft.partId, quantity: String(draft.quantity), unit: draft.unit, description: draft.description, price: draft.unitPrice }
       : !live && source === "design" ? makeEntry(sampleValve ?? items[0], sampleValve ? "30" : "1") : makeEntry(),
+    ...original?.lines.slice(1).map(l => ({ part: l.item_id || "", quantity: l.qty, unit: l.unit,
+      price: l.unit_price, description: l.description })) ?? [],
   ]);
   const [importing, setImporting] = useState(source === "sheet" || source === "inquiry");
   const [paste, setPaste] = useState("");
@@ -81,6 +87,9 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, repeat
   const stock = usePlantStock(tenant, company, !!repeat && live);
   let study = draft;
   let problem = repeat && repeatProblem(repeat, entries, items);
+  if (original?.lines.slice(1).some(l => l.is_configured_mto || l.configured_sku)) {
+    problem = "Review the other configured items separately before replacing this offer.";
+  }
   if (repeat && prior) {
     if (catalog.isFetching || boms.isFetching) problem = "Checking the current assembly…";
     if (catalog.isError || boms.isError || !catalog.data || !boms.data) problem ||= "Check this revision in BOM.";
@@ -138,7 +147,8 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, repeat
     try {
       if (isInquiry) {
         const parsed = readInquiry(paste, items, customers);
-        if (parsed.customer) setCustomerId(parsed.customer.id);
+        setCustomerId(parsed.customer?.id ?? "");
+        setSender(parsed.customer ? undefined : parsed.sender);
         if (parsed.title) setTitle(parsed.title);
         setEntries(parsed.lines.length ? parsed.lines : [makeEntry()]);
       } else {
@@ -158,15 +168,18 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, repeat
       line_no: (i + 1) * 10, description: entry.description.trim(), item_id: entry.part || undefined,
       qty: entry.quantity, unit: normalizeOrderUnit(entry.unit), unit_price: priced[i].unit.toFixed(2),
       line_total: priced[i].total.toFixed(2), taxable: true,
-      ...(i === 0 && study ? revisionLine(repeat ? {
+      ...(i === 0 && study ? revisionLine({
         ...study, description: entry.description.trim(), unitPrice: priced[i].unit.toFixed(2),
-      } : study, extra, shipDate) : !live && Number.isFinite(priced[i].unitCost)
+      }, extra, shipDate) : !live && Number.isFinite(priced[i].unitCost)
         ? { configuration_json: { estimated_unit_cost: priced[i].unitCost.toFixed(6) } } : {}),
     }));
     if (!study && shipDate) {
       lines[0].configuration_json = { ...lines[0].configuration_json, requested_ship_date: shipDate };
     }
     if (repeat) repeatReference(lines, entries, repeat);
+    if (original) {
+      lines[0].configuration_json = { ...lines[0].configuration_json, replaces_quote_id: original.id };
+    }
     const subject = title.trim() || lines[0].description + (lines.length > 1 ? ` + ${lines.length - 1} more` : "");
     const payload = {
       company, id: reference.trim() || undefined, customer_id: customer.id, title: subject,
@@ -174,6 +187,7 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, repeat
     };
     setSaving(true);
     try {
+      if (original && study) await checkCorrection(tenant, original, study);
       const saved = live ? await bomcadApi.createSalesQuote(tenant, payload) : {
         quote: { ...payload, id: `QT-${String(Date.now()).slice(-6)}`, status: "draft" },
       };
@@ -207,7 +221,7 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, repeat
       <div className="sq-section">
         <h2>{isInquiry ? "Customer inquiry" : "Spreadsheet"}</h2>
         <label className="sq-field">
-          {isInquiry ? "Paste a message with a part number and quantity" : "Paste cells from Excel or Sheets, or open a CSV or TSV file"}
+          {isInquiry ? "Paste the customer’s message" : "Paste cells from Excel or Sheets, or open a CSV or TSV file"}
           <textarea className="input" rows={8} placeholder={sample} value={paste} data-testid="quote-paste"
             onChange={(e) => { setPaste(e.target.value); setError(""); }} />
         </label>
@@ -234,7 +248,7 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, repeat
   );
   return (
     <>
-    {newItemFor !== null && <NewQuoteItem tenant={tenant} company={company}
+    {newItemFor !== null && <NewQuoteItem live={live} tenant={tenant} company={company}
       name={entries[newItemFor].description} price={priced[newItemFor].chosen} unit={entries[newItemFor].unit}
       onClose={() => setNewItemFor(null)} onCreated={(item) => {
         const line = entries[newItemFor];
@@ -244,15 +258,18 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, repeat
         });
         setNewItemFor(null);
       }} />}
-    {addCustomer && <NewCustomer tenant={tenant} company={company} customers={customers}
+    {addCustomer && <NewCustomer live={live} sender={sender} tenant={tenant} company={company} customers={customers}
       onClose={() => setAddCustomer(false)} onCreated={(value) => {
         setCreated(value);
+        setSender(undefined);
         setCustomerId(value.id);
         setAddCustomer(false);
       }} />}
     <form className="sq-editor" data-testid="standard-quote-builder" onSubmit={(e) => { e.preventDefault(); void save(); }}>
       <fieldset disabled={saving} className="sq-fields">
         {repeat && <PreviousOrder order={repeat}/>}
+        {original && study && <CorrectionTerms original={original} revised={study} price={priced[0].valid ? formatMoney(priced[0].unit) : "—"}
+          total={complete ? formatMoney(subtotal) : "—"} shipDate={shipDate} validUntil={validUntil}/>}
         {isInquiry && <details className="sq-inquiry" open={!entries.some((l) => l.part)}>
           <summary>Customer message · private</summary><p>{paste}</p>
         </details>}
@@ -260,9 +277,9 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, repeat
           <div className="sq-field">
             <div className="sq-line-heading" style={{ margin: 0 }}>
               <label htmlFor="std-quote-customer">Customer</label>
-              {live && !repeat && <button type="button" className="btn-link" onClick={() => setAddCustomer(true)}>+ New customer</button>}
+              {!repeat && !original && <button type="button" className="btn-link" onClick={() => setAddCustomer(true)}>+ New customer</button>}
             </div>
-            <select id="std-quote-customer" className="input" disabled={!!repeat} required value={customerId} onChange={(e) => setCustomerId(e.target.value)} data-testid="std-quote-customer-select">
+            <select id="std-quote-customer" className="input" disabled={!!repeat || !!original} required value={customerId} onChange={(e) => setCustomerId(e.target.value)} data-testid="std-quote-customer-select">
               <option value="">Choose customer</option>
               {customers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
             </select>
@@ -330,7 +347,7 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, repeat
               unitCost={lookup.isFetching ? NaN : priced[i].cost / amount(entry.quantity)}
               stock={stock.isError || stock.isFetching ? [] : (stock.data?.parts ?? []) as MultiPlantPartDto[]}
               useLast={price => update(i, {price})}/>}
-            {!item && live && canAddItems && <div className="sq-source">
+            {!item && (!live || canAddItems) && <div className="sq-source">
               <button type="button" className="btn-link" onClick={() => setNewItemFor(i)}>+ New catalog item</button>
             </div>}
             {item && (!revision || i > 0) && <div className="sq-source">
@@ -378,7 +395,7 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, repeat
         </div>
         {error && <p role="alert">{error}</p>}
         <button type="submit" className="btn btn-primary" data-testid="save-standard-quote-btn" disabled={saving || !!issue}>
-          {saving ? "Saving…" : live ? "Save and review" : "Review sample quote"} <ArrowRight size={14}/>
+          {saving ? "Saving…" : original ? "Save corrected draft" : live ? "Save and review" : "Review sample quote"} <ArrowRight size={14}/>
         </button>
         {issue && <small className="sq-issue">{issue}</small>}
         <button type="button" className="btn-link" disabled={saving} onClick={onCancel}>Cancel</button>

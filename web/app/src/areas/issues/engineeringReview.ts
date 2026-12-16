@@ -5,6 +5,7 @@ import presets from "../../../../../crates/issues/workflows.json";
 
 export interface StudyEvidence {
   repeatRequest?: string;
+  revisionOf?: string;
   effectiveDate: string;
   currentPart: string;
   proposedPart: string;
@@ -52,7 +53,8 @@ export function changeIdentity(study: QuoteStudy) {
     study.quantity, study.currentMaterialCost, study.materialCost,
     study.components.map(c => [c.part_id, c.qty_required, c.unit]),
     e && [e.effectiveDate, e.currentPart, e.proposedPart, e.currentQty, e.proposedQty, e.unit,
-      e.basis, e.reason, e.measurement, layoutIdentity(e.layout), e.shortages, e.orderImpact, e.workOrders, e.salesOrders, e.repeatRequest],
+      e.basis, e.reason, e.measurement, layoutIdentity(e.layout), e.shortages, e.orderImpact, e.workOrders, e.salesOrders,
+      e.repeatRequest, e.revisionOf],
   ]);
 }
 
@@ -71,10 +73,27 @@ export function affectedOrders(study: QuoteStudy) {
   return [...new Set([...(e?.workOrders ?? []), ...(e?.salesOrders ?? [])])];
 }
 
+export function fitProblem(study: QuoteStudy) {
+  const layout = study.evidence?.layout;
+  if (!layout?.pair) return;
+  const { gap, move } = layout;
+  if (gap.intersection_volume_mm3 === null) return "The model couldn’t confirm that the housings clear each other.";
+  if (gap.intersection_volume_mm3 > 0) return "The two housings overlap.";
+  if (!gap.clearance_mm) return "The two housings have no measured clearance.";
+  if (move.distance !== 0) return "The cores miss the mounting holes.";
+}
+
+export const needsRevision = (issue: IssueRecord) => issue.status === "returned" || issue.status === "rejected";
+
+export function approvedChange(issue: IssueRecord, study: QuoteStudy) {
+  return issue.resolution === "approved" && issue.status === "closed" && !issue.blocked_by?.length &&
+    !fitProblem(study) && reviewEntries(issue).at(-1)?.action === "Approve revision";
+}
+
 export function reviewAction(issue: IssueRecord, action: string) {
-  if (action !== "Approve one order") return true;
+  if (!["Record verification", "Approve revision", "Approve one order"].includes(action)) return true;
   const study = reviewedStudy(issue);
-  return !study || affectedOrders(study).length > 0;
+  return !study || !fitProblem(study) && (action !== "Approve one order" || affectedOrders(study).length > 0);
 }
 
 export function reviewStatus(issue: IssueRecord) {
@@ -89,4 +108,15 @@ export function reviewStatus(issue: IssueRecord) {
 export function reviewMatches(issue: IssueRecord, study: QuoteStudy) {
   const saved = reviewedStudy(issue);
   return issue.company === study.company && !!saved && changeIdentity(saved) === changeIdentity(study);
+}
+
+export function priorProposal(issue: IssueRecord, revised: QuoteStudy) {
+  const study = reviewedStudy(issue);
+  const signature = reviewEntries(issue).at(-1);
+  if (needsRevision(issue) && issue.key === revised.evidence?.revisionOf && signature && study &&
+      study.company === revised.company && study.tenant === revised.tenant && study.bomId === revised.bomId &&
+      study.partId === revised.partId && study.toRevision !== revised.toRevision &&
+      study.evidence?.repeatRequest === revised.evidence?.repeatRequest) {
+    return { signature, study, key: issue.key };
+  }
 }

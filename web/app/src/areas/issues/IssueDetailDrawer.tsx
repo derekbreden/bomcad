@@ -4,7 +4,7 @@ import { useJobs, workBoard } from "./work";
 import { issueLink } from "./ticketAddress";
 import { emptyReference, linkedTicket, TicketPicker } from "./TicketPicker";
 import { EngineeringDecision } from "./EngineeringDecision";
-import { affectedOrders, reviewedStudy, reviewEntries, reviewStatus } from "./engineeringReview";
+import { affectedOrders, fitProblem, reviewedStudy, reviewEntries, reviewStatus } from "./engineeringReview";
 import { startsHere } from "./ticketActions";
 import "./work.css";
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -378,7 +378,8 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
         const quickResolve = concise && tr.name === "Resolve ticket" && tr.to === "resolved" && resolutions.length === 1 &&
           tr.require_resolution && !tr.require_comment && !tr.lead_only && !tr.human_only;
         const active = transitionPrompt?.transition.name === tr.name;
-        const recommended = study && !transitionPrompt && (tr.name === "Record verification" || tr.name === "Approve revision");
+        const recommended = study && !transitionPrompt && (fitProblem(study) ? tr.name === "Return for revision" :
+          tr.name === "Record verification" || tr.name === "Approve revision");
         return (
           <button type="button" key={tr.name} className={active || quickResolve || recommended ? "btn btn-primary" : "btn"}
             disabled={Boolean(busyAction)}
@@ -451,7 +452,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
             <Download size={14} /> {file.filename} · {formatAttachmentBytes(file.size_bytes)}
           </button>)}
           {detail.comments.filter(c => !study || !reviewEntries(issue).some(e =>
-            e.note === c.body && e.actorId === c.author_id && e.at === c.created_at)).map((c) => (
+            e.note === c.body && e.actorId === c.author_id && Date.parse(e.at) === Date.parse(c.created_at))).map((c) => (
             <div className="work-note" key={c.id}>
               <small>{c.author_name} · {formatShortIssueDate(c.created_at)}{c.internal_only ? " · Internal" : ""}</small>
               <p>{c.body}</p>

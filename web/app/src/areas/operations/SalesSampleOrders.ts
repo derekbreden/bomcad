@@ -25,6 +25,7 @@ export function recordSampleQuote(client: QueryClient, tenant: string, company: 
     ...data,
     quotes: data.quotes.map((q) => q.id !== id ? q : {
       ...q, status, lifecycle_status: status, converted_so_id: order, ...(customerPo && { customer_po: customerPo }),
+      ...(status === "sent" && { sent_by: "You", sent_by_me: true }),
     }),
   }));
 }

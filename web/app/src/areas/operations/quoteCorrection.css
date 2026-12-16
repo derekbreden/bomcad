@@ -1,0 +1,22 @@
+.sq-correction {
+  padding: 16px;
+  display: grid;
+  gap: 10px;
+  background: var(--bg-subtle);
+  border-radius: var(--radius-md);
+  border-inline-start: 3px solid var(--accent-ink);
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.sq-correction p { margin: 0; white-space: pre-line; }
+.sq-correction > button { justify-self: start; display: flex; align-items: center; gap: 6px; }
+.sq-correction table { width: 100%; border-collapse: collapse; font-size: inherit; table-layout: fixed; font-variant-numeric: tabular-nums; }
+.sq-correction :is(td,th) { text-align: right; padding: 5px; border-bottom: 1px solid var(--line-default); }
+.sq-correction th:first-child { text-align: left; width: 22%; }
+.sq-correction tbody th { font-weight: 500; color: var(--ink-secondary); }
+.sq-updated { color: var(--accent-ink); font-weight: 650; }
+.sq-return { color: var(--warn-ink); font-size: 12px; display: block; margin-top: 4px; }
+@media (max-width: 600px) {
+  .sq-correction { font-size: 12px; padding: 10px; }
+  .sq-correction :is(td,th) { padding-inline: 3px; }
+}

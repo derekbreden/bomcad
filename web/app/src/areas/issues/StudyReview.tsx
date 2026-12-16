@@ -7,7 +7,7 @@ import { inBrowserSample } from "../../lib/browserSample";
 import { emitNavHints } from "../../lib/navHints";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { QuoteStudy } from "../engineering/quoteStudy";
-import { changeIdentity, isReviewWorkflow, reviewEntries, reviewMatches, reviewSnapshot, reviewStatus } from "./engineeringReview";
+import { changeIdentity, isReviewWorkflow, needsRevision, reviewEntries, reviewMatches, reviewSnapshot, reviewStatus, reviewedStudy, type ReviewEntry } from "./engineeringReview";
 import { resolveIssueMemberName } from "./issueLabels";
 import { projectMembers, workBoard } from "./work";
 import "./studyReview.css";
@@ -29,7 +29,7 @@ export const restoreKey = (tenant: string, company: string, bomId: string) =>
 export function useRestoredStudy(tenant: string, company: string, bomId: string) {
   const client = useQueryClient();
   const access = useSalesAccess();
-  const [source] = useState(() => client.getQueryData<QuoteStudy>(restoreKey(tenant, company, bomId)));
+  const [source] = useState(() => client.getQueryData<QuoteStudy & { feedback?: ReviewEntry }>(restoreKey(tenant, company, bomId)));
   useEffect(() => {
     client.removeQueries({ queryKey: restoreKey(tenant, company, bomId) });
   }, [client, tenant, company, bomId]);
@@ -38,10 +38,11 @@ export function useRestoredStudy(tenant: string, company: string, bomId: string)
   const { fromRevision, toRevision, quantity, description, unitPrice, targetMargin, ticketId } = source;
   const { currentPart, proposedPart, proposedQty, reason, measurement, layout } = e;
   return { fromRevision, toRevision, quantity, ...(access ? { description, unitPrice, targetMargin } : {}), ticketId,
-    currentPart, proposedPart, proposedQty, reason, measurement, layout };
+    currentPart, proposedPart, proposedQty, reason, measurement, layout, feedback: source.feedback,
+    repeatRequest: e.repeatRequest, revisionOf: source.feedback ? ticketId : e.revisionOf };
 }
 
-async function assemblyReviews(tenant: string, partId: string) {
+export async function assemblyReviews(tenant: string, partId: string) {
   const items: IssueRecord[] = [];
   for (;;) {
     const page = await workBoard.listIssues(tenant, {
@@ -159,8 +160,15 @@ export function StudyReview({ study, enabled = true, previousTicket, quoteId, on
     setBusy(true);
     setError("");
     try {
-      const prior = previousTicket ? await workBoard.getIssue(activeTenant, previousTicket) : undefined;
-      const parent = prior?.issue.status === "returned" ? previousTicket : undefined;
+      const parent = study.evidence?.revisionOf;
+      if (parent) {
+        const { issue } = await workBoard.getIssue(activeTenant, parent);
+        const prior = reviewedStudy(issue);
+        if (parent !== previousTicket || !needsRevision(issue) || prior?.company !== study.company ||
+            prior.bomId !== study.bomId || prior.partId !== study.partId || prior.toRevision === study.toRevision) {
+          throw new Error("Reopen the previous proposal to check its decision and revision.");
+        }
+      }
       const next = await requestReview(study, study.evidence?.reason || reason, lead, parent);
       client.setQueryData(["issues-detail", activeTenant, next.issue.key], next);
       await client.invalidateQueries({ queryKey: ["issues", activeTenant] });
@@ -191,7 +199,7 @@ export function StudyReview({ study, enabled = true, previousTicket, quoteId, on
       {!study.evidence?.reason && !onTicket && <label>Reason for review
         <input className="input" value={reason} onChange={ev => setReason(ev.target.value)} /></label>}
       <button type="button" className="btn" onClick={send} disabled={busy || query.isPending || query.isError || !(study.evidence?.reason || reason.trim())}>
-        {busy ? "Sending…" : "Send for verification"}</button>
+        {busy ? "Sending…" : study.evidence?.revisionOf ? "Send revised proposal" : "Send for verification"}</button>
       {!study.evidence?.reason && onTicket && <small>Add a reason to send this change to Tickets.</small>}
     </>}
     {(error || query.isError) && <div role="alert">{error || formatApiError(query.error).message}</div>}

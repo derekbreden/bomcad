@@ -10,7 +10,7 @@ import { inBrowserSample } from "../../lib/browserSample";
 import { emitNavHints } from "../../lib/navHints";
 import { useAppState } from "../../state/AppStateContext";
 import type { BomLineRecord, BomRecord, ItemRecord } from "../../types/domain";
-import { buildPlan, effectiveOn, materialCost, stillValid, type BomExplosionLine, type BuildData } from "./buildPlan";
+import { buildPlan, effectiveOn, materialBasis, materialCost, stillValid, type BomExplosionLine, type BuildData } from "./buildPlan";
 import { nextRevisionLabel, proposalKey, type ChangeProposal } from "./ecoDraft";
 import { findCadFileForPart, isCadModelFilename, isEngineeringVaultFile } from "./partFiles";
 import type { LayoutRecord } from "./layoutRecord";
@@ -18,6 +18,7 @@ import { LinkedModelSpacing } from "./ModelSpacing";
 import { priceStudy, quoteStudyKey, type PriceChoice, type QuoteStudy } from "./quoteStudy";
 import { StudyPricing } from "./StudyPricing";
 import { changeIdentity, StudyReview, useRestoredStudy } from "../issues/StudyReview";
+import { fitProblem } from "../issues/engineeringReview";
 import "./changeStudy.css";
 
 type Props = {
@@ -121,7 +122,9 @@ export function ChangeStudy({ bom, selected, data, components, buildQty, canDraf
   const [substitute, setSubstitute] = useState(restored?.proposedPart ?? "");
   const [enteredQty, setEnteredQty] = useState(restored?.proposedQty);
   const [batch, setBatch] = useState(String(restored?.quantity ?? buildQty));
-  const [revision, setRevision] = useState(restored?.toRevision ?? nextRevisionLabel(bom.revision || ""));
+  const feedback = restored?.feedback;
+  const [revision, setRevision] = useState(feedback && restored ? nextRevisionLabel(restored.toRevision) :
+    restored?.toRevision ?? nextRevisionLabel(bom.revision || ""));
   const [measurement, setReading] = useState<string | null>(restored?.measurement ?? "");
   const [layout, setLayout] = useState(restored?.layout);
   const setMeasurement = useCallback((text: string | null, record?: LayoutRecord) => {
@@ -156,7 +159,8 @@ export function ChangeStudy({ bom, selected, data, components, buildQty, canDraf
   const delta = currentCost !== null && revisedCost !== null ? formatSignedMoney(revisedCost - currentCost) : "Cost pending";
   const impact = useOrderImpact(bom, part);
   const lines = useMemo(() => changes(current.lines, projected.lines), [current, projected]);
-  const revisionOk = Boolean(revision.trim()) && revision.trim().toLowerCase() !== bom.revision?.trim().toLowerCase();
+  const revisionOk = Boolean(revision.trim()) && revision.trim().toLowerCase() !== bom.revision?.trim().toLowerCase() &&
+    !(feedback && revision.trim().toLowerCase() === restored?.toRevision.trim().toLowerCase());
   const proposed = changed || !!measurement || !!note.trim();
   const canUseStudy = valid && revisionOk && measurement !== null && proposed && !impact.loading;
   const files = useQuery({
@@ -198,8 +202,10 @@ export function ChangeStudy({ bom, selected, data, components, buildQty, canDraf
     change: change || (measurement ? "Check model clearance" : heading),
     description: (wording ?? suggested).trim(),
     currentMaterialCost: currentCost, materialCost: revisedCost, targetMargin: terms.targetMargin,
+    materialBasis: materialBasis(projected.lines),
     unitPrice: terms.unitPrice, components: projected.components,
     evidence: {
+      revisionOf: restored?.revisionOf, repeatRequest: restored?.repeatRequest,
       effectiveDate: data.date, currentPart: part, proposedPart: target, currentQty: String(original.qty_per),
       proposedQty: qty, unit: original.unit, basis, reason: note.trim(), measurement: measurement ?? "", layout,
       shortages, orderImpact: impact.message, workOrders: impact.work, salesOrders: impact.sales,
@@ -209,7 +215,8 @@ export function ChangeStudy({ bom, selected, data, components, buildQty, canDraf
   const setTicketId = useCallback((id?: string) => {
     setTicket(current => id ? (current?.id === id && current.identity === identity ? current : { id, identity }) : undefined);
   }, [identity]);
-  const ready = canUseStudy && !(ambiguous && changed);
+  const needsFit = !!feedback && !!restored?.layout?.pair && pair && (!layout?.pair || !!fitProblem(study));
+  const ready = canUseStudy && !(ambiguous && changed) && !needsFit;
   const canTransfer = ready && !!study.description && !!study.unitPrice;
 
   function draftQuote() {
@@ -260,11 +267,19 @@ export function ChangeStudy({ bom, selected, data, components, buildQty, canDraf
         {inBrowserSample && <a className="btn" target="_blank" rel="noreferrer" href="../?studio=bom&start=change#get">Use my own parts</a>}
         {canDraft && <button type="button" className={canQuote ? "btn" : "btn btn-primary"} disabled={!ready}
           onClick={draftEco}><GitBranch size={14} /> Draft ECO</button>}
-        {canQuote && <button type="button" className="btn btn-primary study-quote" disabled={!canTransfer}
+        {canQuote && !feedback && <button type="button" className="btn btn-primary study-quote" disabled={!canTransfer}
           onClick={draftQuote}>Draft quote <ArrowRight size={14} /></button>}
+        {feedback && <button type="button" className="btn btn-primary" onClick={() =>
+          document.getElementById("study-decision")?.scrollIntoView({block:"end"})}>
+          {needsFit ? "Check fit" : "Review changes"} <ArrowRight size={14}/></button>}
       </>}>
       <div className="change-study">
         {returned && !restored && <p role="alert">The BOM or original component changed. Review the current revision before proposing another change.</p>}
+        {feedback && restored && <section className="review-return" aria-label="Requested correction">
+          <strong>{restored.ticketId} · Rev {restored.toRevision} · {feedback.by}</strong>
+          <p>{feedback.note}</p>
+          {restored.measurement && <small>{restored.measurement}</small>}
+        </section>}
         <div className="study-fields">
           <label>Batch size
             <input className="input" type="number" aria-label="Study batch" min="1" max="100000" step="1"
@@ -348,7 +363,10 @@ export function ChangeStudy({ bom, selected, data, components, buildQty, canDraf
         <label>Reason for the change
           <textarea className="input" rows={2} value={note} onChange={event => setNote(event.target.value)} />
         </label>
-        <StudyReview study={study} enabled={ready} onOpen={onClose} onTicket={setTicketId} previousTicket={restored?.ticketId} />
+        <div id="study-decision">
+          {needsFit && measurement !== null && <p role="alert">Check clearance at the clamp centers before resubmitting.</p>}
+          <StudyReview study={study} enabled={ready} onOpen={onClose} onTicket={setTicketId} previousTicket={restored?.ticketId} />
+        </div>
       </div>
     </DrawerModal>
   );

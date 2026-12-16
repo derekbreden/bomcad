@@ -3,6 +3,8 @@ import { ArrowRight, Box, Calculator, ChevronRight, FilePlus2, FileSpreadsheet, 
 import { formatShortDate } from "../../lib/format";
 import { formatStatusLabel } from "../../lib/enumLabels";
 import type { QuoteStart, UnifiedQuoteRow } from "./SalesQuoteModel";
+import { reviewEntries } from "../issues/engineeringReview";
+import type { Correction } from "./quoteCorrections";
 
 const starts = [
   { id: "blank", label: "Blank quote", detail: "Add items and prices", icon: FilePlus2, test: "new-quote-btn" },
@@ -14,6 +16,8 @@ const starts = [
 
 const groups = [
   { id: "all", title: "All" },
+  { id: "mine", title: "My follow-ups" },
+  { id: "changes", title: "Engineering changes" },
   { id: "draft", title: "Drafts" },
   { id: "sent", title: "Awaiting reply" },
   { id: "accepted", title: "Accepted" },
@@ -36,7 +40,8 @@ export function salesQuoteLabel(quote: UnifiedQuoteRow) {
   return formatStatusLabel(quote.status);
 }
 
-function nextAction(quote: UnifiedQuoteRow) {
+function nextAction(quote: UnifiedQuoteRow, correction?: Correction) {
+  if (correction) return correction.replacement ? "View correction" : correction.draft ? "Review terms" : "Check revision";
   if (quote.source === "books_estimate") return "View estimate";
   switch (quoteStage(quote)) {
     case "draft": return "Review quote";
@@ -47,8 +52,9 @@ function nextAction(quote: UnifiedQuoteRow) {
   }
 }
 
-export function SalesQuotes({ quotes, sampleDesign = "30 valves", canWrite, live, loading, error, start, onOpen, onRetry }: {
+export function SalesQuotes({ quotes, corrections, sampleDesign = "30 valves", canWrite, live, loading, error, start, onOpen, onRetry }: {
   quotes: UnifiedQuoteRow[];
+  corrections: Map<string, Correction>;
   sampleDesign?: string;
   canWrite: boolean;
   live: boolean;
@@ -61,11 +67,25 @@ export function SalesQuotes({ quotes, sampleDesign = "30 valves", canWrite, live
   const [group, setGroup] = useState("all");
   const [search, setSearch] = useState("");
   const query = search.trim().toLowerCase();
+  function matches(q: UnifiedQuoteRow, id: string) {
+    const change = corrections.get(q.id);
+    if (id === "mine" || id === "changes") return !!change && !change.replacement && (id === "changes" || q.sentByMe);
+    return id === "all" || quoteStage(q) === id;
+  }
+  function followUp(q: UnifiedQuoteRow) {
+    const change = corrections.get(q.id);
+    if (!change) return;
+    if (change.replacement) return "Revised quote · " + change.replacement.id;
+    const note = reviewEntries(change.original).at(-1);
+    return [q.sentByMe && "Your follow-up", change.latest.key, change.draft ? "Correction approved" :
+      change.latest !== change.original ? "Revision in review" : note?.note].filter(Boolean).join(" · ");
+  }
   const filtered = quotes.filter((q) => !query || [
-    q.id, q.title, q.customerName, q.convertedSoId, ...q.lines.flatMap((l) => [l.description, l.item_id]),
+    q.id, q.title, q.customerName, q.convertedSoId, q.customerPo, followUp(q), ...q.lines.flatMap((l) => [l.description, l.item_id]),
   ].some((s) => s?.toLowerCase().includes(query)));
-  const rows = filtered.filter((q) => group === "all" || quoteStage(q) === group)
-    .sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id, undefined, { numeric: true }));
+  const rows = filtered.filter((q) => matches(q, group))
+    .sort((a, b) => Number(matches(b, "mine")) - Number(matches(a, "mine")) ||
+      b.date.localeCompare(a.date) || b.id.localeCompare(a.id, undefined, { numeric: true }));
   return (
     <div className="sq-desk" data-testid="sales-quotes-panel">
       {canWrite && (
@@ -82,7 +102,7 @@ export function SalesQuotes({ quotes, sampleDesign = "30 valves", canWrite, live
         <div className="sq-register-top">
           <div className="sq-filters" role="group" aria-label="Quote status">
             {groups.map(({ id, title }) => {
-              const count = id === "all" ? filtered.length : filtered.filter((q) => quoteStage(q) === id).length;
+              const count = filtered.filter(q => matches(q, id)).length;
               if (!count && group !== id && id !== "all") return null;
               return (
                 <button key={id} type="button" aria-pressed={group === id} onClick={() => setGroup(id)}>
@@ -110,11 +130,13 @@ export function SalesQuotes({ quotes, sampleDesign = "30 valves", canWrite, live
               </div>
               {rows.map((q) => (
                 <button type="button" className="sq-row sq-record" key={q.id} data-testid={`quote-row-${q.id}`} onClick={() => onOpen(q)}>
-                  <span className="sq-subject"><strong>{q.customerName}</strong><small>{q.id} · {q.title}</small></span>
+                  <span className="sq-subject"><strong>{q.customerName}</strong><small>{q.id} · {q.title}</small>
+                    {corrections.has(q.id) && <span className="sq-return">{followUp(q)}</span>}
+                  </span>
                   <span className="sq-valid">{q.validUntil ? formatShortDate(q.validUntil, true) : "—"}</span>
                   <span className={`sq-status is-${quoteStage(q)}`} data-testid={`quote-status-${q.id}`}>{salesQuoteLabel(q)}</span>
                   <strong className="sq-money">{q.totalDisplay}</strong>
-                  <span className="sq-next">{canWrite ? nextAction(q) : "View quote"} <ChevronRight size={14} /></span>
+                  <span className="sq-next">{canWrite ? nextAction(q, corrections.get(q.id)) : "View quote"} <ChevronRight size={14} /></span>
                 </button>
               ))}
             </div>
