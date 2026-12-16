@@ -95,6 +95,26 @@ it("shows the buyer the revision and requested date while keeping costs and engi
   expect(doc).not.toMatch(/Check seal|183\.47|12\.35|195\.82/);
 });
 
+it("names the printable estimate for the customer, entered job and quote ID", () => {
+  const estimate = { ...quote, seller: "Red Canoe Electrical", customerName: "Maple / Millcraft" };
+  expect(sampleQuoteDocument({ ...estimate, printableJob: ' Maple Garage / "Bay": 2?\u0000 ' }, estimate.seller).filename)
+    .toBe("Maple Millcraft - Maple Garage Bay 2 - Q1.html");
+
+  const job = quote.lines[0].description;
+  expect(sampleQuoteDocument({ ...estimate, title: job, printableJob: job }, estimate.seller).filename)
+    .toBe("Maple Millcraft - Valve - Q1.html");
+
+  const long = sampleQuoteDocument({ ...estimate, customerName: "🧰".repeat(60), printableJob: "🔧".repeat(60) }, estimate.seller).filename;
+  expect(new TextEncoder().encode(long).length).toBeLessThan(255);
+  expect(long).toMatch(/ - Q1\.html$/);
+});
+
+it("keeps a generated quote title out of the printable estimate filename when Job is blank", () => {
+  const estimate = { ...quote, title: "Valve + 1 more", seller: "Red Canoe Electrical" };
+  expect(sampleQuoteDocument(estimate, estimate.seller).filename).toBe("Northstar - Q1.html");
+  expect(sampleQuoteDocument({ ...quote, printableJob: "Workshop" }, "Seller").filename).toBe("Q1.html");
+});
+
 it("keeps an estimate request before pricing and reopens it with its private note", async () => {
   const saved: Record<string, unknown>[] = [];
   const quoteWrites: unknown[] = [];

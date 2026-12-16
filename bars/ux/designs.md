@@ -723,5 +723,8 @@ copy on the phone.
 In a matched replay, the same sponsored position advertised a printable phone copy and
 put editable quotes on Mac or Windows. The reader still checked Download, then returned
 and reopened his $850 garage estimate. The customer and quote number were in the filename.
-He would rename it after the garage job he expected to look for. The phone room opened the
-downloaded HTML. The native Files and print steps remain open.
+He would rename it after the garage job he expected to look for. The printable filename
+now includes the entered job along with the customer and quote number. In a narrow-screen
+check, the downloaded file reopened with the $850 total and both lines intact. Print uses
+the same name. The phone room opened the downloaded HTML, and the native Files and print
+steps remain open.

@@ -48,6 +48,14 @@ export async function quoteDraft(quote: UnifiedQuoteRow, recipient: string, sell
   return new Blob([lines.join("\r\n")], { type: "message/rfc822" });
 }
 
+function filenamePart(value: string) {
+  const clean = value.replace(/[<>:"/\\|?*\p{Cc}]/gu, " ").replace(/\s+/g, " ").trim();
+  const characters = [...clean].slice(0, 48);
+  const encoder = new TextEncoder();
+  while (encoder.encode(characters.join("")).length > 110) characters.pop();
+  return characters.join("").trim();
+}
+
 export function sampleQuoteDocument(quote: UnifiedQuoteRow, seller: string) {
   const label = quote.seller ? "Estimate" : "Sample quote";
   const study = studyOf(quote);
@@ -80,9 +88,7 @@ p{white-space:pre-line}small{color:#3c4d5e}footer{margin-top:48px;border-top:2px
 <h2>${escape(quote.title)}</h2><p>Prepared for ${escape(quote.customerName)}<br>Valid through ${formatShortDate(quote.validUntil, true)}${ship ? "<br>Requested ship date " + formatShortDate(ship, true) : ""}</p>
 ${pricing}
 <p>${escape(quote.notes ?? "")}</p><footer>Customer signature ______________________　 Date ___________</footer></html>`;
-  const customer = quote.seller
-    ? quote.customerName.replace(/[<>:"/\\|?*\p{Cc}]/gu, " ").replace(/\s+/g, " ").trim()
-    : "";
-  const prefix = customer ? [...customer].slice(0, 48).join("").trim() + " - " : "";
-  return { html, blob: new Blob([html], {type: "text/html;charset=utf-8"}), filename: `${prefix}${quote.id}.html` };
+  const parts = quote.seller ? [filenamePart(quote.customerName), filenamePart(quote.printableJob ?? "")] : [];
+  const filename = [...parts.filter(Boolean), quote.id].join(" - ") + ".html";
+  return { html, blob: new Blob([html], {type: "text/html;charset=utf-8"}), filename };
 }

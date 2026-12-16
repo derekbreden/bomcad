@@ -245,7 +245,8 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
     if (original) {
       lines[0].configuration_json = { ...lines[0].configuration_json, replaces_quote_id: original.id };
     }
-    const subject = title.trim() || lines[0].description + (lines.length > 1 ? ` + ${lines.length - 1} more` : "");
+    const enteredTitle = title.trim();
+    const subject = enteredTitle || lines[0].description + (lines.length > 1 ? ` + ${lines.length - 1} more` : "");
     const payload = {
       company, id: reference.trim() || undefined, customer_id: customer.id, title: subject,
       quote_date: today, valid_until: validUntil, lines,
@@ -257,7 +258,8 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
       if (original && study) await checkCorrection(tenant, original, study);
       const sample = { ...payload, id: `QT-${String(Date.now()).slice(-6)}`, status:"draft", offer_key:live ? undefined : newSampleKey(),
         payment_terms_days:customer.payment_terms_days ?? 30, offer_buyer:customer.name,
-        offer_seller: needsSellerName ? sellerName.trim() : undefined };
+        offer_seller: needsSellerName ? sellerName.trim() : undefined,
+        ...(needsSellerName && enteredTitle ? { printable_job: enteredTitle } : {}) };
       const key = ["sales-quotes", tenant, company];
       const revision = reply && !live ? sampleRevision(queryClient.getQueryData<{quotes:Record<string,unknown>[]}>(key)?.quotes ?? [], reply, sample) : undefined;
       const saved = live ? reply ? await bomcadApi.reviseQuote(tenant, reply.quote.id, {

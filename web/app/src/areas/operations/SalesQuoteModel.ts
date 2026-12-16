@@ -48,6 +48,7 @@ export interface UnifiedQuoteRow {
   paymentDays?: number;
   offerKey?: string;
   seller?: string;
+  printableJob?: string;
   customerRequest?: string;
   buyerNote?: string;
   previousQuote?: string;

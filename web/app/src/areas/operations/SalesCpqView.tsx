@@ -4699,6 +4699,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         paymentDays: q.payment_terms_days != null ? Number(q.payment_terms_days) : undefined,
         offerKey: q.offer_key ? String(q.offer_key) : undefined,
         seller: q.offer_seller ? String(q.offer_seller) : undefined,
+        printableJob: typeof q.printable_job === "string" ? q.printable_job : undefined,
         buyerNote: q.buyer_note ? String(q.buyer_note) : undefined,
         customerRequest: q.customer_request ? String(q.customer_request) : undefined,
         previousQuote: q.previous_quote_id ? String(q.previous_quote_id) : undefined,
