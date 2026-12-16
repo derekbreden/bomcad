@@ -130,7 +130,7 @@ def _should_exclude_rel(rel_posix: str) -> bool:
     parts = Path(rel_posix).parts
     if not parts:
         return True
-    if rel_posix.startswith("examples/pump-mount/") or rel_posix == "web/mcp-app/dist/viewer.html":
+    if rel_posix.startswith(("examples/pump-mount/", "examples/ranch-monitor/")) or rel_posix == "web/mcp-app/dist/viewer.html":
         return False
     if any(part in EXCLUDED_DIRS for part in parts):
         return True

@@ -1,3 +1,5 @@
+import { board, clampCenters, firstCore, housing, moveCore, pairOnClamp, secondCore } from "./monitorLayout";
+
 // scripts/build-clearance-engine.sh builds bomcad.wasm from crates/wasm.
 
 interface Engine extends WebAssembly.Exports {
@@ -95,7 +97,8 @@ function closestPair(bounds: { min: number[]; max: number[] }[]): Move {
   return move;
 }
 
-export function openModel(scene: ArrayBuffer, measure: Awaited<ReturnType<typeof measureWith>>) {
+export function openModel(source: ArrayBuffer, measure: Awaited<ReturnType<typeof measureWith>>, pair = false) {
+  const scene = pair ? pairOnClamp(source) : source;
   const start = 4 + new DataView(scene).getUint32(0, true);
   const header = JSON.parse(new TextDecoder().decode(new Uint8Array(scene, 4, start - 4)));
   const solids: Mesh[] = header.meshes;
@@ -117,19 +120,32 @@ export function openModel(scene: ArrayBuffer, measure: Awaited<ReturnType<typeof
     }
     return { min, max };
   });
-  const layout: Layout = { names: solids.map(solid => solid.name), move: closestPair(bounds) };
+  const names = solids.map(solid => solid.name);
+  const fixed = names.indexOf(pair ? firstCore + housing : housing);
+  const moving = names.indexOf(pair ? secondCore + housing : board);
+  const layout: Layout = {
+    names, move: moving >= 0 && fixed >= 0 ? { moving, fixed, axis: 1, distance: 0 } : closestPair(bounds),
+  };
   let original: { moving: number; fixed: number; gap: Gap } | undefined;
   function compare(move: Move): Reading {
     const { moving, fixed, axis, distance } = move;
     if (!solids[moving] || !solids[fixed] || moving === fixed || ![0, 1, 2].includes(axis) || !Number.isFinite(distance)) {
       throw Error("Choose two different solids and a distance in millimeters.");
     }
+    if (pair && (moving !== layout.move.moving || fixed !== layout.move.fixed || axis !== 1 ||
+      distance + clampCenters < 0.001 || !Number.isFinite(Math.fround(distance)))) {
+      throw Error("Enter center spacing of at least 0.001 mm.");
+    }
     if (!original || original.moving !== moving || original.fixed !== fixed) {
       original = { moving, fixed, gap: measure(scene, move) };
     }
     const preview = scene.slice(0);
-    const xyz = positions(preview, solids[moving]);
-    for (let i = axis; i < xyz.length; i += 3) xyz[i] += distance;
+    if (pair) {
+      for (const solid of solids.slice(1)) moveCore(positions(preview, solid), solid.name, distance);
+    } else {
+      const xyz = positions(preview, solids[moving]);
+      for (let i = axis; i < xyz.length; i += 3) xyz[i] += distance;
+    }
     const before = original.gap;
     return { move, before, after: distance ? measure(preview, move) : before, preview };
   }

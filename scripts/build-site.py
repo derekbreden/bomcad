@@ -71,7 +71,7 @@ VIEWER_FILES = [
     "vendor/three/addons/TrackballControls.js", "vendor/three/addons/RoomEnvironment.js",
     "vendor/three/addons/LineSegments2.js", "vendor/three/addons/LineSegmentsGeometry.js", "vendor/three/addons/LineMaterial.js",
 ]
-SAMPLE_SCENE = ROOT / "examples/pump-mount/cad/pump-mount.mesh"
+SAMPLE_SCENE = ROOT / "examples/ranch-monitor/cad/ranch-monitor.mesh"
 BY_SOURCE = {source: slug for slug, source, _, _ in PAGES}
 
 WORDMARK = (

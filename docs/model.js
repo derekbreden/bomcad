@@ -35,7 +35,7 @@ turn.addEventListener("click", async () => {
   try {
     await import("./viewer/bomcad-viewer.js");
     viewer = document.createElement("bomcad-viewer");
-    viewer.setAttribute("src", new URL("viewer/pump-mount.mesh", import.meta.url).href);
+    viewer.setAttribute("src", new URL("viewer/ranch-monitor.mesh", import.meta.url).href);
     viewer.setAttribute("transparent", "");
     viewer.inert = true;
     viewer.addEventListener("load", () => {

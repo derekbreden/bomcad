@@ -10,6 +10,8 @@ RUN npm --prefix web/app ci
 COPY docs/brand/studios.svg ./docs/brand/studios.svg
 COPY crates/samples/src/*.json ./crates/samples/src/
 COPY crates/issues/workflows.json ./crates/issues/
+COPY crates/erp-core/calendars.json ./crates/erp-core/
+COPY examples/ranch-monitor/cad ./examples/ranch-monitor/cad
 COPY web/app ./web/app
 RUN npm --prefix web/app run build
 
@@ -45,6 +47,7 @@ RUN apt-get update \
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY examples/pump-mount ./examples/pump-mount
+COPY examples/ranch-monitor/cad ./examples/ranch-monitor/cad
 COPY step/convert.cjs step/jsc.js ./step/
 COPY web/mcp-app/dist/viewer.html ./web/mcp-app/dist/viewer.html
 COPY --from=web-builder /src/web/app/dist ./web/app/dist

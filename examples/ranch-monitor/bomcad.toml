@@ -1,0 +1,6 @@
+name = "Sunpulse · Ranch Water Monitor"
+id = "ranch-monitor"
+scene = "assembly"
+
+[scenes]
+assembly = "cad/ranch-monitor.mesh"

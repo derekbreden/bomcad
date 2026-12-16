@@ -592,7 +592,6 @@ impl App {
             spec,
             &slug,
             &tenant_dir,
-            self.workspace_root(),
             &db,
             &legal_name,
             user_id,

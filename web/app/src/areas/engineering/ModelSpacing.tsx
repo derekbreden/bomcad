@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Ruler } from "lucide-react";
+import { Download, Ruler } from "lucide-react";
 import { bomcadApi } from "../../api/client";
 import { BomcadViewer3D } from "../../components/BomcadViewer3D";
+import { triggerBlobDownload } from "../../lib/format";
 import { inBrowserSample } from "../../lib/browserSample";
 import { useAppState } from "../../state/AppStateContext";
 import type { TenantFileMeta } from "../../types/domain";
 import type { Gap, Layout, Move, Reading } from "./clearance";
+import { clampCenters, recordedSpacing } from "./monitorLayout";
 import "./changeStudy.css";
+
+export const monitorUrl = new URL("../../../../../examples/ranch-monitor/cad/ranch-monitor.mesh", import.meta.url).href;
 
 const axes = ["X", "Y", "Z"];
 const amount = (x: number) => x > 0 && x < .001 ? "<0.001" : Number(x.toFixed(3)).toString();
@@ -25,21 +29,32 @@ interface Response {
 
 interface Props {
   name: string;
+  pair?: boolean;
+  recorded?: string;
   load: () => Promise<ArrayBuffer>;
   onChange?: (text: string | null) => void;
 }
 
-export function ModelSpacing({ name, load, onChange }: Props) {
+function alignment(distance: number) {
+  return distance === 0 ? "Aligned with the clamp holes" :
+    "Each core sits " + amount(Math.abs(distance) / 2) + " mm off its clamp holes";
+}
+
+export function ModelSpacing({ name, load, onChange, recorded, pair = false }: Props) {
   const [opened, setOpened] = useState(false);
   const [layout, setLayout] = useState<Layout>();
   const [move, setMove] = useState<Move>();
-  const [distance, setDistance] = useState("0");
+  const origin = pair ? clampCenters : 0;
+  const [distance, setDistance] = useState(String(origin));
+  const [original, setOriginal] = useState<ArrayBuffer>();
+  const [view, setView] = useState("Two cores");
   const [last, setLast] = useState<Reading>();
   const reading = last && move && last.move.moving === move.moving && last.move.fixed === move.fixed &&
     last.move.axis === move.axis && last.move.distance === move.distance ? last : undefined;
   const [error, setError] = useState("");
   const worker = useRef<Worker | undefined>(undefined);
   const request = useRef(0);
+  const opening = useRef("");
   const section = useRef<HTMLElement>(null);
 
   useEffect(() => {
@@ -56,18 +71,21 @@ export function ModelSpacing({ name, load, onChange }: Props) {
         if (data.error) setError(data.error);
         if (data.layout) {
           setLayout(data.layout);
-          setMove(data.layout.move);
+          const spacing = pair ? recordedSpacing(opening.current) : 0;
+          setDistance(String(spacing));
+          setMove({ ...data.layout.move, distance: spacing - origin });
         }
         if (data.reading) setLast(data.reading);
       };
-      thread.postMessage({ id: ++request.current, scene }, [scene]);
+      if (pair) setOriginal(scene.slice(0));
+      thread.postMessage({ id: ++request.current, scene, pair }, [scene]);
     };
     start().catch(() => { if (!cancelled) setError("Couldn’t open the assembly for measurement."); });
     return () => {
       cancelled = true;
       worker.current?.terminate();
     };
-  }, [opened, load]);
+  }, [opened, load, pair, origin]);
 
   useEffect(() => {
     if (!move || !worker.current) return;
@@ -82,17 +100,23 @@ export function ModelSpacing({ name, load, onChange }: Props) {
     const next = { ...move, ...values };
     setMove(next);
     setError("");
-    onChange?.(next.distance === 0 ? "" : null);
+    if (pair) setView("Two cores");
+    onChange?.(!pair && next.distance === 0 ? "" : null);
   }
 
   useEffect(() => {
     if (!layout || !reading) return;
     const { moving, fixed, distance, axis } = reading.move;
+    if (pair) {
+      onChange?.([name, "SP-CORE-01 × 2", amount(clampCenters + distance) + " mm centers",
+        "Housing walls " + dimension(reading.after), alignment(distance)].join(" · "));
+      return;
+    }
     const shift = layout.names[moving] + " " + axes[axis] + " " + (distance > 0 ? "+" : "") + distance + " mm";
     onChange?.(distance === 0 ? "" : [
       name, shift + " against " + layout.names[fixed], dimension(reading.before) + " → " + dimension(reading.after),
     ].join(" · "));
-  }, [reading, layout, name, onChange]);
+  }, [reading, layout, name, pair, onChange]);
 
   useEffect(() => {
     if (layout) section.current?.scrollIntoView({ block: "nearest" });
@@ -100,15 +124,15 @@ export function ModelSpacing({ name, load, onChange }: Props) {
 
   function changeDistance(value: string) {
     setDistance(value);
-    adjust({ distance: value.trim() ? Number(value) : NaN });
+    adjust({ distance: value.trim() ? Number(value) - origin : NaN });
   }
 
   return (
     <section className="study-model" ref={section}>
       <div className="study-model-heading">
         <div>
-          <h3>Model clearance</h3>
-          <p>{name}</p>
+          <h3>{pair ? "Two-core clearance" : "Model clearance"}</h3>
+          <p>{pair ? "Two sealed cores on one clamp · Sample geometry" : name}</p>
         </div>
         {opened ?
           <button type="button" className="btn" onClick={() => {
@@ -117,15 +141,23 @@ export function ModelSpacing({ name, load, onChange }: Props) {
             setMove(undefined);
             setLast(undefined);
             setError("");
-            setDistance("0");
-            onChange?.("");
+            setOriginal(undefined);
+            setView("Two cores");
+            setDistance(String(origin));
+            if (!reading) onChange?.(opening.current);
           }}>Close model</button> :
-          <button type="button" className="btn" onClick={() => setOpened(true)}>
+          <button type="button" className="btn" onClick={() => {
+            opening.current = recorded || "";
+            setOpened(true);
+            if (pair) onChange?.(null);
+          }}>
             <Ruler size={14} /> Check clearance
           </button>}
       </div>
+      {!opened && recorded && <p>Recorded clearance · {recorded} <button type="button" className="btn-link"
+        onClick={() => onChange?.("")}>Remove</button></p>}
       {opened && layout && move && <>
-        <div className="study-solids">
+        {!pair && <div className="study-solids">
           <label>Move solid
             <select className="select" value={move.moving} onChange={event => {
               const moving = Number(event.target.value);
@@ -147,25 +179,48 @@ export function ModelSpacing({ name, load, onChange }: Props) {
           <label>Offset (mm)
             <input className="input" type="number" step="0.1" value={distance} onChange={event => changeDistance(event.target.value)} />
           </label>
-        </div>
+        </div>}
+        {pair && <div className="study-model-heading">
+          <div role="group" aria-label="View arrangement" className="study-offsets">
+            {["One core", "Two cores", "Clamp"].map(label => <button key={label} type="button"
+              className="btn" aria-pressed={view === label} onClick={() => setView(label)}>{label}</button>)}
+          </div>
+          <button className="btn-link" type="button" disabled={!reading} onClick={() => {
+            if (reading) triggerBlobDownload(new Blob([reading.preview], { type: "application/octet-stream" }),
+              "ranch-monitor-2-cores-" + amount(origin + reading.move.distance) + "mm.mesh");
+          }}><Download size={13} /> Save layout</button>
+        </div>}
         <div className="study-preview">
           <div className="study-viewer" aria-busy={!reading}>
-            {last && <BomcadViewer3D bytes={last.preview} fileName="preview.mesh" selectedSolid={layout.names[last.move.moving]}
-              hideBuiltinToolbar height={184} />}
+            {last && <BomcadViewer3D bytes={view === "One core" ? original : last.preview} fileName="preview.mesh"
+              selectedSolid={!pair ? layout.names[last.move.moving] : view === "Clamp" ? layout.names[0] : null}
+              xray={view === "Clamp"} hideBuiltinToolbar height={pair ? 248 : 184} />}
           </div>
           <div className="study-result" aria-live="polite">
-            {reading && <>
+            {pair && <>
+              <div>Housing walls · Two cores
+                <strong className={reading?.after.intersection_volume_mm3 ? "study-clash" : ""}>
+                  {reading ? dimension(reading.after) : "—"}
+                </strong>
+              </div>
+              <label>Center spacing (mm)
+                <input className="input" type="number" min="0.001" step="0.001" value={distance}
+                  onChange={event => changeDistance(event.target.value)} />
+              </label>
+            </>}
+            {!pair && reading && <>
               <div>Current<strong>{dimension(reading.before)}</strong></div>
               <div>Proposed<strong className={reading.after.intersection_volume_mm3 ? "study-clash" : ""}>
                 {dimension(reading.after)}
               </strong></div>
             </>}
-            {!error && !reading && <p>{Number.isFinite(move.distance) ? "Measuring…" : "Enter an offset."}</p>}
+            {!error && !reading && <p>{Number.isFinite(move.distance) ? "Measuring…" : pair ? "Enter center spacing." : "Enter an offset."}</p>}
             <div className="study-offsets">
               <button className="btn" type="button" onClick={() => changeDistance(String((Number(distance) - 1).toFixed(3)))}>−1 mm</button>
               <button className="btn" type="button" onClick={() => changeDistance(String((Number(distance) + 1).toFixed(3)))}>+1 mm</button>
-              <button className="btn" type="button" onClick={() => changeDistance("0")}>Reset</button>
+              <button className="btn" type="button" onClick={() => changeDistance(String(origin))}>{pair ? "Clamp centers" : "Reset"}</button>
             </div>
+            {pair && reading && <p className={move.distance ? "study-clash" : undefined}>{alignment(move.distance)}.</p>}
           </div>
         </div>
       </>}
@@ -175,16 +230,16 @@ export function ModelSpacing({ name, load, onChange }: Props) {
   );
 }
 
-export function LinkedModelSpacing({ file, onChange }: { file: TenantFileMeta; onChange?: Props["onChange"] }) {
+export function LinkedModelSpacing({ file, ...props }: { file: TenantFileMeta } & Omit<Props, "name" | "load">) {
   const { activeTenant } = useAppState();
   const load = useCallback(async () => {
     if (inBrowserSample) {
-      const response = await fetch("../viewer/pump-mount.mesh");
+      const response = await fetch(monitorUrl);
       if (!response.ok) throw Error("Missing sample");
       return response.arrayBuffer();
     }
     return bomcadApi.fetchBinary(bomcadApi.getCadModelUrl(activeTenant, file.file_id));
   }, [activeTenant, file.file_id]);
   return <ModelSpacing name={[file.filename, file.revision && "Rev " + file.revision].filter(Boolean).join(" · ")}
-    load={load} onChange={onChange} />;
+    load={load} {...props} />;
 }

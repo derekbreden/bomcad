@@ -1,0 +1,132 @@
+{
+  "schema": 1,
+  "roots": [
+    "SP-UNIT-01"
+  ],
+  "parts": [
+    {
+      "id": "SP-UNIT-01",
+      "name": "Ranch Water Monitor Assembly",
+      "kind": "assembly",
+      "models": [
+        {
+          "file": "cad/ranch-monitor.mesh",
+          "solids": [
+            "SP-CLAMP-01 Mount",
+            "SP-ENC-01 Housing",
+            "SP-ENC-01 Gasket",
+            "SP-ENC-01 Lid",
+            "SP-ENC-01 Solar window",
+            "SP-ENC-01 Cable gland",
+            "SP-ENC-01 Probe gland",
+            "SP-PCBA-01 Board",
+            "SP-PCBA-01 Radio",
+            "SP-PCBA-01 Controller",
+            "SP-PCBA-01 Terminal",
+            "SP-ENC-01 Lid screw 1",
+            "SP-ENC-01 Lid screw 2",
+            "SP-ENC-01 Lid screw 3",
+            "SP-ENC-01 Lid screw 4"
+          ]
+        }
+      ],
+      "bom": [
+        {
+          "part": "SP-CORE-01",
+          "quantity": 1
+        },
+        {
+          "part": "SP-CLAMP-01",
+          "quantity": 1
+        }
+      ]
+    },
+    {
+      "id": "SP-CORE-01",
+      "name": "Sealed Telemetry Core Subassembly",
+      "kind": "assembly",
+      "models": [
+        {
+          "file": "cad/ranch-monitor.mesh",
+          "solids": [
+            "SP-ENC-01 Housing",
+            "SP-ENC-01 Gasket",
+            "SP-ENC-01 Lid",
+            "SP-ENC-01 Solar window",
+            "SP-ENC-01 Cable gland",
+            "SP-ENC-01 Probe gland",
+            "SP-PCBA-01 Board",
+            "SP-PCBA-01 Radio",
+            "SP-PCBA-01 Controller",
+            "SP-PCBA-01 Terminal",
+            "SP-ENC-01 Lid screw 1",
+            "SP-ENC-01 Lid screw 2",
+            "SP-ENC-01 Lid screw 3",
+            "SP-ENC-01 Lid screw 4"
+          ]
+        }
+      ],
+      "bom": [
+        {
+          "part": "SP-ENC-01",
+          "quantity": 1
+        },
+        {
+          "part": "SP-PCBA-01",
+          "quantity": 1
+        }
+      ]
+    },
+    {
+      "id": "SP-CLAMP-01",
+      "name": "6061 Mount Clamp",
+      "kind": "bought",
+      "models": [
+        {
+          "file": "cad/ranch-monitor.mesh",
+          "solids": [
+            "SP-CLAMP-01 Mount"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "SP-ENC-01",
+      "name": "ASA Weatherproof Enclosure",
+      "kind": "bought",
+      "models": [
+        {
+          "file": "cad/ranch-monitor.mesh",
+          "solids": [
+            "SP-ENC-01 Housing",
+            "SP-ENC-01 Gasket",
+            "SP-ENC-01 Lid",
+            "SP-ENC-01 Solar window",
+            "SP-ENC-01 Cable gland",
+            "SP-ENC-01 Probe gland",
+            "SP-ENC-01 Lid screw 1",
+            "SP-ENC-01 Lid screw 2",
+            "SP-ENC-01 Lid screw 3",
+            "SP-ENC-01 Lid screw 4"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "SP-PCBA-01",
+      "name": "LoRaWAN Mainboard Rev B",
+      "kind": "bought",
+      "models": [
+        {
+          "file": "cad/ranch-monitor.mesh",
+          "solids": [
+            "SP-PCBA-01 Board",
+            "SP-PCBA-01 Radio",
+            "SP-PCBA-01 Controller",
+            "SP-PCBA-01 Terminal"
+          ]
+        }
+      ]
+    }
+  ]
+}

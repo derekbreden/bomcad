@@ -3,6 +3,8 @@ import { act, screen, waitFor } from "@testing-library/react";
 import { recordRoute } from "../../lib/records";
 import { emitNavHints } from "../../lib/navHints";
 import { jsonResp, renderLive } from "../../test/liveView";
+import { findItemForSolid } from "./partFiles";
+import type { TenantFileMeta } from "../../types/domain";
 import { PartsStageView } from "./PartsStageView";
 
 afterEach(() => {
@@ -67,4 +69,16 @@ describe("Parts & 3D opens the part a record link names", () => {
     await waitFor(() => expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("PRT-B"));
     expect(screen.getByTestId("studio-tab-vault")).toHaveAttribute("aria-selected", "true");
   });
+});
+
+it("shows the picked solid’s own BOM item only when the file and saved geometry both match", () => {
+  const file = { file_id: "FILE-1", sha256: "digest" } as TenantFileMeta;
+  const part = { cadPartId: "SP-ENC-01", cadSha256: "digest", cadFileName: "FILE-1" };
+  const parts = [{ ...part, cadPartId: "SP-ENC" }, part];
+  expect(findItemForSolid(parts, file, "SP-ENC-01 Housing")).toBe(part);
+  expect(findItemForSolid(parts, file, "SP-ENC-01")).toBe(part);
+  expect(findItemForSolid(parts, file, "SP-ENC-010 Housing")).toBeUndefined();
+  expect(findItemForSolid(parts, { ...file, sha256: "new" }, "SP-ENC-01 Housing")).toBeUndefined();
+  expect(findItemForSolid(parts, { ...file, file_id: "FILE-2" }, "SP-ENC-01 Housing")).toBeUndefined();
+  expect(findItemForSolid(parts, undefined, "SP-ENC-01 Housing")).toBeUndefined();
 });

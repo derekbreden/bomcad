@@ -1,7 +1,7 @@
-import { cadFilenameStem, fileMatchesPartStrictly, findCadFileForPart, isCadModelFilename, isEngineeringVaultFile } from "./partFiles";
+import { cadFilenameStem, fileMatchesPartStrictly, findCadFileForPart, findItemForSolid, isCadModelFilename, isEngineeringVaultFile } from "./partFiles";
 import { boundsDimensionsMm, formatStudioDims } from "./dimensions";
 import { ModelPreview, previewFormats } from "./ModelPreview";
-import { LinkedModelSpacing } from "./ModelSpacing";
+import { LinkedModelSpacing, monitorUrl } from "./ModelSpacing";
 import { inBrowserSample } from "../../lib/browserSample";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -87,6 +87,7 @@ interface StagePart {
   holeCount: number | null;
   setupCount: number | null;
   cadSha256: string;
+  cadPartId?: string;
   cadFileName?: string;
   stockOnHand: number;
   stockReserved: number;
@@ -827,6 +828,7 @@ export function PartsStageView() {
           holeCount: null,
           setupCount: null,
           cadSha256: String(d.cad_digest ?? ""),
+          cadPartId: typeof d.cad_part_id === "string" ? d.cad_part_id.trim() : undefined,
           cadFileName: typeof d.cad_file === "string" && d.cad_file.trim() ? d.cad_file.trim() : undefined,
           stockOnHand: stock ? Math.round(stock.onHand * 100) / 100 : 0,
           stockReserved: stock ? Math.round(stock.reserved * 100) / 100 : 0,
@@ -1911,6 +1913,14 @@ export function PartsStageView() {
     [engineeringFiles, partLinkedCadFile, remoteModelFileId],
   );
 
+  const solidItem = findItemForSolid(activeParts, localModelBytes ? undefined : activeLinkedFile, selectedWebglSolid);
+  const inspectedItem = solidItem ?? selectedPart;
+  useEffect(() => {
+    if (!hasLoaded3dModel) return;
+    const frame = requestAnimationFrame(() => setFrameSignal(value => value + 1));
+    return () => cancelAnimationFrame(frame);
+  }, [hasLoaded3dModel, floatingInspectorOpen]);
+
   const selectedPartSignal = useMemo(() => {
     if (!selectedPart) return { cls: "neutral", label: "No part" };
     const partItemStatus = (
@@ -2983,14 +2993,14 @@ export function PartsStageView() {
               {/* Edge-to-Edge 3D WebGL Canvas OR Clean Dropzone OR Schematic Fallback */}
               {viewportMode === "webgl" && hasLoaded3dModel ? (
                 <div
-                  style={{ flex: 1, minHeight: 0, width: "100%", height: "100%" }}
+                  className={floatingInspectorOpen ? "studio-model inspecting" : "studio-model"}
                   data-testid="webgl-3d-stage-card"
                 >
                   <BomcadViewer3D
                     key={`${partScopeKey}:${remoteModelFileId ?? localModelName ?? "empty"}`}
                     src={
                       !localModelBytes && remoteModelFileId
-                        ? inBrowserSample ? "../viewer/pump-mount.mesh" : bomcadApi.getCadModelUrl(activeTenant, remoteModelFileId)
+                        ? inBrowserSample ? monitorUrl : bomcadApi.getCadModelUrl(activeTenant, remoteModelFileId)
                         : undefined
                     }
                     bytes={localModelBytes}
@@ -3224,8 +3234,8 @@ export function PartsStageView() {
                         {selectedSolidDisplayName || pickMeasurements?.kindLabel || selectedPart?.name || "Selection"}
                       </h2>
                       <div className="drawer-kicker" style={{ marginTop: 2, marginBottom: 0 }}>
-                        <span className="mono">{selectedPart?.id || "—"}</span>
-                        {selectedPart?.revision && <span className="mono">· {formatRevDisplay(selectedPart.revision)}</span>}
+                        <span>{solidItem?.name ?? selectedPart?.id ?? "—"}</span>
+                        {inspectedItem?.revision && <span className="mono">· {formatRevDisplay(inspectedItem.revision)}</span>}
                       </div>
                     </div>
                     <button
@@ -3283,25 +3293,25 @@ export function PartsStageView() {
                       <div className="kv-list">
                         <span className="kv-k">Material</span>
                         <span className="kv-v" data-testid="studio-inspector-material">
-                          {selectedPart?.material || "—"}
+                          {inspectedItem?.material || "—"}
                         </span>
-                        <span className="kv-k">Measured OBB</span>
+                        <span className="kv-k">Dimensions</span>
                         <span className="kv-v num mono" data-testid="studio-inspector-obb">
                           {activeDimsMm ? `${formatStudioDims(activeDimsMm, studioUnit)} ${studioUnit}` : "—"}
                         </span>
                         <span className="kv-k">Estimated mass</span>
                         <span className="kv-v num mono">
                           {formatStudioMass(
-                            selectedPart?.volumeCm3 ?? null,
-                            selectedPart?.alloyDensityGcm3 ?? null,
+                            inspectedItem?.volumeCm3 ?? null,
+                            inspectedItem?.alloyDensityGcm3 ?? null,
                             studioUnit,
                           )}
                         </span>
-                        {selectedPart?.minGapMm !== null && selectedPart?.minGapMm !== undefined && (
+                        {inspectedItem?.minGapMm !== null && inspectedItem?.minGapMm !== undefined && (
                           <>
                             <span className="kv-k">Min clearance</span>
                             <span className="kv-v num mono">
-                              {formatStudioGap(selectedPart.minGapMm, studioUnit)}
+                              {formatStudioGap(inspectedItem.minGapMm, studioUnit)}
                             </span>
                           </>
                         )}
@@ -3344,16 +3354,16 @@ export function PartsStageView() {
                       <h3 className="drawer-section-title">Inventory &amp; vault</h3>
                       <div className="kv-list">
                         <span className="kv-k">On hand</span>
-                        <span className="kv-v num mono">{selectedPart ? formatOnHand(selectedPart) : "—"}</span>
+                        <span className="kv-v num mono">{inspectedItem ? formatOnHand(inspectedItem) : "—"}</span>
                         <span className="kv-k">Reserved</span>
-                        <span className="kv-v num mono">{selectedPart ? `${selectedPart.stockReserved} EA` : "—"}</span>
+                        <span className="kv-v num mono">{inspectedItem ? `${inspectedItem.stockReserved} EA` : "—"}</span>
                         <span className="kv-k">On order</span>
                         <span className="kv-v num mono">
-                          {selectedPart ? `${selectedPart.stockOnOrder} EA` : "—"}
+                          {inspectedItem ? `${inspectedItem.stockOnOrder} EA` : "—"}
                         </span>
                         <span className="kv-k">Standard cost</span>
                         <span className="kv-v num mono">
-                          {selectedPart ? formatMoney(selectedPart.unitCost) : "—"}
+                          {inspectedItem ? formatMoney(inspectedItem.unitCost) : "—"}
                         </span>
                         <span className="kv-k">PDM state</span>
                         <span className="kv-v">

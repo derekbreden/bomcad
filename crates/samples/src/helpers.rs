@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -214,42 +214,6 @@ pub fn list_seeded_files_meta(db: &TenantDb, tenant_slug: &str, company: &Compan
 
 pub(crate) fn build_procedural_mesh_bytes(sample_key: &str) -> SampleResult<Vec<u8>> {
     let (solids, meta) = match sample_key {
-        "hardware_d2c" => (
-            vec![
-                box_solid(
-                    "SP-ENC-01_ASA_Enclosure",
-                    [-55.0, -38.0, 0.0],
-                    [55.0, 38.0, 42.0],
-                    Some([0.22, 0.34, 0.48]),
-                ),
-                box_solid(
-                    "SP-PCBA-01_LoRaWAN_Mainboard",
-                    [-46.0, -30.0, 8.0],
-                    [46.0, 30.0, 11.5],
-                    Some([0.13, 0.52, 0.28]),
-                ),
-                box_solid(
-                    "SP-CLAMP-01_6061_Mount_Clamp",
-                    [-24.0, -48.0, -14.0],
-                    [24.0, 48.0, 0.0],
-                    Some([0.74, 0.77, 0.80]),
-                ),
-                cylinder_solid(
-                    "SP-ANT-01_LoRa_Mast",
-                    [34.0, 0.0, 68.0],
-                    Axis::Z,
-                    5.5,
-                    52.0,
-                    24,
-                    Some([0.18, 0.19, 0.22]),
-                ),
-            ],
-            json!({
-                "assembly": "SP-UNIT-01",
-                "title": "Ranch Water Monitor Assembly",
-                "units": "mm",
-            }),
-        ),
         "cnc_job_shop" => (
             vec![
                 box_solid(
@@ -348,28 +312,6 @@ pub(crate) fn build_procedural_mesh_bytes(sample_key: &str) -> SampleResult<Vec<
     bomcad_io::write_payload(&scene)
         .map_err(|e| ErpError::Storage(format!("serializing sample .mesh payload failed: {e}")))
         .map_err(SampleError::from)
-}
-
-pub(crate) fn load_or_generate_hardware_mesh(workspace_root: Option<&Path>) -> SampleResult<Vec<u8>> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(root) = workspace_root {
-        candidates.push(root.join("examples/pump-mount/cad/pump-mount.mesh"));
-    }
-    candidates.push(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/pump-mount/cad/pump-mount.mesh"),
-    );
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("examples/pump-mount/cad/pump-mount.mesh"));
-    }
-    for path in candidates {
-        if path.is_file()
-            && let Ok(bytes) = fs::read(&path)
-            && !bytes.is_empty()
-        {
-            return Ok(bytes);
-        }
-    }
-    build_procedural_mesh_bytes("hardware_d2c")
 }
 
 pub(crate) fn build_ledger_policy_for_items(

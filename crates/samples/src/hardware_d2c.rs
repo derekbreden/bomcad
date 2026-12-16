@@ -24,13 +24,12 @@ use serde_json::{Value, json};
 
 use crate::SampleResult;
 use crate::helpers::{
-    SeededTenantFile, build_ledger_policy_for_items, dec, load_or_generate_hardware_mesh,
-    open_books_workspace, persist_sample_mesh_file, recent_ytd_date,
+    SeededTenantFile, build_ledger_policy_for_items, dec, open_books_workspace,
+    persist_sample_mesh_file, recent_ytd_date,
 };
 
 pub(crate) fn seed_hardware_d2c_workspace(
     tenant_dir: &Path,
-    workspace_root: Option<&Path>,
     slug: &str,
     db: &Arc<TenantDb>,
     company: &CompanyCode,
@@ -42,15 +41,15 @@ pub(crate) fn seed_hardware_d2c_workspace(
     let open_date = recent_ytd_date(today, 10);
     let receipt_date = recent_ytd_date(today, 5);
 
-    let mesh_bytes = load_or_generate_hardware_mesh(workspace_root)?;
+    let mesh_bytes = include_bytes!("../../../examples/ranch-monitor/cad/ranch-monitor.mesh");
     let cad_file = persist_sample_mesh_file(
         tenant_dir,
         slug,
         db,
         company,
         &actor.id,
-        "pump-mount.mesh",
-        &mesh_bytes,
+        "ranch-monitor.mesh",
+        mesh_bytes,
         Some("item"),
         Some("SP-UNIT-01"),
     )?;
@@ -121,6 +120,14 @@ pub(crate) fn seed_hardware_d2c_workspace(
             intercompany_partner: None,
         },
     ];
+    let ranch_address = PostalAddress {
+        street: "1902 Loop 289 W".to_string(),
+        street2: None,
+        city: "Lubbock".to_string(),
+        state: "TX".to_string(),
+        postal_code: "79416".to_string(),
+        country_iso2: "US".to_string(),
+    };
     let customer = CustomerRecord {
         id: CustomerId::new("C-RANCH"),
         company: company.clone(),
@@ -129,15 +136,8 @@ pub(crate) fn seed_hardware_d2c_workspace(
         email: Some("ap@highplainsranch.example".to_string()),
         phone: Some("806-555-0174".to_string()),
         sms_opt_in: false,
-        billing_address: Some(PostalAddress {
-            street: "1902 Loop 289 W".to_string(),
-            street2: None,
-            city: "Lubbock".to_string(),
-            state: "TX".to_string(),
-            postal_code: "79416".to_string(),
-            country_iso2: "US".to_string(),
-        }),
-        shipping_address: None,
+        billing_address: Some(ranch_address.clone()),
+        shipping_address: Some(ranch_address),
         payment_terms_days: 30,
         credit_limit: Some(dec("25000")),
         tax_exempt: false,
@@ -186,7 +186,7 @@ pub(crate) fn seed_hardware_d2c_workspace(
             cogs_account: Some(AccountCode::new("5000")),
             inventory_account: Some(AccountCode::new("1300")),
             service_tax_category: None,
-            cad_part_id: Some("enclosure".to_string()),
+            cad_part_id: Some("SP-ENC-01".to_string()),
             cad_file: Some(cad_file.file_id.clone()),
             cad_digest: Some(cad_file.sha256.clone()),
             min_remaining_shelf_life_days: None,
@@ -213,7 +213,7 @@ pub(crate) fn seed_hardware_d2c_workspace(
             cogs_account: Some(AccountCode::new("5000")),
             inventory_account: Some(AccountCode::new("1300")),
             service_tax_category: None,
-            cad_part_id: Some("pcba".to_string()),
+            cad_part_id: Some("SP-PCBA-01".to_string()),
             cad_file: Some(cad_file.file_id.clone()),
             cad_digest: Some(cad_file.sha256.clone()),
             min_remaining_shelf_life_days: None,
@@ -241,7 +241,7 @@ pub(crate) fn seed_hardware_d2c_workspace(
             cogs_account: Some(AccountCode::new("5000")),
             inventory_account: Some(AccountCode::new("1300")),
             service_tax_category: None,
-            cad_part_id: Some("clamp".to_string()),
+            cad_part_id: Some("SP-CLAMP-01".to_string()),
             cad_file: Some(cad_file.file_id.clone()),
             cad_digest: Some(cad_file.sha256.clone()),
             min_remaining_shelf_life_days: None,
@@ -268,7 +268,7 @@ pub(crate) fn seed_hardware_d2c_workspace(
             cogs_account: Some(AccountCode::new("5000")),
             inventory_account: Some(AccountCode::new("1320")),
             service_tax_category: None,
-            cad_part_id: None,
+            cad_part_id: Some("SP-CORE-01".to_string()),
             cad_file: Some(cad_file.file_id.clone()),
             cad_digest: Some(cad_file.sha256.clone()),
             min_remaining_shelf_life_days: None,
@@ -295,7 +295,7 @@ pub(crate) fn seed_hardware_d2c_workspace(
             cogs_account: Some(AccountCode::new("5000")),
             inventory_account: Some(AccountCode::new("1320")),
             service_tax_category: None,
-            cad_part_id: Some("pump-mount".to_string()),
+            cad_part_id: Some("SP-UNIT-01".to_string()),
             cad_file: Some(cad_file.file_id.clone()),
             cad_digest: Some(cad_file.sha256.clone()),
             min_remaining_shelf_life_days: None,
@@ -469,4 +469,34 @@ pub(crate) fn seed_hardware_d2c_workspace(
         }),
         vec![cad_file],
     ))
+}
+
+#[cfg(test)]
+#[test]
+fn ranch_monitor_is_available_offline_from_the_installed_sample() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Arc::new(TenantDb::open(tmp.path().join("workspace.sqlite")).unwrap());
+    let spec = crate::resolve_sample_spec("hardware_d2c").unwrap();
+    let seeded = crate::seed_sample_workspace_db(
+        spec,
+        spec.default_slug,
+        tmp.path(),
+        &db,
+        spec.default_legal_name,
+        "owner",
+        "Sam Rivera",
+        None,
+    )
+    .unwrap();
+    let file = &seeded["files"][0];
+    assert_eq!(file["linked_entity_id"], "SP-UNIT-01");
+    assert_eq!(file["filename"], "ranch-monitor.mesh");
+    let blob = tmp
+        .path()
+        .join("files")
+        .join(file["sha256"].as_str().unwrap());
+    assert_eq!(
+        std::fs::read(blob).unwrap(),
+        include_bytes!("../../../examples/ranch-monitor/cad/ranch-monitor.mesh").as_slice()
+    );
 }

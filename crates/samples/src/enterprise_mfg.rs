@@ -1698,7 +1698,6 @@ mod tests {
             spec,
             "midwest-hydraulics",
             &tenant_dir,
-            None,
             &db,
             spec.default_legal_name,
             "owner-1",
@@ -1835,7 +1834,6 @@ mod tests {
             spec,
             "midwest-hydraulics-owner",
             &tenant_dir,
-            None,
             &db,
             spec.default_legal_name,
             "local-owner",
@@ -1905,7 +1903,7 @@ mod tests {
         let spec = resolve_sample_spec("enterprise_mfg").expect("spec");
         let today = Utc::now().date_naive();
         seed_sample_workspace_db(
-            spec, "midwest-commercial", &tenant_dir, None, &db, spec.default_legal_name,
+            spec, "midwest-commercial", &tenant_dir, &db, spec.default_legal_name,
             "owner-1", "Kelly Engineer", Some(today),
         ).expect("seed enterprise_mfg");
 
@@ -1970,7 +1968,7 @@ mod tests {
 
         let quotes_out = list_quotes(
             db.as_ref(), orders_caller,
-            ListSalesQuotesQuery { company: Some("MH01".into()), customer_id: None },
+            ListSalesQuotesQuery { company: Some("MH01".into()), ..Default::default() },
         ).expect("list quotes");
         let quotes = quotes_out.data["quotes"].as_array().expect("quotes array");
         let q = quotes.iter().find(|q| q["id"] == "QT-MH-2026-01").expect("sample quote");
@@ -1978,7 +1976,7 @@ mod tests {
         let valid_until = NaiveDate::parse_from_str(q["valid_until"].as_str().expect("valid_until"), "%Y-%m-%d").expect("date");
         assert!(valid_until > today);
         let (pdf_bytes, _) = render_quote_pdf_bytes(
-            db.as_ref(), orders_caller, "QT-MH-2026-01", QuotePdfQuery { company: Some("MH01".into()) },
+            db.as_ref(), orders_caller, "QT-MH-2026-01", QuotePdfQuery { company: Some("MH01".into()), ..Default::default() },
         ).expect("render sample quote PDF");
         assert!(pdf_bytes.starts_with(b"%PDF-"));
 

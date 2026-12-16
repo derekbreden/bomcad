@@ -635,7 +635,6 @@ mod tests {
             spec,
             spec.default_slug,
             tmp.path(),
-            None,
             &db,
             spec.default_legal_name,
             "owner",

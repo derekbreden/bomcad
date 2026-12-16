@@ -5,6 +5,7 @@ import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RecordLink } from "../../components/RecordLink";
 import { countOf, formatMoney, formatSignedMoney, triggerBlobDownload } from "../../lib/format";
+import sunpulse from "../../data/sunpulse.json";
 import { inBrowserSample } from "../../lib/browserSample";
 import { emitNavHints } from "../../lib/navHints";
 import { useAppState } from "../../state/AppStateContext";
@@ -162,6 +163,9 @@ export function ChangeStudy({ bom, selected, data, components, buildQty, canDraf
     id: bom.parent_item_id, revision: bom.revision, cadFileName: data.itemById.get(bom.parent_item_id)?.cad_file,
   }, (files.data?.files ?? []).filter(file => (!file.company || file.company === bom.company) &&
     isEngineeringVaultFile(file) && isCadModelFilename(file.filename)));
+  const pair = model?.sha256 === sunpulse.files.files[0].sha256 && bom.id === "BOM-SP-UNIT-01" &&
+    Number(bom.base_qty) === 1 && !original.fixed_qty && part === "SP-CORE-01" && !replaced &&
+    Number(original.qty_per) === 1 && newQty === 2 && !unavailable;
   const basis = original.fixed_qty ? "per batch" : Number(bom.base_qty) === 1 ? "per assembly" : "per " + bom.base_qty + " assemblies";
   const change = changed ? (replaced ? "Replace " + part + " with " + target : "Revise " + part)
     + " · " + original.qty_per + " → " + qty + " " + original.unit + " " + basis : "";
@@ -270,7 +274,7 @@ export function ChangeStudy({ bom, selected, data, components, buildQty, canDraf
         <div className="study-components">
           <label>Current component
             <select className="select" aria-label="Current component" value={source}
-              onChange={event => { setSource(Number(event.target.value)); setEnteredQty(undefined); setSubstitute(""); }}>
+              onChange={event => { setSource(Number(event.target.value)); setEnteredQty(undefined); setSubstitute(""); setMeasurement(""); }}>
               {components.map((line, index) => <option key={index} value={index}>
                 {describe(line.component_item_id, data)}
                 {line.operation_seq ? " · Op " + line.operation_seq : ""}
@@ -282,7 +286,7 @@ export function ChangeStudy({ bom, selected, data, components, buildQty, canDraf
           </label>
           <label>Proposed component
             <select className="select" aria-label="Proposed component" value={unavailable ? "" : target}
-              onChange={event => setSubstitute(event.target.value)}>
+              onChange={event => { setSubstitute(event.target.value); setMeasurement(""); }}>
               {unavailable && <option disabled value="">Choose a component</option>}
               <option value={part}>{describe(part, data)}</option>
               {alternatives.map(item => <option key={item.id} value={item.id}>{describe(item.id, data)}</option>)}
@@ -291,9 +295,9 @@ export function ChangeStudy({ bom, selected, data, components, buildQty, canDraf
           <div className="study-quantity">
             <label htmlFor="study-qty">Proposed quantity</label>
             <input className="input" id="study-qty" type="number" step="any" min="0" value={qty}
-              onChange={event => setEnteredQty(event.target.value)} />
+              onChange={event => { setEnteredQty(event.target.value); setMeasurement(""); }} />
             <button type="button" className="btn" aria-label="Increase proposed quantity by one" disabled={newQty + 1 > 1000000}
-              onClick={() => setEnteredQty(String(Number((newQty + 1).toFixed(6))))}>+1</button>
+              onClick={() => { setEnteredQty(String(Number((newQty + 1).toFixed(6)))); setMeasurement(""); }}>+1</button>
           </div>
         </div>
         {!validBatch && <p role="alert">Choose 1 to 100,000 whole assemblies.</p>}
@@ -331,9 +335,10 @@ export function ChangeStudy({ bom, selected, data, components, buildQty, canDraf
             {impact.sales.map(id => <RecordLink key={"sale" + id} kind="sales_order" id={id} onOpen={onClose} />)}
           </div>
         </section>
-        {restored?.measurement && measurement === restored.measurement &&
+        {!model && measurement &&
           <p>Recorded clearance · {measurement} <button type="button" className="btn-link" onClick={() => setMeasurement("")}>Remove</button></p>}
-        {model && <LinkedModelSpacing key={model.file_id} file={model} onChange={setMeasurement} />}
+        {model && <LinkedModelSpacing key={[model.file_id, source, target, qty].join("/")} file={model}
+          pair={pair} recorded={measurement || undefined} onChange={setMeasurement} />}
         <label>Reason for the change
           <textarea className="input" rows={2} value={note} onChange={event => setNote(event.target.value)} />
         </label>

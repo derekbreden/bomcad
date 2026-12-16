@@ -23,10 +23,11 @@ export function loadBrowserRecords(client: QueryClient) {
   }
 
   const monitor = sampleCompanies.hardware_d2c;
+  const ranchAddress = {street: "1902 Loop 289 W", city: "Lubbock", state: "TX", postal_code: "79416", country_iso2: "US"};
   const customer = {
     company: monitor.code, id: "C-RANCH", code: "C-RANCH", name: "High Plains Ranch Supply",
     email: "ap@highplainsranch.example", payment_terms_days: 30, credit_limit: "25000",
-    billing_address: {street: "1902 Loop 289 W", city: "Lubbock", state: "TX", postal_code: "79416", country_iso2: "US"},
+    billing_address: ranchAddress, shipping_address: ranchAddress,
   };
   supply(["master-customers-cpq", monitor.slug], {items: [{id: customer.id, version: 1, data: customer}]});
   supply(["sales-quotes", monitor.slug, monitor.code], {quotes: []});

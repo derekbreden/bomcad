@@ -105,3 +105,12 @@ export function findCadFileForPart(
   }
   return best;
 }
+
+/** Match within a specific revision of an assembly file. Several BOM items can share one mesh. */
+export function findItemForSolid<T extends { cadPartId?: string; cadSha256: string; cadFileName?: string }>(
+  parts: T[], file: TenantFileMeta | null | undefined, solid: string | null,
+): T | undefined {
+  if (!file?.sha256 || !solid) return undefined;
+  return parts.find(part => part.cadPartId && part.cadFileName === file.file_id && part.cadSha256 === file.sha256 &&
+    (solid === part.cadPartId || solid.startsWith(part.cadPartId + " ")));
+}

@@ -146,7 +146,6 @@ pub fn seed_sample_workspace_db(
     spec: SampleWorkspaceSpec,
     tenant_slug: &str,
     tenant_dir: &Path,
-    workspace_root: Option<&Path>,
     db: &Arc<TenantDb>,
     legal_name: &str,
     owner_user_id: &str,
@@ -213,7 +212,6 @@ pub fn seed_sample_workspace_db(
     let (seeded_summary, files) = match spec.sample_key {
         "hardware_d2c" => hardware_d2c::seed_hardware_d2c_workspace(
             tenant_dir,
-            workspace_root,
             tenant_slug,
             db,
             &company_code,
