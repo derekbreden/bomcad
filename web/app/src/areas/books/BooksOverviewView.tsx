@@ -25,7 +25,7 @@ import { vendorBillQuery } from "./vendorBills";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { DestinationId, JournalEntryView } from "../../types/domain";
 import { PREVIEW_CHECKBOOK_ENTRIES } from "./components/CheckbookActionModals";
-import { extractCheckRows, resolveRegisterPayeeAndMemo } from "./components/checkbookRecords";
+import { resolveRegisterPayeeAndMemo, writtenChecks } from "./components/checkbookRecords";
 import { CompanyTaxInfoModal, OpeningBalancesModal } from "./components/CompanyTaxInfoModal";
 import { LoadErrorBanner } from "./components/LoadErrorBanner";
 import { formatReportDates, useReportPeriod } from "./reportPeriod";
@@ -240,6 +240,7 @@ export function BooksOverviewView({ offlineQueuedCount }: { offlineQueuedCount: 
   const {
     navigate,
     activeTenant,
+    activeCompany,
     activeTenantObj,
     activeTenantProfile,
     isLiveServerConnected,
@@ -318,12 +319,7 @@ export function BooksOverviewView({ offlineQueuedCount }: { offlineQueuedCount: 
     enabled: liveAuthenticated,
     retry: false,
   });
-  const checksQuery = useQuery({
-    queryKey: ["books-checks", activeTenant],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.checks.list", {}),
-    enabled: liveAuthenticated,
-    retry: false,
-  });
+  const checksQuery = useQuery(writtenChecks(activeTenant, activeCompany, liveAuthenticated));
   const billsQuery = useQuery({
     ...vendorBillQuery(activeTenant, authUser?.email, today),
     enabled: liveAuthenticated,
@@ -425,7 +421,7 @@ export function BooksOverviewView({ offlineQueuedCount }: { offlineQueuedCount: 
     .pop();
 
   const checkPayees = new Map<string, string>();
-  for (const check of extractCheckRows(checksQuery.data)) {
+  for (const check of checksQuery.data ?? []) {
     if (check.journal_entry_id && check.payee_name.trim()) {
       checkPayees.set(check.journal_entry_id, check.payee_name.trim());
     }

@@ -87,7 +87,12 @@ export interface CheckbookCheckRow {
   memo: string;
   status: string;
   journal_entry_id?: string;
-  printed: boolean;
+  issue_method?: "handwritten" | "queued";
+  printed_at?: string;
+  void_date?: string;
+  void_reason?: string;
+  queued: boolean;
+  cleared: boolean;
   voided: boolean;
 }
 
@@ -100,8 +105,9 @@ export function extractCheckRows(raw: unknown): CheckbookCheckRow[] {
   return (list as Array<Record<string, unknown>>)
     .filter((c) => c && typeof c.check_id === "string")
     .map((c) => {
-      const rawStatus = String(c.status ?? (c.voided ? "voided" : c.printed ? "printed" : "open"));
-      const lower = rawStatus.toLowerCase();
+      const status = String(c.status ?? "issued").toLowerCase();
+      const printed = typeof c.printed_at === "string" && c.printed_at ? c.printed_at : undefined;
+      const voided = status === "voided" || c.voided === true;
       return {
         check_id: String(c.check_id),
         check_number: String(c.check_number ?? c.check_id),
@@ -110,12 +116,27 @@ export function extractCheckRows(raw: unknown): CheckbookCheckRow[] {
         bank_account_code: String(c.bank_account_code ?? "1100"),
         amount: String(c.total_amount ?? c.amount ?? "0.00"),
         memo: String(c.memo ?? ""),
-        status: rawStatus,
+        status,
         journal_entry_id: typeof c.journal_entry_id === "string" ? c.journal_entry_id : undefined,
-        printed: Boolean(c.printed || lower === "printed" || lower === "cleared"),
-        voided: Boolean(c.voided || lower.includes("void")),
+        issue_method: c.issue_method === "queued" || c.issue_method === "handwritten" ? c.issue_method : undefined,
+        printed_at: printed,
+        queued: c.issue_method === "queued" && status === "issued" && !printed && !voided,
+        cleared: status === "cleared",
+        voided,
+        void_date: typeof c.void_date === "string" ? c.void_date : undefined,
+        void_reason: typeof c.void_reason === "string" ? c.void_reason : undefined,
       };
     });
+}
+
+export function writtenChecks(tenant: string, company: string, enabled: boolean) {
+  return {
+    queryKey: ["books-checks", tenant, company],
+    queryFn: () => bomcadApi.booksOp<unknown>(tenant, "books.checks.list", { company }),
+    select: extractCheckRows,
+    enabled,
+    retry: false,
+  };
 }
 
 export interface MatchCandidateView {

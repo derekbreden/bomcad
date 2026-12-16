@@ -1443,6 +1443,7 @@ export interface CheckBillApplicationDto {
 }
 
 export interface WriteCheckV2Request {
+  issue_method: "handwritten" | "queued";
   check_id?: string;
   check_number?: string;
   bank_account_code?: string;

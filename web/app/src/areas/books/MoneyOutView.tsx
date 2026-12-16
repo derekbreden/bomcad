@@ -16,6 +16,8 @@ import {
   Users,
 } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
+import { extractCheckRows, writtenChecks, type CheckbookCheckRow } from "./components/checkbookRecords";
+import { CheckIssueButtons, CheckStatus, useCheckPrinting, type CheckChoice } from "./components/CheckPrinting";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { bomcadApi } from "../../api/client";
 import { DEMO_BILLS } from "../../data/demoWorkspace";
@@ -78,17 +80,6 @@ interface Vendor1099Row {
   entityType?: string;
   excludedCardAmount?: string;
   exclusionReason?: string;
-}
-
-interface LiveCheckRow {
-  check_id: string;
-  check_number: string;
-  bank_account_code: string;
-  date: string;
-  payee_name: string;
-  memo: string;
-  total_amount: string;
-  status: string;
 }
 
 interface LivePoRow {
@@ -196,19 +187,6 @@ function extractLive1099Summary(
   };
 }
 
-function extractLiveChecks(raw: unknown): LiveCheckRow[] {
-  return (extractArrayField(raw, "checks") ?? []).map((c, idx) => ({
-    check_id: String(c.check_id ?? `CHK-${idx + 1}`),
-    check_number: String(c.check_number ?? ""),
-    bank_account_code: String(c.bank_account_code ?? "1100"),
-    date: String(c.date ?? ""),
-    payee_name: String(c.payee_name ?? ""),
-    memo: String(c.memo ?? ""),
-    total_amount: String(c.total_amount ?? "0.00"),
-    status: String(c.status ?? "issued"),
-  }));
-}
-
 function extractLivePos(raw: unknown): LivePoRow[] {
   return (extractArrayField(raw, "purchase_orders") ?? []).map((p, idx) => ({
     po_id: String(p.po_id ?? p.id ?? `PO-${idx + 1}`),
@@ -254,6 +232,7 @@ export function MoneyOutView() {
   const {
     activeTenant,
     activeTenantObj,
+    activeCompany,
     authUser,
     activeTenantProfile,
     hanaMeta,
@@ -328,7 +307,6 @@ export function MoneyOutView() {
     try { return localStorage.getItem("bomcad.checkOffsetY") || "0"; } catch { return "0"; }
   });
   const [printingAlignmentTest, setPrintingAlignmentTest] = useState(false);
-  const [batchPrintingChecks, setBatchPrintingChecks] = useState(false);
   const parsedOffsetX = Number.isFinite(Number(checkOffsetX)) ? Number(checkOffsetX) : 0;
   const parsedOffsetY = Number.isFinite(Number(checkOffsetY)) ? Number(checkOffsetY) : 0;
   const [checkPayee, setCheckPayee] = useState("");
@@ -386,12 +364,7 @@ export function MoneyOutView() {
   const resolvedPayerTin = (brandingQuery.data?.tax_id || irisPreviewQuery.data?.payer_tin || "").trim();
   const payerEinMissing = liveAuthenticated && !brandingQuery.isLoading && resolvedPayerTin.length === 0;
 
-  const checksQuery = useQuery({
-    queryKey: ["books-checks", activeTenant],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.checks.list", {}),
-    enabled: liveAuthenticated,
-    retry: false,
-  });
+  const { data: liveChecks = [] } = useQuery(writtenChecks(activeTenant, activeCompany, liveAuthenticated));
   const accountsQuery = useRegisterAccounts();
   const coaOptions = useMemo(() => (accountsQuery.data ?? []).map(chartAccount), [accountsQuery.data]);
   const checkbookCoaOptions = useMemo<CheckbookAccountOption[]>(
@@ -455,7 +428,8 @@ export function MoneyOutView() {
   }, [billsQuery.data, liveAuthenticated]);
 
   const openBills = useMemo(() => bills.filter((b) => b.status !== "Paid"), [bills]);
-  const liveChecks = useMemo(() => extractLiveChecks(checksQuery.data), [checksQuery.data]);
+  const printing = useCheckPrinting(checkStock, parsedOffsetX, parsedOffsetY);
+  const queuedChecks = liveChecks.filter(c => c.queued && c.bank_account_code === checkBankAccount);
   useEffect(() => {
     setCheckExpenseAccount("");
   }, [activeTenant]);
@@ -618,17 +592,6 @@ export function MoneyOutView() {
     setPayingBills(false);
   }, [activeTenant]);
 
-  /** Prints a written check from its record; a check is written before it is printed. */
-  const printWrittenCheck = async (checkId: string, checkNumber: string, stock: "preprinted" | "blank" = checkStock) => {
-    const pdfRes = await bomcadApi.downloadCheckPdf(activeTenant, checkId, {
-      company: activeTenantObj?.companies?.[0],
-      stock,
-      offset_x_mm: parsedOffsetX,
-      offset_y_mm: parsedOffsetY,
-    });
-    triggerBlobDownload(pdfRes.blob, pdfRes.filename || `check-${checkNumber || checkId}-${stock}.pdf`);
-  };
-
   const handleAlignmentTestPrint = async () => {
     if (!isLiveServerConnected) {
       pushToast({ tone: "info", title: `Preview alignment test (X ${parsedOffsetX}mm, Y ${parsedOffsetY}mm)` });
@@ -651,48 +614,9 @@ export function MoneyOutView() {
     }
   };
 
-  const reprintCheckRow = (c: LiveCheckRow, stock: "preprinted" | "blank") =>
-    void printWrittenCheck(c.check_id, c.check_number, stock).catch((err) =>
-      reportApiError(`Reprint check #${c.check_number}`, err),
-    );
-
-  const handleBatchPrintUnprintedChecks = async () => {
-    const ids = liveChecks
-      .filter((c) => c.status.toLowerCase() !== "voided" && c.status.toLowerCase() !== "cleared")
-      .map((c) => c.check_id);
-    if (ids.length === 0) {
-      pushToast({ tone: "warn", title: "No open checks available to batch print" });
-      return;
-    }
-    setBatchPrintingChecks(true);
-    try {
-      const pdfRes = await bomcadApi.batchPrintChecksPdf(activeTenant, {
-        company: activeTenantObj?.companies?.[0],
-        check_ids: ids,
-        preprinted_stock: checkStock === "preprinted",
-        draw_form_guides: checkStock === "blank",
-        offset_x_mm: parsedOffsetX,
-        offset_y_mm: parsedOffsetY,
-      });
-      triggerBlobDownload(
-        pdfRes.blob,
-        pdfRes.filename || `checks-batch-${todayIsoDate()}-${checkStock}.pdf`,
-      );
-      pushToast({
-        tone: "ok",
-        title: `Downloaded ${countOf(ids.length, "check")} as PDF`,
-        detail: checkStock === "preprinted" ? "Pre-printed check stock layout." : "Blank check stock layout.",
-      });
-    } catch (err) {
-      reportApiError("Batch print checks PDF", err);
-    } finally {
-      setBatchPrintingChecks(false);
-    }
-  };
-
-  const handleWriteAndPrintCheck = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (writingCheck || billsChanged || (payingBills && !vendorBill)) return;
+  const checkBlocked = writingCheck || printing.busy || !caps.can_post_journal || billsChanged || (payingBills && !vendorBill);
+  const submitCheck = async (choice: CheckChoice) => {
+    if (checkBlocked) return;
     if (!bankAccountOptions.some(a => a.code === checkBankAccount)) return;
     if (new Set(selectedBillsForCheck.map(billVendorKey)).size > 1) {
       pushToast({ tone: "warn", title: "One vendor per check", detail: "Select open bills for a single vendor per check." });
@@ -716,6 +640,7 @@ export function MoneyOutView() {
       setWritingCheck(true);
       try {
         const writeReq: WriteCheckV2Request = {
+          issue_method: choice === "handwritten" ? "handwritten" : "queued",
           check_number: checkNumber.trim() || undefined,
           bank_account_code: checkBankAccount,
           date: checkDate,
@@ -745,10 +670,9 @@ export function MoneyOutView() {
         const written = await bomcadApi.booksOp<Record<string, unknown>>(
           activeTenant,
           "books.checks.write",
-          writeReq as unknown as Record<string, unknown>,
+          { company: activeCompany, ...writeReq },
         );
-        const writtenCheckId =
-          typeof written.check_id === "string" ? written.check_id : undefined;
+        const [saved] = extractCheckRows([written]);
         const writtenCheckNum = String(written.check_number ?? checkNumber);
 
         await Promise.all([
@@ -761,19 +685,10 @@ export function MoneyOutView() {
 
         if (payingBills) clearBills();
         else clearExpense();
-        try {
-          if (writtenCheckId) await printWrittenCheck(writtenCheckId, writtenCheckNum);
-        } catch {
-          pushToast({
-            tone: "warn",
-            title: `Check ${writtenCheckNum} saved. The PDF didn’t download.`,
-            detail: "Choose Print PDF under Checks written to print the saved check.",
-          });
-          return;
-        }
+        if (choice === "print" && saved?.queued) await printing.print(saved);
         pushToast({
           tone: "ok",
-          title: `Wrote check ${writtenCheckNum} to ${payeeName} for ${formatMoney(totalAmt)}`,
+          title: `${saved?.queued ? "Queued" : "Recorded"} check ${writtenCheckNum} to ${payeeName} for ${formatMoney(totalAmt)}`,
           detail: payingBills ? `Paid ${countOf(selectedBillsForCheck.length, "bill")}.` : undefined,
         });
       } catch (err) {
@@ -787,17 +702,17 @@ export function MoneyOutView() {
     pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
   };
 
-  const handleVoidCheck = async (chk: LiveCheckRow, voidDate: string, reason: string): Promise<boolean> => {
+  const handleVoidCheck = async (chk: CheckbookCheckRow, voidDate: string, reason: string): Promise<boolean> => {
     if (!isLiveServerConnected) return true;
     try {
-      await bomcadApi.booksOp(activeTenant, "books.checks.void", { check_id: chk.check_id, void_date: voidDate, reason });
+      await bomcadApi.booksOp(activeTenant, "books.checks.void", { company: activeCompany, check_id: chk.check_id, void_date: voidDate, reason });
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["books-checks", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["books-bills", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["finance-journal", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
       ]);
-      pushToast({ tone: "warn", title: `Voided Check #${chk.check_number}`, detail: `Marked void on ${voidDate} and posted reversal journal entry.` });
+      pushToast({ tone: "warn", title: `Voided Check #${chk.check_number}`, detail: `Voided on ${formatShortDate(voidDate, true)}. The payment was reversed.` });
       return true;
     } catch (err) {
       reportApiError(`Void check #${chk.check_number}`, err);
@@ -1164,7 +1079,10 @@ export function MoneyOutView() {
 
       {subtab === "checks" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-          <form className="card" onSubmit={(e) => void handleWriteAndPrintCheck(e)}>
+          <form id="money-out-check-form" className="card" onSubmit={e => {
+            e.preventDefault();
+            void submitCheck("print");
+          }}>
             <div className="card-header">
               <h2 className="card-title">Write a check</h2>
             </div>
@@ -1289,33 +1207,25 @@ export function MoneyOutView() {
                   <span>{printingAlignmentTest ? "Preparing…" : "Print alignment test"}</span>
                 </button>
               </details>
-              <div>
-                <button
-                  type="submit"
-                  className="btn btn-primary"
-                  disabled={writingCheck || !caps.can_post_journal || billsChanged || (payingBills && !vendorBill)}
-                  data-testid="write-print-check-btn"
-                >
-                  <Printer size={13} />
-                  <span>{writingCheck ? "Writing check…" : "Write and print check"}</span>
-                </button>
+              <div className="books-inline-result">
+                <CheckIssueButtons form="money-out-check-form" disabled={checkBlocked} onChoose={submitCheck} />
               </div>
             </div>
           </form>
 
           {liveAuthenticated && (
             <div className="card">
-              <div className="card-header">
+              <div className="card-header" style={{ flexWrap: "wrap" }}>
                 <h2 className="card-title">Checks written</h2>
                 <button
                   type="button"
                   className="btn"
-                  disabled={batchPrintingChecks || liveChecks.length === 0}
-                  onClick={() => void handleBatchPrintUnprintedChecks()}
+                  disabled={printing.busy || queuedChecks.length === 0}
+                  onClick={() => void printing.batch(queuedChecks)}
                   data-testid="money-out-batch-print-btn"
                 >
                   <Printer size={12} />
-                  <span>{batchPrintingChecks ? "Preparing…" : "Print unprinted checks"}</span>
+                  <span>{printing.busy ? "Preparing…" : `Print queued for ${checkBankAccount} (${queuedChecks.length})`}</span>
                 </button>
               </div>
               <div className="table-wrap">
@@ -1348,31 +1258,13 @@ export function MoneyOutView() {
                           <td className="num date-cell" data-label="Date">{formatShortDate(c.date, true)}</td>
                           <td className="lead-on-phone">{c.payee_name}</td>
                           <td data-label="Account">{formatGlLabel(c.bank_account_code)}</td>
-                          <td className="align-right money" data-label="Amount">{formatMoney(c.total_amount)}</td>
-                          <td data-label="Status">
-                            <span className={`status-signal ${c.status === "voided" ? "err" : c.status === "cleared" ? "ok" : "neutral"}`}>
-                              <span className="dot" />
-                              <span>{formatStatusLabel(c.status)}</span>
-                            </span>
-                          </td>
+                          <td className="align-right money" data-label="Amount">{formatMoney(c.amount)}</td>
+                          <td data-label="Status"><CheckStatus check={c} /></td>
                           <td className="align-right row-actions">
-                            <RowActionMenu
-                              menuLabel={`Actions for check #${c.check_number}`}
-                              primary={{ label: "Print PDF", onClick: () => reprintCheckRow(c, checkStock) }}
-                              overflow={[
-                                { label: "Print Check (Pre-Printed)", onClick: () => reprintCheckRow(c, "preprinted") },
-                                { label: "Print Check (Blank Stock)", onClick: () => reprintCheckRow(c, "blank") },
-                                ...(c.status !== "voided"
-                                  ? [{
-                                      label: "Void Check", tone: "danger" as const, dividerBefore: true, disabled: !caps.can_post_journal,
-                                      onClick: () => setVoidCheckTarget({
-                                        mode: "void_check", label: `Check #${c.check_number} — ${c.payee_name}`, entryDate: c.date, amount: c.total_amount,
-                                        defaultReason: "Voided check", onConfirm: (d, r) => handleVoidCheck(c, d, r),
-                                      }),
-                                    }]
-                                  : []),
-                              ]}
-                            />
+                            {printing.actions(c, () => setVoidCheckTarget({
+                              mode: "void_check", label: `Check #${c.check_number} — ${c.payee_name}`, entryDate: c.date, amount: c.amount,
+                              defaultReason: "Voided check", onConfirm: (d, r) => handleVoidCheck(c, d, r),
+                            }))}
                           </td>
                         </tr>
                       ))
@@ -1385,6 +1277,7 @@ export function MoneyOutView() {
         </div>
       )}
 
+      {printing.dialog}
       {subtab === "vendors" && (
         <ContactsBookPanel kind="vendors" title="Vendors" />
       )}

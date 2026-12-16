@@ -582,7 +582,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
         return jsonResp({ ok: true, data: { next_check_number: "1099" } });
       }
       if (url.pathname.endsWith("/books/op/books.checks.write")) {
-        return jsonResp({ ok: true, data: { check_id: "CHK-5001", check_number: "1099" } });
+        return jsonResp({ ok: true, data: { check_id: "CHK-5001", check_number: "1099", issue_method: "queued", status: "issued" } });
       }
       if (url.pathname.endsWith("/books/checks/CHK-5001/pdf")) {
         return new Response(new Uint8Array([0x25, 0x50, 0x44, 0x46]), {
@@ -725,6 +725,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     });
     const checkReq = requests.find((r) => r.path.endsWith("/books/op/books.checks.write"))!;
     expect(checkReq.body).toMatchObject({
+      issue_method: "queued",
       check_number: "1099",
       bank_account_code: "1100",
       payee_name: "Frontier Ag Co-op",
@@ -1791,6 +1792,9 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       expect(requests.some((r) => r.path.endsWith("/books/op/books.checks.write"))).toBe(true);
     });
 
+    expect(requests.find(r => r.path.endsWith("/books/op/books.checks.write"))?.body)
+      .toMatchObject({ issue_method: "handwritten", check_number: "1011" });
+
     // Paper Statement Reconcile tab
     fireEvent.click(screen.getByTestId("tab-paper-reconcile"));
     await waitFor(() => {
@@ -2801,9 +2805,9 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
                 bank_account_code: "1100",
                 total_amount: "1450.00",
                 memo: "Planter chains",
-                status: "open",
+                status: "issued",
                 journal_entry_id: "JE-CHK-901",
-                printed: false,
+                issue_method: "queued",
               },
               {
                 check_id: "CHK-902",
@@ -2813,9 +2817,9 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
                 bank_account_code: "1100",
                 total_amount: "680.00",
                 memo: "Spring herd health",
-                status: "open",
+                status: "issued",
                 journal_entry_id: "JE-CHK-902",
-                printed: false,
+                issue_method: "queued",
               },
             ],
           },
@@ -3318,8 +3322,8 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
                 bank_account_code: "1100",
                 total_amount: "500.00",
                 memo: "Seed",
-                status: "open",
-                printed: false,
+                status: "issued",
+                issue_method: "queued",
               },
             ],
           },
@@ -3782,6 +3786,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       "callahan-farm",
       "ag_farm",
       <CheckbookWriteCheckModal
+        onPrint={vi.fn()}
         open={true}
         onClose={vi.fn()}
         defaultBankAccount="1100"
@@ -3866,6 +3871,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     fireEvent.click(save);
     await waitFor(() => expect(writes()).toHaveLength(1));
     expect(writes()[0].body).toMatchObject({
+      issue_method: "handwritten",
       bank_account_code: "1100",
       payee_name: "Lakeshore Bulk Fuel & Oil",
       lines: [expect.objectContaining({ account_code: "6190", amount: "1320.00" })],

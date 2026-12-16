@@ -21,6 +21,7 @@ import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DEMO_BANK_LINES } from "../../data/demoWorkspace";
 import {
   countOf,
+  formatLocalTimestamp,
   formatMoney,
   formatShortDate,
   formatSignedMoney,
@@ -48,7 +49,7 @@ import {
 import {
   findBankRecord,
   type BankRecordLink,
-  extractCheckRows,
+  writtenChecks,
   extractLiveBankLines,
   resolveRegisterPayeeAndMemo,
   type BankFeedLine,
@@ -63,6 +64,7 @@ import {
   VoidCheckConfirmModal,
   type VoidConfirmTarget,
 } from "./components/CheckbookActionModals";
+import { CheckStatus, checkIssueLabel, useCheckPrinting } from "./components/CheckPrinting";
 import { OpeningBalancesModal } from "./components/CompanyTaxInfoModal";
 import { FeedReconciliation } from "./components/FeedReconciliation";
 import { PaperReconcilePanel } from "./components/PaperReconcilePanel";
@@ -174,7 +176,6 @@ export function BankingReconView() {
   const {
     activeTenant,
     activeCompany,
-    activeTenantObj,
     activeTenantProfile,
     isLiveServerConnected,
     liveAuthenticated,
@@ -243,10 +244,8 @@ export function BankingReconView() {
       return "0";
     }
   });
-  const [selectedCheckIds, setSelectedCheckIds] = useState<string[]>([]);
-  const [printingCheckId, setPrintingCheckId] = useState<string | null>(null);
+  const [selection, setSelectedCheckIds] = useState<string[]>([]);
   const [printingAlignmentTest, setPrintingAlignmentTest] = useState(false);
-  const [batchPrinting, setBatchPrinting] = useState(false);
 
   const parsedCheckOffsetX = useMemo(() => {
     const n = Number(checkOffsetX);
@@ -256,6 +255,7 @@ export function BankingReconView() {
     const n = Number(checkOffsetY);
     return Number.isFinite(n) ? n : 0;
   }, [checkOffsetY]);
+  const printing = useCheckPrinting(batchCheckStock, parsedCheckOffsetX, parsedCheckOffsetY);
 
   const leaveRecord = () => {
     setRequest(null);
@@ -290,6 +290,7 @@ export function BankingReconView() {
   // Inline Keyboard Quick-Entry Row state (Date -> Check# -> Payee -> Category -> Enterprise -> Amount -> Enter)
   const [qeDate, setQeDate] = useState(todayIsoDate);
   const [qeRef, setQeRef] = useState("");
+  const [qeMethod, setQeMethod] = useState<"handwritten" | "queued" | "reference">("handwritten");
   const [qePayee, setQePayee] = useState("");
   const [qeCategory, setQeCategory] = useState("");
   const [qeEnterprise, setQeEnterprise] = useState("");
@@ -389,17 +390,14 @@ export function BankingReconView() {
     retry: false,
   });
 
-  const checksLookupQuery = useQuery({
-    queryKey: ["books-checks", activeTenant],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.checks.list", {}),
-    enabled: liveAuthenticated && (activeTab === "register" || activeTab === "checks"),
-    retry: false,
-  });
+  const checksLookupQuery = useQuery(writtenChecks(
+    activeTenant, activeCompany, liveAuthenticated && (activeTab === "register" || activeTab === "checks"),
+  ));
 
   const allChecks = useMemo<CheckbookCheckRow[]>(() => {
     if (sample) return [];
     if (liveAuthenticated) {
-      return extractCheckRows(checksLookupQuery.data);
+      return checksLookupQuery.data ?? [];
     }
     const entries = previewRegisterByAcct[registerAccountCode] ?? [];
     return entries
@@ -412,19 +410,18 @@ export function BankingReconView() {
         bank_account_code: registerAccountCode,
         amount: Math.abs(parseDecimal(e.account_delta ?? "0")).toFixed(2),
         memo: e.lines[0]?.memo ?? "",
-        status: e.is_reversed ? "voided" : idx < 2 ? "open" : "printed",
+        status: e.is_reversed ? "voided" : "issued",
         journal_entry_id: e.id,
-        printed: idx >= 2,
+        queued: false,
+        cleared: Boolean(e.cleared_on),
         voided: Boolean(e.is_reversed),
       }));
   }, [liveAuthenticated, checksLookupQuery.data, previewRegisterByAcct, registerAccountCode, sample]);
 
-  const checkIdByJournalId = useMemo(() => {
-    const map = new Map<string, string>();
+  const checkByJournalId = useMemo(() => {
+    const map = new Map<string, CheckbookCheckRow>();
     for (const item of allChecks) {
-      if (item.journal_entry_id && item.check_id) {
-        map.set(item.journal_entry_id, item.check_id);
-      }
+      if (item.journal_entry_id) map.set(item.journal_entry_id, item);
     }
     return map;
   }, [allChecks]);
@@ -670,11 +667,12 @@ export function BankingReconView() {
   const inspectRegisterEntry = (entry: RegisterEntryWithPayee) => {
     setSelectedRegisterId(entry.id);
     const delta = parseDecimal(entry.account_delta ?? "0");
+    const check = checkByJournalId.get(entry.id);
     const status = entry.is_reversed
       ? { label: "Reversed", tone: "orange" as const }
       : entry.reverses_entry_id
         ? { label: "Reversal Entry", tone: "amber" as const }
-        : { label: entry.cleared_on ? "Cleared" : "Posted", tone: "green" as const };
+        : { label: entry.cleared_on || check?.cleared ? "Cleared" : "Posted", tone: "green" as const };
     const offsetLines = entry.lines.filter(
       (l) => l.account.toLowerCase() !== registerAccountCode.toLowerCase(),
     );
@@ -703,6 +701,9 @@ export function BankingReconView() {
         {
           title: "Transaction Summary",
           items: [
+            ...(check && checkIssueLabel(check) ? [{ label: "Check", value: checkIssueLabel(check) }] : []),
+            ...(check?.printed_at ? [{ label: "Print confirmed", value: formatLocalTimestamp(check.printed_at) }] : []),
+            ...(check?.void_date ? [{ label: "Voided", value: [formatShortDate(check.void_date, true), check.void_reason].filter(Boolean).join(" · ") }] : []),
             { label: "Date", value: entry.date, mono: true },
             ...(entry.cleared_on ? [{ label: "Cleared by", value: formatShortDate(entry.cleared_on, true) }] : []),
             ...(ref !== "—" ? [{ label: "Reference", value: ref, mono: true }] : []),
@@ -870,37 +871,6 @@ export function BankingReconView() {
     }
   };
 
-  const handlePrintSingleCheck = async (checkId: string, stock: "preprinted" | "blank") => {
-    if (!isLiveServerConnected) {
-      pushToast({
-        tone: "info",
-        title: `Preview check PDF (${stock === "preprinted" ? "Pre-Printed Stock" : "Blank Stock"})`,
-        detail: `Check ${checkId} — connect to your workspace to download print-ready check PDFs.`,
-      });
-      return;
-    }
-    setPrintingCheckId(checkId);
-    try {
-      const pdfRes = await bomcadApi.downloadCheckPdf(activeTenant, checkId, {
-        company: activeTenantObj?.companies?.[0],
-        stock,
-        offset_x_mm: parsedCheckOffsetX,
-        offset_y_mm: parsedCheckOffsetY,
-      });
-      triggerBlobDownload(pdfRes.blob, pdfRes.filename || `check-${checkId}-${stock}.pdf`);
-      await invalidateBankingQueries();
-      pushToast({
-        tone: "ok",
-        title: `Downloaded Check ${checkId}`,
-        detail: stock === "preprinted" ? "Formatted for pre-printed check stock." : "Formatted for blank check stock.",
-      });
-    } catch (err) {
-      reportApiError(`Print check ${checkId}`, err);
-    } finally {
-      setPrintingCheckId(null);
-    }
-  };
-
   const handleAlignmentTestPrint = async () => {
     if (!isLiveServerConnected) {
       pushToast({
@@ -913,7 +883,7 @@ export function BankingReconView() {
     setPrintingAlignmentTest(true);
     try {
       const pdfRes = await bomcadApi.downloadCheckAlignmentTestPdf(activeTenant, {
-        company: activeTenantObj?.companies?.[0],
+        company: activeCompany,
         preprinted_stock: batchCheckStock === "preprinted",
         offset_x_mm: parsedCheckOffsetX,
         offset_y_mm: parsedCheckOffsetY,
@@ -931,49 +901,6 @@ export function BankingReconView() {
     }
   };
 
-  const handleBatchPrintChecks = async () => {
-    if (selectedCheckIds.length === 0) {
-      pushToast({ tone: "warn", title: "Select at least one check to batch print" });
-      return;
-    }
-    if (!isLiveServerConnected) {
-      pushToast({
-        tone: "info",
-        title: `Preview batch print (${countOf(selectedCheckIds.length, "check")})`,
-        detail: `Stock: ${batchCheckStock === "preprinted" ? "Pre-Printed" : "Blank Check Stock"}.`,
-      });
-      return;
-    }
-    setBatchPrinting(true);
-    try {
-      const pdfRes = await bomcadApi.batchPrintChecksPdf(activeTenant, {
-        company: activeTenantObj?.companies?.[0],
-        check_ids: selectedCheckIds,
-        preprinted_stock: batchCheckStock === "preprinted",
-        draw_form_guides: batchCheckStock === "blank",
-        offset_x_mm: parsedCheckOffsetX,
-        offset_y_mm: parsedCheckOffsetY,
-      });
-      triggerBlobDownload(
-        pdfRes.blob,
-        pdfRes.filename || `checks-batch-${todayIsoDate()}-${batchCheckStock}.pdf`,
-      );
-      await invalidateBankingQueries();
-      pushToast({
-        tone: "ok",
-        title: `Downloaded ${countOf(selectedCheckIds.length, "check")} as PDF`,
-        detail:
-          batchCheckStock === "preprinted"
-            ? "Pre-printed check stock layout (data-only)."
-            : "Blank check stock layout with form guides.",
-      });
-    } catch (err) {
-      reportApiError("Batch print checks PDF", err);
-    } finally {
-      setBatchPrinting(false);
-    }
-  };
-
   const handleVoidCheckById = async (
     check: CheckbookCheckRow,
     voidDate: string,
@@ -986,6 +913,7 @@ export function BankingReconView() {
     setVoidingEntryId(check.check_id);
     try {
       await bomcadApi.booksOp(activeTenant, "books.checks.void", {
+        company: activeCompany,
         check_id: check.check_id,
         void_date: voidDate,
         reason,
@@ -995,7 +923,7 @@ export function BankingReconView() {
       pushToast({
         tone: "warn",
         title: `Voided Check #${check.check_number}`,
-        detail: `Marked void on ${voidDate} and posted reversing entry.`,
+        detail: `Voided on ${formatShortDate(voidDate, true)}. The payment was reversed.`,
       });
       return true;
     } catch (err) {
@@ -1022,7 +950,7 @@ export function BankingReconView() {
     reversalDate: string,
     reason: string,
   ): Promise<boolean> => {
-    const matchedCheckId = checkIdByJournalId.get(entry.id);
+    const matchedCheckId = checkByJournalId.get(entry.id)?.check_id;
     if (!isLiveServerConnected) {
       setPreviewRegisterByAcct((prev) => {
         const list = prev[registerAccountCode] ?? [];
@@ -1041,6 +969,7 @@ export function BankingReconView() {
     try {
       if (matchedCheckId) {
         await bomcadApi.booksOp(activeTenant, "books.checks.void", {
+          company: activeCompany,
           check_id: matchedCheckId,
           void_date: reversalDate,
           reason,
@@ -1073,7 +1002,7 @@ export function BankingReconView() {
   };
 
   const openVoidOrReverseConfirm = (entry: JournalEntryWithHumanDesc) => {
-    const matchedCheckId = checkIdByJournalId.get(entry.id);
+    const matchedCheckId = checkByJournalId.get(entry.id)?.check_id;
     setVoidConfirmTarget({
       mode: matchedCheckId ? "void_check" : "reverse_entry",
       label: entry.display_description || entry.reference || matchedCheckId || entry.id,
@@ -1225,6 +1154,9 @@ export function BankingReconView() {
     return trimmed.startsWith("5") || trimmed.startsWith("6") || trimmed.startsWith("7");
   };
 
+  const checkRef = !isLiabilityRegister && parseDecimal(qeDeposit) <= 0 && Boolean(qeRef.trim()) &&
+    !/^(ACH|WIRE|EFT|CARD|DEBIT)\b/i.test(qeRef.trim());
+
   const handleQuickEntrySubmit = async () => {
     const payAmt = Math.max(0, parseDecimal(qePayment));
     const depAmt = Math.max(0, parseDecimal(qeDeposit));
@@ -1252,9 +1184,7 @@ export function BankingReconView() {
     const isExpenseRefundDeposit = !isLiabilityRegister && isDeposit && isExpenseAccountCode(cat);
     const amt = isDeposit ? depAmt : payAmt;
     const trimmedRef = qeRef.trim();
-    const isElectronicPaymentRef = /^(ACH|WIRE|EFT|CARD|DEBIT)\b/i.test(trimmedRef);
-    const isNumberedCheckPayment =
-      !isLiabilityRegister && !isDeposit && trimmedRef.length > 0 && !isElectronicPaymentRef;
+    const isNumberedCheckPayment = checkRef && qeMethod !== "reference";
     const dims: Record<string, unknown> = {
       ...(qeEnterprise.trim() ? { enterprise: qeEnterprise.trim() } : {}),
       custom: { payee },
@@ -1286,6 +1216,7 @@ export function BankingReconView() {
             ],
       });
       setQeRef("");
+      setQeMethod("handwritten");
       setQePayee("");
       setQePayment("");
       setQeDeposit("");
@@ -1336,6 +1267,8 @@ export function BankingReconView() {
         });
       } else if (isNumberedCheckPayment) {
         await bomcadApi.booksOp(activeTenant, "books.checks.write", {
+          company: activeCompany,
+          issue_method: qeMethod,
           check_number: trimmedRef,
           bank_account_code: registerAccountCode,
           date: qeDate,
@@ -1364,6 +1297,7 @@ export function BankingReconView() {
       }
       await invalidateBankingQueries();
       setQeRef("");
+      setQeMethod("handwritten");
       setQePayee("");
       setQePayment("");
       setQeDeposit("");
@@ -1379,7 +1313,7 @@ export function BankingReconView() {
                 ? "Expense refund"
                 : "Deposit"
               : isNumberedCheckPayment
-                ? "Check"
+                ? qeMethod === "queued" ? "Queued check" : "Handwritten check"
                 : "Payment"
         }: ${payee} (${formatMoney(amt)})`,
       });
@@ -1976,16 +1910,11 @@ export function BankingReconView() {
   );
 
   const accountChecks = useMemo(
-    () =>
-      allChecks.filter(
-        (c) =>
-          !registerAccountCode ||
-          registerAccountCode === "ALL" ||
-          c.bank_account_code === registerAccountCode ||
-          allChecks.every((x) => x.bank_account_code !== registerAccountCode),
-      ),
+    () => allChecks.filter(c => c.bank_account_code === registerAccountCode),
     [allChecks, registerAccountCode],
   );
+
+  useEffect(() => { setSelectedCheckIds([]); }, [activeTenant, activeCompany, registerAccountCode]);
 
   const checksIncludeYear = useMemo(() => {
     const years = new Set<string>();
@@ -2000,10 +1929,8 @@ export function BankingReconView() {
     return false;
   }, [accountChecks]);
 
-  const unprintedChecks = useMemo(
-    () => accountChecks.filter((c) => !c.printed && !c.voided),
-    [accountChecks],
-  );
+  const queuedChecks = accountChecks.filter(c => c.queued);
+  const selectedChecks = queuedChecks.filter(c => selection.includes(c.check_id));
 
   const splitTargetAmt = splitModalLine ? Math.abs(parseDecimal(splitModalLine.amount)) : 0;
   const splitCurrentSum = splitRows.reduce((s, r) => s + parseDecimal(r.amount), 0);
@@ -2236,9 +2163,9 @@ export function BankingReconView() {
           data-testid="tab-checks-batch-print"
         >
           <span>Checks</span>
-          {unprintedChecks.length > 0 && (
+          {queuedChecks.length > 0 && (
             <span className="badge badge-neutral num" style={{ marginLeft: 2 }}>
-              {unprintedChecks.length}
+              {queuedChecks.length}
             </span>
           )}
         </button>
@@ -2523,6 +2450,20 @@ export function BankingReconView() {
                         data-testid="quick-entry-payee"
                         disabled={!caps.can_post_journal}
                       />
+                      {checkRef && (
+                        <select
+                          className="select"
+                          aria-label="How to record the payment"
+                          style={{ height: 24, marginTop: 4, paddingBlock: 0, fontSize: 12, maxWidth: "100%" }}
+                          value={qeMethod}
+                          onChange={e => setQeMethod(e.target.value === "queued" ? "queued" : e.target.value === "reference" ? "reference" : "handwritten")}
+                          disabled={!caps.can_post_journal}
+                        >
+                          <option value="handwritten">Handwritten check</option>
+                          <option value="queued">Queue check for printing</option>
+                          <option value="reference">Payment reference</option>
+                        </select>
+                      )}
                     </td>
                     <td>
                       <div className="quick-entry-stack">
@@ -2700,8 +2641,7 @@ export function BankingReconView() {
                             .join(", ")
                         : null;
                     const isSelected = selectedRegisterId === entry.id;
-                    const matchedCheckId = checkIdByJournalId.get(entry.id);
-                    const isCheckEntry = Boolean(matchedCheckId);
+                    const matchedCheck = checkByJournalId.get(entry.id);
                     const {
                       payee: rowPayee,
                       memo: displayMemo,
@@ -2819,52 +2759,24 @@ export function BankingReconView() {
                             ) : !entry.is_reversed && !entry.reverses_entry_id ? (
                               <RowActionMenu
                                 menuLabel={`Actions for ${rowPayee}`}
-                                overflow={
-                                  isCheckEntry && matchedCheckId
-                                    ? [
-                                        {
-                                          label: "Print check (pre-printed)",
-                                          disabled: printingCheckId === matchedCheckId,
-                                          onClick: () =>
-                                            void handlePrintSingleCheck(matchedCheckId, "preprinted"),
-                                          testId: `checkbook-print-preprinted-${entry.id}`,
-                                        },
-                                        {
-                                          label: "Print check (blank stock)",
-                                          disabled: printingCheckId === matchedCheckId,
-                                          onClick: () =>
-                                            void handlePrintSingleCheck(matchedCheckId, "blank"),
-                                          testId: `checkbook-print-blank-${entry.id}`,
-                                        },
-                                        {
-                                          label: "Inspect lines",
-                                          dividerBefore: true,
-                                          onClick: () => inspectRegisterEntry(entry),
-                                        },
-                                        {
-                                          label: voidingEntryId === entry.id ? "Voiding…" : "Void check",
-                                          tone: "danger",
-                                          dividerBefore: true,
-                                          disabled: voidingEntryId === entry.id || !caps.can_post_journal,
-                                          onClick: () => openVoidOrReverseConfirm(entry),
-                                          testId: `checkbook-void-btn-${entry.id}`,
-                                        },
-                                      ]
-                                    : [
-                                        {
-                                          label: "Inspect lines",
-                                          onClick: () => inspectRegisterEntry(entry),
-                                        },
-                                        {
-                                          label: voidingEntryId === entry.id ? "Reversing…" : "Reverse entry",
-                                          tone: "danger",
-                                          dividerBefore: true,
-                                          disabled: voidingEntryId === entry.id || !caps.can_post_journal,
-                                          onClick: () => openVoidOrReverseConfirm(entry),
-                                          testId: `checkbook-void-btn-${entry.id}`,
-                                        },
-                                      ]
-                                }
+                                overflow={[
+                                  ...(matchedCheck ? printing.printOptions(matchedCheck, entry.id) : []),
+                                  {
+                                    label: "Inspect lines",
+                                    dividerBefore: Boolean(matchedCheck),
+                                    onClick: () => inspectRegisterEntry(entry),
+                                  },
+                                  ...(!cleared && !matchedCheck?.cleared && !matchedCheck?.voided ? [{
+                                    label: matchedCheck
+                                      ? voidingEntryId === entry.id ? "Voiding…" : "Void check"
+                                      : voidingEntryId === entry.id ? "Reversing…" : "Reverse entry",
+                                    tone: "danger" as const,
+                                    dividerBefore: true,
+                                    disabled: voidingEntryId === entry.id || !caps.can_post_journal,
+                                    onClick: () => openVoidOrReverseConfirm(entry),
+                                    testId: `checkbook-void-btn-${entry.id}`,
+                                  }] : []),
+                                ]}
                               />
                             ) : null}
                           </div>
@@ -2951,8 +2863,8 @@ export function BankingReconView() {
                 }
                 data-testid="batch-check-stock-select"
               >
-                <option value="preprinted">Pre-Printed Check Stock (data only)</option>
-                <option value="blank">Blank Check Stock (with guides)</option>
+                <option value="preprinted">Pre-printed checks</option>
+                <option value="blank">Blank check paper</option>
               </select>
               <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 12, color: "var(--ink-muted)" }}>
                 <span>X (mm)</span>
@@ -3011,19 +2923,19 @@ export function BankingReconView() {
               <button
                 type="button"
                 className="btn"
-                onClick={() => setSelectedCheckIds(unprintedChecks.map((c) => c.check_id))}
-                disabled={unprintedChecks.length === 0}
+                onClick={() => setSelectedCheckIds(queuedChecks.map((c) => c.check_id))}
+                disabled={queuedChecks.length === 0}
                 data-testid="batch-select-unprinted-btn"
               >
-                Select Unprinted ({unprintedChecks.length})
+                Select queued ({queuedChecks.length})
               </button>
-              {selectedCheckIds.length > 0 && (
+              {selectedChecks.length > 0 && (
                 <button
                   type="button"
                   className="btn btn-ghost"
                   onClick={() => setSelectedCheckIds([])}
                 >
-                  Clear ({selectedCheckIds.length})
+                  Clear ({selectedChecks.length})
                 </button>
               )}
             </div>
@@ -3031,15 +2943,15 @@ export function BankingReconView() {
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={batchPrinting || selectedCheckIds.length === 0}
-                onClick={() => void handleBatchPrintChecks()}
+                disabled={printing.busy || selectedChecks.length === 0}
+                onClick={() => void printing.batch(selectedChecks)}
                 data-testid="batch-print-checks-btn"
               >
                 <Printer size={13} />
                 <span>
-                  {batchPrinting
+                  {printing.busy
                     ? "Generating PDF…"
-                    : `Batch Print Checks (${selectedCheckIds.length})`}
+                    : `Print selected (${selectedChecks.length})`}
                 </span>
               </button>
             </div>
@@ -3047,26 +2959,16 @@ export function BankingReconView() {
 
           <div className="card" style={{ padding: 0, overflow: "hidden" }}>
             <div className="table-wrap">
-              <table className="data-table" style={{ width: "100%" }}>
+              <table className="data-table stack-on-phone">
                 <thead>
                   <tr>
                     <th style={{ width: 34 }}>
                       <input
                         type="checkbox"
-                        aria-label="Select all checks"
-                        checked={
-                          accountChecks.filter((c) => !c.voided).length > 0 &&
-                          accountChecks
-                            .filter((c) => !c.voided)
-                            .every((c) => selectedCheckIds.includes(c.check_id))
-                        }
-                        onChange={(e) =>
-                          setSelectedCheckIds(
-                            e.target.checked
-                              ? accountChecks.filter((c) => !c.voided).map((c) => c.check_id)
-                              : [],
-                          )
-                        }
+                        aria-label="Select all queued checks"
+                        disabled={queuedChecks.length === 0}
+                        checked={queuedChecks.length > 0 && queuedChecks.length === selectedChecks.length}
+                        onChange={e => setSelectedCheckIds(e.target.checked ? queuedChecks.map(c => c.check_id) : [])}
                       />
                     </th>
                     <th style={{ width: 92 }}>Date</th>
@@ -3091,13 +2993,12 @@ export function BankingReconView() {
                     </tr>
                   ) : (
                     accountChecks.map((chk) => {
-                      const checked = selectedCheckIds.includes(chk.check_id);
+                      const checked = chk.queued && selection.includes(chk.check_id);
                       return (
-                        <tr key={chk.check_id} style={{ opacity: chk.voided ? 0.55 : 1 }}>
-                          <td>
-                            <input
+                        <tr key={chk.check_id}>
+                          <td className="inline-on-phone lead-on-phone">
+                            {chk.queued && <input
                               type="checkbox"
-                              disabled={chk.voided}
                               checked={checked}
                               aria-label={`Select check ${chk.check_number}`}
                               data-testid={`batch-check-select-${chk.check_id}`}
@@ -3112,15 +3013,15 @@ export function BankingReconView() {
                                   );
                                 }
                               }}
-                            />
+                            />}
                           </td>
-                          <td className="date-cell num" title={chk.date}>
+                          <td className="date-cell num" title={chk.date} data-label="Date">
                             {formatShortDate(chk.date, checksIncludeYear)}
                           </td>
-                          <td className="num" style={{ fontWeight: 550 }}>
+                          <td className="num" data-label="Check" style={{ fontWeight: 550 }}>
                             {chk.check_number}
                           </td>
-                          <td>
+                          <td className="lead-on-phone inline-on-phone">
                             <div className="payee-cell">
                               <span className="payee-name">{chk.payee_name}</span>
                               {chk.memo && chk.memo !== chk.payee_name && (
@@ -3128,53 +3029,13 @@ export function BankingReconView() {
                               )}
                             </div>
                           </td>
-                          <td className="num">{chk.bank_account_code}</td>
-                          <td className="align-right money">{formatMoney(chk.amount)}</td>
-                          <td>
-                            <span className={`status-signal ${chk.voided ? "neutral" : chk.printed ? "ok" : "warn"}`}>
-                              <span className="dot" />
-                              <span>{chk.voided ? "Voided" : chk.printed ? "Printed" : "Not printed"}</span>
-                            </span>
+                          <td className="num" data-label="Bank">{chk.bank_account_code}</td>
+                          <td className="align-right money" data-label="Amount">{formatMoney(chk.amount)}</td>
+                          <td data-label="Status">
+                            <CheckStatus check={chk} />
                           </td>
-                          <td className="align-right">
-                            <RowActionMenu
-                              menuLabel={`Actions for check ${chk.check_number}`}
-                              primary={{
-                                label: printingCheckId === chk.check_id ? "…" : "Print",
-                                disabled: chk.voided || printingCheckId === chk.check_id,
-                                onClick: () =>
-                                  void handlePrintSingleCheck(chk.check_id, batchCheckStock),
-                                testId: `batch-print-single-${chk.check_id}`,
-                              }}
-                              overflow={[
-                                {
-                                  label: "Print Check (Pre-Printed)",
-                                  disabled: chk.voided,
-                                  onClick: () =>
-                                    void handlePrintSingleCheck(chk.check_id, "preprinted"),
-                                  testId: `print-preprinted-${chk.check_id}`,
-                                },
-                                {
-                                  label: "Print Check (Blank Stock)",
-                                  disabled: chk.voided,
-                                  onClick: () =>
-                                    void handlePrintSingleCheck(chk.check_id, "blank"),
-                                  testId: `print-blank-${chk.check_id}`,
-                                },
-                                ...(!chk.voided
-                                  ? [
-                                      {
-                                        label: "Void Check",
-                                        tone: "danger" as const,
-                                        dividerBefore: true,
-                                        disabled:
-                                          !caps.can_post_journal || voidingEntryId === chk.check_id,
-                                        onClick: () => openVoidCheckConfirm(chk),
-                                      },
-                                    ]
-                                  : []),
-                              ]}
-                            />
+                          <td className="align-right row-actions">
+                            {printing.actions(chk, () => openVoidCheckConfirm(chk), voidingEntryId === chk.check_id)}
                           </td>
                         </tr>
                       );
@@ -3239,7 +3100,9 @@ export function BankingReconView() {
       )}
 
       {/* Checkbook Quick Action Modals */}
+      {printing.dialog}
       <CheckbookWriteCheckModal
+        onPrint={printing.print}
         open={writeCheckOpen}
         onClose={() => setWriteCheckOpen(false)}
         defaultBankAccount={registerAccountCode}

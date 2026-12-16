@@ -100,3 +100,48 @@ it("looks past similar IDs in another page and checks the account against the jo
   expect(await find("1138")).toBeNull();
   expect(search).toHaveBeenCalledTimes(3);
 });
+
+it("an old check has no inferred print history and a confirmed print survives clearing and voiding", async () => {
+  const printed_at = "2026-12-10T15:12:00Z";
+  const checks = [
+    { payee_name: "Unspecified check", status: "issued" },
+    { payee_name: "Matched check", status: "cleared" },
+    { payee_name: "Paid before confirmation", issue_method: "queued", status: "cleared" },
+    { payee_name: "Print confirmed", issue_method: "queued", printed_at, status: "cleared" },
+    { payee_name: "Canceled original", issue_method: "queued", printed_at, status: "voided" },
+    { payee_name: "Ready for printer", issue_method: "queued", status: "issued" },
+  ].map((check, i) => ({
+    check_id: "check-" + i, bank_account_code: "1100", check_number: String(10 + i),
+    total_amount: "25.00", date: "2026-12-01", ...check,
+  }));
+  vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+    const url = new URL(String(input), location.origin);
+    const reply = (data: unknown) => jsonResp({ ok: true, data });
+    if (url.pathname.endsWith("books.accounts.list")) {
+      return reply([
+        { code: "1100", name: "Orchard Checking", role: "bank", active: true },
+        { code: "1137", name: "Market", role: "bank", active: true },
+      ]);
+    }
+    if (url.pathname.endsWith("books.checks.list")) return reply(checks);
+    if (url.pathname.endsWith("/finance/journal")) return reply({ entries: [], total: 0 });
+    return reply([]);
+  });
+  renderLive("orchard", "ag_farm", <BankingReconView />);
+  fireEvent.click(screen.getByTestId("tab-checks-batch-print"));
+  await screen.findByText("Ready for printer");
+  const row = (payee: string) => screen.getByText(payee).closest("tr")!;
+  expect(row("Unspecified check")).toHaveTextContent("Issued");
+  for (const name of ["Unspecified check", "Matched check", "Paid before confirmation"]) {
+    expect(row(name)).not.toHaveTextContent(/Printed|Queued/i);
+    expect(within(row(name)).getByRole("button", { name: "Copy PDF" })).toBeEnabled();
+  }
+  expect(row("Print confirmed")).toHaveTextContent(/Cleared.*Printed/);
+  expect(row("Canceled original")).toHaveTextContent(/Voided.*Printed/);
+  fireEvent.click(screen.getByLabelText("Select all queued checks"));
+  expect(screen.getByTestId("batch-print-checks-btn")).toHaveTextContent("Print selected (1)");
+  fireEvent.change(screen.getByTestId("banking-account-select"), { target: { value: "1137" } });
+  await screen.findByText("No checks recorded yet for 1137.");
+  expect(screen.getByTestId("batch-print-checks-btn")).toBeDisabled();
+  expect(screen.queryByText("Ready for printer")).toBeNull();
+});

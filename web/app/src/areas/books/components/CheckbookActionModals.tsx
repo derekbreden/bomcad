@@ -1,6 +1,8 @@
+import { CheckIssueButtons, type CheckChoice, type CheckStock, type PrintCheck } from "./CheckPrinting";
+import { extractCheckRows } from "./checkbookRecords";
 import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Plus, Printer, Trash2 } from "lucide-react";
+import { Plus, Trash2 } from "lucide-react";
 import { bomcadApi } from "../../../api/client";
 import { DrawerModal } from "../../../components/DrawerModal";
 import {
@@ -9,7 +11,6 @@ import {
   normalizeZero,
   parseDecimal,
   todayIsoDate,
-  triggerBlobDownload,
 } from "../../../lib/format";
 import { getProfileConfig } from "../../../lib/profiles";
 import { useAppState } from "../../../state/AppStateContext";
@@ -159,21 +160,8 @@ export const PREVIEW_CHECKBOOK_ENTRIES: Record<string, JournalEntryView[]> = {
 };
 
 
-function readStoredCheckOffsets(): { offsetX: number; offsetY: number; hasOffset: boolean } {
-  let rawX: string | null = null;
-  let rawY: string | null = null;
-  try {
-    rawX = localStorage.getItem("bomcad.checkOffsetX");
-    rawY = localStorage.getItem("bomcad.checkOffsetY");
-  } catch {
-    // Ignore restricted storage contexts.
-  }
-  const offsetX = rawX && Number.isFinite(Number(rawX)) ? Number(rawX) : 0;
-  const offsetY = rawY && Number.isFinite(Number(rawY)) ? Number(rawY) : 0;
-  return { offsetX, offsetY, hasOffset: offsetX !== 0 || offsetY !== 0 };
-}
-
 export interface CheckbookWriteCheckModalProps {
+  onPrint: (check: PrintCheck, stock: CheckStock) => Promise<void>;
   open: boolean;
   onClose: () => void;
   defaultBankAccount: string;
@@ -205,6 +193,7 @@ function checkCents(text: string) {
 }
 
 export function CheckbookWriteCheckModal({
+  onPrint,
   open,
   onClose,
   defaultBankAccount,
@@ -214,7 +203,7 @@ export function CheckbookWriteCheckModal({
 }: CheckbookWriteCheckModalProps) {
   const {
     activeTenant,
-    activeTenantObj,
+    activeCompany,
     activeTenantProfile,
     isLiveServerConnected,
     liveAuthenticated,
@@ -284,7 +273,7 @@ export function CheckbookWriteCheckModal({
     [allAccounts, bankAccount],
   );
 
-  const submitCheck = async (printPdf: boolean) => {
+  const submitCheck = async (choice: CheckChoice) => {
     if (!payeeName.trim()) {
       pushToast({ tone: "warn", title: "Enter a payee name" });
       return;
@@ -362,6 +351,8 @@ export function CheckbookWriteCheckModal({
         activeTenant,
         "books.checks.write",
         {
+          company: activeCompany,
+          issue_method: choice === "handwritten" ? "handwritten" : "queued",
           check_number: checkNumber.trim() || undefined,
           bank_account_code: bankAccount,
           date,
@@ -382,26 +373,12 @@ export function CheckbookWriteCheckModal({
       ]);
 
       const writtenCheckNum = String(res.check_number ?? checkNumber);
-      if (printPdf) {
-        try {
-          const { offsetX, offsetY } = readStoredCheckOffsets();
-          if (res.check_id) {
-            const pdf = await bomcadApi.downloadCheckPdf(activeTenant, res.check_id, {
-              company: activeTenantObj?.companies?.[0],
-              stock: checkStock,
-              offset_x_mm: offsetX,
-              offset_y_mm: offsetY,
-            });
-            triggerBlobDownload(pdf.blob, pdf.filename);
-          }
-        } catch (pdfErr) {
-          reportApiError(`Download check #${writtenCheckNum} PDF`, pdfErr);
-        }
-      }
+      const [saved] = extractCheckRows([res]);
+      if (choice === "print" && saved?.queued) await onPrint(saved, checkStock);
 
       pushToast({
         tone: "ok",
-        title: `${printPdf ? "Recorded & Downloaded" : "Recorded"} Check #${writtenCheckNum} (${formatMoney(netTotal)})`,
+        title: `${saved?.queued ? "Queued" : "Recorded"} check #${writtenCheckNum} (${formatMoney(netTotal)})`,
         detail: `Paid ${payeeName.trim()} across ${countOf(cleanedLines.length, "line")} from account ${bankAccount}.`,
       });
       onClose();
@@ -414,7 +391,7 @@ export function CheckbookWriteCheckModal({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    void submitCheck(false);
+    void submitCheck("handwritten");
   };
 
   return (
@@ -437,31 +414,10 @@ export function CheckbookWriteCheckModal({
             onChange={(e) => setCheckStock(e.target.value === "preprinted" ? "preprinted" : "blank")}
             data-testid="checkbook-check-stock-select"
           >
-            <option value="preprinted">Print on pre-printed checks</option>
-            <option value="blank">Print on blank check paper</option>
+            <option value="preprinted">Pre-printed checks</option>
+            <option value="blank">Blank check paper</option>
           </select>
-          <button
-            type="button"
-            className="btn"
-            disabled={submitting || unbalanced}
-            form="checkbook-write-check-form"
-            onClick={(e) => {
-              if (e.currentTarget.form?.reportValidity()) void submitCheck(true);
-            }}
-            data-testid="checkbook-write-check-print-btn"
-          >
-            <Printer size={13} />
-            <span>{submitting ? "Working…" : "Save and print"}</span>
-          </button>
-          <button
-            type="submit"
-            form="checkbook-write-check-form"
-            className="btn btn-primary"
-            disabled={submitting || unbalanced}
-            data-testid="checkbook-write-check-submit"
-          >
-            {submitting ? "Saving…" : "Save check"}
-          </button>
+          <CheckIssueButtons form="checkbook-write-check-form" disabled={submitting || unbalanced} onChoose={submitCheck} />
         </>
       }
     >
