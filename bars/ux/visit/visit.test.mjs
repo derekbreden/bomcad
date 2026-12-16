@@ -149,6 +149,29 @@ test("A direct network download cannot stand in for a staged site file", async (
   assert.match(room.documentLimit, /did not use the staged site/);
 });
 
+test("A saved engineering brief opens as the original plain text", async t => {
+  const path = join(folder(t), "brief");
+  writeFileSync(path, "Build <20 units>\nY +1 mm · Touching\nMaterials $1,125\n");
+  const name = "Change-SP-UNIT-01.txt";
+  let destination;
+  const room = Object.assign(Object.create(Room.prototype), {
+    documents: [],
+    context: { newPage: () => ({ goto: url => { destination = url; } }) },
+  });
+  await room.keepDownload({ url: () => "blob:https://bomcad.com/brief", suggestedFilename: () => name,
+    path: async () => path }, new URL(origin).origin);
+  assert.equal(room.notice, "Downloaded " + name);
+  await room.act("open " + name);
+  assert.equal(destination, "https://downloads.test/" + name);
+  const response = await room.route({
+    request: () => ({ method: () => "GET", url: () => destination }),
+    fulfill: result => result,
+  });
+  assert.equal(response.path, path);
+  assert.equal(response.contentType, "text/plain; charset=utf-8");
+  assert.equal(response.headers["X-Content-Type-Options"], "nosniff");
+});
+
 test("Only an explicitly opened study download supplies PDF bytes to the viewer", async () => {
   let intercept;
   let destination;

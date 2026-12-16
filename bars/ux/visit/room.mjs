@@ -14,7 +14,7 @@ import { search, searchPage, origin, results, download, hasProposedAd, matchesSp
 const chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const siteOrigin = new URL(origin).origin;
 const documents = "https://downloads.test/";
-const readOnlyDocument = /\.(?:html?|pdf)$/i;
+const readOnlyDocument = /\.(?:html?|pdf|txt)$/i;
 const phoneViewport = { width: 375, height: 812 };
 const installerComputers = new Map([
   [download, "a Mac"],
@@ -231,9 +231,11 @@ export class Room {
     }
     if (url.origin + "/" === documents) {
       const name = decodeURIComponent(url.pathname.slice(1));
-      const path = /\.html?$/i.test(name) && this.documents.findLast(file => file.name === name)?.path;
-      return path ? route.fulfill({ path, contentType: "text/html; charset=utf-8", headers: {
+      const path = /\.(?:html?|txt)$/i.test(name) && this.documents.findLast(file => file.name === name)?.path;
+      const contentType = /\.txt$/i.test(name) ? "text/plain; charset=utf-8" : "text/html; charset=utf-8";
+      return path ? route.fulfill({ path, contentType, headers: {
         "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:",
+        "X-Content-Type-Options": "nosniff",
       } }) : route.fulfill({ status: 404, body: "Download not found" });
     }
     const installerComputer = installerComputers.get(url.href);
