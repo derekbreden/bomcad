@@ -2,7 +2,8 @@ import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Hammer } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../api/client";
-import { invalidateWorkOrders } from "../../api/invalidateWorkOrders";
+import { invalidateProduction } from "../../api/invalidateWorkOrders";
+import { remainingUnits } from "./productionReceipt";
 import { RecordLink } from "../../components/RecordLink";
 import { inBrowserSample } from "../../lib/browserSample";
 import { countOf, formatMoney, formatSignedMoney, todayIsoDate } from "../../lib/format";
@@ -161,7 +162,9 @@ function Production({ order, study }: { order: SalesOrderRecord; study: QuoteStu
   const canRelease = !caps.is_agent && caps.can_release_production;
   const canPlan = !caps.is_agent && caps.can_write_draft && (canRelease || caps.can_edit_planning_params);
   const canPost = !caps.is_agent && caps.can_post_stock;
-  const units = countOf(Number(job.qty_ordered), "unit");
+  const received = Number(job.qty_completed ?? 0);
+  const remaining = remainingUnits(Number(job.qty_ordered), received, Number(job.qty_scrapped ?? 0), Number(job.qty_remake ?? 0));
+  const units = countOf(remaining, "unit");
   const planned = job.status === "planned";
   const done = !open(parent);
   const matched = parent.item_id !== study.partId && parent.item_id === order.lines[0].configured_sku &&
@@ -177,12 +180,7 @@ function Production({ order, study }: { order: SalesOrderRecord; study: QuoteStu
     } catch (err) {
       setProblem(formatApiError(err).message);
     } finally {
-      await Promise.all([
-        invalidateWorkOrders(client, tenant),
-        ...["ledger-stock", "ledger-movements", "ops-multi-plant-stock", "sales-orders-readiness",
-          "sales-order-diagnostics", "sales-order-margin", "work-order-availability", "item-where-used"].map(key =>
-          client.invalidateQueries({ queryKey: [key, tenant] })),
-      ]);
+      await invalidateProduction(client, tenant);
       setBusy(false);
     }
   };
@@ -199,7 +197,7 @@ function Production({ order, study }: { order: SalesOrderRecord; study: QuoteStu
       done ? <p role="status">{parent.item_id} · {formatMoney(actual)} materials
         {study.materialCost !== null && " · " + formatSignedMoney(actual - study.materialCost) + " vs. estimate"}</p> :
       <fieldset className="production-action" disabled={busy || work.isFetching}>
-        <p>{units} · {job.id === parent.id ? study.partName : item(job.item_id)?.name || job.item_id} · {job.status?.replaceAll("_", " ")}</p>
+        <p>{received > 0 ? `${received} received · ${units} left` : units} · {job.id === parent.id ? study.partName : item(job.item_id)?.name || job.item_id} · {job.status?.replaceAll("_", " ")}</p>
         <div className="build-lines">
           {availability?.components.map(part => {
             const record = item(part.part_id);
@@ -229,9 +227,9 @@ function Production({ order, study }: { order: SalesOrderRecord; study: QuoteStu
               <label>Storage location
                 <input className="input" value={location} onChange={event => setPlace(event.target.value)} />
               </label>
-              <button type="button" className="btn btn-primary" disabled={!location.trim()} onClick={() => post(() =>
+              <button type="button" className="btn btn-primary" disabled={!location.trim() || remaining <= 0} onClick={() => post(() =>
                 bomcadApi.completeWorkOrder(tenant, job.id, {
-                  company, good_qty: job.qty_ordered, storage_location: location.trim(), lot_id: job.id,
+                  company, good_qty: String(remaining), storage_location: location.trim(), lot_id: job.id,
                   backflush_remaining: true, close_when_complete: true, completion_date: actionDate,
                 }))}>Complete {units}</button>
             </div>

@@ -10,3 +10,12 @@ export function invalidateWorkOrders(queryClient: QueryClient, tenant: string) {
     queryClient.invalidateQueries({ queryKey: ["overview", tenant] }),
   ]);
 }
+
+export function invalidateProduction(client: QueryClient, tenant: string) {
+  return Promise.all([
+    invalidateWorkOrders(client, tenant),
+    ...["ledger-stock", "ledger-movements", "ops-multi-plant-stock", "sales-orders-readiness",
+      "sales-order-diagnostics", "sales-order-margin", "work-order-availability", "item-where-used"].map(key =>
+      client.invalidateQueries({ queryKey: [key, tenant] })),
+  ]);
+}
