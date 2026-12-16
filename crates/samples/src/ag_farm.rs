@@ -521,6 +521,7 @@ pub(crate) fn seed_ag_farm_workspace(
     write_check(
         &ws,
         WriteCheckV2Request {
+            issue_method: None,
             check_id: None,
             check_number: Some("1418".to_string()),
             bank_account_code: "1100".to_string(),

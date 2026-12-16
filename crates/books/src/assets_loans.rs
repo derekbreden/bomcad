@@ -8180,6 +8180,7 @@ mod tests {
         write_check(
             &ws,
             WriteCheckV2Request {
+                issue_method: None,
                 check_id: Some("CHK-MB-COMB".into()),
                 check_number: Some("4001".into()),
                 bank_account_code: "1100".into(),
@@ -8254,6 +8255,7 @@ mod tests {
         write_check(
             &ws,
             WriteCheckV2Request {
+                issue_method: None,
                 check_id: Some("CHK-MB-VETPC".into()),
                 check_number: Some("4002".into()),
                 bank_account_code: "1100".into(),
@@ -8312,6 +8314,7 @@ mod tests {
         write_check(
             &ws,
             WriteCheckV2Request {
+                issue_method: None,
                 check_id: Some("CHK-MB-UVET".into()),
                 check_number: Some("4003".into()),
                 bank_account_code: "1100".into(),

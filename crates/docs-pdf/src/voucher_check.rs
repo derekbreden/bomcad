@@ -96,6 +96,8 @@ pub struct VoucherCheckDoc {
     /// Draw light dashed perforation lines & form frames (set `false` for pre-printed check stock).
     #[serde(default = "default_true")]
     pub draw_form_guides: bool,
+    #[serde(default)]
+    pub is_copy: bool,
     /// Stamp `VOID` across the check face when printing a voided check record.
     #[serde(default)]
     pub is_void: bool,
@@ -574,8 +576,7 @@ pub fn render_voucher_check_pdf_with_options(
         );
     }
 
-    // 7. VOID stamp when `is_void == true`.
-    if data.is_void {
+    if data.is_void || data.is_copy {
         doc.draw_rect(
             236.0 + dx,
             618.0 + dy,
@@ -588,7 +589,7 @@ pub fn render_voucher_check_pdf_with_options(
             236.0 + dx,
             627.0 + dy,
             140.0,
-            "VOID — NON-NEGOTIABLE",
+            if data.is_void { "VOID — NON-NEGOTIABLE" } else { "COPY — NON-NEGOTIABLE" },
             Font::HelveticaBold,
             9.5,
             Color::from_rgb8(0x99, 0x1B, 0x1B),
@@ -1119,6 +1120,7 @@ mod tests {
             }],
             micr: None,
             draw_form_guides: false,
+            is_copy: false,
             is_void: false,
         };
 
@@ -1127,6 +1129,16 @@ mod tests {
         assert!(pre_text.contains("One Thousand Two Hundred Fifty and 50/100 ***"));
         assert!(!pre_text.contains("50/100 Dollars"));
         assert!(!pre_text.contains("***..."));
+
+        assert!(!pre_text.contains("NON-NEGOTIABLE"));
+        let mut copy = doc.clone();
+        copy.is_copy = true;
+        let text = decompress_pdf_text(&render_voucher_check_pdf(&copy).unwrap());
+        assert!(text.contains("COPY") && text.contains("NON-NEGOTIABLE"));
+        copy.is_copy = false;
+        copy.is_void = true;
+        let text = decompress_pdf_text(&render_voucher_check_pdf(&copy).unwrap());
+        assert!(text.contains("VOID") && text.contains("NON-NEGOTIABLE"));
 
         let pre_padded = pad_check_words_with_asterisks(
             "One Thousand Two Hundred Fifty and 50/100",
@@ -1198,6 +1210,7 @@ mod tests {
             ],
             micr: None,
             draw_form_guides: true,
+            is_copy: false,
             is_void: false,
         };
 

@@ -7682,6 +7682,7 @@ mod tests {
         let chk = write_check(
             &ws,
             WriteCheckV2Request {
+                issue_method: None,
                 check_id: Some("CHK-1100-1001".into()),
                 check_number: Some("1001".into()),
                 bank_account_code: "1100".into(),

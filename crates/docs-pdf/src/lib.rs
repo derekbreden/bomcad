@@ -558,6 +558,7 @@ mod w1_1d_tests {
                 check_number: None,
             }),
             draw_form_guides: true,
+            is_copy: false,
             is_void: false,
         };
 

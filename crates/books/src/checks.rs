@@ -7,7 +7,7 @@ use bomcad_docs_pdf::{
     CheckStubLine, MicrLine, VoucherCheckDoc, amount_to_check_words, merge_pdf_bytes,
     render_voucher_check_pdf,
 };
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -56,6 +56,13 @@ pub enum CheckStatus {
     Issued,
     Cleared,
     Voided,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckIssueMethod {
+    Handwritten,
+    Queued,
 }
 
 /// Single allocation line on a written check (supports Expense, Asset, Liability, Equity, and
@@ -116,6 +123,8 @@ pub struct CheckBillApplication {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WriteCheckV2Request {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_method: Option<CheckIssueMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_number: Option<String>,
@@ -148,6 +157,7 @@ pub struct WriteCheckV2Request {
 impl From<WriteCheckRequest> for WriteCheckV2Request {
     fn from(r: WriteCheckRequest) -> Self {
         Self {
+            issue_method: None,
             check_id: r.check_id,
             check_number: r.check_number,
             bank_account_code: r.bank_account_code,
@@ -195,6 +205,10 @@ pub struct CheckRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amount_in_words: Option<String>,
     pub status: CheckStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_method: Option<CheckIssueMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub printed_at: Option<DateTime<Utc>>,
     pub journal_entry_id: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub applied_bill_ids: Vec<String>,
@@ -218,6 +232,8 @@ pub struct CheckRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CheckWrittenPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issue_method: Option<CheckIssueMethod>,
     check_id: String,
     check_number: String,
     bank_account_code: AccountCode,
@@ -245,6 +261,52 @@ struct CheckVoidedPayload {
     void_date: NaiveDate,
     reason: String,
     void_journal_entry_id: String,
+}
+
+impl CheckRecord {
+    fn queued_for_print(&self) -> bool {
+        self.status == CheckStatus::Issued
+            && self.issue_method == Some(CheckIssueMethod::Queued)
+            && self.printed_at.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfirmCheckPrint {
+    pub check_ids: Vec<String>,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+pub fn confirm_check_print(ws: &BooksWorkspace, req: ConfirmCheckPrint) -> ErpResult<()> {
+    let actor = req.sign_off.require_confirmed(ws.company(), "books.checks.confirm_print")?;
+    if req.check_ids.is_empty() {
+        return Err(ErpError::Validation("Choose the checks that printed.".into()));
+    }
+    let checks = list_checks(ws)?;
+    let mut expected = Vec::new();
+    let mut events = Vec::new();
+    for id in req.check_ids.iter().collect::<BTreeSet<_>>() {
+        let rec = checks.iter().find(|c| c.check_id == *id)
+            .ok_or_else(|| ErpError::NotFound(format!("check '{id}' not found")))?;
+        if rec.printed_at.is_some() {
+            continue;
+        }
+        if !rec.queued_for_print() {
+            return Err(ErpError::Validation(format!(
+                "Check #{} is no longer in the print queue.", rec.check_number
+            )));
+        }
+        expected.push(("books_check", id.as_str(), 1));
+        events.push(EventEnvelope::new(
+            ws.company().clone(), None, &actor.id, BOOKS_WRITER_ID, "books_check",
+            id, "books.check_printed", serde_json::json!({ "check_id": id }),
+        ));
+    }
+    if !events.is_empty() {
+        ws.store().append_expected_all(&expected, &events)?;
+    }
+    Ok(())
 }
 
 /// Computes the next auto-sequenced check number for `bank_account_code`
@@ -597,6 +659,7 @@ pub fn write_check_v2(ws: &BooksWorkspace, req: WriteCheckV2Request) -> ErpResul
     }
 
     let payload = CheckWrittenPayload {
+        issue_method: req.issue_method,
         check_id: check_id.clone(),
         check_number: check_number.clone(),
         bank_account_code: bank_acct.code.clone(),
@@ -647,6 +710,8 @@ pub fn write_check_v2(ws: &BooksWorkspace, req: WriteCheckV2Request) -> ErpResul
         total_amount,
         amount_in_words: format_check_amount_words(total_amount).ok(),
         status: CheckStatus::Issued,
+        issue_method: req.issue_method,
+        printed_at: None,
         journal_entry_id: posted.entry.id,
         applied_bill_ids,
         payee_address_lines: req.payee_address_lines,
@@ -705,6 +770,7 @@ pub(crate) fn record_linked_bill_payment_check(
         ),
     }];
     let payload = CheckWrittenPayload {
+        issue_method: None,
         check_id: check_id.clone(),
         check_number: check_number.clone(),
         bank_account_code: bank_account_code.clone(),
@@ -745,6 +811,8 @@ pub(crate) fn record_linked_bill_payment_check(
         total_amount: amount,
         amount_in_words: format_check_amount_words(amount).ok(),
         status: CheckStatus::Issued,
+        issue_method: None,
+        printed_at: None,
         journal_entry_id,
         applied_bill_ids: vec![internal_bill_id],
         payee_address_lines: Vec::new(),
@@ -900,7 +968,8 @@ fn voucher_doc_from_record(
         currency: ws.currency(),
         memo: rec.memo.clone(),
         stub_lines,
-        micr: rec.micr.clone(),
+        micr: if rec.queued_for_print() { rec.micr.clone() } else { None },
+        is_copy: !rec.queued_for_print() && rec.status != CheckStatus::Voided,
         draw_form_guides: true,
         is_void: rec.status == CheckStatus::Voided,
     }
@@ -955,8 +1024,7 @@ fn default_true_batch() -> bool {
 /// Request for batch check lookup and multi-check PDF generation (`books.checks.batch`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChecksBatchRequest {
-    /// List of `check_id` or `check_number` references. When empty, selects all non-voided checks
-    /// matching optional `bank_account_code` / `status`.
+    /// An empty list prints the queue for the selected bank.
     #[serde(default, alias = "check_numbers", alias = "checks")]
     pub check_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -986,6 +1054,21 @@ pub struct ChecksBatchResponse {
     pub pdf_base64: Option<String>,
 }
 
+fn resolve_check<'a>(checks: &'a [CheckRecord], target: &str) -> ErpResult<&'a CheckRecord> {
+    if let Some(rec) = checks.iter().find(|c| c.check_id == target) {
+        return Ok(rec);
+    }
+    let mut matching = checks.iter().filter(|c| c.check_number == target);
+    let rec = matching.next()
+        .ok_or_else(|| ErpError::NotFound(format!("check '{target}' not found")))?;
+    if matching.next().is_some() {
+        return Err(ErpError::Validation(format!(
+            "Check #{target} exists in multiple accounts. Choose a check by ID."
+        )));
+    }
+    Ok(rec)
+}
+
 /// Builds a printable 3-part laser [`VoucherCheckDoc`] for any check in the register.
 pub fn build_voucher_check_doc(
     ws: &BooksWorkspace,
@@ -993,11 +1076,7 @@ pub fn build_voucher_check_doc(
 ) -> ErpResult<VoucherCheckDoc> {
     let target = check_id_or_number.trim();
     let checks = list_checks(ws)?;
-    let rec = checks
-        .iter()
-        .find(|c| c.check_id == target)
-        .or_else(|| checks.iter().find(|c| c.check_number == target))
-        .ok_or_else(|| ErpError::NotFound(format!("check '{target}' not found")))?;
+    let rec = resolve_check(&checks, target)?;
     let catalog = load_accounts_catalog(ws)?;
     let bank_label = catalog
         .get(&rec.bank_account_code)
@@ -1022,12 +1101,28 @@ pub fn render_checks_batch_pdf(ws: &BooksWorkspace, check_refs: &[String]) -> Er
         ));
     }
     let mut pdfs: Vec<Vec<u8>> = Vec::with_capacity(check_refs.len());
-    for check_ref in check_refs {
-        pdfs.push(render_check_pdf(ws, check_ref)?);
+    for doc in build_voucher_check_docs(ws, check_refs)? {
+        pdfs.push(render_voucher_check_pdf(&doc)
+            .map_err(|e| ErpError::Storage(format!("voucher check PDF render error: {e}")))?);
     }
     let slices: Vec<&[u8]> = pdfs.iter().map(Vec::as_slice).collect();
     merge_pdf_bytes(&slices)
         .map_err(|e| ErpError::Storage(format!("batch voucher check PDF merge error: {e}")))
+}
+
+pub fn build_voucher_check_docs(
+    ws: &BooksWorkspace,
+    check_ids: &[String],
+) -> ErpResult<Vec<VoucherCheckDoc>> {
+    if check_ids.is_empty() {
+        return Err(ErpError::Validation("Choose at least one check.".into()));
+    }
+    let batch = checks_batch(ws, ChecksBatchRequest {
+        check_ids: check_ids.to_vec(),
+        bank_account_code: None,
+        include_pdf: false,
+    })?;
+    Ok(batch.checks.into_iter().map(|item| item.voucher_doc).collect())
 }
 
 /// Looks up multiple checks in deterministic order and optionally renders one merged batch PDF.
@@ -1046,11 +1141,7 @@ pub fn checks_batch(
             if target.is_empty() {
                 continue;
             }
-            let rec = all_checks
-                .iter()
-                .find(|c| c.check_id == target)
-                .or_else(|| all_checks.iter().find(|c| c.check_number == target))
-                .ok_or_else(|| ErpError::NotFound(format!("check '{target}' not found")))?;
+            let rec = resolve_check(&all_checks, target)?;
             if seen.insert(rec.check_id.clone()) {
                 out.push(rec.clone());
             }
@@ -1065,7 +1156,7 @@ pub fn checks_batch(
         all_checks
             .into_iter()
             .filter(|c| {
-                c.status != CheckStatus::Voided
+                (if req.include_pdf { c.queued_for_print() } else { c.status != CheckStatus::Voided })
                     && bank_filter.is_none_or(|b| c.bank_account_code.as_str() == b)
             })
             .collect()
@@ -1289,11 +1380,12 @@ pub fn void_check(ws: &BooksWorkspace, req: VoidCheckRequest) -> ErpResult<Check
     .with_occurred_at(date_to_utc(req.void_date));
     ev.causation_id = void_je_event_id;
 
+    let check_version = if rec.printed_at.is_some() { 2 } else { 1 };
     if ap_events_out.is_empty() {
-        ws.store().append_expected("books_check", &rec.check_id, 1, &[ev])?;
+        ws.store().append_expected("books_check", &rec.check_id, check_version, &[ev])?;
     } else {
         let mut expected_streams: Vec<(&str, &str, u64)> = Vec::with_capacity(1 + ap_stream_meta.len());
-        expected_streams.push(("books_check", &rec.check_id, 1));
+        expected_streams.push(("books_check", &rec.check_id, check_version));
         for (bill_id, ver) in &ap_stream_meta {
             expected_streams.push(("ap", bill_id.as_str(), *ver));
         }
@@ -1348,6 +1440,8 @@ pub fn list_checks(ws: &BooksWorkspace) -> ErpResult<Vec<CheckRecord>> {
                         total_amount: p.total_amount,
                         amount_in_words: format_check_amount_words(p.total_amount).ok(),
                         status,
+                        issue_method: p.issue_method,
+                        printed_at: None,
                         journal_entry_id: p.journal_entry_id,
                         applied_bill_ids: p.applied_bill_ids,
                         payee_address_lines: p.payee_address_lines,
@@ -1360,6 +1454,11 @@ pub fn list_checks(ws: &BooksWorkspace) -> ErpResult<Vec<CheckRecord>> {
                         void_journal_entry_id: None,
                     },
                 );
+            }
+            "books.check_printed" => {
+                if let Some(rec) = checks.get_mut(&ev.aggregate_id) {
+                    rec.printed_at = Some(ev.occurred_at);
+                }
             }
             "books.check_voided" => {
                 let p: CheckVoidedPayload = serde_json::from_value(ev.payload)?;
@@ -1390,606 +1489,4 @@ pub fn list_checks(ws: &BooksWorkspace) -> ErpResult<Vec<CheckRecord>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::str::FromStr;
-
-    use bomcad_erp_core::Currency;
-    use tempfile::TempDir;
-
-    use crate::accounts::{
-        OpeningBalanceLine, OpeningBalanceRequest, list_accounts, record_opening_balances,
-    };
-    use crate::banking::{
-        ImportStatementRequest, MatchLineRequest, ReconcileStatusRequest, StatementFormat,
-        import_statement, list_statement_lines, match_statement_line, reconciliation_status,
-    };
-    use crate::vault::CreateCompanyRequest;
-
-    fn dec(s: &str) -> Decimal {
-        Decimal::from_str(s).unwrap()
-    }
-
-    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(y, m, day).unwrap()
-    }
-
-    fn owner() -> ActionSignOff {
-        ActionSignOff::owner_confirmed("derek")
-    }
-
-    fn make_vault(tmp: &TempDir) -> BooksWorkspace {
-        let ws = BooksWorkspace::create_blank(
-            tmp.path().join("checks-vault"),
-            CreateCompanyRequest {
-                company_code: "CHK01".into(),
-                legal_name: "Prairie Lawn & Farm LLC".into(),
-                currency: Currency::USD,
-                fiscal_year_start_month: 1,
-                linked_cad_project: None,
-                tax_id: None,
-                street: None,
-                city: Some("Omaha".into()),
-                state: Some("NE".into()),
-                postal_code: Some("68102".into()),
-                country_iso2: "US".into(),
-            },
-        )
-        .unwrap();
-        record_opening_balances(
-            &ws,
-            OpeningBalanceRequest {
-                entry_id: "OPEN-CHK".into(),
-                date: d(2026, 6, 1),
-                memo: "Opening cash".into(),
-                lines: vec![
-                    OpeningBalanceLine { account: "1100".into(), amount: dec("5000.00"), side: Some("debit".into()) },
-                    OpeningBalanceLine { account: "3000".into(), amount: dec("5000.00"), side: Some("credit".into()) },
-                ],
-                sign_off: owner(),
-            },
-        )
-        .unwrap();
-        ws
-    }
-
-    #[test]
-    fn write_auto_sequenced_split_checks_clear_via_qbo_checknum_and_void_reverses_cleanly() {
-        let tmp = TempDir::new().unwrap();
-        let ws = make_vault(&tmp);
-
-        // 1. Write Check #1001 (auto-sequenced!) with multi-line split + dimensions
-        let chk1 = write_check(
-            &ws,
-            WriteCheckRequest {
-                check_id: None,
-                check_number: None,
-                bank_account_code: "1100".into(),
-                date: d(2026, 6, 10),
-                payee_vendor_id: Some("V-COOP".into()),
-                payee_name: "Midwest Ag Coop".into(),
-                memo: "Supplies & shop rent".into(),
-                lines: vec![
-                    CheckSplitLine {
-                        account_code: "6320".into(),
-                        amount: dec("320.00"),
-                        memo: "Mulch & trimmer line".into(),
-                        dimensions: Some(
-                            DimensionTags::new()
-                                .with_job_id("JOB-OMAHA-1")
-                                .with_crew_id("CREW-A"),
-                        ),
-                    },
-                    CheckSplitLine {
-                        account_code: "6300".into(),
-                        amount: dec("180.00"),
-                        memo: "Storage bay fee".into(),
-                        dimensions: None,
-                    },
-                ],
-                sign_off: owner(),
-            },
-        )
-        .unwrap();
-        assert_eq!(chk1.check_number, "1001");
-        assert_eq!(chk1.total_amount, dec("500.00"));
-        assert_eq!(chk1.status, CheckStatus::Issued);
-
-        // 2. Write Check #1002 (auto-sequenced next = "1002") that will later be VOIDED!
-        assert_eq!(next_check_number(&ws, "1100").unwrap(), "1002");
-        let chk2 = write_check(
-            &ws,
-            WriteCheckRequest {
-                check_id: None,
-                check_number: None,
-                bank_account_code: "1100".into(),
-                date: d(2026, 6, 12),
-                payee_vendor_id: Some("V-WRONG".into()),
-                payee_name: "Printer Jam Payee".into(),
-                memo: "Misprinted check".into(),
-                lines: vec![CheckSplitLine {
-                    account_code: "6320".into(),
-                    amount: dec("250.00"),
-                    memo: "Misprinted".into(),
-                    dimensions: None,
-                }],
-                sign_off: owner(),
-            },
-        )
-        .unwrap();
-        assert_eq!(chk2.check_number, "1002");
-        assert_eq!(chk2.status, CheckStatus::Issued);
-
-        // Checking balance after both checks: 5000 - 500 - 250 = 4250.
-        let bal_mid = list_accounts(&ws, d(2026, 6, 30))
-            .unwrap()
-            .into_iter()
-            .find(|a| a.code.as_str() == "1100")
-            .unwrap()
-            .balance;
-        assert_eq!(bal_mid, dec("4250.00"));
-
-        // 3. Void Check #1002 -> posts balanced append-only reversal, restores checking to $4,500!
-        let voided = void_check(
-            &ws,
-            VoidCheckRequest {
-                check_id: chk2.check_id.clone(),
-                void_date: d(2026, 6, 12),
-                reason: "Printer jammed on check stock".into(),
-                sign_off: owner(),
-            },
-        )
-        .unwrap();
-        assert_eq!(voided.status, CheckStatus::Voided);
-        assert!(voided.void_journal_entry_id.is_some());
-
-        let accts = list_accounts(&ws, d(2026, 6, 30)).unwrap();
-        assert_eq!(accts.iter().find(|a| a.code.as_str() == "1100").unwrap().balance, dec("4500.00"));
-        assert_eq!(accts.iter().find(|a| a.code.as_str() == "6320").unwrap().balance, dec("320.00"));
-        assert_eq!(accts.iter().find(|a| a.code.as_str() == "6300").unwrap().balance, dec("180.00"));
-
-        // 4. Import QBO bank statement where Check #1001 cleared (with <CHECKNUM>1001 & <LEDGERBAL>4500.00).
-        let qbo = "<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><BANKTRANLIST>\
-            <DTSTART>20260601<DTEND>20260630\
-            <STMTTRN><TRNTYPE>CHECK<DTPOSTED>20260615<TRNAMT>-500.00<FITID>BANK-CHK-1001<CHECKNUM>1001<NAME>CHECK 1001</STMTTRN>\
-            </BANKTRANLIST><LEDGERBAL><BALAMT>4500.00<DTASOF>20260630</LEDGERBAL>\
-            </STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>";
-        import_statement(
-            &ws,
-            ImportStatementRequest {
-                account_code: "1100".into(),
-                format: StatementFormat::Ofx,
-                source_label: "june.qbo".into(),
-                sign_convention: None,
-                statement_id: Some("CHK-2026-06".into()),
-                period_start: None,
-                period_end: None,
-                opening_balance: None,
-                closing_balance: None,
-                raw_content: Some(qbo.into()),
-                lines: vec![],
-                sign_off: owner(),
-            },
-        )
-        .unwrap();
-
-        let lines = list_statement_lines(&ws, "1100").unwrap();
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].check_number.as_deref(), Some("1001"));
-        assert!(
-            lines[0]
-                .suggested_matches
-                .iter()
-                .any(|m| m.journal_entry_id == chk1.journal_entry_id && m.confidence == "exact"),
-            "QBO <CHECKNUM>1001 should suggest exact match to Check #1001"
-        );
-
-        match_statement_line(
-            &ws,
-            MatchLineRequest {
-                line_id: lines[0].line_id.clone(),
-                journal_entry_id: chk1.journal_entry_id.clone(),
-                sign_off: owner(),
-            },
-        )
-        .unwrap();
-
-        // 5. Check Register now shows #1001 Cleared and #1002 Voided!
-        let reg = list_checks(&ws).unwrap();
-        assert_eq!(reg.len(), 2);
-        assert_eq!(reg[0].check_number, "1001");
-        assert_eq!(reg[0].status, CheckStatus::Cleared);
-        assert_eq!(reg[0].cleared_statement_line_id.as_deref(), Some(lines[0].line_id.as_str()));
-        assert_eq!(reg[1].check_number, "1002");
-        assert_eq!(reg[1].status, CheckStatus::Voided);
-
-        // Guard: cleared check cannot be voided while matched!
-        assert!(
-            void_check(
-                &ws,
-                VoidCheckRequest {
-                    check_id: chk1.check_id.clone(),
-                    void_date: d(2026, 6, 20),
-                    reason: "Attempt void cleared".into(),
-                    sign_off: owner(),
-                },
-            )
-            .is_err()
-        );
-
-        // Reconciliation MUST reconcile cleanly to 0.00 (voided check #1002 + its reversal net to 0)!
-        let rec = reconciliation_status(
-            &ws,
-            ReconcileStatusRequest {
-                account_code: "1100".into(),
-                cutoff_date: d(2026, 6, 30),
-                statement_opening: None,
-                statement_closing: None,
-            },
-        )
-        .unwrap();
-        assert!(rec.is_reconciled, "reconciliation with cleared + voided check should be 0.00: {:?}", rec);
-        assert_eq!(rec.reconciliation_difference, dec("0.00"));
-    }
-
-    #[test]
-    fn write_check_v2_settles_multiple_ap_bills_renders_pdf_and_traces_cash_basis_pnl() {
-        let dir = tempfile::tempdir().unwrap();
-        let ws = BooksWorkspace::create_blank(
-            dir.path().join("ap-check-v2"),
-            CreateCompanyRequest {
-                legal_name: "Prairie Ag Supply".into(),
-                company_code: "PRAIRIE".into(),
-                currency: Currency::USD,
-                fiscal_year_start_month: 1,
-                linked_cad_project: None,
-                tax_id: None,
-                street: Some("100 Main St".into()),
-                city: Some("York".into()),
-                state: Some("NE".into()),
-                postal_code: Some("68467".into()),
-                country_iso2: "US".into(),
-            },
-        )
-        .unwrap();
-        record_opening_balances(
-            &ws,
-            OpeningBalanceRequest {
-                entry_id: "OPEN-1".into(),
-                date: d(2026, 1, 1),
-                memo: "Opening".into(),
-                lines: vec![
-                    OpeningBalanceLine {
-                        account: "1100".into(),
-                        amount: dec("50000.00"),
-                        side: Some("debit".into()),
-                    },
-                    OpeningBalanceLine {
-                        account: "3000".into(),
-                        amount: dec("50000.00"),
-                        side: Some("credit".into()),
-                    },
-                ],
-                sign_off: owner(),
-            },
-        )
-        .unwrap();
-
-        // Record two open AP vendor bills to the same co-op vendor.
-        crate::purchasing::record_vendor_bill(
-            &ws,
-            crate::purchasing::RecordBillRequest {
-                bill_id: "COOP-101".into(),
-                date: d(2026, 4, 5),
-                due_date: Some(d(2026, 5, 5)),
-                vendor_id: "V-COOP".into(),
-                vendor_name: "Central Valley Co-op".into(),
-                printed_reference: String::new(),
-                amount: dec("1200.00"),
-                offset_account: Some("6400".into()),
-                description: "Off-road diesel fuel".into(),
-                receipt_id: None,
-                attachment_id: None,
-                sign_off: owner(),
-            },
-        )
-        .unwrap();
-        crate::purchasing::record_vendor_bill(
-            &ws,
-            crate::purchasing::RecordBillRequest {
-                bill_id: "COOP-102".into(),
-                date: d(2026, 4, 10),
-                due_date: Some(d(2026, 5, 10)),
-                vendor_id: "V-COOP".into(),
-                vendor_name: "Central Valley Co-op".into(),
-                printed_reference: String::new(),
-                amount: dec("800.00"),
-                offset_account: Some("6320".into()),
-                description: "Shop & planter parts".into(),
-                receipt_id: None,
-                attachment_id: None,
-                sign_off: owner(),
-            },
-        )
-        .unwrap();
-
-        let payment = WriteCheckV2Request {
-            check_id: Some("CHK-COOP-BOTH".into()),
-            check_number: None,
-            bank_account_code: "1100".into(),
-            date: d(2026, 5, 1),
-            payee_vendor_id: Some("V-COOP".into()),
-            payee_name: "Central Valley Co-op".into(),
-            payee_address_lines: vec!["York, NE 68467".into()],
-            bank_name: Some("Cornerstone Bank".into()),
-            micr: None,
-            memo: "April co-op bills".into(),
-            lines: vec![],
-            apply_to_bills: vec![
-                CheckBillApplication {
-                    bill_id: "COOP-101".into(),
-                    vendor_id: Some("V-COOP".into()),
-                    amount: Some(dec("1200.00")),
-                },
-                CheckBillApplication {
-                    bill_id: "COOP-102".into(),
-                    vendor_id: Some("V-COOP".into()),
-                    amount: Some(dec("800.00")),
-                },
-            ],
-            apply_to_bill_ids: vec![],
-            sign_off: owner(),
-        };
-        let wrong_vendor = WriteCheckV2Request {
-            payee_vendor_id: Some("V-FUEL".into()),
-            ..payment.clone()
-        };
-        let error = write_check_v2(&ws, wrong_vendor).unwrap_err();
-        assert!(error.to_string().contains("separate check"));
-        let chk = write_check_v2(&ws, payment).unwrap();
-        assert_eq!(chk.total_amount, dec("2000.00"));
-        assert_eq!(
-            chk.applied_bill_ids,
-            vec!["V-COOP::COOP-101", "V-COOP::COOP-102"]
-        );
-        let doc = build_voucher_check_doc(&ws, &chk.check_id).unwrap();
-        assert_eq!(doc.stub_lines[0].reference, "COOP-101");
-        assert_eq!(doc.stub_lines[1].reference, "COOP-102");
-
-        // Both AP bills MUST now be paid (open_amount == 0) and GL AP == 0!
-        let bills = crate::purchasing::list_vendor_bills(&ws, d(2026, 12, 31)).unwrap();
-        assert_eq!(bills.total_open_bills, Decimal::ZERO);
-        assert!(bills.reconciles_to_gl);
-
-        // Voucher check PDF renders valid %PDF- bytes!
-        let pdf_bytes = render_check_pdf(&ws, &chk.check_id).unwrap();
-        assert!(pdf_bytes.starts_with(b"%PDF-"));
-
-        // Cash-Basis P&L MUST trace BOTH bills ($1,200 fuel + $800 parts = $2,000 total expenses -> net_income = -2000)!
-        let cash_pl = crate::reports::compute_cash_basis_income_statement(
-            &ws,
-            d(2026, 1, 1),
-            d(2026, 12, 31),
-        )
-        .unwrap();
-        assert_eq!(
-            cash_pl.account_balances.get(&AccountCode::from("6400")).copied(),
-            Some(dec("1200.00"))
-        );
-        assert_eq!(
-            cash_pl.account_balances.get(&AccountCode::from("6320")).copied(),
-            Some(dec("800.00"))
-        );
-        assert_eq!(cash_pl.net_income, dec("-2000.00"));
-
-        // Also test pay_vendor_bill_v2 with payment_method: "check" emits linked check register entry!
-        crate::purchasing::record_vendor_bill(
-            &ws,
-            crate::purchasing::RecordBillRequest {
-                bill_id: "COOP-103".into(),
-                date: d(2026, 5, 2),
-                due_date: Some(d(2026, 6, 1)),
-                vendor_id: "V-COOP".into(),
-                vendor_name: "Central Valley Co-op".into(),
-                printed_reference: String::new(),
-                amount: dec("350.00"),
-                offset_account: Some("6320".into()),
-                description: "Hydraulic hoses".into(),
-                receipt_id: None,
-                attachment_id: None,
-                sign_off: owner(),
-            },
-        )
-        .unwrap();
-        crate::purchasing::pay_vendor_bill_v2(
-            &ws,
-            crate::purchasing::PayBillV2Request {
-                payment_id: "AP-CHK-103".into(),
-                bill_id: "COOP-103".into(),
-                vendor_id: Some("V-COOP".into()),
-                date: d(2026, 5, 10),
-                amount: dec("350.00"),
-                pay_from_account: "1100".into(),
-                reference: "CHK 1002".into(),
-                payment_method: Some("check".into()),
-                issue_check: true,
-                check_number: None,
-                sign_off: owner(),
-            },
-        )
-        .unwrap();
-        let all_checks = list_checks(&ws).unwrap();
-        assert_eq!(all_checks.len(), 2);
-        assert_eq!(all_checks[1].check_number, "1002");
-        assert_eq!(all_checks[1].total_amount, dec("350.00"));
-    }
-
-    #[test]
-    fn check_amount_in_words_has_zero_duplicate_dollars_and_supports_batch_print() {
-        let words = format_check_amount_words(dec("1250.50")).unwrap();
-        assert_eq!(words, "One Thousand Two Hundred Fifty and 50/100 Dollars");
-        assert_eq!(
-            words.to_ascii_lowercase().matches("dollars").count(),
-            1,
-            "must never repeat Dollars twice: {words}"
-        );
-
-        let no_suffix = check_words_without_dollars_suffix(dec("1250.50")).unwrap();
-        assert_eq!(no_suffix, "One Thousand Two Hundred Fifty and 50/100");
-        assert!(!no_suffix.to_ascii_lowercase().contains("dollars"));
-
-        let deduped = normalize_check_amount_words(
-            "One Thousand Two Hundred Fifty and 50/100 Dollars **** DOLLARS",
-        );
-        assert_eq!(deduped, "One Thousand Two Hundred Fifty and 50/100 Dollars");
-        assert_eq!(deduped.to_ascii_lowercase().matches("dollars").count(), 1);
-
-        let tmp = TempDir::new().unwrap();
-        let ws = make_vault(&tmp);
-        let c1 = write_check(
-            &ws,
-            WriteCheckRequest {
-                check_id: None,
-                check_number: None,
-                bank_account_code: "1100".into(),
-                date: d(2026, 6, 15),
-                payee_vendor_id: None,
-                payee_name: "Prairie Vet Clinic".into(),
-                memo: "Spring herd work".into(),
-                lines: vec![CheckSplitLine {
-                    account_code: "6320".into(),
-                    amount: dec("1250.50"),
-                    memo: "Vaccinations".into(),
-                    dimensions: None,
-                }],
-                sign_off: owner(),
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            c1.amount_in_words.as_deref(),
-            Some("One Thousand Two Hundred Fifty and 50/100 Dollars")
-        );
-
-        let c2 = write_check(
-            &ws,
-            WriteCheckRequest {
-                check_id: None,
-                check_number: None,
-                bank_account_code: "1100".into(),
-                date: d(2026, 6, 16),
-                payee_vendor_id: None,
-                payee_name: "Central Valley Co-op".into(),
-                memo: "Supplies".into(),
-                lines: vec![CheckSplitLine {
-                    account_code: "6300".into(),
-                    amount: dec("400.00"),
-                    memo: "Storage".into(),
-                    dimensions: None,
-                }],
-                sign_off: owner(),
-            },
-        )
-        .unwrap();
-
-        let batch = checks_batch(
-            &ws,
-            ChecksBatchRequest {
-                check_ids: vec![c1.check_id.clone(), c2.check_number.clone()],
-                bank_account_code: None,
-                include_pdf: true,
-            },
-        )
-        .unwrap();
-        assert_eq!(batch.count, 2);
-        assert_eq!(batch.total_amount, dec("1650.50"));
-        assert_eq!(batch.filename, "checks-1001-to-1002.pdf");
-        assert_eq!(
-            batch.checks[0].amount_in_words,
-            "One Thousand Two Hundred Fifty and 50/100 Dollars"
-        );
-        let pdf_bytes = base64::engine::general_purpose::STANDARD
-            .decode(batch.pdf_base64.as_deref().expect("batch pdf"))
-            .unwrap();
-        assert!(pdf_bytes.starts_with(b"%PDF-1.7"));
-    }
-
-    #[test]
-    fn void_ap_check_reopens_applied_bills_and_hydrates_vendor_address_on_direct_checks() {
-        let tmp = TempDir::new().unwrap();
-        let ws = make_vault(&tmp);
-        crate::assets_loans::upsert_vendor_tax_profile(
-            &ws,
-            crate::assets_loans::UpsertVendorTaxProfileRequest {
-                vendor_id: "V-COOP".into(), legal_name: "Heartland Farmers Co-op".into(),
-                tin_or_ein: "42-1234567".into(),
-                entity_type: crate::assets_loans::VendorEntityType::Partnership,
-                track_1099: false, form_1099_type: crate::assets_loans::Form1099Type::Nec,
-                is_attorney_or_medical: false, address: Some("800 Co-op Way, Boone, IA 50036".into()),
-                w9_on_file: true, sign_off: owner(),
-            },
-        )
-        .unwrap();
-
-        let direct = write_check(
-            &ws,
-            WriteCheckRequest {
-                check_id: None, check_number: None, bank_account_code: "1100".into(),
-                date: d(2026, 6, 5), payee_vendor_id: Some("V-COOP".into()),
-                payee_name: "Heartland Farmers Co-op".into(), memo: "Shop supplies".into(),
-                lines: vec![CheckSplitLine { account_code: "6320".into(), amount: dec("150.00"), memo: "Filter kit".into(), dimensions: None }],
-                sign_off: owner(),
-            },
-        )
-        .unwrap();
-        let vdoc = build_voucher_check_doc(&ws, &direct.check_id).unwrap();
-        assert_eq!(vdoc.payee_address_lines, vec!["800 Co-op Way", "Boone, IA 50036"]);
-        assert_eq!(vdoc.stub_lines[0].reference, "CHK-1001");
-
-        crate::purchasing::record_vendor_bill(
-            &ws,
-            crate::purchasing::RecordBillRequest {
-                bill_id: "COOP-501".into(), date: d(2026, 6, 10), due_date: Some(d(2026, 7, 10)),
-                vendor_id: "V-COOP".into(), vendor_name: "Heartland Farmers Co-op".into(),
-                printed_reference: "INV-501".into(), amount: dec("900.00"),
-                offset_account: Some("6320".into()), description: "Seed treatment".into(),
-                receipt_id: None, attachment_id: None, sign_off: owner(),
-            },
-        )
-        .unwrap();
-        let ap_chk = write_check_v2(
-            &ws,
-            WriteCheckV2Request {
-                check_id: None, check_number: None, bank_account_code: "1100".into(),
-                date: d(2026, 6, 12), payee_vendor_id: Some("V-COOP".into()),
-                payee_name: "Heartland Farmers Co-op".into(), memo: "Pay INV-501".into(),
-                lines: vec![], apply_to_bills: vec![], apply_to_bill_ids: vec!["COOP-501".into()],
-                payee_address_lines: vec![], bank_name: None, micr: None, sign_off: owner(),
-            },
-        )
-        .unwrap();
-        let voucher = build_voucher_check_doc(&ws, &ap_chk.check_id).unwrap();
-        assert_eq!(voucher.stub_lines[0].reference, "INV-501");
-        assert_eq!(list_vendor_bills(&ws, d(2026, 6, 30)).unwrap().total_open_bills, Decimal::ZERO);
-
-        let voided = void_check(
-            &ws,
-            VoidCheckRequest {
-                check_id: ap_chk.check_id.clone(), void_date: d(2026, 6, 14),
-                reason: "Lost in mail".into(), sign_off: owner(),
-            },
-        )
-        .unwrap();
-        assert_eq!(voided.status, CheckStatus::Voided);
-
-        let after_void = list_vendor_bills(&ws, d(2026, 6, 30)).unwrap();
-        assert_eq!(after_void.total_open_bills, dec("900.00"));
-        assert!(after_void.reconciles_to_gl);
-        let ap_stream = ws.store().query(&EventFilter {
-            company: Some(ws.company().clone()), aggregate_type: Some("ap".to_string()),
-            aggregate_id: Some("V-COOP::COOP-501".to_string()),
-            event_type: Some("ap.payment_reversed".to_string()), ..Default::default()
-        }).unwrap();
-        assert_eq!(ap_stream.len(), 1);
-    }
-}
+mod tests;

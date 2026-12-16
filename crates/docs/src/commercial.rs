@@ -7,7 +7,8 @@ use std::sync::Arc;
 use bomcad_books::finance_service::open_books_workspace;
 use bomcad_books::{
     BooksWorkspace, PaperReconcileHistoryRequest, PaperReconcileStatusRequest,
-    bank_statement_document, build_voucher_check_doc, company_branding_from_workspace,
+    bank_statement_document, build_voucher_check_doc, build_voucher_check_docs,
+    company_branding_from_workspace,
     de_opt_decimal_flex, list_accounts, paper_reconcile_history, render_estimate_pdf,
 };
 use bomcad_docs_pdf::{
@@ -104,23 +105,10 @@ pub fn render_checks_batch(
     req: BatchVoucherCheckPdfRequest,
 ) -> DocsResult<PdfArtifact> {
     let company = resolve_and_enforce_read(db, caller, req.company.as_deref())?;
-    let ids: Vec<&str> = req
-        .check_ids
-        .iter()
-        .map(|id| id.trim())
-        .filter(|id| !id.is_empty())
-        .collect();
-    if ids.is_empty() {
-        return Err(DocsError::Validation(
-            "provide at least one check_id to print".into(),
-        ));
-    }
-
     let ws = open_books_workspace(db, tenant_dir, &company)?;
     let fallback_branding = company_branding_from_master(db, &company)?;
-    let mut docs: Vec<VoucherCheckDoc> = Vec::with_capacity(ids.len());
-    for cid in ids {
-        let mut doc = build_voucher_check_doc(&ws, cid)?;
+    let mut docs = build_voucher_check_docs(&ws, &req.check_ids)?;
+    for doc in &mut docs {
         if doc.branding.legal_name.trim().is_empty() {
             doc.branding = fallback_branding.clone();
         }
@@ -130,7 +118,6 @@ pub fn render_checks_batch(
         if let Some(draw_guides) = req.draw_form_guides {
             doc.draw_form_guides = draw_guides;
         }
-        docs.push(doc);
     }
 
     let mut opts = VoucherCheckRenderOptions {
@@ -195,6 +182,7 @@ pub fn render_check_alignment_test(
         }],
         micr: None,
         draw_form_guides: !req.preprinted_stock.unwrap_or(false),
+        is_copy: false,
         is_void: true,
     };
     let opts = VoucherCheckRenderOptions {

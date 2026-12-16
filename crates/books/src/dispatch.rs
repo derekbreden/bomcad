@@ -49,7 +49,7 @@ use crate::builds_sales::{
 };
 use crate::checks::{
     WriteCheckV2Request, build_voucher_check_doc, list_checks, next_check_number, render_check_pdf,
-    void_check, write_check_v2,
+    confirm_check_print, void_check, write_check_v2,
 };
 use crate::crm_service::{
     DEFAULT_CREW_HOURLY_RATE, DEFAULT_SERVICE_MILEAGE_RATE,
@@ -359,6 +359,7 @@ pub fn dispatch_json_with_workspace(
         }
         "books.reconcile.paper_reopen" => post_ws(ws, &params, paper_reconcile_reopen),
         "books.checks.write" => post_ws::<WriteCheckV2Request, _>(ws, &params, write_check_v2),
+        "books.checks.confirm_print" => post_ws(ws, &params, confirm_check_print),
         "books.checks.void" => post_ws(ws, &params, void_check),
         "books.checks.list" => to_val(list_checks(ws)?),
         "books.checks.next_number" => {

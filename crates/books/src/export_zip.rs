@@ -5755,6 +5755,7 @@ mod tests {
         write_check(
             &ws,
             WriteCheckV2Request {
+                issue_method: None,
                 check_id: Some("CHK-ZVET".into()),
                 check_number: Some("5001".into()),
                 bank_account_code: "1100".into(),
@@ -5829,6 +5830,7 @@ mod tests {
         write_check(
             &ws,
             WriteCheckV2Request {
+                issue_method: None,
                 check_id: Some("CHK-ZCH".into()),
                 check_number: Some("5002".into()),
                 bank_account_code: "1100".into(),

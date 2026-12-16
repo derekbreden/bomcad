@@ -380,6 +380,7 @@ fn voucher_check_words_and_three_part_laser_layout() {
             check_number: None,
         }),
         draw_form_guides: true,
+        is_copy: false,
         is_void: false,
     };
 
