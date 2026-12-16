@@ -203,7 +203,8 @@ export function StudyReview({ study, enabled = true, previousTicket, quoteId, on
       {!study.evidence?.reason && !onTicket && <label>Reason for review
         <input className="input" value={reason} onChange={ev => setReason(ev.target.value)} /></label>}
       <button type="button" className="btn" onClick={send} disabled={busy || query.isPending || query.isError || !(study.evidence?.reason || reason.trim())}>
-        {busy ? "Sending…" : study.evidence?.revisionOf ? "Send revised proposal" : "Send for verification"}</button>
+        {inBrowserSample ? (busy ? "Creating ticket…" : "Create sample review ticket")
+          : busy ? "Sending…" : study.evidence?.revisionOf ? "Send revised proposal" : "Send for verification"}</button>
       {!study.evidence?.reason && onTicket && <small>Add a reason to send this change to Tickets.</small>}
     </>}
     {(error || query.isError) && <div role="alert">{error || formatApiError(query.error).message}</div>}
