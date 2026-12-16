@@ -16,6 +16,8 @@ use crate::types::{
     StandardCostRevaluationCommand, StockBucket, StockEventPayload, StockKey, ValuationMethod,
 };
 
+pub mod opening;
+
 /// Atomic MATDOC + ACDOCA posting and reversal service.
 pub struct LedgerService;
 
@@ -329,8 +331,16 @@ impl LedgerService {
             journal_event_id_override,
             stock_aggregate_id,
             stock_expected_version,
-            &[],
+            JournalNumbers::Next(&[]),
         )
+    }
+
+    fn stock_version(store: &dyn EventStore, part: &str) -> ErpResult<u64> {
+        Ok(store.query(&EventFilter {
+            aggregate_type: Some("stock".to_string()),
+            aggregate_id: Some(part.to_owned()),
+            ..Default::default()
+        })?.len() as u64)
     }
 
     fn movement_snapshot(
@@ -339,13 +349,7 @@ impl LedgerService {
     ) -> ErpResult<(StockLedger, String, u64)> {
         // Read the stream version before projection so an intervening write invalidates the count.
         let stock_aggregate_id = movement.part_id.as_str().to_string();
-        let stock_expected_version = store
-            .query(&EventFilter {
-                aggregate_type: Some("stock".to_string()),
-                aggregate_id: Some(stock_aggregate_id.clone()),
-                ..Default::default()
-            })?
-            .len() as u64;
+        let stock_expected_version = Self::stock_version(store, &stock_aggregate_id)?;
         let ledger = StockLedger::project(store, &movement.company)?;
         Ok((ledger, stock_aggregate_id, stock_expected_version))
     }
@@ -392,9 +396,9 @@ impl LedgerService {
             None,
             part,
             version,
-            &[],
+            JournalNumbers::Next(&[]),
         )?;
-        match Self::commit_movement(store, prepared, true) {
+        match Self::commit_movement(store, prepared) {
             Ok(result) => Ok(Some(result)),
             Err(ErpError::ConcurrencyConflict { aggregate, .. })
                 if aggregate.starts_with("stock:") =>
@@ -416,7 +420,7 @@ impl LedgerService {
         journal_event_id_override: Option<EventId>,
         stock_aggregate_id: String,
         stock_expected_version: u64,
-        reserved_je_ids: &[String],
+        journal_numbers: JournalNumbers<'_>,
     ) -> ErpResult<PreparedMovement> {
         if movement.movement_type == MovementType::Reversal {
             return Err(ErpError::Validation(
@@ -752,13 +756,12 @@ impl LedgerService {
 
         let journal_entry = match journal_lines {
             Some(lines) => {
-                let voucher_id = next_sequential_journal_id(
-                    store,
-                    &[ledger],
-                    reserved_je_ids,
-                    "JE",
-                    movement.posting_date,
-                )?;
+                let voucher_id = match journal_numbers {
+                    JournalNumbers::Next(reserved) => next_sequential_journal_id(
+                        store, &[ledger], reserved, "JE", movement.posting_date,
+                    )?,
+                    JournalNumbers::Batch(sequence) => sequence.issue()?,
+                };
                 Some(make_journal_entry(
                     voucher_id,
                     &movement.company,
@@ -867,13 +870,7 @@ impl LedgerService {
         }
 
         let stock_aggregate_id = part_id.as_str().to_string();
-        let stock_expected_version = store
-            .query(&EventFilter {
-                aggregate_type: Some("stock".to_string()),
-                aggregate_id: Some(stock_aggregate_id.clone()),
-                ..Default::default()
-            })?
-            .len() as u64;
+        let stock_expected_version = Self::stock_version(store, &stock_aggregate_id)?;
 
         let mut sender_ledger = StockLedger::project(store, &from_company)?;
         let mut recv_ledger = if is_intercompany {
@@ -899,7 +896,7 @@ impl LedgerService {
                 None,
                 stock_aggregate_id.clone(),
                 stock_expected_version,
-                &journal_ids,
+                JournalNumbers::Next(&journal_ids),
             )?;
             for ev in &prepared_ship.events {
                 sender_ledger.apply_envelope(ev)?;
@@ -996,7 +993,7 @@ impl LedgerService {
                     None,
                     stock_aggregate_id.clone(),
                     stock_expected_version,
-                    &journal_ids,
+                    JournalNumbers::Next(&journal_ids),
                 )?;
                 for ev in &prepared_recv.events {
                     sender_ledger.apply_envelope(ev)?;
@@ -1092,7 +1089,7 @@ impl LedgerService {
                     base_qty
                 )));
             }
-            let ledger = StockLedger::project(store, &movement.company)?;
+            let (ledger, part, version) = Self::movement_snapshot(store, &movement)?;
             ensure_valuation_method_compatible(
                 &ledger,
                 &movement.part_id,
@@ -1109,27 +1106,37 @@ impl LedgerService {
                 movement,
                 base_qty,
                 occurred_at,
+                (&part, version),
             );
         }
 
-        let prepared = Self::prepare_movement_with_ids(store, actor, policy, movement, None, None)?;
-        Self::commit_movement(store, prepared, false)
+        let mut retries = 2;
+        loop {
+            let prepared = Self::prepare_movement_with_ids(
+                store, actor, policy, movement.clone(), None, None,
+            )?;
+            match Self::commit_movement(store, prepared) {
+                Err(ErpError::ConcurrencyConflict { aggregate, .. })
+                    if retries > 0 && aggregate.starts_with("stock:")
+                        && movement.movement_type != MovementType::CycleCountAdjustment =>
+                {
+                    retries -= 1;
+                }
+                result => return result,
+            }
+        }
     }
 
     fn commit_movement(
         store: &dyn EventStore,
         mut prepared: PreparedMovement,
-        check_stock: bool,
     ) -> ErpResult<PostMovementResult> {
         let appended = append_with_unique_journal_ids(
             store,
             &mut prepared.events,
             prepared.journal_entry.as_mut(),
             "JE",
-            check_stock.then_some((
-                prepared.stock_aggregate_id.as_str(),
-                prepared.stock_expected_version,
-            )),
+            (&prepared.stock_aggregate_id, prepared.stock_expected_version),
         )?;
         let stock_events = appended
             .iter()
@@ -1247,6 +1254,7 @@ impl LedgerService {
         Authorizer::check(actor, Permission::PostJournal, &cmd.company, None)?;
         ensure_period_writable_for_stock(store, actor, &cmd.company, cmd.posting_date)?;
 
+        let version = Self::stock_version(store, cmd.part_id.as_str())?;
         let ledger = StockLedger::project(store, &cmd.company)?;
         let func_ccy = policy.functional_currency(&cmd.company);
         let dp = func_ccy.minor_units();
@@ -1502,7 +1510,7 @@ impl LedgerService {
             &mut batch,
             journal_entry.as_mut(),
             "JE",
-            None,
+            (cmd.part_id.as_str(), version),
         )?;
         let stock_events = appended
             .iter()
@@ -1555,6 +1563,7 @@ impl LedgerService {
         let orig_payload: StockEventPayload = serde_json::from_value(orig_ev.payload.clone())?;
 
         // Collect the primary event and any paired intercompany event to reverse atomically.
+        let version = Self::stock_version(store, orig_payload.part_id.as_str())?;
         let mut targets = vec![(orig_ev.clone(), orig_payload.clone())];
         if let Some(paired_id) = orig_payload.paired_event_id
             && let Some(paired_ev) = store.get(paired_id)?
@@ -1828,7 +1837,7 @@ impl LedgerService {
             &mut batch,
             primary_rev_je.as_mut(),
             "JE-REV",
-            None,
+            (orig_payload.part_id.as_str(), version),
         )?;
         let stock_events = appended
             .iter()
@@ -2873,6 +2882,7 @@ impl LedgerService {
         m: MovementRequest,
         base_qty: Qty,
         recv_occurred_at: DateTime<Utc>,
+        stock: (&str, u64),
     ) -> ErpResult<PostMovementResult> {
         let sender_co = m.partner_company.clone().ok_or_else(|| {
             ErpError::Validation("intercompany StoReceive requires partner_company".into())
@@ -2897,7 +2907,7 @@ impl LedgerService {
             &mut batch,
             Some(&mut recv_je),
             "JE",
-            None,
+            stock,
         )?;
         let stock_events = appended
             .iter()
@@ -6139,6 +6149,37 @@ fn max_voucher_seq_in_store(
     Ok(max_seq)
 }
 
+enum JournalNumbers<'a> {
+    Next(&'a [String]),
+    Batch(&'a mut JournalSequence),
+}
+
+struct JournalSequence {
+    year_prefix: String,
+    last: u64,
+}
+
+impl JournalSequence {
+    fn new(
+        store: &dyn EventStore,
+        ledgers: &[&StockLedger],
+        reserved: &[String],
+        prefix: &str,
+        date: NaiveDate,
+    ) -> ErpResult<Self> {
+        let year_prefix = format!("{prefix}-{}-", date.year());
+        let last = max_voucher_seq_in_store(store, ledgers, reserved, &year_prefix)?;
+        Ok(Self { year_prefix, last })
+    }
+
+    fn issue(&mut self) -> ErpResult<String> {
+        self.last = self.last.checked_add(1).ok_or_else(|| {
+            ErpError::Validation("The journal number range is full.".into())
+        })?;
+        Ok(format!("{}{:04}", self.year_prefix, self.last))
+    }
+}
+
 fn next_sequential_journal_id(
     store: &dyn EventStore,
     extra_ledgers: &[&StockLedger],
@@ -6146,9 +6187,7 @@ fn next_sequential_journal_id(
     prefix: &str,
     posting_date: NaiveDate,
 ) -> ErpResult<String> {
-    let year_prefix = format!("{prefix}-{}-", posting_date.year());
-    let next_seq = max_voucher_seq_in_store(store, extra_ledgers, extra_ids, &year_prefix)? + 1;
-    Ok(format!("{year_prefix}{next_seq:04}"))
+    JournalSequence::new(store, extra_ledgers, extra_ids, prefix, posting_date)?.issue()
 }
 
 fn append_with_unique_journal_ids(
@@ -6156,7 +6195,7 @@ fn append_with_unique_journal_ids(
     events: &mut [EventEnvelope],
     mut primary_je: Option<&mut JournalEntry>,
     prefix: &str,
-    stock: Option<(&str, u64)>,
+    stock: (&str, u64),
 ) -> ErpResult<Vec<EventEnvelope>> {
     let journal_indices: Vec<usize> = events
         .iter()
@@ -6166,9 +6205,7 @@ fn append_with_unique_journal_ids(
     const MAX_ATTEMPTS: usize = 128;
     for attempt in 0..MAX_ATTEMPTS {
         let mut expected = Vec::with_capacity(journal_indices.len() + 1);
-        if let Some((part, version)) = stock {
-            expected.push(("stock", part, version));
-        }
+        expected.push(("stock", stock.0, stock.1));
         for &idx in &journal_indices {
             expected.push(("journal", events[idx].aggregate_id.as_str(), 0));
         }
@@ -6622,7 +6659,7 @@ mod special_stock_tests {
                 .unwrap();
         LedgerService::post_movement(&store, &actor, &policy, receipt()).unwrap();
         let before = store.latest_seq().unwrap();
-        let result = LedgerService::commit_movement(&store, prepared, true);
+        let result = LedgerService::commit_movement(&store, prepared);
         assert!(matches!(
             result,
             Err(ErpError::ConcurrencyConflict { aggregate, .. }) if aggregate == "stock:M8"

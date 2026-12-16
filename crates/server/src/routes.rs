@@ -273,6 +273,7 @@ pub fn route_table() -> RouteTable {
         .route("/api/tenants/{tenant}/quality/capas/{id}/8d.pdf", get(docs::get_capa_8d_pdf), gate::tenant_read(), doc("docs", "get_capa_8d_pdf", "Render a hydrated 8D CAPA problem-solving report PDF"))
         // Stock Ledger & Discrete Bar-Stock Remnants
         .route("/api/tenants/{tenant}/ledger/stock", get(ledger::get_ledger_stock), gate::tenant_read(), doc("ledger", "get_ledger_stock", "Get live FIFO/standard stock ledger and bar-stock remnant positions"))
+        .route("/api/tenants/{tenant}/ledger/opening-stock", post(ledger::post_ledger_opening_stock), gate::tenant_human_any(bomcad_ledger::inventory_service::PERMS_POST_STOCK), doc("ledger", "post_opening_stock", "Create purchased items and post their opening stock and equity together"))
         .route("/api/tenants/{tenant}/ledger/movements", get(ledger::get_ledger_movements), gate::tenant_read(), doc("ledger", "list_ledger_movements", "List newest-first stock ledger movement history"))
         .route("/api/tenants/{tenant}/ledger/movements", post(ledger::post_ledger_movement), gate::tenant_human_any(bomcad_ledger::inventory_service::PERMS_POST_STOCK), doc("ledger", "post_ledger_movement", "Post a stock movement or reversal with GL journal posting"))
         .route("/api/tenants/{tenant}/ledger/reconcile", get(ledger::get_ledger_reconcile), gate::tenant_read(), doc("ledger", "reconcile_ledger", "Reconcile inventory subledger balances against GL accounts 1300-1390"))

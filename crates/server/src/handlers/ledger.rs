@@ -1,4 +1,5 @@
 use axum::http::StatusCode;
+use bomcad_ledger::MovementType;
 use bomcad_ledger::inventory_service::remnants::{
     RemnantsQuery, cut_remnant, list_remnants, receive_remnant,
 };
@@ -7,6 +8,9 @@ use bomcad_ledger::inventory_service::stock::{
     list_movements, post_movement, reconcile_ledger,
 };
 use bomcad_ledger::inventory_service::{LedgerCaller, LedgerServiceError};
+use bomcad_ledger::service::opening::{
+    OpeningStockRequest, OpeningStockResult, OpeningStockRow, post_opening_stock,
+};
 use serde_json::Value as JsonValue;
 
 use crate::caller::TenantContext;
@@ -14,8 +18,8 @@ use crate::envelope::{
     ApiCreated, ApiCreatedResult, ApiError, ApiOk, ApiResult, JsonBody, QueryParams,
 };
 use crate::schema::{
-    ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema, qp_bool, qp_str,
-    qp_usize,
+    ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, impl_object_schema, object_schema,
+    qp_bool, qp_str, qp_usize,
 };
 
 fn ledger_caller(ctx: &TenantContext) -> LedgerCaller<'_> {
@@ -117,6 +121,43 @@ impl ApiSchema for PostMovementBody {
             ])
         })
     }
+}
+
+impl_object_schema!(OpeningStockRow, "OpeningStockRow", {
+    "part_id": String,
+    "name": String,
+    "storage_location": String,
+    "qty": String,
+    "unit": String,
+    "unit_cost": String,
+    "sell_price": String => opt,
+});
+
+impl_object_schema!(OpeningStockRequest, "OpeningStockRequest", {
+    "company": String,
+    "plant": String,
+    "posting_date": String,
+    "rows": Vec<OpeningStockRow>,
+});
+
+impl_object_schema!(OpeningStockResult, "OpeningStockResult", {
+    "items": usize,
+    "total_value": String,
+    "currency": String,
+});
+
+pub async fn post_ledger_opening_stock(
+    ctx: TenantContext,
+    JsonBody(body): JsonBody<OpeningStockRequest>,
+) -> ApiCreatedResult<OpeningStockResult> {
+    let company = body.company.trim().to_owned();
+    let result = post_opening_stock(&ctx.db, ledger_caller(&ctx), body).map_err(map_ledger_err)?;
+    let movement = MovementType::OpeningStock;
+    ctx.publish_event(serde_json::json!({
+        "kind": movement.event_type(), "sap_code": movement.sap_code(),
+        "company": company, "actor": ctx.actor().id, "items": result.items,
+    }));
+    Ok(ApiCreated::new(result).with_tenant(ctx.tenant()))
 }
 
 pub async fn get_ledger_stock(

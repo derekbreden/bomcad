@@ -145,12 +145,22 @@ impl MasterEngine {
         let kind = parse_entity_slug(kind_slug).ok_or_else(|| {
             MasterError::NotFound(format!("unknown master entity kind '{kind_slug}'"))
         })?;
-        require_human_with_any_permission(
-            actor,
-            permissions_for_master_kind(kind, MasterWriteAction::Create),
-        )?;
-        validate_master_create_governance(db, actor, kind, &payload)?;
         dispatch_master_entity!(kind, create_typed, db, actor, payload)
+    }
+
+    /// Check a new master record before including it in a larger transaction.
+    pub fn prepare_create<T: MasterEntity>(
+        db: &TenantDb,
+        actor: &Actor,
+        payload: Value,
+    ) -> MasterResult<T> {
+        let perms = permissions_for_master_kind(T::KIND, MasterWriteAction::Create);
+        require_human_with_any_permission(actor, perms)?;
+        validate_master_create_governance(db, actor, T::KIND, &payload)?;
+        let entity: T = serde_json::from_value(payload)
+            .map_err(|e| MasterError::Validation(format!("invalid {} payload: {e}", T::KIND)))?;
+        authorize_any_for_company(actor, &CompanyCode::new(entity.company_code()), perms)?;
+        Ok(entity)
     }
 
     pub fn update_entity(
@@ -705,11 +715,7 @@ fn create_typed<T: MasterEntity>(
     actor: &Actor,
     payload: Value,
 ) -> MasterResult<Value> {
-    let entity: T = serde_json::from_value(payload)
-        .map_err(|e| MasterError::Validation(format!("invalid {} payload: {e}", T::KIND)))?;
-    let company = CompanyCode::new(entity.company_code());
-    let perms = permissions_for_master_kind(T::KIND, MasterWriteAction::Create);
-    authorize_any_for_company(actor, &company, perms)?;
+    let entity = MasterEngine::prepare_create::<T>(db, actor, payload)?;
 
     let stored: StoredEntity<T> = db.with_writer_tx(|tx| {
         MasterStore::init_schema(tx)?;

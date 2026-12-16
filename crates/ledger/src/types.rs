@@ -934,7 +934,7 @@ pub struct MovementRequest {
 
 impl MovementRequest {
     #[allow(clippy::too_many_arguments)]
-    fn base(
+    pub(crate) fn base(
         movement_type: MovementType,
         company: impl Into<CompanyCode>,
         plant: impl Into<PlantId>,
