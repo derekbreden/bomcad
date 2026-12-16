@@ -137,6 +137,11 @@ pub fn record_route_visit(
                 "The visit status changed. Open it again before saving crew details.".into(),
             ));
         }
+        if !norm_addons.is_empty() && let Some(line) = visit.sales_line() {
+            return Err(ErpError::Validation(format!(
+                "Record changes to the agreed price on order {}.", line.order_id
+            )));
+        }
         if !norm_addons.is_empty() && visit.billed_invoice_id.is_some() {
             return Err(ErpError::Validation(
                 "This visit has been invoiced. Remove the new charges before saving your notes."

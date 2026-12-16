@@ -351,6 +351,24 @@ pub(super) fn price_basis(
                     })?;
                 cfg.insert("estimated_unit_cost".into(), json!(format!("{unit:.6}")));
             }
+        } else if line.item_id.is_none()
+            && let Some(value) = cfg.get_mut("estimated_unit_cost")
+        {
+            let cost = value
+                .as_str()
+                .and_then(|v| v.parse::<Decimal>().ok())
+                .filter(|cost| {
+                    *cost >= Decimal::ZERO
+                        && cost.scale() <= 6
+                        && cost.checked_mul(line.qty).is_some()
+                })
+                .ok_or_else(|| {
+                    SalesOrdersError::Validation(format!(
+                        "Check the private cost per unit on line {}.",
+                        line.line_no
+                    ))
+                })?;
+            *value = json!(cost.to_string());
         }
     }
     db.with_reader(|conn| {
@@ -358,6 +376,7 @@ pub(super) fn price_basis(
             if is_configured(line) {
                 continue;
             }
+            let Some(part) = &line.item_id else { continue };
             if let Some(map) = line
                 .configuration_json
                 .as_mut()
@@ -365,7 +384,6 @@ pub(super) fn price_basis(
             {
                 map.remove("estimated_unit_cost");
             }
-            let Some(part) = &line.item_id else { continue };
             let Some(item) = MasterStore::get::<ItemRecord>(conn, part.as_str())? else {
                 continue;
             };

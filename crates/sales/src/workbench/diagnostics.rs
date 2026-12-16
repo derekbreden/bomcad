@@ -122,6 +122,7 @@ struct DiagnosticsCompanySnapshot {
     items_by_sku: BTreeMap<String, StoredEntity<ItemRecord>>,
     all_orders: Vec<SalesOrderRecord>,
     coverage: OrderCoverage,
+    visits: BTreeMap<String, BTreeMap<u32, bomcad_books::RouteVisit>>,
     invoice_docs: Vec<DocumentRow>,
     price_catalog: SalesMasterCatalog,
     pricing_approved_lines: BTreeMap<(String, u32, String), (Decimal, Value)>,
@@ -242,6 +243,7 @@ impl DiagnosticsCompanySnapshot {
             items_by_sku,
             all_orders,
             coverage,
+            visits: bomcad_books::order_visits(db, company)?,
             invoice_docs,
             price_catalog,
             pricing_approved_lines,
@@ -1183,6 +1185,27 @@ fn evaluate_order_with_snapshot(
     for line in ordered_lines {
         let qty_open = (line.qty_ordered - line.qty_shipped).max(Decimal::ZERO);
         let stored_item = snap.resolve_item(line.item_id.as_str());
+
+        if qty_open > Decimal::ZERO
+            && let Some(visit) = snap.visits.get(&order.id).and_then(|lines| lines.get(&line.line_no))
+            && visit.status != bomcad_books::VisitStatus::Completed
+        {
+            push_blocker(
+                &mut blockers,
+                "SERVICE_VISIT",
+                "error",
+                "Operations",
+                format!("{} · Job {} is scheduled for {}", line.description, visit.visit_id, visit.visit_date),
+                format!("Complete the visit before recording delivery of line {}.", line.line_no),
+                "Open the job to check the appointment, crew and any open tickets.".into(),
+                visit.crew_id.clone(),
+                Some("work.jobs"),
+                Some(visit.visit_id.clone()),
+            );
+            if let Some(issue) = blockers.last_mut() {
+                issue.line_no = Some(line.line_no);
+            }
+        }
 
         if line.unit_price <= Decimal::ZERO {
             push_blocker(

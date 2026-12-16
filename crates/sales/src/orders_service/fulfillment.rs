@@ -188,7 +188,8 @@ pub fn ship_order(
     let is_line_scoped_blocker = |b: &SalesOrderBlocker| -> bool {
         matches!(
             b.code.as_str(),
-            "MATERIAL_STATUS_BLOCKED"
+            "SERVICE_VISIT"
+                | "MATERIAL_STATUS_BLOCKED"
                 | "ITEM_INACTIVE"
                 | "ITEM_DISCONTINUED"
                 | "ENGINEERING_ECO_HOLD"

@@ -741,9 +741,16 @@ pub fn list_route_visits(ws: &BooksWorkspace) -> ErpResult<Vec<RouteVisit>> {
 }
 
 fn visit_snapshot(ws: &BooksWorkspace) -> ErpResult<(Vec<RouteVisit>, BTreeMap<String, u64>)> {
+    visits_for_company(ws.store(), ws.company())
+}
+
+fn visits_for_company(
+    store: &dyn EventStore,
+    company: &bomcad_erp_core::CompanyCode,
+) -> ErpResult<(Vec<RouteVisit>, BTreeMap<String, u64>)> {
     let mut versions = BTreeMap::new();
-    let mut events = ws.store().query(&EventFilter {
-        company: Some(ws.company().clone()),
+    let mut events = store.query(&EventFilter {
+        company: Some(company.clone()),
         aggregate_type: Some("books_route_visit".to_string()),
         ..Default::default()
     })?;

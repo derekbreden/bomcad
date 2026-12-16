@@ -9,7 +9,7 @@ use bomcad_master::CompanyRecord;
 
 #[test]
 fn materials_and_labor_keep_their_identity_from_custom_quote_through_delivery() {
-    let db = seed_quote_fixture("Q-SEED");
+    let db = std::sync::Arc::new(seed_quote_fixture("Q-SEED"));
     let actor = Actor::system_admin("sales");
     let caller = SalesOrdersCaller {
         actor: &actor,
@@ -45,8 +45,8 @@ fn materials_and_labor_keep_their_identity_from_custom_quote_through_delivery() 
     let req = serde_json::from_value(json!({
         "id": "Q-JUNE", "company": company, "customer_id": "CUST-DEP-1", "title": "Installation",
         "lines": [
-            { "line_no": 10, "description": "Materials", "unit": "ea", "qty": "1", "unit_price": "625", "line_total": "625" },
-            { "line_no": 20, "description": "Labor", "unit": "hr", "qty": "8", "unit_price": "95", "line_total": "760" }
+            { "line_no": 10, "description": "Materials", "unit": "ea", "qty": "1", "unit_price": "625", "line_total": "625", "configuration_json": {"estimated_unit_cost":"220"} },
+            { "line_no": 20, "description": "Labor", "unit": "hr", "qty": "8", "unit_price": "95", "line_total": "760", "configuration_json": {"estimated_unit_cost":"42"} }
         ]
     })).unwrap();
     create_quote(&db, caller, req).unwrap();
@@ -90,7 +90,64 @@ fn materials_and_labor_keep_their_identity_from_custom_quote_through_delivery() 
         business_date(Utc::now(), None),
         "PO-1",
     );
-    LedgerService::post_movement(&db, &actor, &policy, receipt).unwrap();
+    LedgerService::post_movement(db.as_ref(), &actor, &policy, receipt).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = bomcad_books::BooksWorkspace::open_on_tenant_db(
+        db.clone(),
+        company.clone(),
+        tmp.path().join("files"),
+        None,
+    )
+    .unwrap();
+    let signed = bomcad_books::ActionSignOff::owner_confirmed("sales");
+    let schedule = |total: &str, number: u32| {
+        bomcad_books::schedule_visit(
+            &ws,
+            serde_json::from_value(json!({
+                "source":"job","customer_id":"CUST-DEP-1","name":"Temporary name",
+                "sales_line":{"order_id": id, "line_no":number,"unit":"hr"},
+                "price":total,"location":"1 Main","visit_date":"2026-06-02","crew_id":"West",
+                "start_time":"08:30:00","sign_off":signed
+            }))
+            .unwrap(),
+        )
+    };
+    assert!(schedule("760", 10).is_err());
+    assert!(schedule("761", 20).is_err());
+    let visit = schedule("760", 20).unwrap();
+    assert!(schedule("760", 20).is_err());
+    assert!(
+        matches!(deliver(), Err(SalesOrdersError::Unprocessable { message, .. }) if message.contains("Complete the visit"))
+    );
+    bomcad_books::move_visits(
+        &ws,
+        serde_json::from_value(json!({
+            "visit_ids":[visit.visit_id], "from":"2026-06-02", "to":"2026-06-03",
+            "assignment":{"start_time":"09:00:00", "crew_id":"East"}, "sign_off":signed
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let job = bomcad_books::list_jobs(&ws).unwrap().pop().unwrap();
+    assert_eq!(job.visit.sales_line().unwrap().order_id, id);
+    assert_eq!(job.visit.crew_id.as_deref(), Some("East"));
+    assert_eq!(job.name, "Labor");
+    assert_eq!(job.total, Decimal::from(760));
+    assert_eq!(job.lines[0].unit_price, Decimal::from(95));
+    assert_eq!(job.lines[0].quantity, Decimal::from(8));
+    bomcad_books::complete_visit(
+        &ws,
+        bomcad_books::CompleteVisit {
+            visit_id: visit.visit_id.clone(),
+            sign_off: signed.clone(),
+        },
+    )
+    .unwrap();
+    assert!(schedule("760", 20).is_err());
+    let separate = bomcad_books::batch_invoice_completed_visits(&ws, serde_json::from_value(json!({
+        "batch_id":"FIELD", "invoice_date":"2026-06-03", "filter_ids":[visit.visit_id], "sign_off":signed
+    })).unwrap());
+    assert!(separate.unwrap_err().to_string().contains(id));
     let result = deliver().unwrap();
     let lines = &result.data["shipment"]["lines"];
     assert_eq!(lines[0]["part_id"], "INSTALL");
@@ -112,6 +169,7 @@ fn materials_and_labor_keep_their_identity_from_custom_quote_through_delivery() 
     .unwrap();
     assert_eq!(margin.delivered_value, Decimal::from(1385));
     assert_eq!(margin.goods_cost, Decimal::from(120));
+    assert_eq!(margin.estimated_cost, Some(Decimal::from(556)));
     assert_eq!(margin.lines[0].uncosted, Decimal::ZERO);
     assert_eq!(margin.lines[1].uncosted, Decimal::from(8));
     assert_eq!(margin.lines[1].unbilled, Decimal::from(8));

@@ -1,11 +1,43 @@
 use super::*;
-use bomcad_erp_core::Currency;
+use bomcad_erp_core::{CompanyCode, Currency};
 use bomcad_issues::{IssueEngine, LinkedEntityKind, LinkedIssue};
+use bomcad_master::{ItemKind, ItemRecord, MasterStore, SalesOrderRecord, SalesOrderStatus};
 use bomcad_platform_db::TenantDb;
 use chrono::NaiveTime;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SalesVisitLine {
+    pub order_id: String,
+    pub line_no: u32,
+    pub unit: Unit,
+}
+
+impl RouteVisit {
+    pub fn sales_line(&self) -> Option<&SalesVisitLine> {
+        self.appointment.as_ref()?.sales_line.as_ref()
+    }
+}
+
+pub fn order_visits(
+    store: &dyn EventStore,
+    company: &CompanyCode,
+) -> ErpResult<BTreeMap<String, BTreeMap<u32, RouteVisit>>> {
+    let mut orders = BTreeMap::<String, BTreeMap<u32, RouteVisit>>::new();
+    for visit in visits_for_company(store, company)?.0 {
+        if let Some(line) = visit.sales_line() {
+            orders
+                .entry(line.order_id.clone())
+                .or_default()
+                .insert(line.line_no, visit);
+        }
+    }
+    Ok(orders)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Appointment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sales_line: Option<SalesVisitLine>,
     pub start_time: Option<NaiveTime>,
     pub project_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -53,6 +85,7 @@ fn dates(first: NaiveDate, repeat: Option<VisitSeries>) -> ErpResult<Vec<NaiveDa
 
 #[derive(Debug, Deserialize)]
 pub struct ScheduleVisit {
+    pub sales_line: Option<SalesVisitLine>,
     pub visit_date: NaiveDate,
     pub repeat: Option<VisitSeries>,
     pub start_time: Option<NaiveTime>,
@@ -126,10 +159,93 @@ fn same_name(a: &str, b: &str) -> bool {
     field::service_key(a) == field::service_key(b)
 }
 
+fn sold_work(
+    ws: &BooksWorkspace,
+    req: &ScheduleVisit,
+    visits: &[RouteVisit],
+) -> ErpResult<Option<RouteLineItem>> {
+    let Some(sale) = &req.sales_line else {
+        return Ok(None);
+    };
+    let JobSource::Job {
+        customer_id: Some(customer),
+        price,
+        ..
+    } = &req.source
+    else {
+        return Err(ErpError::Validation(
+            "Choose the customer on the order.".into(),
+        ));
+    };
+    if req.repeat.is_some() {
+        return Err(ErpError::Validation("Book this order line once.".into()));
+    }
+    if let Some(visit) = visits.iter().find(|v| {
+        v.sales_line()
+            .is_some_and(|l| l.order_id == sale.order_id && l.line_no == sale.line_no)
+    }) {
+        return Err(ErpError::Validation(format!(
+            "This work is already on job {}. Open the job to change its date or crew.",
+            visit.visit_id
+        )));
+    }
+    let db = ws
+        .tenant_db()
+        .ok_or_else(|| ErpError::Validation("Open the company that owns the order.".into()))?;
+    db.with_reader(|conn| {
+        let order = MasterStore::get::<SalesOrderRecord>(conn, &sale.order_id)?
+            .map(|s| s.data)
+            .filter(|s| {
+                &s.company == ws.company()
+                    && s.currency == ws.currency()
+                    && s.customer_id.as_str() == customer
+                    && matches!(
+                        s.status,
+                        SalesOrderStatus::Confirmed
+                            | SalesOrderStatus::InProduction
+                            | SalesOrderStatus::PartiallyShipped
+                    )
+            })
+            .ok_or_else(|| {
+                ErpError::Validation("Choose an open order for this customer and currency.".into())
+            })?;
+        let line = order
+            .lines
+            .iter()
+            .find(|l| {
+                l.line_no == sale.line_no && l.unit == sale.unit && l.qty_ordered > l.qty_shipped
+            })
+            .ok_or_else(|| ErpError::Validation("Choose an undelivered service line.".into()))?;
+        let quantity = line.qty_ordered - line.qty_shipped;
+        if !MasterStore::get::<ItemRecord>(conn, line.item_id.as_str())?.is_some_and(|item| {
+            item.data.company == order.company
+                && item.data.kind == ItemKind::Service
+                && item.data.base_unit == line.unit
+        }) || line.unit_price < Decimal::ZERO
+            || line.unit_price.checked_mul(quantity).is_none_or(|total| {
+                round_ccy(total, order.currency) != round_ccy(*price, order.currency)
+            })
+        {
+            return Err(ErpError::Validation(
+                "Review the service and price on the order before booking.".into(),
+            ));
+        }
+        Ok(Some(RouteLineItem {
+            description: line.description.clone(),
+            quantity,
+            unit_price: line.unit_price,
+            taxable: false,
+            revenue_account: None,
+        }))
+    })
+}
+
 pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<RouteVisit> {
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "schedule visit")?;
+    let visits = list_route_visits(ws)?;
+    let work = sold_work(ws, &req, &visits)?;
     let visit_dates = dates(req.visit_date, req.repeat)?;
     let project_key = clean(req.project_key);
     if let Some(key) = &project_key {
@@ -143,7 +259,6 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
             ));
         }
     }
-    let visits = list_route_visits(ws)?;
     let number = visits
         .iter()
         .filter_map(|v| v.visit_id.parse::<u64>().ok())
@@ -249,9 +364,9 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
             };
             let request = UpsertRecurringRouteRequest {
                 route_id: format!("JOB-{number}"),
-                name,
-                price,
-                taxable,
+                name: work.as_ref().map_or(name, |w| w.description.clone()),
+                price: if work.is_some() { Decimal::ZERO } else { price },
+                taxable: taxable && work.is_none(),
                 cadence: RouteCadence::Once,
                 customer_id: customer.customer_id.clone(),
                 property_id,
@@ -262,7 +377,7 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
                 day_of_week: req.visit_date.weekday().number_from_monday() as u8,
                 line_items: Vec::new(),
                 revenue_account: None,
-                active: true,
+                active: work.is_none(),
                 sign_off: req.sign_off,
             };
             let (route, event) = prepare_route(ws, request, &customer, &actor.id)?;
@@ -276,7 +391,8 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
             project_key,
             crew_instructions: clean(req.crew_instructions),
             name: route.name,
-            lines: route.line_items,
+            lines: work.map_or(route.line_items, |w| vec![w]),
+            sales_line: req.sales_line,
         }),
         visit_id,
         route_id: route.route_id,

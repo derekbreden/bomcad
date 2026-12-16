@@ -267,6 +267,14 @@ pub(crate) fn bill_service(
         BatchInvoicingMode::CompletedVisits => {
             let (visits, versions) = visit_snapshot(ws)?;
             for v in visits {
+                if let Some(line) = v.sales_line() {
+                    if filter_set.contains(&v.visit_id) {
+                        return Err(ErpError::Validation(format!(
+                            "Bill job {} on order {}.", v.visit_id, line.order_id
+                        )));
+                    }
+                    continue;
+                }
                 if v.status != VisitStatus::Completed
                     || v.billed_invoice_id.is_some()
                     || v.visit_date > through_date.min(req.invoice_date)

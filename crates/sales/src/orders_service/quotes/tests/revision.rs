@@ -127,3 +127,15 @@ fn customer_acceptance_alone_cannot_release_the_build_or_leave_a_sku_on_file() {
             .is_empty()
     );
 }
+
+#[test]
+fn handwritten_quotes_reject_unusable_private_costs() {
+    let db = seed_quote_fixture("Q-COST");
+    for invalid in [json!(-1), json!("-4"), json!("unknown"), json!("1.1234567")] {
+        let line = serde_json::from_value(json!({
+            "line_no":1,"unit":"hr","description":"Travel","qty":"3","unit_price":"10","line_total":"30",
+            "configuration_json":{"estimated_unit_cost":invalid}
+        })).unwrap();
+        assert!(configuration::price_basis(&db, &"US01".into(), vec![line]).is_err());
+    }
+}

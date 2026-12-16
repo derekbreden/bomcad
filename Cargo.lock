@@ -1186,6 +1186,7 @@ dependencies = [
 name = "bomcad-sales"
 version = "2.4.6"
 dependencies = [
+ "bomcad-books",
  "bomcad-configurator",
  "bomcad-docs-pdf",
  "bomcad-erp-core",

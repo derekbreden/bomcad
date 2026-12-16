@@ -478,6 +478,7 @@ fn seed_jobs(
             ws,
             ScheduleVisit {
                 source,
+                sales_line: None,
                 repeat: None,
                 visit_date: day,
                 start_time: time,
