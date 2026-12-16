@@ -50,6 +50,7 @@ import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
 import {
   formatMoney,
   formatShortDate,
+  paymentTermsLabel,
   parseDecimal,
   todayIsoDate,
   triggerBlobDownload,
@@ -228,6 +229,7 @@ function QuoteSummary({ quote }: { quote: UnifiedQuoteRow }) {
         <strong className="num">{quote.totalDisplay}</strong>
       </div>
       <div className="card-body">
+        {quote.paymentDays != null && <div>{paymentTermsLabel(quote.paymentDays)}</div>}
         {quoteItems(quote).map((item, index) => (
           <div key={index}>
             <div>{item.label}</div>
@@ -3068,7 +3070,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             { label: "Plant", value: order.plant_id, mono: true },
             { label: "Line Items", value: `${(order.lines ?? []).length}`, mono: true },
             { label: "Order Total", value: formatMoney(total, order.currency), mono: true },
-            { label: "Payment Terms", value: order.payment_terms_days === 0 ? "Due on receipt" : `Net ${order.payment_terms_days ?? 30} days` },
+            { label: "Payment Terms", value: paymentTermsLabel(order.payment_terms_days ?? 30) },
           ],
         },
         {
@@ -4682,7 +4684,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         id: qId,
         source: isMirroredEstimate ? "books_estimate" : "sales_quote",
         customerId: qCustId,
-        customerName: resolveCustomerName(qCustId),
+        customerName: q.offer_buyer ? String(q.offer_buyer) : resolveCustomerName(qCustId),
         title: qTitle,
         date: String(q.quote_date ?? ""),
         validUntil: q.valid_until ? String(q.valid_until) : undefined,
@@ -4778,7 +4780,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     setAwardParts({});
     const plant = q.lines.find((l) => l.is_configured_mto)?.configured_routing_json?.plant;
     setAwardPlant(typeof plant === "string" ? plant : selectedPlant);
-    setAwardCustomerPo(reference);
+    setAwardCustomerPo(q.customerPo || reference);
     setAwardDate(acceptedShipDate(q) || checkedDate || requestedShipDate(q));
     setAwardStart(todayIsoDate());
     setAwardDepositPct("0");
@@ -7803,7 +7805,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                         <span className="kv-v mono">{activeSelectedOrder.plant_id}</span>
                         <span className="kv-k">Payment Terms</span>
                         <span className="kv-v">
-                          {activeSelectedOrder.payment_terms_days === 0 ? "Due on receipt" : `Net ${activeSelectedOrder.payment_terms_days ?? 30} days`}
+                          {paymentTermsLabel(activeSelectedOrder.payment_terms_days ?? 30)}
                         </span>
                         <span className="kv-k">Credit Status</span>
                         <span
@@ -11251,6 +11253,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             <label htmlFor="award-po">Customer PO Number</label>
             <input
               id="award-po"
+              readOnly={!!awardQuoteTarget?.customerPo}
               className="input mono"
               value={awardCustomerPo}
               onChange={(e) => setAwardCustomerPo(e.target.value)}

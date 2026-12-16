@@ -1,4 +1,4 @@
-import { formatMoney, formatShortDate } from "../../../lib/format";
+import { formatMoney, formatShortDate, paymentTermsLabel } from "../../../lib/format";
 import { escapeHtml as esc } from "../../../lib/printDocument";
 import type { UnifiedQuoteRow } from "../SalesQuoteModel";
 import { changeAllowed, offerTerms, replyStudy } from "./offer";
@@ -77,7 +77,7 @@ export function buyerDocument(quote: UnifiedQuoteRow, seller: string, sample: bo
     '<dl><div><dt>Issued</dt><dd>',when(quote.date),'</dd></div>',
     quote.validUntil && !confirmed ? '<div><dt>Valid through</dt><dd>' + when(quote.validUntil) + '</dd></div>' : '',
     ship ? '<div><dt>Ship requested</dt><dd>' + when(ship) + '</dd></div>' : '',
-    terms == null ? '' : '<div><dt>Payment</dt><dd>' + (terms ? "Net " + terms : "Due on receipt") + '</dd></div>',
+    terms == null ? '' : '<div><dt>Payment</dt><dd>' + esc(paymentTermsLabel(terms)) + '</dd></div>',
     '</dl></section>',
     confirmed ? accepted : '<form id="offer" autocomplete="off" data-header="' + esc(heading) +
       '" data-expiry="' + esc(quote.validUntil || "") + '" data-ship="' + esc(ship || "") + '">',

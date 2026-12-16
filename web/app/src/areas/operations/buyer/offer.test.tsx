@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { QueryClient } from "@tanstack/react-query";
 import { todayIsoDate } from "../../../lib/format";
-import type { UnifiedQuoteRow } from "../SalesQuoteModel";
+import { normalizeOrderUnit, type UnifiedQuoteRow } from "../SalesQuoteModel";
 import { quoteDraft } from "../SalesQuoteDocument";
 import { recordSampleQuote } from "../SalesSampleOrders";
 import { buyerDocument, plainReply } from "./document";
@@ -129,4 +129,16 @@ it("lets a buyer respond from a mail preview without scripts or attachments", ()
   const message = [quoteText[start],quoteText[start+2].replace("Accept","Request changes"),
     quoteText[start+4].replace("Your name","Sol Flores"),"Request · Can you ship Monday?"].join("\n");
   expect(readReply(message,[quote])).toMatchObject({decision:"change",choice:"20",name:"Sol Flores",message:"Can you ship Monday?"});
+});
+
+it("carries measured quantities into the offer and change request in the sold unit", () => {
+  const yard=normalizeOrderUnit("yards");
+  expect(yard).toBe("yd");
+  const fabric: UnifiedQuoteRow = {...quote,mode:"standard_lines",qtyOptions:[],lines:[
+    {line_no:1, description:"Cotton linen",unit:yard,qty:"2.25",unit_price:"14.00"},
+  ]};
+  const {heading,choices}=offerTerms(fabric);
+  expect(choices[0].confirmation).toContain("2.25 yd at USD 14.00 · USD 31.50");
+  const reply=readReply([heading,"Request changes · " + choices[0].confirmation,"Buyer · Jo","Quantity · 3.75"].join("\n"),[fabric]);
+  expect(proposedEntries(reply)).toMatchObject([{quantity:"3.75",unit:"yd"}]);
 });

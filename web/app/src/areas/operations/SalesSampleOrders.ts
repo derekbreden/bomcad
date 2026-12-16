@@ -89,6 +89,9 @@ export function recordSampleQuote(client: QueryClient, tenant: string, company: 
 export function sampleQuoteOrder(client: QueryClient, tenant: string, company: string, quote: UnifiedQuoteRow,
   plant: string, customerPo: string, parts: Record<number, string>, requestedDate: string) {
   checkAccepted(client, tenant, company, quote, plant, requestedDate);
+  if (quote.customerPo && customerPo.trim() && quote.customerPo !== customerPo.trim()) {
+    throw Error("Keep the PO supplied with the acceptance.");
+  }
   const customer = sampleData<{items: {data: CustomerRecord}[]}>(client, ["master-customers-cpq", tenant])
     .items.find(({data}) => data.id === quote.customerId)?.data;
   const orders = sampleData<Orders>(client, ["master-sales-orders", tenant]);
@@ -99,9 +102,9 @@ export function sampleQuoteOrder(client: QueryClient, tenant: string, company: s
   const study = studyOf(quote);
   const variant = study && [study.partId, study.toRevision, quote.id].join("-");
   const order: SalesOrderRecord = {
-    id: next(), company, customer_id: quote.customerId, customer_po: customerPo.trim() || undefined,
+    id: next(), company, customer_id: quote.customerId, customer_po: quote.customerPo || customerPo.trim() || undefined,
     order_date: date, requested_date: requestedDate, plant_id: plant, currency: "USD", status: "confirmed",
-    payment_terms_days: customer?.payment_terms_days ?? 30,
+    payment_terms_days: quote.paymentDays ?? customer?.payment_terms_days ?? 30,
     bill_to: customer?.billing_address, ship_to: customer?.shipping_address,
     lines: quote.lines.map(({qty, ...line}, i) => ({
       ...line, qty_ordered: qty, qty_shipped: "0", requested_date: requestedDate,

@@ -1,7 +1,8 @@
+import { stockUnit, unitOptions } from "../../lib/stockUnits";
 import type { CustomerRecord, ItemRecord, QuoteLineRecord } from "../../types/domain";
 
 export type QuoteStart = "change" | "blank" | "sheet" | "inquiry" | "design" | "tiers";
-export type SalesCustomer = Pick<CustomerRecord, "id" | "name" | "email">;
+export type SalesCustomer = Pick<CustomerRecord, "id" | "name" | "email" | "payment_terms_days">;
 export type SalesItem = Partial<Pick<ItemRecord, "kind">> & Pick<ItemRecord, "id" | "sku" | "name" | "base_unit" | "default_sell_price" | "standard_unit_cost_6dp" | "cad_file" | "cad_part_id">;
 
 export interface UnifiedQuoteRow {
@@ -46,30 +47,10 @@ export interface UnifiedQuoteRow {
   nextQuote?: string;
 }
 
-export const VALID_UNITS = [
-  "ea",
-  "set",
-  "pair",
-  "pack",
-  "roll",
-  "in",
-  "ft",
-  "mm",
-  "cm",
-  "m",
-  "lb",
-  "kg",
-  "oz",
-  "hr",
-  "day",
-] as const;
+export const VALID_UNITS = unitOptions.map(option => option.value);
 
 export function normalizeOrderUnit(raw?: string | null): string {
-  const cleaned = (raw ?? "").trim().toLowerCase();
-  if ((VALID_UNITS as readonly string[]).includes(cleaned)) {
-    return cleaned;
-  }
-  return "ea";
+  return stockUnit(raw || "") ?? "ea";
 }
 
 export function nonStock(kind?: string) {

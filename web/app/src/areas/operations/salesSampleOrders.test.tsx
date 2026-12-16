@@ -181,7 +181,7 @@ it("names the actual customer on a trial quote without copying a private inquiry
     .items.find(c => c.data.name === "June Moreno")!.data;
   expect(customer).toMatchObject({email: "june@example.com", payment_terms_days: 0});
   const draft = client.getQueryData<{quotes: unknown[]}>(["sales-quotes", slug, code])!.quotes[0];
-  expect(draft).toMatchObject({customer_id: customer.id, lines: [{item_id: "INSTALL"}]});
+  expect(draft).toMatchObject({customer_id: customer.id, payment_terms_days:0, lines: [{item_id: "INSTALL"}]});
   expect(JSON.stringify({customer, draft})).not.toMatch(/Orchard|Cedarville|four outlets/);
   expect(screen.queryByTestId("quote-stock-INSTALL")).toBeNull();
   press("Record as sent");
@@ -189,7 +189,11 @@ it("names the actual customer on a trial quote without copying a private inquiry
   fireEvent.click(await screen.findByRole("button", {name: "Record acceptance"}));
   press("Customer accepted");
   await screen.findByText("Ready for an order");
+  client.setQueryData<{items: {data: {id:string; payment_terms_days:number}}[]}>(["master-customers-cpq",slug], data => ({
+    items:data!.items.map(row => row.data.id !== customer.id ? row : {...row,data:{...row.data,payment_terms_days:60}}),
+  }));
   press("Create order");
+  expect(screen.getByText("Due on receipt")).toBeVisible();
   fill("Fulfillment plant", "P100");
   press("Create sales order");
   const order = firstOrder(client);
@@ -308,6 +312,7 @@ it("checks a new quote behind existing demand, records acceptance, converts once
   click("quote-award-" + quote);
   expect(screen.getByLabelText("Fulfillment plant")).toHaveValue("P100");
   expect(screen.getByLabelText("Customer PO Number")).toHaveValue("PO-811");
+  expect(screen.getByLabelText("Customer PO Number")).toHaveAttribute("readonly");
   expect(screen.getByLabelText("Requested ship date")).toHaveValue(requested);
   fireEvent.click(screen.getByRole("button", {name:"Create sales order"}));
   const order = firstOrder(client);
