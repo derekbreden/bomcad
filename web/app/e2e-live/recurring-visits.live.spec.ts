@@ -96,7 +96,10 @@ test("a dispatcher can find missing assignments and pick up unfinished work with
       assignment:{crew_id:"Our new crew", start_time:"08:30:00"}});
     await button("Save visit").click();
     await expect(dialog.getByRole("alert")).toContainText("visit changed");
+    await expect(dialog.getByRole("alert")).toContainText("Our new crew");
     await page.screenshot({path:info.outputPath("stale.png")});
+    await button("Load current visit").click();
+    await expect(dialog.getByLabel("Assigned to")).toHaveValue("Our new crew");
     await button("Cancel").click();
     await expect(dialog).not.toContainText("Birch Library");
     await button("Assign crew").click();

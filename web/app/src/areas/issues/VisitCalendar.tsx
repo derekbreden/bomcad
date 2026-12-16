@@ -8,7 +8,7 @@ import { dayAfter, visitTime } from "./visitDates";
 import { moveConflict } from "./visitSlots";
 import { WeekQueue } from "./WeekQueue";
 import { CrewRoute, useCrewRoutes } from "./CrewRoute";
-import { jobStatus, sampleWork, trialWork, type Job, type VisitAssignment, type useWork } from "./work";
+import { jobStatus, sampleWork, trialWork, visitWhen, type Job, type VisitAssignment, type useWork } from "./work";
 
 const weekday = new Intl.DateTimeFormat("en", { weekday: "short", timeZone: "UTC" });
 
@@ -21,13 +21,15 @@ async function changeVisits(work: Work, visits: SelectedVisit[], from: string, t
 }
 
 export function EditVisit({ work, job, onClose, assigning }: { work: Work; job: Job; onClose: () => void; assigning?: boolean }) {
-  const [original] = useState(job);
+  const [original,setOriginal] = useState(job);
   const { visit } = original;
+  const latest = work.jobs.data?.find(j => j.visit.visit_id === visit.visit_id);
+  const stale = latest && latest.revision !== original.revision ? latest : undefined;
   const form = useId();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const save = async (data: FormData) => {
-    if (busy) return;
+    if (busy || stale) return;
     const time = String(data.get("time") ?? "");
     setBusy(true); setError("");
     try {
@@ -47,16 +49,22 @@ export function EditVisit({ work, job, onClose, assigning }: { work: Work; job: 
     subtitle={`${job.name} · ${job.customer}`} width="sm" testId="edit-visit"
     footer={<>
       <button className="btn btn-ghost" disabled={busy} onClick={onClose}>Cancel</button>
-      <button className="btn btn-primary" disabled={busy} type="submit" form={form}>{busy ? "Saving…" : "Save visit"}</button>
+      {stale ? stale.visit.status === "scheduled" && <button key="load" type="button" className="btn btn-primary" disabled={busy}
+        onClick={() => {setOriginal(stale);setError("");}}>Load current visit</button> :
+        <button className="btn btn-primary" disabled={busy} type="submit" form={form}>{busy ? "Saving…" : "Save visit"}</button>}
     </>}>
-    <form className="work-form" id={form} onChange={() => setError("")}
+    <form className="work-form" id={form} key={original.revision} onChange={() => setError("")}
       onSubmit={e => { e.preventDefault(); void save(new FormData(e.currentTarget)); }}>
       <label className="field">Visit date<input className="input" type="date" name="date" defaultValue={visit.visit_date} required /></label>
       <label className="field">Start time (optional)<input className="input" type="time" name="time" defaultValue={visit.appointment?.start_time?.slice(0,5)} /></label>
       <label className="field">Assigned to<input className="input" name="crew" required={assigning} pattern={assigning ? ".*\\S.*" : undefined} defaultValue={visit.crew_id} list={form+"-crews"} placeholder="Unassigned" /></label>
       <datalist id={form+"-crews"}>{work.crews.map(crew => <option value={crew} key={crew} />)}</datalist>
       <label className="field">Crew instructions<textarea className="textarea" name="instructions" rows={3} defaultValue={visit.appointment?.crew_instructions} /></label>
-      {error && <p role="alert">{error}</p>}
+      {stale ? <div className="work-note" role="alert">
+        <strong className="work-hold">This visit changed. Your edits are unsaved.</strong>
+        <p>{visitWhen(stale.visit)} · {stale.visit.crew_id || "Unassigned"} · {jobStatus(stale)}</p>
+        {stale.visit.appointment?.crew_instructions && <p>{stale.visit.appointment.crew_instructions}</p>}
+      </div> : error && <p role="alert">{error}</p>}
     </form>
   </DrawerModal>;
 }
