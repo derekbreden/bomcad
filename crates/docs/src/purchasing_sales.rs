@@ -794,6 +794,12 @@ fn build_sales_order_ack_doc(
 
     let diagnostics = evaluate_sales_order_diagnostics(db, company.as_str(), &so)
         .map_err(|e| DocsError::Validation(e.to_string()))?;
+    if diagnostics.price_pending {
+        return Err(DocsError::Validation(format!(
+            "Correct or approve the price on {} before creating a customer acknowledgement.",
+            so.id
+        )));
+    }
 
     let status = match so.status {
         MasterSalesOrderStatus::Draft => AckStatus::Draft,
@@ -999,6 +1005,36 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    #[test]
+    fn unapproved_price_cannot_be_sent_as_a_confirmation() {
+        use bomcad_sales::workbench::{WorkbenchCaller, upsert_price_list};
+        let mut lines = ack_line();
+        lines[0]["unit_price"] = json!("7.80");
+        let (db, actor) = seed_ack_fixture(json!({
+            "id": "SO-PRICE", "company": "US01", "plant_id": "P100", "customer_id": "CUST-ACK",
+            "order_date": "2026-06-10", "requested_date": "2026-06-25", "currency": Currency::USD,
+            "status": MasterSalesOrderStatus::Confirmed, "lines": lines
+        }));
+        let admin = Actor::system_admin("manager");
+        upsert_price_list(&db, &WorkbenchCaller { actor: &admin, display_name: "Manager", is_agent: false },
+            serde_json::from_value(json!({
+                "company":"US01","id":"PL-STD","name":"Standard","currency":"USD",
+                "entries":[{"part_id":"SVC-CAL-01","base_unit_price":"78.00","max_discount_pct":"15"}]
+            })).unwrap()
+        ).unwrap();
+        let (lookup, query) = ack_caller_parts();
+        let caller = DocsCaller { actor: &actor, display_name: "Shari Sales", email: "sales@example.test", resolve_user: &lookup };
+        let print = || render_sales_order_acknowledgement(&db, caller, "SO-PRICE", &query);
+        assert!(matches!(print(), Err(DocsError::Validation(message)) if message.contains("approve the price")));
+        db.with_writer_tx(|tx| {
+            let mut order = MasterStore::get::<SalesOrderRecord>(tx, "SO-PRICE")?.unwrap();
+            order.data.lines[0].unit_price = Decimal::from(78);
+            MasterStore::update(tx, &order.data, order.version)?;
+            Ok(())
+        }).unwrap();
+        assert!(print().unwrap().bytes.starts_with(b"%PDF-"));
     }
 
     fn ack_line() -> Value {

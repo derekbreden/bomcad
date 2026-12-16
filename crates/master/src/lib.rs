@@ -4,6 +4,7 @@
 pub mod coa_templates;
 pub mod eco_workflows;
 pub mod governance;
+mod sales_prices;
 pub mod schema;
 pub mod service;
 pub mod store;

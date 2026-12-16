@@ -540,7 +540,7 @@ impl ProposalService {
             None
         };
 
-        let bus = ProposalBus::replay(db)?;
+        let bus = ProposalBus::for_tenant(db)?;
         let summary = bus.summary_for_actor(actor, company_filter.as_ref());
 
         Ok(ProposalListOutput {
@@ -666,7 +666,7 @@ impl ProposalService {
             tenant_slug: Some(tenant_slug.to_string()),
         };
 
-        let mut bus = ProposalBus::replay(db)?;
+        let mut bus = ProposalBus::for_tenant(db)?;
         if req.idempotent {
             bus.propose_idempotent(db, actor, stage_req, &ctx)
         } else {
@@ -681,7 +681,7 @@ impl ProposalService {
         req: BatchDecisionInput,
     ) -> ErpResult<BatchApproveOutput> {
         require_human_actor(actor, is_agent, "batch-approve")?;
-        let mut bus = ProposalBus::replay(db)?;
+        let mut bus = ProposalBus::for_tenant(db)?;
         let approved = bus.approve_batch(db, actor, &req.proposal_ids, req.note)?;
         Ok(BatchApproveOutput {
             approved_count: approved.len(),
@@ -704,7 +704,7 @@ impl ProposalService {
             ));
         }
 
-        let mut bus = ProposalBus::replay(db.as_ref())?;
+        let mut bus = ProposalBus::for_tenant(db.as_ref())?;
         let mut seen = BTreeSet::new();
         let mut approved_ids: Vec<String> = Vec::new();
         let mut executed_ids: Vec<String> = Vec::new();
@@ -801,7 +801,7 @@ impl ProposalService {
         note: Option<String>,
     ) -> ErpResult<ProposalRecord> {
         require_human_actor(actor, is_agent, "approve")?;
-        let mut bus = ProposalBus::replay(db)?;
+        let mut bus = ProposalBus::for_tenant(db)?;
         bus.approve(db, id, actor, note)
     }
 
@@ -813,7 +813,7 @@ impl ProposalService {
         reason: String,
     ) -> ErpResult<ProposalRecord> {
         require_human_actor(actor, is_agent, "reject")?;
-        let mut bus = ProposalBus::replay(db)?;
+        let mut bus = ProposalBus::for_tenant(db)?;
         bus.reject(db, id, actor, reason)
     }
 
@@ -826,7 +826,7 @@ impl ProposalService {
         id: &str,
     ) -> ErpResult<ProposalRecord> {
         require_human_actor(actor, is_agent, "execute")?;
-        let mut bus = ProposalBus::replay(db.as_ref())?;
+        let mut bus = ProposalBus::for_tenant(db.as_ref())?;
         bus.execute_with(db.as_ref(), id, actor, |prop| {
             execute_proposal_in_tenant(db, tenant_dir, actor, display_name, is_agent, prop)
         })

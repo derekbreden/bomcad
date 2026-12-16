@@ -3620,14 +3620,14 @@ fn verify_stock_transfer_payload(
                                 && pos.on_hand > Decimal::ZERO
                             {
                                 match pos.key.bucket {
-                                    StockBucket::Unrestricted => unrestricted += pos.on_hand,
+                                    StockBucket::Unrestricted => unrestricted += pos.available(),
                                     StockBucket::ProjectQStock(_) => q_stock += pos.on_hand,
                                     _ => {}
                                 }
                             }
                         }
                         evidence.insert(
-                            "source_unrestricted_on_hand".to_string(),
+                            "source_unrestricted_available".to_string(),
                             Value::String(unrestricted.to_string()),
                         );
                         evidence.insert(
@@ -4145,6 +4145,33 @@ impl ProposalBus {
             writer_id: writer_id.into(),
             proposals: BTreeMap::new(),
         }
+    }
+
+    /// Keep completed decisions in history. An open price request belongs to one set
+    /// of order terms and the escalation saved with it.
+    pub fn for_tenant(db: &TenantDb) -> ErpResult<Self> {
+        let mut bus = Self::replay(db)?;
+        db.with_reader(|conn| {
+            let mut outdated = Vec::new();
+            for request in bus.proposals.values().filter(|p| {
+                p.kind == "pricing_approval" && !p.status.is_terminal() && p.payload.get("terms").is_some()
+            }) {
+                let id = request.payload["sales_order_id"].as_str().unwrap_or_default();
+                let current = MasterStore::get::<SalesOrderRecord>(conn, id)?
+                    .is_some_and(|stored| {
+                        stored.data.company == request.company
+                            && stored.data.awaiting_price(&request.id, &request.payload)
+                    });
+                if !current {
+                    outdated.push(request.id.clone());
+                }
+            }
+            for id in outdated {
+                bus.proposals.remove(&id);
+            }
+            Ok(())
+        })?;
+        Ok(bus)
     }
 
     /// Deterministically replays all `proposal.*` events from `store`.
@@ -4900,7 +4927,7 @@ impl ProposalBus {
     ) -> ErpResult<Vec<ProposalRecord>> {
         let status_str = status.map(ProposalStatus::as_str);
         let projected_rows = db.query_proposals(company, status_str)?;
-        let replayed = Self::replay(db)?;
+        let replayed = Self::for_tenant(db)?;
 
         let mut by_id: BTreeMap<String, ProposalRecord> = BTreeMap::new();
         for row in projected_rows {
@@ -4912,6 +4939,7 @@ impl ProposalBus {
                     by_id.insert(rec.id.clone(), rec.clone());
                 }
             } else if let Ok(rec) = serde_json::from_str::<ProposalRecord>(&row.payload_json)
+                && rec.kind != "pricing_approval"
                 && actor.can_access_scope(&rec.company, rec.plant.as_ref())
                 && area.is_none_or(|a| rec.area == a)
                 && status.is_none_or(|s| rec.status == s)
@@ -7556,7 +7584,27 @@ fn execute_bus_proposal_internal(
             let to_sloc = StorageLocation::new(
                 get_opt_str(p, &["to_storage_location"]).unwrap_or("RAW1"),
             );
-            let due_date = get_opt_str(p, &["due_date", "expected_delivery"]).map(ToOwned::to_owned);
+            let mut due_date = get_opt_str(p, &["due_date", "expected_delivery", "arrival_date"]).map(ToOwned::to_owned);
+            let expected_seq = db_opt.map(EventStore::latest_seq).transpose()?;
+            if let Some(db) = db_opt {
+                let stock = bomcad_ops::service::transfers::plant_stock_report(
+                    db, actor, &from_co, Some(part_id.to_owned()),
+                ).map_err(|err| ErpError::Validation(err.to_string()))?;
+                if from_co == to_co {
+                    let offset = p["utc_offset_minutes"].as_i64().and_then(|m| i16::try_from(m).ok());
+                    let ship_day = bomcad_erp_core::calendar::business_date(Utc::now(), offset);
+                    let requested = due_date.as_deref().map(str::parse::<NaiveDate>).transpose()
+                        .map_err(|_| ErpError::Validation("Enter a valid transfer arrival date.".into()))?;
+                    let arrival = stock.check_request(
+                        part_id, from_pl.as_str(), to_pl.as_str(), qty, ship_day, requested,
+                    ).map_err(ErpError::Validation)?;
+                    due_date = Some(arrival.to_string());
+                } else {
+                    stock.stock(part_id, from_pl.as_str())
+                        .check_transfer(from_pl.as_str(), part_id, qty, Decimal::ZERO)
+                        .map_err(ErpError::Validation)?;
+                }
+            }
             let segment = get_opt_str(p, &["segment"]).map(ToOwned::to_owned);
 
             let mut result = json!({
@@ -7583,9 +7631,6 @@ fn execute_bus_proposal_internal(
                 EVENT_STO_CREATED,
                 result.clone(),
             );
-            let appended = store.append(&[env])?;
-            let seq = appended.first().and_then(|e| e.seq).unwrap_or(0);
-
             let mut persisted_sto = false;
             if let Some(db) = db_opt {
                 let row = StoRow {
@@ -7602,11 +7647,13 @@ fn execute_bus_proposal_internal(
                     segment: segment.clone(),
                     payload_json: serde_json::to_string(&result)
                         .unwrap_or_else(|_| "{}".to_string()),
-                    updated_seq: seq,
+                    updated_seq: 0,
                     updated_at: Utc::now().to_rfc3339(),
                 };
-                db.upsert_sto(&row)?;
+                bomcad_ops::service::transfers::save_transfer(db, env, row, expected_seq)?;
                 persisted_sto = true;
+            } else {
+                store.append(&[env])?;
             }
             if let Some(obj) = result.as_object_mut() {
                 obj.insert("proj_sto_persisted".to_string(), json!(persisted_sto));
@@ -8885,14 +8932,14 @@ fn execute_bus_proposal_internal(
             let mut updated_master = false;
             let mut audit_note_id: Option<String> = None;
             let mut so_plant = proposal.plant.clone();
-            let mut resolved_line_no = parsed.line_no;
-            let mut resolved_item_id = parsed
+            let resolved_line_no = parsed.line_no;
+            let resolved_item_id = parsed
                 .item_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let mut resolved_approved_unit_price = parsed.approved_unit_price;
+            let resolved_approved_unit_price = parsed.approved_unit_price;
 
             if let Some(db) = db_opt {
                 let note_seq = db.next_sequence(&format!("NOTE-{}", proposal.company.as_str()))?;
@@ -8913,25 +8960,17 @@ fn execute_bus_proposal_internal(
                     }
                     let mut rec = stored.data;
                     so_plant = Some(rec.plant_id.clone());
-                    let matched_line = resolved_line_no
-                        .and_then(|ln| rec.lines.iter().find(|l| l.line_no == ln))
-                        .or_else(|| {
-                            resolved_item_id.as_deref().and_then(|id| {
-                                rec.lines
-                                    .iter()
-                                    .find(|l| l.item_id.as_str().eq_ignore_ascii_case(id))
-                            })
-                        })
-                        .or_else(|| (rec.lines.len() == 1).then(|| &rec.lines[0]));
-                    if let Some(line) = matched_line {
-                        if resolved_line_no.is_none() {
-                            resolved_line_no = Some(line.line_no);
-                        }
-                        if resolved_item_id.is_none() {
-                            resolved_item_id = Some(line.item_id.as_str().to_string());
-                        }
-                        if resolved_approved_unit_price.is_none() {
-                            resolved_approved_unit_price = Some(line.unit_price);
+                    if let Some(terms) = p.get("terms") {
+                        let line = rec.lines.iter().find(|line| {
+                            Some(line.line_no) == resolved_line_no
+                                && Some(line.item_id.as_str()) == resolved_item_id.as_deref()
+                                && Some(line.unit_price) == resolved_approved_unit_price
+                                && rec.price_terms(line) == *terms
+                        });
+                        if line.is_none() || !rec.awaiting_price(&proposal.id, p) {
+                            return Err(ErpError::Validation(
+                                "This price request is out of date. Review the current order before approving.".into(),
+                            ));
                         }
                     }
                     if let Some(ref target_note_id) = parsed.note_id {
@@ -8977,6 +9016,7 @@ fn execute_bus_proposal_internal(
                     "line_no": resolved_line_no,
                     "item_id": resolved_item_id,
                     "approved_unit_price": resolved_approved_unit_price.map(|d| d.normalize().to_string()),
+                    "terms": p.get("terms"),
                     "approved_margin_pct": parsed.approved_margin_pct.map(|d| d.normalize().to_string()),
                     "proposal_id": proposal.id,
                     "summary": audit_body,

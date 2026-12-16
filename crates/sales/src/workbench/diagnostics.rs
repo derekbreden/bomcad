@@ -73,6 +73,8 @@ pub struct SalesOrderLineAvailability {
 #[derive(Debug, Clone, Serialize)]
 pub struct SalesOrderBlocker {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub price_request: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub line_no: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheduled_for: Option<NaiveDate>,
@@ -101,6 +103,7 @@ pub struct SalesOrderDiagnosticsResult {
     pub line_availability: Vec<SalesOrderLineAvailability>,
     pub blockers: Vec<SalesOrderBlocker>,
     pub awaiting_production_until: Option<NaiveDate>,
+    pub price_pending: bool,
     pub can_ship: bool,
     pub can_release: bool,
     pub error_count: usize,
@@ -121,8 +124,8 @@ struct DiagnosticsCompanySnapshot {
     coverage: OrderCoverage,
     invoice_docs: Vec<DocumentRow>,
     price_catalog: SalesMasterCatalog,
-    pricing_approved_lines: BTreeMap<(String, u32, String), Decimal>,
-    pricing_approved_unscoped_orders: BTreeSet<String>,
+    pricing_approved_lines: BTreeMap<(String, u32, String), (Decimal, Value)>,
+    pending_prices: BTreeMap<String, Value>,
 }
 
 impl DiagnosticsCompanySnapshot {
@@ -183,8 +186,7 @@ impl DiagnosticsCompanySnapshot {
             .unwrap_or_default();
         let price_catalog =
             SalesMasterCatalog::rebuild_from_store(db, Some(company)).unwrap_or_default();
-        let mut pricing_approved_lines: BTreeMap<(String, u32, String), Decimal> = BTreeMap::new();
-        let mut pricing_approved_unscoped_orders: BTreeSet<String> = BTreeSet::new();
+        let mut pricing_approved_lines = BTreeMap::new();
         for ev in db
             .query(&EventFilter {
                 company: Some(company.clone()),
@@ -221,16 +223,10 @@ impl DiagnosticsCompanySnapshot {
                 _ => None,
             });
             if let (Some(ln), Some(item), Some(price)) = (line_no, item_id, unit_price) {
-                pricing_approved_lines
-                    .entry((order_id.to_string(), ln, item.to_ascii_uppercase()))
-                    .and_modify(|cur| {
-                        if price < *cur {
-                            *cur = price;
-                        }
-                    })
-                    .or_insert(price);
-            } else if line_no.is_none() && item_id.is_none() && unit_price.is_none() {
-                pricing_approved_unscoped_orders.insert(order_id.to_string());
+                pricing_approved_lines.insert(
+                    (order_id.to_string(), ln, item.to_ascii_uppercase()),
+                    (price, ev.payload["terms"].clone()),
+                );
             }
         }
 
@@ -249,7 +245,7 @@ impl DiagnosticsCompanySnapshot {
             invoice_docs,
             price_catalog,
             pricing_approved_lines,
-            pricing_approved_unscoped_orders,
+            pending_prices: SalesOrderRecord::pending_prices(db, company)?,
         })
     }
 
@@ -707,6 +703,7 @@ fn evaluate_order_with_snapshot(
             line_availability,
             blockers,
             awaiting_production_until: None,
+            price_pending: false,
             can_ship: true,
             can_release: true,
             error_count: 0,
@@ -739,6 +736,7 @@ fn evaluate_order_with_snapshot(
             None => (default_owner, default_contact),
         };
         blockers.push(SalesOrderBlocker {
+            price_request: None,
             line_no: None,
             scheduled_for: None,
             code: code.to_string(),
@@ -1222,8 +1220,7 @@ fn evaluate_order_with_snapshot(
                         line.line_no,
                         line.item_id.as_str().to_ascii_uppercase(),
                     ))
-                    .is_some_and(|min_price| line.unit_price >= *min_price)
-                    || snap.pricing_approved_unscoped_orders.contains(&order.id);
+                    .is_some_and(|(price, terms)| line.unit_price >= *price && order.price_terms(line) == *terms);
                 if line_pricing_approved {
                     push_blocker(
                         &mut blockers,
@@ -1274,6 +1271,18 @@ fn evaluate_order_with_snapshot(
                         Some("ops.sales"),
                         Some(order.id.clone()),
                     );
+                    if let Some(blocker) = blockers.last_mut() {
+                        blocker.line_no = Some(line.line_no);
+                        blocker.price_request = order.notes.iter().find_map(|note| {
+                            let id = note.proposal_id.as_ref()?;
+                            let payload = snap.pending_prices.get(id)?;
+                            (payload["terms"]["line"] == line.line_no && order.awaiting_price(id, payload))
+                                .then(|| id.clone())
+                        });
+                        if blocker.price_request.is_some() {
+                            blocker.suggested_action = "Waiting for Finance to approve this price.".into();
+                        }
+                    }
                 }
             }
         } else if let Some(item_env) = stored_item
@@ -1640,6 +1649,8 @@ fn evaluate_order_with_snapshot(
         order: order.clone(),
         customer: customer_summary,
         awaiting_production_until: awaiting_production_until(&blockers),
+        price_pending: blockers.iter().any(|b| b.severity == "error"
+            && matches!(b.code.as_str(), "BELOW_MARGIN_FLOOR" | "INVALID_UNIT_PRICE")),
         line_availability,
         blockers,
         can_ship,
@@ -1751,6 +1762,7 @@ pub fn get_sales_orders_readiness_summary(
             order.id.clone(),
             json!({
                 "can_ship": diag.can_ship,
+                "price_pending": diag.price_pending,
                 "awaiting_production_until": diag.awaiting_production_until,
                 "can_release": diag.can_release,
                 "error_count": diag.error_count,

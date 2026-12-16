@@ -620,59 +620,33 @@ pub fn request_pricing_approval(
     )?;
     ensure_sales_order_editable(&stored.data, "request pricing approval")?;
 
-    let target_line = if let Some(ln) = req.line_no {
-        stored.data.lines.iter().find(|l| l.line_no == ln)
-    } else if let Some(id) = req
-        .item_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        stored
-            .data
-            .lines
-            .iter()
-            .find(|l| l.item_id.as_str().eq_ignore_ascii_case(id))
-    } else {
-        let diag_below_floor_line =
-            crate::workbench::diagnostics::evaluate_sales_order_diagnostics(
-                db,
-                company.as_str(),
-                &stored.data,
-            )
-            .ok()
-            .and_then(|diag| {
-                stored.data.lines.iter().find(|l| {
-                    let prefix = format!("Line {} (", l.line_no);
-                    diag.blockers
-                        .iter()
-                        .any(|b| b.code == "BELOW_MARGIN_FLOOR" && b.title.starts_with(&prefix))
-                })
-            });
-        diag_below_floor_line.or_else(|| stored.data.lines.first())
-    };
-
-    let resolved_line_no = target_line.map(|l| l.line_no).or(req.line_no);
-    let resolved_item_id = target_line
-        .map(|l| l.item_id.as_str().to_string())
-        .or_else(|| normalize_opt_text(req.item_id));
-    let approved_unit_price = target_line.map(|l| l.unit_price.normalize().to_string());
+    let diagnostics = crate::workbench::diagnostics::evaluate_sales_order_diagnostics(
+        db, company.as_str(), &stored.data,
+    )?;
+    let mut candidates = stored.data.lines.iter().filter(|line| {
+        req.line_no.is_none_or(|n| line.line_no == n)
+            && req.item_id.as_deref().is_none_or(|item| line.item_id.as_str().eq_ignore_ascii_case(item.trim()))
+            && diagnostics.blockers.iter().any(|b| b.code == "BELOW_MARGIN_FLOOR" && b.line_no == Some(line.line_no))
+    });
+    let line = candidates.next().ok_or_else(|| WorkbenchError::Validation(
+        "Reopen the order to check which line needs price approval.".into()
+    ))?;
+    if candidates.next().is_some() {
+        return Err(WorkbenchError::Validation("Choose the line to approve.".into()));
+    }
+    let resolved_line_no = line.line_no;
+    let resolved_item_id = line.item_id.as_str().to_string();
+    let approved_unit_price = line.unit_price.normalize().to_string();
+    let terms = stored.data.price_terms(line);
 
     let mut updated = stored.data;
     let note_seq = db.next_sequence(&format!("NOTE-{}", company.as_str()))?;
     let note_id = format!("NOTE-{note_seq:04}");
 
     let reason_text = normalize_opt_text(req.reason).unwrap_or_else(|| {
-        let item_suffix = resolved_item_id
-            .as_deref()
-            .map(|id| format!(" ({id})"))
-            .unwrap_or_default();
-        format!(
-            "Commercial pricing margin-floor override requested by {} for sales order {}{}",
-            caller.display_label(),
-            updated.id,
-            item_suffix
-        )
+        format!("{} requested {} {} each for {} on {} line {}.",
+            caller.display_label(), approved_unit_price, updated.currency.as_str(),
+            resolved_item_id, updated.id, resolved_line_no)
     });
 
     let payload_val = json!({
@@ -681,6 +655,7 @@ pub fn request_pricing_approval(
         "line_no": resolved_line_no,
         "item_id": &resolved_item_id,
         "approved_unit_price": &approved_unit_price,
+        "terms": terms,
         "approved_margin_pct": req.approved_margin_pct,
         "reason": &reason_text,
         "note_id": &note_id,
@@ -694,7 +669,7 @@ pub fn request_pricing_approval(
             kind: "pricing_approval".to_string(),
             company: company.clone(),
             plant: Some(updated.plant_id.clone()),
-            title: format!("Pricing margin-floor approval for {}", updated.id),
+            title: format!("{} · {} at {} {} each", updated.id, resolved_item_id, approved_unit_price, updated.currency.as_str()),
             summary: reason_text.clone(),
             source: ProposalSource::Human,
             required_roles: vec![],
@@ -703,6 +678,16 @@ pub fn request_pricing_approval(
         },
     )?;
 
+    if let Some(existing) = updated.notes.iter().find(|note| note.proposal_id.as_ref() == Some(&proposal.id)) {
+        return Ok(PricingApprovalOutcome {
+            payload: json!({
+                "staged_for_approval": true, "proposal_id": &proposal.id, "proposal": &proposal.proposal_json,
+                "order": &updated, "sales_order": &updated, "audit_note": existing,
+                "message": "This price already has an approval request."
+            }),
+            events: Vec::new(),
+        });
+    }
     let escalation_note = SalesOrderNoteRecord {
         id: note_id,
         created_at: Utc::now().to_rfc3339(),
@@ -1269,6 +1254,7 @@ mod tests {
                 "line_no": 1,
                 "item_id": "PART-A",
                 "approved_unit_price": "80",
+                "terms": so.price_terms(&so.lines[0]),
                 "approved_margin_pct": "12",
             }),
         );

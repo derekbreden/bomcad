@@ -186,6 +186,11 @@ impl MasterEngine {
             permissions_for_master_kind(kind, MasterWriteAction::Update),
         )?;
         validate_master_update_governance(db, actor, kind, id, &payload, wip_lookup)?;
+        let payload = if kind == EntityKind::SalesOrder {
+            crate::sales_prices::prepare_edit(db, actor, id, payload)?
+        } else {
+            payload
+        };
         dispatch_master_entity!(kind, update_typed, db, actor, id, expected_version, payload)
     }
 
