@@ -260,7 +260,7 @@ export function printLedgerTable(options: {
         `<tr>${row
           .map(
             (cell, idx) =>
-              `<td style="${rightSet.has(idx) ? "text-align:right;font-variant-numeric:tabular-nums;" : ""}${idx === 0 ? "white-space:nowrap;" : ""}">${escapeHtml(cell)}</td>`,
+              `<td style="${rightSet.has(idx) ? "text-align:right;font-variant-numeric:tabular-nums;" : "overflow-wrap:anywhere;"}">${escapeHtml(cell)}</td>`,
           )
           .join("")}</tr>`,
     )
