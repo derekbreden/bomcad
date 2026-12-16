@@ -5,6 +5,7 @@ import type {
 import { sampleCompanies, type SampleProfile } from "../../lib/studios";
 import type { QuoteStudy } from "../engineering/quoteStudy";
 import type { TenantMemberDto } from "../../types/domain";
+import { sampleRelease } from "./sampleRelease";
 import { listSampleIssues } from "./sampleIssueList";
 import seed from "../../../../../crates/samples/src/software_project.json";
 
@@ -19,7 +20,7 @@ import { blockerText, needsBlockerCleared, startsHere } from "./ticketActions";
 type BoardActions = Pick<typeof issuesApi,
   "listProjects" | "createProject" | "updateProject" | "getBoard" | "getMetrics" |
   "listIssues" | "createIssue" | "getIssue" | "updateIssue" | "transitionIssue" | "addComment" |
-  "addLink" | "removeLink" | "listSprints" | "createSprint" | "startSprint" | "completeSprint"
+  "addLink" | "removeLink" | "listSprints" | "createSprint" | "startSprint" | "completeSprint" | "releaseReview" | "decideRelease"
 >;
 
 const now = () => new Date().toISOString();
@@ -206,6 +207,7 @@ export function sampleIssues(today: string, profile: SampleProfile = "local_serv
     project.next_issue_number++;
     return detail;
   };
+  const release = sampleRelease(details, projects, sprints);
   const transition = (detail: IssueDetail, request: TransitionIssueRequest, by = "You") => {
     const { issue } = detail;
     checkVersion(issue, request.expected_version);
@@ -227,6 +229,7 @@ export function sampleIssues(today: string, profile: SampleProfile = "local_serv
     } else if (proof) {
       throw new Error("Record measured revisions on a fit review during verification.");
     }
+    const verification = release.verify(detail, request, by, at);
     recordPurchase(issue, request, by, at);
     const study = reviewedStudy(issue);
     if (study || fit) {
@@ -245,7 +248,7 @@ export function sampleIssues(today: string, profile: SampleProfile = "local_serv
     setStatus(detail, step.to);
     issue.resolution = open(issue) ? null : step.outcome ?? request.resolution ?? "done";
     issue.version++;
-    if (request.comment?.trim()) addComment(detail, request.comment.trim(), by, !!issue.custom_fields.purchase, at);
+    if (request.comment?.trim()) addComment(detail, request.comment.trim(), by, !!issue.custom_fields.purchase || verification, at);
     refreshActions();
     return read(detail);
   };
@@ -276,6 +279,8 @@ export function sampleIssues(today: string, profile: SampleProfile = "local_serv
       Object.assign(sprint, { state: "active", started_at: now() });
       return structuredClone(sprint);
     },
+    releaseReview: async (_, key, id) => release.read(key, id),
+    decideRelease: async (_, key, id, request) => release.decide(key, id, request),
     completeSprint: async (_, key, id, { rollover_sprint_id } = {}) => {
       const sprint = projectSprints(key).find((s) => s.id === id && s.state === "active");
       if (!sprint) throw new Error("Choose the active sprint.");

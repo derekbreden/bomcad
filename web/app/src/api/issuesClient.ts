@@ -1,5 +1,5 @@
 import type { FitVerification } from "../areas/issues/fitReview";
-import { apiDownloadBinary, apiRequest } from "./client";
+import { apiDownloadBinary, apiRequest, type OpenApiSchemas } from "./client";
 
 export type BoardKind = "kanban" | "scrum";
 export type StatusCategory = "todo" | "in_progress" | "done";
@@ -200,6 +200,11 @@ export interface IssuePage {
   limit: number;
   offset: number;
 }
+
+export type ReleaseTicket = OpenApiSchemas["ReleaseTicket"];
+export type ReleaseReview = OpenApiSchemas["ReleaseReview"];
+export type ReleaseDecision = OpenApiSchemas["ReleaseDecision"];
+export type DecideReleaseRequest = OpenApiSchemas["DecideReleaseRequest"];
 
 export interface BoardColumn {
   status: WorkflowStatus;
@@ -420,6 +425,13 @@ export const issuesApi = {
       `/tenants/${enc(tenant)}/issues/projects/${enc(projectKey)}/sprints/${enc(sprintId)}/start`,
       { method: "POST", body: {} },
     ),
+
+  releaseReview: (tenant: string, project: string, sprint: string) =>
+    apiRequest<ReleaseReview>(`/tenants/${enc(tenant)}/issues/projects/${enc(project)}/sprints/${enc(sprint)}/release`),
+
+  decideRelease: (tenant: string, project: string, sprint: string, body: DecideReleaseRequest) =>
+    apiRequest<ReleaseReview>(`/tenants/${enc(tenant)}/issues/projects/${enc(project)}/sprints/${enc(sprint)}/release`,
+      { method: "POST", body }),
 
   completeSprint: (
     tenant: string,

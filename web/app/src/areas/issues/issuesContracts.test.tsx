@@ -10,6 +10,7 @@ import type { AuthMeResponse } from "../../api/client";
 import type {
   BoardView,
   CreateIssueRequest,
+  DecideReleaseRequest,
   IssueDetail,
   IssueProject,
   IssueRecord,
@@ -479,6 +480,39 @@ describe("Ticket board", () => {
     expect(requests.filter((r) => r.method === "POST").map((r) => r.body)).toEqual([
       { expected_version: 4, action: "Decline purchase", resolution: null, comment: "Repair the existing lift." },
     ]);
+  });
+
+  it("rechecks a private release decision before copying a report to support", async () => {
+    const { issues } = browserWork();
+    const board = await issues.getBoard(TENANT, "APP");
+    const id = board.active_sprint!.id;
+    mockIssuesFetch(async ({ method, path, body }) => {
+      if (path.endsWith("/issues/projects")) return jsonResp([board.project]);
+      if (path.endsWith("/board")) return jsonResp(board);
+      if (path.endsWith("/sprints")) return jsonResp(await issues.listSprints(TENANT, "APP"));
+      if (path.endsWith("/sprints/" + id + "/release")) {
+        return jsonResp(method === "POST"
+          ? await issues.decideRelease(TENANT, "APP", id, body as DecideReleaseRequest)
+          : await issues.releaseReview(TENANT, "APP", id));
+      }
+      return jsonResp({});
+    });
+    renderLiveIssues();
+    fireEvent.click(await screen.findByRole("tab", { name: "Release" }));
+    expect(await screen.findByText(/Sam Rivera · 5 pts/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Record hold" }));
+    const hold = within(await screen.findByRole("dialog"));
+    fireEvent.change(hold.getByRole("textbox"), { target: { value: "Private alert from Oakridge." } });
+    fireEvent.click(hold.getByRole("button", { name: "Confirm hold" }));
+    await screen.findByText("On hold");
+    fireEvent.click(screen.getByRole("button", { name: "Support handoff" }));
+    const preview = await screen.findByRole("dialog");
+    expect(preview).toHaveTextContent("APP-2 · Follow APP-1");
+    expect(preview).not.toHaveTextContent(/Oakridge|Maya Chen|Private alert/);
+    await issues.updateIssue(TENANT, "APP-1", { expected_version: 1, assignee_id: "Mia" });
+    fireEvent.click(within(preview).getByRole("button", { name: "Copy for support" }));
+    expect(await within(preview).findByRole("alert")).toHaveTextContent("The release changed");
+    expect(preview).not.toHaveTextContent("APP-2");
   });
 
   it("includes a drawer subtask in both its parent’s board and a search for that sprint", async () => {

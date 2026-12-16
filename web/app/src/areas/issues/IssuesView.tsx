@@ -17,6 +17,8 @@ import { countOf, todayIsoDate } from "../../lib/format";
 import { ticketMatch } from "./ticketSearch";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
+import { outsideSprint } from "./release";
+import { ReleasePanel } from "./ReleaseReview";
 import { PurchaseCard } from "./PurchaseDecision";
 import { purchase } from "./purchase";
 import { IssueDetailDrawer } from "./IssueDetailDrawer";
@@ -28,7 +30,7 @@ import {
   RESOLUTION_LABELS, STATUS_CATEGORY_LABELS, statusCategoryColor,
 } from "./issueLabels";
 
-type IssuesTab = "board" | "backlog" | "list" | "metrics";
+type IssuesTab = "board" | "release" | "backlog" | "list" | "metrics";
 type ListSortKey = "key" | "title" | "priority" | "status" | "due" | "points";
 
 const LIST_LINKED_ENTITY_KINDS: LinkedEntityKind[] = [
@@ -717,7 +719,7 @@ function TicketBoard() {
     return () => window.removeEventListener("resize", resize);
   }, []);
 
-  const [activeTab, setActiveTab] = useState<IssuesTab>("board");
+  const [view, setActiveTab] = useState<IssuesTab>("board");
   const [selectedProjectKey, setSelectedProjectKey] = useState("");
   const [pendingProjectFromHint, setPendingProjectFromHint] = useState<string | null>(null);
   const [selectedSprintId, setSelectedSprintId] = useState("");
@@ -795,6 +797,8 @@ function TicketBoard() {
     [projects, selectedProjectKey],
   );
   const activeProjectKey = activeProject?.key ?? "";
+  const software = !!activeProject && followsPreset(activeProject.workflow, "software");
+  const activeTab = view === "release" && !software ? "board" : view;
   usePageAddress(activeTenant, activeProjectKey && !pendingProjectFromHint
     ? issueHash(activeProjectKey, selectedIssueKey) : undefined);
   const members = membersQuery.data?.members ?? [];
@@ -946,11 +950,17 @@ function TicketBoard() {
     try {
       await workBoard.updateIssue(activeTenant, issue.key, { expected_version: issue.version, sprint_id: sprintId });
       invalidateIssues();
-      pushToast({ tone: "ok", title: `Moved ${issue.key} to ${sprintId ? (sprintNames.get(sprintId) ?? "sprint") : "Backlog"}` });
+      const target = movableSprints.find(s => s.id === sprintId);
+      if (software && outsideSprint(issue.due_date, target)) {
+        setSelectedIssueKey(issue.key);
+        pushToast({ tone: "warn", title: issue.key + " is due " + formatShortIssueDate(issue.due_date) + ", outside " + target?.name });
+      } else {
+        pushToast({ tone: "ok", title: "Moved " + issue.key + " to " + (target?.name ?? "Backlog") });
+      }
     } catch (err) {
       reportApiError(`Move ${issue.key}`, err);
     }
-  }, [activeTenant, canWrite, invalidateIssues, pushToast, reportApiError, sprintNames]);
+  }, [activeTenant, canWrite, invalidateIssues, pushToast, reportApiError, movableSprints, software]);
 
   const sprintCompletionCounts = useMemo(() => {
     if (!completeSprintTarget) return { open: 0, done: 0 };
@@ -1079,7 +1089,7 @@ function TicketBoard() {
       <div className="view-header ticket-heading">
         <div className="page-header-left" style={{ alignItems: "center" }}>
           <h1 className="view-title">Ticket board</h1>
-          <select className="select inline-select" aria-label="Select ticket project" data-testid="issues-project-select" value={activeProjectKey} onChange={(e) => { setSelectedProjectKey(e.target.value); setSelectedSprintId(""); setFilterStatus(""); setAllProjects(false); }}>
+          <select className="select inline-select" aria-label="Select ticket project" data-testid="issues-project-select" value={activeProjectKey} onChange={(e) => { setSelectedProjectKey(e.target.value); setSelectedSprintId(""); if (view === "release") setActiveTab("board"); setFilterStatus(""); setAllProjects(false); }}>
             {projects.map((p) => <option key={p.key} value={p.key}>{p.key} · {p.name}{p.archived ? " (archived)" : ""}</option>)}
           </select>
           {!narrow && totals}
@@ -1088,7 +1098,12 @@ function TicketBoard() {
           <div className="view-actions">
             {!narrow && projectActions}
             <button type="button" className="btn btn-primary" data-testid="issues-new-issue-btn" aria-label={createLabel}
-              onClick={() => { setProjectTools(false); setCreateIssueSprintId(undefined); setCreateIssueOpen(true); }}>
+              onClick={() => {
+                setProjectTools(false);
+                const release = activeTab === "release" ? activeBoardSprint ?? sprints[0] : undefined;
+                setCreateIssueSprintId(release?.state === "completed" ? null : release?.id);
+                setCreateIssueOpen(true);
+              }}>
               <Plus size={14} />{narrow ? "New" : createLabel}
             </button>
             {narrow && <button type="button" className="btn btn-icon" aria-label="Project actions" title="Project actions"
@@ -1101,6 +1116,7 @@ function TicketBoard() {
       <div className="subtabs" role="tablist" aria-label="Ticket views">
         {([
           { id: "board", label: "Board", testId: "issues-tab-board" },
+          ...(software ? [{ id: "release", label: "Release", testId: "issues-tab-release" }] : []),
           { id: "backlog", label: "Backlog", testId: "issues-tab-backlog", count: board?.backlog_count },
           { id: "list", label: "List & Query", testId: "issues-tab-list" },
           { id: "metrics", label: "Metrics", testId: "issues-tab-metrics" },
@@ -1121,6 +1137,22 @@ function TicketBoard() {
           startingSprintId={startingSprintId}
         />
       )}
+
+      {activeTab === "release" && activeProject && (activeBoardSprint || sprints.length
+        ? <ReleasePanel key={activeProjectKey + (activeBoardSprint ?? sprints[0]).id}
+            tenant={activeTenant} project={activeProject} sprint={activeBoardSprint ?? sprints[0]} sprints={sprints}
+            members={members} names={memberNames} statusNames={statusNames} canWrite={canWrite}
+            openTicket={key => {
+              const project = key.split("-")[0];
+              if (project !== activeProjectKey) { setSelectedProjectKey(project); setSelectedSprintId(""); setActiveTab("board"); }
+              setSelectedIssueKey(key);
+            }}
+            selectSprint={setSelectedSprintId} refresh={invalidateIssues} />
+        : <section className="work-empty">
+            <h2>Plan a release</h2>
+            <p>Group the work and verification for one release in a sprint.</p>
+            {canWrite && <button className="btn btn-primary" onClick={() => setCreateSprintOpen(true)}>Create sprint</button>}
+          </section>)}
 
       {activeTab === "backlog" && activeProject && (
         <div style={S.stack}>

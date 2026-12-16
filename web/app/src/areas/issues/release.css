@@ -1,0 +1,39 @@
+.release-view { container-type: inline-size; display: grid; grid-template-columns: minmax(0, 1fr);
+  gap: 14px; min-width: 0; overflow-wrap: anywhere; font-size: var(--fs-sm); }
+.release-view :is(h2, h3, p), .release-form p { margin: 0; }
+.release-meta, .release-head, .release-actions, .release-load { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.release-meta { font-size: var(--fs-xs); color: var(--ink-secondary); }
+.release-meta select { width: auto; max-width: 100%; min-width: 0; }
+.release-head { justify-content: space-between; }
+.release-head h2 { font-size: 21px; font-weight: 620; letter-spacing: -.025em; }
+.release-head p { color: var(--ink-secondary); margin-top: 4px; }
+.release-load { gap: 6px; }
+.release-load button[aria-pressed=true] { border-color: var(--accent-ink); color: var(--accent-ink); }
+.release-view .release-group { margin: 0; }
+.release-group h3 { font-size: var(--fs-sm); font-weight: 610; padding-bottom: 6px; }
+.release-group h3 span { margin-left: 4px; color: var(--ink-muted); font-weight: 450; }
+.release-row { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 1.8fr) minmax(0, 2.5fr) 74px;
+  gap: 12px; align-items: center; padding: 8px 0; border-top: 1px solid var(--line-default); }
+.release-ticket { font: inherit; color: var(--ink-primary); cursor: pointer; background: none; padding: 0;
+  text-align: left; border: none; font-weight: 530; overflow-wrap: anywhere; line-height: 1.4; }
+.release-ticket span { color: var(--accent-ink); display: inline-block; margin-right: 6px; font-weight: 600; }
+.release-ticket:hover { text-decoration: underline; }
+.release-row small, .release-history small { display: block; font-size: var(--fs-xs);
+  color: var(--ink-secondary); line-height: 1.45; font-weight: 430; }
+.release-history small { padding: 5px 0; }
+.release-history summary { cursor: pointer; font-weight: 520; padding-block: 6px; }
+.release-history p, .release-copy { line-height: 1.55; white-space: pre-wrap; }
+.release-history p { padding: 6px 0; }
+.release-form label { display: grid; gap: 6px; }
+.release-copy { user-select: all; }
+@container (max-width: 650px) {
+  .release-view .release-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 68px; gap: 6px; padding: 10px 0; }
+  .release-ticket { grid-column: 1/-1; font-size: 14px; }
+  .release-owner, .release-row > span { font-size: var(--fs-xs); }
+  .release-owner small { display: inline; margin-left: 5px; }
+  .release-head h2 { font-size: 18px; }
+  .release-meta select { flex: 1 1 0; }
+  .release-meta { gap: 4px; }
+  .release-actions, .release-load { gap: 5px; }
+  .release-view .btn, .release-view .filter-chip { min-height: 32px; font-size: var(--fs-xs); padding-inline: 8px; }
+}

@@ -23,7 +23,8 @@ import { recordRoute } from "../../lib/records";
 import { useOpenRecord } from "../../components/RecordLink";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { TenantMemberDto } from "../../types/domain";
-import { actionEvidence, ISSUE_TYPE_LABELS, ISSUE_TYPE_OPTIONS, LINKED_ENTITY_LABELS, LINKED_ENTITY_OPTIONS, PRIORITY_LABELS, PRIORITY_OPTIONS, RELATION_LABELS, RESOLUTION_LABELS, RESOLUTION_OPTIONS, fileToBase64Payload, formatActivityAction, formatAttachmentBytes, formatDurationMinutes, formatIssueStatusLabel, formatShortIssueDate, isIssueOverdue, memberInitials, parseDurationToMinutes, priorityTone, resolveIssueMemberName, statusCategoryColor } from "./issueLabels";
+import { isCheck, outsideSprint, positiveResolution } from "./release";
+import { actionEvidence, followsPreset, ISSUE_TYPE_LABELS, ISSUE_TYPE_OPTIONS, LINKED_ENTITY_LABELS, LINKED_ENTITY_OPTIONS, PRIORITY_LABELS, PRIORITY_OPTIONS, RELATION_LABELS, RESOLUTION_LABELS, RESOLUTION_OPTIONS, fileToBase64Payload, formatActivityAction, formatAttachmentBytes, formatDurationMinutes, formatIssueStatusLabel, formatShortIssueDate, isIssueOverdue, memberInitials, parseDurationToMinutes, priorityTone, resolveIssueMemberName, statusCategoryColor } from "./issueLabels";
 
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const BORDER = "1px solid var(--border-subtle, var(--line-default))";
@@ -120,7 +121,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
   const [drafts, setDrafts] = useState({ title: "", description: "", parent: "", points: "", estimate: "" });
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [copyAddress, setCopyAddress] = useState("");
-  const [transitionPrompt, setTransitionPrompt] = useState<{ version: number; transition: WorkflowTransition; order?: string; balance?: string; resolution: IssueResolution; comment: string } | null>(null);
+  const [transitionPrompt, setTransitionPrompt] = useState<{ version: number; transition: WorkflowTransition; order?: string; balance?: string; resolution: IssueResolution; failed?: boolean; comment: string } | null>(null);
   const [linkForm, setLinkForm] = useState(INITIAL_LINK_FORM);
   const linkTarget = linkForm.mode === "issue"
     ? linkedTicket(linkForm.ticket)
@@ -176,6 +177,10 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
     return map;
   }, [members]);
 
+  const software = !!project && followsPreset(project.workflow, "software");
+  const checking = software && issue && isCheck(issue);
+  const openSubtasks = software ? detail?.children.filter(c => c.issue_type === "subtask" && c.status_category !== "done") ?? [] : [];
+  const duplicate = software && detail?.links.some(l => l.target.kind === "issue" && l.target.relation === "duplicates");
   const visibleTransitions = useMemo(() => (detail ? detail.allowed_transitions.filter((tr) => !(caps.is_agent && tr.human_only)) : []), [detail, caps.is_agent]);
   const projectSprints = useMemo(() => (issue ? sprints.filter((s) => s.project_key === issue.project_key && (s.state !== "completed" || s.id === issue.sprint_id)) : sprints), [sprints, issue]);
 
@@ -232,7 +237,9 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
       return;
     }
     if (tr.require_resolution || tr.require_comment || tr.outcome || tr.human_only || tr.lead_only) {
-      setTransitionPrompt({ version: issue.version, transition: tr, resolution: "done", comment: "" });
+      const resolution = duplicate ? "duplicate" : openSubtasks.length ? "wont_do" : checking ? "done" :
+        software && issue.issue_type === "bug" ? "fixed" : "done";
+      setTransitionPrompt({ version: issue.version, transition: tr, resolution, comment: "" });
       return;
     }
     executeTransition(tr);
@@ -242,15 +249,28 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
   const limited = !!study && transitionPrompt?.transition.outcome === "limited_approval";
   const checkingBudget = offer && transitionPrompt?.transition.name === "Verify budget";
   const balance = checkingBudget ? cents(transitionPrompt?.balance ?? "") : null;
-  const canConfirm = transitionPrompt && (!checkingBudget || (balance !== null && balance >= total(offer))) && (!limited || !!transitionPrompt.order) && !busyAction && !staleDecision &&
-    (!transitionPrompt.transition.require_comment || Boolean(transitionPrompt.comment.trim()));
+  const testResult = checking && transitionPrompt?.transition.require_resolution && positiveResolution(transitionPrompt.resolution);
+  const unfinished = openSubtasks.length && transitionPrompt?.transition.require_resolution && positiveResolution(transitionPrompt.resolution);
+  const canConfirm = transitionPrompt && !unfinished && (!checkingBudget || (balance !== null && balance >= total(offer))) && (!limited || !!transitionPrompt.order) && !busyAction && !staleDecision &&
+    (!(transitionPrompt.transition.require_comment || testResult) || Boolean(transitionPrompt.comment.trim()));
   const handleConfirmTransition = (ev: React.FormEvent) => {
     ev.preventDefault();
     if (!transitionPrompt || !canConfirm) return;
+    if (issue && checking && transitionPrompt.failed) {
+      void runAction("Record failed check", async () => {
+        await workBoard.addComment(tenant, issue.key, {
+          body: "Check failed · " + transitionPrompt.comment.trim(), internal_only: true,
+        });
+        setTransitionPrompt(null);
+        setActiveTab("comments");
+        pushToast({ tone: "warn", title: issue.key + " stays open for verification" });
+      });
+      return;
+    }
     executeTransition(
       transitionPrompt.transition,
       transitionPrompt.transition.require_resolution ? transitionPrompt.resolution : null,
-      limited ? transitionPrompt.order + "\n" + transitionPrompt.comment.trim() : transitionPrompt.comment.trim() || null,
+      checking && !testResult ? null : limited ? transitionPrompt.order + "\n" + transitionPrompt.comment.trim() : transitionPrompt.comment.trim() || null,
       balance,
     );
   };
@@ -396,6 +416,8 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
     {Array.from(new Set(issue?.blocked_by)).map((key) => /^[A-Z][A-Z0-9]+-\d+$/.test(key)
       ? <button className="btn-link work-hold" key={key} onClick={() => onSelectIssue(key)}>Waiting on {key}</button>
       : <span className="work-hold" key={key}>Waiting on {key}</span>)}
+    {openSubtasks.map(child => <button type="button" className="btn-link work-hold" key={child.key}
+      onClick={() => onSelectIssue(child.key)}>Finish {child.key} before claiming a fix</button>)}
     {leadDecision && !study && <span className="cell-muted">{decisionOwner(resolveIssueMemberName(project?.lead_id, memberNames, "project lead"))}</span>}
   </>;
   const concise = compact && !expanded;
@@ -413,7 +435,8 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
           <button type="button" key={tr.name} className={active || quickResolve || recommended ? "btn btn-primary" : "btn"}
             disabled={Boolean(busyAction)}
             onClick={() => quickResolve ? executeTransition(tr, "done") : handleTransitionClick(tr)}>
-            {quickResolve && <Check size={14} />}{fit && tr.name === "Record verification" ? "Check a correction" : tr.name}
+            {quickResolve && <Check size={14} />}{fit && tr.name === "Record verification" ? "Check a correction" :
+              software && tr.name === "Resolve" ? openSubtasks.length ? "Close without a fix" : checking ? "Record result" : tr.name : tr.name}
           </button>
         );
       })}
@@ -422,10 +445,10 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
     {transitionPrompt && visibleTransitions.some((tr) => tr.name === transitionPrompt.transition.name) && (
       <form onSubmit={handleConfirmTransition} style={{ ...SUBTLE_BOX, display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px" }}>
         <span style={{ fontSize: "13px", fontWeight: 600, color: "var(--text-primary)" }}>
-          {transitionPrompt.transition.name} · {offer ? cost(offer) + " · " + offer.quote : study
+          {checking ? "Verification · " + issue.key : <>{transitionPrompt.transition.name} · {offer ? cost(offer) + " · " + offer.quote : study
             ? study.partId + " · Rev " + study.toRevision + " · " + study.quantity + " " + study.unit
             : fit && issue && transitionPrompt.transition.outcome === "approved" ? fitVerified(issue)?.candidate.file
-            : formatIssueStatusLabel(transitionPrompt.transition.to, statusNames)}
+            : formatIssueStatusLabel(transitionPrompt.transition.to, statusNames)}</>}
           {!study && !offer && transitionPrompt.transition.outcome && " · " + RESOLUTION_LABELS[transitionPrompt.transition.outcome]}
         </span>
         {checkingBudget && <BudgetCheck offer={offer} value={transitionPrompt.balance ?? ""}
@@ -438,21 +461,31 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
           </select>
         </label>}
         {transitionPrompt.transition.require_resolution && (
-          <select className="select inline-select" aria-label="Resolution" value={transitionPrompt.resolution} onChange={(ev) => setTransitionPrompt((p) => (p ? { ...p, resolution: ev.target.value as IssueResolution } : p))}>
-            {RESOLUTION_OPTIONS.map((res) => <option key={res} value={res}>{RESOLUTION_LABELS[res]}</option>)}
+          <select className="select inline-select" aria-label="Resolution" value={transitionPrompt.failed ? "failed" : transitionPrompt.resolution}
+            onChange={(ev) => {
+              const failed = ev.target.value === "failed";
+              const resolution = failed ? "done" : ev.target.value as IssueResolution;
+              setTransitionPrompt(p => p && { ...p, resolution, failed, comment: checking ? "" : p.comment });
+            }}>
+            {checking && !openSubtasks.length && <option value="failed">Failed · keep open</option>}
+            {RESOLUTION_OPTIONS.filter(res => !checking || res !== "fixed").map((res) => <option key={res} value={res}
+              disabled={!!openSubtasks.length && positiveResolution(res)}>{checking && res === "done" ? "Passed" : RESOLUTION_LABELS[res]}</option>)}
           </select>
         )}
-        {transitionPrompt.transition.require_comment && (
+        {(transitionPrompt.transition.require_comment || testResult) && (
           <label style={{ ...COL, flexBasis: "100%", fontSize: "13px" }}>
-            {limited ? "Reason for this exception" : actionEvidence(transitionPrompt.transition.name)}
+            {transitionPrompt.failed ? "What failed? · Internal only" :
+              testResult ? "What you tested and what passed · Internal only" :
+              limited ? "Reason for this exception" : actionEvidence(transitionPrompt.transition.name)}
             <textarea className="textarea" autoFocus={!checkingBudget} rows={2} value={transitionPrompt.comment} required
               onChange={(ev) => setTransitionPrompt((p) => (p ? { ...p, comment: ev.target.value } : p))} />
           </label>
         )}
+        {checking && !testResult && <span className="work-hold">Closing without a pass leaves this check outstanding.</span>}
         {staleDecision && <span className="work-hold" role="alert">This ticket changed. Review it and choose an action again.</span>}
         <button type="submit" className="btn btn-primary btn-xs" data-testid="issue-transition-confirm-btn" disabled={!canConfirm}>
           {offer && transitionPrompt.transition.outcome === "approved" ? "Approve " + cost(offer) :
-            study && transitionPrompt.transition.outcome === "approved" ? "Approve Rev " + study.toRevision : "Confirm"}
+            study && transitionPrompt.transition.outcome === "approved" ? "Approve Rev " + study.toRevision : transitionPrompt.failed ? "Record failure" : testResult ? "Record pass" : "Confirm"}
         </button>
         <button type="button" className="btn btn-ghost btn-xs" onClick={() => setTransitionPrompt(null)}>Cancel</button>
       </form>
@@ -963,6 +996,13 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
                   <span style={{ fontSize: "12.5px", color: "var(--text-primary)" }}>{currentSprint?.name ?? "Backlog"}</span>
                 )}
               </MetaRow>
+
+              {software && issue.due_date && outsideSprint(issue.due_date, currentSprint) && <div style={COL}>
+                <span className="work-hold">Due {formatShortIssueDate(issue.due_date)}, outside this sprint</span>
+                {canWrite && currentSprint?.end_date && <button className="btn-link" disabled={!!busyAction}
+                  onClick={() => void patchIssue({ due_date: currentSprint.end_date }, "Update due date")}>
+                  Move due date to {formatShortIssueDate(currentSprint.end_date)}</button>}
+              </div>}
 
               <MetaRow label="Parent" right={issue.parent_key && <button type="button" className="btn-link mono" style={{ fontSize: "11.5px" }} onClick={() => onSelectIssue(issue.parent_key!)}>Open {issue.parent_key}</button>}>
                 {canWrite ? (
