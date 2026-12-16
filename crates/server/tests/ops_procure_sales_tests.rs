@@ -51,6 +51,7 @@ async fn end_to_end_work_orders_procurement_and_sales_orders() {
         "/api/tenants/{tenant}/procure/one-time-vendor-requests/{id}/reject",
         "/api/tenants/{tenant}/procure/buyer-queue",
         "/api/tenants/{tenant}/procure/non-stock/{pr_id}/trace",
+        "/api/tenants/{tenant}/sales/orders/{id}/margin",
         "/api/tenants/{tenant}/sales/orders/{id}/ship",
         "/api/tenants/{tenant}/sales/orders/{id}/reschedule",
         "/api/tenants/{tenant}/sales/orders/{id}/cancel",
@@ -986,6 +987,48 @@ async fn end_to_end_work_orders_procurement_and_sales_orders() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{so_ship}");
+
+    let margin_path = format!("/api/tenants/ops-exec-co/sales/orders/{so_id}/margin");
+    let (st, _, shipped) = send_json(
+        &router, json_req(Method::GET, &margin_path, Some(&owner_auth), None, None),
+    ).await;
+    assert_eq!(st, StatusCode::OK, "{shipped}");
+    assert_eq!(shipped["data"]["lines"][0]["unbilled"], "5");
+    assert!(shipped["data"]["contribution"].is_null());
+    let money = |value: &Value| value.as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap();
+    let cost = money(&so_ship["data"]["shipment"]["total_cogs"]["amount"]);
+    assert_eq!(money(&shipped["data"]["goods_cost"]), cost);
+    for (op, body) in [
+        ("create", json!({
+            "company":"US01", "invoice_id":"INV-ACME", "date":"2026-06-22",
+            "customer_id":"C-ACME", "customer_name":"Acme Robotics", "tax_amount":"30.00",
+            "lines":[{"part_id":"FG-BRACKET", "description":"Machined Bracket", "quantity":"5", "unit_price":"120.00"}]
+        })),
+        ("credit", json!({
+            "company":"US01", "credit_id":"CR-ACME", "date":"2026-06-23",
+            "customer_id":"C-ACME", "customer_name":"Acme Robotics", "apply_to_invoice_id":"INV-ACME",
+            "amount":"120.00", "tax_amount":"6.00",
+            "rma_restock":{"part_id":"FG-BRACKET","quantity":"1","unit_cost":"16.00"}
+        })),
+    ] {
+        let (st, _, response) = send_json(&router, json_req(
+            Method::POST, &format!("/api/tenants/ops-exec-co/books/op/books.invoices.{op}"),
+            Some(&owner_auth), None, Some(body),
+        )).await;
+        assert_eq!(st, StatusCode::OK, "{response}");
+    }
+    let (st, _, billed) = send_json(
+        &router, json_req(Method::POST, &margin_path, Some(&owner_auth), None, Some(json!({
+            "company":"US01", "expected_version":0, "action":"link", "document_id":"INV-ACME"
+        }))),
+    ).await;
+    assert_eq!(st, StatusCode::OK, "{billed}");
+    let actual = &billed["data"];
+    assert_eq!(money(&actual["invoiced"]), 600.into());
+    assert_eq!(money(&actual["credits"]), 120.into());
+    assert_eq!(money(&actual["return_cost_change"]), (-16).into());
+    assert_eq!(money(&actual["contribution"]), rust_decimal::Decimal::from(496) - cost);
+    assert_eq!(actual["can_invoice"], false);
 
     // Estimate -> Sales Order -> Reschedule -> Cancel.
     let (st, _, est_conv) = send_json(

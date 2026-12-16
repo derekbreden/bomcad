@@ -1,0 +1,256 @@
+use super::*;
+use bomcad_erp_core::{Actor, Role, Unit};
+
+struct Shop {
+    db: TenantDb,
+    rep: Actor,
+}
+
+impl Shop {
+    fn new() -> Self {
+        let db = TenantDb::open_in_memory().unwrap();
+        let company:CompanyRecord=decode(json!({"company_code":"US01","legal_name":"Midwest","business_profile":"enterprise_mfg","base_currency":"USD"})).unwrap();
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(tx, &company)?;
+            Ok(())
+        })
+        .unwrap();
+        let rep = Actor {
+            id: "shari".into(),
+            display_name: "Shari".into(),
+            roles: vec![Role::SalesRep],
+            allowed_companies: vec![CompanyCode::new("US01")],
+            allowed_plants: vec![],
+        };
+        Self { db, rep }
+    }
+    fn order(&self, id: &str, currency: &str) {
+        let order: SalesOrderRecord=decode(json!({
+            "id":id,"company":"US01","plant_id":"MAIN","customer_id":"C1","order_date":"2026-04-02",
+            "currency": currency, "status":"partially_shipped",
+            "lines":[{"line_no":1,"item_id":"PART","description":"Bracket","unit":Unit::Ea,"qty_ordered":"10","qty_shipped":"3","unit_price":"25.00",
+                "configuration_json":{"quote_id":"Q1","estimated_unit_cost":"10.50","study":{"materialCost":105}}}]
+        })).unwrap();
+        self.db
+            .with_writer_tx(|tx| {
+                MasterStore::create(tx, &order)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    fn caller(&self) -> SalesOrdersCaller<'_> {
+        SalesOrdersCaller {
+            actor: &self.rep,
+            is_agent: false,
+        }
+    }
+    fn get(&self, id: &str) -> OrderMargin {
+        order_margin(&self.db, self.caller(), id, MarginQuery { company: None }).unwrap()
+    }
+    fn save(&self, id: &str, mut command: Value) -> Result<OrderMargin> {
+        command["company"] = json!("US01");
+        if command.get("expected_version").is_none() {
+            command["expected_version"] = json!(self.get(id).version);
+        }
+        change_order_margin(&self.db, self.caller(), id, decode(command)?)
+    }
+    fn event(&self, kind: &str, id: &str, event: &str, payload: Value) {
+        self.db
+            .append(&[EventEnvelope::new(
+                "US01", None, "bob", "books", kind, id, event, payload,
+            )])
+            .unwrap();
+    }
+    fn invoice(&self, id: &str, customer: &str, quantity: &str) {
+        self.event("books_invoice",id,"books.invoice_recorded",json!({
+            "invoice_id":id,"customer_id":customer,"date":"2026-04-03","subtotal":"75","grand_total":"78.75",
+            "lines":[{"part_id":"PART","quantity":quantity}]
+        }));
+    }
+}
+
+#[test]
+fn missing_goods_are_costed_only_once_and_corrections_leave_books_intact() {
+    let shop = Shop::new();
+    shop.order("SO1", "USD");
+    let view = shop.get("SO1");
+    assert_eq!(view.estimated_margin, Some(Decimal::from(145)));
+    assert_eq!(view.delivered_estimate, Some(Decimal::new(435, 1)));
+    assert!(view.materials_only && view.can_invoice);
+    assert!(view.contribution.is_none());
+    shop.invoice("INV1", "C1", "3");
+    let billed = shop
+        .save("SO1", json!({"action":"link","document_id":"INV1"}))
+        .unwrap();
+    assert!(!billed.can_invoice);
+    assert!(billed.contribution.is_none());
+    let cost = json!({"action":"record","category":"goods","reference":"Bill 1","date":"2026-04-02","amount":"33.66","line_no":1});
+    let costed = shop.save("SO1", cost.clone()).unwrap();
+    assert_eq!(costed.contribution, Some(Decimal::new(4134, 2)));
+    let mut duplicate = cost;
+    duplicate["reference"] = json!("Bill 2");
+    assert!(shop.save("SO1", duplicate).is_err());
+    let charge = json!({"action":"record","category":"freight","reference":"BILL   1","date":"2026-04-02","amount":"2"});
+    assert!(shop.save("SO1", charge).is_err());
+    let freight=shop.save("SO1",json!({"action":"record","category":"freight","reference":"UPS7","date":"2026-04-02","amount":"13.86"})).unwrap();
+    assert_eq!(freight.contribution, Some(Decimal::new(2748, 2)));
+    let id = freight
+        .entries
+        .iter()
+        .find(|e| e.kind == "freight")
+        .unwrap()
+        .entry_id
+        .unwrap();
+    let undo = json!({"action":"remove","entry_id":id});
+    let removed = shop.save("SO1", undo.clone()).unwrap();
+    assert_eq!(removed.contribution, costed.contribution);
+    assert!(shop.save("SO1", undo).is_err());
+    assert_eq!(
+        events(
+            &shop.db,
+            &CompanyCode::new("US01"),
+            "books_invoice",
+            None,
+            None
+        )
+        .unwrap()
+        .len(),
+        1
+    );
+    assert_eq!(removed.version, 4);
+}
+
+#[test]
+fn customer_currency_and_document_ownership_limit_what_can_be_linked() {
+    let shop = Shop::new();
+    shop.order("SO1", "USD");
+    shop.order("SO2", "USD");
+    shop.order("FX", "CAD");
+    shop.invoice("INV1", "C1", "4");
+    shop.invoice("INV2", "OTHER", "3");
+    assert!(shop.get("FX").available.is_empty());
+    assert!(!shop.get("FX").can_invoice);
+    assert_eq!(shop.get("SO1").available.len(), 1);
+    let link = json!({"action":"link","document_id":"INV1"});
+    let review = shop.save("SO1", link.clone()).unwrap();
+    assert!(!review.can_invoice);
+    assert!(!review.gaps.is_empty());
+    assert!(review.contribution.is_none());
+    assert!(shop.save("SO2", link).is_err());
+    assert!(
+        shop.save("SO2", json!({"action":"link","document_id":"INV2"}))
+            .is_err()
+    );
+    assert!(
+        shop.save(
+            "SO2",
+            json!({"action":"remove","entry_id":review.entries[0].entry_id})
+        )
+        .is_err()
+    );
+    assert!(matches!(
+        shop.save(
+            "SO1",
+            json!({"action":"remove","entry_id":review.entries[0].entry_id,"expected_version":0})
+        ),
+        Err(Error::Conflict(_))
+    ));
+}
+
+#[test]
+fn an_exchange_keeps_the_scrapped_cost_and_counts_the_replacement_once() {
+    let shop = Shop::new();
+    shop.order("SO1", "USD");
+    shop.invoice("INV1", "C1", "3");
+    shop.save("SO1", json!({"action":"link","document_id":"INV1"}))
+        .unwrap();
+    shop.save("SO1",json!({"action":"record","category":"goods","reference":"Bill","date":"2026-04-02","amount":"30","line_no":1})).unwrap();
+    shop.event("books_invoice","CR1","books.credit_recorded",json!({"invoice":{
+        "invoice_id":"CR1","customer_id":"C1","date":"2026-04-04","subtotal":"0","grand_total":"0","lines":[]
+    }}));
+    for (event, reference, value) in [
+        ("stock.rma_restocked", "RMA:CR1", "10"),
+        ("stock.rma_scrapped", "RMA-SCRAP:CR1", "10"),
+        ("stock.issued", "RMA-REPL:CR1", "11.25"),
+        ("stock.issued", "RMA-REPL:OTHER", "23"),
+    ] {
+        shop.event("stock","PART",event,json!({"reference":reference,"currency":"USD","posting_date":"2026-04-04","total_value":value}));
+    }
+    let view = shop
+        .save("SO1", json!({"action":"link","document_id":"CR1"}))
+        .unwrap();
+    assert_eq!(view.return_cost_change, Decimal::new(1125, 2));
+    assert_eq!(view.contribution, Some(Decimal::new(3375, 2)));
+    assert!(view.credits.is_zero());
+}
+
+#[test]
+fn staff_permissions_and_shop_scope_apply_before_costs_are_exposed() {
+    let mut shop = Shop::new();
+    shop.order("SO1", "USD");
+    let command = || {
+        decode(json!({"action":"record","company":"US01","expected_version":0,"category":"labor","reference":"Timesheet","date":"2026-04-02","amount":"12"})).unwrap()
+    };
+    let agent = SalesOrdersCaller {
+        is_agent: true,
+        ..shop.caller()
+    };
+    assert!(matches!(
+        change_order_margin(&shop.db, agent, "SO1", command()),
+        Err(Error::Forbidden(_))
+    ));
+    shop.rep.roles = vec![Role::WarehouseOperator];
+    assert!(!shop.get("SO1").can_edit);
+    assert!(matches!(
+        change_order_margin(&shop.db, shop.caller(), "SO1", command()),
+        Err(Error::Forbidden(_))
+    ));
+    shop.rep.allowed_plants = vec!["OTHER".into()];
+    assert!(matches!(
+        order_margin(
+            &shop.db,
+            shop.caller(),
+            "SO1",
+            MarginQuery { company: None }
+        ),
+        Err(Error::Forbidden(_))
+    ));
+}
+
+#[test]
+fn spending_existing_store_credit_pays_the_invoice_without_discounting_the_new_sale() {
+    let shop = Shop::new();
+    shop.order("SO1", "USD");
+    shop.invoice("INV1", "C1", "3");
+    shop.event("books_invoice","CASH1","books.invoice_recorded",json!({
+        "invoice_id":"CASH1","customer_id":"C1","date":"2026-04-03","subtotal":"75","grand_total":"75",
+        "counter_sale":{"receipt":"TILL-4"},"lines":[{"part_id":"PART","quantity":"3"}]
+    }));
+    shop.event(
+        "books_invoice",
+        "STORE",
+        "books.credit_recorded",
+        json!({"invoice":{
+            "invoice_id":"STORE","customer_id":"C1","date":"2026-04-02","status":"credit_open",
+            "subtotal":"-25","grand_total":"-25","lines":[]
+        }}),
+    );
+    shop.event(
+        "ar",
+        "INV1",
+        "ar.credit_note_applied",
+        json!({"credit_note_id":"STORE","target_invoice_id":"INV1","amount":"25"}),
+    );
+    let view = shop
+        .save("SO1", json!({"action":"link","document_id":"INV1"}))
+        .unwrap();
+    assert_eq!(view.invoiced, Decimal::from(75));
+    assert!(view.credits.is_zero() && view.gaps.is_empty());
+    assert!(
+        !view
+            .available
+            .iter()
+            .any(|entry| entry.reference == "CASH1")
+    );
+}

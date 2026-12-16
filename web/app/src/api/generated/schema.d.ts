@@ -4682,6 +4682,24 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/tenants/{tenant}/sales/orders/{id}/margin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Compare estimated margin with posted deliveries, linked invoices, returns and direct costs */
+        get: operations["get_sales_order_margin"];
+        put?: never;
+        /** Attach or remove an order cost or Books document without posting a journal */
+        post: operations["change_sales_order_margin"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tenants/{tenant}/sales/orders/{id}/notes": {
         parameters: {
             query?: never;
@@ -6446,6 +6464,74 @@ export type components = {
             openapi: string;
             paths: Record<string, never>;
             "x-wildcard-mounts"?: Record<string, never>[];
+        };
+        OrderMargin: {
+            additional_cost: string;
+            available: components["schemas"]["OrderMarginEntry"][];
+            can_edit: boolean;
+            can_invoice: boolean;
+            contribution?: string;
+            credits: string;
+            customer_name: string;
+            delivered_estimate?: string;
+            delivered_value: string;
+            entries: components["schemas"]["OrderMarginEntry"][];
+            estimated_cost?: string;
+            estimated_margin?: string;
+            gaps: string[];
+            goods_cost: string;
+            invoiced: string;
+            lines: components["schemas"]["OrderMarginLine"][];
+            materials_only: boolean;
+            order_value: string;
+            return_cost_change: string;
+            /** Format: uint64 */
+            version: number;
+        };
+        OrderMarginChange: {
+            /** @constant */
+            action: "link";
+            company: string;
+            document_id: string;
+            /** Format: uint64 */
+            expected_version: number;
+        } | {
+            /** @constant */
+            action: "remove";
+            company: string;
+            /** Format: uuid */
+            entry_id: string;
+            /** Format: uint64 */
+            expected_version: number;
+        } | {
+            /** @constant */
+            action: "record";
+            amount: string;
+            /** @enum {string} */
+            category: "goods" | "freight" | "labor" | "packaging" | "outside" | "other";
+            company: string;
+            /** Format: date */
+            date: string;
+            /** Format: uint64 */
+            expected_version: number;
+            line_no?: number;
+            reference: string;
+        };
+        OrderMarginEntry: {
+            amount: string;
+            /** Format: date */
+            date: string;
+            detail: string;
+            entry_id?: string;
+            kind: string;
+            reference: string;
+        };
+        OrderMarginLine: {
+            estimated_unit_cost?: string;
+            /** Format: uint32 */
+            line_no: number;
+            unbilled: string;
+            uncosted: string;
         };
         OutsideProcessReceiveBody: {
             cert_ref?: string;
@@ -19568,6 +19654,80 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_sales_order_margin: {
+        parameters: {
+            query?: {
+                company?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: components["schemas"]["OrderMargin"];
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    change_sales_order_margin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OrderMarginChange"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: components["schemas"]["OrderMargin"];
                     };
                 };
             };

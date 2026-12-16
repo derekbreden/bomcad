@@ -6,6 +6,9 @@ use bomcad_sales::orders_service::fulfillment::{
     CancelSalesOrderRequest, RescheduleSalesOrderRequest, ShipSalesOrderRequest, cancel_order,
     reschedule_order, ship_order,
 };
+use bomcad_sales::orders_service::margin::{
+    MarginChange, MarginEntry, MarginLine, MarginQuery, OrderMargin, change_order_margin, order_margin,
+};
 use bomcad_sales::orders_service::quotes::{
     AwardSalesQuoteRequest, CreateSalesQuoteRequest, ListSalesQuotesQuery, QuotePdfQuery,
     award_quote, create_quote, evaluate_quote_matrix, list_quotes, render_quote_pdf_bytes,
@@ -20,7 +23,7 @@ use crate::envelope::{
     OptionalJsonBody, PathParams, QueryParams,
 };
 use crate::schema::{
-    ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema, qp_str,
+    ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, impl_object_schema, object_schema, qp_str,
 };
 
 #[derive(Debug, Deserialize)]
@@ -166,6 +169,97 @@ impl ApiSchema for ConvertEstimateToSalesOrderRequest {
             ])
         })
     }
+}
+
+impl QuerySchema for MarginQuery {
+    fn query_params(reg: &mut SchemaRegistry) -> Vec<QueryParamSpec> {
+        vec![qp_str(reg, "company")]
+    }
+}
+
+impl ApiSchema for MarginChange {
+    fn schema(reg: &mut SchemaRegistry) -> JsonValue {
+        reg.register("OrderMarginChange", |r| {
+            let mut variant = |action, fields: Vec<(&str, JsonValue, bool)>| {
+                let mut props = vec![
+                    ("action", serde_json::json!({"type":"string", "const":action}), true),
+                    ("company", String::schema(r), true),
+                    ("expected_version", u64::schema(r), true),
+                ];
+                props.extend(fields);
+                object_schema(props)
+            };
+            serde_json::json!({"oneOf": [
+                variant("link", vec![("document_id", serde_json::json!({"type":"string"}), true)]),
+                variant("remove", vec![("entry_id", serde_json::json!({"type":"string","format":"uuid"}), true)]),
+                variant("record", vec![
+                    ("reference", serde_json::json!({"type":"string"}), true),
+                    ("amount", serde_json::json!({"type":"string"}), true),
+                    ("date", serde_json::json!({"type":"string","format":"date"}), true),
+                    ("category", crate::schema::string_enum(&["goods","freight","labor","packaging","outside","other"]), true),
+                    ("line_no", serde_json::json!({"type":"integer"}), false),
+                ])
+            ]})
+        })
+    }
+}
+
+impl_object_schema!(MarginLine, "OrderMarginLine", {
+    "line_no": u32,
+    "estimated_unit_cost": String => opt,
+    "unbilled": String,
+    "uncosted": String,
+});
+
+impl_object_schema!(MarginEntry, "OrderMarginEntry", {
+    "kind": String,
+    "reference": String,
+    "date": chrono::NaiveDate,
+    "amount": String,
+    "detail": String,
+    "entry_id": String => opt,
+});
+
+impl_object_schema!(OrderMargin, "OrderMargin", {
+    "version": u64,
+    "customer_name": String,
+    "can_edit": bool,
+    "can_invoice": bool,
+    "materials_only": bool,
+    "order_value": String,
+    "estimated_cost": String => opt,
+    "estimated_margin": String => opt,
+    "delivered_value": String,
+    "delivered_estimate": String => opt,
+    "invoiced": String,
+    "credits": String,
+    "goods_cost": String,
+    "return_cost_change": String,
+    "additional_cost": String,
+    "contribution": String => opt,
+    "lines": Vec<MarginLine>,
+    "entries": Vec<MarginEntry>,
+    "available": Vec<MarginEntry>,
+    "gaps": Vec<String>,
+});
+
+pub async fn get_order_margin(
+    ctx: TenantContext,
+    PathParams(path): PathParams<SalesOrderIdPath>,
+    QueryParams(query): QueryParams<MarginQuery>,
+) -> ApiResult<OrderMargin> {
+    let view = order_margin(&ctx.db, sales_caller(&ctx), &path.id, query).map_err(map_sales_err)?;
+    Ok(ApiOk::ok(view).with_tenant(ctx.tenant()))
+}
+
+pub async fn post_order_margin(
+    ctx: TenantContext,
+    PathParams(path): PathParams<SalesOrderIdPath>,
+    JsonBody(body): JsonBody<MarginChange>,
+) -> ApiResult<OrderMargin> {
+    let view = change_order_margin(&ctx.db, sales_caller(&ctx), &path.id, body).map_err(map_sales_err)?;
+    ctx.publish_event(serde_json::json!({"kind":"so.margin_changed","sales_order_id":path.id}));
+    Ok(ApiOk::ok(view).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_ship_sales_order(

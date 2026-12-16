@@ -3517,6 +3517,191 @@ components:
         - components
         - paths
       type: object
+    OrderMargin:
+      properties:
+        additional_cost:
+          type: string
+        available:
+          items:
+            $ref: "#/components/schemas/OrderMarginEntry"
+          type: array
+        can_edit:
+          type: boolean
+        can_invoice:
+          type: boolean
+        contribution:
+          type: string
+        credits:
+          type: string
+        customer_name:
+          type: string
+        delivered_estimate:
+          type: string
+        delivered_value:
+          type: string
+        entries:
+          items:
+            $ref: "#/components/schemas/OrderMarginEntry"
+          type: array
+        estimated_cost:
+          type: string
+        estimated_margin:
+          type: string
+        gaps:
+          items:
+            type: string
+          type: array
+        goods_cost:
+          type: string
+        invoiced:
+          type: string
+        lines:
+          items:
+            $ref: "#/components/schemas/OrderMarginLine"
+          type: array
+        materials_only:
+          type: boolean
+        order_value:
+          type: string
+        return_cost_change:
+          type: string
+        version:
+          format: uint64
+          minimum: 0
+          type: integer
+      required:
+        - version
+        - customer_name
+        - can_edit
+        - can_invoice
+        - materials_only
+        - order_value
+        - delivered_value
+        - invoiced
+        - credits
+        - goods_cost
+        - return_cost_change
+        - additional_cost
+        - lines
+        - entries
+        - available
+        - gaps
+      type: object
+    OrderMarginChange:
+      oneOf:
+        - properties:
+            action:
+              const: link
+              type: string
+            company:
+              type: string
+            document_id:
+              type: string
+            expected_version:
+              format: uint64
+              minimum: 0
+              type: integer
+          required:
+            - action
+            - company
+            - expected_version
+            - document_id
+          type: object
+        - properties:
+            action:
+              const: remove
+              type: string
+            company:
+              type: string
+            entry_id:
+              format: uuid
+              type: string
+            expected_version:
+              format: uint64
+              minimum: 0
+              type: integer
+          required:
+            - action
+            - company
+            - expected_version
+            - entry_id
+          type: object
+        - properties:
+            action:
+              const: record
+              type: string
+            amount:
+              type: string
+            category:
+              enum:
+                - goods
+                - freight
+                - labor
+                - packaging
+                - outside
+                - other
+              type: string
+            company:
+              type: string
+            date:
+              format: date
+              type: string
+            expected_version:
+              format: uint64
+              minimum: 0
+              type: integer
+            line_no:
+              type: integer
+            reference:
+              type: string
+          required:
+            - action
+            - company
+            - expected_version
+            - reference
+            - amount
+            - date
+            - category
+          type: object
+    OrderMarginEntry:
+      properties:
+        amount:
+          type: string
+        date:
+          format: date
+          type: string
+        detail:
+          type: string
+        entry_id:
+          type: string
+        kind:
+          type: string
+        reference:
+          type: string
+      required:
+        - kind
+        - reference
+        - date
+        - amount
+        - detail
+      type: object
+    OrderMarginLine:
+      properties:
+        estimated_unit_cost:
+          type: string
+        line_no:
+          format: uint32
+          minimum: 0
+          type: integer
+        unbilled:
+          type: string
+        uncosted:
+          type: string
+      required:
+        - line_no
+        - unbilled
+        - uncosted
+      type: object
     OutsideProcessReceiveBody:
       properties:
         cert_ref:
@@ -22130,6 +22315,104 @@ paths:
           - write_sales
           - manage_finance_master
           - admin
+  /api/tenants/{tenant}/sales/orders/{id}/margin:
+    get:
+      operationId: get_sales_order_margin
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: company
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data:
+                        $ref: "#/components/schemas/OrderMargin"
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: "Compare estimated margin with posted deliveries, linked invoices, returns and direct costs"
+      tags:
+        - sales
+      x-bomcad-access:
+        allow_agent: true
+        kind: tenant
+        permissions:
+          - read_all
+    post:
+      operationId: change_sales_order_margin
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/OrderMarginChange"
+        required: true
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data:
+                        $ref: "#/components/schemas/OrderMargin"
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Attach or remove an order cost or Books document without posting a journal
+      tags:
+        - sales
+      x-bomcad-access:
+        allow_agent: false
+        kind: tenant
+        permissions:
+          - write_sales
+          - manage_finance_master
+          - manage_master_data
   /api/tenants/{tenant}/sales/orders/{id}/notes:
     post:
       operationId: add_sales_order_note

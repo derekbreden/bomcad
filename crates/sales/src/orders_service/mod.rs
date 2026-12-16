@@ -3,6 +3,7 @@
 
 pub mod estimate_convert;
 pub mod fulfillment;
+pub mod margin;
 pub mod quotes;
 
 use bomcad_erp_core::{Actor, CompanyBranding, CompanyCode, ErpError, Permission, PlantId};

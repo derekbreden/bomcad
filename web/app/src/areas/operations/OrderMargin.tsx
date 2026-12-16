@@ -1,0 +1,340 @@
+import { useState } from "react";
+import { createPortal } from "react-dom";
+import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
+import { ArrowUpRight, ChevronDown, ChevronRight, Plus, ReceiptText } from "lucide-react";
+import { apiRequest, formatApiError, type OpenApiSchemas } from "../../api/client";
+import { inBrowserSample } from "../../lib/browserSample";
+import { currencyMinorUnits, formatMoney, formatShortDate, todayIsoDate } from "../../lib/format";
+import { emitNavHints } from "../../lib/navHints";
+import { useAppState } from "../../state/AppStateContext";
+import type { SalesOrderRecord } from "../../types/domain";
+import { CreateInvoiceModal, type DeliveryInvoice } from "../books/components/InvoiceModals";
+import { sampleMargin, type SampleDelivery } from "./sampleMargin";
+import "./orderMargin.css";
+
+type View = OpenApiSchemas["OrderMargin"];
+type Entry = OpenApiSchemas["OrderMarginEntry"];
+type Change = OpenApiSchemas["OrderMarginChange"];
+type Expense = Extract<Change, { action: "record" }>;
+type Input = Omit<Expense, "company" | "expected_version"> | { action: "remove"; entry_id: string } | { action: "link"; document_id: string };
+
+const labels: Record<string, string> = {
+  shipment: "Goods shipped", restocked: "Returned to stock", scrapped: "Written off", replacement: "Replacement",
+  invoice: "Invoice", credit: "Credit", exchange: "Exchange", goods: "Goods cost", excluded: "Excluded",
+  freight: "Outbound freight", packaging: "Packaging", labor: "Extra labor", outside: "Outside service", other: "Other cost",
+};
+const bookKinds = ["invoice", "credit", "exchange"];
+const expenses = ["freight", "packaging", "labor", "outside", "other"];
+
+export function OrderMargin({ order }: { order: SalesOrderRecord }) {
+  const { activeTenant, liveAuthenticated } = useAppState();
+  if (inBrowserSample) return <SampleMargin order={order} tenant={activeTenant} />;
+  if (!liveAuthenticated) return null;
+  return <PostedMargin order={order} tenant={activeTenant} />;
+}
+
+interface Props {
+  order: SalesOrderRecord;
+  tenant: string;
+}
+
+function SampleMargin({ order, tenant }: Props) {
+  const client = useQueryClient();
+  const costKey = ["sample-order-costs", tenant, order.company, order.id];
+  const {data: deliveries = []} = useQuery<SampleDelivery[]>({
+    queryKey: ["sample-deliveries", tenant, order.company, order.id], queryFn: skipToken,
+  });
+  const {data: costs = []} = useQuery<Entry[]>({ queryKey: costKey, queryFn: skipToken, gcTime: Infinity });
+  function save(change: Input) {
+    if (change.action === "remove") {
+      client.setQueryData(costKey, costs.filter(c => c.entry_id !== change.entry_id));
+    } else if (change.action === "record") {
+      const reference = change.reference.trim();
+      if (costs.some(e => e.reference.toLowerCase() === reference.toLowerCase())) {
+        return Promise.reject(new Error("That receipt is already in the order."));
+      }
+      const entry: Entry = { entry_id: reference, reference, date: change.date, amount: change.amount, kind: change.category, detail: "Sample" };
+      client.setQueryData(costKey, [...costs, entry]);
+    }
+    return Promise.resolve();
+  }
+  return <MarginPanel order={order} view={sampleMargin(order, deliveries, costs)} save={save} />;
+}
+
+function PostedMargin({ order, tenant }: Props) {
+  const client = useQueryClient();
+  const queryKey = ["order-margin", tenant, order.company, order.id, order.lines, order.billing_block];
+  const path = `/tenants/${encodeURIComponent(tenant)}/sales/orders/${encodeURIComponent(order.id)}/margin`;
+  const query = useQuery({
+    queryKey, staleTime: 0, refetchOnMount: "always", retry: false,
+    queryFn: ({signal}) => apiRequest<View>(path, {query: { company: order.company }, signal}),
+  });
+  if (query.isError) return (
+    <div className="order-margin">
+      <span role="alert">Couldn’t load order margin. {formatApiError(query.error).message}</span>{" "}
+      <button type="button" className="btn btn-sm" onClick={() => void query.refetch()}>Retry</button>
+    </div>
+  );
+  const view = query.data;
+  if (!view?.lines) return null;
+  const version = view.version;
+  async function save(change: Input) {
+    const body: Change = { ...change, expected_version: version, company: order.company };
+    try {
+      await client.cancelQueries({queryKey});
+      const updated = await apiRequest<View>(path, {method: "POST", body});
+      client.setQueryData(queryKey, updated);
+    } catch (error) {
+      void query.refetch();
+      throw error;
+    }
+  }
+  return <MarginPanel order={order} view={view} save={save} />;
+}
+
+function invoiceFor(order: SalesOrderRecord, view: View, invoiceId: string): DeliveryInvoice {
+  return {
+    customerId: order.customer_id,
+    customerName: view.customer_name,
+    order: {
+      id: order.id, invoiceId, company: order.company, customerPo: order.customer_po,
+      termsDays: order.payment_terms_days, shipTo: order.ship_to, currency: order.currency,
+    },
+    lines: order.lines.flatMap(line => {
+      const remaining = view.lines.find(l => l.line_no === line.line_no)?.unbilled;
+      return remaining && Number(remaining) > 0 ? [{
+        part_id: line.item_id, description: line.description.trim() || line.item_id,
+        quantity: remaining, unit_price: line.unit_price,
+      }] : [];
+    }),
+  };
+}
+
+function ratio(value: number, sales: number) {
+  return sales > 0 ? ` · ${(100 * value / sales).toFixed(1)}%` : "";
+}
+
+function MarginPanel({ order, view, save }: {
+  order: SalesOrderRecord;
+  view: View;
+  save: (change: Input) => Promise<void>;
+}) {
+  const { navigate } = useAppState();
+  const [expanded, setExpanded] = useState<boolean>();
+  const [invoice, setInvoice] = useState<DeliveryInvoice>();
+  const [form, setForm] = useState<"cost" | "link" | null>(null);
+  const [selected, setSelected] = useState("");
+  const [category, setCategory] = useState("freight");
+  const [remove, setRemove] = useState<Entry>();
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const money = (n: string | number) => formatMoney(n, order.currency);
+  const shipped = order.lines.some(line => Number(line.qty_shipped) > 0);
+  const open = expanded ?? shipped;
+  const needsCost = view.lines.filter(l => Number(l.uncosted) > 0);
+  const unbilled = view.lines.some(l => Number(l.unbilled) > 0);
+  const invoiceId = `INV-${order.id}-${view.entries.filter(e => e.kind === "invoice").length + 1}`;
+  const priorInvoice = view.available.some(e => e.reference === invoiceId && e.kind === "invoice");
+  const net = Number(view.invoiced) - Number(view.credits);
+  const goods = Number(view.goods_cost) + Number(view.return_cost_change);
+  const extra = Number(view.additional_cost);
+  const delivered = Number(view.delivered_value);
+  const sampleResult = inBrowserSample && shipped && !needsCost.length ? delivered - goods - extra : undefined;
+  const result = view.contribution != null ? Number(view.contribution) : sampleResult;
+  const estimate = view.estimated_margin;
+  const quote = order.lines.find(l => l.configuration_json?.quote_id)?.configuration_json?.quote_id;
+  const planned = view.materials_only ? "After materials" : "Estimated margin";
+  const ordered = order.lines[0];
+  const deliveryCount = order.lines.length === 1 && ordered
+    ? `${Number(ordered.qty_shipped)} of ${Number(ordered.qty_ordered)} delivered` : "Deliveries";
+  const expenseTypes = new Set(view.entries.filter(e => expenses.includes(e.kind)).map(e => e.kind));
+  const costTitle = expenseTypes.size === 1 ? labels[Array.from(expenseTypes)[0]] : "Additional costs";
+  const summary = !shipped ? planned : result != null ? (inBrowserSample ? "Estimated on deliveries" : "Delivered margin")
+    : view.gaps.length ? "Review delivery" : needsCost.length ? "Missing goods cost" : "Unbilled delivery";
+  const summaryValue = shipped ? result : estimate == null ? undefined : Number(estimate);
+  const summarySales = shipped ? (inBrowserSample ? delivered : net) : Number(view.order_value);
+  function clear() {
+    setForm(null);
+    setRemove(undefined);
+    setError("");
+    setSelected("");
+  }
+  function linkForm() {
+    clear();
+    setForm("link");
+    if (priorInvoice) setSelected(invoiceId);
+  }
+  async function submit(input: Input, posted = false) {
+    if (pending) return;
+    setPending(true);
+    setError("");
+    try {
+      await save(input);
+      clear();
+      setExpanded(true);
+    } catch (err) {
+      const notice = posted && input.action === "link" ? `Books posted ${input.document_id}. Link that invoice here. ` : "";
+      setError(notice + formatApiError(err).message);
+    } finally { setPending(false); }
+  }
+  function openBook(entry: Entry) {
+    emitNavHints({ "bomcad.books.focusInvoiceId": entry.reference, "bomcad.books.invoiceDate": entry.date });
+    navigate("books.money-in");
+  }
+  function linkButton(entry: Entry) {
+    return <button type="button" className="om-link" onClick={() => openBook(entry)}>
+      {entry.reference}<ArrowUpRight size={13} aria-hidden />
+    </button>;
+  }
+  const invoiceButton = view.can_invoice && !priorInvoice && (
+    <button type="button" className="btn btn-primary" disabled={pending} onClick={() => {
+      clear();
+      setInvoice(invoiceFor(order, view, invoiceId));
+    }}><ReceiptText size={14} /> Invoice delivery</button>
+  );
+  const included = (value: number | string, label: string) => (
+    <div className="om-pair"><span>{label}</span><span>{money(value)}</span></div>
+  );
+
+  return (
+    <section className="order-margin" aria-label="Order margin">
+      <button type="button" className="om-heading" aria-expanded={open} onClick={() => setExpanded(!open)}>
+        {open ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+        <span>Order margin<small>{summary}</small></span>
+        <strong className={summaryValue != null && summaryValue < 0 ? "om-loss" : ""}>
+          {summaryValue != null ? money(summaryValue) + ratio(summaryValue, summarySales)
+            : shipped ? money(delivered) + " shipped" : "No cost estimate"}
+        </strong>
+      </button>
+      {open && <div className="om-body">
+        <div className="om-pair om-label"><strong>{String(quote || "At order")}</strong><span>Whole order</span></div>
+        {included(view.order_value, "Selling price")}
+        {view.estimated_cost == null
+          ? <p className="om-muted">No estimate for {view.lines.filter(l => l.estimated_unit_cost == null).map(l => order.lines.find(s => s.line_no === l.line_no)?.item_id).join(", ")}.</p>
+          : <>
+            {included(-Number(view.estimated_cost), view.materials_only ? "Estimated materials" : "Estimated cost")}
+            <div className="om-pair om-sum"><span>{planned}</span><span>{money(estimate!)}{ratio(Number(estimate), Number(view.order_value))}</span></div>
+          </>}
+        {shipped && <>
+          <div className="om-pair om-label"><strong>{deliveryCount}</strong><span>{inBrowserSample ? "Sample estimate" : "Before tax"}</span></div>
+          {(inBrowserSample || delivered !== Number(view.invoiced)) && included(delivered, "At order prices")}
+          {!inBrowserSample && <>
+            {included(view.invoiced, "Invoiced")}
+            {Number(view.credits) !== 0 && <>
+              {included(-Number(view.credits), "Customer credits")}
+              {included(net, "Net sales")}
+            </>}
+          </>}
+          {included(-Number(view.goods_cost), inBrowserSample ? "Estimated cost of goods" : needsCost.length ? "Known cost of goods" : "Cost of goods")}
+          {Number(view.return_cost_change) !== 0 && included(-Number(view.return_cost_change), "Returns and replacements")}
+        </>}
+        {extra > 0 && included(-extra, costTitle)}
+        {!shipped && extra > 0 && estimate != null && included(Number(estimate) - extra, "Estimate after extra costs")}
+        {result != null && <>
+          <div className="om-pair om-sum"><span>{summary}</span><span className={result < 0 ? "om-loss" : ""}>{money(result)}{ratio(result, summarySales)}</span></div>
+          {view.delivered_estimate != null && <div className="om-pair om-muted">
+            <span>Vs. {money(view.delivered_estimate)} {view.materials_only ? "after materials" : "estimated"} for this delivery</span>
+            <span>{formatMoney(result - Number(view.delivered_estimate), order.currency, true)}</span>
+          </div>}
+        </>}
+        {!inBrowserSample && unbilled && <p className="om-muted">To invoice · {view.lines.filter(l => Number(l.unbilled) > 0).map(l =>
+          `${Number(l.unbilled)} × ${order.lines.find(s => s.line_no === l.line_no)?.item_id}`).join(", ")}</p>}
+        {needsCost.map(l => <p className="om-gap" key={l.line_no}>
+          Missing cost for {Number(l.uncosted)} × {order.lines.find(s => s.line_no === l.line_no)?.item_id}.
+        </p>)}
+        {view.gaps.map((gap, index) => <p key={index} className="om-gap">{gap}</p>)}
+        {priorInvoice && <p className="om-gap">{invoiceId} is in Books. Link it to this order.</p>}
+        {view.entries.length > 0 && <>
+          <div className="om-pair om-label"><strong>Records</strong><span>Before tax</span></div>
+          {view.entries.map((entry, i) => <div className="om-record" key={entry.entry_id ?? i}>
+            <div>
+              <span>{labels[entry.kind]} · </span>
+              {bookKinds.includes(entry.kind) ? linkButton(entry) : entry.reference}
+              <small>{[formatShortDate(entry.date, true), expenses.includes(entry.kind) ? null : entry.detail].filter(Boolean).join(" · ")}</small>
+            </div>
+            <div>
+              <span>{money(entry.amount)}</span>
+              {entry.entry_id && view.can_edit &&
+                <button type="button" className="om-link" aria-label={`Remove ${entry.reference}`} disabled={pending}
+                  onClick={() => { clear(); setRemove(entry); }}>{bookKinds.includes(entry.kind) ? "Unlink" : "Remove"}</button>}
+            </div>
+          </div>)}
+        </>}
+        {remove && <div className="om-form">
+          <span>Remove {remove.reference} from this order? Books keeps its records.</span>
+          <div className="om-actions">
+            <button type="button" className="btn" disabled={pending} onClick={clear}>Cancel</button>
+            <button type="button" className="btn btn-primary" disabled={pending} onClick={() => void submit({ action: "remove", entry_id: remove.entry_id! })}>Remove from order</button>
+          </div>
+        </div>}
+        {!form && !remove && <div className="om-actions">
+          {invoiceButton}
+          {view.can_edit && view.available.length > 0 &&
+            <button type="button" className="btn" onClick={linkForm} disabled={pending}>Link from Books</button>}
+          {view.can_edit && order.status !== "cancelled" && <button type="button" className="btn" disabled={pending}
+            onClick={() => { clear(); setForm("cost"); setCategory(!inBrowserSample && needsCost.length ? `goods-${needsCost[0].line_no}` : "freight"); }}>
+            <Plus size={14} /> Record cost
+          </button>}
+        </div>}
+        {form === "link" && <div className="om-form">
+          <label className="field">Document for {view.customer_name || order.customer_id}
+            <select className="select" value={selected} onChange={e => setSelected(e.target.value)}>
+              <option value="">Select a document</option>
+              {view.available.map(e => <option key={e.reference} value={e.reference}>
+                {labels[e.kind]} {e.reference} · {formatShortDate(e.date)} · {money(e.amount)}
+              </option>)}
+            </select>
+          </label>
+          {view.available.filter(e => e.reference === selected).map(e =>
+            <p key={e.reference}>{linkButton(e)} {e.detail} · Whole document before tax</p>)}
+          <div className="om-actions">
+            <button type="button" className="btn" disabled={pending} onClick={clear}>Cancel</button>
+            <button type="button" className="btn btn-primary" disabled={!selected || pending}
+              onClick={() => void submit({action: "link", document_id: selected})}>Link document</button>
+          </div>
+        </div>}
+        {form === "cost" && <form className="om-form" onSubmit={event => {
+          event.preventDefault();
+          const data = new FormData(event.currentTarget);
+          const reference = String(data.get("reference")).trim();
+          if (!reference) { setError("Enter a receipt, timesheet or other reference."); return; }
+          void submit({
+            action: "record", reference, amount: String(data.get("amount")), date: String(data.get("date")),
+            ...(category.startsWith("goods-") ? { category: "goods", line_no: Number(category.slice(6)) } : { category: category as Expense["category"] }),
+          });
+        }}>
+          <label className="field">Cost to include
+            <select className="select" value={category} onChange={e => setCategory(e.target.value)}>
+              {!inBrowserSample && needsCost.map(l => <option key={l.line_no} value={`goods-${l.line_no}`}>
+                Goods · {Number(l.uncosted)} × {order.lines.find(s => s.line_no === l.line_no)?.item_id}
+              </option>)}
+              {expenses.map(k => <option key={k} value={k}>{labels[k]}</option>)}
+            </select>
+          </label>
+          <div className="om-fields">
+            <label className="field">Total cost ({order.currency})
+              <input name="amount" className="input" type="number" inputMode="decimal" required
+                step={10 ** -currencyMinorUnits(order.currency)} min={10 ** -currencyMinorUnits(order.currency)} />
+            </label>
+            <label className="field">Cost date
+              <input name="date" className="input" type="date" required defaultValue={todayIsoDate()} />
+            </label>
+          </div>
+          <label className="field">Receipt or reference
+            <input name="reference" className="input" required maxLength={120} placeholder="Carrier bill, packing slip or timesheet" />
+          </label>
+          <p>Enter only costs missing from the stock value. Saving here leaves Books untouched.</p>
+          <div className="om-actions">
+            <button type="button" className="btn" disabled={pending} onClick={clear}>Cancel</button>
+            <button type="submit" className="btn btn-primary" disabled={pending}>Save cost</button>
+          </div>
+        </form>}
+        {error && <p role="alert" className="om-gap">{error}</p>}
+      </div>}
+      {invoice && createPortal(<CreateInvoiceModal open prefill={invoice}
+        onClose={() => setInvoice(undefined)}
+        onPosted={(_date, document_id) => void submit({action: "link", document_id}, true)}
+      />, document.body)}
+    </section>
+  );
+}
