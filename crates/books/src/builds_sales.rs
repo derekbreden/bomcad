@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 
 mod counter;
-pub use counter::{CounterCredit, CounterPayment, CounterSale};
+pub use counter::{
+    CounterCheckout, CounterCredit, CounterPayment, CounterPickup, CounterSale, CounterSaleRequest,
+    check_counter_permissions, counter_stock_item,
+};
 pub(crate) use counter::record_counter_sale;
 
 use chrono::NaiveDate;
@@ -2383,27 +2386,40 @@ pub fn create_customer_invoice_v4(
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.invoices.create")?;
-    let prior = list_customer_invoices(ws, NaiveDate::MAX)?.invoices;
-    let PreparedInvoice {
-        invoice,
-        events,
-        deferred_acct,
-    } = prepare_invoice(ws, &actor, req, None, &prior)?;
+    let (invoice, events) = prepare_customer_invoice(ws, &actor, req)?;
     if events.is_empty() {
         return Ok(invoice);
     }
     ws.store().append_expected_all(
         &[
             ("books_invoice", invoice.invoice_id.as_str(), 0),
+            ("ar", invoice.invoice_id.as_str(), 0),
             ("journal", &invoice.journal_entry_id, 0),
         ],
         &events,
     )?;
+    if let Some(ref est_id) = invoice.estimate_id {
+        sync_estimate_conversion_to_master(ws, est_id, &invoice.invoice_id);
+    }
+    Ok(invoice)
+}
 
+/// Prepare the invoice and any deposit application for one commit with the originating delivery.
+pub fn prepare_customer_invoice(
+    ws: &BooksWorkspace,
+    actor: &bomcad_erp_core::Actor,
+    req: CreateInvoiceV4Request,
+) -> ErpResult<(BooksInvoice, Vec<EventEnvelope>)> {
+    let prior = list_customer_invoices(ws, NaiveDate::MAX)?.invoices;
+    let PreparedInvoice { invoice, mut events, deferred_acct } =
+        prepare_invoice(ws, actor, req, None, &prior)?;
     if let Some(account) = deferred_acct {
+        let staged = bomcad_erp_core::InMemoryEventStore::fork_from(ws.store())?;
+        let start = staged.latest_seq()?;
+        staged.append(&events)?;
         build_finance_engine(ws)?.post_ar_receipt(
-            ws.store(),
-            &actor,
+            &staged,
+            actor,
             &ArReceiptRequest {
                 receipt_id: format!("INVDEP-{}", invoice.invoice_id),
                 company: ws.company().clone(),
@@ -2416,11 +2432,12 @@ pub fn create_customer_invoice_v4(
                 reference: format!("Customer deposit credit applied to invoice {}", invoice.invoice_id),
             },
         )?;
+        events = staged.query(&EventFilter {
+            since_seq: Some(start),
+            ..Default::default()
+        })?;
     }
-    if let Some(ref est_id) = invoice.estimate_id {
-        sync_estimate_conversion_to_master(ws, est_id, &invoice.invoice_id);
-    }
-    Ok(invoice)
+    Ok((invoice, events))
 }
 
 struct PreparedInvoice {
@@ -2883,6 +2900,9 @@ fn prepare_invoice(
         line.unit = sale.unit;
         line.tax_rate = sale.tax_rate / Decimal::from(100);
         line.tax_amount = tax_amount;
+        if let Some(pickup) = &sale.pickup {
+            dist_lines[0].memo.push_str(&format!(" · Pickup {}", pickup.order_id));
+        }
         if let Some(credit) = &sale.credit {
             dist_lines[0].memo.push_str(&format!(
                 " · Store credit {} · {} {ccy}", credit.credit_id, credit.amount
@@ -3540,10 +3560,26 @@ pub fn record_customer_deposit(
         serde_json::to_value(&meta)?,
     )
     .with_occurred_at(date_to_utc(req.date));
-    ws.store().append_expected_all(
-        &[("books_customer_deposit", dep_id, 0), ("journal", &je_id, 0)],
-        &[je_ev, meta_ev],
-    )?;
+    let mut expected = vec![
+        ("books_customer_deposit", dep_id, 0),
+        ("journal", je_id.as_str(), 0),
+    ];
+    if let Some(order) = meta.reference_order_id.as_deref() {
+        let history = ws.store().query(&EventFilter {
+            aggregate_type: Some("so".into()),
+            aggregate_id: Some(order.into()),
+            ..Default::default()
+        })?;
+        if history.iter().any(|e| {
+            &e.company == ws.company() && e.event_type == "so.invoiced"
+        }) {
+            return Err(ErpError::Validation(format!(
+                "Order {order} has already been invoiced. Check its balance before taking a deposit."
+            )));
+        }
+        expected.push(("so", order, history.len() as u64));
+    }
+    ws.store().append_expected_all(&expected, &[je_ev, meta_ev])?;
 
     Ok(CustomerDepositRecord {
         deposit_id: dep_id.to_string(),

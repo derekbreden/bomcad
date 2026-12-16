@@ -982,7 +982,7 @@ mod tests {
             "{scope_err:?}"
         );
 
-        let sync_err = ensure_so_in_event_store(&db, &admin, &company, "SO-ARCH-1")
+        let sync_err = ensure_so_in_event_store(&db, &db, &admin, &company, "SO-ARCH-1")
             .expect_err("archived SO fails event store hydration");
         assert!(
             matches!(sync_err, SalesOrdersError::NotFound(_)),

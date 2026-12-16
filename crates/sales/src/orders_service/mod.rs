@@ -4,9 +4,10 @@
 pub mod estimate_convert;
 pub mod fulfillment;
 pub mod margin;
+pub mod pickup;
 pub mod quotes;
 
-use bomcad_erp_core::{Actor, CompanyBranding, CompanyCode, ErpError, Permission, PlantId};
+use bomcad_erp_core::{Actor, CompanyBranding, CompanyCode, ErpError, EventStore, Permission, PlantId};
 use bomcad_ledger::inventory_service::{LedgerCaller, LedgerServiceError};
 use bomcad_master::{CompanyRecord, MasterStore, SalesOrderLineRecord, SalesOrderRecord};
 use bomcad_ops::service::OpsServiceError;
@@ -214,6 +215,7 @@ pub fn lookup_so_scope_readonly(
 /// Ensures a Sales Order exists in the EventStore, hydrating from MasterStore when needed.
 pub fn ensure_so_in_event_store(
     db: &TenantDb,
+    store: &dyn EventStore,
     actor: &Actor,
     company: &CompanyCode,
     so_id: &str,
@@ -228,7 +230,7 @@ pub fn ensure_so_in_event_store(
     }
     let master_opt = master_stored.map(|s| s.data);
 
-    if let Ok(mut so) = SalesOrder::replay_from_store_for_company(db, company, so_id) {
+    if let Ok(mut so) = SalesOrder::replay_from_store_for_company(store, company, so_id) {
         if let Some(ref rec) = master_opt
             && !rec.lines.is_empty()
             && !matches!(
@@ -320,7 +322,7 @@ pub fn ensure_so_in_event_store(
                     synced_lines,
                     synced_status,
                     &Actor::system_admin(&actor.id),
-                    db,
+                    store,
                     "sales",
                 )?;
             }
@@ -382,7 +384,7 @@ pub fn ensure_so_in_event_store(
         lines,
         None,
         &sync_actor,
-        db,
+        store,
         "sales",
     )?;
     Ok((so, master_opt))

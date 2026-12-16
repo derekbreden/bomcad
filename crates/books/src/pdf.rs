@@ -279,6 +279,12 @@ fn render_receipt(ws: &BooksWorkspace, invoice: &BooksInvoice, gift: bool) -> Er
             totals.push(("Change", money(cash - invoice.amount_paid), true));
         }
         doc.draw_totals_box(&totals);
+        if let Some(pickup) = &sale.pickup {
+            doc.draw_paragraph(&format!(
+                "Order {} · {}",
+                pickup.order_id, invoice.customer_name
+            ));
+        }
         if let Some(credit) = &sale.credit {
             doc.draw_paragraph(&format!(
                 "Credit memo {} · {} · Balance after this sale {}",

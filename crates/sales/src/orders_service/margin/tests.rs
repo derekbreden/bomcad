@@ -368,3 +368,200 @@ fn repeated_service_items_do_not_imply_which_visit_was_billed() {
             .any(|e| e.reference == "INV1" && e.receivable.is_some())
     );
 }
+
+#[test]
+fn a_counter_pickup_and_its_return_belong_only_to_the_original_order() {
+    let shop = Shop::new();
+    shop.order("SO1", "USD");
+    shop.order("SO2", "USD");
+    shop.receivable("RCPT", "standard", "78.75");
+    shop.event("books_invoice", "RCPT", "books.invoice_recorded", json!({
+        "invoice_id":"RCPT","customer_id":"C1","date":"2026-04-03","subtotal":"75","grand_total":"78.75",
+        "counter_sale":{"pickup":{"order_id":"SO1","line_no":1,"shipment_id":"SHIP1","order_version":1}},
+        "lines":[{"part_id":"PART","quantity":"3"}]
+    }));
+    shop.event(
+        "ar",
+        "RCPT",
+        "ar.receipt_posted",
+        json!({
+            "invoice_id":"RCPT","settlement_id":"PICKUP","journal_entry_id":"JE-PICKUP",
+            "settlement_date":"2026-04-03","currency":"USD","functional_currency":"USD",
+            "amount":"78.75","settlement_fx_rate":"1","booked_functional_amount":"78.75",
+            "cash_functional_amount":"78.75","realized_fx_gain_loss":"0"
+        }),
+    );
+    shop.invoice("OTHER", "C1", "3");
+    assert!(
+        shop.save("SO1", json!({"action":"link","document_id":"OTHER"}))
+            .is_err()
+    );
+    let order = shop.get("SO1");
+    assert!(!order.can_invoice);
+    assert_eq!(order.invoiced, Decimal::from(75));
+    let receipt = order
+        .entries
+        .iter()
+        .find(|e| e.reference == "RCPT")
+        .unwrap();
+    assert!(receipt.entry_id.is_none());
+    assert!(receipt.receivable.as_ref().unwrap().open_amount.is_zero());
+    assert!(order.lines[0].unbilled.is_zero());
+    shop.receivable("CM-1", "credit_note", "26.25");
+    shop.event(
+        "books_invoice",
+        "RCPT",
+        "books.counter_returned",
+        json!({
+            "credit_id":"CM-1","quantity":"1","date":"2026-04-04"
+        }),
+    );
+    shop.event(
+        "books_invoice",
+        "CM-1",
+        "books.credit_recorded",
+        json!({"invoice":{
+            "invoice_id":"CM-1","customer_id":"C1","date":"2026-04-04","status":"credit_open",
+            "subtotal":"-25","grand_total":"-26.25","lines":[{"part_id":"PART","quantity":"1"}]
+        }}),
+    );
+    let after = shop.get("SO1");
+    assert_eq!(after.credits, Decimal::from(25));
+    assert!(
+        after
+            .entries
+            .iter()
+            .any(|e| e.reference == "CM-1" && e.entry_id.is_none())
+    );
+    assert!(shop.get("SO2").entries.is_empty());
+    for doc in ["RCPT", "CM-1"] {
+        assert!(
+            shop.save("SO2", json!({"action":"link","document_id":doc}))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn two_visits_with_one_service_code_keep_their_own_invoices_through_retry_and_reversal() {
+    let shop = Shop::new();
+    let db = std::sync::Arc::new(shop.db);
+    let actor = Actor::system_admin("office");
+    let caller = SalesOrdersCaller {
+        actor: &actor,
+        is_agent: false,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let company = CompanyCode::new("US01");
+    let order: SalesOrderRecord = decode(json!({
+        "id":"SO1","company":"US01","plant_id":"MAIN","customer_id":"C1","order_date":"2026-04-02",
+        "currency":"USD","status":"partially_shipped",
+        "lines":[
+            {"line_no":10,"item_id":"INSTALL","description":"Kitchen","unit":"hr","qty_ordered":"2","qty_shipped":"0","unit_price":"95",
+              "configuration_json":{"service_visit_id":"101"}},
+            {"line_no":20,"item_id":"INSTALL","description":"Garage","unit":"hr","qty_ordered":"2","qty_shipped":"2","unit_price":"95",
+              "configuration_json":{"service_visit_id":"102"}}
+        ]
+    })).unwrap();
+    db.with_writer_tx(|tx| {
+        MasterStore::create(tx, &order)?;
+        Ok(())
+    })
+    .unwrap();
+    let invoice = |number: u32, version: u64, line: u32| {
+        json!({
+            "expected_version":version,"company":"US01","currency":"USD",
+            "invoice_id":format!("INV-SO1-{number}"),"date":"2026-04-04","due_date":"2026-04-14",
+            "customer_id":"C1","customer_name":"June Moreno","revenue_account":"4000","tax_amount":"0",
+            "lines":[{"line_no":line,"part_id":"INSTALL","description":if line == 10 {"Kitchen (hr)"} else {"Garage (hr)"},
+                "quantity":"2","unit_price":"95","is_service":true}]
+        })
+    };
+    let post = |payload: Value| {
+        post_delivery_invoice(&db, tmp.path(), caller, "SO1", decode(payload).unwrap())
+    };
+    let billing = |view: &OrderMargin| {
+        view.lines
+            .iter()
+            .map(|line| {
+                line.billing
+                    .as_ref()
+                    .unwrap()
+                    .invoice_ids
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let draft = invoice(1, 0, 20);
+    assert!(post(invoice(1, 0, 10)).is_err());
+    let first = post(draft.clone()).unwrap();
+    assert_eq!(
+        billing(&first),
+        [Vec::<String>::new(), vec!["INV-SO1-1".to_owned()]]
+    );
+    assert_eq!(first.invoiced, Decimal::from(190));
+    assert!(first.entries[0].entry_id.is_none());
+    assert_eq!(post(draft.clone()).unwrap().version, first.version);
+    let mut undercharged = draft.clone();
+    undercharged["lines"][0]["unit_price"] = json!("5");
+    assert!(post(undercharged).is_err());
+    let link = open(&db, caller, "SO1", Some("US01")).unwrap().records[0].id;
+    assert!(
+        change_order_margin(
+            &db,
+            caller,
+            "SO1",
+            MarginChange {
+                change: Change::Remove { entry_id: link },
+                company: "US01".into(),
+                expected_version: first.version
+            }
+        )
+        .is_err()
+    );
+    db.with_writer_tx(|tx| {
+        let mut row = MasterStore::get::<SalesOrderRecord>(tx, "SO1")?.unwrap();
+        row.data.lines[0].qty_shipped = Decimal::from(2);
+        MasterStore::update(tx, &row.data, row.version)?;
+        Ok(())
+    })
+    .unwrap();
+    let second = post(invoice(2, first.version, 10)).unwrap();
+    assert_eq!(billing(&second), [vec!["INV-SO1-2"], vec!["INV-SO1-1"]]);
+    assert_eq!(post(draft.clone()).unwrap().invoiced, Decimal::from(380));
+    let posted = events(
+        &db,
+        &company,
+        "books_invoice",
+        None,
+        Some("books.invoice_recorded"),
+    )
+    .unwrap();
+    assert_eq!(posted.len(), 2);
+    let original = posted
+        .iter()
+        .find(|e| e.aggregate_id == "INV-SO1-1")
+        .unwrap();
+    FinanceEngine::new("office")
+        .reverse_journal_for_company(
+            db.as_ref(),
+            &actor,
+            &company,
+            original.payload["journal_entry_id"].as_str().unwrap(),
+            "2026-04-05".parse().unwrap(),
+        )
+        .unwrap();
+    assert!(post(draft).is_err());
+    let revised = order_margin(&db, caller, "SO1", MarginQuery { company: None }).unwrap();
+    assert_eq!(revised.invoiced, Decimal::from(190));
+    assert_eq!(revised.lines[0].unbilled, Decimal::ZERO);
+    assert_eq!(revised.lines[1].unbilled, Decimal::from(2));
+    let mut replacement = invoice(3, revised.version, 20);
+    replacement["date"] = json!("2026-04-06");
+    let fixed = post(replacement).unwrap();
+    assert_eq!(billing(&fixed), [vec!["INV-SO1-2"], vec!["INV-SO1-3"]]);
+    assert_eq!(fixed.invoiced, Decimal::from(380));
+    assert!(!fixed.can_invoice);
+}

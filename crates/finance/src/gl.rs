@@ -1853,7 +1853,7 @@ impl FinanceEngine {
 
     /// Returns the set of original journal entry IDs that have been reversed via canonical
     /// `journal.reversed` events on or before `as_of`.
-    pub(crate) fn reversed_entry_ids_as_of(
+    pub fn reversed_entry_ids_as_of(
         &self,
         store: &dyn EventStore,
         company: &CompanyCode,

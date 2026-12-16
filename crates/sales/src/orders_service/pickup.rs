@@ -1,0 +1,364 @@
+//! Settle one confirmed stock line at its agreed price when the customer collects it.
+use std::{path::Path, sync::Arc};
+
+use bomcad_books::{
+    CounterCheckout, CounterPickup, CounterSaleRequest, check_counter_permissions,
+    counter_stock_item, finance_service::open_books_workspace,
+};
+use bomcad_erp_core::{
+    Dimension, EventFilter, EventStore, LotId, Money, Permission, PlantId, SerialNo,
+    StorageLocation,
+};
+use bomcad_ledger::{
+    StockBucket, StockLedger,
+    inventory_service::{build_tenant_ledger_policy, company_currency},
+};
+use bomcad_master::{CustomerRecord, ItemRecord, MasterStore, SalesOrderRecord, SalesOrderStatus};
+use bomcad_ops::service::transfers::plant_stock_report;
+use bomcad_platform_db::TenantDb;
+use chrono::NaiveDate;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use super::{
+    SalesOrdersCaller, SalesOrdersError as Error, SalesOrdersOutcome, SalesOrdersResult as Result,
+    ensure_so_in_event_store, fulfillment::with_fulfillment, margin::has_linked_document,
+    so_line_fulfillment_plant,
+};
+use crate::{
+    ShipmentLineInput, ShipmentRequest,
+    order::record_order_invoice,
+    ship_sales_order,
+    workbench::{
+        check_permission,
+        diagnostics::{SalesOrderDiagnosticsResult, evaluate_sales_order_diagnostics},
+        load_sales_order_for_company,
+    },
+};
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PickupRequest {
+    pub order_version: u64,
+    pub line_no: u32,
+    pub customer_id: String,
+    #[serde(flatten)]
+    pub sale: CounterSaleRequest,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PickupOffer {
+    pub order_version: u64,
+    pub line_no: u32,
+    pub plant: PlantId,
+    pub shelves: Vec<PickupShelf>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PickupShelf {
+    pub storage_location: StorageLocation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lot_id: Option<LotId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serial_no: Option<SerialNo>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub available: Decimal,
+}
+
+fn authorize(
+    caller: SalesOrdersCaller<'_>,
+    order: &SalesOrderRecord,
+    plant: &PlantId,
+) -> Result<()> {
+    if caller.is_agent {
+        return Err(Error::Forbidden(
+            "A person must confirm the payment and pickup.".into(),
+        ));
+    }
+    check_permission(
+        caller.actor,
+        Permission::ReadAll,
+        &order.company,
+        Some(&order.plant_id),
+    )?;
+    check_counter_permissions(caller.actor, &order.company, plant)
+        .map_err(|e| Error::Forbidden(e.to_string()))
+}
+
+fn has_prior_activity(db: &TenantDb, order: &SalesOrderRecord) -> Result<bool> {
+    let reference = format!(":{}", order.id);
+    let invoice_prefix = format!("INV-{}-", order.id);
+    let events = db.query(&EventFilter {
+        company: Some(order.company.clone()),
+        ..Default::default()
+    })?;
+    Ok(events.iter().any(|ev| match ev.event_type.as_str() {
+        "so.shipped" | "so.invoiced" | "so.cancelled" => ev.aggregate_id == order.id,
+        "books.customer_deposit_recorded" => ev.payload["reference_order_id"] == order.id,
+        "journal.posted" => ev.payload["reference"]
+            .as_str()
+            .is_some_and(|value| value.starts_with("QUOTE-AWARD:") && value.ends_with(&reference)),
+        "books.invoice_recorded" => {
+            ev.payload["counter_sale"]["pickup"]["order_id"] == order.id
+                || ev
+                    .aggregate_id
+                    .strip_prefix(&invoice_prefix)
+                    .is_some_and(|suffix| suffix.parse::<u32>().is_ok())
+        }
+        _ => false,
+    }))
+}
+
+fn changed() -> Error {
+    Error::Conflict(
+        "The order changed. Review the customer, quantity and price before taking payment.".into(),
+    )
+}
+
+fn no_stock() -> Error {
+    Error::Conflict(
+        "The full order is no longer available on this shelf. Check stock before taking payment."
+            .into(),
+    )
+}
+
+pub(crate) fn offer(
+    db: &TenantDb,
+    caller: SalesOrdersCaller<'_>,
+    diag: &SalesOrderDiagnosticsResult,
+    order_version: u64,
+    date: NaiveDate,
+) -> Result<(PickupOffer, ItemRecord)> {
+    let order = &diag.order;
+    let [line] = order.lines.as_slice() else {
+        return Err(changed());
+    };
+    let plant = so_line_fulfillment_plant(line, &order.plant_id);
+    authorize(caller, order, &plant)?;
+    if order.status != SalesOrderStatus::Confirmed
+        || !line.qty_shipped.is_zero()
+        || line.qty_ordered <= Decimal::ZERO
+        || line.unit_price <= Decimal::ZERO
+        || line.unit_price != line.unit_price.round_dp(order.currency.minor_units())
+        || line.unit.dimension() == Dimension::Count && !line.qty_ordered.fract().is_zero()
+        || line.wbs_id.is_some()
+        || line.service_visit().is_some()
+        || line.is_configured_mto
+        || line.configured_sku.is_some()
+        || line.configured_file_id.is_some()
+        || line.configured_bom_json.is_some()
+        || line.configured_routing_json.is_some()
+        || order.currency != company_currency(db, &order.company)?
+        || diag.customer.payer_id != order.customer_id.as_str()
+        || order.partners.as_ref().is_some_and(|p| {
+            [
+                &p.bill_to_customer_id,
+                &p.ship_to_customer_id,
+                &p.payer_customer_id,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|id| !id.trim().is_empty() && id != order.customer_id.as_str())
+        })
+    {
+        return Err(changed());
+    }
+    if let Some(blocker) = diag
+        .blockers
+        .iter()
+        .find(|b| b.severity == "error" && b.code != "MISSING_SHIP_TO")
+    {
+        return Err(Error::Conflict(blocker.detail.clone()));
+    }
+    if SalesOrderRecord::pending_prices(db, &order.company)?
+        .iter()
+        .any(|(id, request)| order.awaiting_price(id, request))
+    {
+        return Err(Error::Conflict(
+            "Wait for the price decision before taking payment.".into(),
+        ));
+    }
+    if has_linked_document(db, caller, order)? || has_prior_activity(db, order)? {
+        return Err(Error::Conflict(
+            "Check the existing delivery, invoice or deposit before taking another payment.".into(),
+        ));
+    }
+    if !db
+        .with_reader(|conn| MasterStore::get::<CustomerRecord>(conn, order.customer_id.as_str()))?
+        .is_some_and(|row| {
+            row.company == order.company
+                && row.status == "active"
+                && row.data.name == diag.customer.name
+                && !row.data.name.trim().is_empty()
+        })
+    {
+        return Err(changed());
+    }
+    let part = line.item_id.as_str();
+    let item = counter_stock_item(db, &order.company, &plant, part, date)?;
+    if line.unit != item.base_unit {
+        return Err(changed());
+    }
+    let ledger = StockLedger::project(db, &order.company)?;
+    let stock = plant_stock_report(db, caller.actor, &order.company, Some(part.to_owned()))?
+        .stock(part, plant.as_str());
+    let days = item.min_remaining_shelf_life_days.unwrap_or_default();
+    let usable = ledger.available_for_part_on_date(&item.id, Some(&plant), date, days);
+    // Confirmed demand already includes this line. Protect every other order and transfer.
+    let available = usable - (stock.open_demand_qty - line.qty_ordered).max(Decimal::ZERO);
+    if available < line.qty_ordered {
+        return Err(no_stock());
+    }
+    let mut shelves = Vec::new();
+    for position in ledger.positions() {
+        let key = &position.key;
+        if key.plant != plant
+            || key.part_id != item.id
+            || key.bucket != StockBucket::Unrestricted
+            || position.base_unit != line.unit
+            || position.currency != order.currency
+            || key.serial_no.is_some() && line.qty_ordered != Decimal::ONE
+        {
+            continue;
+        }
+        let available = ledger
+            .usable_on_date_with_mhdrz(key, date, days)
+            .min(available);
+        if available >= line.qty_ordered {
+            shelves.push(PickupShelf {
+                storage_location: key.storage_location.clone(),
+                lot_id: key.lot_id.clone(),
+                serial_no: key.serial_no.clone(),
+                available,
+            });
+        }
+    }
+    if shelves.is_empty() {
+        return Err(no_stock());
+    }
+    Ok((
+        PickupOffer {
+            order_version,
+            line_no: line.line_no,
+            plant,
+            shelves,
+        },
+        item,
+    ))
+}
+
+pub fn pick_up_order(
+    db: &Arc<TenantDb>,
+    tenant_dir: &Path,
+    caller: SalesOrdersCaller<'_>,
+    id: &str,
+    req: PickupRequest,
+) -> Result<SalesOrdersOutcome> {
+    let sale = &req.sale;
+    let company = &sale.company;
+    let original = load_sales_order_for_company(db, company, id)?;
+    authorize(caller, &original.data, &sale.plant)?;
+    let ws = open_books_workspace(db, tenant_dir, company)
+        .map_err(|e| Error::Internal(e.to_string()))?;
+    with_fulfillment(db, |staged| {
+        let stored = load_sales_order_for_company(db, company, id)?;
+        let order = &stored.data;
+        authorize(caller, order, &sale.plant)?;
+        if order.customer_id.as_str() != req.customer_id {
+            return Err(changed());
+        }
+        let shipment_id = format!("PICKUP-{}", sale.receipt_id);
+        let link = CounterPickup {
+            order_id: id.to_owned(),
+            order_version: req.order_version,
+            line_no: req.line_no,
+            shipment_id: shipment_id.clone(),
+        };
+        let checkout = CounterCheckout::begin(&ws, caller.actor, sale, Some((link, order)))?;
+        if let Some(invoice) = checkout.existing()? {
+            return Ok((SalesOrdersOutcome::ok(json!(invoice)), None));
+        }
+        if stored.version != req.order_version || sale.date < order.order_date {
+            return Err(changed());
+        }
+        let diag = evaluate_sales_order_diagnostics(db, company.as_str(), order)?;
+        let (offer, item) = offer(db, caller, &diag, stored.version, sale.date)?;
+        let line = &order.lines[0];
+        if offer.line_no != req.line_no
+            || sale.plant != offer.plant
+            || sale.currency != order.currency
+            || sale.part_id != line.item_id.as_str()
+            || sale.quantity != line.qty_ordered
+            || sale.unit_price != line.unit_price
+            || diag.customer.tax_exempt && !sale.tax_rate.is_zero()
+        {
+            return Err(changed());
+        }
+        if !offer.shelves.iter().any(|s| {
+            s.storage_location == sale.storage_location
+                && s.lot_id == sale.lot_id
+                && s.serial_no == sale.serial_no
+        }) {
+            return Err(no_stock());
+        }
+        let (mut so, _) = ensure_so_in_event_store(db, staged, caller.actor, company, id)?;
+        if so.customer_id != order.customer_id
+            || so.partner_company.is_some()
+            || so.currency != order.currency
+            || !so.invoice_ids.is_empty()
+            || !so.shipments.is_empty()
+            || so
+                .lines
+                .iter()
+                .any(|l| !l.invoiced_qty.is_zero() || !l.shipped_qty.is_zero())
+        {
+            return Err(changed());
+        }
+        let shipment = ship_sales_order(
+            &mut so,
+            ShipmentRequest {
+                shipment_id,
+                ship_date: sale.date,
+                ship_from_plant: Some(sale.plant.clone()),
+                carrier: "Counter pickup".into(),
+                tracking_no: None,
+                lines: vec![ShipmentLineInput {
+                    so_line_no: line.line_no,
+                    quantity: line.qty_ordered,
+                    storage_location: sale.storage_location.clone(),
+                    lot_id: sale.lot_id.clone(),
+                    serial_nos: sale.serial_no.iter().cloned().collect(),
+                    source_bucket: None,
+                    consume_reservation: false,
+                }],
+            },
+            &build_tenant_ledger_policy(db, company, "sales")?,
+            caller.actor,
+            staged,
+            "sales",
+        )?;
+        let [stock_id] = shipment.lines[0].stock_event_ids.as_slice() else {
+            return Err(no_stock());
+        };
+        let invoice = checkout.settle(staged, *stock_id, item, Some(&diag.customer.name))?;
+        record_order_invoice(
+            &mut so,
+            &invoice.invoice_id,
+            vec![(line.line_no, line.qty_ordered)],
+            Money::new(invoice.grand_total, order.currency),
+            Some(*stock_id),
+            caller.actor,
+            staged,
+            "sales",
+        )?;
+        let event = json!({
+            "kind": "so.invoiced", "company": company, "sales_order_id": id,
+            "invoice_id": invoice.invoice_id, "shipment_id": shipment.shipment_id,
+            "actor": caller.actor.id,
+        });
+        Ok((
+            SalesOrdersOutcome::with_event(json!(invoice), event),
+            Some(so),
+        ))
+    })
+}

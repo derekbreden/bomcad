@@ -6,7 +6,7 @@ mod schedule;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_erp_core::{
-    EventEnvelope, EventFilter, EventStore, InMemoryEventStore, LotId, PartId, Permission, PlantId,
+    CompanyCode, EventEnvelope, EventFilter, EventStore, InMemoryEventStore, LotId, PartId, Permission, PlantId,
     SerialNo, StorageLocation,
 };
 use bomcad_ledger::inventory_service::{
@@ -18,13 +18,13 @@ use bomcad_master::{
     MasterStore, SalesOrderLineRecord, SalesOrderRecord, SalesOrderStatus as MasterSalesOrderStatus,
 };
 use bomcad_platform_db::TenantDb;
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::workbench::diagnostics::{SalesOrderBlocker, evaluate_sales_order_diagnostics};
-use crate::{SalesOrderStatus, ShipmentLineInput, ShipmentRequest, ship_sales_order};
+use crate::{SalesOrder, SalesOrderStatus, ShipmentLineInput, ShipmentRequest, ship_sales_order};
 
 use super::{
     PERMS_RESCHEDULE_SALES, PERMS_WRITE_OR_CANCEL_SALES, SalesOrdersCaller, SalesOrdersError,
@@ -119,7 +119,86 @@ pub fn ship_order(
         }
     }
 
-    let (mut so, master_so_opt) = ensure_so_in_event_store(db, caller.actor, &company, so_id)?;
+    let ship_date = parse_date_opt(req.posting_date.as_deref(), "posting_date")?
+        .unwrap_or_else(|| Utc::now().date_naive());
+    let shipment_id = match req
+        .shipment_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => id.to_string(),
+        None => {
+            let seq = db.next_sequence(&format!("SHP-{}", company.as_str()))?;
+            format!("SHP-{}-{seq:04}", ship_date.format("%Y"))
+        }
+    };
+
+    with_fulfillment(db, |staged| {
+        stage_shipment(db, staged, caller, so_id, &req, &company, ship_date, &shipment_id)
+    })
+}
+
+fn master_status(status: SalesOrderStatus) -> MasterSalesOrderStatus {
+    match status {
+        SalesOrderStatus::Created | SalesOrderStatus::Allocated => {
+            MasterSalesOrderStatus::Confirmed
+        }
+        SalesOrderStatus::PartiallyShipped => MasterSalesOrderStatus::PartiallyShipped,
+        SalesOrderStatus::Shipped => MasterSalesOrderStatus::Shipped,
+        SalesOrderStatus::Invoiced => MasterSalesOrderStatus::Invoiced,
+        SalesOrderStatus::Closed => MasterSalesOrderStatus::Closed,
+        SalesOrderStatus::Cancelled => MasterSalesOrderStatus::Cancelled,
+    }
+}
+
+/// Stock, the order timeline, any payment and the master quantities share one writer.
+pub(super) fn with_fulfillment(
+    db: &TenantDb,
+    stage: impl Fn(&InMemoryEventStore) -> SalesOrdersResult<(SalesOrdersOutcome, Option<SalesOrder>)>,
+) -> SalesOrdersResult<SalesOrdersOutcome> {
+    db.commit_from_snapshot(
+        || {
+            let staged = InMemoryEventStore::fork_from(db)?;
+            let start = staged.latest_seq()?;
+            let (outcome, order) = stage(&staged)?;
+            let batch = staged.query(&EventFilter {
+                since_seq: Some(start),
+                ..Default::default()
+            })?;
+            Ok((outcome, order, batch))
+        },
+        |tx, (outcome, order, batch)| {
+            if let Some(so) = order
+                && let Some(mut stored) = MasterStore::get::<SalesOrderRecord>(tx, &so.id)?
+            {
+                for sl in &mut stored.data.lines {
+                    if let Some(updated) = so.lines.iter().find(|l| l.line_no == sl.line_no) {
+                        sl.qty_shipped = updated.shipped_qty;
+                    }
+                }
+                stored.data.status = master_status(so.status);
+                MasterStore::update(tx, &stored.data, stored.version)?;
+            }
+            TenantDb::append_events_in_tx(tx, &batch)?;
+            Ok(outcome)
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_shipment(
+    db: &TenantDb,
+    staged: &InMemoryEventStore,
+    caller: SalesOrdersCaller<'_>,
+    so_id: &str,
+    req: &ShipSalesOrderRequest,
+    company: &CompanyCode,
+    ship_date: NaiveDate,
+    shipment_id: &str,
+) -> SalesOrdersResult<(SalesOrdersOutcome, Option<SalesOrder>)> {
+    let lc = caller.as_ledger_caller();
+    let (mut so, master_so_opt) = ensure_so_in_event_store(db, staged, caller.actor, company, so_id)?;
     if req.lines.is_empty() {
         enforce_write(lc, &so.company, Some(&so.plant), Permission::PostStock)?;
     } else {
@@ -144,16 +223,7 @@ pub fn ship_order(
         payment_terms_days: 30,
         bill_to: None,
         ship_to: None,
-        status: match so.status {
-            SalesOrderStatus::Created | SalesOrderStatus::Allocated => {
-                MasterSalesOrderStatus::Confirmed
-            }
-            SalesOrderStatus::PartiallyShipped => MasterSalesOrderStatus::PartiallyShipped,
-            SalesOrderStatus::Shipped => MasterSalesOrderStatus::Shipped,
-            SalesOrderStatus::Invoiced => MasterSalesOrderStatus::Invoiced,
-            SalesOrderStatus::Closed => MasterSalesOrderStatus::Closed,
-            SalesOrderStatus::Cancelled => MasterSalesOrderStatus::Cancelled,
-        },
+        status: master_status(so.status),
         lines: so
             .lines
             .iter()
@@ -273,21 +343,6 @@ pub fn ship_order(
             }),
         });
     }
-
-    let ship_date = parse_date_opt(req.posting_date.as_deref(), "posting_date")?
-        .unwrap_or_else(|| Utc::now().date_naive());
-    let shipment_id = match req
-        .shipment_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(id) => id.to_string(),
-        None => {
-            let seq = db.next_sequence(&format!("SHP-{}", company.as_str()))?;
-            format!("SHP-{}-{seq:04}", ship_date.format("%Y"))
-        }
-    };
 
     if req.lines.is_empty() {
         return Err(SalesOrdersError::Validation(
@@ -444,44 +499,17 @@ pub fn ship_order(
 
     let carrier = req
         .carrier
+        .clone()
         .unwrap_or_else(|| "Standard Freight".to_string());
-    let tracking_no = req.tracking_no;
+    let tracking_no = req.tracking_no.clone();
     let total_groups = plant_groups.len();
     let group_shipment_id = |idx: usize| -> String {
         if total_groups == 1 || idx == 0 {
-            shipment_id.clone()
+            shipment_id.to_owned()
         } else {
             format!("{shipment_id}-{}", idx + 1)
         }
     };
-
-    // Validate multi-plant shipments against a company snapshot before committing any plant group.
-    if total_groups > 1 {
-        let company_snapshot = db.query(&EventFilter {
-            company: Some(so.company.clone()),
-            ..Default::default()
-        })?;
-        let sandbox = InMemoryEventStore::new();
-        sandbox.append(&company_snapshot)?;
-        let mut sandbox_so = so.clone();
-        for (idx, (ship_plant, ship_lines)) in plant_groups.iter().enumerate() {
-            ship_sales_order(
-                &mut sandbox_so,
-                ShipmentRequest {
-                    shipment_id: group_shipment_id(idx),
-                    ship_date,
-                    ship_from_plant: Some(ship_plant.clone()),
-                    carrier: carrier.clone(),
-                    tracking_no: tracking_no.clone(),
-                    lines: ship_lines.clone(),
-                },
-                &policy,
-                caller.actor,
-                &sandbox,
-                "sales",
-            )?;
-        }
-    }
 
     let mut shipments = Vec::with_capacity(total_groups);
     for (idx, (ship_plant, ship_lines)) in plant_groups.into_iter().enumerate() {
@@ -497,34 +525,11 @@ pub fn ship_order(
             },
             &policy,
             caller.actor,
-            db,
+            staged,
             "sales",
         )?;
         shipments.push(shp);
     }
-
-    let master_status = match so.status {
-        SalesOrderStatus::Created | SalesOrderStatus::Allocated => {
-            MasterSalesOrderStatus::Confirmed
-        }
-        SalesOrderStatus::PartiallyShipped => MasterSalesOrderStatus::PartiallyShipped,
-        SalesOrderStatus::Shipped => MasterSalesOrderStatus::Shipped,
-        SalesOrderStatus::Invoiced => MasterSalesOrderStatus::Invoiced,
-        SalesOrderStatus::Closed => MasterSalesOrderStatus::Closed,
-        SalesOrderStatus::Cancelled => MasterSalesOrderStatus::Cancelled,
-    };
-    db.with_writer_tx(|tx| {
-        if let Some(mut stored) = MasterStore::get::<SalesOrderRecord>(tx, &so.id)? {
-            for sl in &mut stored.data.lines {
-                if let Some(updated) = so.lines.iter().find(|l| l.line_no == sl.line_no) {
-                    sl.qty_shipped = updated.shipped_qty;
-                }
-            }
-            stored.data.status = master_status;
-            MasterStore::update(tx, &stored.data, stored.version)?;
-        }
-        Ok(())
-    })?;
 
     let primary_shipment = shipments.first().cloned().ok_or_else(|| {
         SalesOrdersError::Internal("shipment execution produced no shipment record".into())
@@ -547,10 +552,10 @@ pub fn ship_order(
         "company": company.as_str(),
         "sales_order_id": so.id,
         "shipment_id": shipment_id,
-        "status": master_status,
+        "status": master_status(so.status),
         "actor": caller.actor.id,
     });
-    Ok(SalesOrdersOutcome::with_event(payload, event))
+    Ok((SalesOrdersOutcome::with_event(payload, event), Some(so)))
 }
 
 /// Reschedules the requested delivery date across a sales order and its lines.

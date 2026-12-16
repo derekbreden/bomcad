@@ -1500,7 +1500,7 @@ mod tests {
         assert_eq!(line["configuration_json"]["quote_id"], "QT-VALVE");
         assert_eq!(line["configuration_json"]["selections"]["seal_kit"], "Viton");
         assert_eq!(order["plant_id"], "P100");
-        let (stored, _) = super::super::ensure_so_in_event_store(&db, &rep, &"US01".into(), order["id"].as_str().unwrap()).unwrap();
+        let (stored, _) = super::super::ensure_so_in_event_store(&db, &db, &rep, &"US01".into(), order["id"].as_str().unwrap()).unwrap();
         assert!(stored.lines[0].promised_date.is_none());
     }
 

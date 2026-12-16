@@ -7,9 +7,11 @@ use bomcad_sales::orders_service::fulfillment::{
     reschedule_order, ship_order,
 };
 use bomcad_sales::orders_service::margin::{
-    AppliedCredit, LineBilling, MarginChange, MarginEntry, MarginLine, MarginQuery, OrderMargin,
+    AppliedCredit, DeliveryInvoice, DeliveryLine, LineBilling, MarginChange, MarginEntry, MarginLine,
+    MarginQuery, OrderMargin, post_delivery_invoice,
     OrderReceivable, change_order_margin, order_margin,
 };
+use bomcad_sales::orders_service::pickup::{PickupRequest, pick_up_order};
 use bomcad_sales::orders_service::quotes::{
     AwardSalesQuoteRequest, CreateSalesQuoteRequest, ListSalesQuotesQuery, QuotePdfQuery,
     award_quote, create_quote, evaluate_quote_matrix, list_quotes, render_quote_pdf_bytes,
@@ -77,6 +79,42 @@ impl QuerySchema for ListSalesQuotesQuery {
 impl QuerySchema for QuotePdfQuery {
     fn query_params(reg: &mut SchemaRegistry) -> Vec<QueryParamSpec> {
         vec![qp_str(reg, "company"), qp_i32(reg, "utc_offset_minutes")]
+    }
+}
+
+impl ApiSchema for PickupRequest {
+    fn schema(reg: &mut SchemaRegistry) -> JsonValue {
+        reg.register("PickupRequest", |r| {
+            let credit = object_schema(vec![
+                ("credit_id", String::schema(r), true),
+                ("customer_id", String::schema(r), true),
+                ("customer_name", String::schema(r), true),
+                ("amount", String::schema(r), true),
+                ("available", String::schema(r), true),
+            ]);
+            object_schema(vec![
+                ("company", String::schema(r), true),
+                ("order_version", u64::schema(r), true),
+                ("line_no", u32::schema(r), true),
+                ("customer_id", String::schema(r), true),
+                ("receipt_id", String::schema(r), true),
+                ("date", chrono::NaiveDate::schema(r), true),
+                ("part_id", String::schema(r), true),
+                ("plant", String::schema(r), true),
+                ("storage_location", String::schema(r), true),
+                ("lot_id", String::schema(r), false),
+                ("serial_no", String::schema(r), false),
+                ("quantity", String::schema(r), true),
+                ("unit_price", String::schema(r), true),
+                ("currency", String::schema(r), true),
+                ("tax_rate", String::schema(r), true),
+                ("amount_paid", String::schema(r), true),
+                ("payment", crate::schema::string_enum(&["cash", "card", "credit"]), true),
+                ("credit", credit, false),
+                ("cash_tendered", String::schema(r), false),
+                ("confirmed", bool::schema(r), true),
+            ])
+        })
     }
 }
 
@@ -212,6 +250,37 @@ impl ApiSchema for MarginChange {
     }
 }
 
+impl_object_schema!(DeliveryLine, "DeliveryInvoiceLine", {
+    "line_no": u32,
+    "part_id": String,
+    "description": String,
+    "quantity": String,
+    "unit_price": String,
+    "is_service": bool,
+});
+
+impl_object_schema!(DeliveryInvoice, "DeliveryInvoice", {
+    "expected_version": u64,
+    "company": String,
+    "currency": String,
+    "invoice_id": String,
+    "date": chrono::NaiveDate,
+    "due_date": chrono::NaiveDate => opt,
+    "customer_id": String,
+    "customer_name": String,
+    "customer_po": String => opt,
+    "revenue_account": String,
+    "lines": Vec<DeliveryLine>,
+    "tax_amount": String,
+    "tax_note": String => opt,
+    "ship_to_street": String => opt,
+    "ship_to_city": String => opt,
+    "ship_to_state": String => opt,
+    "ship_to_postal_code": String => opt,
+    "ship_to_country": String => opt,
+    "deposit_credit_applied": String => opt,
+});
+
 impl_object_schema!(LineBilling, "OrderLineBilling", {
     "delivered": String,
     "invoice_ids": Vec<String>,
@@ -288,6 +357,29 @@ pub async fn post_order_margin(
     let view = change_order_margin(&ctx.db, sales_caller(&ctx), &path.id, body).map_err(map_sales_err)?;
     ctx.publish_event(serde_json::json!({"kind":"so.margin_changed","sales_order_id":path.id}));
     Ok(ApiOk::ok(view).with_tenant(ctx.tenant()))
+}
+
+pub async fn post_sales_delivery_invoice(
+    ctx: TenantContext,
+    PathParams(path): PathParams<SalesOrderIdPath>,
+    JsonBody(body): JsonBody<DeliveryInvoice>,
+) -> ApiResult<OrderMargin> {
+    let view = post_delivery_invoice(
+        &ctx.db, &ctx.tenant_dir()?, sales_caller(&ctx), &path.id, body,
+    ).map_err(map_sales_err)?;
+    ctx.publish_event(serde_json::json!({"kind":"so.margin_changed","sales_order_id":path.id}));
+    Ok(ApiOk::ok(view).with_tenant(ctx.tenant()))
+}
+
+pub async fn post_order_pickup(
+    ctx: TenantContext,
+    PathParams(path): PathParams<SalesOrderIdPath>,
+    JsonBody(body): JsonBody<PickupRequest>,
+) -> ApiCreatedResult<JsonValue> {
+    let outcome = pick_up_order(&ctx.db, &ctx.tenant_dir()?, sales_caller(&ctx), &path.id, body)
+        .map_err(map_sales_err)?;
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
+    Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_ship_sales_order(

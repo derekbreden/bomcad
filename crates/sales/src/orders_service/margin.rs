@@ -23,6 +23,9 @@ use crate::workbench::{
     resolve_company_code,
 };
 
+mod billing;
+pub use billing::{DeliveryInvoice, DeliveryLine, post_delivery_invoice};
+
 const STREAM: &str = "order_margin";
 
 #[derive(Debug, Deserialize)]
@@ -144,7 +147,14 @@ struct Cost {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Evidence {
-    Document { document_id: String },
+    Document {
+        document_id: String,
+    },
+    Delivery {
+        document_id: String,
+        line_numbers: Vec<u32>,
+        fingerprint: String,
+    },
     Cost(Cost),
 }
 
@@ -163,6 +173,8 @@ struct Item {
 #[derive(Debug, Deserialize)]
 struct Document {
     invoice_id: String,
+    #[serde(default)]
+    journal_entry_id: Option<String>,
     date: NaiveDate,
     subtotal: Decimal,
     grand_total: Decimal,
@@ -173,6 +185,7 @@ struct Document {
 
 struct OrderFile {
     order: SalesOrderRecord,
+    order_version: u64,
     version: u64,
     records: Vec<Record>,
     currency: Option<Currency>,
@@ -207,7 +220,8 @@ fn open(
 ) -> Result<OrderFile> {
     let company = resolve_company_code(db, caller.actor, company)?;
     check_permission(caller.actor, Permission::ReadAll, &company, None)?;
-    let order = load_sales_order_for_company(db, &company, id)?.data;
+    let stored = load_sales_order_for_company(db, &company, id)?;
+    let order = stored.data;
     check_permission(
         caller.actor,
         Permission::ReadAll,
@@ -242,10 +256,23 @@ fn open(
     }
     Ok(OrderFile {
         order,
+        order_version: stored.version,
         version,
         records: records.into_values().collect(),
         currency,
     })
+}
+
+pub(super) fn has_linked_document(
+    db: &TenantDb,
+    caller: SalesOrdersCaller<'_>,
+    order: &SalesOrderRecord,
+) -> Result<bool> {
+    let file = open(db, caller, &order.id, Some(order.company.as_str()))?;
+    Ok(file.records.iter().any(|record| {
+        record.order == order.id
+            && matches!(record.evidence, Evidence::Document { .. } | Evidence::Delivery { .. })
+    }))
 }
 
 fn cost_key(reference: &str) -> String {
@@ -386,6 +413,14 @@ pub fn change_order_margin(
             }))
         }
         Change::Remove { entry_id } => {
+            if file.records.iter().any(|r| {
+                r.order == id && r.id == entry_id && matches!(r.evidence, Evidence::Delivery { .. })
+            }) {
+                return Err(Error::Validation(
+                    "This invoice was posted from the delivery. Correct the invoice in Books."
+                        .into(),
+                ));
+            }
             if !file
                 .records
                 .iter()
@@ -398,7 +433,21 @@ pub fn change_order_margin(
             event("margin.removed", json!({"order_id":id})).with_reverses(entry_id)
         }
     };
-    db.append_expected(STREAM, company.as_str(), file.version, &[entry])?;
+    db.with_writer_tx(|tx| {
+        if !MasterStore::get::<SalesOrderRecord>(tx, id)?
+            .is_some_and(|row| row.version == file.order_version && row.status != "archived")
+        {
+            return Err(bomcad_erp_core::ErpError::Validation(
+                "The order changed. Review the delivery and payment before saving.".into(),
+            ));
+        }
+        TenantDb::append_expected_in_tx(
+            tx,
+            &[(STREAM, company.as_str(), file.version)],
+            &[entry],
+        )?;
+        Ok(())
+    })?;
     order_margin(
         db,
         caller,
@@ -566,7 +615,7 @@ impl OrderFile {
         for record in &self.records {
             let own = record.order == order.id;
             match &record.evidence {
-                Evidence::Document { document_id } => {
+                Evidence::Document { document_id } | Evidence::Delivery { document_id, .. } => {
                     used.insert(document_id.clone());
                     if own {
                         attached.insert(document_id.clone(), record.id);
@@ -688,18 +737,30 @@ impl OrderFile {
         let order = &self.order;
         let company = &order.company;
         let mut docs = BTreeMap::new();
+        let mut pickups = BTreeSet::new();
+        let mut returned = BTreeMap::new();
         let mut issued_against_invoice = BTreeSet::new();
         for mut e in events(db, company, "books_invoice", None, None)? {
             let credit = e.event_type == "books.credit_recorded";
             let payload = match e.event_type.as_str() {
                 "books.invoice_recorded" => e.payload,
                 "books.credit_recorded" => e.payload["invoice"].take(),
+                "books.counter_returned" => {
+                    let id: String = decode(e.payload["credit_id"].take())?;
+                    returned.insert(id, e.aggregate_id);
+                    continue;
+                }
                 _ => continue,
             };
-            if payload["customer_id"].as_str() != Some(order.customer_id.as_str())
-                || !payload["counter_sale"].is_null()
-            {
+            if payload["customer_id"].as_str() != Some(order.customer_id.as_str()) {
                 continue;
+            }
+            if !payload["counter_sale"].is_null() {
+                if payload["counter_sale"]["pickup"]["order_id"].as_str() != Some(order.id.as_str())
+                {
+                    continue;
+                }
+                pickups.insert(decode::<String>(payload["invoice_id"].clone())?);
             }
             let directly_applied = credit && payload["status"] == "applied";
             let doc: Document = decode(payload)?;
@@ -708,27 +769,41 @@ impl OrderFile {
             }
             docs.insert(doc.invoice_id.clone(), (credit, doc));
         }
-        // Books records the part ID. A repeated part leaves the visit ambiguous.
+        let delivery_lines = self
+            .records
+            .iter()
+            .filter_map(|record| {
+                if record.order == order.id
+                    && let Evidence::Delivery {
+                        document_id,
+                        line_numbers,
+                        ..
+                    } = &record.evidence
+                {
+                    return Some((document_id.as_str(), line_numbers));
+                }
+                None
+            })
+            .collect::<BTreeMap<_, _>>();
+        let finance = FinanceEngine::new("order-margin");
+        let reversed_journals = finance.reversed_entry_ids_as_of(db, company, NaiveDate::MAX)?;
         let mut counts = BTreeMap::new();
-        for line in &order.lines {
-            *counts.entry(&line.item_id).or_insert(0) += 1;
-        }
         for (line, source) in view.lines.iter_mut().zip(&order.lines) {
-            if counts[&source.item_id] == 1 {
-                line.billing = Some(LineBilling {
-                    delivered: source.qty_shipped,
-                    invoice_ids: BTreeSet::new(),
-                });
-            }
+            *counts.entry(source.item_id.as_str()).or_insert(0) += 1;
+            line.billing = Some(LineBilling {
+                delivered: source.qty_shipped,
+                invoice_ids: BTreeSet::new(),
+            });
         }
         let mut automatic = BTreeMap::new();
-        let balances = if attached.is_empty() {
+        let belongs = |id: &str| attached.contains_key(id) || pickups.contains(id);
+        let balances = if attached.is_empty() && pickups.is_empty() {
             Default::default()
         } else {
-            FinanceEngine::new("order-margin").receivables(db, company, NaiveDate::MAX)?
+            finance.receivables(db, company, NaiveDate::MAX)?
         };
         for (target, activity) in &balances.activity {
-            if !attached.contains_key(target) {
+            if !belongs(target) {
                 continue;
             }
             // Spending store credit on a later purchase does not discount that sale.
@@ -753,7 +828,7 @@ impl OrderFile {
             }
         }
         let mut uncertain = false;
-        for id in attached.keys() {
+        for id in attached.keys().chain(pickups.iter()) {
             if !docs.contains_key(id) {
                 uncertain = true;
                 view.gaps
@@ -770,7 +845,30 @@ impl OrderFile {
             .collect();
         for (id, (credit, doc)) in docs {
             let parent = automatic.get(&id);
+            let receipt = returned.get(&id);
+            if receipt.is_some_and(|source| !pickups.contains(source)) {
+                continue;
+            }
             let linked = attached.get(&id).copied();
+            let delivery = delivery_lines.get(id.as_str());
+            if doc
+                .journal_entry_id
+                .as_ref()
+                .is_some_and(|journal| reversed_journals.contains(journal))
+            {
+                if belongs(&id) || receipt.is_some() {
+                    view.entries.push(MarginEntry {
+                        kind: "reversed".into(),
+                        reference: id,
+                        date: doc.date,
+                        amount: Decimal::ZERO,
+                        detail: "Reversed in Books".into(),
+                        entry_id: None,
+                        receivable: None,
+                    });
+                }
+                continue;
+            }
             let entry = MarginEntry {
                 reference: id.clone(),
                 kind: if credit {
@@ -785,9 +883,11 @@ impl OrderFile {
                 .into(),
                 amount: doc.subtotal,
                 date: doc.date,
-                detail: match parent {
-                    Some(target) => format!("Applied to {target}"),
-                    None => doc
+                detail: match (parent, receipt) {
+                    (_, Some(source)) => format!("Returned from {source}"),
+                    (Some(target), _) => format!("Applied to {target}"),
+                    _ if pickups.contains(&id) => "Paid at pickup".into(),
+                    _ => doc
                         .customer_po
                         .filter(|po| !po.is_empty())
                         .map(|po| format!("PO {po}"))
@@ -800,11 +900,11 @@ impl OrderFile {
                                 .join(", ")
                         }),
                 },
-                entry_id: linked,
+                entry_id: linked.filter(|_| delivery.is_none()),
                 receivable: accounts
                     .get(id.as_str())
                     .filter(|item| {
-                        linked.is_some() && !credit && item.original_amount == doc.grand_total
+                        belongs(&id) && !credit && item.original_amount == doc.grand_total
                     })
                     .map(|item| OrderReceivable {
                         due_date: item.due_date,
@@ -824,8 +924,8 @@ impl OrderFile {
                             .collect(),
                     }),
             };
-            if linked.is_none() && parent.is_none() {
-                if !used.contains(&id) && !issued_against_invoice.contains(&id) {
+            if !belongs(&id) && parent.is_none() && receipt.is_none() {
+                if pickups.is_empty() && !used.contains(&id) && !issued_against_invoice.contains(&id) {
                     view.available.push(entry);
                 }
                 continue;
@@ -865,10 +965,21 @@ impl OrderFile {
                 credits.insert(id);
             } else {
                 view.invoiced += doc.subtotal;
-                for item in doc.lines {
+                for (index, item) in doc.lines.into_iter().enumerate() {
+                    let expected = delivery.and_then(|lines| lines.get(index));
+                    if expected.is_none()
+                        && (delivery.is_some()
+                            || counts.get(item.part_id.as_str()).is_some_and(|n| *n > 1))
+                    {
+                        invoice_conflict = true;
+                        continue;
+                    }
                     let mut qty = item.quantity;
                     for (line, source) in view.lines.iter_mut().zip(&order.lines) {
-                        if source.item_id.as_str() != item.part_id || qty <= Decimal::ZERO {
+                        if expected.is_some_and(|number| *number != source.line_no)
+                            || source.item_id.as_str() != item.part_id
+                            || qty <= Decimal::ZERO
+                        {
                             continue;
                         }
                         let matched = qty.min(line.unbilled);
@@ -893,7 +1004,7 @@ impl OrderFile {
         }
         if invoice_conflict {
             view.can_invoice = false;
-            view.gaps.push("Invoiced items or quantities differ from the delivery. Check the linked documents.".into());
+            view.gaps.push("Check the linked invoices. The items or quantities cannot be matched to individual delivery lines.".into());
         }
         if !credits.is_empty() {
             for event in ["stock.rma_restocked", "stock.rma_scrapped", "stock.issued"] {

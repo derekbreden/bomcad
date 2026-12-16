@@ -36,7 +36,7 @@ pub(super) fn return_to_receipt(
             invoice.date
         )));
     }
-    if sale.credit.is_some() {
+    if sale.credit.is_some() || sale.pickup.is_some() {
         if req.customer_id != invoice.customer_id || req.customer_name != invoice.customer_name {
             return Err(ErpError::Validation(format!(
                 "Return the credit to {} on this receipt.",

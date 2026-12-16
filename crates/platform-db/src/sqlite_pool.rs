@@ -283,6 +283,43 @@ impl TenantDb {
         Ok(out)
     }
 
+    /// Prepare from readers without holding the writer. Retry if any stock, master record
+    /// or other input changed before the commit. The preparation must have no side effects.
+    pub fn commit_from_snapshot<T, R, E: From<ErpError>>(
+        &self,
+        prepare: impl Fn() -> Result<T, E>,
+        commit: impl Fn(&rusqlite::Transaction<'_>, T) -> ErpResult<R>,
+    ) -> Result<R, E> {
+        fn version(tx: &rusqlite::Transaction<'_>) -> ErpResult<(i64, i64, i64)> {
+            // total_changes covers this writer, data_version covers every other connection.
+            let external = tx.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+            Ok(tx.query_row(
+                "SELECT total_changes(), COALESCE(MAX(seq), 0) FROM events",
+                [],
+                |r| Ok((external, r.get(0)?, r.get(1)?)),
+            )?)
+        }
+        for _ in 0..3 {
+            let expected = self.with_writer_tx(version)?;
+            let prepared = prepare();
+            let result = self.with_writer_tx(|tx| {
+                if version(tx)? != expected {
+                    return Ok(None);
+                }
+                Ok(Some(match prepared {
+                    Ok(data) => Ok(commit(tx, data)?),
+                    Err(error) => Err(error),
+                }))
+            })?;
+            if let Some(result) = result {
+                return result;
+            }
+        }
+        Err(ErpError::Validation(
+            "The records changed. Review the latest details and try again.".into(),
+        ).into())
+    }
+
     /// Applies an extension schema migration to this tenant database if not yet recorded.
     pub fn apply_custom_migration(
         &self,

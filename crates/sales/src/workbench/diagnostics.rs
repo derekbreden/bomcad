@@ -97,6 +97,8 @@ pub struct SalesOrderBlocker {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SalesOrderDiagnosticsResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pickup: Option<crate::orders_service::pickup::PickupOffer>,
     pub company: String,
     pub order: SalesOrderRecord,
     pub customer: SalesOrderCustomerSummary,
@@ -699,6 +701,7 @@ fn evaluate_order_with_snapshot(
             });
         }
         return SalesOrderDiagnosticsResult {
+            pickup: None,
             company: snap.company.as_str().to_string(),
             order: order.clone(),
             customer: customer_summary,
@@ -1672,6 +1675,7 @@ fn evaluate_order_with_snapshot(
     let can_ship = error_count == 0;
 
     SalesOrderDiagnosticsResult {
+        pickup: None,
         company: snap.company.as_str().to_string(),
         order: order.clone(),
         customer: customer_summary,
@@ -1731,7 +1735,12 @@ pub fn get_sales_order_diagnostics(
         )));
     }
 
-    evaluate_sales_order_diagnostics_with_members(db, company.as_str(), &order, members)
+    let mut result = evaluate_sales_order_diagnostics_with_members(db, company.as_str(), &order, members)?;
+    let sales = crate::orders_service::SalesOrdersCaller { actor: caller.actor, is_agent: caller.is_agent };
+    result.pickup = crate::orders_service::pickup::offer(
+        db, sales, &result, stored.version, chrono::Local::now().date_naive(),
+    ).ok().map(|(offer, _)| offer);
+    Ok(result)
 }
 
 /// Batch-evaluates sales order readiness across all open sales orders visible to the caller.

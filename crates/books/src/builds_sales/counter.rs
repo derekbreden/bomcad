@@ -3,7 +3,7 @@ use bomcad_erp_core::{
     Actor, Authorizer, CompanyCode, Currency, Dimension, EventId, InMemoryEventStore, Permission,
 };
 use bomcad_ledger::PreparedMovement;
-use bomcad_master::{ItemKind, ItemRecord, check_item_mmsta_block};
+use bomcad_master::{ItemKind, ItemRecord, SalesOrderRecord, check_item_mmsta_block};
 use bomcad_ops::service::transfers::plant_stock_report;
 use bomcad_platform_db::TenantDb;
 
@@ -61,9 +61,19 @@ impl CounterCredit {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CounterPickup {
+    pub order_id: String,
+    pub order_version: u64,
+    pub line_no: u32,
+    pub shipment_id: String,
+}
+
 /// The stock and tender behind a paid receipt. Selling prices and tax stay on the invoice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CounterSale {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pickup: Option<CounterPickup>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub returns: Vec<ReceiptReturn>,
     pub company: CompanyCode,
@@ -96,31 +106,31 @@ pub struct CounterSale {
     pub tax_rate: Decimal,
 }
 
-#[derive(Deserialize)]
-pub(crate) struct CounterSaleRequest {
-    company: CompanyCode,
-    receipt_id: String,
-    date: NaiveDate,
-    part_id: String,
-    plant: PlantId,
-    storage_location: StorageLocation,
-    lot_id: Option<LotId>,
-    serial_no: Option<SerialNo>,
+#[derive(Debug, Clone, Deserialize)]
+pub struct CounterSaleRequest {
+    pub company: CompanyCode,
+    pub receipt_id: String,
+    pub date: NaiveDate,
+    pub part_id: String,
+    pub plant: PlantId,
+    pub storage_location: StorageLocation,
+    pub lot_id: Option<LotId>,
+    pub serial_no: Option<SerialNo>,
     #[serde(deserialize_with = "de_decimal_flex")]
-    quantity: Decimal,
+    pub quantity: Decimal,
     #[serde(deserialize_with = "de_decimal_flex")]
-    unit_price: Decimal,
-    currency: Currency,
+    pub unit_price: Decimal,
+    pub currency: Currency,
     #[serde(deserialize_with = "de_decimal_flex")]
-    tax_rate: Decimal,
+    pub tax_rate: Decimal,
     #[serde(deserialize_with = "de_decimal_flex")]
-    amount_paid: Decimal,
-    payment: CounterPayment,
-    credit: Option<CounterCredit>,
+    pub amount_paid: Decimal,
+    pub payment: CounterPayment,
+    pub credit: Option<CounterCredit>,
     #[serde(default, deserialize_with = "de_opt_decimal_flex")]
-    cash_tendered: Option<Decimal>,
+    pub cash_tendered: Option<Decimal>,
     #[serde(default)]
-    confirmed: bool,
+    pub confirmed: bool,
 }
 
 impl CounterSaleRequest {
@@ -245,22 +255,26 @@ impl CounterSaleRequest {
             && sale.serial_no == self.serial_no
     }
 
+    fn stock_key(&self) -> StockKey {
+        StockKey::new(
+            self.company.clone(),
+            self.plant.clone(),
+            self.storage_location.clone(),
+            PartId::new(&self.part_id),
+            StockBucket::Unrestricted,
+            self.lot_id.clone(),
+            self.serial_no.clone(),
+        )
+    }
+
     fn prepare_stock(
         &self,
         ws: &BooksWorkspace,
         actor: &Actor,
         db: &TenantDb,
         item: &ItemRecord,
-    ) -> ErpResult<(PreparedMovement, CounterSale)> {
-        let key = StockKey::new(
-            ws.company().clone(),
-            self.plant.clone(),
-            self.storage_location.clone(),
-            item.id.clone(),
-            StockBucket::Unrestricted,
-            self.lot_id.clone(),
-            self.serial_no.clone(),
-        );
+    ) -> ErpResult<PreparedMovement> {
+        let key = self.stock_key();
         let ledger = StockLedger::project(db, ws.company())?;
         let position = ledger.position(&key).ok_or_else(|| {
             ErpError::Validation(format!(
@@ -323,42 +337,16 @@ impl CounterSaleRequest {
         .with_reason("Counter sale");
         request.lot_id = self.lot_id.clone();
         request.serial_no = self.serial_no.clone();
-        let issued =
-            LedgerService::prepare_movement_with_ids(db, actor, &policy, request, None, None)?;
-        let cost = issued.total_value.amount;
-        let sale = CounterSale {
-            returns: Vec::new(),
-            company: ws.company().clone(),
-            currency: ws.currency(),
-            part_id: self.part_id.clone(),
-            plant: self.plant.clone(),
-            storage_location: self.storage_location.clone(),
-            lot_id: self.lot_id.clone(),
-            serial_no: self.serial_no.clone(),
-            stock_event_id: issued.stock_event_id,
-            unit: item.base_unit,
-            inventory_class: position.inventory_class,
-            valuation_method: position.valuation_method,
-            unit_cost: UnitCost::from_total_and_qty(cost, self.quantity, ws.currency())?.amount(),
-            total_cost: cost,
-            payment: self.payment,
-            credit: self.credit.clone(),
-            cash_tendered: self.cash_tendered,
-            tax_rate: self.tax_rate,
-        };
-        Ok((issued, sale))
+        LedgerService::prepare_movement_with_ids(db, actor, &policy, request, None, None)
     }
 
     fn invoice(
         &self,
         item: ItemRecord,
         tax: Decimal,
-        memo: Option<&BooksInvoice>,
+        customer_id: String,
+        customer_name: String,
     ) -> CreateInvoiceRequest {
-        let (customer_id, customer_name) = match memo {
-            Some(m) => (m.customer_id.clone(), m.customer_name.clone()),
-            None => (format!("WALK-IN-{}", self.receipt_id), "Walk-in".into()),
-        };
         CreateInvoiceRequest {
             invoice_id: self.receipt_id.clone(),
             date: self.date,
@@ -386,39 +374,32 @@ impl CounterSaleRequest {
     }
 }
 
-/// Holding the writer from the availability check through settlement protects commitments
-/// that live in master records as well as reservations in the stock ledger.
-pub(crate) fn record_counter_sale(
-    ws: &BooksWorkspace,
+pub fn check_counter_permissions(
     actor: &Actor,
-    req: CounterSaleRequest,
-) -> ErpResult<BooksInvoice> {
+    company: &CompanyCode,
+    plant: &PlantId,
+) -> ErpResult<()> {
     for permission in [
         Permission::WriteSales,
         Permission::PostStock,
         Permission::PostInvoice,
         Permission::PostJournal,
     ] {
-        Authorizer::check(actor, permission, ws.company(), Some(&req.plant))?;
+        Authorizer::check(actor, permission, company, Some(plant))?;
     }
-    let tax = req.validate(ws)?;
-    let db = ws.tenant_db().ok_or_else(|| {
-        ErpError::Validation("Open the company’s inventory to record a counter sale.".into())
-    })?;
-    db.with_writer_tx(|tx| {
-        let prior = list_customer_invoices(ws, NaiveDate::MAX)?.invoices;
-        if let Some(prior) = prior.iter().find(|inv| inv.invoice_id == req.receipt_id) {
-            if req.matches(prior) {
-                return Ok(prior.clone());
-            }
-            return Err(ErpError::Validation(format!(
-                "Receipt {} already exists with different details. Check Money In.",
-                req.receipt_id
-            )));
-        }
+    Ok(())
+}
 
-        let stored = MasterStore::get::<ItemRecord>(tx, &req.part_id)?
-            .filter(|i| i.company == *ws.company() && i.status == "active")
+pub fn counter_stock_item(
+    db: &TenantDb,
+    company: &CompanyCode,
+    plant: &PlantId,
+    part: &str,
+    date: NaiveDate,
+) -> ErpResult<ItemRecord> {
+    db.with_reader(|tx| {
+        let stored = MasterStore::get::<ItemRecord>(tx, part)?
+            .filter(|i| &i.company == company && i.status == "active")
             .ok_or_else(|| {
                 ErpError::Validation("Choose an active stock item in this company.".into())
             })?;
@@ -428,38 +409,170 @@ pub(crate) fn record_counter_sale(
             ItemKind::Purchased | ItemKind::Manufactured | ItemKind::RawBarStock
         ) || item
             .plant_mrp
-            .get(req.plant.as_str())
+            .get(plant.as_str())
             .and_then(|p| p.discontinuation_date)
-            .is_some_and(|d| d <= req.date)
-            || check_item_mmsta_block(tx, &req.part_id, req.plant.as_str(), "SO").is_err()
+            .is_some_and(|d| d <= date)
+            || check_item_mmsta_block(tx, part, plant.as_str(), "SO").is_err()
         {
             return Err(ErpError::Validation(format!(
                 "{} is not available for sale here.",
                 item.name
             )));
         }
-        let memo = req.credit.as_ref().map(|c| c.resolve(&prior)).transpose()?;
-        let (issue, sale) = req.prepare_stock(ws, actor, db, &item)?;
+        Ok(item)
+    })
+}
+
+/// Both walk-ins and pickups settle a single goods issue from the same stock snapshot.
+pub struct CounterCheckout<'a> {
+    ws: &'a BooksWorkspace,
+    actor: &'a Actor,
+    req: &'a CounterSaleRequest,
+    tax: Decimal,
+    prior: Vec<BooksInvoice>,
+    pickup: Option<(CounterPickup, &'a SalesOrderRecord)>,
+}
+
+impl<'a> CounterCheckout<'a> {
+    pub fn begin(
+        ws: &'a BooksWorkspace,
+        actor: &'a Actor,
+        req: &'a CounterSaleRequest,
+        pickup: Option<(CounterPickup, &'a SalesOrderRecord)>,
+    ) -> ErpResult<Self> {
+        check_counter_permissions(actor, ws.company(), &req.plant)?;
+        let tax = req.validate(ws)?;
+        let prior = list_customer_invoices(ws, NaiveDate::MAX)?.invoices;
+        Ok(Self {
+            ws,
+            actor,
+            req,
+            tax,
+            prior,
+            pickup,
+        })
+    }
+
+    pub fn existing(&self) -> ErpResult<Option<BooksInvoice>> {
+        let req = self.req;
+        let prior = &self.prior;
+        if let Some(prior) = prior.iter().find(|inv| inv.invoice_id == req.receipt_id) {
+            if req.matches(prior)
+                && prior.counter_sale.as_ref().and_then(|s| s.pickup.as_ref())
+                    == self.pickup.as_ref().map(|(link, _)| link)
+                && self
+                    .pickup
+                    .as_ref()
+                    .is_none_or(|(_, order)| prior.customer_id == order.customer_id.as_str())
+            {
+                return Ok(Some(prior.clone()));
+            }
+            return Err(ErpError::Validation(format!(
+                "Receipt {} already exists with different details. Check Money In.",
+                req.receipt_id
+            )));
+        }
+
+        Ok(None)
+    }
+
+    pub fn settle(
+        &self,
+        staged: &InMemoryEventStore,
+        stock_event_id: EventId,
+        item: ItemRecord,
+        customer: Option<&str>,
+    ) -> ErpResult<BooksInvoice> {
+        let (ws, actor, req) = (self.ws, self.actor, self.req);
+        let memo = req
+            .credit
+            .as_ref()
+            .map(|c| c.resolve(&self.prior))
+            .transpose()?;
+        let (customer_id, customer_name, customer_po) = match (&self.pickup, customer) {
+            (Some((link, order)), Some(name))
+                if order.company == req.company
+                    && order.id == link.order_id
+                    && !name.trim().is_empty()
+                    && memo.is_none_or(|m| m.customer_id == order.customer_id.as_str()) =>
+            {
+                (
+                    order.customer_id.to_string(),
+                    name.to_owned(),
+                    order.customer_po.clone(),
+                )
+            }
+            (None, None) => match memo {
+                Some(m) => (m.customer_id.clone(), m.customer_name.clone(), None),
+                None => (
+                    format!("WALK-IN-{}", req.receipt_id),
+                    "Walk-in".into(),
+                    None,
+                ),
+            },
+            _ => {
+                return Err(ErpError::Validation(
+                    "Use the customer and credit on this order.".into(),
+                ));
+            }
+        };
+        let mismatch =
+            || ErpError::Validation("The items handed over differ from the receipt.".into());
+        let event = staged.get(stock_event_id)?.ok_or_else(mismatch)?;
+        let issue: StockEventPayload = serde_json::from_value(event.payload)?;
+        if event.company != req.company
+            || issue.movement_type != MovementType::SalesDelivery
+            || issue.source_key.as_ref() != Some(&req.stock_key())
+            || issue.base_qty != req.quantity
+            || issue.base_unit != item.base_unit
+            || issue.currency != req.currency
+            || issue.posting_date != req.date
+        {
+            return Err(mismatch());
+        }
+        let cost = issue.total_value;
+        let sale = CounterSale {
+            pickup: self.pickup.as_ref().map(|(link, _)| link.clone()),
+            returns: Vec::new(),
+            company: ws.company().clone(),
+            currency: ws.currency(),
+            part_id: req.part_id.clone(),
+            plant: req.plant.clone(),
+            storage_location: req.storage_location.clone(),
+            lot_id: req.lot_id.clone(),
+            serial_no: req.serial_no.clone(),
+            stock_event_id,
+            unit: item.base_unit,
+            inventory_class: issue.inventory_class,
+            valuation_method: issue.valuation_method,
+            unit_cost: UnitCost::from_total_and_qty(cost, req.quantity, ws.currency())?.amount(),
+            total_cost: cost,
+            payment: req.payment,
+            credit: req.credit.clone(),
+            cash_tendered: req.cash_tendered,
+            tax_rate: req.tax_rate,
+        };
+        let mut request: CreateInvoiceV4Request = req
+            .invoice(item, self.tax, customer_id, customer_name)
+            .into();
+        request.customer_po = customer_po;
         let PreparedInvoice {
             mut invoice,
             events,
             ..
-        } = prepare_invoice(
-            ws,
-            actor,
-            req.invoice(item, tax, memo).into(),
-            Some(sale),
-            &prior,
+        } = prepare_invoice(ws, actor, request, Some(sale), &self.prior)?;
+        staged.append_expected_all(
+            &[
+                ("books_invoice", &req.receipt_id, 0),
+                ("ar", &req.receipt_id, 0),
+                ("journal", &invoice.journal_entry_id, 0),
+            ],
+            &events,
         )?;
-
-        let staged = InMemoryEventStore::fork_from(db.as_ref())?;
-        let start = staged.latest_seq()?;
-        staged.append(&issue.events)?;
-        staged.append(&events)?;
         let engine = build_finance_engine(ws)?;
         let credit = req.credit_amount();
         if let Some(memo) = memo {
-            let used = credits::stage_credit(ws, &staged, actor, memo, &invoice, credit, req.date)?;
+            let used = credits::stage_credit(ws, staged, actor, memo, &invoice, credit, req.date)?;
             staged.append(&[used])?;
         }
         if let Some(code) = req.payment.account() {
@@ -475,28 +588,10 @@ pub(crate) fn record_counter_sale(
                 cash_account: Some(account.code),
                 reference: format!("{} · {}", req.payment.label(), req.receipt_id),
             };
-            engine.post_ar_receipt(&staged, actor, &payment)?;
+            engine.post_ar_receipt(staged, actor, &payment)?;
         }
-        let batch = staged.query(&EventFilter {
-            since_seq: Some(start),
-            ..Default::default()
-        })?;
-        TenantDb::append_expected_in_tx(
-            tx,
-            &[
-                ("books_invoice", &req.receipt_id, 0),
-                ("ar", &req.receipt_id, 0),
-                ("journal", &invoice.journal_entry_id, 0),
-                (
-                    "stock",
-                    &issue.stock_aggregate_id,
-                    issue.stock_expected_version,
-                ),
-            ],
-            &batch,
-        )?;
         invoice.activity = engine
-            .receivables(&staged, ws.company(), req.date)?
+            .receivables(staged, ws.company(), req.date)?
             .activity
             .remove(&req.receipt_id)
             .unwrap_or_default();
@@ -511,5 +606,38 @@ pub(crate) fn record_counter_sale(
         invoice.open_amount = Decimal::ZERO;
         invoice.status = "paid".into();
         Ok(invoice)
-    })
+    }
+}
+
+pub(crate) fn record_counter_sale(
+    ws: &BooksWorkspace,
+    actor: &Actor,
+    req: CounterSaleRequest,
+) -> ErpResult<BooksInvoice> {
+    let db = ws.tenant_db().ok_or_else(|| {
+        ErpError::Validation("Open the company’s inventory to record a counter sale.".into())
+    })?;
+    db.commit_from_snapshot(
+        || {
+            let checkout = CounterCheckout::begin(ws, actor, &req, None)?;
+            if let Some(prior) = checkout.existing()? {
+                return Ok((prior, Vec::new()));
+            }
+            let item = counter_stock_item(db, ws.company(), &req.plant, &req.part_id, req.date)?;
+            let issue = req.prepare_stock(ws, actor, db, &item)?;
+            let staged = InMemoryEventStore::fork_from(db.as_ref())?;
+            let start = staged.latest_seq()?;
+            staged.append(&issue.events)?;
+            let invoice = checkout.settle(&staged, issue.stock_event_id, item, None)?;
+            let batch = staged.query(&EventFilter {
+                since_seq: Some(start),
+                ..Default::default()
+            })?;
+            Ok((invoice, batch))
+        },
+        |tx, (invoice, batch)| {
+            TenantDb::append_events_in_tx(tx, &batch)?;
+            Ok(invoice)
+        },
+    )
 }
