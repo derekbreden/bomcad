@@ -44,6 +44,7 @@ it("keeps one paid receipt, the exact stock issue and the extra stock on its own
   expect(receipt.counter_sale.total_cost).toBe("12.00");
   expect(moves().filter(m => m.reference === sale.receipt_id)).toEqual([expect.objectContaining({
     id: receipt.counter_sale.stock_event_id, qty: "-1", sloc: "Workshop", lot_id: "B", total_value: "12.00",
+    counter_receipt: { id: sale.receipt_id, date: sale.date }, order_id: undefined,
   })]);
   expect(() => sellAtCounter(client, slug, light, { ...order, receipt_id: "RCPT-382", quantity: "3", amount_paid: "72.00" })).toThrow();
   expect(shopReceipts(client, slug)).toHaveLength(1);

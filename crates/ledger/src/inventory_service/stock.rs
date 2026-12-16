@@ -1,6 +1,6 @@
 //! Live stock ledger balances, movement history, GL reconciliation, and MATDOC posting.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_erp_core::{
     AccountCode, CostCenter, Currency, EventFilter, EventId, EventStore, LotId, PartId, Permission,
@@ -382,6 +382,8 @@ pub fn list_movements(
     });
 
     let mut movements: Vec<Value> = Vec::new();
+    let mut deliveries = BTreeMap::new();
+    let mut oldest_delivery = None;
     for ev in events {
         if ev.event_type == "stock.batch_dates_recorded" || !ev.event_type.starts_with("stock.") {
             continue;
@@ -431,6 +433,10 @@ pub fn list_movements(
             (None, Some(_)) => payload.base_qty.abs(),
             _ => payload.base_qty,
         };
+        if payload.movement_type == MovementType::SalesDelivery {
+            deliveries.insert(ev.id.to_string(), movements.len());
+            oldest_delivery = ev.seq;
+        }
         movements.push(json!({
             "id": ev.id.to_string(),
             "seq": ev.seq,
@@ -455,6 +461,31 @@ pub fn list_movements(
         }));
         if movements.len() >= limit {
             break;
+        }
+    }
+
+    if !deliveries.is_empty() {
+        // Checkout records the invoice after the issue in the same transaction.
+        // A shipment can have the same reference as a receipt.
+        for invoice in db.query(&EventFilter {
+            company: Some(company.clone()),
+            event_type: Some("books.invoice_recorded".into()),
+            since_seq: oldest_delivery,
+            ..Default::default()
+        })? {
+            let sale = &invoice.payload["counter_sale"];
+            let items = sale["items"].as_array().into_iter().flatten();
+            for line in std::iter::once(sale).chain(items) {
+                let Some(&row) = line["stock_event_id"].as_str().and_then(|id| deliveries.get(id))
+                else {
+                    continue;
+                };
+                movements[row]["counter_receipt"] = json!({
+                    "id": &invoice.aggregate_id,
+                    "date": invoice.payload["date"],
+                    "order_id": sale["pickup"]["order_id"],
+                });
+            }
         }
     }
 

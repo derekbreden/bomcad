@@ -100,6 +100,7 @@ export function Sidebar() {
   const company = activeTenantObj?.legal_name || activeTenant || "Company";
   const showStudios = choosing || !studio;
   const shop = inBrowserSample && activeTenantProfile === "smb_general";
+  const sampleIncome = shop ? "Counter sales" : "Job invoices";
   const showShop = !inBrowserSample && studio?.id === "tickets" &&
     (activeTenantProfile === "local_service" || activeTenantProfile === "ag_farm") &&
     destination !== "ops.quality" && destination !== "ops.mes";
@@ -124,7 +125,7 @@ export function Sidebar() {
         data-testid={`sidebar-${id}`} aria-current={id === destination ? "page" : undefined}
         onClick={() => open(id)} title={page.description}>
         {DEST_ICON[id]}
-        <span className="nav-item-text">{inBrowserSample && id === "books.money-in" ? (shop ? "Counter sales" : "Job invoices") : label}
+        <span className="nav-item-text">{inBrowserSample && id === "books.money-in" ? sampleIncome : label}
           {other && <small className="nav-sample-company">{other}</small>}
         </span>
         {showSapCodes && tcode && <span className="nav-tcode mono" data-testid={`sidebar-tcode-${id}`}>{tcode}</span>}
@@ -202,7 +203,7 @@ export function Sidebar() {
                   <button type="button" className="studio-option" data-testid={`studio-${item.id}`}
                     aria-current={studio === item ? "true" : undefined} onClick={() => open(entry)}>
                     <StudioIcon id={item.id} size={32} />
-                    <span>{item.title}<small>{entry === "books.money-in" ? "Review job invoices" : item.task}</small></span>
+                    <span>{item.title}<small>{entry === "books.money-in" ? "Review " + sampleIncome.toLowerCase() : item.task}</small></span>
                     {count > 0 && <b className="nav-count nav-count--warn" data-testid={`studio-count-${item.id}`}>{count}</b>}
                   </button>
                   {direct.map(start => (

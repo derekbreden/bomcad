@@ -149,6 +149,16 @@ test("a walk-in takes a paid light, with a gift receipt that Books can reprint",
     await page.screenshot({ path: info.outputPath("counter-count-phone.png") });
     await totals.getByRole("button", { name: memo }).click();
     await expect(inspector).toContainText("Nell West");
+    await page.goto(server.url + "/?tenant=" + tenant + "#operations/inventory");
+    await page.getByTestId("inv-tab-movements").click();
+    const receipt = page.getByRole("button", { name: "Open receipt RCPT-SECOND" });
+    await expect(receipt).toBeVisible();
+    await expect(page.getByText("Counter sale", { exact: true })).toHaveCount(2);
+    await fits();
+    await page.screenshot({ path: info.outputPath("sales-on-shelf.png") });
+    await receipt.click();
+    await expect(inspector).toContainText("RCPT-SECOND");
+    await expect(inspector).toContainText("$25.80");
     await auditor.assertClean(page);
   } finally {
     await server.stop();

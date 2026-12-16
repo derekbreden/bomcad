@@ -100,6 +100,15 @@ test("the last held light is collected, paid for and returned against the same o
     expect(shelf).toHaveLength(1);
     expect(shelf[0].storage_location).toBe("Display");
     expect(Number(shelf[0].on_hand)).toBe(1);
+    await page.goto(server.url + "/?tenant=" + tenant + "#operations/inventory");
+    await page.getByTestId("inv-tab-movements").click();
+    await page.getByText("Order pickup", { exact: true }).click();
+    await expect(inspector).toContainText("SO-HOLD");
+    await expect(inspector).toContainText(id);
+    await capture("pickup-history");
+    await inspector.getByRole("button", { name: "Open receipt in Books" }).click();
+    await expect(inspector).toContainText("Nell West");
+    await expect(inspector).toContainText(id);
     await audit.assertClean(page);
   } finally {
     await server.stop();
