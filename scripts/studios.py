@@ -473,9 +473,9 @@ def tour_page(slug):
       </div>
       <div class="illustration">{screen}</div>
     </section>""")
+    steps = f"\n  {''.join(sections)}" if sections else ""
     return f"""<main id="content" class="wrap tone-{key}">
-  {intro}
-  {''.join(sections)}
+  {intro}{steps}
   {pathways(key, slug, start)}
 </main>"""
 
