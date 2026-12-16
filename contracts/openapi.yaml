@@ -15672,6 +15672,11 @@ paths:
           schema:
             type: string
         - in: query
+          name: order_id
+          required: false
+          schema:
+            type: string
+        - in: query
           name: limit
           required: false
           schema:

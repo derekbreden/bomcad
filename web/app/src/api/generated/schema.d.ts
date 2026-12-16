@@ -14758,6 +14758,7 @@ export interface operations {
             query?: {
                 company?: string;
                 limit?: number;
+                order_id?: string;
                 part_id?: string;
                 plant?: string;
             };
