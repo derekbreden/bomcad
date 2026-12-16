@@ -53,6 +53,21 @@ side by side and link to the earlier pictures, so keep the evidence directories 
   failure to the product. A sample, a guided continuation and a verified personal record answer
   different questions.
 
+## Replaying a live search
+
+Capture the visible results in a browser for the reader’s exact query. Keep the query,
+capture time in ISO format and ordered results in a JSON file. Each result has a
+`title`, a `url` and, when the result shows one, a `description`. The top-level keys
+are `query`, `capturedAt` and `list`.
+
+```sh
+node bars/ux/visit.mjs --again .local/visits/Jo-XXXXXX --search-results /path/to/search.json
+```
+
+The replay preserves which results appeared and their order. A Bomcad result opens the
+prepared checkout. Choosing another result ends the visit at that choice, as a controlled
+visit does. A different query uses the controlled search. The report shows the capture time.
+
 ## Measuring the loop
 
 Every invocation starts with new output, a private home and an empty profile. The page

@@ -5,6 +5,32 @@ export const search = "https://search.test/";
 export const origin = "https://bomcad.com/";
 export const download = "https://github.com/derekbreden/bomcad/releases/latest/download/Bomcad-mac.dmg";
 
+export function readSearchCapture(path) {
+  const { query, capturedAt, list } = JSON.parse(readFileSync(path, "utf8"));
+  if (typeof query !== "string" || !query.trim() ||
+      typeof capturedAt !== "string" || !Number.isFinite(Date.parse(capturedAt)) || !Array.isArray(list)) {
+    throw Error("A search capture needs the query, capture time and ordered results.");
+  }
+  const site = new URL(origin);
+  const entries = list.map(result => {
+    const { title, description = "", url: address } = result ?? {};
+    if (typeof title !== "string" || !title.trim() || typeof description !== "string" || typeof address !== "string") {
+      throw Error("Each captured result needs a title, URL and optional description.");
+    }
+    const url = new URL(address);
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
+      throw Error("Captured results need public web URLs.");
+    }
+    if (url.hostname === site.hostname || url.hostname === "www." + site.hostname) {
+      url.protocol = site.protocol;
+      url.hostname = site.hostname;
+      url.port = "";
+    }
+    return { title, description, url: url.href };
+  });
+  return { query: query.trim(), capturedAt: new Date(capturedAt).toISOString(), list: entries };
+}
+
 // Synthetic alternatives are exits. There is no second product under evaluation.
 const alternatives = [
   ["Inventory count sheet for Excel", "Track stock on hand by item, size, bin and reorder point. Includes a printable sheet for a physical count."],
@@ -68,5 +94,5 @@ article{margin:34px 0}small{display:block;color:#576369}a{display:block;font-siz
 a:hover{text-decoration:underline}@media(max-width:860px){form,main{margin:auto}}
 </style><header><form><input name="q" type="search" value="${escape(query)}" aria-label="Search"><button>Search</button></form></header>
 <main>${list.map(r => `<article><small>${escape(new URL(r.url).hostname)}</small>
-<a href="${escape(r.url)}">${escape(r.title)}</a>${escape(r.description)}</article>`).join("")}</main></html>`;
+<a href="${escape(r.url)}">${escape(r.title)}</a>${escape(r.description)}</article>`).join("") || "<p>No results on this page.</p>"}</main></html>`;
 }

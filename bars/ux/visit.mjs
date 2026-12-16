@@ -6,18 +6,21 @@ import { check } from "./visit/check.mjs";
 import { brief, repeat } from "./visit/handoff.mjs";
 import { readVisit, report } from "./visit/report.mjs";
 import { names, visit } from "./visit/run.mjs";
+import { readSearchCapture } from "./visit/search.mjs";
 
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   again: { type: "string" }, out: { type: "string" }, home: { type: "boolean" },
   preview: { type: "boolean" }, check: { type: "boolean" }, build: { type: "boolean" },
+  "search-results": { type: "string" },
   help: { type: "boolean", short: "h" },
 } });
 const usage = `node bars/ux/visit.mjs PERSON [--home] [--preview] [--out DIRECTORY]
-node bars/ux/visit.mjs --again VISIT_DIRECTORY [--preview]
+node bars/ux/visit.mjs --again VISIT_DIRECTORY [--preview] [--search-results FILE]
 node bars/ux/visit.mjs --check | --build [--preview]
 
 Choose ${names.join(", ")}. Omit --home to use the closest matching page.
 --again supplies the earlier situation and query. Subsequent choices are conditional.
+--search-results replays a captured search when the query matches.
 --preview opens the downloaded interface in Chrome against a fresh local server.
 --check drives a scripted route. --build keeps a fresh build without a reader.`;
 
@@ -25,6 +28,7 @@ async function main() {
   if (values.help) return console.log(usage);
   if ([values.build, values.check, values.again, ...positionals].filter(Boolean).length !== 1 ||
       values.home && !positionals.length) throw Error(usage);
+  if (values["search-results"] && (values.check || values.build)) throw Error("Use a reader visit to replay search results.");
   const out = resolve(values.out || join(root, ".local/visits"));
   const mac = !values.preview;
   if (values.build) {
@@ -38,8 +42,12 @@ async function main() {
   const person = previous?.person ?? positionals[0];
   const entry = previous?.entry ?? (values.home ? "home" : "match");
   const { intent, series, priority } = previous ? repeat(previous, values.again, out) : {};
+  const searchCapture = values["search-results"] && readSearchCapture(resolve(values["search-results"]));
+  if (intent && searchCapture && searchCapture.query !== intent.query.trim()) {
+    throw Error("The captured query differs from the visit’s original search.");
+  }
   if (priority) console.log(brief(priority));
-  const dir = await visit(person, { out, mac, entry, intent, series, earlier: priority?.first, fixture: values.check && check });
+  const dir = await visit(person, { out, mac, entry, intent, series, searchCapture, earlier: priority?.first, fixture: values.check && check });
   const sources = [{ dir, label: previous ? "Repeated start" : values.check ? "Script" : person }];
   if (previous) sources.unshift({ dir: resolve(values.again), label: "Earlier visit" });
   console.log(report(dir, sources));

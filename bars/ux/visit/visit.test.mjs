@@ -4,10 +4,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { digest } from "./build.mjs";
-import { results, origin, searchPage } from "./search.mjs";
+import { results, origin, search, searchPage, readSearchCapture } from "./search.mjs";
 import { finding, report } from "./report.mjs";
 import { brief, handoff, repeat, sameQuestion } from "./handoff.mjs";
 import { Preview } from "./desktop.mjs";
+import { Room } from "./room.mjs";
 
 function folder(t) {
   const dir = mkdtempSync(join(tmpdir(), "visit-test-"));
@@ -42,6 +43,42 @@ test("An old or changed download cannot start an app", t => {
   const expected = digest(file);
   writeFileSync(file, "modified");
   assert.throws(() => new Preview(dir).install(file, expected), /differs/);
+});
+
+test("A captured search keeps the observed order and a choice to leave", async t => {
+  const path = join(folder(t), "capture.json");
+  const original = {
+    query: "HO curve clearance calculator",
+    capturedAt: "2026-12-16T09:27:18Z",
+    list: [
+      { title: "Curve calculator", description: "Find the overhang on the curve.", url: "https://railroad-guide.example/curve" },
+      { title: "Bomcad model viewer", url: "https://www.bomcad.com/step-viewer/" },
+    ],
+  };
+  writeFileSync(path, JSON.stringify(original));
+  const searchCapture = readSearchCapture(path);
+  const room = Object.assign(Object.create(Room.prototype), {
+    searchCapture, state: {}, build: { filename: "test.dmg" }, server: { address: () => ({ port: 31211 }) },
+  });
+  const route = async url => {
+    let response;
+    await room.route({
+      request: () => ({ method: () => "GET", url: () => url, isNavigationRequest: () => true }),
+      fulfill: fulfilled => { response = fulfilled; },
+    });
+    return response;
+  };
+  const page = await route(search + "?q=" + encodeURIComponent(original.query));
+  assert(page.body.indexOf("Curve calculator") < page.body.indexOf("Bomcad model viewer"));
+  assert(!page.body.includes("Inventory count sheet"));
+  assert.equal(room.state.searches[0].capturedAt, "2026-12-16T09:27:18.000Z");
+  assert.equal(room.state.searches[0].list[1].url, origin + "step-viewer/");
+
+  const alternative = await route(original.list[0].url);
+  assert.equal(alternative.status, 204);
+  assert(room.left);
+  writeFileSync(path, JSON.stringify({ ...original, list: [{ title: "Local file", url: "file:///tmp/example" }] }));
+  assert.throws(() => readSearchCapture(path), /public web URLs/);
 });
 
 const visit = {
@@ -122,6 +159,19 @@ test("An earlier exit takes priority even when the next comparison starts from t
   assert.deepEqual(repeat(original, dir, out).priority, earlier);
   assert.equal(repeat(original, dir + "-independent", out).priority.first.step, "First launch");
   assert.throws(() => repeat({ ...original, kind: "script" }, dir, out), /completed reader/);
+});
+
+test("An observed search choice supplies the reason when search is still first", () => {
+  const previous = { step: "Search", visit: "controlled", screen: 2, reason: "Unrelated examples" };
+  const replay = reader(["Search", "Search"], "study limit");
+  replay.frames[0].url = search + "?q=Parts";
+  replay.frames[0].note = "The actual result offers a printable estimate.";
+  replay.frames[1].left = true;
+  replay.searches = [{ query: "Parts", capturedAt: "2026-12-16T09:27:18Z" }];
+  const next = handoff(replay, "captured", previous);
+  assert.equal(next.first.step, "Search");
+  assert.equal(next.first.visit, "captured");
+  assert.equal(next.first.reason, replay.frames[0].note);
 });
 
 test("Recovering alone, a skipped step and broken controls do not establish a product failure", () => {

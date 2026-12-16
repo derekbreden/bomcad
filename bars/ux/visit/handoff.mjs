@@ -83,7 +83,11 @@ function limits({ frames, entry, supplied, build, report, problems }) {
 
 export function handoff(visit, dir, earlier) {
   if (visit.kind === "script") return { next: "Scripted check", gaps: [] };
-  const first = earliest(earlier, visit.priority?.first, stopped(visit, dir));
+  const current = stopped(visit, dir);
+  const searchUrl = current?.step === "Search" && decisionFrame(visit)?.url;
+  const captured = searchUrl && visit.searches?.some(search =>
+    search.capturedAt && search.query === new URL(searchUrl).searchParams.get("q"));
+  const first = earliest(captured && current, earlier, visit.priority?.first, current);
   const gaps = limits(visit);
   if (first && first.visit !== basename(dir)) gaps.push("The earlier stop still needs an unaided check.");
   const next = first ? "Resolve first · " + first.step

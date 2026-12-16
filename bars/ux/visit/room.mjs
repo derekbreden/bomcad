@@ -17,11 +17,12 @@ function asset(base, url) {
 }
 
 export class Room {
-  constructor(dir, home, entry = "match") {
+  constructor(dir, home, entry = "match", searchCapture) {
     this.dir = dir;
     this.home = home;
     this.entry = entry;
     this.site = join(home, "site");
+    this.searchCapture = searchCapture;
     this.build = JSON.parse(readFileSync(join(home, "build.json")));
     this.desktop = this.build.mode === "Mac" ? new Desktop(home) : new Preview(home);
     this.state = { frames: [], entry, build: this.build, problems: [] };
@@ -90,9 +91,10 @@ export class Room {
     if (!["GET", "HEAD"].includes(req.method())) return route.abort();
     if (url.origin + "/" === search) {
       const q = url.searchParams.get("q") ?? "";
-      const list = results(this.site, q, this.entry);
+      const capture = q.trim() === this.searchCapture?.query ? this.searchCapture : undefined;
+      const list = capture?.list ?? results(this.site, q, this.entry);
       this.state.searches ??= [];
-      this.state.searches.push({ query: q, list });
+      this.state.searches.push({ query: q, list, capturedAt: capture?.capturedAt });
       return route.fulfill({ contentType: "text/html", body: searchPage(q, list) });
     }
     if (url.origin + "/" === origin) {
@@ -110,7 +112,7 @@ export class Room {
     }
     if (url.href === this.localDownload) return route.continue();
     if (req.isNavigationRequest()) {
-      if (url.hostname === "resources.example") {
+      if (url.hostname === "resources.example" || this.searchCapture?.list.some(result => result.url === url.href)) {
         this.left = true;
         this.notice = "You chose a different result. Your visit ends here.";
       } else this.fault("Outside this computer · " + url.hostname);

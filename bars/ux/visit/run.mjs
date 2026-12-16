@@ -37,10 +37,11 @@ tool_timeout_sec = 70
   return privateHome;
 }
 
-async function read(work, home, dir, profile, person, entry, intent, started, signal) {
+async function read(work, home, dir, profile, study, signal) {
+  const { intent, started } = study;
   const cwd = join(work, "desk");
   mkdirSync(cwd);
-  writeFileSync(join(home, "study.json"), JSON.stringify({ person, entry, intent, started }));
+  writeFileSync(join(home, "study.json"), JSON.stringify(study));
   const prompt = readFileSync(join(here, "prompt.md"), "utf8") + "\n## " + profile +
     (intent ? "\nToday's circumstances\n" + JSON.stringify(intent) : "");
   const agent = spawn("codex", ["exec", "--ephemeral", "--skip-git-repo-check", "--trust", "--json", "-"],
@@ -65,7 +66,7 @@ async function read(work, home, dir, profile, person, entry, intent, started, si
   return (await exit)[0];
 }
 
-export async function visit(person, { out, entry = "match", intent, series, earlier, fixture, mac = true }) {
+export async function visit(person, { out, entry = "match", intent, series, searchCapture, earlier, fixture, mac = true }) {
   const profile = people[names.indexOf(person)];
   if (!fixture && !profile) throw Error("Choose " + names.join(", "));
   const started = Date.now();
@@ -81,7 +82,7 @@ export async function visit(person, { out, entry = "match", intent, series, earl
     const build = await prepare(home, mac, site => {
       console.log("Site and trial ready in " + site.browseMs + " ms");
       if (!fixture) {
-        reader = read(work, home, dir, profile, person, entry, intent, started, controller.signal);
+        reader = read(work, home, dir, profile, { person, entry, intent, searchCapture, started }, controller.signal);
         reader.catch(() => controller.abort());
       }
     });
