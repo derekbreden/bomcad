@@ -250,6 +250,16 @@ and carried over the sender, customer, job, lines and tax. The estimate page hea
 remained above the new invoice in that build. The invoice PDF named the source estimate,
 and an edit to the invoice left the original estimate intact.
 
+The same captured search with an editable-copy promise earned another click. Ray made a
+$1,185 garage estimate, kept its editable file, and found the same amount under Saved
+estimates. The customer preview keeps numeric entries whole and labels the tax field in
+dollars. A check at 320, 375, 390 and 1366 pixels kept the preview within the page. Make
+invoice opened the Invoice maker with the quote’s lines and $12.34 tax amount intact.
+
+In a scripted visit that rejected device storage writes, the form offered the editable
+download as soon as typing began. It still produced a PDF and editable file for the
+$286.50 estimate. A clean browser imported the file and reopened it from Saved estimates.
+
 ## Ruth needs to distinguish two checks for the same amount
 
 Ruth was checking a bank CSV against a client's Excel register. She chose

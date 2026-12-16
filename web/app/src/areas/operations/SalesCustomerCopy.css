@@ -35,6 +35,10 @@
   border-top: 2px solid var(--accent-ink, #095d56);
   padding-top: 12px;
 }
+@media screen {
+  .customer-copy thead th:not(:first-child) { overflow-wrap: normal; }
+  .customer-copy tbody td:nth-child(2) { white-space: nowrap; font-variant-numeric: tabular-nums; }
+}
 @media (max-width: 520px) {
   .customer-copy table { font-size: 12px; }
   .customer-copy td, .customer-copy th { padding-inline: 3px; }

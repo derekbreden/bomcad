@@ -74,7 +74,7 @@ export function GuestSalesEditor({ record, onChange, onReview, onDownload, submi
             <input className="input" type="date" value={draft.dueDate}
               onChange={e => update({ dueDate: e.target.value })} />
           </label>
-          <label className="sq-field">Sales tax
+          <label className="sq-field">Sales tax amount ($)
             <input className="input" inputMode="decimal" placeholder="0.00" value={draft.tax}
               onChange={e => update({ tax: e.target.value })} />
           </label>
