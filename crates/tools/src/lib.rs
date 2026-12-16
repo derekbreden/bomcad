@@ -14,6 +14,7 @@ mod erp;
 mod pick;
 pub mod picture;
 mod place;
+mod planning;
 mod propose_tools;
 mod schema;
 pub mod viewer;
@@ -153,9 +154,9 @@ impl ToolSet for Tools {
             "work_order_costing" => cnc_mrp_hana_tools::work_order_costing(self, arguments),
             "quality_coc_status" => cnc_mrp_hana_tools::quality_coc_status(self, arguments),
             "eco_blast_radius" => cnc_mrp_hana_tools::eco_blast_radius(self, arguments),
-            "mrp_md04" => cnc_mrp_hana_tools::mrp_md04(self, arguments),
-            "mrp_md07" => cnc_mrp_hana_tools::mrp_md07(self, arguments),
-            "mrp_pegging" => cnc_mrp_hana_tools::mrp_pegging(self, arguments),
+            "mrp_md04" => planning::mrp_md04(self, arguments),
+            "mrp_md07" => planning::mrp_md07(self, arguments),
+            "mrp_pegging" => planning::mrp_pegging(self, arguments),
             "propose_mrp_reschedule" => cnc_mrp_hana_tools::propose_mrp_reschedule(self, arguments),
             "propose_stock_transfer" => cnc_mrp_hana_tools::propose_stock_transfer(self, arguments),
             "propose_bom_substitute" => cnc_mrp_hana_tools::propose_bom_substitute(self, arguments),

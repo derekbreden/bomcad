@@ -43,7 +43,7 @@ use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 
 use crate::books_tools::{is_missing_master_table, opt_str, require_live_tenant_db_read};
-use crate::cnc_mrp_hana_tools::{hydrate_live_mrp_v2, run_live_mrp_v2};
+use crate::planning::{read_plan, run_plan};
 use crate::{Out, Tools};
 
 /// Resolves the tenant directory from `tenant_dir` (or `workspace`) and normalizes arguments so
@@ -164,7 +164,7 @@ fn to_json_result<T: serde::Serialize>(value: &T) -> Out<ToolResult> {
     Ok(ToolResult::Json(val))
 }
 
-fn mcp_agent_actor() -> Actor {
+pub(crate) fn mcp_agent_actor() -> Actor {
     Actor {
         id: "mcp-erp-copilot".to_string(),
         display_name: "Bomcad MCP ERP Copilot".to_string(),
@@ -185,7 +185,7 @@ fn run_hsm_reconciliation(hsm_path: &Path) -> Result<bomcad_procure::HsmReconcil
 pub(crate) fn overview(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
     let args = normalize_tenant_arguments(tools, arguments)?;
     let resolved = require_live_tenant_db_read(tools, &args)?;
-    let today = Utc::now().date_naive();
+    let today = bomcad_erp_core::calendar::business_date(Utc::now(), None);
 
     let books_kpis = resolved
         .books_ws
@@ -227,8 +227,8 @@ pub(crate) fn overview(tools: &Tools, arguments: &Map<String, Value>) -> Out<Too
     let mut qm = QualityEngine::new("mcp-overview");
     let _ = qm.replay_from_store(resolved.db.as_ref(), Some(&resolved.company));
 
-    let hydrated = hydrate_live_mrp_v2(&resolved.db, &resolved.company, None, today, None)?;
-    let mrp_out = run_live_mrp_v2(&hydrated, None)?;
+    let hydrated = read_plan(&resolved.db, &resolved.company, None, today)?;
+    let mrp_out = run_plan(&hydrated, None)?;
     let md07 = build_md07_cockpit(&mrp_out, None, None);
 
     let hana_meta = HanaSandboxStore::latest_run_meta(&resolved.db)
@@ -357,10 +357,10 @@ pub(crate) fn what_if(tools: &Tools, arguments: &Map<String, Value>) -> Out<Tool
     let args = normalize_tenant_arguments(tools, arguments)?;
     let resolved = require_live_tenant_db_read(tools, &args)?;
     let planning_date =
-        parse_opt_date(&args, "planning_date")?.unwrap_or_else(|| Utc::now().date_naive());
+        parse_opt_date(&args, "planning_date")?.unwrap_or_else(|| bomcad_erp_core::calendar::business_date(Utc::now(), None));
     let rush_plant = opt_str(&args, "rush_plant");
     let hydrated =
-        hydrate_live_mrp_v2(&resolved.db, &resolved.company, rush_plant, planning_date, None)?;
+        read_plan(&resolved.db, &resolved.company, rush_plant, planning_date)?;
 
     let scenario_name = opt_str(&args, "scenario_name")
         .unwrap_or("MCP What-If Simulation")
@@ -416,7 +416,7 @@ pub(crate) fn what_if(tools: &Tools, arguments: &Map<String, Value>) -> Out<Tool
 
     let result = run_what_if_v2_diff_with_aps(
         scenario_name,
-        &hydrated.mrp_v2,
+        &hydrated.mrp_input,
         hydrated.aps_config.as_ref(),
         &deltas,
     )
@@ -465,7 +465,7 @@ pub(crate) fn atp(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResu
     })?;
     let requested_date = parse_req_date(&args, "requested_date")?;
     let request_date =
-        parse_opt_date(&args, "request_date")?.unwrap_or_else(|| Utc::now().date_naive());
+        parse_opt_date(&args, "request_date")?.unwrap_or_else(|| bomcad_erp_core::calendar::business_date(Utc::now(), None));
     let allow_split = args
         .get("allow_split")
         .and_then(Value::as_bool)

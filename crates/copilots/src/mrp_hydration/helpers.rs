@@ -35,6 +35,9 @@ pub(crate) fn list_all_master_stored<T: MasterEntity>(
     company: &CompanyCode,
 ) -> ErpResult<Vec<StoredEntity<T>>> {
     db.with_reader(|conn| {
+        if !bomcad_master::has_master_schema(conn)? {
+            return Ok(Vec::new());
+        }
         let mut out = Vec::new();
         let mut offset = 0usize;
         let limit = 1_000usize;

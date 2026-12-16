@@ -121,7 +121,7 @@ pub fn run_shortage_analyzer(
 ) -> ErpResult<ShortageAnalyzerOutput> {
     let company = resolve_company_code(db, actor, req_body.company.as_deref())?;
     let planning_date = parse_opt_date(req_body.planning_date.as_deref(), "planning_date")?
-        .unwrap_or_else(|| Utc::now().date_naive());
+        .unwrap_or_else(|| bomcad_erp_core::calendar::business_date(Utc::now(), None));
 
     let explicit_plant = req_body
         .plant

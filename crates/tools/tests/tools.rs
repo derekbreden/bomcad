@@ -2750,6 +2750,15 @@ M30\n\
     );
     assert_eq!(blast["report"]["affected_work_orders"].as_array().unwrap().len(), 1);
 
+    use bomcad_copilots::mrp_service::{
+        Md04Query, Md07Query, MrpCaller, PeggingQuery, get_md04, get_md07, get_pegging,
+    };
+    use bomcad_erp_core::EventStore;
+    let before_plan = db.latest_seq().unwrap();
+    let restricted = kit_with(Arc::new(Opened(repo().join("examples/bracket"))));
+    let denied = restricted.refused("mrp_md04", json!({ "tenant_dir": tenant_str }));
+    assert!(denied.contains("bomcad cannot read"), "{denied}");
+
     // 4c. `mrp_md04`, `mrp_md07`, and `mrp_pegging`
     let md04 = kit.ok(
         "mrp_md04",
@@ -2758,6 +2767,27 @@ M30\n\
     let plos = md04["planned_orders"].as_array().unwrap();
     assert!(!plos.is_empty(), "MRP II must explode planned orders for SO-MRP-1");
     let first_plo_id = plos[0]["id"].as_str().unwrap().to_string();
+
+    let caller = MrpCaller { actor: admin.clone(), is_agent: false };
+    for plant in [None, Some("US-01"), Some("MX-01")] {
+        let query = Md04Query {
+            company: Some("US01".to_string()),
+            planning_date: Some("2026-06-01".to_string()),
+            plant: plant.map(str::to_owned),
+            ..Default::default()
+        };
+        let desk = get_md04(&db, &caller, &query).unwrap();
+        let tool = match plant {
+            Some(plant) => kit.ok(
+                "mrp_md04",
+                json!({ "tenant_dir": tenant_str, "planning_date": "2026-06-01", "plant": plant }),
+            ),
+            None => md04.clone(),
+        };
+        assert_eq!(tool["planned_orders"], desk["mrp"]["planned_orders"]);
+        assert_eq!(tool["exceptions"], desk["mrp"]["exceptions"]);
+        assert_eq!(tool["excluded_q_stock_count"], desk["excluded_q_stock_pools"]);
+    }
 
     let md07 = kit.ok(
         "mrp_md07",
@@ -2770,6 +2800,20 @@ M30\n\
         json!({ "tenant_dir": tenant_str, "doc_id": first_plo_id, "planning_date": "2026-06-01" }),
     );
     assert!(peg["chain_count"].as_u64().unwrap() >= 1);
+    let desk = get_md07(&db, &caller, &Md07Query {
+        company: Some("US01".into()),
+        planning_date: Some("2026-06-01".into()),
+        controller: Some("M01".into()),
+        ..Default::default()
+    }).unwrap();
+    assert_eq!(md07["cockpit"], desk["cockpit"]);
+    let trace = get_pegging(&db, &caller, &first_plo_id, &PeggingQuery {
+        company: Some("US01".into()),
+        planning_date: Some("2026-06-01".into()),
+        ..Default::default()
+    }).unwrap();
+    assert_eq!(peg["root_peg_chains"], trace["root_demands"]);
+    assert_eq!(db.latest_seq().unwrap(), before_plan);
 
     // 4d. `propose_stock_transfer` MUST block Q-stock theft (US-01 -> MX-01 fails closed!) and allow unrestricted MX-01 -> US-01!
     let q_theft = kit.refused(
@@ -2784,6 +2828,18 @@ M30\n\
     );
     assert!(q_theft.contains("STO-STK-001"), "{q_theft}");
 
+    for (quantity, due_date) in [(5, "2000-01-01"), (999, "2099-04-02")] {
+        let refused = kit.refused(
+            "propose_stock_transfer",
+            json!({
+                "tenant_dir": tenant_str, "from_plant": "MX-01", "to_plant": "US-01",
+                "part_id": "CMP-200", "quantity": quantity, "due_date": due_date,
+            }),
+        );
+        assert!(refused.contains("STO-STK-001"), "{refused}");
+    }
+    assert_eq!(db.latest_seq().unwrap(), before_plan);
+
     let p_sto = kit.ok(
         "propose_stock_transfer",
         json!({
@@ -2791,8 +2847,7 @@ M30\n\
             "from_plant": "MX-01",
             "to_plant": "US-01",
             "part_id": "CMP-200",
-            "quantity": 10,
-            "due_date": "2026-06-12"
+            "quantity": 10
         }),
     );
     assert_eq!(p_sto["staged"], true);

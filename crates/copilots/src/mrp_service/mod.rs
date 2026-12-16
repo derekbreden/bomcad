@@ -156,7 +156,7 @@ pub(crate) fn enforce_tenant_write_any(
 
 pub(crate) fn parse_planning_date(raw: Option<&str>) -> MrpResult<NaiveDate> {
     match raw.map(str::trim) {
-        None | Some("") => Ok(Utc::now().date_naive()),
+        None | Some("") => Ok(bomcad_erp_core::calendar::business_date(Utc::now(), None)),
         Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| {
             MrpError::Validation(format!(
                 "invalid planning_date '{s}'; expected YYYY-MM-DD"

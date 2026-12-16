@@ -79,11 +79,13 @@ pub fn hydrate_live_tenant_mrp(
     planning_date: NaiveDate,
     store_override: Option<&dyn EventStore>,
 ) -> ErpResult<HydratedTenantMrp> {
-    ensure_master_schema(db)?;
     let store: &dyn EventStore = store_override.unwrap_or(db);
     let plan_year = planning_date.year();
 
     let company_rec = db.with_reader(|conn| {
+        if !bomcad_master::has_master_schema(conn)? {
+            return Ok(None);
+        }
         Ok(MasterStore::get::<CompanyRecord>(conn, company.as_str())?.map(|s| s.data))
     })?;
     let currency = company_rec
@@ -1045,7 +1047,8 @@ pub fn hydrate_live_tenant_mrp(
             continue;
         }
         let archived_in_master = db.with_reader(|conn| {
-            Ok(MasterStore::get_raw(conn, EntityKind::SalesOrder, so_id)?
+            Ok(bomcad_master::has_master_schema(conn)?
+                && MasterStore::get_raw(conn, EntityKind::SalesOrder, so_id)?
                 .is_some_and(|r| r.company == *company && r.status.eq_ignore_ascii_case("archived")))
         })?;
         if archived_in_master {
@@ -1343,6 +1346,18 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn planning_an_event_only_workspace_does_not_initialize_master_data() {
+        let db = TenantDb::open_in_memory().expect("tenant");
+        let has_master = || db.with_reader(bomcad_master::has_master_schema).unwrap();
+        assert!(!has_master());
+        let company = CompanyCode::new("US01");
+        let day = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let plan = hydrate_live_tenant_mrp(&db, &company, None, day, None).expect("plan");
+        assert!(plan.items_by_id.is_empty());
+        assert!(!has_master());
+    }
 
     #[test]
     fn mrp_hydration_reconciles_master_store_edits_and_cancellations_over_stale_event_store() {
