@@ -12,20 +12,24 @@ use bomcad_ledger::{
     LedgerService, MovementRequest, StockLedger, inventory_service::build_tenant_ledger_policy,
 };
 use bomcad_master::{
-    CompanyRecord, CustomerRecord, ItemRecord, MasterStore, SalesOrderRecord, SalesOrderStatus,
+    CompanyRecord, CustomerRecord, ItemKind, ItemRecord, MasterEngine, MasterStore,
+    SalesOrderRecord, SalesOrderStatus,
 };
 use bomcad_platform_db::TenantDb;
 use bomcad_sales::{
     SalesOrder,
     orders_service::{
         SalesOrdersCaller, SalesOrdersOutcome, SalesOrdersResult,
-        fulfillment::ship_order,
-        margin::{MarginQuery, OrderMargin, order_margin},
-        pickup::pick_up_order,
+        fulfillment::{cancel_order, ship_order},
+        margin::{MarginQuery, OrderMargin, change_order_margin, order_margin},
+        pickup::{hold_order, pick_up_order},
     },
     workbench::{
         WorkbenchCaller,
-        diagnostics::{SalesOrderDiagnosticsResult, get_sales_order_diagnostics},
+        diagnostics::{
+            SalesOrderDiagnosticsResult, get_sales_order_diagnostics,
+            get_sales_orders_readiness_summary,
+        },
     },
 };
 use chrono::NaiveDate;
@@ -46,6 +50,18 @@ fn sale() -> Value {
     })
 }
 
+fn hold_request() -> SalesOrderRecord {
+    from_value(json!({
+        "id":"SO-1", "company":"BIKES", "plant_id":"SHOP", "customer_id":"NELL",
+        "order_date":date(), "requested_date":date(), "status":"confirmed", "currency":"USD",
+        "payment_terms_days":0,
+        "lines":[{"line_no":1, "item_id":"LIGHT","description":"Rear light", "qty_ordered":"1",
+            "unit":"ea", "unit_price":"24", "requested_date":date(),
+            "configuration_json":{"pickup_hold":{"tax_rate":"7.5"}}}]
+    }))
+    .unwrap()
+}
+
 struct Shop {
     db: Arc<TenantDb>,
     dir: tempfile::TempDir,
@@ -54,6 +70,12 @@ struct Shop {
 
 impl Shop {
     fn new(qty: i64) -> Self {
+        let shop = Self::stocked(qty);
+        shop.hold("SO-1");
+        shop
+    }
+
+    fn stocked(qty: i64) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(TenantDb::open(dir.path().join("shop.sqlite")).unwrap());
         db.with_writer_tx(|tx| {
@@ -102,9 +124,7 @@ impl Shop {
         )
         .unwrap();
         open_books_workspace(&db, dir.path(), &company).unwrap();
-        let shop = Self { db, dir, clerk };
-        shop.hold("SO-1");
-        shop
+        Self { db, dir, clerk }
     }
 
     fn hold(&self, id: &str) {
@@ -128,6 +148,30 @@ impl Shop {
                 Ok(MasterStore::update(tx, &order.data, order.version)?.version)
             })
             .unwrap()
+    }
+
+    fn set_aside(&self, order: SalesOrderRecord) -> SalesOrdersResult<SalesOrdersOutcome> {
+        hold_order(&self.db, self.caller(), order)
+    }
+
+    fn release(&self) -> SalesOrdersResult<SalesOrdersOutcome> {
+        cancel_order(
+            &self.db,
+            self.caller(),
+            "SO-1",
+            from_value(json!({"company":"BIKES","reason":"Customer changed their mind"})).unwrap(),
+        )
+    }
+
+    fn customer(&self, change: impl FnOnce(&mut CustomerRecord)) {
+        self.db
+            .with_writer_tx(|tx| {
+                let mut row = MasterStore::get::<CustomerRecord>(tx, "NELL")?.unwrap();
+                change(&mut row.data);
+                MasterStore::update(tx, &row.data, row.version)?;
+                Ok(())
+            })
+            .unwrap();
     }
 
     fn caller(&self) -> SalesOrdersCaller<'_> {
@@ -693,4 +737,357 @@ fn unrelated_and_external_writes_recheck_the_snapshot_without_losing_either_comm
     let mut body = sale();
     body["order_version"] = json!(order.version);
     shop.pickup(body).unwrap();
+}
+
+#[test]
+fn a_hold_reserves_the_last_light_without_shipping_billing_or_taking_payment() {
+    let shop = Shop::stocked(1);
+    let order = hold_request();
+    let before = shop.db.latest_seq().unwrap();
+    let saved = shop.set_aside(order.clone()).unwrap();
+    assert_eq!(saved.data, json!(order));
+    assert_eq!(saved.notify_event.unwrap()["kind"], "so.created");
+    let repeated = shop.set_aside(order.clone()).unwrap();
+    assert_eq!(repeated.data, saved.data);
+    assert!(repeated.notify_event.is_none());
+    assert_eq!(shop.db.latest_seq().unwrap(), before + 1);
+    assert_eq!(shop.stock(), Decimal::ONE);
+    assert_eq!(shop.count("so.created"), 1);
+    let diag = shop.diagnostics();
+    assert!(diag.can_ship && diag.can_release, "{diag:?}");
+    assert!(diag.pickup.is_some());
+    assert!(
+        !diag
+            .blockers
+            .iter()
+            .any(|b| matches!(b.code.as_str(), "MISSING_SHIP_TO" | "MISSING_BILL_TO"))
+    );
+    let summary = get_sales_orders_readiness_summary(
+        &shop.db,
+        &WorkbenchCaller {
+            actor: &shop.clerk,
+            display_name: "Jo",
+            is_agent: false,
+        },
+        Some("BIKES"),
+        Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(summary["by_order"]["SO-1"]["can_ship"], true);
+    assert_eq!(summary["needs_attention"], 0);
+    assert!(shop.books("books.counter.sale", sale()).is_err());
+    assert!(shop.books("books.deposits.record", deposit()).is_err());
+    let error = ship_order(
+        &shop.db,
+        shop.caller(),
+        "SO-1",
+        from_value(json!({
+            "company":"BIKES", "shipment_id":"SHP-1","posting_date":date(),
+            "lines":[{"line_no":1,"quantity_shipped":"1","storage_location":"Counter"}]
+        }))
+        .unwrap(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("pickup"), "{error}");
+    assert_eq!(shop.db.latest_seq().unwrap(), before + 1);
+    assert_eq!(shop.count("ar.receipt_posted"), 0);
+    assert_eq!(shop.count("so.shipped"), 0);
+    let paid: BooksInvoice = from_value(shop.pickup(sale()).unwrap().data).unwrap();
+    assert_eq!(paid.tax_amount, Decimal::new(198, 2));
+    assert_eq!(paid.customer_id, "NELL");
+    assert_eq!(shop.stock(), Decimal::ZERO);
+    assert_eq!(shop.count("ar.receipt_posted"), 1);
+    assert_eq!(shop.count("so.shipped"), 1);
+    assert!(!shop.margin().can_invoice);
+    assert!(shop.release().is_err());
+    assert!(shop.set_aside(order).is_err());
+}
+
+#[test]
+fn releasing_a_hold_returns_the_light_to_sale_without_a_stock_adjustment() {
+    let shop = Shop::stocked(1);
+    let mut order = hold_request();
+    order.lines[0].configuration_json = Some(json!({"pickup_hold":{}}));
+    let saved = shop.set_aside(order.clone()).unwrap();
+    assert_eq!(
+        saved.data["lines"][0]["configuration_json"]["pickup_hold"],
+        json!({})
+    );
+    let mut without_tax = sale();
+    without_tax.as_object_mut().unwrap().remove("tax_rate");
+    assert!(
+        from_value::<bomcad_sales::orders_service::pickup::PickupRequest>(without_tax).is_err()
+    );
+    assert!(MasterEngine::archive_entity(&shop.db, &shop.clerk, "sales-orders", "SO-1", 1).is_err());
+    let released = shop.release().unwrap();
+    assert_eq!(released.data["sales_order"]["status"], "cancelled");
+    assert!(shop.set_aside(order).is_err());
+    assert!(shop.pickup(sale()).is_err());
+    assert_eq!(shop.stock(), Decimal::ONE);
+    assert_eq!(shop.count("stock.issued"), 0);
+    assert_eq!(shop.count("so.cancelled"), 1);
+    shop.books("books.counter.sale", sale()).unwrap();
+    assert_eq!(shop.stock(), Decimal::ZERO);
+}
+
+#[test]
+fn an_existing_order_number_cannot_be_reused_or_rewritten_to_move_a_hold() {
+    let shop = Shop::stocked(3);
+    let order = hold_request();
+    assert!(
+        MasterEngine::create_entity(&shop.db, &shop.clerk, "sales-orders", json!(order)).is_err()
+    );
+    shop.set_aside(order.clone()).unwrap();
+    for (path, value) in [
+        ("/customer_id", json!("OTHER")),
+        ("/requested_date", json!("2026-04-09")),
+        ("/lines/0/qty_ordered", json!("2")),
+        ("/lines/0/unit_price", json!("21")),
+        (
+            "/lines/0/configuration_json",
+            json!({"pickup_hold":{"tax_rate":"0"}}),
+        ),
+        ("/lines/0/configuration_json", json!({})),
+        ("/payment_terms_days", json!(30)),
+    ] {
+        let mut revised = json!(order);
+        *revised.pointer_mut(path).unwrap() = value;
+        assert!(
+            shop.set_aside(from_value(revised.clone()).unwrap())
+                .is_err(),
+            "{path}"
+        );
+        assert!(
+            MasterEngine::update_entity(&shop.db, &shop.clerk, "sales-orders", "SO-1", 1, revised)
+                .is_err(),
+            "{path}"
+        );
+    }
+    assert_eq!(shop.diagnostics().order, order);
+    assert_eq!(shop.count("so.created"), 1);
+}
+
+#[test]
+fn a_hold_excludes_other_invoices_for_the_same_customer() {
+    let shop = Shop::stocked(1);
+    shop.books(
+        "books.invoices.create",
+        json!({
+            "company":"BIKES", "date":date(), "invoice_id":"LABOR", "customer_id":"NELL",
+            "customer_name":"Nell West", "confirmed":true,
+            "lines":[{"description":"Assembly","quantity":"1","unit_price":"24","is_service":true}]
+        }),
+    )
+    .unwrap();
+    shop.set_aside(hold_request()).unwrap();
+    let margin = shop.margin();
+    assert!(!margin.can_invoice);
+    assert!(margin.available.is_empty());
+    let result = change_order_margin(&shop.db,shop.caller(),"SO-1",from_value(json!({
+        "company":"BIKES","expected_version":margin.version,"action":"link","document_id":"LABOR"
+    })).unwrap());
+    assert!(result.unwrap_err().to_string().contains("pickup"));
+    shop.pickup(sale()).unwrap();
+    let margin = shop.margin();
+    assert!(!margin.can_invoice);
+    assert!(margin.available.is_empty());
+    assert_eq!(margin.invoiced, Decimal::from(24));
+}
+
+#[test]
+fn holds_check_both_sales_authority_and_the_scope_of_the_clerk() {
+    let mut shop = Shop::stocked(1);
+    let agent = SalesOrdersCaller {
+        is_agent: true,
+        ..shop.caller()
+    };
+    assert!(hold_order(&shop.db, agent, hold_request()).is_err());
+    shop.clerk.roles = vec![Role::WarehouseOperator];
+    assert!(shop.set_aside(hold_request()).is_err());
+    shop.clerk.roles = vec![Role::SalesRep];
+    shop.clerk.allowed_companies = vec!["OTHER".into()];
+    assert!(shop.set_aside(hold_request()).is_err());
+    shop.clerk.allowed_companies = vec!["BIKES".into()];
+    shop.clerk.allowed_plants = vec!["BACK".into()];
+    assert!(shop.set_aside(hold_request()).is_err());
+    shop.clerk.allowed_plants = vec!["SHOP".into()];
+    shop.set_aside(hold_request()).unwrap();
+    assert!(shop.pickup(sale()).is_err());
+    shop.release().unwrap();
+    assert_eq!(shop.count("so.created"), 1);
+    assert_eq!(shop.stock(), Decimal::ONE);
+}
+
+#[test]
+fn an_exempt_customer_is_never_charged_tax_even_if_the_hold_changes_at_collection() {
+    let shop = Shop::stocked(1);
+    shop.customer(|customer| {
+        customer.tax_exempt = true;
+        customer.exemption_cert_no = Some("M-10".into());
+    });
+    assert!(shop.set_aside(hold_request()).is_err());
+    let mut order = hold_request();
+    order.lines[0].configuration_json = Some(json!({"pickup_hold":{"tax_rate":"0"}}));
+    let saved = shop.set_aside(order).unwrap();
+    assert_eq!(
+        saved.data["lines"][0]["configuration_json"]["pickup_hold"]["tax_rate"],
+        "0"
+    );
+    assert!(shop.pickup(sale()).is_err());
+    let mut exempt = sale();
+    exempt["tax_rate"] = json!("0");
+    exempt["amount_paid"] = json!("24");
+    let paid: BooksInvoice = from_value(shop.pickup(exempt).unwrap().data).unwrap();
+    assert_eq!(paid.tax_amount, Decimal::ZERO);
+}
+
+#[test]
+fn concurrent_holds_and_walk_ins_compete_for_the_last_unpromised_light() {
+    for walk_in in [false, true] {
+        let shop = Shop::stocked(1);
+        let barrier = Barrier::new(2);
+        let wins = std::thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                barrier.wait();
+                if walk_in {
+                    shop.books("books.counter.sale", sale()).is_ok()
+                } else {
+                    let mut order = hold_request();
+                    order.id = "SO-2".into();
+                    shop.set_aside(order).is_ok()
+                }
+            });
+            barrier.wait();
+            [
+                shop.set_aside(hold_request()).is_ok(),
+                other.join().unwrap(),
+            ]
+        });
+        assert_ne!(wins[0], wins[1], "{wins:?}");
+        assert_eq!(shop.count("so.created") + shop.count("stock.issued"), 1);
+        assert_eq!(shop.count("so.shipped"), 0);
+        assert_eq!(shop.stock(), Decimal::from(shop.count("so.created") as u32));
+    }
+}
+
+#[test]
+fn the_same_price_floor_and_credit_checks_apply_when_setting_stock_aside_and_paying() {
+    let shop = Shop::stocked(2);
+    let mut order = hold_request();
+    let caller = WorkbenchCaller {
+        actor: &shop.clerk,
+        display_name: "Jo",
+        is_agent: false,
+    };
+    bomcad_sales::workbench::upsert_price_list(
+        &shop.db,
+        &caller,
+        from_value(json!({
+            "company":"BIKES","id":"SHOP","name":"Counter prices","currency":"USD",
+            "entries":[{"part_id":"LIGHT","base_unit_price":"30","max_discount_pct":"20"}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    order.lines[0].unit_price = Decimal::new(2399, 2);
+    assert!(shop.set_aside(order).is_err());
+    shop.customer(|c| c.credit_limit = Some(Decimal::from(23)));
+    assert!(shop.set_aside(hold_request()).is_err());
+    let mut bypass = hold_request();
+    bypass.credit_status = Some("released".into());
+    assert!(shop.set_aside(bypass).is_err());
+    shop.customer(|c| c.credit_limit = Some(Decimal::from(30)));
+    shop.set_aside(hold_request()).unwrap();
+    let mut second = hold_request();
+    second.id = "SO-2".into();
+    assert!(shop.set_aside(second).is_err());
+    shop.customer(|c| c.credit_hold = true);
+    assert!(!shop.diagnostics().can_ship);
+    assert!(shop.pickup(sale()).is_err());
+    assert_eq!(shop.count("so.created"), 1);
+    assert_eq!(shop.stock(), Decimal::from(2));
+    shop.release().unwrap();
+}
+
+#[test]
+fn holds_require_sellable_stock_through_the_pickup_day_after_reserves() {
+    let shop = Shop::stocked(2);
+    for (path, value) in [
+        ("/lines/0/qty_ordered", json!("3")),
+        ("/lines/0/qty_ordered", json!("0.5")),
+        ("/lines/0/qty_ordered", json!("0")),
+        ("/lines/0/unit_price", json!("0")),
+        ("/lines/0/unit_price", json!("10.501")),
+        (
+            "/lines/0/unit_price",
+            json!("79228162514264337593543950335"),
+        ),
+        (
+            "/lines/0/configuration_json",
+            json!({"pickup_hold":{},"fulfillment_plant_id":"BACK"}),
+        ),
+        (
+            "/lines/0/configuration_json",
+            json!({"pickup_hold":{},"service_visit_id":"JOB-13"}),
+        ),
+        (
+            "/lines/0/configuration_json/pickup_hold/tax_rate",
+            json!("100.1"),
+        ),
+        (
+            "/lines/0/configuration_json/pickup_hold/tax_rate",
+            json!("-1"),
+        ),
+        (
+            "/lines/0/configuration_json/pickup_hold/tax_rate",
+            json!("7.12345"),
+        ),
+        (
+            "/lines/0/configuration_json/pickup_hold/tax_rate",
+            json!("free"),
+        ),
+        ("/requested_date", json!("2026-04-07")),
+        ("/customer_id", json!("WALKIN")),
+        ("/plant_id", json!("BACK")),
+        ("/currency", json!("EUR")),
+    ] {
+        let mut body = json!(hold_request());
+        *body.pointer_mut(path).unwrap() = value;
+        assert!(shop.set_aside(from_value(body).unwrap()).is_err(), "{path}");
+    }
+    let mut mixed = hold_request();
+    mixed.lines.push(mixed.lines[0].clone());
+    assert!(shop.set_aside(mixed).is_err());
+    let mut paid = hold_request();
+    paid.lines[0].qty_shipped = Decimal::ONE;
+    assert!(shop.set_aside(paid).is_err());
+    let change_item = |kind, reserve, end| {
+        shop.db
+            .with_writer_tx(|tx| {
+                let mut row = MasterStore::get::<ItemRecord>(tx, "LIGHT")?.unwrap();
+                row.data.kind = kind;
+                let at_shop = row.data.plant_mrp.entry("SHOP".into()).or_default();
+                at_shop.safety_stock = reserve;
+                at_shop.discontinuation_date = end;
+                MasterStore::update(tx, &row.data, row.version)?;
+                Ok(())
+            })
+            .unwrap()
+    };
+    change_item(ItemKind::Service, Decimal::ZERO, None);
+    assert!(shop.set_aside(hold_request()).is_err());
+    change_item(ItemKind::Purchased, Decimal::from(2), None);
+    assert!(shop.set_aside(hold_request()).is_err());
+    let tomorrow = date().succ_opt().unwrap();
+    change_item(ItemKind::Purchased, Decimal::ZERO, Some(tomorrow));
+    let mut future = hold_request();
+    future.requested_date = Some(tomorrow);
+    future.lines[0].requested_date = Some(tomorrow);
+    assert!(shop.set_aside(future).is_err());
+    change_item(ItemKind::Purchased, Decimal::ONE, None);
+    shop.set_aside(hold_request()).unwrap();
+    let mut second = hold_request();
+    second.id = "SO-2".into();
+    assert!(shop.set_aside(second).is_err());
+    assert_eq!(shop.count("so.created"), 1);
 }

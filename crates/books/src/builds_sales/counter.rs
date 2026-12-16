@@ -138,6 +138,48 @@ impl CounterSaleRequest {
         self.credit.as_ref().map_or(Decimal::ZERO, |c| c.amount)
     }
 
+    /// The tax and total for the same item, whether collected now or held for pickup.
+    pub fn amounts(
+        quantity: Decimal,
+        unit_price: Decimal,
+        tax_rate: Decimal,
+        ccy: Currency,
+    ) -> ErpResult<(Decimal, Decimal)> {
+        if quantity <= Decimal::ZERO || quantity.normalize().scale() > 6 {
+            return Err(ErpError::Validation(
+                "Enter a positive quantity. Sell one at a time for a serial number.".into(),
+            ));
+        }
+        if unit_price <= Decimal::ZERO || unit_price != round_ccy(unit_price, ccy) {
+            return Err(ErpError::Validation(format!(
+                "Enter a positive selling price in {ccy}."
+            )));
+        }
+        if tax_rate < Decimal::ZERO
+            || tax_rate > Decimal::from(100)
+            || tax_rate.normalize().scale() > 4
+        {
+            return Err(ErpError::Validation(
+                "Enter the sales tax percentage or zero for no tax.".into(),
+            ));
+        }
+        let overflow =
+            || ErpError::Validation("Check the quantity and price. The total is too large.".into());
+        let subtotal = round_ccy(quantity.checked_mul(unit_price).ok_or_else(overflow)?, ccy);
+        let tax = round_ccy(
+            subtotal
+                .checked_mul(tax_rate / Decimal::from(100))
+                .ok_or_else(overflow)?,
+            ccy,
+        );
+        if subtotal.is_zero() {
+            return Err(ErpError::Validation(
+                "Enter an item total above zero.".into(),
+            ));
+        }
+        Ok((tax, subtotal.checked_add(tax).ok_or_else(overflow)?))
+    }
+
     fn validate(&self, ws: &BooksWorkspace) -> ErpResult<Decimal> {
         if !self.confirmed {
             return Err(ErpError::Validation(
@@ -167,42 +209,13 @@ impl CounterSaleRequest {
                 actual: self.currency,
             });
         }
-        if self.quantity <= Decimal::ZERO
-            || self.quantity.normalize().scale() > 6
-            || self.serial_no.is_some() && self.quantity != Decimal::ONE
-        {
+        if self.serial_no.is_some() && self.quantity != Decimal::ONE {
             return Err(ErpError::Validation(
-                "Enter a positive quantity. Sell one at a time for a serial number.".into(),
+                "Sell one at a time for a serial number.".into(),
             ));
         }
-        if self.unit_price <= Decimal::ZERO || self.unit_price != round_ccy(self.unit_price, ccy) {
-            return Err(ErpError::Validation(format!(
-                "Enter a positive selling price in {ccy}."
-            )));
-        }
-        if self.tax_rate < Decimal::ZERO
-            || self.tax_rate > Decimal::from(100)
-            || self.tax_rate.normalize().scale() > 4
-        {
-            return Err(ErpError::Validation(
-                "Enter the sales tax percentage or zero for no tax.".into(),
-            ));
-        }
-        let overflow =
-            || ErpError::Validation("Check the quantity and price. The total is too large.".into());
-        let subtotal = round_ccy(
-            self.quantity
-                .checked_mul(self.unit_price)
-                .ok_or_else(overflow)?,
-            ccy,
-        );
-        let tax = round_ccy(
-            subtotal
-                .checked_mul(self.tax_rate / Decimal::from(100))
-                .ok_or_else(overflow)?,
-            ccy,
-        );
-        if subtotal.is_zero() || subtotal.checked_add(tax) != Some(self.amount_paid) {
+        let (tax, total) = Self::amounts(self.quantity, self.unit_price, self.tax_rate, ccy)?;
+        if total != self.amount_paid {
             return Err(ErpError::Validation(
                 "Check the price, sales tax and amount paid. The totals differ.".into(),
             ));
@@ -298,12 +311,9 @@ impl CounterSaleRequest {
         let days = item.min_remaining_shelf_life_days.unwrap_or_default();
         let usable =
             ledger.available_for_part_on_date(&item.id, Some(&self.plant), self.date, days);
-        let spare =
-            (usable - plant_stock.open_demand_qty - plant_stock.safety_stock).max(Decimal::ZERO);
         let available = ledger
             .usable_on_date_with_mhdrz(&key, self.date, days)
-            .min(spare)
-            .min(plant_stock.transferable());
+            .min(plant_stock.available_for_sale(usable));
         if self.quantity > available {
             return Err(ErpError::Validation(format!(
                 "{} has {} {} available for sale at {} after orders and reserves.",

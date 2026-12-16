@@ -297,6 +297,7 @@ pub(super) fn identify_lines(
         let fields = cfg.as_object_mut().ok_or_else(|| {
             SalesOrdersError::Validation(format!("Check configuration on line {}.", line.line_no))
         })?;
+        fields.remove("pickup_hold");
         fields.insert("quote_id".into(), json!(quote_id));
         if index == 0
             && let Some(change) = revision
@@ -402,4 +403,74 @@ pub(super) fn price_basis(
         Ok(())
     })?;
     Ok(lines)
+}
+
+/// Only costs tied to a quantity can supply a new unit rate. A batch allowance
+/// is entered separately and belongs to the entire new quantity once.
+pub(super) fn repeat_estimate(
+    db: &TenantDb,
+    caller: SalesOrdersCaller<'_>,
+    company: &CompanyCode,
+    customer: &str,
+    lines: &mut [QuoteLineRecord],
+) -> SalesOrdersResult<()> {
+    use super::super::margin::repeat_source;
+    use bomcad_master::ItemKind;
+    let mut original = None;
+    let decimal = |value: &Value| value.as_str()?.parse::<Decimal>().ok();
+    for (index, line) in lines.iter_mut().enumerate() {
+        let configured = is_configured(line);
+        let Some(cfg) = line.configuration_json.as_mut() else { continue };
+        let use_recorded = cfg.get("repeat_cost").is_some();
+        let allowance = cfg.get("additional_batch_cost");
+        if !use_recorded && (allowance.is_none() || cfg.get("study").is_some()) {
+            continue;
+        }
+        let invalid = || SalesOrdersError::Validation(format!(
+            "Check the previous order and cost on line {} before saving.", line.line_no
+        ));
+        if configured || line.qty <= Decimal::ZERO {
+            return Err(invalid());
+        }
+        let fixed = match allowance {
+            None => Decimal::ZERO,
+            Some(amount) => decimal(amount)
+                .filter(|a| index == 0 && *a >= Decimal::ZERO && a.scale() <= 2)
+                .ok_or_else(invalid)?,
+        };
+        let id = cfg["repeat_order_id"].as_str().ok_or_else(invalid)?;
+        let part = line.item_id.as_ref().ok_or_else(invalid)?;
+        let mut unit_cost = decimal(&cfg["estimated_unit_cost"]).ok_or_else(invalid)?;
+        if use_recorded {
+            if original.is_none() {
+                original = Some(repeat_source(db, caller, company, customer, id)?);
+            }
+            let (order, margin) = original.as_ref().ok_or_else(invalid)?;
+            let number = cfg["repeat_line_no"].as_u64().ok_or_else(invalid)?;
+            let source = order.lines.iter().find(|l| u64::from(l.line_no) == number)
+                .ok_or_else(invalid)?;
+            let cost = margin.lines.iter().find(|l| l.line_no == source.line_no)
+                .and_then(|l| l.delivered_cost).ok_or_else(invalid)?;
+            let item = db.with_reader(|conn| MasterStore::get::<ItemRecord>(conn, part.as_str()))?
+                .ok_or_else(invalid)?;
+            if order.id != id || &source.item_id != part || source.unit != line.unit
+                || source.is_configured_mto || source.configured_sku.is_some()
+                || source.configuration_json.as_ref().is_some_and(|v| v.get("study").is_some())
+                || decimal(&cfg["repeat_cost"]["quantity"]) != Some(source.qty_shipped)
+                || decimal(&cfg["repeat_cost"]["amount"]) != Some(cost)
+                || (matches!(item.data.kind, ItemKind::Service | ItemKind::NonInventory)
+                    && !matches!(line.unit, Unit::Hr | Unit::Day))
+            {
+                return Err(invalid());
+            }
+            unit_cost = cost.checked_div(source.qty_shipped).ok_or_else(invalid)?;
+            cfg["repeat_cost"] = json!({"amount":cost.to_string(), "quantity":source.qty_shipped.to_string()});
+        }
+        let cost = fixed.checked_div(line.qty)
+            .and_then(|per_unit| unit_cost.checked_add(per_unit))
+            .filter(|cost| cost.checked_mul(line.qty).is_some())
+            .ok_or_else(invalid)?;
+        cfg["estimated_unit_cost"] = json!(format!("{cost:.6}"));
+    }
+    Ok(())
 }

@@ -238,6 +238,8 @@ fn installation(cancel: bool) {
     .unwrap();
     assert_eq!(margin.delivered_value, Decimal::from(1385));
     assert_eq!(margin.goods_cost, Decimal::from(120));
+    assert_eq!(margin.lines[0].delivered_cost, Some(Decimal::from(120)));
+    assert_eq!(margin.lines[1].delivered_cost, None);
     assert_eq!(margin.estimated_cost, Some(Decimal::from(556)));
     assert_eq!(margin.lines[0].uncosted, Decimal::ZERO);
     assert_eq!(margin.lines[1].uncosted, Decimal::from(8));

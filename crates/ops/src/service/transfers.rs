@@ -82,6 +82,12 @@ impl PlantStock {
         self.after_commitments().max(Decimal::ZERO)
     }
 
+    pub fn available_for_sale(&self, usable: Decimal) -> Decimal {
+        (usable - self.open_demand_qty - self.safety_stock)
+            .max(Decimal::ZERO)
+            .min(self.transferable())
+    }
+
     pub fn production_demand(&self) -> Decimal {
         self.open_demand_qty - self.sales_demand - self.outbound
     }

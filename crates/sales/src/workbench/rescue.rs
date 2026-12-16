@@ -223,7 +223,7 @@ pub fn split_sales_order_line(
     )?;
 
     ensure_sales_order_editable(&stored.data, "split a line")?;
-    stored.data.check_service_change(req.line_no)?;
+    stored.data.check_line_change(req.line_no)?;
 
     let backorder_requested_date = parse_optional_date(
         req.backorder_requested_date.as_deref(),
@@ -544,7 +544,7 @@ pub fn swap_sales_order_line_sku(
         Some(&stored.data.plant_id),
     )?;
     ensure_sales_order_editable(&stored.data, "swap line SKUs")?;
-    stored.data.check_service_change(line_no)?;
+    stored.data.check_line_change(line_no)?;
 
     let mut updated = stored.data;
     let line_idx = updated
@@ -779,7 +779,7 @@ pub fn override_sales_order_line_plant(
         Some(&stored.data.plant_id),
     )?;
     ensure_sales_order_editable(&stored.data, "override line fulfillment plant")?;
-    stored.data.check_service_change(line_no)?;
+    stored.data.check_line_change(line_no)?;
 
     let target_plant_raw = req.fulfillment_plant_id.trim();
     if target_plant_raw.is_empty() {
@@ -1019,7 +1019,7 @@ pub fn reconfigure_sales_order_line(
         Some(&stored.data.plant_id),
     )?;
     ensure_sales_order_editable(&stored.data, "reconfigure a line")?;
-    stored.data.check_service_change(line_no)?;
+    stored.data.check_line_change(line_no)?;
 
     let mut updated = stored.data;
     let line_idx = updated

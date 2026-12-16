@@ -1,0 +1,127 @@
+//! A counter hold is an open sales order. Its demand is the reservation.
+use bomcad_erp_core::{EventFilter, EventStore, InMemoryEventStore, Permission};
+use bomcad_master::{MasterEngine, MasterError, MasterStore, SalesOrderRecord, SalesOrderStatus};
+use bomcad_platform_db::TenantDb;
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+
+use super::{
+    Commitment, CounterSaleRequest, Error, Result, SalesOrdersCaller, SalesOrdersOutcome,
+    check_permission, evaluate_sales_order_diagnostics, pickup_stock,
+};
+use crate::orders_service::create_order_from_master;
+
+fn terms(order: &SalesOrderRecord) -> Result<Decimal> {
+    let [line] = order.lines.as_slice() else {
+        return Err(Error::Validation("Hold one stock item at a time.".into()));
+    };
+    if order.id.is_empty()
+        || order.id.len() > 96
+        || !order
+            .id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        || order.plant_id.as_str().trim().is_empty()
+        || order.status != SalesOrderStatus::Confirmed
+        || order.payment_terms_days != 0
+        || order.partners.is_some()
+        || order.credit_status.is_some()
+        || order.delivery_block.is_some()
+        || order.billing_block.is_some()
+        || !order.notes.is_empty()
+        || line.line_no != 1
+        || !line.qty_shipped.is_zero()
+        || line.requested_date.is_some() && line.requested_date != order.requested_date
+    {
+        return Err(Error::Validation(
+            "Check the order number, customer and item. The full amount is due at pickup.".into(),
+        ));
+    }
+    let hold = line
+        .configuration_json
+        .as_ref()
+        .and_then(Value::as_object)
+        .filter(|fields| fields.len() == 1)
+        .and_then(|fields| fields.get("pickup_hold"))
+        .and_then(Value::as_object)
+        .filter(|fields| fields.keys().all(|key| key == "tax_rate"))
+        .ok_or_else(|| Error::Validation("Choose an item to hold for pickup.".into()))?;
+    let tax = match hold.get("tax_rate") {
+        Some(value) => value
+            .as_str()
+            .and_then(|raw| Decimal::from_str_exact(raw).ok())
+            .ok_or_else(|| {
+                Error::Validation("Enter a sales tax percentage or leave it blank.".into())
+            })?,
+        None => Decimal::ZERO,
+    };
+    CounterSaleRequest::amounts(line.qty_ordered, line.unit_price, tax, order.currency)?;
+    Ok(tax)
+}
+
+pub fn hold_order(
+    db: &TenantDb,
+    caller: SalesOrdersCaller<'_>,
+    order: SalesOrderRecord,
+) -> Result<SalesOrdersOutcome> {
+    if caller.is_agent {
+        return Err(Error::Forbidden("A person must confirm the hold.".into()));
+    }
+    for permission in [Permission::ReadAll, Permission::WriteSales] {
+        check_permission(
+            caller.actor,
+            permission,
+            &order.company,
+            Some(&order.plant_id),
+        )?;
+    }
+    let day = order
+        .requested_date
+        .filter(|d| *d >= order.order_date)
+        .ok_or_else(|| {
+            Error::Validation("Choose a pickup day on or after the order date.".into())
+        })?;
+    let tax = terms(&order)?;
+    db.commit_from_snapshot(
+        || {
+            let order = MasterEngine::prepare_create::<SalesOrderRecord>(db, caller.actor, json!(order))
+                .map_err(|e| match e {
+                    MasterError::Forbidden(message) => Error::Forbidden(message),
+                    MasterError::Erp(err) => err.into(),
+                    _ => Error::Validation(e.to_string()),
+                })?;
+            if let Some(stored) = db.with_reader(|tx| MasterStore::get::<SalesOrderRecord>(tx, &order.id))? {
+                if stored.status != "archived" && stored.data == order {
+                    return Ok((order, Vec::new()));
+                }
+                return Err(Error::Conflict("That order number is already in use. Check the existing order before holding another item.".into()));
+            }
+            if !db.query(&EventFilter {
+                aggregate_type: Some("so".into()),
+                aggregate_id: Some(order.id.clone()),
+                ..Default::default()
+            })?.is_empty() {
+                return Err(Error::Conflict("That order number has already been used.".into()));
+            }
+            let diag = evaluate_sales_order_diagnostics(db, order.company.as_str(), &order)?;
+            if diag.customer.tax_exempt && !tax.is_zero() {
+                return Err(Error::Validation("This customer is tax exempt. Remove the sales tax.".into()));
+            }
+            pickup_stock(db, caller, &diag, day, Commitment::NewHold)?;
+            let staged = InMemoryEventStore::new();
+            create_order_from_master(&order, caller.actor, &staged)?;
+            Ok((order, staged.export_snapshot()?))
+        },
+        |tx, (order, events)| {
+            if events.is_empty() {
+                return Ok(SalesOrdersOutcome::ok(json!(order)));
+            }
+            MasterStore::create(tx, &order)?;
+            TenantDb::append_expected_in_tx(tx, &[("so", order.id.as_str(), 0)], &events)?;
+            Ok(SalesOrdersOutcome::with_event(json!(order), json!({
+                "kind":"so.created", "company":order.company, "sales_order_id":order.id,
+                "actor":caller.actor.id
+            })))
+        },
+    )
+}

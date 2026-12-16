@@ -535,6 +535,8 @@ pub fn create_quote(
         None => Decimal::ZERO,
     };
 
+    let mut lines = configuration::price_basis(db, &company, req.lines)?;
+    configuration::repeat_estimate(db, caller, &company, req.customer_id.trim(), &mut lines)?;
     let quote = QuoteEstimateRecord {
         id: quote_id.clone(),
         company: company.clone(),
@@ -543,7 +545,7 @@ pub fn create_quote(
         valid_until,
         title: req.title.trim().to_string(),
         mode,
-        lines: configuration::price_basis(db, &company, req.lines)?,
+        lines,
         qty_options: req.qty_options,
         tax_amount,
         status: QuoteStatus::Draft,
@@ -1483,7 +1485,7 @@ mod tests {
                 "line_no": 10, "item_id": "VALVE-VITON", "description": "Valve — Seal: Viton",
                 "configured_sku": "VALVE-VITON", "is_configured_mto": true,
                 "configured_routing_json": { "plant": "P100" },
-                "configuration_json": { "lead_days": 8, "selections": { "seal_kit": "Viton" } },
+                "configuration_json": { "lead_days": 8, "selections": { "seal_kit": "Viton" }, "pickup_hold": {} },
                 "qty": "3", "unit": "ea", "unit_price": "720.00", "line_total": "2160.00"
             }]
         })).unwrap();
@@ -1501,6 +1503,7 @@ mod tests {
         assert_eq!(line["qty_ordered"], "3");
         assert_eq!(line["unit_price"], "720.00");
         assert_eq!(line["configuration_json"]["quote_id"], "QT-VALVE");
+        assert!(line["configuration_json"].get("pickup_hold").is_none());
         assert_eq!(line["configuration_json"]["selections"]["seal_kit"], "Viton");
         assert_eq!(order["plant_id"], "P100");
         let (stored, _) = super::super::ensure_so_in_event_store(&db, &db, &rep, &"US01".into(), order["id"].as_str().unwrap()).unwrap();

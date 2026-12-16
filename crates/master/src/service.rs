@@ -145,6 +145,15 @@ impl MasterEngine {
         let kind = parse_entity_slug(kind_slug).ok_or_else(|| {
             MasterError::NotFound(format!("unknown master entity kind '{kind_slug}'"))
         })?;
+        if kind == EntityKind::SalesOrder
+            && payload["lines"].as_array().is_some_and(|lines| {
+                lines.iter().any(|line| line["configuration_json"].get("pickup_hold").is_some())
+            })
+        {
+            return Err(MasterError::Validation(
+                "Hold the item at the counter so the available stock can be checked.".into(),
+            ));
+        }
         dispatch_master_entity!(kind, create_typed, db, actor, payload)
     }
 
@@ -356,6 +365,13 @@ impl MasterEngine {
         {
             authorize_any_for_company(actor, &existing.data.company, perms)?;
             validate_sales_order_archive(&existing.data)?;
+            if existing.data.is_pickup_hold()
+                && existing.data.status != crate::SalesOrderStatus::Cancelled
+            {
+                return Err(MasterError::Validation(
+                    "Release the hold at the counter before archiving this order.".into(),
+                ));
+            }
         } else if matches!(kind, EntityKind::Bom | EntityKind::Routing) {
             Self::check_released_revision_immutability(
                 db,

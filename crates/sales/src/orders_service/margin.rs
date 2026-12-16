@@ -93,6 +93,8 @@ pub struct MarginLine {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub estimated_unit_cost: Option<Decimal>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivered_cost: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub billing: Option<LineBilling>,
     pub unbilled: Decimal,
     pub uncosted: Decimal,
@@ -329,6 +331,11 @@ pub fn change_order_margin(
     };
     let entry = match req.change {
         Change::Link { document_id } => {
+            if order.is_pickup_hold() {
+                return Err(Error::Validation(
+                    "The receipt is linked when the customer pays at pickup.".into(),
+                ));
+            }
             if !view.available.iter().any(|e| e.reference == document_id) {
                 return Err(Error::Validation(
                     "Choose an unlinked document from this customer in the order currency.".into(),
@@ -467,6 +474,32 @@ pub fn order_margin(
     open(db, caller, id, query.company.as_deref())?.project(db, caller)
 }
 
+pub(super) fn repeat_source(
+    db: &TenantDb,
+    caller: SalesOrdersCaller<'_>,
+    company: &CompanyCode,
+    customer: &str,
+    id: &str,
+) -> Result<(SalesOrderRecord, OrderMargin)> {
+    let file = open(db, caller, id, Some(company.as_str()))?;
+    let view = file.project(db, caller)?;
+    if file.order.customer_id.as_str() != customer
+        || file.order.currency != Currency::USD
+        || file.order.status == bomcad_master::SalesOrderStatus::Cancelled
+        || file.order.lines.iter().any(|l| l.qty_ordered != l.qty_shipped)
+        || view.contribution.is_none()
+        || view.invoiced <= view.credits
+        || view.entries.iter().any(|e| matches!(
+            e.kind.as_str(), "restocked" | "replacement" | "scrapped" | "exchange"
+        ))
+    {
+        return Err(Error::Validation(
+            "Review the previous delivery, costs and returns before using its rates.".into(),
+        ));
+    }
+    Ok((file.order, view))
+}
+
 impl OrderFile {
     fn project(&self, db: &TenantDb, caller: SalesOrdersCaller<'_>) -> Result<OrderMargin> {
         let order = &self.order;
@@ -486,7 +519,8 @@ impl OrderFile {
                     .any(|p| caller.actor.has_permission(*p)),
             can_invoice: !caller.is_agent
                 && caller.actor.has_permission(Permission::PostInvoice)
-                && same_currency,
+                && same_currency
+                && !order.is_pickup_hold(),
             materials_only: false,
             order_value: Decimal::ZERO,
             estimated_cost: Some(Decimal::ZERO),
@@ -536,6 +570,7 @@ impl OrderFile {
             view.lines.push(MarginLine {
                 line_no: line.line_no,
                 estimated_unit_cost: estimate,
+                delivered_cost: None,
                 billing: None,
                 unbilled: line.qty_shipped,
                 uncosted: line.qty_shipped,
@@ -585,6 +620,7 @@ impl OrderFile {
                 if let Some(i) = line {
                     if item.cogs_value.amount > Decimal::ZERO {
                         view.lines[i].uncosted -= item.quantity_shipped;
+                        *view.lines[i].delivered_cost.get_or_insert(Decimal::ZERO) += item.cogs_value.amount;
                     }
                 } else {
                     view.can_invoice = false;
@@ -633,6 +669,7 @@ impl OrderFile {
                             && active
                         {
                             line.uncosted -= qty;
+                            *line.delivered_cost.get_or_insert(Decimal::ZERO) += cost.amount;
                             view.goods_cost += cost.amount;
                         } else {
                             active = false;
@@ -682,6 +719,11 @@ impl OrderFile {
         if view.lines.iter().any(|l| l.uncosted < Decimal::ZERO) {
             view.can_invoice = false;
             view.gaps.push("Shipment quantities exceed the delivery on this order. Review the stock movements.".into());
+        }
+        for line in &mut view.lines {
+            if !line.uncosted.is_zero() {
+                line.delivered_cost = None;
+            }
         }
         if let Some(reason) = order
             .billing_block
@@ -925,7 +967,8 @@ impl OrderFile {
                     }),
             };
             if !belongs(&id) && parent.is_none() && receipt.is_none() {
-                if pickups.is_empty() && !used.contains(&id) && !issued_against_invoice.contains(&id) {
+                if !order.is_pickup_hold() && pickups.is_empty()
+                    && !used.contains(&id) && !issued_against_invoice.contains(&id) {
                     view.available.push(entry);
                 }
                 continue;

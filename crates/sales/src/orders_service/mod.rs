@@ -341,6 +341,15 @@ pub fn ensure_so_in_event_store(
             company.as_str()
         )));
     }
+    let so = create_order_from_master(&rec, &Actor::system_admin(&actor.id), store)?;
+    Ok((so, master_opt))
+}
+
+fn create_order_from_master(
+    rec: &SalesOrderRecord,
+    actor: &Actor,
+    store: &dyn EventStore,
+) -> SalesOrdersResult<SalesOrder> {
     let lines: Vec<SalesOrderLine> = rec
         .lines
         .iter()
@@ -365,10 +374,9 @@ pub fn ensure_so_in_event_store(
             wbs_id: l.wbs_id.clone(),
             source_plant: Some(so_line_fulfillment_plant(l, &rec.plant_id)),
             fulfillment_path: None,
-            promised_date: line_promise(&rec, l, None),
+            promised_date: line_promise(rec, l, None),
         })
         .collect();
-    let sync_actor = Actor::system_admin(&actor.id);
     let so = SalesOrder::create(
         &rec.id,
         rec.company.clone(),
@@ -383,11 +391,11 @@ pub fn ensure_so_in_event_store(
         rec.requested_date.unwrap_or(rec.order_date),
         lines,
         None,
-        &sync_actor,
+        actor,
         store,
         "sales",
     )?;
-    Ok((so, master_opt))
+    Ok(so)
 }
 
 pub fn company_branding(db: &TenantDb, company: &CompanyCode) -> SalesOrdersResult<CompanyBranding> {

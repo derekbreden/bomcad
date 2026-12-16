@@ -1126,7 +1126,8 @@ fn evaluate_order_with_snapshot(
     let needs_shipping = order.lines.iter().any(|line| {
         line.qty_shipped < line.qty_ordered && !non_stock(snap.resolve_item(line.item_id.as_str()))
     });
-    if needs_shipping && !is_address_populated(effective_ship_to) {
+    let pickup = order.is_pickup_hold();
+    if !pickup && needs_shipping && !is_address_populated(effective_ship_to) {
         push_blocker(
             &mut blockers,
             "MISSING_SHIP_TO",
@@ -1150,7 +1151,7 @@ fn evaluate_order_with_snapshot(
         .or_else(|| bill_to_partner.and_then(|c| c.billing_address.as_ref()))
         .or_else(|| payer_customer.and_then(|c| c.billing_address.as_ref()))
         .or_else(|| customer.and_then(|c| c.billing_address.as_ref()));
-    if !is_address_populated(effective_bill_to) {
+    if !pickup && !is_address_populated(effective_bill_to) {
         push_blocker(
             &mut blockers,
             "MISSING_BILL_TO",

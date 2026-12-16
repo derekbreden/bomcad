@@ -3577,6 +3577,17 @@ pub fn record_customer_deposit(
                 "Order {order} has already been invoiced. Check its balance before taking a deposit."
             )));
         }
+        if let Some(db) = ws.tenant_db()
+            && db.with_reader(|tx| {
+                Ok(bomcad_master::has_master_schema(tx)?
+                    && MasterStore::get::<bomcad_master::SalesOrderRecord>(tx, order)?
+                        .is_some_and(|row| &row.company == ws.company() && row.data.is_pickup_hold()))
+            })?
+        {
+            return Err(ErpError::Validation(format!(
+                "Order {order} is held for pickup. Take the full payment at the counter."
+            )));
+        }
         expected.push(("so", order, history.len() as u64));
     }
     ws.store().append_expected_all(&expected, &[je_ev, meta_ev])?;

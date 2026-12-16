@@ -19,7 +19,18 @@ impl SalesOrderLineRecord {
 }
 
 impl SalesOrderRecord {
-    pub fn check_service_change(&self, line_no: u32) -> ErpResult<()> {
+    pub fn is_pickup_hold(&self) -> bool {
+        self.lines.iter().any(|line| {
+            line.configuration_json.as_ref().and_then(|v| v.get("pickup_hold")).is_some()
+        })
+    }
+
+    pub fn check_line_change(&self, line_no: u32) -> ErpResult<()> {
+        if self.is_pickup_hold() {
+            return Err(ErpError::Validation(
+                "Release this hold before changing the item, quantity, location or price.".into(),
+            ));
+        }
         if let Some(id) = self
             .lines
             .iter()
@@ -36,14 +47,14 @@ impl SalesOrderRecord {
     fn check_appointments(&self, updated: &Self) -> ErpResult<()> {
         for line in self.lines.iter().filter(|l| l.service_visit().is_some()) {
             let Some(next) = updated.lines.iter().find(|l| l.line_no == line.line_no) else {
-                self.check_service_change(line.line_no)?;
+                self.check_line_change(line.line_no)?;
                 continue;
             };
             if self.price_terms(line) != updated.price_terms(next)
                 || line.description != next.description
                 || line.configuration_json != next.configuration_json
             {
-                self.check_service_change(line.line_no)?;
+                self.check_line_change(line.line_no)?;
             }
         }
         for line in updated.lines.iter().filter(|l| l.service_visit().is_some()) {
@@ -138,6 +149,26 @@ pub(crate) fn prepare_edit(
             super::MasterWriteAction::Update,
         ),
     )?;
+    if edited.is_pickup_hold() != original.is_pickup_hold() {
+        return Err(MasterError::Validation(
+            "Use the counter to hold an item or release it.".into(),
+        ));
+    }
+    if original.is_pickup_hold()
+        && (edited.lines != original.lines
+            || edited.customer_id != original.customer_id
+            || edited.plant_id != original.plant_id
+            || edited.status != original.status
+            || edited.payment_terms_days != original.payment_terms_days
+            || edited.order_date != original.order_date
+            || edited.requested_date != original.requested_date
+            || edited.currency != original.currency
+            || edited.partners != original.partners)
+    {
+        return Err(MasterError::Validation(
+            "Release this hold at the counter before changing its terms.".into(),
+        ));
+    }
     original.check_appointments(&edited)?;
     edited.notes = original.notes.clone();
     let mut changes = Vec::new();

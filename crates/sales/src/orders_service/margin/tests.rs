@@ -80,6 +80,59 @@ impl Shop {
 }
 
 #[test]
+fn repeat_quote_checks_delivered_units_and_keeps_freight_once_per_batch() {
+    use crate::orders_service::quotes::create_quote;
+    use bomcad_master::ItemRecord;
+    let shop = Shop::new();
+    shop.order("SO1", "USD");
+    let item: ItemRecord = decode(json!({
+        "id":"PART","company":"US01","sku":"PART","name":"Bracket","kind":"purchased",
+        "base_unit":"ea","standard_unit_cost_6dp":"10.50","default_sell_price":"25"
+    })).unwrap();
+    shop.db.with_writer_tx(|tx| {
+        MasterStore::create(tx, &item)?;
+        let mut row = MasterStore::get::<SalesOrderRecord>(tx,"SO1")?.unwrap();
+        row.data.lines[0].configuration_json = None;
+        MasterStore::update(tx,&row.data,row.version)?;
+        Ok(())
+    }).unwrap();
+    shop.invoice("INV1", "C1", "3");
+    shop.save("SO1", json!({"action":"link","document_id":"INV1"})).unwrap();
+    let quote = |customer: &str, amount: &str| {
+        let request = decode(json!({
+            "company":"US01","customer_id":customer,"title":"More brackets",
+            "lines":[{"line_no":10,"item_id":"PART","description":"Bracket","unit":"ea",
+                "qty":"6","unit_price":"25","line_total":"150","configuration_json":{
+                    "repeat_order_id":"SO1","repeat_line_no":1,"estimated_unit_cost":"0",
+                    "repeat_cost":{"quantity":"3","amount":amount},"additional_batch_cost":"13.86"
+                }}]
+        })).unwrap();
+        create_quote(&shop.db,shop.caller(),request)
+    };
+    let cost = shop.save("SO1",json!({"action":"record","category":"goods","reference":"Bill 1",
+        "date":"2026-04-02","amount":"33.66","line_no":1})).unwrap();
+    assert_eq!(cost.lines[0].delivered_cost, Some(Decimal::new(3366,2)));
+    assert!(quote("C1","33.66").is_err());
+    shop.db.with_writer_tx(|tx| {
+        let mut row = MasterStore::get::<SalesOrderRecord>(tx,"SO1")?.unwrap();
+        row.data.lines[0].qty_ordered = Decimal::from(3);
+        row.data.status = bomcad_master::SalesOrderStatus::Shipped;
+        MasterStore::update(tx,&row.data,row.version)?;
+        Ok(())
+    }).unwrap();
+    let margin = shop.save("SO1",json!({"action":"record","category":"freight","reference":"UPS7",
+        "date":"2026-04-02","amount":"13.86"})).unwrap();
+    assert_eq!(margin.lines[0].delivered_cost, Some(Decimal::new(3366,2)));
+    assert!(quote("C1","33.65").is_err());
+    assert!(quote("C2","33.66").is_err());
+    let next = quote("C1","33.66").unwrap();
+    let line = &next.data["quote"]["lines"][0];
+    assert_eq!(line["configuration_json"]["estimated_unit_cost"],"13.530000");
+    assert_eq!(line["unit_price"],"25");
+    assert_eq!(shop.get("SO1").contribution, Some(Decimal::new(2748,2)));
+}
+
+#[test]
 fn missing_goods_are_costed_only_once_and_corrections_leave_books_intact() {
     let shop = Shop::new();
     shop.order("SO1", "USD");

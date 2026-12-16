@@ -1,4 +1,7 @@
 //! Settle one confirmed stock line at its agreed price when the customer collects it.
+mod hold;
+pub use hold::hold_order;
+
 use std::{path::Path, sync::Arc};
 
 use bomcad_books::{
@@ -122,6 +125,11 @@ fn no_stock() -> Error {
     )
 }
 
+enum Commitment {
+    NewHold,
+    ExistingOrder,
+}
+
 pub(crate) fn offer(
     db: &TenantDb,
     caller: SalesOrdersCaller<'_>,
@@ -135,6 +143,35 @@ pub(crate) fn offer(
     };
     let plant = so_line_fulfillment_plant(line, &order.plant_id);
     authorize(caller, order, &plant)?;
+    if has_linked_document(db, caller, order)? {
+        return Err(Error::Conflict(
+            "Check the existing delivery or invoice before taking another payment.".into(),
+        ));
+    }
+    let (shelves, item) = pickup_stock(db, caller, diag, date, Commitment::ExistingOrder)?;
+    Ok((
+        PickupOffer {
+            order_version,
+            line_no: line.line_no,
+            plant,
+            shelves,
+        },
+        item,
+    ))
+}
+
+fn pickup_stock(
+    db: &TenantDb,
+    caller: SalesOrdersCaller<'_>,
+    diag: &SalesOrderDiagnosticsResult,
+    date: NaiveDate,
+    commitment: Commitment,
+) -> Result<(Vec<PickupShelf>, ItemRecord)> {
+    let order = &diag.order;
+    let [line] = order.lines.as_slice() else {
+        return Err(changed());
+    };
+    let plant = so_line_fulfillment_plant(line, &order.plant_id);
     if order.status != SalesOrderStatus::Confirmed
         || !line.qty_shipped.is_zero()
         || line.qty_ordered <= Decimal::ZERO
@@ -178,7 +215,7 @@ pub(crate) fn offer(
             "Wait for the price decision before taking payment.".into(),
         ));
     }
-    if has_linked_document(db, caller, order)? || has_prior_activity(db, order)? {
+    if has_prior_activity(db, order)? {
         return Err(Error::Conflict(
             "Check the existing delivery, invoice or deposit before taking another payment.".into(),
         ));
@@ -204,10 +241,24 @@ pub(crate) fn offer(
         .stock(part, plant.as_str());
     let days = item.min_remaining_shelf_life_days.unwrap_or_default();
     let usable = ledger.available_for_part_on_date(&item.id, Some(&plant), date, days);
-    // Confirmed demand already includes this line. Protect every other order and transfer.
-    let available = usable - (stock.open_demand_qty - line.qty_ordered).max(Decimal::ZERO);
+    let available = match commitment {
+        Commitment::NewHold => stock.available_for_sale(usable),
+        // Confirmed demand already includes this line. Protect every other order and transfer.
+        Commitment::ExistingOrder => {
+            usable - (stock.open_demand_qty - line.qty_ordered).max(Decimal::ZERO)
+        }
+    };
     if available < line.qty_ordered {
-        return Err(no_stock());
+        return Err(match commitment {
+            Commitment::NewHold => Error::Conflict(format!(
+                "{} has {} {} available to hold at {} after orders and reserves.",
+                item.name,
+                available.normalize(),
+                line.unit,
+                plant
+            )),
+            Commitment::ExistingOrder => no_stock(),
+        });
     }
     let mut shelves = Vec::new();
     for position in ledger.positions() {
@@ -236,15 +287,7 @@ pub(crate) fn offer(
     if shelves.is_empty() {
         return Err(no_stock());
     }
-    Ok((
-        PickupOffer {
-            order_version,
-            line_no: line.line_no,
-            plant,
-            shelves,
-        },
-        item,
-    ))
+    Ok((shelves, item))
 }
 
 pub fn pick_up_order(

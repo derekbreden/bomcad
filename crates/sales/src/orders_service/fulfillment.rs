@@ -211,6 +211,11 @@ fn stage_shipment(
         }
     }
 
+    if master_so_opt.as_ref().is_some_and(SalesOrderRecord::is_pickup_hold) {
+        return Err(SalesOrdersError::Conflict(
+            "Collect payment at pickup to issue this item and print the receipt.".into(),
+        ));
+    }
     let so_record_for_diag = master_so_opt.clone().unwrap_or_else(|| SalesOrderRecord {
         id: so.id.clone(),
         company: so.company.clone(),
