@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { geometryEngine, type GeometryEngine, type Geometry, type ModelInfo, type Vector } from "./geometryEngine";
-import { autoPairs, gapText, neighbors, openRevisions, pairSolid } from "./revisionAnalysis";
+import { autoPairs, bodyLabels, checkText, gapText, neighbors, openRevisions, pairSolid } from "./revisionAnalysis";
 import { revisionLayers } from "./revisionLayers";
 
 let engine: GeometryEngine;
@@ -36,12 +36,16 @@ describe("revision comparison in the shipping WebAssembly engine", () => {
     expect(body).toMatchObject({ label: "carriage", change: "moved", moved_by: [14, 0, -1.5] });
     expect(body.moved_mm).toBeCloseTo(Math.hypot(14, 1.5));
     expect(result.bodies.filter(b => b.change === "same")).toHaveLength(9);
-    const [plate] = neighbors(result, body);
+    const candidates = neighbors(result, body);
+    expect(candidates.filter(pair => pair.possibleContact).map(pair => pair.label)).toEqual(["base_plate", "motor"]);
+    const [plate] = candidates;
     expect(plate.label).toBe("base_plate");
     const fit = views.measure(body.name, plate.name);
     expect(fit.earlier?.clearance_mm).toBeCloseTo(1);
     expect(fit.later?.intersection_volume_mm3).toBeCloseTo(150);
     expect(fit.later?.clearance_mm).toBe(0);
+    const reverse = openRevisions(engine, changed, bracket).compare();
+    expect(neighbors(reverse, reverse.bodies[0])[0].label).toBe("base_plate");
     expect(revisionLayers(result, "Earlier", [body.name]).map(l => l.name)).toEqual(["was:" + body.name]);
     expect(revisionLayers(result, "Later", [body.name]).map(l => l.name)).toEqual([body.name]);
     expect(revisionLayers(result, "Overlay", [body.name, plate.name])).toHaveLength(3);
@@ -77,6 +81,8 @@ describe("revision comparison in the shipping WebAssembly engine", () => {
     const earlier = model(["bolt", "bolt/2", "part", "rib", "mesh-1", "A", "A"]);
     const later = model(["bolt", "new name", "rib", "mesh-1", "A"]);
     expect(autoPairs(earlier, later)).toEqual([[3, 2]]);
+    expect(bodyLabels(earlier).slice(-2)).toEqual(["A · #6", "A · #7"]);
+    expect(bodyLabels(model(["", ""]))).toEqual(["Unnamed · #1", "Unnamed · #2"]);
     expect(pairSolid([[1, 1], [3, 2]], 1, 0)).toEqual([[3, 2], [1, 0]]);
     const compare = openRevisions(engine, bracket, bracket).compare;
     const result = compare([]);
@@ -88,6 +94,9 @@ describe("revision comparison in the shipping WebAssembly engine", () => {
   });
 
   it("does not infer contact or no interference from an open mesh", () => {
+    expect(checkText({ part: "A", neighbor: "B", earlier: {
+      clearance_mm: 5, surface_distance_mm: 5, intersection_volume_mm3: 0,
+    } })).toContain("renamed or removed");
     expect(gapText({ clearance_mm: null, surface_distance_mm: 0, intersection_volume_mm3: null })).toBe("0 mm between surfaces");
   });
 });

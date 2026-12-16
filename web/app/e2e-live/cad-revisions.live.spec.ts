@@ -7,6 +7,12 @@ const modelFile = (name: string, text: string) => ({ name, mimeType: "model/step
 const earlier = modelFile("Motor bracket A.step", source);
 const later = modelFile("Motor bracket B.step", readFileSync("../../examples/bracket/bracket-b.step", "utf8"));
 
+async function saveReport(page: Page) {
+  const downloading = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Save report" }).click();
+  return readFileSync(await (await downloading).path(), "utf8");
+}
+
 async function compareFiles(page: Page, info: TestInfo) {
   const dialog = page.getByRole("dialog", { name: "Compare revisions" });
   await expect(dialog).toBeVisible();
@@ -31,11 +37,29 @@ async function compareFiles(page: Page, info: TestInfo) {
   await dialog.getByRole("button", { name: "Overlay" }).click();
   await dialog.getByRole("button", { name: /cover.*Surface change/i }).click();
   await expect(dialog).toContainText("2,625 mm³ added");
+  const report = await saveReport(page);
+  expect(report).toContain("1 mm gap → 150 mm³ overlap");
+  expect(report).toContain("Fit · cover / bracket");
+  expect(report).toContain("2,625 mm³ added");
   await page.screenshot({ path: info.outputPath("surface.png") });
+  await dialog.getByRole("button", { name: "10 paired by name" }).click();
+  const match = dialog.getByLabel(/Later match for .*carriage/);
+  await expect(match).toHaveAccessibleName(/carriage.*\([^)]*, [^)]*, [^)]*\)/);
+  await match.selectOption("-1");
+  await expect(dialog.getByRole("button", { name: "Save report" })).toBeDisabled();
+  await dialog.getByRole("button", { name: "Compare these pairs" }).click();
+  await expect(dialog).toContainText("2 unpaired");
+  expect(await saveReport(page)).not.toContain("150 mm³ overlap");
+  await dialog.getByRole("button", { name: /Match solids/ }).click();
+  await dialog.getByRole("button", { name: "Reset matches" }).click();
+  await dialog.getByRole("button", { name: "Compare these pairs" }).click();
   await dialog.getByRole("button", { name: /carriage.*Moved/i }).click();
   await dialog.getByRole("button", { name: "Swap revisions" }).click();
   await expect(dialog).toContainText("Z +1.5 mm");
   await expect(dialog).toContainText("X −14 mm");
+  const reverse = await saveReport(page);
+  expect(reverse).toContain("150 mm³ overlap → 1 mm gap");
+  expect(reverse).not.toContain("Fit · cover / bracket");
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(dialog.locator("canvas").first()).toBeVisible();
   await page.screenshot({ path: info.outputPath("phone.png") });
@@ -86,9 +110,7 @@ test("compare a private part against a specific vault file, confirm STL units an
     await expect(dialog).toContainText("X +4 mm");
     await expect(dialog.locator("canvas").first()).toBeVisible();
     await page.screenshot({ path: info.outputPath("vault.png") });
-    const downloading = page.waitForEvent("download");
-    await dialog.getByRole("button", { name: "Save report" }).click();
-    const report = readFileSync(await (await downloading).path(), "utf8");
+    const report = await saveReport(page);
     expect(report).not.toContain("bomcad-cad-");
     expect(report).toContain("Carriage-A.stl");
     expect(report).toContain("Carriage-B.stl");

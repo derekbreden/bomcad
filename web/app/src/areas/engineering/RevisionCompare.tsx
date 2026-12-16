@@ -89,7 +89,7 @@ export function RevisionCompare({ earlier, vault, theme, tenant, onClose }: Prop
   }
   const [error, setError] = useState("");
   const [review, setReview] = useState<Review>();
-  const [fit, setFit] = useState<Fit>();
+  const [checks, setChecks] = useState<Fit[]>([]);
   const [measuringError, setMeasuringError] = useState("");
   const task = useRef<Worker | null>(null);
   const left = files.Earlier, right = files.Later;
@@ -108,7 +108,6 @@ export function RevisionCompare({ earlier, vault, theme, tenant, onClose }: Prop
     setError("");
     setMeasuringError("");
     setReview(undefined);
-    setFit(undefined);
     if (!left || !right || !pending) return;
     const worker = new Worker(new URL("./revisions.worker.ts", import.meta.url), { type: "module" });
     task.current = worker;
@@ -116,9 +115,14 @@ export function RevisionCompare({ earlier, vault, theme, tenant, onClose }: Prop
     const { signal } = controller;
     worker.onmessage = ({ data }: MessageEvent<ReviewReply>) => {
       if (signal.aborted) return;
-      if ("review" in data) setReview(data.review);
-      else if ("fit" in data) setFit(data.fit);
-      else if (data.measuring) setMeasuringError(data.error);
+      if ("review" in data) {
+        setChecks([]);
+        setReview(data.review);
+      } else if ("fit" in data) {
+        setMeasuringError("");
+        setChecks(previous => previous.some(f => f.part === data.fit.part && f.neighbor === data.fit.neighbor)
+          ? previous : [...previous, data.fit]);
+      } else if (data.measuring) setMeasuringError(data.error);
       else setError(data.error);
     };
     worker.onerror = () => setError("The comparison couldn’t run. Try a smaller assembly or reopen the files.");
@@ -145,13 +149,11 @@ export function RevisionCompare({ earlier, vault, theme, tenant, onClose }: Prop
 
   function match(pairs: Pair[]) {
     setReview(undefined);
-    setFit(undefined);
     setMeasuringError("");
     task.current?.postMessage({ pairs } satisfies ReviewRequest);
   }
   const measure = useCallback((part: string, neighbor: string) => {
     setMeasuringError("");
-    setFit(undefined);
     task.current?.postMessage({ part, neighbor } satisfies ReviewRequest);
   }, []);
   return createPortal(
@@ -186,7 +188,7 @@ export function RevisionCompare({ earlier, vault, theme, tenant, onClose }: Prop
           </> :
           !review ? <p role="status">Measuring both models…</p> : left && right &&
           <RevisionResults review={review} left={left} right={right} theme={theme}
-            onMatch={match} onMeasure={measure} fit={fit} measuringError={measuringError} />}
+            onMatch={match} onMeasure={measure} checks={checks} measuringError={measuringError} />}
       </div>
     </DrawerModal>, document.body,
   );

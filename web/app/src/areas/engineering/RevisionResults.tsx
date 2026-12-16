@@ -7,7 +7,7 @@ import type { Bounds, ModelInfo, Pair } from "./geometryEngine";
 import { fileLabel, type RevisionFile } from "./revisionFiles";
 import { layerBody, revisionLayers, type LayerMode } from "./revisionLayers";
 import {
-  autoPairs, bodyLabel, checkText, gapText, length, neighbors, pairSolid, vector, volume,
+  autoPairs, checkText, gapText, length, neighbors, pairSolid, vector, volume,
   type Body, type Fit, type Review, type RevisionChange,
 } from "./revisionAnalysis";
 
@@ -18,7 +18,7 @@ interface Props {
   theme: ThemeMode;
   onMatch: (pairs: Pair[]) => void;
   onMeasure: (part: string, neighbor: string) => void;
-  fit?: Fit;
+  checks: Fit[];
   measuringError: string;
 }
 
@@ -36,17 +36,20 @@ function extent([lo, hi]: Bounds) {
   return hi.map((n, i) => Number((n - lo[i]).toFixed(3))).join(" × ") + " mm";
 }
 
-function dimensions(info: ModelInfo, index: number) {
-  return "#" + (index + 1) + " · " + bodyLabel(info, index) + " · " + extent(info.solids[index].bounds);
+function dimensions({ solids }: ModelInfo) {
+  return solids.map(({ name, bounds }, i) => {
+    const xyz = center(bounds).map(n => Number(n.toFixed(3))).join(", ");
+    return "#" + (i + 1) + " · " + (name.trim() || "Unnamed") + " · " + extent(bounds) + " · (" + xyz + ")";
+  });
 }
 
 function matching(review: Review) {
   const { earlier, later, pairs } = review;
-  const automatic = autoPairs(earlier, later);
+  const automatic = new Map(autoPairs(earlier, later));
   const unmatched = earlier.solids.length + later.solids.length - 2 * pairs.length;
   if (unmatched) return unmatched + " unpaired · Match solids";
   if (earlier.solids.length === 1) return "One body per file";
-  if (automatic.length === pairs.length && pairs.every(([a, b]) => earlier.solids[a].name === later.solids[b].name)) {
+  if (automatic.size === pairs.length && pairs.every(([a, b]) => automatic.get(a) === b)) {
     return pairs.length + " paired by name";
   }
   return pairs.length + " paired · Review matches";
@@ -55,18 +58,20 @@ function matching(review: Review) {
 function PairEditor({ review, onMatch, onClose }: Pick<Props, "review" | "onMatch"> & { onClose: () => void }) {
   const { earlier, later } = review;
   const [pairs, setPairs] = useState(review.pairs);
+  const before = useMemo(() => dimensions(earlier), [earlier]);
+  const after = useMemo(() => dimensions(later), [later]);
   const selected = new Map(pairs);
   const taken = new Set(selected.values());
   return <section className="revision-match">
-    <p>Match the same physical part across files. Leave new, removed or uncertain parts unpaired.</p>
+    <p>Match by size and center (X, Y, Z in mm). Leave new, removed or uncertain parts unpaired.</p>
     <div className="revision-match-list">
-      {earlier.solids.map((_, i) => <label key={i}>
-        <span>{dimensions(earlier, i)}</span>
-        <select className="select" value={selected.get(i) ?? -1} aria-label={"Later match for " + dimensions(earlier, i)}
+      {before.map((name, i) => <label key={i}>
+        <span>{name}</span>
+        <select className="select" value={selected.get(i) ?? -1} aria-label={"Later match for " + name}
           onChange={event => setPairs(pairSolid(pairs, i, Number(event.target.value)))}>
           <option value={-1}>Unpaired</option>
-          {later.solids.map((_, j) =>
-            <option key={j} value={j} disabled={taken.has(j) && selected.get(i) !== j}>{dimensions(later, j)}</option>)}
+          {after.map((candidate, j) =>
+            <option key={j} value={j} disabled={taken.has(j) && selected.get(i) !== j}>{candidate}</option>)}
         </select>
       </label>)}
     </div>
@@ -108,7 +113,7 @@ function describe(body: Body, review: Review) {
   return extent(review.earlier.solids[body.a].bounds) + " → " + extent(review.later.solids[body.b].bounds);
 }
 
-function evidence(review: Review, left: RevisionFile, right: RevisionFile, check?: Fit) {
+function evidence(review: Review, left: RevisionFile, right: RevisionFile, checks: Fit[], warning: string) {
   const file = (model: ModelInfo, source: RevisionFile) => [
     fileLabel(source), source.unit ? "File units " + source.unit : "Model in mm", extent(model.bounds),
     "Mesh digest " + model.digest,
@@ -120,13 +125,14 @@ function evidence(review: Review, left: RevisionFile, right: RevisionFile, check
     "World coordinates · mm · +Z up · Original origins preserved",
     "Surface differences are sampled from the meshes, allowing for facet error and " + length(review.floor) + ".",
     "",
+    ...(warning ? [warning, ""] : []),
     ...review.bodies.map(body => [
       body.label, changeText(body), describe(body, review), material(body),
       "Earlier #" + (body.a == null ? "—" : body.a + 1) + " → Later #" + (body.b == null ? "—" : body.b + 1),
     ].filter(Boolean).join(" · ")),
   ];
-  if (check) {
-    const name = (key: string) => review.bodies.find(b => b.name === key)?.label;
+  const name = (key: string) => review.bodies.find(b => b.name === key)?.label;
+  for (const check of checks) {
     lines.push("", "Fit · " + name(check.part) + " / " + name(check.neighbor),
       gapText(check.earlier) + " → " + gapText(check.later), checkText(check));
   }
@@ -141,7 +147,7 @@ function scaleWarning({ earlier, later }: Review) {
   return "";
 }
 
-export function RevisionResults({ review, left, right, theme, onMatch, onMeasure, fit, measuringError }: Props) {
+export function RevisionResults({ review, left, right, theme, onMatch, onMeasure, checks, measuringError }: Props) {
   const { earlier, later, bodies } = review;
   const [pairing, setPairing] = useState(false);
   const [part, setPart] = useState(bodies[0]);
@@ -151,10 +157,10 @@ export function RevisionResults({ review, left, right, theme, onMatch, onMeasure
   const [viewError, setViewError] = useState("");
   const candidates = useMemo(() => neighbors(review, part), [review, part]);
   const neighbor = candidates.find(body => body.name === picked) ?? candidates[0];
-  const check = fit?.part === part.name && fit.neighbor === neighbor?.name ? fit : undefined;
+  const check = checks.find(fit => fit.part === part.name && fit.neighbor === neighbor?.name);
   useEffect(() => {
-    if (neighbor) onMeasure(part.name, neighbor.name);
-  }, [part, neighbor, onMeasure]);
+    if (neighbor && !check) onMeasure(part.name, neighbor.name);
+  }, [part, neighbor, check, onMeasure]);
   const focus = useMemo(() => isolate ? [part.name, ...(neighbor ? [neighbor.name] : [])] : [], [isolate, part, neighbor]);
   const framing = useMemo(() => review.layers.filter(name => focus.includes(layerBody(name))), [review, focus]);
   const points = useMemo(() => {
@@ -185,7 +191,8 @@ export function RevisionResults({ review, left, right, theme, onMatch, onMeasure
       <button type="button" className="btn-link" aria-expanded={pairing} onClick={() => setPairing(!pairing)}>
         {matching(review)}
       </button>
-      <button type="button" className="btn-link" onClick={() => evidence(review, left, right, check)}>
+      <button type="button" className="btn-link" disabled={pairing || !!(neighbor && !check && !measuringError)}
+        onClick={() => evidence(review, left, right, checks, warning)}>
         <Download size={13} /> Save report
       </button>
     </div>
@@ -236,7 +243,7 @@ export function RevisionResults({ review, left, right, theme, onMatch, onMeasure
             </select>
           </label>
           <div aria-live="polite">
-            {measuringError ? <p role="alert">{measuringError}</p> :
+            {measuringError && !check ? <p role="alert">{measuringError}</p> :
               !check ? <p>Measuring surfaces…</p> : <>
                 <dl><dt>Earlier</dt><dd>{gapText(check.earlier)}</dd>
                   <dt>Later</dt><dd data-overlap={!!check.later?.intersection_volume_mm3}>{gapText(check.later)}</dd>

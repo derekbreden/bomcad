@@ -12,13 +12,11 @@ import { ModelSpacing } from "./ModelSpacing";
 import { readModel, type OpenedModel } from "./modelFile";
 import type { ModelUnit } from "./geometryEngine";
 
-export { previewFormats } from "./modelFile";
-
 interface PreviewProps {
   file: File;
   theme: ThemeMode;
   onClose: () => void;
-  onCompare?: (unit?: ModelUnit) => void;
+  onCompare: (unit?: ModelUnit) => void;
 }
 
 export function ModelPreview({ file, theme, onClose, onCompare }: PreviewProps) {
@@ -58,7 +56,7 @@ export function ModelPreview({ file, theme, onClose, onCompare }: PreviewProps) 
             <strong>{selection?.solid || (info.format === "glb" ? countOf(info.solids?.length ?? 0, "mesh", "meshes") : countOf(info.solids?.length ?? 0, "solid"))}</strong>
             {size && <div>{formatStudioDims(size, unit)} {unit}</div>}
           </div>
-          {onCompare && <button className="btn" onClick={() => onCompare(confirmedUnit ? inputUnit : undefined)}>Compare revisions</button>}
+          <button className="btn" onClick={() => onCompare(confirmedUnit ? inputUnit : undefined)}>Compare revisions</button>
           {selection?.solid && <button className="btn" onClick={() => setSelection(undefined)}>Show all</button>}
           {inputUnit && <label>File units{" "}
             <select className="select" style={{ width: "auto" }} value={inputUnit}

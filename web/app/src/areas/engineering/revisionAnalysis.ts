@@ -76,9 +76,14 @@ export function pairSolid(previous: Pair[], earlier: number, later: number): Pai
   return pairs;
 }
 
-export function bodyLabel(model: ModelInfo, index: number) {
-  const name = model.solids[index].name;
-  return name === "stl" && model.solids.length === 1 ? "STL body" : name;
+export function bodyLabels({ solids }: ModelInfo) {
+  const names = solids.map(({ name }) => {
+    if (name === "stl" && solids.length === 1) return "STL body";
+    return name.trim() || "Unnamed";
+  });
+  const counts = new Map<string, number>();
+  for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
+  return names.map((name, i) => counts.get(name) === 1 ? name : name + " · #" + (i + 1));
 }
 
 const priority: Record<RevisionChange, number> = { moved: 0, changed: 1, added: 2, removed: 3, remeshed: 4, same: 5 };
@@ -88,6 +93,7 @@ export function openRevisions(engine: GeometryEngine, a: Geometry, b: Geometry) 
   const earlier = engine.info(left), later = engine.info(right);
   if (a.format === "stl" && a.label) earlier.solids[0].name = a.label;
   if (b.format === "stl" && b.label) later.solids[0].name = b.label;
+  const beforeLabels = bodyLabels(earlier), afterLabels = bodyLabels(later);
   let current = new Map<string, Body>();
   function compare(pairs = autoPairs(earlier, later)): Review {
     const preview = engine.compare(left, right, pairs);
@@ -99,8 +105,8 @@ export function openRevisions(engine: GeometryEngine, a: Geometry, b: Geometry) 
     const pairedB = new Map(pairs.map(([a, b]) => [b, a]));
     const bodies: Body[] = [];
     function add(name: string, a?: number, b?: number) {
-      const before = a == null ? "" : bodyLabel(earlier, a);
-      const after = b == null ? "" : bodyLabel(later, b);
+      const before = a == null ? "" : beforeLabels[a];
+      const after = b == null ? "" : afterLabels[b];
       const label = before && after && before !== after ? before + " → " + after : after || before;
       bodies.push({ ...(changes.get(name) ?? { name, change: "same" }), a, b, label });
     }
@@ -126,8 +132,9 @@ function boxDistance([min, max]: Bounds, [lo, hi]: Bounds) {
   return Math.hypot(...min.map((value, i) => Math.max(0, value - hi[i], lo[i] - max[i])));
 }
 
-// Use bounding boxes only to choose a first pair for a surface measurement.
-export function neighbors({ bodies, earlier, later }: Review, body: Body): Body[] {
+// Sort by the smaller separation, then the larger, so a swapped pair has the same first check.
+// Overlapping boxes are candidates only. All measurements use the exported surfaces.
+export function neighbors({ bodies, earlier, later }: Review, body: Body) {
   const nearest = bodies.flatMap(candidate => {
     if (candidate === body) return [];
     const before = candidate.a != null && body.a != null
@@ -135,11 +142,12 @@ export function neighbors({ bodies, earlier, later }: Review, body: Body): Body[
     const after = candidate.b != null && body.b != null
       ? boxDistance(later.solids[candidate.b].bounds, later.solids[body.b].bounds) : undefined;
     if (before == null && after == null) return [];
-    const decline = before != null && after != null ? before - after : 0;
-    return [{ candidate, gap: after ?? before!, decline }];
+    const gap = Math.min(before ?? Infinity, after ?? Infinity);
+    const far = Math.max(before ?? Infinity, after ?? Infinity);
+    return [{ candidate, gap, far }];
   });
-  nearest.sort((a, b) => a.gap - b.gap || b.decline - a.decline);
-  return nearest.map(item => item.candidate);
+  nearest.sort((a, b) => a.gap - b.gap || a.far - b.far);
+  return nearest.map(({ candidate, gap }) => ({ ...candidate, possibleContact: gap === 0 }));
 }
 
 export function length(mm: number, signed = false) {
@@ -165,7 +173,7 @@ export function gapText(gap?: Gap) {
 }
 
 export function checkText({ earlier: a, later: b }: Fit) {
-  if (!b) return "Confirm the earlier contact is no longer needed.";
+  if (!b) return "Check whether a part was renamed or removed.";
   if ((b.intersection_volume_mm3 ?? 0) > 0) return "Check the overlap before releasing this fit.";
   if (b.clearance_mm == null || b.intersection_volume_mm3 == null)
     return "Check for open surfaces. Solid overlap couldn’t be verified.";
