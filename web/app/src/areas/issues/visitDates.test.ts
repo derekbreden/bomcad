@@ -30,6 +30,17 @@ it("keeps recurring visits in time order and moves a crew together or leaves its
   expect(() => board.move(ids, input.visit_date, "2029-03-16")).toThrow();
 });
 
+it("keeps a no-charge walk-through out of the sample invoices", () => {
+  const board = browserWork();
+  const booking = { source: "job" as const, name: "Garage estimate", customer: "June Moreno", visit_date: "2024-02-29" };
+  for (const price of ["", "-1"]) expect(() => board.schedule({ ...booking, price })).toThrow();
+  const { visit_id } = board.schedule({ ...booking, price: "0" });
+  board.complete(visit_id);
+  expect(board.jobs().find(j => j.visit.visit_id === visit_id)?.total).toBe("0.00");
+  expect(() => board.invoice(visit_id, booking.visit_date)).toThrow();
+  expect(board.invoices()).toHaveLength(0);
+});
+
 it("bills a completed visit once and keeps each payment with its own invoice", () => {
   const board = browserWork();
   const { visit_id: job } = board.schedule({

@@ -7,7 +7,7 @@ import { useOpenRecord } from "../../components/RecordLink";
 import { formatMoney, todayIsoDate } from "../../lib/format";
 import { usePageAddress } from "../../lib/usePageAddress";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
-import { jobSearchText, jobStatus, sampleWork, workBoard, useWork, visitWhen, type Job } from "./work";
+import { jobSearchText, jobStatus, readyToInvoice, sampleWork, workBoard, useWork, visitWhen, type Job } from "./work";
 import { visitTerms } from "./visitDates";
 import { ProjectField, ScheduleVisit } from "./ScheduleVisit";
 import "./work.css";
@@ -36,7 +36,7 @@ export function JobsView() {
   const shown = all.filter((job) => {
     const { visit } = job;
     if (filter === "Upcoming" && visit.status !== "scheduled") return false;
-    if (filter === "To invoice" && (visit.status !== "completed" || visit.billed_invoice_id)) return false;
+    if (filter === "To invoice" && !readyToInvoice(job)) return false;
     return !search.trim() || jobSearchText(job).includes(search.trim().toLowerCase());
   });
   const active = selected ? all.find((job) => job.visit.visit_id === selected) : shown[0];
@@ -50,7 +50,7 @@ export function JobsView() {
     <div className="work-view">
       <div className="view-header">
         <h1 className="view-title">Jobs</h1>
-        {all.length > 0 && <div className="view-actions">
+        {(all.length > 0 || calendar) && <div className="view-actions">
           <button className="btn" onClick={() => setCalendar(calendar ? null : { day: active?.visit.visit_date ?? todayIsoDate(), crew: "" })}><CalendarDays size={14} />{calendar ? "List" : "Calendar"}</button>
           {canSchedule && <button className="btn btn-primary" onClick={() => setSchedule("new")}><Plus size={14} />New job</button>}
         </div>}
@@ -58,7 +58,7 @@ export function JobsView() {
       {missing && <p role="status" className="work-note">This visit is no longer available in this company.</p>}
       {jobs.isError ? <p role="alert">Couldn’t load jobs. <button className="btn-link" onClick={() => void jobs.refetch()}>Try again</button></p>
         : jobs.isLoading ? <p className="cell-muted">Loading jobs…</p>
-        : !all.length ? (
+        : !all.length && !calendar ? (
           <div className="work-empty">
             <CalendarDays size={28} />
             <h2>Schedule your first visit</h2>
@@ -98,7 +98,7 @@ export function JobsView() {
             </div>
             {active && <div className="work-selection">
               <button className="btn-link work-back" onClick={() => setSelected("")}><ArrowLeft size={14} />Jobs</button>
-              <JobDetail key={active.visit.visit_id} work={work} job={active} onSchedule={() => setSchedule(active)} onComplete={() => { setSelected(active.visit.visit_id); setFilter("To invoice"); }} />
+              <JobDetail key={active.visit.visit_id} work={work} job={active} onSchedule={() => setSchedule(active)} onComplete={() => { setSelected(active.visit.visit_id); setFilter(Number(active.total) > 0 ? "To invoice" : "All jobs"); }} />
             </div>}
           </div>
         )}
@@ -153,8 +153,8 @@ function JobDetail({ job, work, onComplete, onSchedule }: { onSchedule: () => vo
       <dl className="work-facts">
         <div><dt>Visit</dt><dd>{visitWhen(visit)}</dd></div>
         <div><dt>Assigned to</dt><dd>{visit.crew_id ?? "Unassigned"}</dd></div>
-        <div><dt>Agreed price</dt><dd className="num">{formatMoney(job.subtotal, job.currency)}</dd></div>
-        <div><dt>Payment</dt><dd>{visitTerms(job.terms_days)}</dd></div>
+        <div><dt>Agreed price</dt><dd className="num">{Number(job.subtotal) === 0 ? "No charge" : formatMoney(job.subtotal, job.currency)}</dd></div>
+        {Number(job.total) > 0 && <div><dt>Payment</dt><dd>{visitTerms(job.terms_days)}</dd></div>}
       </dl>
       {scheduled && work.canSchedule && visit.appointment && <button type="button" className="btn-link"
         style={{ justifySelf: "start" }} onClick={() => setEditing(true)}>Edit visit</button>}
@@ -194,7 +194,7 @@ function JobDetail({ job, work, onComplete, onSchedule }: { onSchedule: () => vo
         </div>
       </form>}
       {error && <p role="alert">{error}</p>}
-      {complete && <div className="work-line work-row">
+      {complete && (visit.billed_invoice_id || readyToInvoice(job)) && <div className="work-line work-row">
         <div><h3>{visit.billed_invoice_id ? `Invoice ${visit.billed_invoice_id}` : "Draft invoice ready for review"}</h3>
           <p>{formatMoney(job.total, job.currency)} · Books</p>
         </div>

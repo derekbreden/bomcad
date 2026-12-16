@@ -6,7 +6,7 @@ import { DrawerModal } from "../../../components/DrawerModal";
 import type { DemoRecurringRoute } from "../../../data/demoWorkspace";
 import { countOf, formatMoney, formatShortDate, parseDecimal, todayIsoDate } from "../../../lib/format";
 import { useAppState, useCapabilities } from "../../../state/AppStateContext";
-import { visitWhen, type Job } from "../../issues/work";
+import { readyToInvoice, visitWhen, type Job } from "../../issues/work";
 import "../../issues/work.css";
 
 interface InvoiceGroup {
@@ -58,7 +58,7 @@ export function ServiceBilling({ jobs, routes, openDraft, onPreviewInvoice, onPo
   const currency = jobs[0]?.currency ?? "USD";
   const money = (amount: string | number) => formatMoney(amount, currency);
   const ready: Stop[] = liveAuthenticated ? jobs
-    .filter(({ visit, total }) => visit.status === "completed" && visit.visit_date <= today && !visit.billed_invoice_id && parseDecimal(total) > 0)
+    .filter(job => readyToInvoice(job) && job.visit.visit_date <= today)
     .map(job => ({
       id: job.visit.visit_id, customer: job.customer, address: job.location,
       service: job.name, date: visitWhen(job.visit), crew: job.visit.crew_id ?? "",

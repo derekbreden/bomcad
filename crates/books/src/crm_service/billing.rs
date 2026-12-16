@@ -282,6 +282,10 @@ pub(crate) fn bill_service(
                         v.route_id, v.visit_id
                     ))
                 })?;
+                let charges = jobs::visit_charges(&v, route).collect::<Vec<_>>();
+                if !charges.iter().any(|line| round_ccy(line.quantity * line.unit_price, ccy) > Decimal::ZERO) {
+                    continue;
+                }
                 let cust = customers_map.get(&v.customer_id).ok_or_else(|| {
                     ErpError::NotFound(format!(
                         "customer '{}' for visit '{}' not found",
@@ -313,7 +317,7 @@ pub(crate) fn bill_service(
                     versions[&v.visit_id],
                 ));
 
-                for item in jobs::visit_charges(&v, route) {
+                for item in charges {
                     grp.lines.push(PendingBillableLine {
                         description: format!("{} ({})", item.description, v.visit_date),
                         quantity: item.quantity,
@@ -502,11 +506,7 @@ pub(crate) fn bill_service(
                 electronic_scheme: None,
                 exemption_certificate: cust.exemption_cert_no.clone(),
             },
-            payment_terms: if cust.payment_terms_days == 0 {
-                "Due on receipt".into()
-            } else {
-                format!("Net {}", cust.payment_terms_days)
-            },
+            payment_terms: bomcad_docs_pdf::payment_terms_label(cust.payment_terms_days),
             payment_method: "AR".to_string(),
             payment_form: "card_or_check".to_string(),
             buyer_reference: Some(grp.property_id.clone()),

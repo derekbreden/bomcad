@@ -76,6 +76,8 @@ export function ScheduleVisit({ work, previous, onClose, onSaved, date, crew, in
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState("");
   const [terms, setTerms] = useState("15");
+  const [price, setPrice] = useState("");
+  const noCharge = price !== "" && Number(price) === 0;
   const [addSite, setAddSite] = useState(false);
   const [project, setProject] = useState(previous?.visit.appointment?.project_key ?? "");
   const [busy, setBusy] = useState(false);
@@ -101,7 +103,7 @@ export function ScheduleVisit({ work, previous, onClose, onSaved, date, crew, in
     const time = text("time");
     const args: ScheduleInput = {
       ...(previous ? { source: "route", route_id: previous.visit.route_id } : {
-        source: "job", name: text("job"), price: text("price"), taxable: !!text("taxable"),
+        source: "job", name: text("job"), price, taxable: !noCharge && !!text("taxable"),
         location: text("location") || undefined,
         ...(customer ? { customer_id: customerId, property_id: text("property") || undefined } :
           { customer: newName.trim(), phone: text("phone") || undefined, payment_terms_days: Number(terms) }),
@@ -178,8 +180,17 @@ export function ScheduleVisit({ work, previous, onClose, onSaved, date, crew, in
                 {billing && <datalist id={formId + "-addresses"}><option value={billing}>Billing address</option></datalist>}
               </div>}
             </>}
-          <label className="field">Agreed price per visit<input type="number" min="0.01" step="0.01" className="input num" inputMode="decimal" name="price" required /></label>
-          {!sampleWork && <label className="work-row" style={{ justifyContent: "flex-start" }}>
+          <div className="form-grid">
+            <label className="field">Agreed price per visit
+              <input type="number" min="0" step="0.01" className="input num" inputMode="decimal"
+                name="price" value={price} onChange={event => setPrice(event.target.value)} required />
+            </label>
+            <label className="work-row" style={{ justifyContent: "flex-start" }}>
+              <input type="checkbox" checked={noCharge} onChange={event => setPrice(event.target.checked ? "0" : "")} />
+              No charge
+            </label>
+          </div>
+          {!sampleWork && !noCharge && <label className="work-row" style={{ justifyContent: "flex-start" }}>
             <input type="checkbox" name="taxable" defaultChecked={!!initialCadence} /> Taxable service
           </label>}
         </>}

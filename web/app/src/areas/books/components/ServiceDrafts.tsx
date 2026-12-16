@@ -10,7 +10,7 @@ import { formatMoney, formatShortDate, parseDecimal, todayIsoDate } from "../../
 import { useAppState, useCapabilities } from "../../../state/AppStateContext";
 import { visitTerms } from "../../issues/visitDates";
 import { VisitProof } from "../../issues/VisitProof";
-import { sampleWork, useJobs, visitWhen, type Job } from "../../issues/work";
+import { readyToInvoice, sampleWork, useJobs, visitWhen, type Job } from "../../issues/work";
 import "../../issues/work.css";
 
 function dueDate(issued: string, days: number) {
@@ -42,7 +42,7 @@ function ServiceInvoice({ job, issued, onClose, onPosted }: {
   const amount = (value: string) => formatMoney(value, job.currency);
   const due = dueDate(date, job.terms_days);
   const post = async () => {
-    if (!canPost || posting || visit.billed_invoice_id || visit.status !== "completed" || !due) return;
+    if (!canPost || posting || !readyToInvoice(job) || !due) return;
     setPosting(true); setError("");
     try {
       const result = sampleWork ? (await sampleWork).invoice(visit.visit_id, date) : await bomcadApi.booksOp<{ invoices: { invoice_id: string }[] }>(activeTenant, "books.service.batch_invoice", {
@@ -144,7 +144,7 @@ export function ServiceDrafts({ selected, onSelect, issued, onPosted }: {
 }) {
   const { navigate } = useAppState();
   const jobs = useJobs();
-  const drafts = jobs.data?.filter(({ visit }) => visit.status === "completed" && !visit.billed_invoice_id) ?? [];
+  const drafts = jobs.data?.filter(readyToInvoice) ?? [];
   const job = issued ? jobs.data?.find(({ visit }) => visit.billed_invoice_id === issued.id) : drafts.find(({ visit }) => visit.visit_id === selected);
   if (jobs.isError) return <p role="alert">Couldn’t load draft invoices. <button className="btn-link" onClick={() => void jobs.refetch()}>Try again</button></p>;
   if (!drafts.length && !job) {

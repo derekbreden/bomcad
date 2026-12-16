@@ -75,7 +75,7 @@ export function browserWork() {
     if (!saved) customer.properties.push({ property_id: propertyId, label });
     const name = previous?.name ?? input.name!;
     const price = previous?.subtotal ?? Number(input.price).toFixed(2);
-    if (!name || !customer.name || !Number.isFinite(Number(price)) || Number(price) <= 0) throw new Error("Enter the job, customer and agreed price.");
+    if (!name || !customer.name || (!previous && !input.price?.trim()) || !Number.isFinite(Number(price)) || Number(price) < 0) throw new Error("Enter the job, customer and agreed price.");
     const location = saved?.label ?? label;
     const job: Job = {
       visit: {
@@ -137,7 +137,7 @@ export function browserWork() {
     invoices: () => structuredClone([...bills.values()].reverse()),
     invoice(id: string, date: string) {
       const job = jobs.find(({ visit }) => visit.visit_id === id);
-      if (!job || job.visit.status !== "completed" || job.visit.billed_invoice_id) {
+      if (!job || job.visit.status !== "completed" || job.visit.billed_invoice_id || Number(job.total) <= 0) {
         throw new Error("Choose a completed visit that hasn’t been invoiced.");
       }
       if (!date || date < job.visit.visit_date) throw new Error("Choose the visit date or later.");

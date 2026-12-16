@@ -97,3 +97,41 @@ test("Friday billing and the crew use the same booked stop as the job draft", as
     await server.stop();
   }
 });
+
+test("a free estimate is a completed job with no draft to post", async ({ page }, info) => {
+  const server = await startLiveBomcadServer();
+  try {
+    await server.createTenant({ slug: "wire", legal_name: "Neighborhood Electric", business_profile: "local_service" });
+    await server.authenticatePage(page, "#wire/work/jobs?day=" + todayIsoDate());
+    const button = (name: string) => page.getByRole("button", { name, exact: true });
+    const name = "Garage estimate walk-through";
+    await expect(button("List")).toBeVisible();
+    await button("New job").click();
+    const form = page.getByTestId("schedule-visit");
+    await form.getByLabel("Job name").fill(name);
+    await form.locator('input[name="customer"]').fill("June Moreno");
+    await form.locator('input[name="location"]').fill("Garage · side door");
+    await form.getByLabel("Assigned to").fill("Ray");
+    await form.getByLabel("No charge").check();
+    await expect(form.getByLabel("Agreed price per visit")).toHaveValue("0");
+    await page.screenshot({ path: info.outputPath("booking.png") });
+    await button("Schedule visit").click();
+    await expect(page.getByRole("heading", { name })).toBeVisible();
+    await button("Complete visit").click();
+    await expect(button("All jobs")).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByRole("heading", { name })).toBeVisible();
+    await expect(button("Review draft")).toHaveCount(0);
+    await expect(page.getByText("No charge").first()).toBeVisible();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.getByText("Payment", { exact: true })).toHaveCount(0);
+    await page.screenshot({ path: info.outputPath("complete.png") });
+    await page.locator(".work-back").click();
+    await button("To invoice").click();
+    await expect(page.getByText(name)).toHaveCount(0);
+    await page.goto(server.url + "/#wire/books/money-in?tab=invoices");
+    await expect(page.getByTestId("new-invoice-btn")).toBeVisible();
+    await expect(page.getByText(name)).toHaveCount(0);
+  } finally {
+    await server.stop();
+  }
+});

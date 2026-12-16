@@ -94,6 +94,10 @@ export function visitWhen(visit: Visit) {
   return [date, visitTime(visit)].filter(Boolean).join(" · ");
 }
 
+export function readyToInvoice({ visit, total }: Job) {
+  return visit.status === "completed" && !visit.billed_invoice_id && Number(total) > 0;
+}
+
 export function jobStatus({ visit, issues }: Job) {
   if (visit.billed_invoice_id) return "Invoiced";
   if (visit.status === "completed") return "Complete";

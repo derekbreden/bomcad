@@ -483,9 +483,9 @@ fn prepare_route(
 
     let price = if norm_items.is_empty() {
         let p = round_ccy(req.price, ccy);
-        if p <= Decimal::ZERO {
+        if p <= Decimal::ZERO && !(req.cadence == RouteCadence::Once && req.price.is_zero()) {
             return Err(ErpError::Validation(
-                "recurring route price must be positive when line_items is empty".into(),
+                "Use a positive price for a recurring route or zero for a no-charge visit.".into(),
             ));
         }
         norm_items.push(RouteLineItem {

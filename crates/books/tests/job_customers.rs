@@ -54,6 +54,43 @@ fn appointment() -> serde_json::Value {
 }
 
 #[test]
+fn a_free_estimate_stays_in_the_calendar_and_out_of_the_invoice() {
+    let (_dir, ws) = shop();
+    let today = chrono::Local::now().date_naive();
+    let mut booking = appointment();
+    booking["visit_date"] = json!(today);
+    booking["price"] = json!("-0.01");
+    assert!(schedule_visit(&ws, from_value(booking.clone()).unwrap()).is_err());
+    booking["price"] = json!("0");
+    booking["name"] = json!("Garage walk-through");
+    let visit = schedule_visit(&ws, from_value(booking.clone()).unwrap()).unwrap();
+    let finish = |id: &str| {
+        complete_visit(
+            &ws,
+            from_value(json!({"visit_id":id, "sign_off":owner()})).unwrap(),
+        ).unwrap();
+    };
+    finish(&visit.visit_id);
+    let bill = |id: &str| batch_invoice_completed_visits(&ws, from_value(json!({
+        "batch_id":id, "invoice_date":today, "sign_off":owner()
+    })).unwrap());
+    assert!(bill("WALK").unwrap_err().to_string().contains("Nothing is ready"));
+    booking["price"] = json!("95");
+    booking["name"] = json!("Kitchen lights");
+    booking["start_time"] = json!("11:00:00");
+    let paid = schedule_visit(&ws, from_value(booking).unwrap()).unwrap();
+    finish(&paid.visit_id);
+    let batch = bill("LIGHTS").unwrap();
+    assert_eq!(batch.invoice_count, 1);
+    assert_eq!(batch.invoices[0].grand_total, rust_decimal::Decimal::from(95));
+    let jobs = list_jobs(&ws).unwrap();
+    let estimate = jobs.iter().find(|j| j.visit.visit_id == visit.visit_id).unwrap();
+    assert!(estimate.total.is_zero());
+    assert!(estimate.visit.billed_invoice_id.is_none());
+    assert!(jobs.iter().any(|j| j.visit.visit_id == paid.visit_id && j.visit.billed_invoice_id.is_some()));
+}
+
+#[test]
 fn the_quoted_customer_keeps_their_account_and_terms_through_invoicing() {
     let (_dir, ws) = shop();
     let before = account(&ws);
