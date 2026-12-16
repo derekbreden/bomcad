@@ -3,14 +3,13 @@
  *
  * - Invalidates exact TanStack Query keys used across Engineering, Operations, Books, Quality,
  *   ECM, MRP, Proposals, and SAP HANA views.
- * - Uses `fetch()` streaming with `Authorization: Bearer <token>` whenever a Bearer token is
- *   stored in `localStorage` (because native browser `EventSource` cannot send auth headers),
+ * - Uses `fetch()` streaming when requests carry a Bearer token,
  *   falling back to native `EventSource(..., { withCredentials: true })` for cookie sessions.
  */
 
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { getApiBaseUrl, getStoredBearerToken } from "./client";
+import { getApiBaseUrl, getRequestBearerToken } from "./client";
 
 export type StreamStatus = "connecting" | "live" | "offline";
 
@@ -297,7 +296,7 @@ export function useTenantEventStream(
 
     const base = getApiBaseUrl();
     const url = `${base}/tenants/${encodeURIComponent(tenant)}/events`;
-    const bearerToken = getStoredBearerToken();
+    const bearerToken = getRequestBearerToken(url);
     let closed = false;
 
     const handleFrame = (eventName: string, rawData: string) => {

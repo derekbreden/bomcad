@@ -4529,7 +4529,7 @@ bomcad-viewer.local-preview::part(info),
   font-weight: 540;
 }
 .studio-shortcut:hover { background: var(--bg-hover); }
-.welcome-own-start small { display: block; font-size: 13px; margin-top: 3px; }
+.hosted-try small { display: block; font-size: 13px; margin-top: 3px; }
 @media (max-width: 560px) {
   .welcome-studio { grid-template-columns: 100px 1fr; padding: 6px 0; }
   .welcome-studio strong { gap: 5px; }
@@ -4538,7 +4538,7 @@ bomcad-viewer.local-preview::part(info),
 @media (pointer: coarse) {
   .studio-shortcut, .welcome-studio .btn-link { min-height: 44px; }
 }
-.welcome-own-start {
+.hosted-try {
   display: flex;
   align-items: center;
   gap: 16px;
@@ -4550,18 +4550,31 @@ bomcad-viewer.local-preview::part(info),
   text-align: left;
   font-size: 15px;
   cursor: pointer;
+  text-decoration: none;
 }
-.welcome-own-start span { flex: 1; }
-.hosted-try { text-decoration: none; }
-.welcome-own-start:hover { border-color: var(--accent-ink); }
-.welcome-studio-header {
-  display: flex;
+.hosted-try span { flex: 1; }
+.hosted-try:hover { border-color: var(--accent-ink); }
+.welcome-first-tasks {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
-  flex-wrap: wrap;
+}
+.welcome-first-tasks .sample-card { align-items: center; gap: 10px; font-weight: 600; }
+.welcome-first-tasks .sample-card span { flex: 1; }
+.welcome-first-tasks .sample-card svg { flex-shrink: 0; }
+.welcome-start-links {
+  display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-top: 14px;
-  font-size: 14px;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+}
+.welcome-start-links .btn-link { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; }
+.welcome-companies summary {
+  margin-bottom: 10px;
+  color: var(--accent-ink);
+  font-size: var(--text-sm);
+  cursor: pointer;
 }
 
 .welcome-choice-title {
@@ -4944,6 +4957,7 @@ bomcad-viewer.local-preview::part(info),
 }
 
 @media (max-width: 480px) {
+  .welcome-first-tasks { grid-template-columns: 1fr; }
   .subtabs:has(.subtab:nth-child(4)) .subtab > svg {
     display: none;
   }

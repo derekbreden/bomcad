@@ -96,7 +96,7 @@ def header(prefix, current, route=None):
         start = route or current
         trial = f'<a class="button" href="{prefix}{studios.trial(start)}">Try in browser <span aria-hidden="true">→</span></a>'
     else:
-        trial = f'<details class="trial"><summary class="button">Try in browser <span aria-hidden="true">⌄</span></summary>{studios.entrances(prefix, menu=True)}</details>'
+        trial = f'<details class="trial"><summary class="button">Try in browser <span aria-hidden="true">⌄</span></summary>{studios.entrances(prefix)}</details>'
     return (
         '<header class="site">\n<div class="bar">\n'
         f'<a class="brand" href="{prefix or "./"}"><img src="{prefix}brand/mark.svg" width="28" height="28" alt="">{wordmark()}<span class="visually-hidden">Bomcad home</span></a>\n'
@@ -597,6 +597,19 @@ def update_credits():
     path.write_text(f"{before}{start}\n      {model_credits(history.splitlines())}\n      {end}{after}")
 
 
+def write_discovery(studio_routes):
+    site = "https://" + (DOCS / "CNAME").read_text().strip() + "/"
+    guides = ["reference/", *(f"reference/{slug}/" for slug, _, _, _ in PAGES)]
+    routes = [*studio_routes, *guides, *(path.removesuffix("index.html") for path, _, _ in HAND_WRITTEN_PAGES)]
+    urls = "\n".join(f"  <url><loc>{html.escape(site + route)}</loc></url>" for route in sorted(routes))
+    (DOCS / "sitemap.xml").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+        f"{urls}\n</urlset>\n"
+    )
+    (DOCS / "robots.txt").write_text(f"User-agent: *\nSitemap: {site}sitemap.xml\n")
+
+
 def main():
     global DOCS
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -623,7 +636,7 @@ def main():
         (folder / "index.html").write_text(reference_page(source, label, summary))
     remove_unlisted_reference_pages(out)
     sync_site_chrome()
-    studios.write_pages(DOCS, page)
+    write_discovery(studios.write_pages(DOCS, page))
     print(f"wrote home, {len(studios.STUDIOS)} studios, {len(studios.WORKFLOWS)} workflows, samples and {len(PAGES) + 1} reference pages")
     if not options.pages_only:
         copy_brand()

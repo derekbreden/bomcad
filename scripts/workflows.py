@@ -252,16 +252,16 @@ WORKFLOWS = {
         ),
     ),
     "farm-bookkeeping": Workflow(
-        "books", "Farm bookkeeping", "From a tractor payment to Schedule F",
-        "Follow the principal and interest on a machinery loan through Cedar Ridge Orchard’s books.",
-        "pcmars quickbooks farm accounting tax return interest agriculture loans crop livestock schedule f accountant cpa",
+        "books", "Farm bookkeeping and Schedule F", "From the farm checkbook to Schedule F",
+        "Track farm income and expenses on your Mac or Windows PC. Try a farm checkbook and see where fuel, supplies and interest land on Schedule F.",
+        "pcmars quickbooks farm accounting tax return diesel feed fuel interest agriculture loans crop livestock schedule f accountant cpa",
         (
-            ("books-checkbook", "Find the machinery payment", "The checking account shows a single $1,322.55 payment. Select the row to see why the loan balance fell by a different amount."),
+            ("books-checkbook", "Start with a payment you recognize", "Open Farm Checking. Find check 1419 for supplies or the $1,596 diesel payment. Select the row to see which expense account it went to."),
+            ("books-reports", "Find that expense at tax time", "Open Schedule F under Reports. Gasoline, Diesel & Oil goes on line 19 and Supplies on line 28. Select either expense to get back to its transactions."),
             ("books-loan", "Read both sides of the split", "Of the $1,322.55 that left checking, $968.38 went to principal and $354.17 to interest. Both entries belong to the same payment."),
-            ("books-reports", "Find the interest on the report", "Open Schedule F under Reports. Find the $354.17 on line 21b and select the interest account beside it."),
-            ("books-interest", "Trace it back to the checkbook", "The entry shows the full payment and the two amounts it covered. Close it to review the other expenses, then print or export the report for your accountant."),
+            ("books-interest", "Check the interest on the report", "Open the interest account on line 21b. The entry shows the full payment and the two amounts it covered. Print or export the report for your accountant."),
         ),
-        start="reports",
+        start="books",
     ),
     "job-scheduling": Workflow(
         "tickets", "Job scheduling", "Who’s due on site today?",
@@ -379,9 +379,9 @@ WORKFLOWS = {
         ),
     ),
     "quoting-software": Workflow(
-        "sales", "Quoting software", "A price for the customer on the phone",
-        "Turn a request into a line-by-line quote, check your margin and download the customer’s copy.",
-        "make create estimate quote sales proposal price list volume discount quantity break spreadsheet inquiry manufacturing CPQ configure pricing",
+        "sales", "Quotes and estimates for Mac and Windows", "Keep track of the estimates you owe",
+        "Draft a quote, find it again by customer and print a copy. Try it in your browser or keep your own quote list on your Mac or Windows PC.",
+        "make create estimate tracker electrician contractor quote sales proposal price list volume discount quantity break spreadsheet inquiry manufacturing CPQ configure pricing",
         (
             ("quotes", "Choose a starting point", "Start with a blank quote or use a message you’ve received. To follow this example, choose Customer inquiry, then Use example and Review items."),
             ("quote-draft", "Price the line", "Northstar Heavy Equipment wants 30 hydraulic control valves. At $487.60 each, the quote comes to $14,628. Check your margin before reviewing the total."),

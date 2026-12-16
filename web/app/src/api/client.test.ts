@@ -2,9 +2,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BomcadApiError,
   apiRequest,
-  attemptLoopbackExchange,
   bomcadApi,
   getApiBaseUrl,
+  hadLoopbackSession,
+  prepareLocalSession,
   setStoredBearerToken,
 } from "./client";
 import { arrayBufferToBase64 } from "../lib/format";
@@ -88,7 +89,7 @@ describe("API client, desktop bridge and route contracts", () => {
     });
   });
 
-  it("exchanges desktop loopback token via POST /api/auth/loopback-exchange", async () => {
+  it("exchanges a browser loopback token for a browser session", async () => {
     window.__BOMCAD_LOOPBACK_TOKEN__ = "lb_secret_xyz";
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(
@@ -103,13 +104,13 @@ describe("API client, desktop bridge and route contracts", () => {
       ),
     );
 
-    const res = await attemptLoopbackExchange();
-    expect(res.exchanged).toBe(true);
-    expect(res.tenants).toEqual(["apex-precision"]);
+    const res = await prepareLocalSession();
+    expect(res.hasCredential).toBe(true);
+    expect(hadLoopbackSession()).toBe(true);
     expect(String(fetchMock.mock.calls[0][0])).toContain("/api/auth/loopback-exchange");
   });
 
-  it("detects Tauri v2, invokes get_local_server_info + get_pending_deep_link, configures base URL, and exchanges loopback token", async () => {
+  it("uses the desktop launch credential only for its local server", async () => {
     const invokeMock = vi.fn(async (cmd: string) => {
       if (cmd === "get_local_server_info") {
         return {
@@ -132,7 +133,7 @@ describe("API client, desktop bridge and route contracts", () => {
       ) => Promise<T>,
     };
 
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
       new Response(
         JSON.stringify({
           ok: true,
@@ -145,15 +146,18 @@ describe("API client, desktop bridge and route contracts", () => {
       ),
     );
 
-    const res = await attemptLoopbackExchange();
+    const res = await prepareLocalSession();
     expect(invokeMock).toHaveBeenCalledWith("get_local_server_info", undefined);
     expect(invokeMock).toHaveBeenCalledWith("get_pending_deep_link", undefined);
     expect(getApiBaseUrl()).toBe("http://127.0.0.1:41999/api");
-    expect(res.exchanged).toBe(true);
+    expect(res.hasCredential).toBe(true);
     expect(res.pendingDeepLink).toBe("bomcad://tenants/acme/books/invoices/INV-9001");
-    expect(String(fetchMock.mock.calls[0][0])).toBe(
-      "http://127.0.0.1:41999/api/auth/loopback-exchange",
-    );
+    expect(fetchMock).not.toHaveBeenCalled();
+    await bomcadApi.authMe();
+    expect(String(fetchMock.mock.calls[0][0])).toBe("http://127.0.0.1:41999/api/auth/me");
+    expect((fetchMock.mock.calls[0][1]?.headers as Headers).get("Authorization")).toBe("Bearer bcl_tauri_token_1234567890");
+    await bomcadApi.fetchBinary("https://example.com/drawing.pdf");
+    expect((fetchMock.mock.calls[1][1]?.headers as Headers).has("Authorization")).toBe(false);
   });
 
   it("calls exact canonical v2 server routes for integrations, SAP migration, overview, consolidation, breakdowns, and PDF docs", async () => {

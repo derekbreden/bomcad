@@ -46,14 +46,12 @@ const chosen = params.get("studio");
 const starts = JSON.parse(document.getElementById("starts")?.textContent || "{}");
 const choice = params.get("start") || chosen;
 const task = starts[choice];
-const entrance = [...document.querySelectorAll(".entrances [data-key]")].find(a => a.dataset.key === chosen);
-if (entrance && task?.studio === chosen) {
-  const heading = document.getElementById("get-title");
-  heading.prepend(entrance.querySelector("svg").cloneNode(true));
+const heading = document.getElementById("get-title");
+if (heading && task?.studio === chosen) {
   heading.append(" · " + task.name);
-  heading.nextElementSibling.textContent = choice === "opening"
-    ? "Choose “Your company” and set “Open in” to “Inventory”. Select “Import opening stock” and use your original sheet. Your trial stays in this browser."
-    : "To start with your own records, choose “Your company” and set “Open in” to “" + task.label + "”. You can also choose “" + task.label + "” on the first screen to try " + task.company + ".";
+  if (choice === "opening") {
+    heading.nextElementSibling.textContent = "Open your company in Inventory. Choose “Import opening stock” to bring in your original sheet.";
+  }
   const back = document.querySelector(".back-to-sample");
   const query = new URLSearchParams({ studio: chosen, start: choice });
   back.href = "try/?" + query + "#" + task.route;
@@ -64,19 +62,4 @@ if (entrance && task?.studio === chosen) {
   url.search = "?subject=" + encodeURIComponent("Hosted Bomcad · " + task.name) + "&body=" +
     encodeURIComponent("Hi Derek,\n\nI’d like to try hosted Bomcad with " + task.name + ". The first job I have in mind is ");
   invite.href = url.href;
-}
-
-const controls = document.querySelector(".examples-control");
-if (controls) {
-  const examples = [...document.querySelectorAll(".showcase")];
-  let active = 0;
-  controls.hidden = false;
-  controls.querySelectorAll("button").forEach((button, index) => {
-    button.addEventListener("click", () => {
-      examples[active].hidden = true;
-      active = (active + (index ? 1 : -1) + examples.length) % examples.length;
-      examples[active].hidden = false;
-      controls.querySelector("span").textContent = (active + 1) + " / " + examples.length;
-    });
-  });
 }

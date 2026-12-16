@@ -12,7 +12,7 @@ def icon(key, prefix=""):
     return f'<svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="{prefix}brand/studios.svg#{key}"/></svg>'
 
 
-def entrances(prefix="", *, menu=False):
+def entrances(prefix=""):
     groups = {
         "bom": [("inventory", "Inventory"), ("bom", "Assembly cost")],
         "cad": [("cad", "3D viewer"), ("change", "Change study")],
@@ -23,48 +23,35 @@ def entrances(prefix="", *, menu=False):
     rows = []
     for key, tasks in groups.items():
         name = STUDIOS[key].name
-        title = f'{icon(key, prefix)}<strong>{name}</strong>'
-        heading = f'<span>{title}</span>' if menu else f'<a href="{key}/" data-key="{key}">{title}</a>'
+        heading = f'<span>{icon(key, prefix)}<strong>{name}</strong></span>'
         options = ''.join(f'<a href="{prefix}{trial(start)}" data-trial="{start}">{label}</a>' for start, label in tasks)
         rows.append(f'<div>{heading}<div>{options}</div></div>')
     links = ''.join(rows)
-    if menu:
-        return f'<div class="trial-menu">{links}<a href="{prefix}erp/">All workflows →</a></div>'
-    return f'<nav class="entrances" aria-label="Studios and browser samples">{links}</nav>'
+    return f'<div class="trial-menu">{links}<a href="{prefix}erp/">All workflows →</a></div>'
 
 
 def first_jobs():
     jobs = [
-        ("recurring", "season", "recurring-service", "Rain on Tuesday morning?", "Move one stop and keep the rest of the season in place. Print a route for the crew and a schedule for the customer."),
-        ("quotes", "quote-review", "quoting-software", "What will the customer see?", "Price 30 valves for Northstar. Compare your margin with the copy you’ll hand the customer."),
-        ("plate", "cad-plate", "mounting-plate", "Does the new plate fit the original pins?", "Move a mounting hole, check its clearance and take a STEP solid and dimensioned drawing to the shop."),
-        ("compare", "cad-compare", "compare-revisions", "Will the carriage still fit?", "Overlay two revisions of a motor bracket. Find the part that moved and see what happened to its 1 mm gap."),
-        ("reports", "books-reports", "farm-bookkeeping", "Where did that number come from?", "Follow a line of farm income back to the transactions in the orchard’s books."),
-        ("software", "software-board", "software-issues", "Two reports. One bug?", "Follow a photo upload problem through Friday’s release. See who owns the fix and whose work is waiting."),
-        ("bom", "assembly", "assembly-costing", "What does one monitor cost to build?", "Turn the Ranch Water Monitor in 3D. Open the parts list and change the build to 50 to see which parts run short."),
+        ("quotes", "quote-draft", "quoting-software", "Keep track of estimates", "Find a quote by customer and take a copy to the job.", "Try quotes"),
+        ("books", "books-checkbook", "checkbook", "Keep a checkbook", "See who you paid, what you spent and how it adds up.", "Try the checkbook"),
+        ("inventory", "ops-inventory", "parts-inventory", "Look up stock", "Check how many are on the shelf and where to find them.", "Try inventory"),
+        ("cad", "cad-step", "step-viewer", "Open a 3D model", "Turn a part over and check its dimensions.", "Try the viewer"),
+        ("tickets", "jobs", "job-scheduling", "Plan service visits", "See who’s going where and which jobs still need an invoice.", "Try the schedule"),
+        ("bom", "assembly", "assembly-costing", "Cost a build", "See what one assembly costs and which parts will run short.", "Try assembly costing"),
     ]
-    panels = []
-    for i, (start, file, slug, title, detail) in enumerate(jobs):
-        job = STARTS[start]
-        screen = model() if start == "bom" else screenshot(file, company(start) + " · " + job["label"], eager=not i, prefix="")
-        panels.append(f"""<section class="showcase" id="example-{start}" aria-label="{job['label']}"{(" hidden" if i else "")}>
-        <div>
-          <p class="eyebrow">{company(start)} <span>/</span> {job['studio']}</p>
-          <h2>{title}</h2>
-          <p>{detail}</p>
-          <p class="actions"><a class="button" href="{trial(start)}">{job["action"]} →</a>
-            <a class="text-link" href="{slug}/">See how it works</a></p>
-        </div>
-        {screen}
-      </section>""")
-    return f"""<div class="wrap try-examples">
-      <div class="examples-control" hidden>
-        <button type="button" aria-label="Previous example">←</button>
-        <span aria-live="polite">1 / {len(jobs)}</span>
-        <button type="button" aria-label="Next example">→</button>
-      </div>
-      {''.join(panels)}
-    </div>"""
+    cards = []
+    for start, file, slug, title, detail, action in jobs:
+        studio = STARTS[start]["studio"].lower()
+        screen = screenshot(file, company(start) + " · " + STARTS[start]["label"], prefix="")
+        cards.append(f"""<li class="first-job tone-{studio}">
+          <div>
+            <h2><a href="{slug}/">{title}</a></h2>
+            <p>{detail}</p>
+            <a class="text-link" href="{trial(start)}" data-trial="{start}">{action} →</a>
+          </div>
+          {screen}
+        </li>""")
+    return f'<ul class="first-jobs" aria-label="Try a task">{"".join(cards)}</ul>'
 
 
 def model(prefix=""):
@@ -91,11 +78,13 @@ def home():
     return f"""<main id="content">
   <script id="starts" type="application/json">{json.dumps(names)}</script>
   <section class="wrap welcome" aria-labelledby="studios">
-    <h1 id="studios">What are you working on?</h1>
-    <p class="lead">Try a task in your browser. Free and open source on your computer or team server.</p>
-    {entrances()}
+    <div class="welcome-intro">
+      <h1 id="studios">Quotes, stock and books on your computer</h1>
+      <p class="lead">Try a task in your browser with sample records, or download Bomcad for your own.</p>
+      <p class="actions"><a class="button" href="#get">Download Bomcad</a><span>Free for Mac and Windows</span></p>
+    </div>
+    {first_jobs()}
   </section>
-  {first_jobs()}
   <section class="wrap band" aria-labelledby="home-tasks">
     <div class="section-row"><h2 id="home-tasks">Find a task</h2><a href="erp/" class="text-link">All workflows →</a></div>
     {directory("")}
@@ -371,13 +360,14 @@ def tour_page(slug):
   </header>"""
     sections = []
     for i, (file, title, text) in enumerate(tour.steps):
+        screen = model("../") if slug == "assembly-costing" and i == 0 else screenshot(file, title, eager=not i)
         sections.append(f"""<section class="step">
       <div class="lesson">
         <p class="eyebrow">{company(start)} <span>/</span> {i+1} of {len(tour.steps)}</p>
         <h2>{escape(title)}</h2>
         <p>{escape(text)}{sample_link(file, start) if i else ""}</p>
       </div>
-      <div class="illustration">{screenshot(file, title, eager=not i)}</div>
+      <div class="illustration">{screen}</div>
     </section>""")
     return f"""<main id="content" class="wrap tone-{key}">
   {intro}
@@ -404,7 +394,7 @@ SAMPLES = [
      "Sell a light, check how many remain on the shelf and reprint the paid receipt without entering a customer or a shipping address.",
      "counter-sales", "Follow a cash sale"),
     ("redstone", "Machine shop", "Redstone Precision", "tickets", "example-redstone",
-     "On the first screen of the installed app, choose Browse companies, then Redstone Precision. Under Tickets, open Quality & Certs to check a manifold’s bore, height and flatness against the drawing.",
+     "In the installed app, choose Try sample records, then Browse sample companies and Redstone Precision. Under Tickets, open Quality & Certs to check a manifold’s bore, height and flatness against the drawing.",
      "reference/formats", "Bring in a drawing"),
 ]
 
@@ -437,6 +427,8 @@ def samples_page():
 
 
 def write_pages(docs, page):
+    routes = []
+
     def publish(path, title, description, body, current=None, image="eng-3d-studio", route=None):
         out = docs / path
         out.mkdir(exist_ok=True)
@@ -449,6 +441,7 @@ def write_pages(docs, page):
 <link rel="stylesheet" href="{prefix}studios.css">
 <script type="module" src="{prefix}studios.js"></script>"""
         (out / "index.html").write_text(page(title, description, prefix, current, body, extra, route))
+        routes.append(path)
 
     publish("", "Bomcad · Free software for design, jobs, inventory, sales and bookkeeping",
             "Price a job, open a CAD model, cost an assembly or balance a checkbook. Use any Bomcad studio on its own or together in one company.", home())
@@ -460,3 +453,4 @@ def write_pages(docs, page):
         publish(f"{slug}/", f"{tour.title} · Bomcad {STUDIOS[tour.studio].name}", tour.summary, tour_page(slug), tour.studio, tour.steps[0][0], tour.start or tour.studio)
     flange = Path(__file__).resolve().parents[1] / "web/app/src/data/Pump-flange.dxf"
     shutil.copyfile(flange, docs / "mounting-plate" / flange.name)
+    return routes

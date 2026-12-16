@@ -57,6 +57,10 @@ const SAMPLES: Array<{ profile: SampleProfile; detail: string; icon: React.React
   },
 ];
 
+const starts = studios.flatMap(startsFor);
+const firstTasks = ["quotes", "books", "inventory", "cad", "tickets", "bom"]
+  .flatMap(id => starts.filter(start => start.id === id));
+
 export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
   const queryClient = useQueryClient();
   const {
@@ -328,9 +332,10 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
 
   const hostedSample = (first && studioFor(first.page)) ?? studios.find(entry => entry.sample === profile) ?? studios[2];
   const where = teamServer ? "Each company is kept on this server." : "Each company is kept in its own file on this computer.";
+  const title = path === "own" ? first?.action ?? "Your company" : path === "sample" ? "Try sample records" : "Start with your own records";
 
   return (
-    <section className="welcome-shell welcome-start" data-testid="welcome-onboarding-view" aria-label="Start with your company or a sample">
+    <section className="welcome-shell welcome-start" data-testid="welcome-onboarding-view" aria-labelledby="welcome-start-title">
       <div className="welcome-onboarding">
         {!hosted && path !== "choose" && (
           <button type="button" className="btn-link welcome-back" data-testid="onboarding-back" onClick={() => setPath("choose")}>
@@ -338,9 +343,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
             <span>Back</span>
           </button>
         )}
-        <h1 className="welcome-title">
-          {path === "own" ? "Your company" : path === "sample" ? "Open a sample company" : "Start with your company or a sample"}
-        </h1>
+        <h1 className="welcome-title" id="welcome-start-title">{title}</h1>
 
         {startError && (
           <div className="banner banner-error" role="alert">
@@ -351,32 +354,25 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
         {path === "choose" && (
           <>
             {authUser && !authUser.display_name && <YourNameField />}
-            <button type="button" className="welcome-own-start" disabled={openingSample !== null}
-              data-testid="onboarding-choice-own" onClick={() => setPath("own")}>
-              <Building2 size={22} />
-              <span><strong>Your company</strong><small>Start with your own records</small></span>
-              <ArrowRight size={18} />
-            </button>
-            <div className="welcome-studio-header">
-              <strong>Try a studio with sample data</strong>
-              <button type="button" className="btn-link" data-testid="onboarding-choice-sample"
-                disabled={openingSample !== null} onClick={() => setPath("sample")}>Browse companies</button>
-            </div>
-            <div className="welcome-choices">
-              {studios.map(studio => (
-                <div className="welcome-studio" key={studio.id}>
-                  <strong><StudioIcon id={studio.id} size={34} />{studio.title}</strong>
-                  <div>
-                    {startsFor(studio).map(start => (
-                      <button type="button" className="btn-link" key={start.id}
-                        data-testid={start.id === studio.id ? `open-studio-${studio.id}` : `open-start-${start.id}`}
-                        disabled={openingSample !== null} onClick={() => void handleOpenSample(start.sample, start)}>
-                        {openingStudio === start.id ? "Opening…" : start.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
+            <div className="welcome-first-tasks">
+              {firstTasks.map(start => (
+                <button type="button" key={start.id} className="sample-card" onClick={() => {
+                  setFirst(start);
+                  setPath("own");
+                }}>
+                  <StudioIcon id={studioFor(start.page)?.id ?? "bom"} size={30} />
+                  <span>{start.action}</span>
+                  <ArrowRight size={15} />
+                </button>
               ))}
+            </div>
+            <div className="welcome-start-links">
+              <button type="button" className="btn-link" data-testid="onboarding-choice-own" onClick={() => setPath("own")}>
+                <Building2 size={15} /> Set up a company
+              </button>
+              <button type="button" className="btn-link" data-testid="onboarding-choice-sample" onClick={() => setPath("sample")}>
+                Try sample records <ArrowRight size={15} />
+              </button>
             </div>
             <p className="welcome-note">{where}</p>
           </>
@@ -385,7 +381,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
         {path === "own" && (
           <form onSubmit={handleCreateCompany} className="welcome-form welcome-own">
             {hosted && (
-              <a className="welcome-own-start hosted-try" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer"
+              <a className="hosted-try" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer"
                 href={`https://bomcad.com/try/${startQuery(hostedSample.id, first)}`}>
                 <StudioIcon id={hostedSample.id} />
                 <span><strong>Try {first?.label ?? hostedSample.title} with sample data</strong>
@@ -408,7 +404,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
             <div className="field">
               <label htmlFor="first-studio">Open in</label>
               <select id="first-studio" className="select" value={first?.id ?? ""}
-                onChange={e => setFirst(studios.flatMap(startsFor).find(start => start.id === e.target.value))}>
+                onChange={e => setFirst(starts.find(start => start.id === e.target.value))}>
                 <option value="">Choose for my business</option>
                 {studios.map(studio => (
                   <optgroup key={studio.id} label={studio.title}>
@@ -417,23 +413,13 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
                 ))}
               </select>
             </div>
-            <fieldset className="field welcome-types">
-              <legend>What it does</legend>
-              {BUSINESS_TYPES.map((type) => (
-                <button
-                  key={type.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={profile === type.id}
-                  data-testid={`onboarding-profile-${type.id}`}
-                  className={profile === type.id ? "sample-card selected" : "sample-card"}
-                  onClick={() => setProfile(type.id)}
-                >
-                  <span className="welcome-choice-title">{type.title}</span>
-                  <span className="welcome-choice-detail">{type.summary}</span>
-                </button>
-              ))}
-            </fieldset>
+            <div className="field">
+              <label htmlFor="onboarding-business-type">Business type</label>
+              <select id="onboarding-business-type" className="select" value={profile}
+                onChange={e => setProfile(BUSINESS_TYPES.find(type => type.id === e.target.value)?.id)}>
+                {BUSINESS_TYPES.map(type => <option key={type.id} value={type.id}>{type.title}</option>)}
+              </select>
+            </div>
             <button
               type="submit"
               className="btn btn-primary welcome-submit"
@@ -446,27 +432,43 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
         )}
 
         {path === "sample" && (
-          <div className="welcome-samples">
-            {SAMPLES.map((sample) => (
-              <button
-                key={sample.profile}
-                type="button"
-                className="sample-card"
-                data-testid={`seed-sample-${sample.profile}`}
-                disabled={openingSample !== null}
-                onClick={() => void handleOpenSample(sample.profile)}
-              >
-                <span className="welcome-sample-icon">{sample.icon}</span>
-                <span className="welcome-sample-text">
-                  <span className="welcome-choice-title">{sampleCompanies[sample.profile].name}</span>
-                  <span className="welcome-choice-detail">
-                    {openingSample === sample.profile ? "Opening…" : sample.detail}
-                  </span>
-                </span>
-                <ArrowRight size={14} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
-              </button>
-            ))}
-          </div>
+          <>
+            <div className="welcome-choices">
+              {studios.map(studio => (
+                <div className="welcome-studio" key={studio.id}>
+                  <strong><StudioIcon id={studio.id} size={34} />{studio.title}</strong>
+                  <div>
+                    {startsFor(studio).map(start => (
+                      <button type="button" className="btn-link" key={start.id}
+                        data-testid={start.id === studio.id ? `open-studio-${studio.id}` : `open-start-${start.id}`}
+                        disabled={openingSample !== null} onClick={() => void handleOpenSample(start.sample, start)}>
+                        {openingStudio === start.id ? "Opening…" : start.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+            <details className="welcome-companies">
+              <summary>Browse sample companies</summary>
+              <div className="welcome-samples">
+                {SAMPLES.map(sample => (
+                  <button type="button" className="sample-card" key={sample.profile}
+                    data-testid={`seed-sample-${sample.profile}`} disabled={openingSample !== null}
+                    onClick={() => void handleOpenSample(sample.profile)}>
+                    <span className="welcome-sample-icon">{sample.icon}</span>
+                    <span className="welcome-sample-text">
+                      <span className="welcome-choice-title">{sampleCompanies[sample.profile].name}</span>
+                      <span className="welcome-choice-detail">
+                        {openingSample === sample.profile ? "Opening…" : sample.detail}
+                      </span>
+                    </span>
+                    <ArrowRight size={14} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+                  </button>
+                ))}
+              </div>
+            </details>
+          </>
         )}
       </div>
     </section>

@@ -27,147 +27,109 @@
 <main id="content">
   <script id="starts" type="application/json">{"bom": {"name": "BOM", "studio": "bom", "route": "engineering/materials", "label": "Assembly costing", "company": "Sunpulse Telemetry"}, "builds": {"name": "Build priorities", "studio": "bom", "route": "engineering/materials?tab=builds", "label": "Build priorities", "company": "Sunpulse Telemetry"}, "inventory": {"name": "Inventory", "studio": "bom", "route": "operations/inventory", "label": "Inventory", "company": "Midwest Hydraulic Controls"}, "counter": {"name": "Counter sales", "studio": "bom", "route": "operations/inventory?tab=counter", "label": "Counter sales", "company": "Willow Spoke Bikes"}, "opening": {"name": "Opening stock", "studio": "bom", "route": "operations/inventory?tab=opening", "label": "Opening stock", "company": "Willow Spoke Bikes"}, "planning": {"name": "Production planning", "studio": "bom", "route": "operations/planning", "label": "Production planning", "company": "Midwest Hydraulic Controls"}, "change": {"name": "Change preview", "studio": "bom", "route": "engineering/materials?tab=change", "label": "Change preview", "company": "Sunpulse Telemetry"}, "cad": {"name": "CAD", "studio": "cad", "route": "engineering/parts", "label": "Open a model", "company": "Sunpulse Telemetry"}, "plate": {"name": "Mounting plate", "studio": "cad", "route": "engineering/parts?tab=plate", "label": "Mounting plate", "company": "Sunpulse Telemetry"}, "compare": {"name": "Compare revisions", "studio": "cad", "route": "engineering/parts?tab=compare", "label": "Compare revisions", "company": "Sunpulse Telemetry"}, "books": {"name": "Books", "studio": "books", "route": "books/banking", "label": "Checkbook", "company": "Cedar Ridge Orchard"}, "cash": {"name": "Cash plan", "studio": "books", "route": "books/banking?tab=cash", "label": "Cash plan", "company": "Cedar Ridge Orchard"}, "reports": {"name": "Farm reports", "studio": "books", "route": "books/reports", "label": "Farm reports", "company": "Cedar Ridge Orchard"}, "billing": {"name": "Service invoices", "studio": "books", "route": "books/money-in", "label": "Service invoices", "company": "Sparkline Exterior"}, "tickets": {"name": "Tickets", "studio": "tickets", "route": "work/jobs", "label": "Crew schedule", "company": "Sparkline Exterior"}, "recurring": {"name": "Recurring visits", "studio": "tickets", "route": "work/jobs?tab=recurring", "label": "Recurring visits", "company": "Sparkline Exterior"}, "software": {"name": "Software bugs", "studio": "tickets", "route": "work/issues?project=APP", "label": "Software bugs", "company": "Sparkline Exterior"}, "field": {"name": "Field issues", "studio": "tickets", "route": "work/issues?project=SITE", "label": "Field issues", "company": "Sparkline Exterior"}, "capex": {"name": "Capital requests", "studio": "tickets", "route": "work/issues/CAP-1?project=CAP", "label": "Capital requests", "company": "Sparkline Exterior"}, "support": {"name": "Customer support", "studio": "tickets", "route": "work/issues?project=SUP", "label": "Customer support", "company": "Sparkline Exterior"}, "sales": {"name": "Sales", "studio": "sales", "route": "operations/orders", "label": "Orders", "company": "Midwest Hydraulic Controls"}, "quotes": {"name": "Quotes", "studio": "sales", "route": "operations/quotes", "label": "Quotes", "company": "Midwest Hydraulic Controls"}}</script>
   <section class="wrap welcome" aria-labelledby="studios">
-    <h1 id="studios">What are you working on?</h1>
-    <p class="lead">Try a task in your browser. Free and open source on your computer or team server.</p>
-    <nav class="entrances" aria-label="Studios and browser samples"><div><a href="bom/" data-key="bom"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#bom"/></svg><strong>BOM</strong></a><div><a href="try/?studio=bom&amp;start=inventory#operations/inventory" data-trial="inventory">Inventory</a><a href="try/?studio=bom#engineering/materials" data-trial="bom">Assembly cost</a></div></div><div><a href="cad/" data-key="cad"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#cad"/></svg><strong>CAD</strong></a><div><a href="try/?studio=cad#engineering/parts" data-trial="cad">3D viewer</a><a href="try/?studio=bom&amp;start=change#engineering/materials?tab=change" data-trial="change">Change study</a></div></div><div><a href="books/" data-key="books"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#books"/></svg><strong>Books</strong></a><div><a href="try/?studio=books#books/banking" data-trial="books">Checkbook</a><a href="try/?studio=books&amp;start=reports#books/reports" data-trial="reports">Farm reports</a></div></div><div><a href="tickets/" data-key="tickets"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#tickets"/></svg><strong>Tickets</strong></a><div><a href="try/?studio=tickets#work/jobs" data-trial="tickets">Crew schedule</a><a href="try/?studio=tickets&amp;start=software#work/issues?project=APP" data-trial="software">Software bugs</a></div></div><div><a href="sales/" data-key="sales"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#sales"/></svg><strong>Sales</strong></a><div><a href="try/?studio=sales&amp;start=quotes#operations/quotes" data-trial="quotes">Quotes</a><a href="try/?studio=sales#operations/orders" data-trial="sales">Orders</a><a href="try/?studio=bom&amp;start=counter#operations/inventory?tab=counter" data-trial="counter">Counter sales</a></div></div></nav>
-  </section>
-  <div class="wrap try-examples">
-      <div class="examples-control" hidden>
-        <button type="button" aria-label="Previous example">←</button>
-        <span aria-live="polite">1 / 7</span>
-        <button type="button" aria-label="Next example">→</button>
-      </div>
-      <section class="showcase" id="example-recurring" aria-label="Recurring visits">
-        <div>
-          <p class="eyebrow">Sparkline Exterior <span>/</span> Tickets</p>
-          <h2>Rain on Tuesday morning?</h2>
-          <p>Move one stop and keep the rest of the season in place. Print a route for the crew and a schedule for the customer.</p>
-          <p class="actions"><a class="button" href="try/?studio=tickets&amp;start=recurring#work/jobs?tab=recurring">Plan the season →</a>
-            <a class="text-link" href="recurring-service/">See how it works</a></p>
-        </div>
-        <a class="screen" href="images/app/season-light.webp" aria-label="Enlarge Sparkline Exterior · Recurring visits"
-    style="--x:283;--y:58;--w:1300;--h:668;--trim:0">
-    <picture>
-      <source media="(max-width:40rem) and (prefers-color-scheme:dark)" srcset="images/app/season-mobile-dark.webp">
-      <source media="(max-width:40rem)" srcset="images/app/season-mobile-light.webp">
-      <source media="(prefers-color-scheme:dark)" srcset="images/app/season-dark.webp">
-      <img src="images/app/season-light.webp" width="1600" height="1000" fetchpriority="high" alt="Sparkline Exterior · Recurring visits">
-    </picture>
-    <span class="expand" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg></span>
-  </a>
-      </section><section class="showcase" id="example-quotes" aria-label="Quotes" hidden>
-        <div>
-          <p class="eyebrow">Midwest Hydraulic Controls <span>/</span> Sales</p>
-          <h2>What will the customer see?</h2>
-          <p>Price 30 valves for Northstar. Compare your margin with the copy you’ll hand the customer.</p>
-          <p class="actions"><a class="button" href="try/?studio=sales&amp;start=quotes#operations/quotes">Price a job →</a>
-            <a class="text-link" href="quoting-software/">See how it works</a></p>
-        </div>
-        <a class="screen" href="images/app/quote-review-light.webp" aria-label="Enlarge Midwest Hydraulic Controls · Quotes"
-    style="--x:283;--y:58;--w:1300;--h:690;--trim:0">
-    <picture>
-      <source media="(max-width:40rem) and (prefers-color-scheme:dark)" srcset="images/app/quote-review-mobile-dark.webp">
-      <source media="(max-width:40rem)" srcset="images/app/quote-review-mobile-light.webp">
-      <source media="(prefers-color-scheme:dark)" srcset="images/app/quote-review-dark.webp">
-      <img src="images/app/quote-review-light.webp" width="1600" height="1000" loading="lazy" alt="Midwest Hydraulic Controls · Quotes">
-    </picture>
-    <span class="expand" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg></span>
-  </a>
-      </section><section class="showcase" id="example-plate" aria-label="Mounting plate" hidden>
-        <div>
-          <p class="eyebrow">Sunpulse Telemetry <span>/</span> CAD</p>
-          <h2>Does the new plate fit the original pins?</h2>
-          <p>Move a mounting hole, check its clearance and take a STEP solid and dimensioned drawing to the shop.</p>
-          <p class="actions"><a class="button" href="try/?studio=cad&amp;start=plate#engineering/parts?tab=plate">Design a mounting plate →</a>
-            <a class="text-link" href="mounting-plate/">See how it works</a></p>
-        </div>
-        <a class="screen" href="images/app/cad-plate-light.webp" aria-label="Enlarge Sunpulse Telemetry · Mounting plate"
-    style="--x:100;--y:60;--w:1400;--h:880;--trim:0">
-    <picture>
-      <source media="(max-width:40rem) and (prefers-color-scheme:dark)" srcset="images/app/cad-plate-mobile-dark.webp">
-      <source media="(max-width:40rem)" srcset="images/app/cad-plate-mobile-light.webp">
-      <source media="(prefers-color-scheme:dark)" srcset="images/app/cad-plate-dark.webp">
-      <img src="images/app/cad-plate-light.webp" width="1600" height="1000" loading="lazy" alt="Sunpulse Telemetry · Mounting plate">
-    </picture>
-    <span class="expand" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg></span>
-  </a>
-      </section><section class="showcase" id="example-compare" aria-label="Compare revisions" hidden>
-        <div>
-          <p class="eyebrow">Sunpulse Telemetry <span>/</span> CAD</p>
-          <h2>Will the carriage still fit?</h2>
-          <p>Overlay two revisions of a motor bracket. Find the part that moved and see what happened to its 1 mm gap.</p>
-          <p class="actions"><a class="button" href="try/?studio=cad&amp;start=compare#engineering/parts?tab=compare">Compare two models →</a>
-            <a class="text-link" href="compare-revisions/">See how it works</a></p>
-        </div>
-        <a class="screen" href="images/app/cad-compare-light.webp" aria-label="Enlarge Sunpulse Telemetry · Compare revisions"
-    style="--x:100;--y:66;--w:1400;--h:868;--trim:116">
-    <picture>
-      <source media="(max-width:40rem) and (prefers-color-scheme:dark)" srcset="images/app/cad-compare-mobile-dark.webp">
-      <source media="(max-width:40rem)" srcset="images/app/cad-compare-mobile-light.webp">
-      <source media="(prefers-color-scheme:dark)" srcset="images/app/cad-compare-dark.webp">
-      <img src="images/app/cad-compare-light.webp" width="1600" height="1000" loading="lazy" alt="Sunpulse Telemetry · Compare revisions">
-    </picture>
-    <span class="expand" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg></span>
-  </a>
-      </section><section class="showcase" id="example-reports" aria-label="Farm reports" hidden>
-        <div>
-          <p class="eyebrow">Cedar Ridge Orchard <span>/</span> Books</p>
-          <h2>Where did that number come from?</h2>
-          <p>Follow a line of farm income back to the transactions in the orchard’s books.</p>
-          <p class="actions"><a class="button" href="try/?studio=books&amp;start=reports#books/reports">Open farm reports →</a>
-            <a class="text-link" href="farm-bookkeeping/">See how it works</a></p>
-        </div>
-        <a class="screen" href="images/app/books-reports-light.webp" aria-label="Enlarge Cedar Ridge Orchard · Farm reports"
-    style="--x:285;--y:58;--w:1300;--h:855;--trim:0">
-    <picture>
-      <source media="(max-width:40rem) and (prefers-color-scheme:dark)" srcset="images/app/books-reports-mobile-dark.webp">
-      <source media="(max-width:40rem)" srcset="images/app/books-reports-mobile-light.webp">
-      <source media="(prefers-color-scheme:dark)" srcset="images/app/books-reports-dark.webp">
-      <img src="images/app/books-reports-light.webp" width="1600" height="1000" loading="lazy" alt="Cedar Ridge Orchard · Farm reports">
-    </picture>
-    <span class="expand" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg></span>
-  </a>
-      </section><section class="showcase" id="example-software" aria-label="Software bugs" hidden>
-        <div>
-          <p class="eyebrow">Sparkline Exterior <span>/</span> Tickets</p>
-          <h2>Two reports. One bug?</h2>
-          <p>Follow a photo upload problem through Friday’s release. See who owns the fix and whose work is waiting.</p>
-          <p class="actions"><a class="button" href="try/?studio=tickets&amp;start=software#work/issues?project=APP">Open the software board →</a>
-            <a class="text-link" href="software-issues/">See how it works</a></p>
-        </div>
-        <a class="screen" href="images/app/software-board-light.webp" aria-label="Enlarge Sparkline Exterior · Software bugs"
-    style="--x:283;--y:58;--w:1300;--h:790;--trim:202">
-    <picture>
-      <source media="(max-width:40rem) and (prefers-color-scheme:dark)" srcset="images/app/software-board-mobile-dark.webp">
-      <source media="(max-width:40rem)" srcset="images/app/software-board-mobile-light.webp">
-      <source media="(prefers-color-scheme:dark)" srcset="images/app/software-board-dark.webp">
-      <img src="images/app/software-board-light.webp" width="1600" height="1000" loading="lazy" alt="Sparkline Exterior · Software bugs">
-    </picture>
-    <span class="expand" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg></span>
-  </a>
-      </section><section class="showcase" id="example-bom" aria-label="Assembly costing" hidden>
-        <div>
-          <p class="eyebrow">Sunpulse Telemetry <span>/</span> BOM</p>
-          <h2>What does one monitor cost to build?</h2>
-          <p>Turn the Ranch Water Monitor in 3D. Open the parts list and change the build to 50 to see which parts run short.</p>
-          <p class="actions"><a class="button" href="try/?studio=bom#engineering/materials">Cost a build →</a>
-            <a class="text-link" href="assembly-costing/">See how it works</a></p>
-        </div>
-        <figure class="model">
-  <div class="model-stage" id="model">
-    <picture class="model-poster">
-      <source media="(max-width:40rem)" srcset="images/ranch-water-monitor-square.webp">
-      <img src="images/ranch-water-monitor.webp" width="2000" height="1600" fetchpriority="high"
-           alt="Ranch Water Monitor with a solar panel, a teal housing and two cable fittings.">
-    </picture>
-    <button type="button" class="model-button" id="model-turn">Turn it in 3D</button>
-  </div>
-  <figcaption id="model-hint" hidden>Drag to rotate. Pinch or scroll to zoom.</figcaption>
-  <p class="model-error" id="model-error" role="status"></p>
-</figure>
-<script type="module" src="model.js"></script>
-      </section>
+    <div class="welcome-intro">
+      <h1 id="studios">Quotes, stock and books on your computer</h1>
+      <p class="lead">Try a task in your browser with sample records, or download Bomcad for your own.</p>
+      <p class="actions"><a class="button" href="#get">Download Bomcad</a><span>Free for Mac and Windows</span></p>
     </div>
+    <ul class="first-jobs" aria-label="Try a task"><li class="first-job tone-sales">
+          <div>
+            <h2><a href="quoting-software/">Keep track of estimates</a></h2>
+            <p>Find a quote by customer and take a copy to the job.</p>
+            <a class="text-link" href="try/?studio=sales&amp;start=quotes#operations/quotes" data-trial="quotes">Try quotes →</a>
+          </div>
+          <a class="screen" href="images/app/quote-draft-light.webp" aria-label="Enlarge Midwest Hydraulic Controls · Quotes"
+    style="--x:283;--y:58;--w:1300;--h:845;--trim:0">
+    <picture>
+      <source media="(max-width:40rem) and (prefers-color-scheme:dark)" srcset="images/app/quote-draft-mobile-dark.webp">
+      <source media="(max-width:40rem)" srcset="images/app/quote-draft-mobile-light.webp">
+      <source media="(prefers-color-scheme:dark)" srcset="images/app/quote-draft-dark.webp">
+      <img src="images/app/quote-draft-light.webp" width="1600" height="1000" loading="lazy" alt="Midwest Hydraulic Controls · Quotes">
+    </picture>
+    <span class="expand" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg></span>
+  </a>
+        </li><li class="first-job tone-books">
+          <div>
+            <h2><a href="checkbook/">Keep a checkbook</a></h2>
+            <p>See who you paid, what you spent and how it adds up.</p>
+            <a class="text-link" href="try/?studio=books#books/banking" data-trial="books">Try the checkbook →</a>
+          </div>
+          <a class="screen" href="images/app/books-checkbook-light.webp" aria-label="Enlarge Cedar Ridge Orchard · Checkbook"
+    style="--x:285;--y:58;--w:1300;--h:855;--trim:54">
+    <picture>
+      <source media="(max-width:40rem) and (prefers-color-scheme:dark)" srcset="images/app/books-checkbook-mobile-dark.webp">
+      <source media="(max-width:40rem)" srcset="images/app/books-checkbook-mobile-light.webp">
+      <source media="(prefers-color-scheme:dark)" srcset="images/app/books-checkbook-dark.webp">
+      <img src="images/app/books-checkbook-light.webp" width="1600" height="1000" loading="lazy" alt="Cedar Ridge Orchard · Checkbook">
+    </picture>
+    <span class="expand" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg></span>
+  </a>
+        </li><li class="first-job tone-bom">
+          <div>
+            <h2><a href="parts-inventory/">Look up stock</a></h2>
+            <p>Check how many are on the shelf and where to find them.</p>
+            <a class="text-link" href="try/?studio=bom&amp;start=inventory#operations/inventory" data-trial="inventory">Try inventory →</a>
+          </div>
+          <a class="screen" href="images/app/ops-inventory-light.webp" aria-label="Enlarge Midwest Hydraulic Controls · Inventory"
+    style="--x:283;--y:58;--w:1300;--h:792;--trim:0">
+    <picture>
+      <source media="(max-width:40rem) and (prefers-color-scheme:dark)" srcset="images/app/ops-inventory-mobile-dark.webp">
+      <source media="(max-width:40rem)" srcset="images/app/ops-inventory-mobile-light.webp">
+      <source media="(prefers-color-scheme:dark)" srcset="images/app/ops-inventory-dark.webp">
+      <img src="images/app/ops-inventory-light.webp" width="1600" height="1000" loading="lazy" alt="Midwest Hydraulic Controls · Inventory">
+    </picture>
+    <span class="expand" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg></span>
+  </a>
+        </li><li class="first-job tone-cad">
+          <div>
+            <h2><a href="step-viewer/">Open a 3D model</a></h2>
+            <p>Turn a part over and check its dimensions.</p>
+            <a class="text-link" href="try/?studio=cad#engineering/parts" data-trial="cad">Try the viewer →</a>
+          </div>
+          <a class="screen" href="images/app/cad-step-light.webp" aria-label="Enlarge Sunpulse Telemetry · Open a model"
+    style="--x:250;--y:120;--w:1100;--h:760;--trim:105">
+    <picture>
+      <source media="(max-width:40rem) and (prefers-color-scheme:dark)" srcset="images/app/cad-step-mobile-dark.webp">
+      <source media="(max-width:40rem)" srcset="images/app/cad-step-mobile-light.webp">
+      <source media="(prefers-color-scheme:dark)" srcset="images/app/cad-step-dark.webp">
+      <img src="images/app/cad-step-light.webp" width="1600" height="1000" loading="lazy" alt="Sunpulse Telemetry · Open a model">
+    </picture>
+    <span class="expand" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg></span>
+  </a>
+        </li><li class="first-job tone-tickets">
+          <div>
+            <h2><a href="job-scheduling/">Plan service visits</a></h2>
+            <p>See who’s going where and which jobs still need an invoice.</p>
+            <a class="text-link" href="try/?studio=tickets#work/jobs" data-trial="tickets">Try the schedule →</a>
+          </div>
+          <a class="screen" href="images/app/jobs-light.webp" aria-label="Enlarge Sparkline Exterior · Crew schedule"
+    style="--x:283;--y:58;--w:1300;--h:694;--trim:54">
+    <picture>
+      <source media="(max-width:40rem) and (prefers-color-scheme:dark)" srcset="images/app/jobs-mobile-dark.webp">
+      <source media="(max-width:40rem)" srcset="images/app/jobs-mobile-light.webp">
+      <source media="(prefers-color-scheme:dark)" srcset="images/app/jobs-dark.webp">
+      <img src="images/app/jobs-light.webp" width="1600" height="1000" loading="lazy" alt="Sparkline Exterior · Crew schedule">
+    </picture>
+    <span class="expand" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg></span>
+  </a>
+        </li><li class="first-job tone-bom">
+          <div>
+            <h2><a href="assembly-costing/">Cost a build</a></h2>
+            <p>See what one assembly costs and which parts will run short.</p>
+            <a class="text-link" href="try/?studio=bom#engineering/materials" data-trial="bom">Try assembly costing →</a>
+          </div>
+          <a class="screen" href="images/app/assembly-light.webp" aria-label="Enlarge Sunpulse Telemetry · Assembly costing"
+    style="--x:283;--y:58;--w:1300;--h:625;--trim:0">
+    <picture>
+      <source media="(max-width:40rem) and (prefers-color-scheme:dark)" srcset="images/app/assembly-mobile-dark.webp">
+      <source media="(max-width:40rem)" srcset="images/app/assembly-mobile-light.webp">
+      <source media="(prefers-color-scheme:dark)" srcset="images/app/assembly-dark.webp">
+      <img src="images/app/assembly-light.webp" width="1600" height="1000" loading="lazy" alt="Sunpulse Telemetry · Assembly costing">
+    </picture>
+    <span class="expand" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg></span>
+  </a>
+        </li></ul>
+  </section>
   <section class="wrap band" aria-labelledby="home-tasks">
     <div class="section-row"><h2 id="home-tasks">Find a task</h2><a href="erp/" class="text-link">All workflows →</a></div>
     <div class="directory">
@@ -177,7 +139,7 @@
       </svg>
       <input type="search" aria-label="Find a task" placeholder="Search jobs, issues, farm books…" autocomplete="off">
     </label>
-    <ul class="task-links"><li data-terms="ECO engineering change order clearance test interference check design CAD assembly BOM cost revision quote estimate build shipment margin profit compare BOM Design change Can we fit a second core and still make money?"><a href="change-preview/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#bom"/></svg><span>Design change</span><span aria-hidden="true">↗</span></a></li><li data-terms="allocate components multiple orders shared inventory assembly shortages parts picking stock safety reserve production schedule BOM Build priorities Who gets the last three boards?"><a href="build-priorities/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#bom"/></svg><span>Build priorities</span><span aria-hidden="true">↗</span></a></li><li data-terms="multi-level cost rollup bom costing parts list kit where used CS12 CS15 BOM Assembly costing How much for one? How much for 50?"><a href="assembly-costing/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#bom"/></svg><span>Assembly costing</span><span aria-hidden="true">↗</span></a></li><li data-terms="eco ecm revision release approval engineering special request change order drawing parts impact PDM BOM Engineering change orders What does a $2.50 change really cost?"><a href="engineering-change-orders/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#bom"/></svg><span>Engineering change orders</span><span aria-hidden="true">↗</span></a></li><li data-terms="3d cad viewer stp solidworks 3mf gltf obj stl dimensions measurement files AP214 AP242 CAD STEP viewer Open a STEP file in your browser"><a href="step-viewer/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#cad"/></svg><span>STEP viewer</span><span aria-hidden="true">↗</span></a></li><li data-terms="mounting plate CAD design maker generator DXF STEP plate hole pattern spacing edge distance bolt circle PCD adapter mating flange pins machine shop dimensions coordinate drilling CAD Mounting plates Will the new mounting plate fit?"><a href="mounting-plate/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#cad"/></svg><span>Mounting plates</span><span aria-hidden="true">↗</span></a></li><li data-terms="machining price estimator machine time shop quote setup run rate cycle time CNC cost per unit BOM order break quantity discount margin tier bulk pump adapter flange bolt pattern CAD Machine shop quotes How much for one adapter, a dozen or fifty?"><a href="machining-quote/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#cad"/></svg><span>Machine shop quotes</span><span aria-hidden="true">↗</span></a></li><li data-terms="3d cad compare comparison changes design review diff STEP STP STL GLB solidworks interference collision overlap clearance fit geometry measurements ticket verification correction CAD Compare CAD revisions Will the new position still fit?"><a href="compare-revisions/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#cad"/></svg><span>Compare CAD revisions</span><span aria-hidden="true">↗</span></a></li><li data-terms="cash flow cashflow forecast 13 week planning reserve runway payroll budget delayed invoice checkbook money in out bills receivables payables Books 13-week cash plan Will there be enough for payroll?"><a href="cash-plan/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#books"/></svg><span>13-week cash plan</span><span aria-hidden="true">↗</span></a></li><li data-terms="write checks cheque bookkeeping cash transaction journal reconcile reconciliation bank statement checkbook quickbooks deposit Books Checkbook register An ordinary day in the checkbook"><a href="checkbook/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#books"/></svg><span>Checkbook register</span><span aria-hidden="true">↗</span></a></li><li data-terms="pcmars quickbooks farm accounting tax return interest agriculture loans crop livestock schedule f accountant cpa Books Farm bookkeeping From a tractor payment to Schedule F"><a href="farm-bookkeeping/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#books"/></svg><span>Farm bookkeeping</span><span aria-hidden="true">↗</span></a></li><li data-terms="jobs scheduling calendar dispatch schedule field service visit appointments customer work order crew time Tickets Job scheduling Who’s due on site today?"><a href="job-scheduling/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#tickets"/></svg><span>Job scheduling</span><span aria-hidden="true">↗</span></a></li><li data-terms="recurring visits service agreements contracts recurring jobs route planning dispatch crew lawn care landscaping mowing window cleaning maintenance appointments seasonal scheduling weather rain Tickets Recurring visits Can the crew come a day later?"><a href="recurring-service/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#tickets"/></svg><span>Recurring visits</span><span aria-hidden="true">↗</span></a></li><li data-terms="jira issues kanban scrum sprint board bug tracker software developer github linear tasks backlog release duplicate ticket project manager Tickets Software issue tracking Two customer reports. One bug?"><a href="software-issues/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#tickets"/></svg><span>Software issue tracking</span><span aria-hidden="true">↗</span></a></li><li data-terms="tickets project task kanban board issues service crew visit blocker status tracking work management Tickets Field service issues What’s holding up the crew?"><a href="issue-tracking/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#tickets"/></svg><span>Field service issues</span><span aria-hidden="true">↗</span></a></li><li data-terms="jobber lawn care route recurring batch billing service jobs invoice field service payment visits Books Service invoices Which visits still need a bill?"><a href="service-invoices/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#books"/></svg><span>Service invoices</span><span aria-hidden="true">↗</span></a></li><li data-terms="counter sale cash register retail point of sale POS inventory bike shop receipt reprint gift shelf BOM Counter sales Can I ring up a part right from the shelf?"><a href="counter-sales/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#bom"/></svg><span>Counter sales</span><span aria-hidden="true">↗</span></a></li><li data-terms="import inventory spreadsheet parts stock opening balance CSV Excel paste SKU starting quantity unit cost retail prices bins shop register BOM Import opening stock Can I start with my inventory spreadsheet?"><a href="opening-stock/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#bom"/></svg><span>Import opening stock</span><span aria-hidden="true">↗</span></a></li><li data-terms="warehouse inventory management available stock check bin receipt parts movement material shelf transfer stock MMBE BOM Parts inventory Which shelf has the parts?"><a href="parts-inventory/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#bom"/></svg><span>Parts inventory</span><span aria-hidden="true">↗</span></a></li><li data-terms="MRP production planning controller shortage exception suggested planned orders capacity availability SAP MD04 MD07 safety stock supply demand BOM Production planning What will hold up the next build?"><a href="production-planning/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#bom"/></svg><span>Production planning</span><span aria-hidden="true">↗</span></a></li><li data-terms="customer sales orders crm VA01 VA05 ATP shipping split line partial delivery date shortage fulfillment sap Sales Sales orders Can you promise all 30 valves?"><a href="sales-orders/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#sales"/></svg><span>Sales orders</span><span aria-hidden="true">↗</span></a></li><li data-terms="make create estimate quote sales proposal price list volume discount quantity break spreadsheet inquiry manufacturing CPQ configure pricing Sales Quoting software A price for the customer on the phone"><a href="quoting-software/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#sales"/></svg><span>Quoting software</span><span aria-hidden="true">↗</span></a></li><li data-terms="capex capital expenditure request purchase approvals budget workflow sign off equipment supplier quote Tickets Capital requests Would you still approve the lift?"><a href="capital-requests/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#tickets"/></svg><span>Capital requests</span><span aria-hidden="true">↗</span></a></li><li data-terms="customer service help desk support ticket incident release delivery response follow up Tickets Customer support Did the customer get the fix?"><a href="customer-support/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#tickets"/></svg><span>Customer support</span><span aria-hidden="true">↗</span></a></li><li data-terms="quality inspection certificates calibration gauges machinist FAI drawing" data-search-only hidden><a href="samples/#redstone"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#tickets"/></svg><span>Quality inspections at Redstone</span><span aria-hidden="true">↗</span></a></li><li data-terms="purchase orders purchasing requisitions buyer suppliers vendors receiving" data-search-only hidden><a href="bom/#view-ops-purchasing"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#bom"/></svg><span>Purchasing and open orders</span><span aria-hidden="true">↗</span></a></li><li data-terms="assets fixed equipment depreciation loans tax" data-search-only hidden><a href="reference/quickbooks-pcmars/#at-tax-time"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#books"/></svg><span>Equipment and depreciation</span><span aria-hidden="true">↗</span></a></li><li data-terms="import migrate QuickBooks PcMars CSV" data-search-only hidden><a href="reference/quickbooks-pcmars/#bringing-your-prior-books-in"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#books"/></svg><span>Bring in prior books</span><span aria-hidden="true">↗</span></a></li><li data-terms="customers contacts accounts CRM SAP" data-search-only hidden><a href="reference/sap-crosswalk/#sales-crm-pricing--3d-configurator"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#sales"/></svg><span>Find customer accounts and contacts</span><span aria-hidden="true">↗</span></a></li><li data-terms="print printing 3d slicing filament 3mf cost gcode" data-search-only hidden><a href="reference/print/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#cad"/></svg><span>Estimate a 3D print</span><span aria-hidden="true">↗</span></a></li><li data-terms="clearance interference fits tolerances" data-search-only hidden><a href="reference/fit/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#cad"/></svg><span>Check a fit</span><span aria-hidden="true">↗</span></a></li></ul>
+    <ul class="task-links"><li data-terms="ECO engineering change order clearance test interference check design CAD assembly BOM cost revision quote estimate build shipment margin profit compare BOM Design change Can we fit a second core and still make money?"><a href="change-preview/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#bom"/></svg><span>Design change</span><span aria-hidden="true">↗</span></a></li><li data-terms="allocate components multiple orders shared inventory assembly shortages parts picking stock safety reserve production schedule BOM Build priorities Who gets the last three boards?"><a href="build-priorities/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#bom"/></svg><span>Build priorities</span><span aria-hidden="true">↗</span></a></li><li data-terms="multi-level cost rollup bom costing parts list kit where used CS12 CS15 BOM Assembly costing How much for one? How much for 50?"><a href="assembly-costing/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#bom"/></svg><span>Assembly costing</span><span aria-hidden="true">↗</span></a></li><li data-terms="eco ecm revision release approval engineering special request change order drawing parts impact PDM BOM Engineering change orders What does a $2.50 change really cost?"><a href="engineering-change-orders/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#bom"/></svg><span>Engineering change orders</span><span aria-hidden="true">↗</span></a></li><li data-terms="3d cad viewer stp solidworks 3mf gltf obj stl dimensions measurement files AP214 AP242 CAD STEP viewer Open a STEP file in your browser"><a href="step-viewer/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#cad"/></svg><span>STEP viewer</span><span aria-hidden="true">↗</span></a></li><li data-terms="mounting plate CAD design maker generator DXF STEP plate hole pattern spacing edge distance bolt circle PCD adapter mating flange pins machine shop dimensions coordinate drilling CAD Mounting plates Will the new mounting plate fit?"><a href="mounting-plate/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#cad"/></svg><span>Mounting plates</span><span aria-hidden="true">↗</span></a></li><li data-terms="machining price estimator machine time shop quote setup run rate cycle time CNC cost per unit BOM order break quantity discount margin tier bulk pump adapter flange bolt pattern CAD Machine shop quotes How much for one adapter, a dozen or fifty?"><a href="machining-quote/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#cad"/></svg><span>Machine shop quotes</span><span aria-hidden="true">↗</span></a></li><li data-terms="3d cad compare comparison changes design review diff STEP STP STL GLB solidworks interference collision overlap clearance fit geometry measurements ticket verification correction CAD Compare CAD revisions Will the new position still fit?"><a href="compare-revisions/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#cad"/></svg><span>Compare CAD revisions</span><span aria-hidden="true">↗</span></a></li><li data-terms="cash flow cashflow forecast 13 week planning reserve runway payroll budget delayed invoice checkbook money in out bills receivables payables Books 13-week cash plan Will there be enough for payroll?"><a href="cash-plan/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#books"/></svg><span>13-week cash plan</span><span aria-hidden="true">↗</span></a></li><li data-terms="write checks cheque bookkeeping cash transaction journal reconcile reconciliation bank statement checkbook quickbooks deposit Books Checkbook register An ordinary day in the checkbook"><a href="checkbook/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#books"/></svg><span>Checkbook register</span><span aria-hidden="true">↗</span></a></li><li data-terms="pcmars quickbooks farm accounting tax return diesel feed fuel interest agriculture loans crop livestock schedule f accountant cpa Books Farm bookkeeping and Schedule F From the farm checkbook to Schedule F"><a href="farm-bookkeeping/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#books"/></svg><span>Farm bookkeeping and Schedule F</span><span aria-hidden="true">↗</span></a></li><li data-terms="jobs scheduling calendar dispatch schedule field service visit appointments customer work order crew time Tickets Job scheduling Who’s due on site today?"><a href="job-scheduling/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#tickets"/></svg><span>Job scheduling</span><span aria-hidden="true">↗</span></a></li><li data-terms="recurring visits service agreements contracts recurring jobs route planning dispatch crew lawn care landscaping mowing window cleaning maintenance appointments seasonal scheduling weather rain Tickets Recurring visits Can the crew come a day later?"><a href="recurring-service/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#tickets"/></svg><span>Recurring visits</span><span aria-hidden="true">↗</span></a></li><li data-terms="jira issues kanban scrum sprint board bug tracker software developer github linear tasks backlog release duplicate ticket project manager Tickets Software issue tracking Two customer reports. One bug?"><a href="software-issues/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#tickets"/></svg><span>Software issue tracking</span><span aria-hidden="true">↗</span></a></li><li data-terms="tickets project task kanban board issues service crew visit blocker status tracking work management Tickets Field service issues What’s holding up the crew?"><a href="issue-tracking/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#tickets"/></svg><span>Field service issues</span><span aria-hidden="true">↗</span></a></li><li data-terms="jobber lawn care route recurring batch billing service jobs invoice field service payment visits Books Service invoices Which visits still need a bill?"><a href="service-invoices/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#books"/></svg><span>Service invoices</span><span aria-hidden="true">↗</span></a></li><li data-terms="counter sale cash register retail point of sale POS inventory bike shop receipt reprint gift shelf BOM Counter sales Can I ring up a part right from the shelf?"><a href="counter-sales/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#bom"/></svg><span>Counter sales</span><span aria-hidden="true">↗</span></a></li><li data-terms="import inventory spreadsheet parts stock opening balance CSV Excel paste SKU starting quantity unit cost retail prices bins shop register BOM Import opening stock Can I start with my inventory spreadsheet?"><a href="opening-stock/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#bom"/></svg><span>Import opening stock</span><span aria-hidden="true">↗</span></a></li><li data-terms="warehouse inventory management available stock check bin receipt parts movement material shelf transfer stock MMBE BOM Parts inventory Which shelf has the parts?"><a href="parts-inventory/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#bom"/></svg><span>Parts inventory</span><span aria-hidden="true">↗</span></a></li><li data-terms="MRP production planning controller shortage exception suggested planned orders capacity availability SAP MD04 MD07 safety stock supply demand BOM Production planning What will hold up the next build?"><a href="production-planning/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#bom"/></svg><span>Production planning</span><span aria-hidden="true">↗</span></a></li><li data-terms="customer sales orders crm VA01 VA05 ATP shipping split line partial delivery date shortage fulfillment sap Sales Sales orders Can you promise all 30 valves?"><a href="sales-orders/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#sales"/></svg><span>Sales orders</span><span aria-hidden="true">↗</span></a></li><li data-terms="make create estimate tracker electrician contractor quote sales proposal price list volume discount quantity break spreadsheet inquiry manufacturing CPQ configure pricing Sales Quotes and estimates for Mac and Windows Keep track of the estimates you owe"><a href="quoting-software/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#sales"/></svg><span>Quotes and estimates for Mac and Windows</span><span aria-hidden="true">↗</span></a></li><li data-terms="capex capital expenditure request purchase approvals budget workflow sign off equipment supplier quote Tickets Capital requests Would you still approve the lift?"><a href="capital-requests/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#tickets"/></svg><span>Capital requests</span><span aria-hidden="true">↗</span></a></li><li data-terms="customer service help desk support ticket incident release delivery response follow up Tickets Customer support Did the customer get the fix?"><a href="customer-support/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#tickets"/></svg><span>Customer support</span><span aria-hidden="true">↗</span></a></li><li data-terms="quality inspection certificates calibration gauges machinist FAI drawing" data-search-only hidden><a href="samples/#redstone"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#tickets"/></svg><span>Quality inspections at Redstone</span><span aria-hidden="true">↗</span></a></li><li data-terms="purchase orders purchasing requisitions buyer suppliers vendors receiving" data-search-only hidden><a href="bom/#view-ops-purchasing"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#bom"/></svg><span>Purchasing and open orders</span><span aria-hidden="true">↗</span></a></li><li data-terms="assets fixed equipment depreciation loans tax" data-search-only hidden><a href="reference/quickbooks-pcmars/#at-tax-time"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#books"/></svg><span>Equipment and depreciation</span><span aria-hidden="true">↗</span></a></li><li data-terms="import migrate QuickBooks PcMars CSV" data-search-only hidden><a href="reference/quickbooks-pcmars/#bringing-your-prior-books-in"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#books"/></svg><span>Bring in prior books</span><span aria-hidden="true">↗</span></a></li><li data-terms="customers contacts accounts CRM SAP" data-search-only hidden><a href="reference/sap-crosswalk/#sales-crm-pricing--3d-configurator"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#sales"/></svg><span>Find customer accounts and contacts</span><span aria-hidden="true">↗</span></a></li><li data-terms="print printing 3d slicing filament 3mf cost gcode" data-search-only hidden><a href="reference/print/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#cad"/></svg><span>Estimate a 3D print</span><span aria-hidden="true">↗</span></a></li><li data-terms="clearance interference fits tolerances" data-search-only hidden><a href="reference/fit/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="brand/studios.svg#cad"/></svg><span>Check a fit</span><span aria-hidden="true">↗</span></a></li></ul>
     <p role="status" class="none" hidden>No matching tasks. Try a shorter search or <a href="support/">ask Derek</a>.</p>
   </div>
   </section>

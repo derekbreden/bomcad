@@ -4,9 +4,8 @@ import { inBrowserSample } from "../lib/browserSample";
  *
  * - Consumes generated OpenAPI types from `src/api/generated/schema.d.ts`.
  * - Unwraps `{ ok: true, data }` and raises structured `BomcadApiError` for `{ ok: false, error }`.
- * - Supports HttpOnly session cookies (`credentials: "include"`), Bearer tokens, Tauri
- *   `get_local_server_info` + `bomcad://deep-link` event listeners, and automatic local
- *   loopback-exchange (`/api/auth/loopback-exchange`).
+ * - Supports browser session cookies and Bearer tokens, including the desktop app's
+ *   per-launch credential for its private local server.
  * - Handles binary PDF / ZIP / ACH downloads and binary ArrayBuffer->base64 uploads cleanly.
  */
 
@@ -386,61 +385,31 @@ export async function listenTauriEvent<T = string>(
   return null;
 }
 
-/**
- * Discovers local loopback server config and pending cold-start deep links when hosted in Tauri v2.
- */
-export async function bootstrapTauriDesktop(): Promise<{
-  isTauri: boolean;
-  apiBase?: string;
-  loopbackToken?: string;
-  pendingDeepLink?: string | null;
-}> {
-  if (!isTauriRuntime()) {
-    return { isTauri: false };
-  }
+let desktopServer: { base: string; origin: string; token: string } | undefined;
 
-  let apiBase: string | undefined;
-  let loopbackToken: string | undefined;
-  let pendingDeepLink: string | null = null;
-
+async function connectDesktop(): Promise<string | null> {
   try {
     const info = await tauriInvoke<TauriLocalServerInfo>("get_local_server_info");
-    if (info) {
-      const candidateBase =
-        info.apiBase?.trim() ||
-        info.api_base?.trim() ||
-        (info.origin ? `${info.origin.replace(/\/+$/, "")}/api` : undefined);
-      if (candidateBase) {
-        apiBase = candidateBase.replace(/\/+$/, "");
-        window.__BOMCAD_API_BASE__ = apiBase;
-      }
-
-      const candidateToken =
-        info.loopbackExchangeToken?.trim() ||
-        info.loopback_exchange_token?.trim() ||
-        info.loopback_token?.trim();
-      if (candidateToken) {
-        loopbackToken = candidateToken;
-        window.__BOMCAD_LOOPBACK_TOKEN__ = loopbackToken;
-      }
+    const base = (info?.apiBase || info?.api_base || (info?.origin && `${info.origin}/api`))?.replace(/\/+$/, "");
+    const token = (info?.loopbackExchangeToken || info?.loopback_exchange_token || info?.loopback_token)?.trim();
+    if (base && token && /^http:\/\/127\.0\.0\.1:\d+\/api$/.test(base)) {
+      const { origin } = new URL(base);
+      desktopServer = { base, origin, token };
     }
   } catch {
-    // Allow callers to proceed to health check / login flow if command is unavailable.
+    // The health check handles a server that is unavailable at launch.
   }
 
   try {
     const pending = await tauriInvoke<string | null>("get_pending_deep_link");
-    if (typeof pending === "string" && pending.trim().length > 0) {
-      pendingDeepLink = pending.trim();
-    }
+    return pending?.trim() || null;
   } catch {
-    // Ignore when no pending deep-link command is exposed.
+    return null;
   }
-
-  return { isTauri: true, apiBase, loopbackToken, pendingDeepLink };
 }
 
 export function getApiBaseUrl(): string {
+  if (isTauriRuntime() && desktopServer) return desktopServer.base;
   if (typeof window !== "undefined" && window.__BOMCAD_API_BASE__) {
     return window.__BOMCAD_API_BASE__.replace(/\/+$/, "");
   }
@@ -467,13 +436,19 @@ export function setStoredBearerToken(token: string | null): void {
   }
 }
 
-function buildHeaders(extra?: Record<string, string>, includeJsonContentType = true): Headers {
+export function getRequestBearerToken(target: URL | string): string | null {
+  if (!isTauriRuntime()) return getStoredBearerToken();
+  const server = desktopServer;
+  return server && new URL(target, server.base).origin === server.origin ? server.token : null;
+}
+
+function buildHeaders(url: URL, extra?: Record<string, string>, includeJsonContentType = true): Headers {
   const headers = new Headers();
   if (includeJsonContentType) {
     headers.set("Content-Type", "application/json");
   }
   headers.set("Accept", "application/json");
-  const token = getStoredBearerToken();
+  const token = getRequestBearerToken(url);
   if (token) {
     headers.set("Authorization", `Bearer ${token}`);
   }
@@ -517,7 +492,7 @@ export async function apiRequest<T>(
 
   const method = options.method ?? "GET";
   const hasJsonBody = options.body !== undefined && options.rawBody === undefined;
-  const headers = buildHeaders(options.headers, hasJsonBody);
+  const headers = buildHeaders(url, options.headers, hasJsonBody);
 
   const response = await fetch(url.toString(), {
     method,
@@ -598,6 +573,7 @@ export async function apiDownloadBinary(
 
   const method = options.method ?? "GET";
   const headers = buildHeaders(
+    url,
     { Accept: options.accept ?? "application/pdf, application/zip, application/octet-stream" },
     options.body !== undefined,
   );
@@ -634,12 +610,6 @@ export async function apiDownloadBinary(
   return { blob, filename, sha256 };
 }
 
-/**
- * Discovers any desktop/local loopback token from Tauri v2 (`get_local_server_info`),
- * `window.__BOMCAD_LOOPBACK_TOKEN__`, query string (`?loopback_token=...`), or URL fragment
- * (`#loopback_token=...`), exchanges it for an HttpOnly session cookie via
- * `/api/auth/loopback-exchange`, and scrubs the token from the browser URL bar.
- */
 const LOOPBACK_SESSION_KEY = "bomcad.loopbackSession";
 
 /**
@@ -662,18 +632,15 @@ export function forgetLoopbackSession(): void {
   }
 }
 
-export async function attemptLoopbackExchange(): Promise<{
-  exchanged: boolean;
-  user?: { user_id: string; email: string; display_name: string };
-  tenants?: string[];
-  pendingDeepLink?: string | null;
+export async function prepareLocalSession(): Promise<{
+  hasCredential: boolean;
+  pendingDeepLink: string | null;
 }> {
-  if (typeof window === "undefined") return { exchanged: false };
-
-  let pendingDeepLink: string | null = null;
+  if (typeof window === "undefined") return { hasCredential: false, pendingDeepLink: null };
   if (isTauriRuntime()) {
-    const tauriBoot = await bootstrapTauriDesktop();
-    pendingDeepLink = tauriBoot.pendingDeepLink ?? null;
+    desktopServer = undefined;
+    const pendingDeepLink = await connectDesktop();
+    return { hasCredential: Boolean(desktopServer), pendingDeepLink };
   }
 
   let token = window.__BOMCAD_LOOPBACK_TOKEN__?.trim() || "";
@@ -685,13 +652,10 @@ export async function attemptLoopbackExchange(): Promise<{
     const hashParams = new URLSearchParams(url.hash.replace(/^#/, ""));
     token = hashParams.get("loopback_token")?.trim() || "";
   }
-  if (!token) return { exchanged: false, pendingDeepLink };
+  if (!token) return { hasCredential: false, pendingDeepLink: null };
 
   try {
-    const res = await apiRequest<{
-      user: { user_id: string; email: string; display_name: string };
-      tenants: string[];
-    }>("/auth/loopback-exchange", {
+    await apiRequest("/auth/loopback-exchange", {
       method: "POST",
       body: { token },
     });
@@ -706,9 +670,9 @@ export async function attemptLoopbackExchange(): Promise<{
       url.searchParams.delete("loopback_token");
       window.history.replaceState({}, "", url.toString());
     }
-    return { exchanged: true, user: res.user, tenants: res.tenants, pendingDeepLink };
+    return { hasCredential: true, pendingDeepLink: null };
   } catch {
-    return { exchanged: false, pendingDeepLink };
+    return { hasCredential: false, pendingDeepLink: null };
   }
 }
 
@@ -959,7 +923,7 @@ export const bomcadApi = {
 
     const headers = new Headers();
     headers.set("Accept", "*/*");
-    const token = getStoredBearerToken();
+    const token = getRequestBearerToken(targetUrl);
     if (token) {
       headers.set("Authorization", `Bearer ${token}`);
     }
@@ -1010,6 +974,7 @@ export const bomcadApi = {
       originFallback,
     );
     const headers = buildHeaders(
+      url,
       { Accept: "application/gzip, application/octet-stream" },
       false,
     );

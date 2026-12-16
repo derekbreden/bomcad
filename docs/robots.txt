@@ -1,0 +1,2 @@
+User-agent: *
+Sitemap: https://bomcad.com/sitemap.xml

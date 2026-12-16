@@ -2,10 +2,10 @@ import { invitation } from "./lib/invitation";
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
-  attemptLoopbackExchange,
   bomcadApi,
   forgetLoopbackSession,
   hadLoopbackSession,
+  prepareLocalSession,
 } from "./api/client";
 import { useTenantEventStream } from "./api/sse";
 import { useQueryErrorToast } from "./api/useQueryErrorToast";
@@ -149,21 +149,17 @@ function WorkspaceShell() {
     },
   });
 
-  // One-shot startup bootstrap:
-  // 1. Discover Tauri v2 local server info / loopback token & pending deep link.
-  // 2. Probe `/api/status` to set authoritative `isLiveServerConnected` and `needsSetup`.
-  // 3. Hydrate `/api/auth/me` and `/api/tenants` when live; NEVER leave DEMO_TENANTS active on a live server.
   useEffect(() => {
     let cancelled = false;
     const bootstrap = async () => {
       if (inBrowserSample) return;
-      const exchange = await attemptLoopbackExchange();
+      const local = await prepareLocalSession();
       if (cancelled) return;
-      if (exchange.pendingDeepLink) {
-        handleDeepLink(exchange.pendingDeepLink);
+      if (local.pendingDeepLink) {
+        handleDeepLink(local.pendingDeepLink);
       }
 
-      let serverLive = exchange.exchanged;
+      let serverLive = local.hasCredential;
       let serverNeedsSetup = false;
       try {
         const health = await bomcadApi.health();
@@ -180,9 +176,7 @@ function WorkspaceShell() {
         return;
       }
 
-      // A server with no accounts yet is signed into only through its printed link; without that
-      // link, or a session it left in this browser, there is no one to ask the server about.
-      if (serverNeedsSetup && !exchange.exchanged && !hadLoopbackSession()) {
+      if (serverNeedsSetup && !local.hasCredential && !hadLoopbackSession()) {
         setTenants([]);
         setActiveTenant("");
         hydrateAuthSession(null);
@@ -209,7 +203,7 @@ function WorkspaceShell() {
           if (!matched) {
             setActiveTenant(target.slug);
           }
-          if (!hasExplicitInitialRoute() && !exchange.pendingDeepLink) {
+          if (!hasExplicitInitialRoute() && !local.pendingDeepLink) {
             navigate(returnPage(target, me));
           }
         } else {

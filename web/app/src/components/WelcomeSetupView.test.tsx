@@ -94,19 +94,19 @@ describe("first run", () => {
     expect(screen.getByLabelText("Your name")).toBeInTheDocument();
   });
 
-  it("starts with two choices and creates a company from its name and what it does", async () => {
+  it("keeps the first task through company setup", async () => {
     const requests: CapturedRequest[] = [];
     serve({ auth_mode: "local_single_owner" }, requests);
     renderWelcome("onboarding");
 
-    expect(screen.getByRole("heading", { name: "Start with your company or a sample" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Start with your own records" })).toBeInTheDocument();
     expect(screen.queryByLabelText("Company name")).not.toBeInTheDocument();
     expect(screen.queryByTestId("seed-sample-ag_farm")).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByTestId("onboarding-choice-own"));
-    fireEvent.change(screen.getByLabelText("Company name"), { target: { value: "Prairie Fab" } });
-    fireEvent.click(screen.getByTestId("onboarding-profile-cnc_job_shop"));
-    expect(screen.getByTestId("onboarding-profile-cnc_job_shop")).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Open the checkbook" }));
+    fireEvent.change(screen.getByLabelText("Company name"), { target: { value: "Prairie Farm" } });
+    fireEvent.change(screen.getByLabelText("Business type"), { target: { value: "ag_farm" } });
+    expect(screen.getByLabelText("Open in")).toHaveValue("books");
     fireEvent.click(screen.getByRole("button", { name: "Create company" }));
 
     await waitFor(() => {
@@ -115,9 +115,9 @@ describe("first run", () => {
     const companyIndex = requests.findIndex(r => r.path === "/api/tenants" && r.method === "POST");
     expect(requests.slice(companyIndex + 1).some(r => r.path === "/api/auth/me")).toBe(true);
     expect(requests[companyIndex].body).toMatchObject({
-      slug: "prairie-fab",
-      legal_name: "Prairie Fab",
-      business_profile: "cnc_job_shop",
+      slug: "prairie-farm",
+      legal_name: "Prairie Farm",
+      business_profile: "ag_farm",
     });
   });
 
@@ -127,21 +127,24 @@ describe("first run", () => {
     renderWelcome("onboarding");
 
     fireEvent.click(screen.getByTestId("onboarding-choice-sample"));
+    fireEvent.click(screen.getByText("Browse sample companies"));
     expect(screen.getAllByRole("button", { name: /Cedar Ridge Orchard|Sunpulse|Redstone|Sparkline|Midwest/ })).toHaveLength(5);
     fireEvent.click(screen.getByTestId("onboarding-back"));
     expect(screen.getByTestId("onboarding-choice-own")).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("onboarding-choice-sample"));
+    fireEvent.click(screen.getByText("Browse sample companies"));
     fireEvent.click(screen.getByTestId("seed-sample-ag_farm"));
     await waitFor(() => {
       expect(requests.find((r) => r.path === "/api/tenants/seed-sample")?.body).toMatchObject({ sample: "ag_farm" });
     });
   });
 
-  it("opens the checkbook from the Books introduction in one click", async () => {
+  it("opens the checkbook directly from the sample tasks", async () => {
     const requests: CapturedRequest[] = [];
     serve({ auth_mode: "local_single_owner" }, requests);
     renderWelcome("onboarding");
+    fireEvent.click(screen.getByTestId("onboarding-choice-sample"));
     expect(screen.getAllByTestId(/^open-studio-/)).toHaveLength(5);
     fireEvent.click(screen.getByTestId("open-studio-books"));
     await waitFor(() => expect(window.location.hash).toBe("#books/banking"));
