@@ -471,6 +471,12 @@ impl<T: ApiSchema> ApiSchema for Vec<T> {
     }
 }
 
+impl<T: ApiSchema, const N: usize> ApiSchema for [T; N] {
+    fn schema(reg: &mut SchemaRegistry) -> JsonValue {
+        json!({ "type": "array", "items": T::schema(reg), "minItems": N, "maxItems": N })
+    }
+}
+
 impl<T: ApiSchema> ApiSchema for Option<T> {
     fn schema(reg: &mut SchemaRegistry) -> JsonValue {
         json!({ "anyOf": [T::schema(reg), { "type": "null" }] })

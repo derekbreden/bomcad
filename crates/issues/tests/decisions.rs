@@ -58,6 +58,7 @@ fn take(
         &ticket.issue.key,
         TransitionIssueRequest {
             budget_available_cents: (action == "Verify budget").then_some(500_000),
+            fit_verification: None,
             expected_version: ticket.issue.version,
             action: action.into(),
             resolution: None,
@@ -693,7 +694,11 @@ fn a_changed_offer_requires_a_new_budget_check_and_keeps_every_signature() {
             },
         )
         .unwrap();
-        assert_eq!(found.items.first().map(|i| &i.key), Some(&approved.issue.key), "{text}");
+        assert_eq!(
+            found.items.first().map(|i| &i.key),
+            Some(&approved.issue.key),
+            "{text}"
+        );
     }
     let log = &approved.issue.custom_fields["purchase_log"];
     assert_eq!(log[0]["by"], "Lena");
@@ -745,5 +750,137 @@ fn a_purchase_cannot_import_approval_or_shed_the_workflow() {
             }))
         )
         .is_err()
+    );
+}
+
+fn measured_pair(id: &str, mm: f64) -> Value {
+    json!({
+        "file":format!("bracket-{id}.step"), "digest":id.repeat(64), "unit":"mm",
+        "part":{"index":1,"name":"Carriage","bounds":[[0.,0.,0.],[2.,2.,2.]]},
+        "neighbor":{"index":2,"name":"Block","bounds":[[0.,0.,2.+mm],[2.,2.,4.+mm]]},
+        "clearance_mm": mm, "intersection_volume_mm3": 0., "surface_distance_mm": mm
+    })
+}
+
+#[test]
+fn a_fit_review_binds_the_actual_failed_pair_to_a_fresh_verified_revision() {
+    let db = TenantDb::open_in_memory().unwrap();
+    let pat = actor("Pat", Role::Engineer);
+    let mia = actor("Mia", Role::Engineer);
+    project(&db, &pat, "ENG", "engineering_quality");
+    let a = measured_pair("a", 2.);
+    let b = measured_pair("b", 0.5);
+    let c = measured_pair("c", 1.5);
+    let review = json!({"earlier":a,"later":b,"minimum_mm":1.0});
+    let submit = |fields: Value| {
+        Tickets::create_issue(
+            &db,
+            &pat,
+            request(json!({
+                "project_key":"ENG", "title":"Lift carriage", "issue_type":"change_request",
+                "description":"Keep the full travel clear.", "custom_fields": fields
+            })),
+        )
+    };
+    for (path, wrong) in [
+        ("/minimum_mm", json!(0)),
+        ("/later", c.clone()),
+        ("/earlier/digest", b["digest"].clone()),
+        ("/later/intersection_volume_mm3", Value::Null),
+        ("/later/part/index", json!(2)),
+        ("/later/part/bounds/0/1", json!(20)),
+    ] {
+        let mut invalid = review.clone();
+        *invalid.pointer_mut(path).unwrap() = wrong;
+        assert!(submit(json!({"fit_review":invalid})).is_err(), "{path}");
+    }
+    assert!(submit(json!({"fit_review":review,"change_study":change_study()})).is_err());
+    assert!(submit(json!({"fit_review":review,"review_log":[]})).is_err());
+    let original = submit(json!({"fit_review":review})).unwrap();
+    let verify = |who: &Actor, ticket: &IssueDetail, pair: &Value| {
+        Tickets::transition_issue(
+            &db,
+            who,
+            &ticket.issue.key,
+            request(json!({
+                "expected_version":ticket.issue.version, "action":"Record verification",
+                "comment":"Measured the corrected pair", "fit_verification":pair
+            })),
+        )
+    };
+    for action in [
+        "Record verification",
+        "Return for revision",
+        "Approve revision",
+    ] {
+        assert!(take(&db, &pat, &original, action, "No measurement").is_err());
+    }
+    let mut proof = json!({"baseline":b, "candidate":c});
+    for (path, wrong) in [
+        ("/baseline/unit", json!("in")),
+        ("/baseline/part/index", json!(9)),
+        ("/baseline/part/bounds/1/2", json!(9)),
+        ("/baseline/digest", a["digest"].clone()),
+        ("/baseline/clearance_mm", json!(0.6)),
+        ("/candidate", measured_pair("c", 0.999)),
+        ("/candidate/neighbor/name", json!("Cover")),
+        ("/candidate/digest", b["digest"].clone()),
+        ("/candidate/digest", a["digest"].clone()),
+        ("/candidate/intersection_volume_mm3", json!(0.001)),
+        ("/candidate/intersection_volume_mm3", Value::Null),
+        ("/candidate/clearance_mm", Value::Null),
+        ("/candidate/surface_distance_mm", json!(0.1)),
+    ] {
+        let mut changed = proof.clone();
+        *changed.pointer_mut(path).unwrap() = wrong;
+        assert!(verify(&mia, &original, &changed).is_err(), "{path}");
+    }
+    assert!(verify(&actor("Mia", Role::Agent), &original, &proof).is_err());
+    proof["baseline"]["file"] = json!("download (1).step");
+    proof["baseline"]["part"]["bounds"][0][0] = json!(1e-9);
+    let verified = verify(&mia, &original, &proof).unwrap();
+    assert!(verify(&mia, &original, &proof).is_err());
+    let signed = &verified.issue.custom_fields["review_log"][0];
+    assert_eq!(signed["actorId"], "Mia");
+    assert_eq!(signed["note"], "Measured the corrected pair");
+    assert_eq!(
+        signed["fit_verification"]["candidate"]["digest"],
+        c["digest"]
+    );
+    assert_eq!(signed["fit_verification"]["candidate"]["clearance_mm"], 1.5);
+    assert!(take(&db, &pat, &verified, "Approve one order", "Rush").is_err());
+    assert!(take(&db, &mia, &verified, "Approve revision", "Release").is_err());
+    assert!(
+        Tickets::update_issue(
+            &db,
+            &pat,
+            &verified.issue.key,
+            request(json!({
+                "expected_version":verified.issue.version, "custom_fields":{"fit_review":review}
+            }))
+        )
+        .is_err()
+    );
+    let approved = take(&db, &pat, &verified, "Approve revision", "Release C").unwrap();
+    let reopened = take(&db, &pat, &approved, "Reopen", "Check again").unwrap();
+    assert_eq!(reopened.issue.custom_fields["review_log"][0], *signed);
+    assert!(take(&db, &pat, &reopened, "Approve revision", "Reuse signed C").is_err());
+    assert!(
+        take(
+            &db,
+            &mia,
+            &reopened,
+            "Record verification",
+            "No new reading"
+        )
+        .is_err()
+    );
+    let checked = verify(&mia, &reopened, &proof).unwrap();
+    assert_eq!(
+        checked.issue.custom_fields["review_log"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
     );
 }

@@ -3,6 +3,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
+use crate::fit::{FitReview, verified};
 use crate::model::{
     CreateIssueRequest, Issue, IssueProject, IssueType, LinkTarget, LinkedEntityKind, Resolution,
     TransitionIssueRequest, UpdateIssueRequest, Workflow, WorkflowPreset,
@@ -12,6 +13,7 @@ use crate::store::{format_utc, load_issue};
 
 const STUDY: &str = "change_study";
 const LOG: &str = "review_log";
+const FIT: &str = "fit_review";
 
 fn invalid(message: &str) -> ErpError {
     ErpError::Validation(message.to_string())
@@ -21,13 +23,14 @@ pub(crate) fn check_workflow(conn: &Connection, key: &str, workflow: &Workflow) 
     if !workflow.follows(WorkflowPreset::EngineeringQuality)
         && conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM issues_items WHERE project_key = ?1
-                AND json_type(custom_fields_json, '$.change_study') IS NOT NULL)",
+                AND (json_type(custom_fields_json, '$.change_study') IS NOT NULL
+                     OR json_type(custom_fields_json, '$.fit_review') IS NOT NULL))",
             [key],
             |row| row.get::<_, bool>(0),
         )?
     {
         return Err(invalid(
-            "Keep the engineering review actions on a project with change studies.",
+            "Keep the engineering review actions on this project.",
         ));
     }
     Ok(())
@@ -167,17 +170,30 @@ pub(crate) fn check_submission(
     project: &IssueProject,
     request: &mut CreateIssueRequest,
 ) -> ErpResult<()> {
-    if request.custom_fields.contains_key(LOG) {
+    if request.custom_fields.contains_key(LOG)
+        || request.custom_fields.contains_key("fit_verification")
+    {
         return Err(invalid("Only a review action can record a decision."));
     }
-    let Some(study) = request.custom_fields.get_mut(STUDY) else {
+    if !request.custom_fields.contains_key(STUDY) && !request.custom_fields.contains_key(FIT) {
         return Ok(());
-    };
-    if request.issue_type != IssueType::ChangeRequest || !project.workflow.follows(WorkflowPreset::EngineeringQuality) {
+    }
+    if request.issue_type != IssueType::ChangeRequest
+        || !project.workflow.follows(WorkflowPreset::EngineeringQuality)
+    {
         return Err(invalid(
             "Submit a change request to an engineering changes project.",
         ));
     }
+    if let Some(fit) = request.custom_fields.get(FIT) {
+        if request.custom_fields.contains_key(STUDY) || request.description.trim().is_empty() {
+            return Err(invalid(
+                "File a separate ticket describing the fit that failed.",
+            ));
+        }
+        return FitReview::read(fit).map(|_| ());
+    }
+    let study = request.custom_fields.get_mut(STUDY).expect("change study");
     if ![
         "tenant",
         "bomId",
@@ -222,10 +238,13 @@ pub(crate) fn check_submission(
 }
 
 pub(crate) fn check_edit(issue: &Issue, request: &UpdateIssueRequest) -> ErpResult<()> {
-    let protected = issue.custom_fields.contains_key(STUDY);
+    let protected =
+        issue.custom_fields.contains_key(STUDY) || issue.custom_fields.contains_key(FIT);
     if request.custom_fields.as_ref().is_some_and(|fields| {
-        fields.get(STUDY) != issue.custom_fields.get(STUDY)
-            || fields.get(LOG) != issue.custom_fields.get(LOG)
+        fields.contains_key("fit_verification")
+            || [STUDY, FIT, LOG]
+                .iter()
+                .any(|&key| fields.get(key) != issue.custom_fields.get(key))
     }) || protected
         && (request.title.as_ref().is_some_and(|s| *s != issue.title)
             || request
@@ -237,7 +256,7 @@ pub(crate) fn check_edit(issue: &Issue, request: &UpdateIssueRequest) -> ErpResu
                 .is_some_and(|kind| kind != issue.issue_type))
     {
         return Err(invalid(
-            "The submitted change and its decisions are read-only. Return it for revision to request a new proposal.",
+            "The submitted evidence and signed decisions are read-only.",
         ));
     }
     Ok(())
@@ -264,6 +283,13 @@ fn fits_clamp(study: &Value) -> bool {
 }
 
 pub(crate) fn action_applies(issue: &Issue, action: &str) -> bool {
+    if let Some(fit) = issue.custom_fields.get(FIT) {
+        return match action {
+            "Approve one order" | "Return for revision" => false,
+            "Approve revision" => verified(fit, issue.custom_fields.get(LOG)),
+            _ => true,
+        };
+    }
     let Some(study) = issue.custom_fields.get(STUDY) else {
         return true;
     };
@@ -280,18 +306,38 @@ pub(crate) fn record_review(
     request: &TransitionIssueRequest,
     now: DateTime<Utc>,
 ) -> ErpResult<()> {
-    let Some(study) = issue.custom_fields.get(STUDY) else {
+    let study = issue.custom_fields.get(STUDY);
+    let fit = issue.custom_fields.get(FIT);
+    let verifying = request.action == "Record verification";
+    if request.fit_verification.is_some() && (fit.is_none() || !verifying) {
+        return Err(invalid(
+            "Record measured revisions on a fit review during verification.",
+        ));
+    }
+    if study.is_none() && fit.is_none() {
         return Ok(());
-    };
+    }
     let note = request.comment.as_deref().unwrap_or_default().trim();
     if request.action == "Approve one order"
         && !note.split_once('\n').is_some_and(|(order, reason)| {
-            !reason.trim().is_empty() && order_ids(study).any(|id| id == order)
+            !reason.trim().is_empty() && study.is_some_and(|s| order_ids(s).any(|id| id == order))
         })
     {
         return Err(invalid(
             "Choose one affected order and explain the exception.",
         ));
+    }
+    let mut entry = json!({
+        "action": request.action, "by": actor.display_name, "actorId": actor.id,
+        "at": format_utc(now), "note": note,
+    });
+    if let Some(fit) = fit.filter(|_| verifying) {
+        let evidence = request
+            .fit_verification
+            .as_ref()
+            .ok_or_else(|| invalid("Measure the corrected revision in CAD before verification."))?;
+        FitReview::read(fit)?.verify(evidence)?;
+        entry["fit_verification"] = json!(evidence);
     }
     let log = issue
         .custom_fields
@@ -299,10 +345,7 @@ pub(crate) fn record_review(
         .or_insert_with(|| json!([]));
     log.as_array_mut()
         .ok_or_else(|| invalid("The decision history cannot be read."))?
-        .push(json!({
-            "action": request.action, "by": actor.display_name, "actorId": actor.id,
-            "at": format_utc(now), "note": note,
-        }));
+        .push(entry);
     Ok(())
 }
 

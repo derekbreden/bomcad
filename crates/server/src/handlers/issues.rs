@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use bomcad_erp_core::CompanyCode;
 use bomcad_issues::{
     AddAttachmentRequest, AddCommentRequest, AddLinkRequest, BoardColumn, BoardKind, BoardView,
-    CompleteSprintRequest, CreateIssueRequest, CreateProjectRequest, CreateSprintRequest, Issue,
+    CompleteSprintRequest, CreateIssueRequest, CreateProjectRequest, CreateSprintRequest, FitBody,
+    FitSnapshot, FitVerification, Issue,
     IssueActivity, IssueAttachmentMeta, IssueComment, IssueDetail, IssueEngine, IssueFilter,
     IssueLink, IssuePage, IssueProject, IssueRelation, IssueType, LinkTarget, LinkedEntityKind,
     Priority, ProjectMetrics, Resolution, Sprint, SprintCompletionReport, SprintState,
@@ -572,12 +573,35 @@ impl_object_schema!(UpdateIssueRequest, "UpdateIssueRequest", {
     "custom_fields": BTreeMap<String, JsonValue> => opt,
 });
 
+impl_object_schema!(FitBody, "FitBody", {
+    "index": u32,
+    "name": String,
+    "bounds": [[f64; 3]; 2],
+});
+
+impl_object_schema!(FitSnapshot, "FitSnapshot", {
+    "file": String,
+    "digest": String,
+    "unit": String,
+    "part": FitBody,
+    "neighbor": FitBody,
+    "clearance_mm": Option<f64>,
+    "intersection_volume_mm3": Option<f64>,
+    "surface_distance_mm": f64,
+});
+
+impl_object_schema!(FitVerification, "FitVerification", {
+    "baseline": FitSnapshot,
+    "candidate": FitSnapshot,
+});
+
 impl_object_schema!(TransitionIssueRequest, "TransitionIssueRequest", {
     "expected_version": u64,
     "action": String,
     "resolution": Option<Resolution> => opt,
     "comment": Option<String> => opt,
     "budget_available_cents": Option<i64> => opt,
+    "fit_verification": Option<FitVerification> => opt,
 });
 
 impl_object_schema!(AddCommentRequest, "AddCommentRequest", {

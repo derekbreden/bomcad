@@ -81,6 +81,7 @@ pub(super) fn seed(
                 &detail.issue.key,
                 TransitionIssueRequest {
                     budget_available_cents: None,
+                    fit_verification: None,
                     expected_version: detail.issue.version,
                     action: action.to_owned(),
                     resolution: (action == "Resolve").then_some(Resolution::Fixed),

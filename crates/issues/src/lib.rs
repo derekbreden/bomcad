@@ -7,6 +7,7 @@
 
 mod board;
 pub mod engine;
+mod fit;
 mod items;
 pub mod model;
 mod projects;
@@ -19,6 +20,7 @@ mod store;
 pub mod workflow;
 
 pub use engine::IssueEngine;
+pub use fit::{FitBody, FitSnapshot, FitVerification};
 pub use relations::LinkedIssue;
 pub use review::require_study_approval;
 pub use model::{

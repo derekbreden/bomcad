@@ -822,6 +822,8 @@ pub struct TransitionIssueRequest {
     pub comment: Option<String>,
     #[serde(default)]
     pub budget_available_cents: Option<i64>,
+    #[serde(default)]
+    pub fit_verification: Option<crate::FitVerification>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

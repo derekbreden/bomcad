@@ -60,6 +60,7 @@ pub(super) fn seed(db: &TenantDb, company: &CompanyCode, actor: &Actor) -> Sampl
                     &detail.issue.key,
                     TransitionIssueRequest {
                         budget_available_cents: step.budget_available_cents,
+                        fit_verification: None,
                         expected_version: detail.issue.version,
                         action: step.action,
                         resolution: None,
