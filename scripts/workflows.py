@@ -59,11 +59,12 @@ STUDIOS = {
     ),
     "cad": Studio(
         "CAD",
-        "Open a STEP file on this device, pick out a part and check its dimensions. Explore a sample assembly and its parts list.",
-        "3D CAD viewer for parts, drawings and assemblies",
+        "Open a STEP file, measure a part or compare two revisions. See what moved and whether the parts still fit. Your files stay on this device.",
+        "3D CAD viewer for comparing revisions, measuring parts and checking fit",
         (
             ("eng-3d-studio", "Model", "Turn the Ranch Water Monitor over to see the clamp below the sealed core. Its outer mounting holes are 80 mm apart."),
             ("cad-step", "Your STEP file", "Choose Open model in the browser. The file stays on your device. Try the practice bracket if you don’t have a file handy."),
+            ("cad-compare", "Compare revisions", "Choose Compare motor bracket. The carriage moved 14 mm along X and 1.5 mm down. Isolate it with the base plate to see why the new position won’t fit."),
             ("cad-housing", "Part", "Pick the housing in the parts list. Switch to millimeters and check the 110 × 76 mm footprint."),
             ("clearance", "Clearance", "Preview a second core. The two housings sit 4 mm apart at the clamp centers. Try 74 mm between centers to see where they overlap. Save the layout or send the measurement for review."),
             ("cad-bom", "Parts list", "Open the BOM beside the design. The sealed core and clamp each appear once in the finished unit."),
@@ -169,6 +170,17 @@ WORKFLOWS = {
             ("cad-step", "Check the whole assembly", "Choose Open model and select a .step or .stp file. The practice bracket has ten solids. Together they measure 120.0 × 80.0 × 59.8 mm."),
             ("cad-step-cover", "Pick the orange cover", "Select the cover to measure it on its own. It’s 50 × 70 mm and 3 mm thick. Switch to inches to check it against a supplier’s drawing. Choose Show all to return to the assembly."),
         ),
+    ),
+    "compare-revisions": Workflow(
+        "cad", "Compare CAD revisions", "Will the new position still fit?",
+        "Compare STEP, STL or GLB files in their original coordinates. Try the motor bracket below or choose two files of your own. Your files stay on this device.",
+        "3d cad compare comparison changes design review diff STEP STP STL GLB solidworks interference collision overlap clearance fit geometry measurements",
+        (
+            ("cad-compare", "What moved?", "Choose Compare motor bracket. The ten solids pair by name. The carriage moved 14 mm along X and 1.5 mm down, from orange to blue. With your own files, check the matches and pair any renamed solids you recognize."),
+            ("cad-overlap", "Where did the gap go?", "Select the carriage and choose Isolate pair. In revision A the carriage cleared the base plate by 1 mm. Dropping it 1.5 mm puts it 0.5 mm into the plate. The two parts now overlap by 150 mm³."),
+            ("cad-thickness", "What changed shape?", "Select the cover. Its footprint stayed at 50 × 70 mm, but it grew from 3 to 3.75 mm thick. That adds 2,625 mm³ of material. Check the drawing for tight tolerances and choose Save report to keep these measurements."),
+        ),
+        start="compare",
     ),
     "checkbook": Workflow(
         "books", "Checkbook register", "An ordinary day in the checkbook",

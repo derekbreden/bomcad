@@ -152,6 +152,25 @@ try {
     await shoot(`${name}-mobile`, PHONE, route, tenant, options);
   }
 
+  async function sequence(names, route, tenant, studio, run) {
+    for (const viewport of [DESKTOP, PHONE]) {
+      for (const theme of ["light", "dark"]) {
+        const device = viewport === PHONE ? "-mobile" : "";
+        const suffix = `${device}-${theme}`;
+        const needs = name => wanted(name) || wanted(name + device) || wanted(name + suffix);
+        if (!names.some(needs)) continue;
+        const { context, page } = await open(viewport, theme, route, tenant, studio);
+        const record = async name => {
+          if (!needs(name)) return;
+          await page.waitForTimeout(300);
+          await capture(page, viewport, name + suffix);
+        };
+        await run(page, record, viewport);
+        await context.close();
+      }
+    }
+  }
+
   await pair("jobs", "work/jobs", sparkline);
   await pair("work-calendar", "work/jobs", sparkline, {
     before: (page) => page.getByRole("button", { name: "Calendar", exact: true }).click(),
@@ -386,6 +405,27 @@ try {
     settle: 600,
   });
 
+  await sequence(["cad-compare", "cad-overlap", "cad-thickness"],
+    "engineering/parts?tab=compare", null, "cad", async (page, record, viewport) => {
+      const dialog = page.getByRole("dialog", { name: "Compare revisions" });
+      await dialog.getByTestId("compare-motor-bracket").click();
+      await dialog.getByText("150 mm³ overlap", { exact: true }).waitFor({ timeout: 30000 });
+      await page.waitForFunction(() => document.querySelector(".revision-stage bomcad-viewer")?.layers?.size > 0);
+      if (viewport === PHONE) await dialog.getByRole("button", { name: /carriage.*Moved/i }).scrollIntoViewIfNeeded();
+      await record("cad-compare");
+      await dialog.getByRole("button", { name: "Isolate pair" }).click();
+      const reveal = async selector => {
+        if (viewport === PHONE) await dialog.locator(selector).evaluate(e => e.scrollIntoView({ block: "end" }));
+      };
+      await reveal(".revision-fit");
+      await record("cad-overlap");
+      await dialog.getByRole("button", { name: /cover.*Surface change/i }).click();
+      await dialog.getByText("2,625 mm³ added", { exact: true }).waitFor();
+      await dialog.locator(".revision-fit dl").waitFor();
+      await reveal(".revision-detail");
+      await record("cad-thickness");
+    });
+
   await pair("books-checkbook", "books/banking", cedarRidge);
   const farmStatement = {
     before: (page) => page.getByTestId("schedule-f-hide-empty-btn").click(),
@@ -401,17 +441,8 @@ try {
   });
 
   await pair("ops-planning", "operations/planning", midwest);
-  for (const viewport of [DESKTOP, PHONE]) {
-    for (const theme of ["light", "dark"]) {
-      const suffix = `${viewport === PHONE ? "-mobile" : ""}-${theme}`;
-      const needs = name => wanted(name) || wanted(name + suffix);
-      if (!["shop-shelf", "shop-counter", "shop-paid", "shop-books"].some(needs)) continue;
-      const {context, page} = await open(viewport, theme, "operations/inventory", slugs.smb_general);
-      const record = async name => {
-        if (!needs(name)) return;
-        await page.waitForTimeout(300);
-        await capture(page, viewport, name + suffix);
-      };
+  await sequence(["shop-shelf", "shop-counter", "shop-paid", "shop-books"],
+    "operations/inventory", slugs.smb_general, null, async (page, record) => {
       const light = page.getByTestId("shelf-row-FF-R");
       await page.getByLabel("Find a part or location").fill("firefly");
       await light.getByText("Sell", {exact: true}).waitFor();
@@ -427,9 +458,7 @@ try {
       await paid.getByText("Open in Books").click();
       await page.getByTestId("properties-inspector").getByText("Cash received").waitFor();
       await record("shop-books");
-      await context.close();
-    }
-  }
+    });
   await pair("ops-inventory", "operations/inventory", midwest);
   const northstar = async (page) => {
     const row = page.getByTestId("so-row-SO-MH-8001");

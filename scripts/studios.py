@@ -31,6 +31,7 @@ def first_jobs():
     jobs = [
         ("tickets", "work-calendar", "job-scheduling", "Rain on Tuesday morning?", "Move a visit to Thursday. Check the crew’s new schedule and leave next week’s visits in place."),
         ("quotes", "quote-review", "quoting-software", "What will the customer see?", "Price 30 valves for Northstar. Compare your margin with the copy you’ll hand the customer."),
+        ("compare", "cad-compare", "compare-revisions", "Will the carriage still fit?", "Overlay two revisions of a motor bracket. Find the part that moved and see what happened to its 1 mm gap."),
         ("reports", "books-reports", "farm-bookkeeping", "Where did that number come from?", "Follow a line of farm income back to the transactions in the orchard’s books."),
         ("software", "software-board", "software-issues", "Two reports. One bug?", "Follow a photo upload problem through Friday’s release. See who owns the fix and whose work is waiting."),
         ("bom", "assembly", "assembly-costing", "What does one monitor cost to build?", "Turn the Ranch Water Monitor in 3D. Open the parts list and change the build to 50 to see which parts run short."),
@@ -156,8 +157,12 @@ def try_it(key, *, bracket=False):
     link = "../" + trial(key)
     action = STARTS[key]["action"]
     button = f'<a class="button" href="{link}">{escape(action)} <span aria-hidden="true">→</span></a>'
-    if bracket:
-        return f'<div class="actions">{button}{bracket_link()}</div><p class="free">No sign-up or installation</p>'
+    if bracket or key == "compare":
+        files = bracket_link() if bracket else (
+            '<a class="text-link" href="../try/step/bracket.step" download="bracket.step">Download A (.step)</a>'
+            '<a class="text-link" href="../try/step/bracket-b.step" download="bracket-b.step">Download B (.step)</a>'
+        )
+        return f'<div class="actions">{button}{files}</div><p class="free">No sign-up or installation</p>'
     return button + '<p class="free">Temporary sample · No sign-up</p>'
 
 
@@ -201,6 +206,9 @@ CROPS = {
     "cad-bom": (565, 163, 1035, 510),
     "cad-housing": (567, 162, 1033, 795),
     "cad-step": (250, 120, 1100, 760),
+    "cad-compare": (100, 66, 1400, 868),
+    "cad-overlap": (100, 297, 1400, 581),
+    "cad-thickness": (100, 297, 1400, 581),
     "cad-step-cover": (250, 120, 1100, 760),
     "example-redstone": (286, 58, 1300, 610),
     "ops-shop": (286, 58, 1300, 534),
@@ -211,7 +219,10 @@ CROPS = {
 
 def screenshot(file, alt, *, full=False, eager=False, prefix="../"):
     left, top, width, height = (0, 0, 1600, 1000) if full else CROPS.get(file, (285, 58, 1300, 855))
-    trim = {"software-board": 202, "books-checkbook": 54, "jobs": 54, "cad-step": 105, "cad-step-cover": 86}.get(file, 0)
+    trim = {
+        "software-board": 202, "books-checkbook": 54, "jobs": 54, "cad-step": 105, "cad-step-cover": 86,
+        "cad-compare": 116, "cad-overlap": 156, "cad-thickness": 172,
+    }.get(file, 0)
     path = f"{prefix}images/app/{file}"
     loading = 'fetchpriority="high"' if eager else 'loading="lazy"'
     return f"""<a class="screen" href="{path}-light.webp" aria-label="Enlarge {escape(alt)}"
@@ -232,7 +243,7 @@ SCENE_START = {
     "work-issues": "field", "software-board": "software", "capital": "capex", "support": "support",
     "books-reports": "reports", "example-sparkline": "billing", "jobs": "tickets", "jobs-ready": "tickets",
     "quotes": "quotes", "quote-draft": "quotes", "quote-review": "quotes", "sales-configurator": "quotes",
-    "cad-bom": "bom", "change": "change", "clearance": "change",
+    "cad-compare": "compare", "cad-bom": "bom", "change": "change", "clearance": "change",
 }
 
 
