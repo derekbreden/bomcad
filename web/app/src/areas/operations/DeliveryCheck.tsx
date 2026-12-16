@@ -3,11 +3,12 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowUpRight, CalendarClock, ChevronDown, ChevronRight } from "lucide-react";
 import { bomcadApi } from "../../api/client";
 import { countOf, formatShortDate, todayIsoDate } from "../../lib/format";
-import type { BomRecord, ItemRecord, PurchaseOrderRecord, WorkOrderRecord } from "../../types/domain";
+import type { BomRecord, ItemRecord, PlantRecord, PurchaseOrderRecord, WorkOrderRecord } from "../../types/domain";
 import type { QuoteStudy } from "../engineering/quoteStudy";
 import { buildMaterials } from "./buildMaterials";
 import { deliveryPlan, incomingMaterials, type Transfer } from "./deliveryPlan";
 import type { MultiPlantPartDto } from "./InventoryRemnantsView";
+import { plantCalendar } from "./plantCalendar";
 import { stockQty } from "./planningStock";
 import "./deliveryCheck.css";
 
@@ -32,7 +33,7 @@ function short(date: string) {
   return formatShortDate(date, date.slice(0, 4) !== todayIsoDate().slice(0, 4));
 }
 
-function useCatalog<T>(tenant: string, kind: "items" | "boms" | "purchase-orders" | "work-orders", live: boolean) {
+function useCatalog<T>(tenant: string, kind: "plants" | "items" | "boms" | "purchase-orders" | "work-orders", live: boolean) {
   return useQuery({
     queryKey: ["master", tenant, kind], enabled: live, retry: false, staleTime: live ? 0 : Infinity,
     queryFn: () => bomcadApi.listMaster<T>(tenant, kind, { include_archived: false }),
@@ -91,7 +92,7 @@ function Part({ line, plant, onCheck, useReserve, cutoff }: {
     {line.uncovered > 0 && <div className="delivery-buy">
       {buy ? <>Source {stockQty(buy.quantity)}{unit}
         {buy.quantity > line.uncovered && " in supplier lots"}
-        {buy.arrival && buy.lead ? " · " + countOf(buy.lead, "day") +
+        {buy.arrival && buy.lead ? " · " + countOf(buy.lead, "workday") +
           (buy.delay ? " + " + countOf(buy.delay, "day") + " receiving" : "") + " · usable around " + short(buy.arrival)
           : " · confirm supplier lead time"}
       </> : "Confirm a supply date with the shop."}
@@ -101,6 +102,8 @@ function Part({ line, plant, onCheck, useReserve, cutoff }: {
 
 export function DeliveryCheck({ study, tenant, company, live, requested, plant = study.plant || "", onCheck }: Props) {
   const today = todayIsoDate();
+  const plants = useCatalog<PlantRecord>(tenant, "plants", live);
+  const calendar = plantCalendar(plants.data?.find(p => p.company === company && p.plant_id === plant));
   const items = useCatalog<ItemRecord>(tenant, "items", live);
   const boms = useCatalog<BomRecord>(tenant, "boms", live);
   const purchase = useCatalog<PurchaseOrderRecord>(tenant, "purchase-orders", live);
@@ -117,7 +120,7 @@ export function DeliveryCheck({ study, tenant, company, live, requested, plant =
   const quantity = /^\d+$/.test(batch.trim()) ? Number(batch) : 0;
   const shipDate = date ?? requested ?? "";
   const trying = date !== undefined || quantity !== study.quantity || !!days || useReserve;
-  const queries = [items, boms, purchase, work, stock];
+  const queries = [plants, items, boms, purchase, work, stock];
   const waiting = queries.some(q => q.isFetching);
   const refresh = () => { for (const query of queries) void query.refetch(); };
   let error = "";
@@ -134,8 +137,8 @@ export function DeliveryCheck({ study, tenant, company, live, requested, plant =
       canResize = material.canResize;
       const arrivals = incomingMaterials(material, company, plant, today,
         purchase.isError ? [] : purchase.data ?? [], work.isError ? [] : work.data ?? [],
-        (stock.data.active_transfers ?? []) as Transfer[]);
-      plan = deliveryPlan(material, arrivals, { today, quantity, shipDate, plant, shopDays: days ? (/^\d+$/.test(days.trim()) ? Number(days) : NaN) : undefined, useReserve });
+        (stock.data.active_transfers ?? []) as Transfer[], calendar);
+      plan = deliveryPlan(material, arrivals, { calendar, today, quantity, shipDate, plant, shopDays: days ? (/^\d+$/.test(days.trim()) ? Number(days) : NaN) : undefined, useReserve });
     } catch (e) {
       error = (e as Error).message;
     }
@@ -176,7 +179,7 @@ export function DeliveryCheck({ study, tenant, company, live, requested, plant =
       </div>
       {!canResize && <small>Check the engineering study before resizing this batch.</small>}
       <div className="delivery-row">
-        <span>Private estimate · {plant} · Quote unchanged</span>
+        <span>Quote unchanged · {plant} · {calendar.label}</span>
         {trying && <button type="button" className="btn-link" onClick={() => {
           setDate(undefined); setBatch(String(study.quantity)); setDays(""); setUseReserve(false);
         }}>Reset to quote</button>}
@@ -190,7 +193,7 @@ export function DeliveryCheck({ study, tenant, company, live, requested, plant =
           {plan.purchased && <>With new purchases today, {plan.shopDays == null ? "materials" : "shipment"} around {short(plan.purchased)}. </>}
           {plan.shopDays == null
             ? "Allow time for subassemblies and final assembly. Shop time is unknown."
-            : countOf(plan.shopDays, "calendar day") + " for the shop. Confirm capacity before promising."}
+            : countOf(plan.shopDays, "workday") + " for the shop. Confirm capacity before promising."}
         </div>
         <div className="delivery-options">
           {plan.possible !== undefined && plan.possible > 0 && plan.possible < quantity &&

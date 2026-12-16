@@ -7,6 +7,7 @@ import { sampleCompanies } from "../../lib/studios";
 import type { BomRecord, ItemRecord, PurchaseOrderRecord, WorkOrderRecord } from "../../types/domain";
 import type { QuoteStudy } from "../engineering/quoteStudy";
 import { dayAfter } from "../issues/visitDates";
+import { plantCalendar } from "./plantCalendar";
 import { DeliveryCheck } from "./DeliveryCheck";
 import { buildMaterials } from "./buildMaterials";
 import { deliveryPlan, incomingMaterials, type Scenario } from "./deliveryPlan";
@@ -27,7 +28,8 @@ const study: QuoteStudy = {
     workOrders: [], salesOrders: [],
   },
 };
-const scenario: Scenario = { today, plant, quantity: 12, shipDate: friday, useReserve: false };
+const calendar = plantCalendar({calendar_code: "STD", country_iso2: "US"});
+const scenario: Scenario = { calendar, today, plant, quantity: 12, shipDate: friday, useReserve: false };
 const po: PurchaseOrderRecord = {
   id: "PO-220", company, plant_id: plant, status: "partially_received", order_date: today,
   vendor_id: "V-CIRCUIT", currency: "USD", expected_date: today, vendor_confirmed_date: friday,
@@ -60,12 +62,12 @@ it("uses existing cores first, preserves older demand and does not ship the twel
   expect(plan.possible).toBe(3);
   expect(plan.shopDays).toBeNull();
   expect(plan.ship).toBeUndefined();
-  expect(plan.purchased).toBe("2026-12-29");
+  expect(plan.purchased).toBe("2027-01-06");
   expect(plan.shortages[0].buy).toMatchObject({quantity: 50, lead: 14});
   const withReserve = deliveryPlan(materials(), [], {...scenario, useReserve: true, shopDays: 2});
   expect(withReserve.possible).toBe(11);
   expect(withReserve.shortages[0].shortage).toBe(2);
-  expect(withReserve.purchased).toBe("2026-12-31");
+  expect(withReserve.purchased).toBe("2027-01-08");
 });
 
 it("keeps supplier dates, receipt processing and assembly separate without counting a partially received order twice", () => {
@@ -77,13 +79,13 @@ it("keeps supplier dates, receipt processing and assembly separate without count
   items.find(i => i.id === root)!.plant_mrp = { [plant]: { in_house_production_days: 1 } };
   const input = materials();
   const receipts = incomingMaterials(input, company, plant, today, [po], [], []);
-  expect(receipts).toMatchObject([{id: "PO-220", quantity: 21, date: friday, available: "2026-12-19"}]);
+  expect(receipts).toMatchObject([{id: "PO-220", quantity: 21, date: friday, available: "2026-12-21"}]);
   const check = deliveryPlan(input, receipts, scenario);
-  expect(check).toMatchObject({possible: 1, cutoff: today, ready: "2026-12-19", shopDays: 3, ship: "2026-12-22"});
+  expect(check).toMatchObject({possible: 1, cutoff: today, ready: "2026-12-21", shopDays: 3, ship: "2026-12-24"});
   expect(check.purchased).toBeUndefined();
   expect(check.shortages[0].buy).toBeUndefined();
   expect(check.shortages[0].expedite).toMatchObject([{id: "PO-220", units: 21, by: "2026-12-14"}]);
-  const later = deliveryPlan(input, receipts, {...scenario, shipDate: "2026-12-22"});
+  const later = deliveryPlan(input, receipts, {...scenario, shipDate: "2026-12-24"});
   expect(later.shortages).toHaveLength(0);
   expect(later.possible).toBe(12);
   expect(later.lines.find(p => p.item.id === board)?.inbound).toBe(21);
@@ -145,7 +147,7 @@ it("tries a smaller batch and safety stock in the browser without a write or cha
   const proposal = structuredClone(study);
   render(<QueryClientProvider client={client}>
     <form onSubmit={submit}><DeliveryCheck study={proposal} tenant={tenant} company={company}
-      live={false} requested={dayAfter(todayIsoDate(), 3)}/></form>
+      live={false} requested={dayAfter(todayIsoDate(), 12)}/></form>
   </QueryClientProvider>);
   fireEvent.click(screen.getByRole("button", {name: /Try options/}));
   expect(screen.getByText(/Parts for 1 of 12/)).toBeInTheDocument();
@@ -160,4 +162,16 @@ it("tries a smaller batch and safety stock in the browser without a write or cha
   expect(submit).not.toHaveBeenCalled();
   expect(requests).not.toHaveBeenCalled();
   expect(proposal).toEqual(study);
+});
+
+it("uses the plant working week and closures for receiving, assembly and the last possible start", () => {
+  expect(calendar.shift(friday, 2)).toBe("2026-12-22");
+  expect(calendar.shift("2026-12-20", 2, -1)).toBe("2026-12-16");
+  expect(calendar.shift("2026-12-24", 1)).toBe("2026-12-28");
+  const saturday = plantCalendar({calendar_code: "US-6DAY", country_iso2: ""});
+  expect(saturday.shift(friday, 2)).toBe("2026-12-21");
+  expect(saturday.shift("2026-12-24", 1)).toBe("2026-12-26");
+  const continuous = plantCalendar({calendar_code: "24X7", country_iso2: "US"});
+  expect(continuous.shift("2026-12-24", 1)).toBe("2026-12-25");
+  expect(continuous.shift(friday, 2)).toBe("2026-12-20");
 });

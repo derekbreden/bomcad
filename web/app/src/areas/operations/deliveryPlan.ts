@@ -1,6 +1,6 @@
 import type { ItemRecord, PurchaseOrderRecord, WorkOrderRecord } from "../../types/domain";
 import { round3 } from "../engineering/buildPlan";
-import { dayAfter } from "../issues/visitDates";
+import { plantCalendar } from "./plantCalendar";
 import type { buildMaterials, BuildPart, PlantBalance } from "./buildMaterials";
 
 type Materials = ReturnType<typeof buildMaterials>;
@@ -31,7 +31,7 @@ function scheduled(balance?: PlantBalance) {
 /** Use the dated, remaining quantity only. Plant projected ATP already includes incoming orders. */
 export function incomingMaterials(
   materials: Materials, company: string, plant: string, today: string,
-  purchases: PurchaseOrderRecord[], work: WorkOrderRecord[], transfers: Transfer[],
+  purchases: PurchaseOrderRecord[], work: WorkOrderRecord[], transfers: Transfer[], calendar = plantCalendar(),
 ) {
   const arrivals: Arrival[] = [];
   const totals = new Map<string, number>();
@@ -50,7 +50,7 @@ export function incomingMaterials(
       return;
     }
     const delay = channel === "open_wo_qty" ? 0 : receiptDays(materials.items.get(part), plant);
-    arrivals.push({ id, part, quantity, date, available: dayAfter(date, delay), basis, channel });
+    arrivals.push({ id, part, quantity, date, available: calendar.shift(date, delay), basis, channel });
   }
   for (const po of purchases) {
     if (po.company !== company || po.plant_id !== plant || po.parent_wo_id || po.vendor_ack_status === "at_risk" ||
@@ -83,9 +83,10 @@ export interface Scenario {
   shipDate: string;
   shopDays?: number;
   useReserve: boolean;
+  calendar?: ReturnType<typeof plantCalendar>;
 }
 
-function purchase(part: BuildPart, needed: number, plant: string, today: string) {
+function purchase(part: BuildPart, needed: number, plant: string, today: string, calendar: ReturnType<typeof plantCalendar>) {
   if (!needed || !["purchased", "raw_bar_stock"].includes(part.item.kind)) return;
   const planning = part.item.plant_mrp?.[plant];
   if (planning?.source_plant || planning?.special_procurement === "sto_transfer40") return;
@@ -95,20 +96,20 @@ function purchase(part: BuildPart, needed: number, plant: string, today: string)
   const quantity = multiple > 0 ? round3(Math.ceil(lot / multiple) * multiple) : lot;
   const lead = planning?.planned_delivery_days ?? planning?.lead_time_days;
   const delay = receiptDays(part.item, plant);
-  const arrival = lead && lead > 0 ? dayAfter(today, lead + delay) : undefined;
+  const arrival = lead && lead > 0 ? calendar.shift(today, lead + delay) : undefined;
   return { quantity, lead, delay, arrival };
 }
 
 export function deliveryPlan(materials: Materials, arrivals: Arrival[], scenario: Scenario) {
-  const { today, plant, quantity, shipDate, useReserve } = scenario;
+  const { today, plant, quantity, shipDate, useReserve, calendar = plantCalendar() } = scenario;
   if (!Number.isSafeInteger(quantity) || quantity <= 0 || quantity > 100000) throw new Error("Try 1 to 100,000 whole units.");
   const stock = materials.plan(quantity, undefined, useReserve);
   const shopDays = scenario.shopDays ?? stock.shopDays;
   if (shopDays !== null && (!Number.isSafeInteger(shopDays) || shopDays < 0 || shopDays > 3650)) {
-    throw new Error("Use whole calendar days for the build.");
+    throw new Error("Use whole workdays for the build.");
   }
   const days = shopDays ?? 0;
-  const cutoff = shipDate ? dayAfter(shipDate, -days) : today;
+  const cutoff = shipDate ? calendar.shift(shipDate, days, -1) : today;
   const relevant = arrivals.filter(a => stock.parts.some(p => p.item.id === a.part));
   function incoming(day: string) {
     const quantities = new Map<string, number>();
@@ -134,10 +135,10 @@ export function deliveryPlan(materials: Materials, arrivals: Arrival[], scenario
       if (receipt.available <= cutoff || uncovered <= 0) continue;
       const units = Math.min(uncovered, receipt.quantity);
       const processing = receipt.channel === "open_wo_qty" ? 0 : receiptDays(part.item, plant);
-      expedite.push({ ...receipt, units, by: dayAfter(cutoff, -processing) });
+      expedite.push({ ...receipt, units, by: calendar.shift(cutoff, processing, -1) });
       uncovered = round3(uncovered - units);
     }
-    return { ...part, shortage, supply, undated, draw, expedite, uncovered, buy: purchase(part, uncovered, plant, today) };
+    return { ...part, shortage, supply, undated, draw, expedite, uncovered, buy: purchase(part, uncovered, plant, today, calendar) };
   });
   const shortages = lines.filter(line => line.shortage > 0);
   const covers = (parts: BuildPart[]) => !parts.some(part => needed(part) > 0);
@@ -165,12 +166,12 @@ export function deliveryPlan(materials: Materials, arrivals: Arrival[], scenario
   }
   const ready = dates[high] as string | undefined;
   const missing = shortages.filter(s => s.uncovered > 0);
-  const purchased = missing.length && missing.every(s => s.buy?.arrival) ? dayAfter([
+  const purchased = missing.length && missing.every(s => s.buy?.arrival) ? calendar.shift([
     ...lines.flatMap(p => p.supply.filter(a => p.inbound > 0 && a.available <= cutoff).map(a => a.available)),
     ...shortages.flatMap(s => s.expedite.map(a => a.available)),
     ...missing.map(s => s.buy!.arrival!),
   ].sort().at(-1)!, days) : undefined;
-  const ship = ready && shopDays !== null ? dayAfter(ready, days) : undefined;
+  const ship = ready && shopDays !== null ? calendar.shift(ready, days) : undefined;
   const reserveHelps = !useReserve && shortages.length > 0 &&
     ((withReserve ?? 0) > (possible ?? 0) || shortages.some(s => s.draw > 0));
   return { lines, shortages, possible, ready, ship, purchased, shopDays, cutoff, reserveHelps, withReserve };

@@ -75,6 +75,17 @@ pub struct BusinessCalendar {
     pub holidays: BTreeSet<NaiveDate>,
 }
 
+#[derive(Deserialize)]
+struct CalendarRules {
+    seven_day_codes: Vec<String>,
+    six_day_codes: Vec<String>,
+    holidays: std::collections::BTreeMap<String, Vec<(u32, u32)>>,
+}
+
+static CALENDARS: std::sync::LazyLock<CalendarRules> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("../calendars.json")).expect("plant calendar rules")
+});
+
 impl BusinessCalendar {
     pub fn standard_mon_fri(id: impl Into<String>) -> Self {
         Self {
@@ -103,33 +114,10 @@ impl BusinessCalendar {
     pub fn for_country(country_iso2: &str, year: i32) -> Self {
         let norm_country = country_iso2.trim().to_ascii_uppercase();
         let mut cal = Self::standard_mon_fri(format!("{norm_country}-{year}"));
-        let mut add_holiday = |m, day| {
-            if let Some(date) = NaiveDate::from_ymd_opt(year, m, day) {
-                cal.holidays.insert(date);
-            }
-        };
-        match norm_country.as_str() {
-            "US" => {
-                for (m, day) in [(1, 1), (7, 4), (11, 26), (12, 25)] {
-                    add_holiday(m, day);
-                }
-            }
-            "DE" => {
-                for (m, day) in [(1, 1), (5, 1), (10, 3), (12, 25), (12, 26)] {
-                    add_holiday(m, day);
-                }
-            }
-            "NO" => {
-                for (m, day) in [(1, 1), (5, 1), (5, 17), (12, 25), (12, 26)] {
-                    add_holiday(m, day);
-                }
-            }
-            "MX" => {
-                for (m, day) in [(1, 1), (5, 1), (9, 16), (12, 25)] {
-                    add_holiday(m, day);
-                }
-            }
-            _ => {}
+        if let Some(days) = CALENDARS.holidays.get(&norm_country) {
+            cal.holidays.extend(
+                days.iter().filter_map(|&(m, d)| NaiveDate::from_ymd_opt(year, m, d)),
+            );
         }
         cal
     }
@@ -141,25 +129,15 @@ impl BusinessCalendar {
         let code_upper = calendar_code.trim().to_ascii_uppercase();
         let country_upper = country_iso2.trim().to_ascii_uppercase();
 
-        let inferred_country = if !country_upper.is_empty() {
-            country_upper.as_str()
-        } else if code_upper == "US" || code_upper.starts_with("US-") || code_upper.starts_with("US_") {
-            "US"
-        } else if code_upper == "DE" || code_upper.starts_with("DE-") || code_upper.starts_with("DE_") {
-            "DE"
-        } else if code_upper == "NO" || code_upper.starts_with("NO-") || code_upper.starts_with("NO_") {
-            "NO"
-        } else if code_upper == "MX" || code_upper.starts_with("MX-") || code_upper.starts_with("MX_") {
-            "MX"
+        let prefix = code_upper.split(['-', '_']).next().unwrap_or_default();
+        let inferred_country = if country_upper.is_empty() && CALENDARS.holidays.contains_key(prefix) {
+            prefix
         } else {
-            ""
+            country_upper.as_str()
         };
-
-        let is_7day = code_upper.contains("7DAY")
-            || code_upper.contains("7D")
-            || code_upper.contains("24X7")
-            || code_upper.contains("CONTINUOUS");
-        let is_6day = !is_7day && (code_upper.contains("6DAY") || code_upper.contains("6D"));
+        let matches = |codes: &[String]| codes.iter().any(|code| code_upper.contains(code.as_str()));
+        let is_7day = matches(&CALENDARS.seven_day_codes);
+        let is_6day = !is_7day && matches(&CALENDARS.six_day_codes);
 
         let cal_id = if code_upper.is_empty() {
             format!(
