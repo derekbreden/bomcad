@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { createPortal } from "react-dom";
 import { ArrowRight, CalendarDays } from "lucide-react";
+import { serviceVisitId } from "./SalesQuoteModel";
 import { useOpenRecord } from "../../components/RecordLink";
 import { formatMoney, todayIsoDate } from "../../lib/format";
 import type { SalesOrderRecord } from "../../types/domain";
@@ -16,7 +17,7 @@ export function SalesService({ order, customer, location, kinds }: {
   const work = useWork();
   const open = useOpenRecord();
   const [booking, setBooking] = useState<VisitOrder>();
-  const lines = order.lines.filter(line => kinds.get(line.item_id) === "service");
+  const lines = order.lines.filter(line => kinds.get(line.item_id) === "service" || serviceVisitId(line));
   const bookable = ["confirmed", "partially_shipped", "in_production"].includes(order.status ?? "");
   return <section className="sales-service" aria-label="Service work">
     {work.jobs.isError && <p role="alert">Couldn’t check the schedule. <button className="btn-link" onClick={() => void work.jobs.refetch()}>Try again</button></p>}
@@ -33,20 +34,24 @@ export function SalesService({ order, customer, location, kinds }: {
         description: line.description, rate: line.unit_price, quantity, terms: order.payment_terms_days ?? 0, location,
       };
       const visit = booked?.visit;
+      const visitId = visit?.visit_id ?? serviceVisitId(line);
+      const sold = booked?.lines[0];
+      const approved = sold ? String(Number(sold.quantity)) : quantity;
+      const rate = sold?.unit_price ?? line.unit_price;
       const status = visit && booked ? [jobStatus(booked), visitWhen(visit), visit.crew_id || "Unassigned"].join(" · ")
-        : remaining <= 0 ? "Delivered" : work.jobs.isLoading ? "Checking schedule…" : work.jobs.isSuccess && bookable ? "No visit booked" : "";
+        : visitId ? "Job " + visitId : remaining <= 0 ? "Delivered" : work.jobs.isLoading ? "Checking schedule…" : work.jobs.isSuccess && bookable ? "No visit booked" : "";
       return <div className="sales-service-line" key={line.line_no}>
         <div>
           <strong>{line.description}</strong>
-          <span>{quantity} {line.unit} × {formatMoney(line.unit_price, order.currency)} · {formatMoney(Number(quantity) * Number(line.unit_price), order.currency)}</span>
+          <span>{approved} {line.unit} × {formatMoney(rate, order.currency)} · {formatMoney(Number(approved) * Number(rate), order.currency)}</span>
           {status && <span>{status}</span>}
           {booked?.location && <small>{booked.location}</small>}
           {visit?.duration_minutes ? <small>{visit.duration_minutes} minutes recorded on site</small> : null}
         </div>
         <div>
-          {booked && visit ? <>
-            <button type="button" className="btn-link" onClick={() => open("service_visit", visit.visit_id)}>Job {visit.visit_id} <ArrowRight size={14}/></button>
-            <VisitProof job={booked} />
+          {visitId ? <>
+            <button type="button" className="btn-link" onClick={() => open("service_visit", visitId)}>Job {visitId} <ArrowRight size={14}/></button>
+            {booked && <VisitProof job={booked} />}
           </> : work.jobs.isSuccess && work.canSchedule && bookable && remaining > 0 &&
             <button type="button" className="btn" onClick={() => setBooking(sale)}>
               <CalendarDays size={14} /> Schedule visit

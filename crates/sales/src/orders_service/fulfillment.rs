@@ -678,8 +678,8 @@ pub fn cancel_order(
     }
 
     let mut updated = stored.data;
+    let changes = bomcad_books::cancel_order_appointments(db, &updated, &caller.actor.id)?;
     updated.status = MasterSalesOrderStatus::Cancelled;
-    db.with_writer_tx(|tx| MasterStore::update(tx, &updated, stored.version))?;
 
     let ev = EventEnvelope::new(
         company.clone(),
@@ -694,7 +694,16 @@ pub fn cancel_order(
             "reason": req.reason.unwrap_or_else(|| "Cancelled via API".to_string()),
         }),
     );
-    db.append(&[ev])?;
+    let (mut events, versions): (Vec<_>, Vec<_>) = changes.into_iter().unzip();
+    events.push(ev);
+    let expected = events.iter().zip(versions)
+        .map(|(event, version)| (event.aggregate_type.as_str(), event.aggregate_id.as_str(), version))
+        .collect::<Vec<_>>();
+    db.with_writer_tx(|tx| {
+        MasterStore::update(tx, &updated, stored.version)?;
+        TenantDb::append_expected_in_tx(tx, &expected, &events)?;
+        Ok(())
+    })?;
 
     let event = json!({
         "kind": "so.cancelled",

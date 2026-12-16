@@ -34,6 +34,51 @@ pub fn order_visits(
     Ok(orders)
 }
 
+pub fn cancel_order_appointments(
+    store: &dyn EventStore,
+    order: &SalesOrderRecord,
+    actor_id: &str,
+) -> ErpResult<Vec<(EventEnvelope, u64)>> {
+    let mut changes = Vec::new();
+    if !order.lines.iter().any(|l| l.service_visit().is_some()) {
+        return Ok(changes);
+    }
+    let (visits, versions) = visits_for_company(store, &order.company)?;
+    for line in &order.lines {
+        let Some(id) = line.service_visit() else {
+            continue;
+        };
+        let visit = visits
+            .iter()
+            .find(|v| {
+                v.visit_id == id
+                    && v.sales_line().is_some_and(|sold| {
+                        sold.order_id == order.id && sold.line_no == line.line_no
+                    })
+            })
+            .ok_or_else(|| {
+                ErpError::Validation(format!("Review the appointment for line {}.", line.line_no))
+            })?;
+        if visit.status != VisitStatus::Scheduled {
+            return Err(ErpError::Validation(format!(
+                "Job {id} is already complete. Record the delivery before adjusting the bill."
+            )));
+        }
+        let event = EventEnvelope::new(
+            order.company.clone(),
+            None,
+            actor_id,
+            BOOKS_WRITER_ID,
+            "books_route_visit",
+            id,
+            "books.route_visit_cancelled",
+            serde_json::json!({"order_id":order.id,"line_no":line.line_no}),
+        );
+        changes.push((event, versions[id]));
+    }
+    Ok(changes)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Appointment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -159,11 +204,16 @@ fn same_name(a: &str, b: &str) -> bool {
     field::service_key(a) == field::service_key(b)
 }
 
+struct Booking {
+    order: bomcad_master::StoredEntity<SalesOrderRecord>,
+    work: RouteLineItem,
+}
+
 fn sold_work(
     ws: &BooksWorkspace,
     req: &ScheduleVisit,
-    visits: &[RouteVisit],
-) -> ErpResult<Option<RouteLineItem>> {
+    visit_id: &str,
+) -> ErpResult<Option<Booking>> {
     let Some(sale) = &req.sales_line else {
         return Ok(None);
     };
@@ -180,23 +230,15 @@ fn sold_work(
     if req.repeat.is_some() {
         return Err(ErpError::Validation("Book this order line once.".into()));
     }
-    if let Some(visit) = visits.iter().find(|v| {
-        v.sales_line()
-            .is_some_and(|l| l.order_id == sale.order_id && l.line_no == sale.line_no)
-    }) {
-        return Err(ErpError::Validation(format!(
-            "This work is already on job {}. Open the job to change its date or crew.",
-            visit.visit_id
-        )));
-    }
     let db = ws
         .tenant_db()
         .ok_or_else(|| ErpError::Validation("Open the company that owns the order.".into()))?;
     db.with_reader(|conn| {
-        let order = MasterStore::get::<SalesOrderRecord>(conn, &sale.order_id)?
-            .map(|s| s.data)
-            .filter(|s| {
-                &s.company == ws.company()
+        let mut stored = MasterStore::get::<SalesOrderRecord>(conn, &sale.order_id)?
+            .filter(|row| {
+                let s = &row.data;
+                row.status != "archived"
+                    && &s.company == ws.company()
                     && s.currency == ws.currency()
                     && s.customer_id.as_str() == customer
                     && matches!(
@@ -209,9 +251,10 @@ fn sold_work(
             .ok_or_else(|| {
                 ErpError::Validation("Choose an open order for this customer and currency.".into())
             })?;
+        let order = &mut stored.data;
         let line = order
             .lines
-            .iter()
+            .iter_mut()
             .find(|l| {
                 l.line_no == sale.line_no && l.unit == sale.unit && l.qty_ordered > l.qty_shipped
             })
@@ -230,12 +273,27 @@ fn sold_work(
                 "Review the service and price on the order before booking.".into(),
             ));
         }
-        Ok(Some(RouteLineItem {
+        if let Some(id) = line.service_visit() {
+            return Err(ErpError::Validation(format!(
+                "This work is already on job {id}. Open the job to change its date or crew."
+            )));
+        }
+        let fields = line
+            .configuration_json
+            .get_or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+            .ok_or_else(|| ErpError::Validation("Check the order line configuration.".into()))?;
+        fields.insert("service_visit_id".into(), serde_json::json!(visit_id));
+        let work = RouteLineItem {
             description: line.description.clone(),
             quantity,
             unit_price: line.unit_price,
             taxable: false,
             revenue_account: None,
+        };
+        Ok(Some(Booking {
+            order: stored,
+            work,
         }))
     })
 }
@@ -245,7 +303,18 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
         .sign_off
         .require_confirmed(ws.company(), "schedule visit")?;
     let visits = list_route_visits(ws)?;
-    let work = sold_work(ws, &req, &visits)?;
+    let number = visits
+        .iter()
+        .filter_map(|v| v.visit_id.parse::<u64>().ok())
+        .max()
+        .unwrap_or(100)
+        .checked_add(1)
+        .ok_or_else(|| ErpError::Validation("No job numbers available.".into()))?;
+    let visit_id = number.to_string();
+    let (work, order) = match sold_work(ws, &req, &visit_id)? {
+        Some(booking) => (Some(booking.work), Some(booking.order)),
+        None => (None, None),
+    };
     let visit_dates = dates(req.visit_date, req.repeat)?;
     let project_key = clean(req.project_key);
     if let Some(key) = &project_key {
@@ -259,14 +328,6 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
             ));
         }
     }
-    let number = visits
-        .iter()
-        .filter_map(|v| v.visit_id.parse::<u64>().ok())
-        .max()
-        .unwrap_or(100)
-        .checked_add(1)
-        .ok_or_else(|| ErpError::Validation("No job numbers available.".into()))?;
-    let visit_id = number.to_string();
     let crew = clean(req.crew_id);
     let mut changed_account = None;
     let mut events = Vec::new();
@@ -443,11 +504,10 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
             (e.aggregate_type.as_str(), e.aggregate_id.as_str(), count)
         })
         .collect();
-    if let Some((customer, _, version)) = changed_account {
-        save_customer(ws, &customer, Some(version), &expected, &events)?;
-    } else {
-        ws.store().append_expected_all(&expected, &events)?;
-    }
+    let account = changed_account
+        .as_ref()
+        .map(|(customer, _, version)| (customer, Some(*version)));
+    save_service(ws, account, order.as_ref(), &expected, &events)?;
     Ok(visit)
 }
 

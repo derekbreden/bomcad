@@ -132,7 +132,7 @@ pub fn record_route_visit(
         {
             return Ok(visit);
         }
-        if visit.status != req.status {
+        if visit.status != req.status || visit.status == VisitStatus::Cancelled {
             return Err(ErpError::Validation(
                 "The visit status changed. Open it again before saving crew details.".into(),
             ));
@@ -186,7 +186,7 @@ pub fn record_route_visit(
         return Ok(visit);
     }
 
-    if req.status == VisitStatus::Scheduled {
+    if matches!(req.status, VisitStatus::Scheduled | VisitStatus::Cancelled) {
         return Err(ErpError::Validation("Schedule the visit from Jobs.".into()));
     }
     let visit = RouteVisit {

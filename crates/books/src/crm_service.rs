@@ -132,6 +132,7 @@ pub struct UpsertRecurringRouteRequest {
 #[serde(rename_all = "snake_case")]
 pub enum VisitStatus {
     Scheduled,
+    Cancelled,
     Completed,
     #[serde(alias = "rainout")]
     SkippedRain,
@@ -769,6 +770,11 @@ fn visits_for_company(
                     visit.visit_date = serde_json::from_value(ev.payload)?;
                 }
             }
+            "books.route_visit_cancelled" => {
+                if let Some(visit) = map.get_mut(&ev.aggregate_id) {
+                    visit.status = VisitStatus::Cancelled;
+                }
+            }
             "books.route_visit_completed" => {
                 if let Some(visit) = map.get_mut(&ev.aggregate_id) {
                     visit.status = VisitStatus::Completed;
@@ -958,6 +964,7 @@ fn job_profitability_report_inner(
             VisitStatus::SkippedRain
             | VisitStatus::SkippedLockedGate
             | VisitStatus::Skipped
+            | VisitStatus::Cancelled
             | VisitStatus::Rescheduled => acc.skipped_visits += 1,
         }
         acc.duration_minutes += v.duration_minutes;

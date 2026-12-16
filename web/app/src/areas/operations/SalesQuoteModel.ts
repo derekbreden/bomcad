@@ -65,3 +65,8 @@ export function normalizeOrderUnit(raw?: string | null): string {
 export function nonStock(kind?: string) {
   return kind === "service" || kind === "non_inventory";
 }
+
+export function serviceVisitId(line: {configuration_json?: Record<string, unknown> | null}) {
+  const id = line.configuration_json?.service_visit_id;
+  return typeof id === "string" && id.trim() ? id : undefined;
+}

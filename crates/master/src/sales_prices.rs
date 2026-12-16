@@ -9,7 +9,57 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+impl SalesOrderLineRecord {
+    pub fn service_visit(&self) -> Option<&str> {
+        self.configuration_json
+            .as_ref()?
+            .get("service_visit_id")?
+            .as_str()
+    }
+}
+
 impl SalesOrderRecord {
+    pub fn check_service_change(&self, line_no: u32) -> ErpResult<()> {
+        if let Some(id) = self
+            .lines
+            .iter()
+            .find(|l| l.line_no == line_no)
+            .and_then(|l| l.service_visit())
+        {
+            return Err(ErpError::Validation(format!(
+                "Line {line_no} is booked on job {id}. Keep the agreed service and rate. Put additional work on a separate line."
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_appointments(&self, updated: &Self) -> ErpResult<()> {
+        for line in self.lines.iter().filter(|l| l.service_visit().is_some()) {
+            let Some(next) = updated.lines.iter().find(|l| l.line_no == line.line_no) else {
+                self.check_service_change(line.line_no)?;
+                continue;
+            };
+            if self.price_terms(line) != updated.price_terms(next)
+                || line.description != next.description
+                || line.configuration_json != next.configuration_json
+            {
+                self.check_service_change(line.line_no)?;
+            }
+        }
+        for line in updated.lines.iter().filter(|l| l.service_visit().is_some()) {
+            if !self
+                .lines
+                .iter()
+                .any(|l| l.line_no == line.line_no && l.service_visit() == line.service_visit())
+            {
+                return Err(ErpError::Validation(
+                    "Book the service from the saved order.".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn pending_prices(
         db: &TenantDb,
         company: &CompanyCode,
@@ -88,6 +138,7 @@ pub(crate) fn prepare_edit(
             super::MasterWriteAction::Update,
         ),
     )?;
+    original.check_appointments(&edited)?;
     edited.notes = original.notes.clone();
     let mut changes = Vec::new();
     for line in &mut edited.lines {

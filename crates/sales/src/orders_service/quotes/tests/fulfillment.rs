@@ -1,5 +1,5 @@
 use super::*;
-use crate::orders_service::fulfillment::ship_order;
+use crate::orders_service::fulfillment::{cancel_order, ship_order};
 use crate::orders_service::margin::{MarginQuery, order_margin};
 use bomcad_erp_core::Currency;
 use bomcad_ledger::{
@@ -9,6 +9,15 @@ use bomcad_master::CompanyRecord;
 
 #[test]
 fn materials_and_labor_keep_their_identity_from_custom_quote_through_delivery() {
+    installation(false);
+}
+
+#[test]
+fn cancellation_preserves_the_booking_and_frees_the_crews_time() {
+    installation(true);
+}
+
+fn installation(cancel: bool) {
     let db = std::sync::Arc::new(seed_quote_fixture("Q-SEED"));
     let actor = Actor::system_admin("sales");
     let caller = SalesOrdersCaller {
@@ -135,6 +144,65 @@ fn materials_and_labor_keep_their_identity_from_custom_quote_through_delivery() 
     assert_eq!(job.total, Decimal::from(760));
     assert_eq!(job.lines[0].unit_price, Decimal::from(95));
     assert_eq!(job.lines[0].quantity, Decimal::from(8));
+    let record = db
+        .with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        record.data.lines[1].service_visit(),
+        Some(visit.visit_id.as_str())
+    );
+    let update = |data: &SalesOrderRecord| {
+        bomcad_master::MasterEngine::update_entity(
+            &db,
+            &actor,
+            "sales-orders",
+            id,
+            record.version,
+            json!(data),
+        )
+    };
+    let mut changed = record.data.clone();
+    changed.lines[1].unit_price = Decimal::from(86);
+    assert!(update(&changed).unwrap_err().to_string().contains("job"));
+    changed.lines.pop();
+    assert!(update(&changed).is_err());
+    let mut dates = record.data;
+    dates.payment_terms_days = 10;
+    dates.requested_date = dates.order_date.checked_add_days(chrono::Days::new(21));
+    update(&dates).unwrap();
+    assert_eq!(bomcad_books::list_jobs(&ws).unwrap()[0].visit, job.visit);
+    let cancel_order = || {
+        cancel_order(
+            &db,
+            caller,
+            id,
+            serde_json::from_value(json!({
+                "company":"US01", "reason":"Customer withdrew"
+            }))
+            .unwrap(),
+        )
+    };
+    if cancel {
+        cancel_order().unwrap();
+        let stopped = bomcad_books::list_jobs(&ws).unwrap().pop().unwrap();
+        assert_eq!(stopped.visit.status, bomcad_books::VisitStatus::Cancelled);
+        assert_eq!(stopped.visit.appointment, job.visit.appointment);
+        assert_eq!(stopped.visit.crew_id, job.visit.crew_id);
+        assert!(
+            bomcad_books::complete_visit(
+                &ws,
+                bomcad_books::CompleteVisit {
+                    visit_id: visit.visit_id.clone(),
+                    sign_off: signed.clone(),
+                }
+            )
+            .is_err()
+        );
+        assert!(deliver().is_err());
+        return;
+    }
+
     bomcad_books::complete_visit(
         &ws,
         bomcad_books::CompleteVisit {
@@ -144,6 +212,7 @@ fn materials_and_labor_keep_their_identity_from_custom_quote_through_delivery() 
     )
     .unwrap();
     assert!(schedule("760", 20).is_err());
+    assert!(cancel_order().is_err());
     let separate = bomcad_books::batch_invoice_completed_visits(&ws, serde_json::from_value(json!({
         "batch_id":"FIELD", "invoice_date":"2026-06-03", "filter_ids":[visit.visit_id], "sign_off":signed
     })).unwrap());

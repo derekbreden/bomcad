@@ -82,7 +82,8 @@ import { SalesCustomFamilyDrawer } from "./SalesCustomFamilyDrawer";
 import { exportRowsToCsv } from "../books/components/booksExportUtils";
 import { useSalesCheck } from "./useSalesCheck";
 import { SalesQuotes } from "./SalesQuotes";
-import { nonStock, normalizeOrderUnit, type QuoteStart, type UnifiedQuoteRow } from "./SalesQuoteModel";
+import { useJobs, visitWhen } from "../issues/work";
+import { serviceVisitId, nonStock, normalizeOrderUnit, type QuoteStart, type UnifiedQuoteRow } from "./SalesQuoteModel";
 import { NewQuoteItem, salesCustomersKey } from "./SalesQuoteRecords";
 import { quoteStudyKey, type QuoteStudy } from "../engineering/quoteStudy";
 import { usePageAddress } from "../../lib/usePageAddress";
@@ -1803,6 +1804,13 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   const [cancelTarget, setCancelTarget] = useState<ExtendedSalesOrderRecord | null>(null);
   const [cancelReason, setCancelReason] = useState("");
   const [submittingCancel, setSubmittingCancel] = useState(false);
+  const cancellingWork = !!cancelTarget?.lines.some(serviceVisitId);
+  const bookings = useJobs(cancellingWork);
+  const affectedVisits = cancellingWork ? bookings.data?.filter(job =>
+    job.visit.appointment?.sales_line?.order_id === cancelTarget?.id) ?? [] : [];
+  const alreadyDone = affectedVisits.some(job => job.visit.status === "completed");
+  const uncheckedVisits = cancellingWork && (bookings.isFetching || bookings.isError ||
+    affectedVisits.length !== cancelTarget?.lines.filter(serviceVisitId).length);
 
   // Order Drawer Escalations Hub composer state
   const [escDept, setEscDept] = useState<"finance" | "engineering" | "operations" | "quality" | "sales">("operations");
@@ -2425,7 +2433,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   }, [customersQuery.data, focusedAccount.data, liveAuthenticated]);
   const liveItems = useMemo(() => itemsQuery.data?.items ?? [], [itemsQuery.data]);
   const kinds = useMemo(() => new Map(liveItems.map(item => [item.id, item.data.kind])), [liveItems]);
-  const hasService = (order: ExtendedSalesOrderRecord) => order.lines.some(line => kinds.get(line.item_id) === "service");
+  const hasService = (order: ExtendedSalesOrderRecord) => order.lines.some(line => kinds.get(line.item_id) === "service" || !!serviceVisitId(line));
   const includesWork = (order: ExtendedSalesOrderRecord) => order.lines.some(line => nonStock(kinds.get(line.item_id)));
   const livePlants = useMemo(() => plantsQuery.data?.items ?? [], [plantsQuery.data]);
   const orderLoading = salesOrdersQuery.isLoading || customersQuery.isLoading || itemsQuery.isLoading || plantsQuery.isLoading;
@@ -3654,7 +3662,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
 
   const handleCancelOrder = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!cancelTarget) return;
+    if (!cancelTarget || alreadyDone || uncheckedVisits) return;
     if (isOrderClosedStatus(cancelTarget.status) || isOrderPartiallyShipped(cancelTarget)) {
       pushToast({
         tone: "warn",
@@ -3682,6 +3690,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         reason: cancelReason.trim() || undefined,
       });
       await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["service-jobs", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
         queryClient.invalidateQueries({
           queryKey: ["sales-order-diagnostics", activeTenant, cancelTarget.id],
@@ -6266,6 +6275,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             const money = (amount: string) => formatMoney(amount, activeSelectedOrder.currency);
             const statusMeta = humanOrderStatus(activeSelectedOrder.status);
             const shipClosed = isOrderClosedStatus(activeSelectedOrder.status);
+            const cancelled = activeSelectedOrder.status === "cancelled";
             const service = hasService(activeSelectedOrder);
             const isPartiallyShippedOrder = isOrderPartiallyShipped(activeSelectedOrder);
             const expectedDate = activeDiagnostics?.awaiting_production_until;
@@ -7040,7 +7050,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                             </div>
                           )}
 
-                          {displayBlockers.length > 0 && (
+                          {!shipClosed && displayBlockers.length > 0 && (
                             <div>
                               <h3 className="drawer-section-title">
                                 {expectedDate ? "Production schedule" : "Shipping checks"}
@@ -7436,7 +7446,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                           </thead>
                           <tbody>
                             {(activeSelectedOrder.lines ?? []).map((line) => {
-                              const avail = activeDiagnostics?.line_availability?.find(
+                              const avail = shipClosed ? undefined : activeDiagnostics?.line_availability?.find(
                                 (a) => a.line_no === line.line_no,
                               );
                               const linePlant = resolveLineFulfillmentPlant(
@@ -7448,6 +7458,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                               const netShortfall = parseDecimal(avail?.short_by_date ?? avail?.shortfall ?? "0");
                               const stockStatus = avail?.status;
                               const work = nonStock(kinds.get(line.item_id));
+                              const bookedOn = serviceVisitId(line);
                               const isConfiguredMto = Boolean(
                                 line.is_configured_mto || line.configured_sku,
                               );
@@ -7491,7 +7502,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                                     >
                                       {line.description}
                                     </div>
-                                    {line.requested_date && (
+                                    {!shipClosed && line.requested_date && (
                                       <div className="cell-muted num">{work ? "Due" : "Ship"} {formatShortDate(line.requested_date, true)}</div>
                                     )}
                                   </td>
@@ -7510,7 +7521,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                                     )}
                                   </td>
                                   <td data-label="Stock">
-                                    {work ? (kinds.get(line.item_id) === "service" ? "Service" : "Non-inventory") : <span
+                                    {cancelled ? "Cancelled" : work ? (kinds.get(line.item_id) === "service" ? "Service" : "Non-inventory") : shipClosed ? (lineShippedQty >= lineOrderedQty ? "Delivered" : "Closed") : <span
                                       className={`status-signal ${
                                         stockStatus === "available"
                                           ? "ok"
@@ -7537,9 +7548,11 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                                     {formatMoney(ext, activeSelectedOrder.currency)}
                                   </td>
                                   <td className="r row-actions" onClick={(e) => e.stopPropagation()}>
-                                    <RowActionMenu
+                                    {bookedOn ? <button type="button" className="btn-link"
+                                      onClick={() => openRecord("service_visit", bookedOn)}>Job {bookedOn}</button>
+                                      : <RowActionMenu
                                       overflow={[
-                                        ...(!work ? [{
+                                        ...(!shipClosed && !work ? [{
                                           label: "Check availability",
                                           testId: `so-line-atp-${line.line_no}`,
                                           disabled: lineOpenQty <= 0,
@@ -7627,7 +7640,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                                           : []),
                                       ]}
                                       menuLabel={`Actions for line ${line.line_no}`}
-                                    />
+                                    />}
                                   </td>
                                 </tr>
                               );
@@ -10943,7 +10956,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         open={Boolean(cancelTarget)}
         onClose={() => setCancelTarget(null)}
         title={`Cancel Sales Order ${cancelTarget?.id ?? ""}`}
-        subtitle="Marks this order as cancelled. Orders with already-shipped quantities cannot be cancelled."
+        subtitle={alreadyDone ? "Work is already complete. Record delivery before adjusting the bill." :
+          cancellingWork ? "This will also cancel the crew appointments below." : "Marks this order as cancelled. Orders with already-shipped quantities cannot be cancelled."}
         width="sm"
         testId="so-cancel-drawer"
         footer={
@@ -10956,10 +10970,10 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               form="so-cancel-form"
               className="btn btn-danger"
               data-testid="so-cancel-confirm-btn"
-              disabled={submittingCancel}
+              disabled={submittingCancel || alreadyDone || uncheckedVisits}
             >
               <XCircle size={13} />
-              <span>{submittingCancel ? "Cancelling…" : "Confirm Cancel Order"}</span>
+              <span>{submittingCancel ? "Cancelling…" : cancellingWork ? "Cancel order and visits" : "Confirm Cancel Order"}</span>
             </button>
           </div>
         }
@@ -10969,6 +10983,13 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
           onSubmit={(e) => void handleCancelOrder(e)}
           style={{ display: "flex", flexDirection: "column", gap: 12 }}
         >
+          {uncheckedVisits && <p role="status">
+            {bookings.isFetching ? "Checking the schedule…" : <>Couldn’t confirm this order’s visits. <button type="button" className="btn-link" onClick={() => void bookings.refetch()}>Try again</button></>}
+          </p>}
+          {affectedVisits.map(({ visit, name }) => <div key={visit.visit_id} className="work-note">
+            <strong>Job {visit.visit_id} · {name}</strong>
+            <div>{visitWhen(visit)} · {visit.crew_id || "Unassigned"}{visit.status === "completed" && " · Complete"}</div>
+          </div>)}
           <div className="field">
             <label htmlFor="so-cancel-reason">Cancellation Reason</label>
             <input

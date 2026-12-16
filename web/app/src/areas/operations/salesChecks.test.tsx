@@ -1,3 +1,5 @@
+import { StrictMode } from "react";
+import { JobsView } from "../issues/JobsView";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import * as format from "../../lib/format";
@@ -615,4 +617,79 @@ it("uses the warehouse of the lines actually shipping even when the first line i
   await waitFor(() => expect(posted).toHaveLength(1));
   expect(posted[0].storage_location).toBe("ANNEX");
   expect(posted[0].lines).toEqual([{ line_no: 2, storage_location: "ANNEX", quantity_shipped: "3" }]);
+});
+
+async function bookedOrder(status: "scheduled" | "completed" | "cancelled") {
+  const line = {
+    line_no: 20, item_id: "LABOR", description: "Install the lights", qty_ordered: "8", qty_shipped: "0",
+    unit: "hr", unit_price: "95", configuration_json: { service_visit_id: "101" },
+  };
+  const order = {
+    id: "SO1", customer_id: "C1", plant_id: "P100", currency: "USD", status: status === "cancelled" ? "cancelled" : "confirmed",
+    order_date: "2026-12-13", requested_date: "2026-12-29", lines: [line],
+  };
+  const readiness = { can_ship: status === "completed", error_count: status === "completed" ? 0 : 1, warning_count: 0 };
+  const job = {
+    name: line.description, customer: "June Moreno", total: "760", issues: [],
+    lines: [{ quantity: "8", unit_price: "95", description: line.description }],
+    visit: { visit_id: "101", status, visit_date: "2026-12-16", crew_id: "East crew",
+      appointment: { sales_line: { order_id: order.id, line_no: line.line_no, unit: line.unit } } },
+  };
+  vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+    const path = new URL(String(input), "http://localhost").pathname;
+    if (path.endsWith("/master/sales-orders")) return ok({ items: [{ id: order.id, data: order }] });
+    if (path.endsWith("/master/customers")) return ok({ items: [{ id: "C1", data: { id: "C1", name: job.customer, currency: "USD" } }] });
+    if (path.endsWith("/master/items")) return ok({ items: [{ id: "LABOR", data: { id: "LABOR", name: line.description, kind: "service", unit: "hr" } }] });
+    if (path.endsWith("/issues/projects")) return jsonResp([]);
+    if (path.endsWith("/books.service.jobs.list")) return jsonResp([job]);
+    if (path.endsWith("/readiness-summary")) return ok({ by_order: { SO1: readiness }, open_orders: 1, open_order_value: "760" });
+    if (path.endsWith("/diagnostics")) return ok({ order, ...readiness, line_availability: [], blockers: [] });
+    return ok({ items: [], quotes: [], families: [], positions: [], members: [], escalations: [] });
+  });
+  const orders = renderLive("midwest", "enterprise_mfg", <SalesCpqView />, {
+    capabilities: { can_write_sales: true, can_post_stock: true },
+  });
+  fireEvent.click(await screen.findByTestId("so-mobile-card-SO1"));
+  const service = await screen.findByRole("region", { name: "Service work" });
+  await waitFor(() => expect(service).toHaveTextContent("East crew"));
+  expect(service).toHaveTextContent("8 hr × $95.00 · $760.00");
+  return orders;
+}
+
+it("keeps booked labor tied to its rate and customer when Sales edits payment terms", async () => {
+  await bookedOrder("scheduled");
+  fireEvent.click(await screen.findByTestId("so-action-edit"));
+  expect(await screen.findByTestId("so-modal-customer-select")).toBeDisabled();
+  expect(screen.getByLabelText("Fulfillment Plant")).toBeDisabled();
+  expect(screen.getByLabelText("Remove line 1")).toBeDisabled();
+  expect(screen.getByText("Job 101 · Agreed work")).toBeVisible();
+  expect(screen.queryByTestId("so-line-qty-0")).toBeNull();
+  expect(screen.queryByTestId("so-line-price-0")).toBeNull();
+  expect(screen.getByLabelText("Payment Terms (Days)")).toBeEnabled();
+});
+
+it.each(["scheduled", "completed"] as const)("shows the booked crew before cancellation and protects completed work (%s)", async status => {
+  await bookedOrder(status);
+  fireEvent.click(screen.getByRole("button", { name: "More actions for SO1" }));
+  fireEvent.click(await screen.findByTestId("so-action-cancel"));
+  const drawer = await screen.findByTestId("so-cancel-drawer");
+  expect(drawer).toHaveTextContent("Job 101 · Install the lights");
+  expect(drawer).toHaveTextContent("East crew");
+  const confirm = within(drawer).getByTestId("so-cancel-confirm-btn");
+  if (status === "scheduled") await waitFor(() => expect(confirm).toBeEnabled());
+  else {
+    expect(drawer).toHaveTextContent("Work is already complete");
+    expect(confirm).toBeDisabled();
+  }
+});
+
+it("opens the cancelled appointment from its order even when no visits are upcoming", async () => {
+  const orders = await bookedOrder("cancelled");
+  const service = screen.getByRole("region", { name: "Service work" });
+  fireEvent.click(within(service).getByRole("button", { name: "Job 101" }));
+  orders.unmount();
+  renderLive("midwest", "enterprise_mfg", <StrictMode><JobsView /></StrictMode>);
+  expect(await screen.findByText("Order cancelled")).toBeVisible();
+  expect(screen.getByRole("button", { name: "All jobs" })).toHaveAttribute("aria-pressed", "true");
+  expect(screen.queryByRole("button", { name: "Edit visit" })).toBeNull();
 });

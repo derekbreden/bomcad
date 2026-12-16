@@ -4,7 +4,7 @@ import { AlertTriangle, Box, CheckCircle2, Copy, Plus, Save, ShoppingCart, Tag, 
 import { bomcadApi } from "../../api/client";
 import type { MultiPlantPartDto } from "./InventoryRemnantsView";
 import { NewCustomer } from "./SalesQuoteRecords";
-import { VALID_UNITS, normalizeOrderUnit } from "./SalesQuoteModel";
+import { VALID_UNITS, normalizeOrderUnit, serviceVisitId } from "./SalesQuoteModel";
 import { inBrowserSample } from "../../lib/browserSample";
 import { DrawerModal } from "../../components/DrawerModal";
 import { formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
@@ -358,7 +358,8 @@ export function SalesOrderModal({
   const [billingBlock, setBillingBlock] = useState("");
 
   const [lines, setLines] = useState<DraftLine[]>([makeBlankLine(10)]);
-  const hasConfiguredLines = lines.some((line) => line.is_configured_mto);
+  const hasBooking = lines.some(serviceVisitId);
+  const fixedCustomer = hasBooking || lines.some((line) => line.is_configured_mto);
   const hasRoutedPrefill = Boolean(prefill?.plantId && lines.some((line) =>
     line.is_configured_mto && line.configured_routing_json?.plant === prefill.plantId));
   const [linePriceLookups, setLinePriceLookups] = useState<Record<string, SalesPriceLookupResponse>>({});
@@ -568,7 +569,7 @@ export function SalesOrderModal({
       setLines(hydrated);
       if (isLiveServerConnected) {
         for (const row of hydrated) {
-          if (row.item_id && !row.is_configured_mto) {
+          if (row.item_id && !row.is_configured_mto && !serviceVisitId(row)) {
             void lookupLinePrice(row.key, row.item_id, row.qty_ordered, ord.customer_id, row.unit_price, false);
           }
         }
@@ -714,7 +715,7 @@ export function SalesOrderModal({
     if (Object.keys(safePatch).length === 0) return;
     setLines((prev) => prev.map((l) => (l.key === lineKey ? { ...l, ...safePatch } : l)));
 
-    if (!current || !isLiveServerConnected || current.is_configured_mto) return;
+    if (!current || !isLiveServerConnected || current.is_configured_mto || serviceVisitId(current)) return;
     const nextItemId = (safePatch.item_id ?? current.item_id).trim();
     const nextQty = safePatch.qty_ordered ?? current.qty_ordered;
     const nextPrice = safePatch.unit_price ?? current.unit_price;
@@ -820,7 +821,7 @@ export function SalesOrderModal({
         qty_ordered: String(qtyNum),
         qty_shipped: l.qty_shipped || "0",
         unit: normalizeOrderUnit(l.unit),
-        unit_price: l.is_configured_mto ? l.unit_price : priceNum.toFixed(2),
+        unit_price: l.is_configured_mto || serviceVisitId(l) ? l.unit_price : priceNum.toFixed(2),
         requested_date: l.requested_date.trim() || requestedDate || undefined,
         ...(l.wbs_id?.trim() ? { wbs_id: l.wbs_id.trim() } : {}),
         ...(terms ? { configuration_json: terms } : {}),
@@ -983,14 +984,14 @@ export function SalesOrderModal({
           <div className="field">
             <div className="so-customer">
               <label htmlFor="so-modal-customer">Customer</label>
-              {!hasConfiguredLines && (inBrowserSample || (isLiveServerConnected && caps.can_write_sales)) &&
+              {!fixedCustomer && (inBrowserSample || (isLiveServerConnected && caps.can_write_sales)) &&
                 <button type="button" className="btn-link" onClick={() => setAddCustomer(true)}>New customer</button>}
             </div>
             {customers.length > 0 ? (
               <select
                 id="so-modal-customer"
                 data-testid="so-modal-customer-select"
-                disabled={hasConfiguredLines}
+                disabled={fixedCustomer}
                 className="select"
                 required
                 value={selectedCustomerObj?.id ?? (customerId ? "__custom__" : "")}
@@ -1011,7 +1012,7 @@ export function SalesOrderModal({
               <input
                 id="so-modal-customer"
                 data-testid="so-modal-customer-input"
-                disabled={hasConfiguredLines}
+                disabled={fixedCustomer}
                 className="input"
                 value={customerId}
                 onChange={(e) => setCustomerId(e.target.value)}
@@ -1026,7 +1027,7 @@ export function SalesOrderModal({
             {plants.length > 0 ? (
               <select
                 id="so-modal-plant"
-                disabled={hasRoutedPrefill}
+                disabled={hasRoutedPrefill || hasBooking}
                 required
                 data-testid="so-modal-plant-select"
                 className="select"
@@ -1049,7 +1050,7 @@ export function SalesOrderModal({
             ) : (
               <input
                 id="so-modal-plant"
-                disabled={hasRoutedPrefill}
+                disabled={hasRoutedPrefill || hasBooking}
                 className="input mono"
                 value={plantId}
                 onChange={(e) => setPlantId(e.target.value)}
@@ -1098,7 +1099,7 @@ export function SalesOrderModal({
             <label htmlFor="so-modal-currency">Currency</label>
             <select
               id="so-modal-currency"
-              disabled={hasConfiguredLines}
+              disabled={fixedCustomer}
               className="select mono"
               value={currency}
               onChange={(e) => setCurrency(e.target.value)}
@@ -1233,6 +1234,8 @@ export function SalesOrderModal({
                   const ext = Math.max(0, parseDecimal(line.qty_ordered)) * Math.max(0, parseDecimal(line.unit_price));
                   const shippedQty = Math.max(0, parseDecimal(line.qty_shipped));
                   const hasShippedQty = shippedQty > 0;
+                  const visit = serviceVisitId(line);
+                  const fixed = line.is_configured_mto || visit;
                   const shippedLockTitle =
                     "Cannot change part after shipment — split remaining qty instead";
                   const shippedPriceUnitLockTitle =
@@ -1262,7 +1265,7 @@ export function SalesOrderModal({
                         {line.line_no}
                       </td>
                       <td className="so-item" data-label="Part">
-                        {line.is_configured_mto ? (
+                        {fixed ? (
                           <span className="mono" style={{ whiteSpace: "normal", overflowWrap: "anywhere" }}>
                             {line.configured_sku || line.item_id}
                           </span>
@@ -1321,6 +1324,7 @@ export function SalesOrderModal({
                               {line.qty_shipped} shipped · Part locked
                             </span>
                           )}
+                          {visit && <span className="cell-muted">Job {visit} · Agreed work</span>}
                           {line.is_configured_mto && (
                             <span className="badge badge-blue" data-testid={`so-line-mto-badge-${idx}`}>
                               <Box size={10} />
@@ -1353,7 +1357,7 @@ export function SalesOrderModal({
                         </div>
                       </td>
                       <td className="so-desc" data-label="Description">
-                        {line.is_configured_mto ? <span style={{ whiteSpace: "normal" }}>{line.description}</span> : (
+                        {fixed ? <span style={{ whiteSpace: "normal" }}>{line.description}</span> : (
                           <input
                             className="input"
                             aria-label={`Line ${idx + 1} description`}
@@ -1365,7 +1369,7 @@ export function SalesOrderModal({
                         )}
                       </td>
                       <td className="so-qty align-right" data-label="Quantity">
-                        {line.is_configured_mto ? line.qty_ordered : (
+                        {fixed ? line.qty_ordered : (
                           <input
                             type="number"
                             min={hasShippedQty ? shippedQty : 0.01}
@@ -1385,7 +1389,7 @@ export function SalesOrderModal({
                         )}
                       </td>
                       <td className="so-unit" data-label="Unit">
-                        {line.is_configured_mto ? line.unit : (
+                        {fixed ? line.unit : (
                           <select
                             className="select mono"
                             aria-label={`Line ${idx + 1} unit`}
@@ -1404,7 +1408,7 @@ export function SalesOrderModal({
                         )}
                       </td>
                       <td className="so-price align-right" data-label="Unit price">
-                        {line.is_configured_mto ? formatMoney(line.unit_price, currency) : (
+                        {fixed ? formatMoney(line.unit_price, currency) : (
                           <input
                             type="number"
                             min={0}
@@ -1500,9 +1504,9 @@ export function SalesOrderModal({
                         <button
                           type="button"
                           className="btn btn-icon btn-ghost"
-                          disabled={lines.length <= 1 || hasShippedQty}
+                          disabled={lines.length <= 1 || hasShippedQty || !!visit}
                           onClick={() => handleRemoveLine(line.key)}
-                          title={hasShippedQty ? "Cannot remove line after shipment" : "Remove line"}
+                          title={visit ? "Booked on job " + visit : hasShippedQty ? "Cannot remove line after shipment" : "Remove line"}
                           aria-label={`Remove line ${idx + 1}`}
                         >
                           <Trash2 size={13} />

@@ -1,6 +1,6 @@
 import { VisitCalendar, EditVisit } from "./VisitCalendar";
 import { VisitProof } from "./VisitProof";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { ArrowLeft, ArrowRight, CalendarDays, Check, ChevronRight, Plus, Search } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { useOpenRecord } from "../../components/RecordLink";
@@ -16,15 +16,16 @@ const filters = ["Upcoming", "To invoice", "All jobs"] as const;
 
 export function JobsView() {
   const work = useWork();
+  return <CompanyJobs key={work.tenant} work={work}/>;
+}
+
+function CompanyJobs({ work }: { work: ReturnType<typeof useWork> }) {
   const { jobs, tenant, canSchedule } = work;
   const [selected, setSelected] = useState("");
   const [filter, setFilter] = useState<typeof filters[number]>("Upcoming");
   const [schedule, setSchedule] = useState<Job | "new" | null>(null);
   const [calendar, setCalendar] = useState<{ day: string; crew: string } | null>(null);
   const [search, setSearch] = useState("");
-  useEffect(() => {
-    setSelected(""); setFilter("Upcoming"); setSearch(""); setSchedule(null); setCalendar(null);
-  }, [tenant]);
   useNavHintListener(() => {
     const hint = consumeNavHint("bomcad.work.focusVisitId");
     const day = consumeNavHint("bomcad.work.calendarDate");
@@ -206,7 +207,7 @@ function JobDetail({ job, work, onComplete, onSchedule }: { onSchedule: () => vo
         </button>
       </div>}
       {sale && <div className="work-line work-row">
-        <div><small>Bill with the order</small><h3>{sale.order_id} · Line {sale.line_no}</h3></div>
+        <div><small>{visit.status === "cancelled" ? "Order cancelled" : "Bill with the order"}</small><h3>{sale.order_id} · Line {sale.line_no}</h3></div>
         <button className={complete ? "btn btn-primary" : "btn-link"} onClick={() => openRecord("sales_order", sale.order_id)}>
           Open order <ArrowRight size={14} />
         </button>

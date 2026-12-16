@@ -584,6 +584,9 @@ pub(crate) fn validate_master_create_governance(
         }
         EntityKind::SalesOrder => {
             if let Ok(so) = serde_json::from_value::<SalesOrderRecord>(payload.clone()) {
+                if so.lines.iter().any(|l| l.service_visit().is_some()) {
+                    return Err(MasterError::Validation("Book the service from the saved order.".into()));
+                }
                 if matches!(
                     so.status,
                     SalesOrderStatus::PartiallyShipped
@@ -1049,6 +1052,13 @@ pub(crate) fn validate_sales_order_archive(cur: &SalesOrderRecord) -> MasterResu
                 "reasons": reasons,
             }),
         });
+    }
+    if cur.status != SalesOrderStatus::Cancelled
+        && let Some(job) = cur.lines.iter().find_map(|l| l.service_visit())
+    {
+        return Err(MasterError::Validation(format!(
+            "Job {job} is linked to this order. Review the visit and cancel any outstanding work before archiving."
+        )));
     }
     Ok(())
 }

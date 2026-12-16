@@ -124,7 +124,7 @@ pub fn upsert_service_customer(
         .sign_off
         .require_confirmed(ws.company(), "books.crm.upsert_customer")?;
     let (customer, ev) = prepare_customer(ws, req, &actor.id)?;
-    save_customer(ws, &customer, None, &[], &[ev])?;
+    save_service(ws, Some((&customer, None)), None, &[], &[ev])?;
     Ok(customer)
 }
 
@@ -275,10 +275,10 @@ fn normalize_postal_address(addr: PostalAddress) -> Option<PostalAddress> {
         .then_some(addr)
 }
 
-pub(super) fn save_customer(
+pub(super) fn save_service(
     ws: &BooksWorkspace,
-    cust: &ServiceCustomer,
-    master_version: Option<u64>,
+    account: Option<(&ServiceCustomer, Option<u64>)>,
+    order: Option<&bomcad_master::StoredEntity<bomcad_master::SalesOrderRecord>>,
     expected: &[(&str, &str, u64)],
     events: &[EventEnvelope],
 ) -> ErpResult<()> {
@@ -286,6 +286,24 @@ pub(super) fn save_customer(
         ws.store().append_expected_all(expected, events)?;
         return Ok(());
     };
+    db.with_writer_tx(|tx| {
+        if let Some((customer, version)) = account {
+            save_customer(tx, ws, customer, version)?;
+        }
+        if let Some(order) = order {
+            MasterStore::update(tx, &order.data, order.version)?;
+        }
+        TenantDb::append_expected_in_tx(tx, expected, events)?;
+        Ok(())
+    })
+}
+
+fn save_customer(
+    tx: &rusqlite::Transaction<'_>,
+    ws: &BooksWorkspace,
+    cust: &ServiceCustomer,
+    master_version: Option<u64>,
+) -> ErpResult<()> {
     let props: Vec<MasterCustomerProperty> = cust
         .properties
         .iter()
@@ -304,63 +322,60 @@ pub(super) fn save_customer(
             notes: p.notes.clone(),
         })
         .collect();
-    db.with_writer_tx(|tx| {
-        let existing = MasterStore::get::<MasterCustomerRecord>(tx, &cust.customer_id)?;
-        let current = existing.as_ref().map_or(0, |row| row.version);
-        if master_version.is_some_and(|v| v != current) {
+    let existing = MasterStore::get::<MasterCustomerRecord>(tx, &cust.customer_id)?;
+    let current = existing.as_ref().map_or(0, |row| row.version);
+    if master_version.is_some_and(|v| v != current) {
+        return Err(ErpError::Validation(
+            "The customer changed. Refresh the job and choose the customer again.".into(),
+        ));
+    }
+    if let Some(row) = existing {
+        if row.company != *ws.company() || row.status == "archived" {
             return Err(ErpError::Validation(
-                "The customer changed. Refresh the job and choose the customer again.".into(),
+                "Choose an active customer in this company.".into(),
             ));
         }
-        if let Some(row) = existing {
-            if row.company != *ws.company() || row.status == "archived" {
-                return Err(ErpError::Validation(
-                    "Choose an active customer in this company.".into(),
-                ));
-            }
-            let mut record = row.data;
-            record.properties = props;
-            if master_version.is_none() {
-                record.name = cust.name.clone();
-                record.email = cust.email.clone();
-                record.phone = cust.phone.clone();
-                record.sms_opt_in = cust.sms_opt_in;
-                record.billing_address = cust.billing_address.clone().or(record.billing_address);
-                record.payment_terms_days = cust.payment_terms_days;
-                record.tax_exempt = cust.tax_exempt;
-                record.exemption_cert_no = cust.exemption_cert_no.clone();
-            }
-            MasterStore::update(tx, &record, current)?;
-        } else {
-            let record = MasterCustomerRecord {
-                id: CustomerId::new(cust.customer_id.clone()),
-                company: ws.company().clone(),
-                code: cust.customer_id.clone(),
-                name: cust.name.clone(),
-                email: cust.email.clone(),
-                phone: cust.phone.clone(),
-                sms_opt_in: cust.sms_opt_in,
-                billing_address: cust.billing_address.clone(),
-                shipping_address: None,
-                payment_terms_days: cust.payment_terms_days,
-                credit_limit: None,
-                tax_exempt: cust.tax_exempt,
-                exemption_cert_no: cust.exemption_cert_no.clone(),
-                saved_payment_ref: None,
-                properties: props,
-                credit_hold: false,
-                delivery_block: None,
-                billing_block: None,
-                contacts: Vec::new(),
-                customer_tier: None,
-                price_list_id: None,
-            };
-
-            MasterStore::create(tx, &record)?;
+        let mut record = row.data;
+        record.properties = props;
+        if master_version.is_none() {
+            record.name = cust.name.clone();
+            record.email = cust.email.clone();
+            record.phone = cust.phone.clone();
+            record.sms_opt_in = cust.sms_opt_in;
+            record.billing_address = cust.billing_address.clone().or(record.billing_address);
+            record.payment_terms_days = cust.payment_terms_days;
+            record.tax_exempt = cust.tax_exempt;
+            record.exemption_cert_no = cust.exemption_cert_no.clone();
         }
-        TenantDb::append_expected_in_tx(tx, expected, events)?;
-        Ok(())
-    })
+        MasterStore::update(tx, &record, current)?;
+    } else {
+        let record = MasterCustomerRecord {
+            id: CustomerId::new(cust.customer_id.clone()),
+            company: ws.company().clone(),
+            code: cust.customer_id.clone(),
+            name: cust.name.clone(),
+            email: cust.email.clone(),
+            phone: cust.phone.clone(),
+            sms_opt_in: cust.sms_opt_in,
+            billing_address: cust.billing_address.clone(),
+            shipping_address: None,
+            payment_terms_days: cust.payment_terms_days,
+            credit_limit: None,
+            tax_exempt: cust.tax_exempt,
+            exemption_cert_no: cust.exemption_cert_no.clone(),
+            saved_payment_ref: None,
+            properties: props,
+            credit_hold: false,
+            delivery_block: None,
+            billing_block: None,
+            contacts: Vec::new(),
+            customer_tier: None,
+            price_list_id: None,
+        };
+
+        MasterStore::create(tx, &record)?;
+    }
+    Ok(())
 }
 
 pub(super) struct CustomerAccount {

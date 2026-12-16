@@ -325,6 +325,7 @@ pub(super) fn price_basis(
         else {
             continue;
         };
+        cfg.remove("service_visit_id");
         if let Some(study) = cfg.get("study") {
             batch_components(study)?;
             let materials = material_estimate(study)?;

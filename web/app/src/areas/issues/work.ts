@@ -69,7 +69,7 @@ export interface Visit {
   customer_id: string;
   property_id: string;
   visit_date: string;
-  status: "scheduled" | "completed" | "skipped" | "skipped_rain" | "skipped_locked_gate" | "rescheduled";
+  status: "scheduled" | "cancelled" | "completed" | "skipped" | "skipped_rain" | "skipped_locked_gate" | "rescheduled";
   crew_id?: string;
   notes?: string;
   duration_minutes: number;
@@ -107,6 +107,7 @@ export function readyToInvoice({ visit, total }: Job) {
 export function jobStatus({ visit, issues }: Job) {
   if (visit.billed_invoice_id) return "Invoiced";
   if (visit.status === "completed") return "Complete";
+  if (visit.status === "cancelled") return "Cancelled";
   if (visit.status === "scheduled") {
     if (issues.some((issue) => issue.open)) return "On hold";
     return visit.visit_date > todayIsoDate() ? "Scheduled" : "Ready";
@@ -165,7 +166,7 @@ export function useWork() {
       ...["service-jobs", "issues", "books-visits", "books-routes", "books-service-customers", "master-customers-cpq"]
         .map(name => queryClient.invalidateQueries({ queryKey: [name, activeTenant] })),
       queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "customers"] }),
-      ...(liveAuthenticated ? ["sales-order-diagnostics", "sales-orders-readiness"].map(name =>
+      ...(liveAuthenticated ? ["master-sales-orders", "sales-order-diagnostics", "sales-orders-readiness"].map(name =>
         queryClient.invalidateQueries({ queryKey: [name, activeTenant] })) : []),
     ]);
     if (sampleWork && (await trialWork(activeTenant)).jobs().some(j => j.visit.appointment?.sales_line)) {
