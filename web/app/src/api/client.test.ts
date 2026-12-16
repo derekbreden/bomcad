@@ -342,6 +342,8 @@ describe("API client, desktop bridge and route contracts", () => {
     });
     await bomcadApi.listQualityNcrs(t);
     await bomcadApi.createQualityNcr(t, {
+      opened_at: "2026-06-02",
+      affected_qty: "2",
       work_order_id: "WO-1",
       part_id: "PRT-1",
       severity: "major",
@@ -349,6 +351,7 @@ describe("API client, desktop bridge and route contracts", () => {
     });
     await bomcadApi.listQualityCapas(t);
     await bomcadApi.createQualityCapa(t, {
+      opened_at: "2026-06-03",
       ncr_id: "NCR-1",
       root_cause: "Worn insert",
       corrective_action: "Replace CNMG insert every 40 parts",

@@ -147,7 +147,9 @@ describe("Books customers", () => {
     renderLive("sparkline", "local_service", <ServiceCrmPanel customers={[customer]} />, {
       capabilities: { can_write_sales: false, can_post_invoice: false, can_post_journal: false },
     });
-    expect(await screen.findByText("2 visits · Maya")).toBeVisible();
+    const patio = within(await screen.findByRole("row", { name: /West patio/ }));
+    expect(await patio.findByText("Mar 15, 2027 · Maya")).toBeVisible();
+    expect(patio.getByText("2 visits")).toBeVisible();
     expect(screen.getByRole("button", { name: "Crew calendar" })).toBeEnabled();
     expect(screen.queryByRole("button", { name: /^Schedule/ })).toBeNull();
   });
