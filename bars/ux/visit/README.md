@@ -71,10 +71,10 @@ visit does. A different query uses the controlled search. The report shows the c
 ## Measuring the loop
 
 Every invocation starts with new output, a private home and an empty profile. The page
-generator, Vite production build without minification and Cargo run together. The reader can
-start when the site and trial are ready. The download waits for its own package. Normal Cargo
-build directories can speed up compilation. No run needs an earlier visit, distribution folder
-or installer. Temporary apps and workspaces are removed after the visit.
+generator, Vite production build without minification and Cargo run together. The reader starts
+as soon as the site and trial are ready. The download waits for the engine and its package.
+Normal Cargo build directories can speed up compilation. No run needs an earlier visit,
+distribution folder or installer. Temporary apps and workspaces are removed after the visit.
 
 `--build` keeps a new build without starting a reader. `--check` exercises search, trial,
 download, open and relaunch with scripted clicks. Neither supplies a verdict. Both support

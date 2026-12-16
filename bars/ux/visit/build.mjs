@@ -99,26 +99,33 @@ export async function prepare(dir, mac = true, onSite) {
   build.engineTarget = existsSync(join(target, "debug/build"));
   if (mac) build.shellTarget = existsSync(join(native, "debug/build"));
   const compile = async (cmd, args, cwd = root) => execute(cmd, args, { env, cwd, maxBuffer: 8_000_000 });
-  const jobs = [
+  const frontend = [
     compile("python3", ["scripts/build-site.py", "--output", site])
       .then(() => { build.siteMs = elapsed(); }),
     compile("node_modules/.bin/vite", ["build", "--minify", "false", "--logLevel", "error",
       "--outDir", app, "--emptyOutDir"], join(root, "web/app"))
       .then(() => { build.webMs = elapsed(); }),
+  ];
+  const builds = Promise.allSettled([
+    ...frontend,
     compile("cargo", ["build", "-p", "bomcad", "--locked", "-j", "3", "--target-dir", target])
       .then(() => {
         copyFileSync(join(target, "debug/bomcad"), engine, constants.COPYFILE_FICLONE);
         build.engineMs = elapsed();
       }),
-  ];
-  const failed = (await Promise.allSettled(jobs)).find(job => job.status === "rejected");
-  if (failed) throw failed.reason;
-  run("bash", ["scripts/stage-browser-sample.sh", join(site, "try"), app]);
-  build.filename = mac ? "Bomcad-mac.dmg" : "Bomcad-mac.zip";
-  if (!mac) build.launch = "browser";
-  build.browseMs = elapsed();
-  writeFileSync(join(dir, "build.json"), JSON.stringify(build));
-  onSite?.(build);
+  ]);
+  try {
+    await Promise.all(frontend);
+    run("bash", ["scripts/stage-browser-sample.sh", join(site, "try"), app]);
+    build.filename = mac ? "Bomcad-mac.dmg" : "Bomcad-mac.zip";
+    if (!mac) build.launch = "browser";
+    build.browseMs = elapsed();
+    writeFileSync(join(dir, "build.json"), JSON.stringify(build));
+    onSite?.(build);
+  } finally {
+    const failed = (await builds).find(job => job.status === "rejected");
+    if (failed) throw failed.reason;
+  }
   const file = join(dir, build.filename);
   if (mac) await desktop(dir, app, engine, build, elapsed);
   else run("zip", ["-qr0", file, "."], app);
