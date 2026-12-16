@@ -60,10 +60,10 @@ STUDIOS = {
         "Open a STEP file on this device, pick out a part and check its dimensions. Explore a sample assembly and its parts list.",
         "3D CAD viewer for parts, drawings and assemblies",
         (
-            ("eng-3d-studio", "Model", "Start with the assembled monitor. Orbit around the mounting plate to see how the pump sits under the cover."),
+            ("eng-3d-studio", "Model", "Turn the Ranch Water Monitor over to see the clamp below the sealed core. Its outer mounting holes are 80 mm apart."),
             ("cad-step", "Your STEP file", "Choose Open model in the browser. The file stays on your device. Try the practice bracket if you don’t have a file handy."),
-            ("cad-bracket", "Part", "Pick the bracket in the parts list. Switch to millimeters to compare its size with a supplier’s drawing."),
-            ("clearance", "Clearance", "Move the bracket 1 mm toward the pump. A gap of 0.2 mm turns into an overlap. Save the measurement with the proposed change."),
+            ("cad-housing", "Part", "Pick the housing in the parts list. Switch to millimeters and check the 110 × 76 mm footprint."),
+            ("clearance", "Clearance", "Preview a second core. The two housings sit 4 mm apart at the clamp centers. Try 74 mm between centers to see where they overlap. Save the layout or send the measurement for review."),
             ("cad-bom", "Parts list", "Open the BOM beside the design. The sealed core and clamp each appear once in the finished unit."),
         ),
         (("reference/formats/", "Export from SolidWorks"), ("reference/fit/", "Check a fit"), ("reference/print/", "Estimate a 3D print")),

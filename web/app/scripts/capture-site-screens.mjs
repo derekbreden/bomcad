@@ -51,10 +51,9 @@ print(sys.argv[2], im.size)
 
 async function startServer(workspace) {
   let web = DIST;
-  if (!only.size || [...only].some((name) => name.startsWith("cad-step") || /^(change|clearance)/.test(name))) {
+  if (!only.size || [...only].some((name) => /^(cad-|eng-3d-studio|change|clearance)/.test(name))) {
     web = path.join(workspace, "web");
     fs.cpSync(DIST, web, { recursive: true });
-    fs.copyFileSync(path.join(REPO, "docs/viewer/pump-mount.mesh"), path.join(web, "viewer/pump-mount.mesh"));
     execFileSync("bash", ["scripts/stage-browser-sample.sh", path.join(web, "try"), DIST], { cwd: REPO });
   }
   const proc = spawn(
@@ -95,6 +94,7 @@ try {
   const profile = await firstPage.request.patch(`${base}/api/auth/me`, { data: { display_name: "Sam Rivera" } });
   if (!profile.ok()) throw new Error(`sample owner: ${profile.status()}`);
   const storageState = await first.storageState();
+  await firstPage.close();
 
   async function open(viewport, theme, route, tenant, studio) {
     const context = await browser.newContext({
@@ -128,7 +128,7 @@ try {
 
   const slugs = {};
   for (const profile of ["hardware_d2c", "ag_farm", "cnc_job_shop", "local_service", "enterprise_mfg"]) {
-    const res = await firstPage.request.post(`${base}/api/tenants/seed-sample`, { data: { profile } });
+    const res = await first.request.post(`${base}/api/tenants/seed-sample`, { data: { profile } });
     if (!res.ok()) throw new Error(`seed ${profile}: ${res.status()} ${await res.text()}`);
     const body = await res.json();
     slugs[profile] = body.data?.tenant?.slug ?? body.data?.slug ?? body.tenant?.slug ?? body.slug;
@@ -233,9 +233,8 @@ try {
     before: async page => {
       await study(page);
       await page.getByRole("button", { name: "Check clearance" }).click();
-      await page.getByText(/0.2 mm clear/).first().waitFor();
-      await page.getByRole("button", { name: "+1 mm", exact: true }).click();
-      await page.getByText(/overlap/).first().scrollIntoViewIfNeeded();
+      await page.getByText("4 mm clear", { exact: true }).waitFor();
+      await page.locator(".study-model").evaluate(model => model.scrollIntoView({ block: "center" }));
     },
     settle: 500,
   });
@@ -268,12 +267,13 @@ try {
     before: (page) => page.locator(".register-entry").filter({ hasText: "Combine & Machinery Term Loan" }).first().click(),
     settle: 400,
   });
-  await pair("cad-bracket", "engineering/parts", sunpulse, {
+  await pair("cad-housing", "engineering/parts", null, {
+    studio: "cad",
     before: async (page) => {
-      const bracket = page.getByTestId("studio-solid-row-bracket").first();
+      const housing = page.getByTestId("studio-solid-row-SP-ENC-01 Housing").first();
       const rail = page.getByTestId("studio-toggle-rail-btn");
       if (await rail.getAttribute("aria-expanded") === "false") await rail.click();
-      await bracket.click();
+      await housing.click();
       if (page.viewportSize().width < 640 && await rail.getAttribute("aria-expanded") === "true") await rail.click();
       await page.getByTestId("studio-unit-mm-btn").click();
     },
@@ -286,11 +286,12 @@ try {
   });
   await pair("ops-purchasing", "operations/purchasing", midwest);
   await pair("ops-shop", "operations/mes", midwest);
-  await pair("cad-bom", "engineering/parts", sunpulse, {
+  await pair("cad-bom", "engineering/parts", null, {
+    studio: "cad",
     before: (page) => page.getByTestId("studio-tab-bom").click(),
     settle: 500,
   });
-  await pair("eng-3d-studio", "engineering/parts", sunpulse, { settle: 1500 });
+  await pair("eng-3d-studio", "engineering/parts", null, { studio: "cad", settle: 1500 });
   const openBracket = async (page) => {
     const chooser = page.waitForEvent("filechooser");
     await page.getByRole("button", { name: "Open model", exact: true }).click();
@@ -353,7 +354,7 @@ try {
   await pair("sales-configurator", "operations/quotes", midwest, configure);
 
   const api = async (method, url, data) => {
-    const res = await firstPage.request.fetch(`${base}/api/tenants/${midwest}${url}`, { method, data });
+    const res = await first.request.fetch(`${base}/api/tenants/${midwest}${url}`, { method, data });
     if (!res.ok()) throw new Error(`${method} ${url}: ${res.status()} ${await res.text()}`);
     const body = await res.json();
     return body.data ?? body;

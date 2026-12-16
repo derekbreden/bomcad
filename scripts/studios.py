@@ -65,7 +65,7 @@ def model(prefix=""):
     <picture class="model-poster">
       <source media="(max-width:40rem)" srcset="{prefix}images/ranch-water-monitor-square.webp">
       <img src="{prefix}images/ranch-water-monitor.webp" width="2000" height="1600" fetchpriority="high"
-           alt="Ranch Water Monitor with a pump on a teal bracket under a vented cover.">
+           alt="Ranch Water Monitor with a solar panel, a teal housing and two cable fittings.">
     </picture>
     <button type="button" class="model-button" id="model-turn">Turn it in 3D</button>
   </div>
@@ -188,7 +188,7 @@ CROPS = {
     "software-backlog": (283, 58, 1300, 815),
     "work-invoice": (900, 0, 700, 700),
     "cad-bom": (565, 163, 1035, 510),
-    "cad-bracket": (567, 162, 1033, 795),
+    "cad-housing": (567, 162, 1033, 795),
     "cad-step": (250, 120, 1100, 760),
     "cad-step-cover": (250, 120, 1100, 760),
     "example-redstone": (286, 58, 1300, 610),
@@ -312,7 +312,7 @@ def tour_page(slug):
 
 SAMPLES = [
     ("sunpulse", "Product design", "Sunpulse Telemetry", "cad", "eng-3d-studio",
-     "Turn the Ranch Water Monitor over to see how the pump is mounted. The same company has a bill of materials you can cost for one unit or a batch of 50.",
+     "Turn the Ranch Water Monitor over to see how its sealed core sits on the clamp. The same company has a bill of materials you can cost for one unit or a batch of 50.",
      "assembly-costing", "Price the assembly"),
     ("cedar-ridge", "Farm", "Cedar Ridge Orchard", "books", "books-checkbook",
      "Find grain sales, fuel purchases and a machinery loan in the checkbook. Follow the interest on one payment to Schedule F.",
