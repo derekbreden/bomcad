@@ -44,6 +44,7 @@ export function browserWork() {
       const job = structuredClone(selected[0]);
       job.visit.crew_id = assignment.crew_id;
       job.visit.appointment = { ...job.visit.appointment, start_time: assignment.start_time };
+      if (assignment.crew_instructions !== undefined) job.visit.appointment.crew_instructions = assignment.crew_instructions.trim() || undefined;
       job.visit.visit_date = to;
       checkSlot(job, to);
       selected[0].visit = job.visit;
@@ -62,7 +63,7 @@ export function browserWork() {
       throw new Error(`Choose ${input.customer} from your existing customers.`);
     }
     const customer: LiveServiceCustomer = existing ? structuredClone(existing) : {
-      customer_id: customerId, name: input.customer!, payment_terms_days: input.payment_terms_days ?? 15, properties: [],
+      customer_id: customerId, name: input.customer!, phone: input.phone, payment_terms_days: input.payment_terms_days ?? 15, properties: [],
     };
     const site = previous?.visit.property_id ?? input.property_id;
     const label = input.location?.trim() || customer.name;
@@ -75,13 +76,15 @@ export function browserWork() {
     const name = previous?.name ?? input.name!;
     const price = previous?.subtotal ?? Number(input.price).toFixed(2);
     if (!name || !customer.name || !Number.isFinite(Number(price)) || Number(price) <= 0) throw new Error("Enter the job, customer and agreed price.");
+    const location = saved?.label ?? label;
     const job: Job = {
       visit: {
         visit_id: id, route_id: input.route_id ?? "JOB-" + id, customer_id: customerId, property_id: propertyId,
         visit_date: input.visit_date, status: "scheduled", notes: input.notes, crew_id: input.crew_id, duration_minutes: 0,
-        appointment: { project_key: input.project_key, start_time: input.start_time },
+        appointment: { project_key: input.project_key, start_time: input.start_time, crew_instructions: input.crew_instructions },
       },
-      name, customer: customer.name, location: saved?.label ?? label, currency: "USD", terms_days: customer.payment_terms_days ?? 15,
+      name, customer: customer.name, location: location === customer.name ? "" : location,
+      currency: "USD", terms_days: customer.payment_terms_days ?? 15,
       lines: [{ description: name, quantity: "1", unit_price: price, amount: price }], issues: [],
       subtotal: price, tax_amount: "0", total: price,
     };

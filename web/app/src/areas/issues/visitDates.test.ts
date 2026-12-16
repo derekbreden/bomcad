@@ -65,13 +65,17 @@ it("changes one crew assignment without moving the rest of the booking", () => {
   const board = browserWork();
   const day = "2029-04-02";
   const visit = board.schedule({ source: "job", customer: "Hillside", name: "Steeple", crew_id: "West",
+    phone: "402-555-0132", crew_instructions: "Bell tower entrance", notes: "Office copy",
     price: "85", visit_date: day, start_time: "09:00:00", repeat: { cadence: "weekly", count: 3 } });
   const series = () => board.jobs().filter(job => job.visit.route_id === visit.route_id).map(job => job.visit);
   expect(() => board.move([visit.visit_id], day, "2029-04-09", { crew_id: "East", start_time: "09:00:00" })).toThrow(/already has this visit/);
-  board.move([visit.visit_id], day, day, { crew_id: "East", start_time: "07:45:00" });
+  board.move([visit.visit_id], day, day, { crew_id: "East", start_time: "07:45:00", crew_instructions: "Use the loading dock" });
   expect(series().map(v => [v.crew_id, v.appointment?.start_time])).toEqual([
     ["East", "07:45:00"], ["West", "09:00:00"], ["West", "09:00:00"],
   ]);
+  expect(board.customers().find(c => c.customer_id === visit.customer_id)?.phone).toBe("402-555-0132");
+  expect(series().map(v => v.appointment?.crew_instructions)).toEqual(["Use the loading dock", "Bell tower entrance", "Bell tower entrance"]);
+  expect(series().map(v => v.notes)).toEqual(["Office copy", "Office copy", "Office copy"]);
 });
 
 it("starts Sparkline with four completed visits and keeps the next visits separate", () => {

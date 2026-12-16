@@ -6,6 +6,7 @@ import { formatShortDate, todayIsoDate } from "../../lib/format";
 import { getProfileConfig } from "../../lib/profiles";
 import { emitNavHints } from "../../lib/navHints";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
+import type { LiveServiceCustomer } from "../books/components/ServiceCrmPanel";
 
 export const sampleWork = inBrowserSample ? import("./sampleWork").then(({ browserWork }) => browserWork()) : undefined;
 
@@ -38,6 +39,7 @@ export async function projectMembers(tenant: string) {
 export interface VisitAssignment {
   start_time?: string;
   crew_id?: string;
+  crew_instructions?: string;
 }
 
 export interface Visit {
@@ -55,7 +57,7 @@ export interface Visit {
   photos?: { photo_id: string }[];
   billed_invoice_id?: string;
   billed_invoice_date?: string;
-  appointment?: { project_key?: string; start_time?: string };
+  appointment?: { project_key?: string; start_time?: string; crew_instructions?: string };
 }
 
 export interface Job {
@@ -102,6 +104,21 @@ export function useJobs(enabled = true) {
     enabled: (inBrowserSample || liveAuthenticated) && enabled,
     retry: false,
   });
+}
+
+export function useServiceCustomers(tenant: string, enabled = true) {
+  return useQuery({
+    queryKey: ["books-service-customers", tenant],
+    queryFn: async () => sampleWork ? (await sampleWork).customers() : bomcadApi.booksOp<LiveServiceCustomer[]>(tenant, "books.service.customers.list", {}),
+    enabled, retry: false, refetchOnMount: "always",
+  });
+}
+
+export function serviceLocation(site: LiveServiceCustomer["properties"][number], customer?: string) {
+  const region = [site.state, site.postal_code].filter(Boolean).join(" ");
+  const address = [site.street, site.city, region].filter(Boolean).join(", ");
+  const label = [site.street, address, customer].includes(site.label) ? "" : site.label;
+  return [label, address].filter(Boolean).join(" · ");
 }
 
 export function useWork() {

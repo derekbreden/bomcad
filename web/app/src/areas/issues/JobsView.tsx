@@ -156,11 +156,12 @@ function JobDetail({ job, work, onComplete, onSchedule }: { onSchedule: () => vo
         <div><dt>Payment</dt><dd>{visitTerms(job.terms_days)}</dd></div>
       </dl>
       {scheduled && work.canSchedule && visit.appointment && <button type="button" className="btn-link"
-        style={{ justifySelf: "start" }} onClick={() => setEditing(true)}>Change date, time or crew</button>}
+        style={{ justifySelf: "start" }} onClick={() => setEditing(true)}>Edit visit</button>}
       {editing && <EditVisit work={work} job={job} onClose={() => setEditing(false)} />}
-      {(job.location || visit.notes) && <div className="work-note">
+      {(job.location || visit.appointment?.crew_instructions || visit.notes) && <div className="work-note work-form">
         {job.location && <strong>{job.location}</strong>}
-        {visit.notes && <p>{visit.notes}</p>}
+        {visit.appointment?.crew_instructions && <div><small>Crew instructions</small><p>{visit.appointment.crew_instructions}</p></div>}
+        {visit.notes && <div><small>Private visit notes</small><p>{visit.notes}</p></div>}
       </div>}
       {work.crewNotes && !visit.billed_invoice_id && (scheduled || complete) && <button type="button" className="btn-link"
         style={{ justifySelf: "start" }} onClick={() => work.crewNotes?.(visit)}>Crew notes &amp; time</button>}

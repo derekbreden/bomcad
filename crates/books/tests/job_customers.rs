@@ -231,3 +231,57 @@ fn reassigning_one_visit_leaves_the_rest_of_the_series_and_the_agreement_intact(
     assert_eq!(before[1].total, changed.total);
     assert_eq!(before[1].terms_days, changed.terms_days);
 }
+
+#[test]
+fn booking_instructions_stay_separate_from_field_logs_and_follow_only_the_changed_visit() {
+    let (_dir, ws) = shop();
+    let plan = json!({
+        "source":"job", "name":"Skylights", "customer":"Mason's", "price":"80",
+        "visit_date":"2027-01-05", "crew_id":"West", "repeat":{"cadence":"weekly", "count":2},
+        "location":"42 Oak Lane", "phone":" 402-555-0111 ", "crew_instructions":" Side door ",
+        "notes":"Ask the office", "sign_off":owner()
+    });
+    let first = schedule_visit(&ws, from_value(plan).unwrap()).unwrap();
+    let customer = list_service_customers(&ws)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.customer_id == first.customer_id)
+        .unwrap();
+    assert_eq!(customer.phone.as_deref(), Some("402-555-0111"));
+    bomcad_books::record_route_visit(
+        &ws,
+        from_value(json!({
+            "field_entry_id":"note", "visit_id":first.visit_id, "visit_date":first.visit_date,
+            "route_id":first.route_id, "status":"scheduled", "notes":"Contacted the manager",
+            "sign_off":owner()
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let change =
+        |instructions: &str| {
+            bomcad_books::move_visits(&ws, from_value(json!({
+            "visit_ids":[first.visit_id], "from": first.visit_date, "to": first.visit_date,
+            "assignment":{"crew_id":"East","crew_instructions":instructions}, "sign_off":owner()
+        })).unwrap()).unwrap();
+            list_jobs(&ws).unwrap()
+        };
+    let jobs = change(" Meet at the front ");
+    let instructions = |j: &bomcad_books::Job| {
+        j.visit
+            .appointment
+            .as_ref()
+            .unwrap()
+            .crew_instructions
+            .clone()
+    };
+    assert_eq!(instructions(&jobs[0]).as_deref(), Some("Meet at the front"));
+    assert_eq!(instructions(&jobs[1]).as_deref(), Some("Side door"));
+    let jobs = change(" ");
+    assert_eq!(instructions(&jobs[0]), None);
+    assert_eq!(
+        jobs[0].visit.notes.as_deref(),
+        Some("Ask the office\nContacted the manager")
+    );
+    assert_eq!(jobs[1].visit.notes.as_deref(), Some("Ask the office"));
+}

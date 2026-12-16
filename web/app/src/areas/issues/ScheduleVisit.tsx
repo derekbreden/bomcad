@@ -1,14 +1,13 @@
 import { visitDates, visitTerms, type VisitSeries } from "./visitDates";
 import { createPortal } from "react-dom";
 import { useId, useState, type FormEvent } from "react";
-import { useQuery } from "@tanstack/react-query";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { formatShortDate, todayIsoDate } from "../../lib/format";
 import { SearchSelect } from "../books/components/SearchSelect";
 import type { LiveServiceCustomer } from "../books/components/ServiceCrmPanel";
 import { CreateProjectModal } from "./IssueModals";
-import { sampleWork, type Job, type Visit, type useWork } from "./work";
+import { sampleWork, serviceLocation, useServiceCustomers, type Job, type Visit, type useWork } from "./work";
 
 type Work = ReturnType<typeof useWork>;
 
@@ -46,12 +45,14 @@ export type ScheduleInput = {
   property_id?: string;
   payment_terms_days?: number;
   customer?: string;
+  phone?: string;
   location?: string;
   visit_date: string;
   repeat?: VisitSeries;
   start_time?: string;
   project_key?: string;
   crew_id?: string;
+  crew_instructions?: string;
   notes?: string;
 }
 
@@ -80,11 +81,7 @@ export function ScheduleVisit({ work, previous, onClose, onSaved, date, crew, in
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const formId = useId();
-  const customers = useQuery({
-    queryKey: ["books-service-customers", tenant],
-    queryFn: async () => sampleWork ? (await sampleWork).customers() : bomcadApi.booksOp<LiveServiceCustomer[]>(tenant, "books.service.customers.list", {}),
-    enabled: !previous, retry: false,
-  });
+  const customers = useServiceCustomers(tenant, !previous);
   const choices = (customers.data ?? []).filter(c => c.active !== false).sort((a,b) => a.name.localeCompare(b.name));
   const newAccount = creating || choices.length === 0;
   const customer = newAccount ? undefined : choices.find(c => c.customer_id === customerId);
@@ -107,10 +104,11 @@ export function ScheduleVisit({ work, previous, onClose, onSaved, date, crew, in
         source: "job", name: text("job"), price: text("price"), taxable: !!text("taxable"),
         location: text("location") || undefined,
         ...(customer ? { customer_id: customerId, property_id: text("property") || undefined } :
-          { customer: newName.trim(), payment_terms_days: Number(terms) }),
+          { customer: newName.trim(), phone: text("phone") || undefined, payment_terms_days: Number(terms) }),
       }),
       visit_date: first, repeat, start_time: time ? time + ":00" : undefined,
       project_key: project || undefined, crew_id: text("crew") || undefined, notes: text("notes") || undefined,
+      crew_instructions: text("instructions") || undefined,
     };
     setBusy(true); setError("");
     try {
@@ -154,11 +152,16 @@ export function ScheduleVisit({ work, previous, onClose, onSaved, date, crew, in
                 </button>)}
                 {customer && <span className="cell-muted">{visitTerms(customer.payment_terms_days ?? 15)}</span>}
               </div>
-              {newAccount && !matches.length && <label className="field">Payment terms (days)
-                <input type="number" className="input num" name="terms" inputMode="numeric" min="0" max="365" required value={terms}
-                  onChange={event => setTerms(event.target.value)} />
-                {terms !== "" && Number.isInteger(+terms) && +terms >= 0 && +terms <= 365 && <span className="cell-muted">{visitTerms(+terms)}</span>}
-              </label>}
+              {newAccount && !matches.length && <div className="form-grid">
+                <label className="field">Customer phone (optional)
+                  <input type="tel" name="phone" className="input" autoComplete="off" />
+                </label>
+                <label className="field">Payment terms (days)
+                  <input type="number" className="input num" name="terms" inputMode="numeric" min="0" max="365" required value={terms}
+                    onChange={event => setTerms(event.target.value)} />
+                  {terms !== "" && Number.isInteger(+terms) && +terms >= 0 && +terms <= 365 && <span className="cell-muted">{visitTerms(+terms)}</span>}
+                </label>
+              </div>}
               {(customer || newAccount) && <div className="field" key={customer?.customer_id ?? ""}>
                 <div className="work-row">
                   <label htmlFor={formId + "-site"}>Service location{!sites.length && " (optional)"}</label>
@@ -169,7 +172,7 @@ export function ScheduleVisit({ work, previous, onClose, onSaved, date, crew, in
                 {sites.length && !addSite ? <select className="select" id={formId + "-site"} name="property" required
                   defaultValue={customerId === initialCustomerId ? initialPropertyId : undefined}>
                   {sites.length > 1 && <option value="">Choose a location</option>}
-                  {sites.map(p => <option key={p.property_id} value={p.property_id}>{p.label}</option>)}
+                  {sites.map(p => <option key={p.property_id} value={p.property_id}>{serviceLocation(p, customer?.name) || p.label}</option>)}
                 </select> : <input className="input" id={formId + "-site"} name="location" autoComplete="off"
                   list={billing ? formId + "-addresses" : undefined} required={addSite} pattern=".*\S.*" />}
                 {billing && <datalist id={formId + "-addresses"}><option value={billing}>Billing address</option></datalist>}
@@ -199,8 +202,12 @@ export function ScheduleVisit({ work, previous, onClose, onSaved, date, crew, in
         <label className="field">Assigned to<input className="input" name="crew" list={formId+"-crews"} placeholder="Person or crew"
           defaultValue={previous?.visit.crew_id ?? crew} /></label>
         <datalist id={formId+"-crews"}>{work.crews.map((crew) => <option value={crew} key={crew} />)}</datalist>
+        <label className="field">Crew instructions<textarea className="textarea" name="instructions" rows={2} /></label>
+        <details>
+          <summary>Private visit notes</summary>
+          <textarea className="textarea" aria-label="Private visit notes" name="notes" rows={2} />
+        </details>
         <ProjectField work={work} value={project} onChange={setProject} />
-        <label className="field">Visit notes<textarea className="textarea" name="notes" rows={2} /></label>
         {error && <p role="alert">{error}</p>}
       </form>
     </DrawerModal>

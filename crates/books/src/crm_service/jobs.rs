@@ -8,6 +8,8 @@ use chrono::NaiveTime;
 pub struct Appointment {
     pub start_time: Option<NaiveTime>,
     pub project_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crew_instructions: Option<String>,
     pub name: String,
     /// The price agreed for this visit survives rate changes on the route.
     pub lines: Vec<RouteLineItem>,
@@ -56,6 +58,7 @@ pub struct ScheduleVisit {
     pub start_time: Option<NaiveTime>,
     pub project_key: Option<String>,
     pub crew_id: Option<String>,
+    pub crew_instructions: Option<String>,
     pub notes: Option<String>,
     #[serde(flatten)]
     pub source: JobSource,
@@ -80,6 +83,7 @@ pub enum JobSource {
         customer_id: Option<String>,
         property_id: Option<String>,
         customer: Option<String>,
+        phone: Option<String>,
         location: Option<String>,
     },
 }
@@ -167,6 +171,7 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
             customer_id,
             property_id,
             customer,
+            phone,
             location,
         } => {
             let mut accounts = customer_accounts(ws)?;
@@ -234,7 +239,7 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
                 let location = clean(location).unwrap_or_else(|| customer.clone());
                 let request = serde_json::from_value(serde_json::json!({
                     "customer_id": format!("CUST-JOB-{number}"), "name": customer,
-                    "payment_terms_days": payment_terms_days,
+                    "payment_terms_days": payment_terms_days, "phone": clean(phone),
                     "properties": [{ "property_id": site, "label": location }]
                 }))?;
                 let (customer, event) = prepare_customer(ws, request, &actor.id)?;
@@ -269,6 +274,7 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
         appointment: Some(Appointment {
             start_time: req.start_time,
             project_key,
+            crew_instructions: clean(req.crew_instructions),
             name: route.name,
             lines: route.line_items,
         }),
@@ -377,6 +383,7 @@ fn check_slot(others: &[RouteVisit], visit: &RouteVisit) -> ErpResult<()> {
 pub struct VisitAssignment {
     pub crew_id: Option<String>,
     pub start_time: Option<NaiveTime>,
+    pub crew_instructions: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -427,6 +434,9 @@ pub fn move_visits(ws: &BooksWorkspace, req: MoveVisits) -> ErpResult<Vec<RouteV
                 )
             })?;
             appointment.start_time = assignment.start_time;
+            if assignment.crew_instructions.is_some() {
+                appointment.crew_instructions = clean(assignment.crew_instructions.clone());
+            }
             visit.crew_id = clean(assignment.crew_id.clone());
         }
         check_slot(&visits, &visit)?;

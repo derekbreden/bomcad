@@ -1,9 +1,10 @@
 import { useId, useState } from "react";
-import { ChevronLeft, ChevronRight } from "lucide-react";
+import { ChevronLeft, ChevronRight, Route } from "lucide-react";
 import { DrawerModal } from "../../components/DrawerModal";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { countOf, formatShortDate, todayIsoDate } from "../../lib/format";
 import { dayAfter } from "./visitDates";
+import { CrewRoute, useCrewRoutes } from "./CrewRoute";
 import { jobStatus, sampleWork, visitTime, type Job, type VisitAssignment, type useWork } from "./work";
 
 const weekday = new Intl.DateTimeFormat("en", { weekday: "short", timeZone: "UTC" });
@@ -30,6 +31,7 @@ export function EditVisit({ work, job, onClose }: { work: Work; job: Job; onClos
       await changeVisits(work, [visit.visit_id], visit.visit_date, String(data.get("date")), {
         start_time: time ? time + ":00" : undefined,
         crew_id: String(data.get("crew") ?? "").trim() || undefined,
+        crew_instructions: String(data.get("instructions") ?? "").trim(),
       });
       onClose();
     } catch (err) {
@@ -48,6 +50,7 @@ export function EditVisit({ work, job, onClose }: { work: Work; job: Job; onClos
       <label className="field">Start time (optional)<input className="input" type="time" name="time" defaultValue={visit.appointment?.start_time?.slice(0,5)} /></label>
       <label className="field">Assigned to<input className="input" name="crew" defaultValue={visit.crew_id} list={form+"-crews"} placeholder="Unassigned" /></label>
       <datalist id={form+"-crews"}>{work.crews.map(crew => <option value={crew} key={crew} />)}</datalist>
+      <label className="field">Crew instructions<textarea className="textarea" name="instructions" rows={3} defaultValue={visit.appointment?.crew_instructions} /></label>
       {error && <p role="alert">{error}</p>}
     </form>
   </DrawerModal>;
@@ -58,17 +61,22 @@ export function VisitCalendar({ work, openJob, day, crew, onChange }: {
   day: string; crew: string; onChange: (value: { day: string; crew: string }) => void;
 }) {
   const [selected, setSelected] = useState<string[]>([]);
+  const [route, setRoute] = useState(false);
   const [target, setTarget] = useState(dayAfter(day, 1));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const today = todayIsoDate();
   const monday = weekOf(day);
+  const sunday = dayAfter(monday, 6);
   const jobs = work.jobs.data ?? [];
   const { crews } = work;
-  const shown = jobs.filter(({ visit }) => !crew || visit.crew_id === crew);
+  const shown = jobs.filter(({ visit }) => visit.visit_date >= monday && visit.visit_date <= sunday && (!crew || visit.crew_id === crew))
+    .sort((a, b) => (a.visit.appointment?.start_time ?? "24:00").localeCompare(b.visit.appointment?.start_time ?? "24:00"));
   const onDay = shown.filter(({ visit }) => visit.visit_date === day);
-  const scheduled = onDay.filter(({visit}) => visit.status === "scheduled");
+  const scheduled = onDay.filter(({visit}) => visit.status === "scheduled" && !visit.billed_invoice_id);
+  const schedule = useCrewRoutes(work, crew, onDay);
+  const assigned = schedule.routes.size > 0;
   const pick = (date: string, nextCrew = crew) => {
     if (!date || busy) return;
     setSelected([]); onChange({ day: date, crew: nextCrew }); setTarget(dayAfter(date, 1)); setError(""); setNotice("");
@@ -95,10 +103,16 @@ export function VisitCalendar({ work, openJob, day, crew, onChange }: {
           <button className="icon-btn" aria-label="Next week" disabled={busy} onClick={() => pick(dayAfter(day,7))}><ChevronRight size={16} /></button>
           <button className="btn" disabled={busy} onClick={() => pick(today)}>Today</button>
         </div>
-        <select className="select" aria-label="Filter by crew" disabled={busy} value={crew} onChange={event => pick(day, event.target.value)}>
-          <option value="">All crews</option>
-          {crews.map(name => <option key={name}>{name}</option>)}
-        </select>
+        <div className="visit-controls">
+          <select className="select" aria-label="Filter by crew" disabled={busy} value={crew} onChange={event => pick(day, event.target.value)}>
+            <option value="">All crews</option>
+            {crews.map(name => <option key={name}>{name}</option>)}
+          </select>
+          {work.canSchedule && assigned && <button className="btn" disabled={busy} onClick={() => {
+            schedule.refresh();
+            setRoute(true);
+          }}><Route size={15} />Crew route</button>}
+        </div>
       </div>
       <div className="visit-days">
         {Array.from({ length: 7 }, (_, n) => {
@@ -108,8 +122,11 @@ export function VisitCalendar({ work, openJob, day, crew, onChange }: {
               aria-label={`${formatShortDate(date, true)}, ${countOf(active.length, "visit")}`} onClick={() => pick(date)}>
             <small>{weekday.format(new Date(date))}</small><b>{Number(date.slice(-2))}</b>
             <span className="visit-dots">{active.slice(0,5).map(job => <i key={job.visit.visit_id} className={jobStatus(job) === "On hold" ? "blocked" : ""} />)}</span>
-            <span className="visit-times">{active.slice(0,4).map(({visit,customer}) =>
-              <span key={visit.visit_id}><b>{visitTime(visit)}</b> {customer}</span>)}
+            <span className="visit-times">{active.slice(0,4).map(job => {
+              const status = jobStatus(job);
+              return <span key={job.visit.visit_id}><b>{visitTime(job.visit) || "Time open"}</b> {job.customer}
+                {status !== "Scheduled" && status !== "Ready" && <small> · {status}</small>}</span>;
+            })}
               {active.length > 4 && <span>+ {active.length - 4} more</span>}
             </span>
           </button>;
@@ -123,13 +140,18 @@ export function VisitCalendar({ work, openJob, day, crew, onChange }: {
         </button>}
       </div>
       {notice && <p role="status">{notice}</p>}
+      {work.canSchedule && (route || (crew && assigned)) &&
+        <CrewRoute key={JSON.stringify([work.tenant, day, crew, route])} open={route} schedule={schedule}
+          day={day} crew={crew} onClose={() => setRoute(false)} />}
       {onDay.map(job => {
         const {visit} = job;
+        const location = crew && schedule.locations.get(visit.visit_id);
         return <div className="visit-shift" key={visit.visit_id}>
           {work.canSchedule && visit.status === "scheduled" && <input type="checkbox" disabled={busy} aria-label={`Move ${job.customer}`}
             checked={selected.includes(visit.visit_id)} onChange={e => setSelected(e.target.checked ? [...selected, visit.visit_id] : selected.filter(id => id !== visit.visit_id))} />}
           <button className="work-row work-entry" disabled={busy} onClick={() => openJob(job)}>
-            <span><strong>{job.name}</strong><small>{job.customer} · {visit.crew_id || "Unassigned"}</small></span>
+            <span><strong>{job.name}</strong><small>{job.customer}{!crew && " · " + (visit.crew_id || "Unassigned")}</small>
+              {location && <small>{location}</small>}</span>
             <span><strong>{visitTime(visit) || "Time open"}</strong><small>{jobStatus(job)}</small></span>
             <ChevronRight size={14} />
           </button>
