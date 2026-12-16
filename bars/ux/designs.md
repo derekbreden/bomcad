@@ -274,6 +274,15 @@ filename, a 375-pixel browser check kept the whole control in view and reopened 
 actual downloaded draft through it. A clean browser opened the reviewed $895 copy
 with the same job and line items. A fresh phone visit still has to make that choice.
 
+A reader who expected to revise his price chose the PDF offer but downloaded the editable
+$1,185 draft and found it again by job name. In a separate visit, the customer needed a
+clean copy, and Ray chose the sponsored offer at position two. He entered $260 in parts
+and $400 in labor. Review estimate left him near Download editable copy, so he scrolled
+up for Download PDF. He opened the actual one-page file in the study viewer, checked both
+lines and $660 before tax, and kept it. A scripted phone-width comparison put Download PDF
+and Print in the first view on entry to the customer copy and preserved the same total.
+The physical phone’s Files app and printing remain open.
+
 ## Ruth needs to distinguish two checks for the same amount
 
 Ruth was checking a bank CSV against a client's Excel register. She chose
@@ -828,6 +837,13 @@ pickup. She changed “bike shop inventory app track tube sizes on phone” to �
 shared inventory app download” and chose Itemlist for search and team sharing. She wanted
 to check the phone download and the cost for two. The cash receipt offer stayed out of both
 searches. She would keep Square, the shared sheet and a shelf check in the meantime.
+
+A separate team-server check used two sign-ins and a fictional 26 × 1.75 Schrader tube.
+Both phone-width sessions found it by valve name and saw four in Tube bin A. The owner
+saved a count of three. The clerk’s open page still showed four until a browser reload.
+The two sign-ins shared a company on a disposable local server. The published team route
+requires a reachable HTTPS server and company membership. Jo’s visit ended before either
+step.
 
 ## A written price for a customer tomorrow
 

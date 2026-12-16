@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode, type Ref } from "react";
 import { ArrowRight, Download, Printer } from "lucide-react";
 import { salesCopyBody, salesCopyHtml, salesCopyStem, type SalesCustomerCopy } from "../SalesCustomerCopy";
 import { printDocument } from "../../../lib/printDocument";
@@ -28,9 +28,10 @@ function useDownloadPdf(copy: SalesCustomerCopy) {
   return download?.copy === copy ? download : undefined;
 }
 
-export function GuestSalesReview({ record, revision, onDownload, afterDownload, onRevise, onConvert, onSelectRevision }: {
+export function GuestSalesReview({ record, revision, actionsRef, onDownload, afterDownload, onRevise, onConvert, onSelectRevision }: {
   record: GuestSalesRecord;
   revision: GuestSalesRevision;
+  actionsRef: Ref<HTMLDivElement>;
   onDownload: () => void;
   afterDownload: ReactNode;
   onRevise: () => void;
@@ -46,7 +47,7 @@ export function GuestSalesReview({ record, revision, onDownload, afterDownload, 
   const currentRevision = revision.revision === record.revisions.length;
   const editing = !salesFieldsEqual(record.draft, record.revisions[record.revisions.length - 1].fields);
   return <>
-    <div className="gs-output-actions">
+    <div className="gs-output-actions" ref={actionsRef} role="group" aria-label="Customer copy actions" tabIndex={-1}>
       {pdf?.url
         ? <a className="btn btn-primary" href={pdf.url} download={stem + ".pdf"}><Download size={15} /> Download PDF</a>
         : !pdf?.failed && <button type="button" className="btn btn-primary" disabled>Preparing PDF…</button>}

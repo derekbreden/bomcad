@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { FileUp, Plus, Search } from "lucide-react";
 import "../SalesQuotes.css";
 import "../SalesCustomerCopy.css";
@@ -31,9 +31,16 @@ export function GuestSales({ kind, onOpenKind }: {
   const [saved, setSaved] = useState<GuestSalesRecord[]>([]);
   const [lastDownload, setLastDownload] = useState<{ recordId: string; name: string; from: "record" | "storage" }>();
   const editablePicker = useRef<HTMLInputElement>(null);
+  const reviewActions = useRef<HTMLDivElement>(null);
+  const previousView = useRef(view);
   const originatingEstimate = record.sourceEstimate && readGuestSale(record.sourceEstimate);
   const matching = saved.filter(entry => [entry.draft.customer, entry.draft.job, entry.id]
     .some(value => value.toLowerCase().includes(search.trim().toLowerCase())));
+
+  useLayoutEffect(() => {
+    if (typeof view === "number" && typeof previousView.current !== "number") reviewActions.current?.focus();
+    previousView.current = view;
+  }, [view]);
 
   const persist = (next: GuestSalesRecord, previous?: GuestSalesRecord) => {
     const stored = writeGuestSale(next, previous);
@@ -143,7 +150,7 @@ export function GuestSales({ kind, onOpenKind }: {
           })}
         </ul>
       </> : <p>{`Your ${record.kind}s will appear here as you write them.`}</p>}
-    </section> : revision ? <GuestSalesReview record={record} revision={revision}
+    </section> : revision ? <GuestSalesReview record={record} revision={revision} actionsRef={reviewActions}
       onDownload={() => downloadCopy("record")} afterDownload={recordCopyDetails}
       onRevise={() => setView("edit")}
       onConvert={record.kind === "estimate" && revision.revision === record.revisions.length ? convert : undefined}
