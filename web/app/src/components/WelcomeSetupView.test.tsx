@@ -146,7 +146,8 @@ describe("first run", () => {
     const requests: CapturedRequest[] = [];
     serve({ auth_mode: "local_single_owner" }, requests);
     renderWelcome("onboarding");
-    fireEvent.click(screen.getByRole("button", { name: "Track an estimate" }));
+    fireEvent.click(screen.getByRole("button", { name: "Write and revise an estimate" }));
+    expect(screen.getByRole("heading", { name: "Write and revise an estimate" })).toBeInTheDocument();
     expect(screen.getByLabelText("Open in")).toHaveValue("service-estimates");
     expect(screen.getByLabelText("Business type")).toHaveValue("local_service");
     fireEvent.change(screen.getByLabelText("Company name"), { target: { value: "Fernridge Electric" } });
@@ -219,7 +220,7 @@ describe("first run", () => {
     expect(screen.getByLabelText("Business type")).toHaveValue("smb_general");
 
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
-    expect(screen.getByRole("button", { name: "Track an estimate" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Write and revise an estimate" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Set up a company" }));
     expect(screen.getByLabelText("Company name")).toHaveFocus();
     fireEvent.change(screen.getByLabelText("Business type"), { target: { value: "local_service" } });

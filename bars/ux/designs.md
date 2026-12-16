@@ -102,6 +102,15 @@ reopened the $1,305 revision. He had to check which copy was newer when the brow
 added a number to its filename. A separate browser check reopened both versions after
 the prototype gave each one a revision number in its filename and save message.
 
+A reader starting by name expected to find and revise a quote by customer later. A
+matched offer promising that desktop route earned the click. At first open he thought
+Track an estimate required one already, so he chose Estimate and bill a job. He
+reopened his $775 estimate in Books and went back to his pad for revisions. With the
+same offer and results, the staged Write and revise an estimate choice took the next
+reader to Sales. He saved and reopened his $955 draft and found Revise quote. A separate
+check used that route to change a saved $430 quote to $572.50 and find the revision
+again after relaunch.
+
 A reader starting by name searched “simple electrician estimate and invoice template
 Mac free.” He wanted the same parts and hours to carry from the quote to the bill. The
 working-file offer stayed out of those results. He chose Invoice Simple and the replay
