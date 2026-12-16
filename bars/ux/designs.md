@@ -122,6 +122,15 @@ reader to Sales. He saved and reopened his $955 draft and found Revise quote. A 
 check used that route to change a saved $430 quote to $572.50 and find the revision
 again after relaunch.
 
+Two readers saw the same desktop revision offer and used the same preview build. The
+quoting guide sent one from the temporary form’s description to the Download section,
+where he chose Mac. The staged revision page showed the old and revised hours side by
+side and put Download for Mac next to the example. Both readers chose Write and revise an
+estimate, saved a garage quote and relaunched into the same draft. They saw Revise quote
+and left the change for a future call. The staged page took one click out of the download
+path. Neither reader searched for the saved draft or made a revision. Both noticed the
+test Mac’s account name when their new company opened.
+
 A reader starting by name searched “simple electrician estimate and invoice template
 Mac free.” He wanted the same parts and hours to carry from the quote to the bill. The
 working-file offer stayed out of those results. He chose Invoice Simple and the replay
@@ -526,6 +535,13 @@ coupler r2 and noted the left-curve snag. He wanted to know where the note would
 He downloaded the notebook and reopened the measurement and note in the portable copy.
 He skipped the optional photo. A separate check attached one and reopened it offline
 with the measurement.
+
+Another reader had bags of spare couplers and kept remeasuring the shanks. He refined
+“model railroad spare parts inventory with photos and measurements” to “Mac parts inventory
+app searchable custom fields photos offline.” He chose Retinelle for local photos and
+searchable measurements. Its [search guide](https://www.retinelle.app/features/search-and-filters/)
+describes filtering numeric custom fields. The model viewer offer stayed out of both
+searches. The visit ended at the click, and he would write lengths on the bags.
 
 ## Can Jo tell a caller to make the drive?
 
