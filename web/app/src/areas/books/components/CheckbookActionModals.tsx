@@ -195,6 +195,15 @@ const emptyCheckLine: CheckSplitDraft = {
   id: "chk-l-1", accountCode: "", amount: "", enterprise: "", fieldTract: "", memo: "",
 };
 
+function checkCents(text: string) {
+  const value = text.trim();
+  if (!value) return 0;
+  const match = /^(-?)\$?((?:\d{1,3}(?:,\d{3})+|\d*))(?:\.(\d{0,2}))?$/.exec(value);
+  if (!match || (!match[2] && !match[3])) return null;
+  const cents = Number(match[1] + match[2].replace(/,/g, "") + (match[3] ?? "").padEnd(2, "0"));
+  return Number.isSafeInteger(cents) ? cents : null;
+}
+
 export function CheckbookWriteCheckModal({
   open,
   onClose,
@@ -224,6 +233,7 @@ export function CheckbookWriteCheckModal({
   const [memo, setMemo] = useState("");
   const [checkStock, setCheckStock] = useState<"preprinted" | "blank">("preprinted");
   const [lines, setLines] = useState<CheckSplitDraft[]>([emptyCheckLine]);
+  const [checkAmount, setCheckAmount] = useState("");
   const [showTags, setShowTags] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
@@ -250,6 +260,7 @@ export function CheckbookWriteCheckModal({
     setPayeeName("");
     setMemo("");
     setLines([emptyCheckLine]);
+    setCheckAmount("");
     setShowTags(false);
   }, [open, defaultBankAccount, bankAccounts]);
 
@@ -259,10 +270,15 @@ export function CheckbookWriteCheckModal({
     }
   }, [open, nextNumQuery.data]);
 
-  const totalAmount = useMemo(
-    () => normalizeZero(lines.reduce((sum, l) => sum + parseDecimal(l.amount), 0)),
-    [lines],
-  );
+  const split = lines.length > 1;
+  const allocated = split ? lines : [{ ...lines[0], amount: checkAmount }];
+  const written = checkCents(checkAmount);
+  const amounts = allocated.map(line => checkCents(line.amount));
+  const invalid = written === null || amounts.includes(null);
+  const remaining = (written ?? 0) - amounts.reduce<number>((sum, value) => sum + (value ?? 0), 0);
+  const difference = formatMoney(Math.abs(remaining) / 100);
+  const unbalanced = invalid || (split && (!written || written < 0 || remaining !== 0 || amounts.includes(0)));
+
   const checkCategoryAccounts = useMemo(
     () => allAccounts.filter((a) => a.active && a.code !== bankAccount),
     [allAccounts, bankAccount],
@@ -273,47 +289,31 @@ export function CheckbookWriteCheckModal({
       pushToast({ tone: "warn", title: "Enter a payee name" });
       return;
     }
+    if (written === null || unbalanced) {
+      pushToast({ tone: "warn", title: invalid ? "Enter amounts in dollars and cents" : "Match the categories to the check amount" });
+      return;
+    }
     if (lines.some((l) => !checkCategoryAccounts.some((a) => a.code === l.accountCode))) {
       pushToast({ tone: "warn", title: "Choose a category for each line" });
       return;
     }
-    const hasInvalidLine = lines.some((l) => {
-      const raw = l.amount.trim();
-      const parsed = Number(raw.replace(/[$,\s]/g, ""));
-      return !Number.isFinite(parsed) || normalizeZero(parsed) === 0;
-    });
-    if (hasInvalidLine) {
-      pushToast({
-        tone: "warn",
-        title: "Give each line an amount",
-        detail: "A credit, such as a co-op patronage credit, goes in as a negative amount.",
-      });
+    const netTotal = written / 100;
+    if (netTotal <= 0) {
+      pushToast({ tone: "warn", title: "Enter a check amount greater than zero" });
       return;
     }
 
-    const cleanedLines = lines.map((l) => {
+    const cleanedLines = allocated.map((l, index) => {
       const dims: Record<string, string> = {};
       if (l.enterprise.trim()) dims.enterprise = l.enterprise.trim();
       if (l.fieldTract.trim()) dims.field_tract = l.fieldTract.trim();
       return {
         account_code: l.accountCode.trim(),
-        amount: parseDecimal(l.amount).toFixed(2),
+        amount: (amounts[index]! / 100).toFixed(2),
         memo: l.memo.trim() || memo.trim() || `Check to ${payeeName.trim()}`,
         ...(Object.keys(dims).length > 0 ? { dimensions: dims } : {}),
       };
     });
-
-    const netTotal = normalizeZero(
-      cleanedLines.reduce((sum, l) => sum + parseDecimal(l.amount), 0),
-    );
-    if (netTotal <= 0) {
-      pushToast({
-        tone: "warn",
-        title: "The check comes to $0.00 or less",
-        detail: "Credits can bring a check down, but its lines must add up to more than zero.",
-      });
-      return;
-    }
 
     if (!isLiveServerConnected) {
       const bankName = bankAccounts.find((a) => a.code === bankAccount)?.name ?? `Account ${bankAccount}`;
@@ -443,7 +443,7 @@ export function CheckbookWriteCheckModal({
           <button
             type="button"
             className="btn"
-            disabled={submitting}
+            disabled={submitting || unbalanced}
             form="checkbook-write-check-form"
             onClick={(e) => {
               if (e.currentTarget.form?.reportValidity()) void submitCheck(true);
@@ -457,7 +457,7 @@ export function CheckbookWriteCheckModal({
             type="submit"
             form="checkbook-write-check-form"
             className="btn btn-primary"
-            disabled={submitting}
+            disabled={submitting || unbalanced}
             data-testid="checkbook-write-check-submit"
           >
             {submitting ? "Saving…" : "Save check"}
@@ -484,20 +484,24 @@ export function CheckbookWriteCheckModal({
             {payeeVendor1099 && <span className="cell-muted">Counts toward this vendor's 1099</span>}
           </div>
           <div className="field">
-            <label htmlFor="cb-chk-amt-0">Amount</label>
-            {lines.length === 1 ? (
-              <input
-                id="cb-chk-amt-0"
-                className="input num"
-                inputMode="decimal"
-                placeholder="0.00"
-                value={lines[0].amount}
-                onChange={(e) => setLines((prev) => prev.map((r, i) => (i === 0 ? { ...r, amount: e.target.value } : r)))}
-                required
-              />
-            ) : (
-              <output id="cb-chk-amt-0" className="input num books-readonly" data-testid="checkbook-check-net-total">
-                {formatMoney(totalAmount)}
+            <label htmlFor="cb-chk-amt-0">{split ? "Check amount" : "Amount"}</label>
+            <input
+              id="cb-chk-amt-0"
+              className="input num"
+              inputMode="decimal"
+              placeholder="0.00"
+              value={checkAmount}
+              onChange={(e) => setCheckAmount(e.target.value)}
+              required
+            />
+            {(split || invalid) && (
+              <output className="cell-muted" style={unbalanced ? { color: "var(--warn-ink)" } : undefined} data-testid="checkbook-check-net-total">
+                {invalid ? "Use dollars and cents"
+                  : written <= 0 ? "Enter the check amount"
+                  : remaining > 0 ? difference + " left to assign"
+                  : remaining < 0 ? difference + " over the check amount"
+                  : amounts.includes(0) ? "Enter each category amount"
+                  : "Categories match"}
               </output>
             )}
           </div>
@@ -599,7 +603,7 @@ export function CheckbookWriteCheckModal({
             className="btn-link"
             onClick={() =>
               setLines((prev) => [
-                ...prev,
+                ...(prev.length === 1 ? [{ ...prev[0], amount: checkAmount }] : prev),
                 { ...emptyCheckLine, id: `chk-l-${Date.now()}-${prev.length}` },
               ])
             }

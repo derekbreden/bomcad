@@ -3812,13 +3812,39 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     fireEvent.click(print);
     fireEvent.submit(drawer.querySelector("form")!);
     expect(writes()).toHaveLength(0);
+    const written = within(drawer).getByLabelText("Check amount");
+    const total = within(drawer).getByTestId("checkbook-check-net-total");
+    const line = (n: number, value: string) =>
+      fireEvent.change(drawer.querySelector(`#cb-chk-line-amt-${n}`)!, { target: { value } });
+    expect(written).toHaveValue("250.00");
+    fireEvent.change(written, { target: { value: "$1,320.00" } });
+    line(0, "1000");
+    line(1, "32");
+    expect(total).toHaveTextContent("$288.00 left to assign");
+    expect(save).toBeDisabled();
+    expect(print).toBeDisabled();
+    fireEvent.submit(drawer.querySelector("form")!);
+    expect(writes()).toHaveLength(0);
+    line(1, "320.01");
+    expect(total).toHaveTextContent("$0.01 over the check amount");
+    line(1, "320.001");
+    expect(total).toHaveTextContent("Use dollars and cents");
+    expect(save).toBeDisabled();
+    line(1, "320");
+    expect(total).toHaveTextContent("Categories match");
+    expect(print).toBeEnabled();
+    line(0, "1,350.05");
+    line(1, "-30.05");
+    expect(save).toBeEnabled();
+    expect(written).toHaveValue("$1,320.00");
     fireEvent.click(within(drawer).getByLabelText("Remove category 2"));
+    expect(within(drawer).getByLabelText("Amount")).toHaveValue("$1,320.00");
     fireEvent.click(save);
     await waitFor(() => expect(writes()).toHaveLength(1));
     expect(writes()[0].body).toMatchObject({
       bank_account_code: "1100",
       payee_name: "Lakeshore Bulk Fuel & Oil",
-      lines: [expect.objectContaining({ account_code: "6190", amount: "250.00" })],
+      lines: [expect.objectContaining({ account_code: "6190", amount: "1320.00" })],
     });
   });
 
