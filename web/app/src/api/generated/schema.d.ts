@@ -2619,6 +2619,23 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/tenants/{tenant}/issues/{issue_key}/contacts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Record a private support contact or schedule the next one */
+        post: operations["record_support_contact"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tenants/{tenant}/issues/{issue_key}/links": {
         parameters: {
             query?: never;
@@ -5611,6 +5628,8 @@ export type components = {
             /** Format: uint32 */
             seq?: number;
         };
+        /** @enum {string} */
+        ContactAction: "plan" | "reply" | "ask" | "withdraw";
         ConvertEstimateToSalesOrderRequest: {
             company?: string;
             currency?: string;
@@ -7204,6 +7223,14 @@ export type components = {
             qty?: unknown;
             reason?: string;
             selections?: unknown;
+        };
+        RecordContactRequest: {
+            action: components["schemas"]["ContactAction"];
+            /** Format: uint64 */
+            expected_version: number;
+            next_at?: string | null;
+            next_step?: string | null;
+            note?: string | null;
         };
         RecordDeploymentRequest: {
             /** Format: date */
@@ -14802,6 +14829,44 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["IssueComment"];
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    record_support_contact: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                issue_key: string;
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecordContactRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: components["schemas"]["IssueDetail"];
                     };
                 };
             };

@@ -839,6 +839,13 @@ components:
           minimum: 0
           type: integer
       type: object
+    ContactAction:
+      enum:
+        - plan
+        - reply
+        - ask
+        - withdraw
+      type: string
     ConvertEstimateToSalesOrderRequest:
       properties:
         company:
@@ -4937,6 +4944,31 @@ components:
         reason:
           type: string
         selections: {}
+      type: object
+    RecordContactRequest:
+      properties:
+        action:
+          $ref: "#/components/schemas/ContactAction"
+        expected_version:
+          format: uint64
+          minimum: 0
+          type: integer
+        next_at:
+          anyOf:
+            - format: date-time
+              type: string
+            - type: "null"
+        next_step:
+          anyOf:
+            - type: string
+            - type: "null"
+        note:
+          anyOf:
+            - type: string
+            - type: "null"
+      required:
+        - expected_version
+        - action
       type: object
     RecordDeploymentRequest:
       properties:
@@ -16809,6 +16841,55 @@ paths:
         - issues
       x-bomcad-access:
         allow_agent: true
+        kind: tenant
+        permissions:
+          - write_draft
+  /api/tenants/{tenant}/issues/{issue_key}/contacts:
+    post:
+      operationId: record_support_contact
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: issue_key
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/RecordContactRequest"
+        required: true
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data:
+                        $ref: "#/components/schemas/IssueDetail"
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Record a private support contact or schedule the next one
+      tags:
+        - issues
+      x-bomcad-access:
+        allow_agent: false
         kind: tenant
         permissions:
           - write_draft
