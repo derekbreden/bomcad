@@ -40,7 +40,7 @@ pub fn bank_statement_document(
     let (prepared_by, reconciled_date) = if let Some(done) = &paper {
         (
             Some(done.completed_by.clone()),
-            Some(done.completed_at.date_naive()),
+            Some(done.completed_on),
         )
     } else if let Some(done) = signed {
         (done.prepared_by.clone(), done.completed_on)

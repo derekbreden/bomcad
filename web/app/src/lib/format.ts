@@ -127,7 +127,10 @@ export function validDate(value: unknown): value is string {
 }
 
 export function todayIsoDate(): string {
-  const d = new Date();
+  return localIsoDate(new Date());
+}
+
+export function localIsoDate(d: Date): string {
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, "0");
   const day = String(d.getDate()).padStart(2, "0");

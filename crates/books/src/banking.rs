@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use bomcad_erp_core::{
     AccountCode, AccountType, DimensionTags, ErpError, ErpResult, EventEnvelope, EventFilter,
-    EventStore, FiscalPeriod, JournalEntry, JournalLine, accounts,
+    EventStore, FiscalPeriod, JournalEntry, JournalLine, accounts, calendar::business_date,
 };
 
 use crate::accounts::{
@@ -501,6 +501,8 @@ pub struct ReconcileStatusRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompleteReconciliationRequest {
+    #[serde(default)]
+    pub utc_offset_minutes: Option<i16>,
     pub reconciliation_id: String,
     pub account_code: String,
     pub cutoff_date: NaiveDate,
@@ -648,6 +650,8 @@ struct UndepositedBatchPayload {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ReconciliationCompletedPayload {
+    #[serde(default)]
+    utc_offset_minutes: Option<i16>,
     #[serde(default)]
     prepared_by: Option<String>,
     #[serde(skip)]
@@ -2660,6 +2664,7 @@ pub fn complete_reconciliation(
     }
     let payload = ReconciliationCompletedPayload {
         prepared_by: Some(actor.display_name),
+        utc_offset_minutes: req.utc_offset_minutes,
         completed_on: None,
         reconciliation_id: req.reconciliation_id.trim().to_string(),
         account_code: report.account_code.clone(),
@@ -2845,6 +2850,8 @@ pub struct PaperReconcileToggleResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaperReconcileCompleteRequest {
     #[serde(default)]
+    pub utc_offset_minutes: Option<i16>,
+    #[serde(default)]
     pub reconciliation_id: Option<String>,
     pub account_code: String,
     #[serde(alias = "cutoff_date")]
@@ -2898,6 +2905,7 @@ pub struct PaperReconcileHistoryItem {
     pub status: String,
     pub completed_by: String,
     pub completed_at: chrono::DateTime<chrono::Utc>,
+    pub completed_on: NaiveDate,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reopened_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2926,6 +2934,8 @@ struct PaperReconcileTogglePayload {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PaperReconciliationCompletedPayload {
+    #[serde(default)]
+    utc_offset_minutes: Option<i16>,
     #[serde(default)]
     prepared_by: Option<String>,
     #[serde(default)]
@@ -3406,6 +3416,7 @@ pub fn paper_reconcile_complete(
 
     let payload = PaperReconciliationCompletedPayload {
         prepared_by: Some(actor.display_name),
+        utc_offset_minutes: req.utc_offset_minutes,
         period_start: report.period_start,
         reconciliation_id: recon_id.clone(),
         account_code: code.clone(),
@@ -3535,6 +3546,7 @@ fn reconciliation_history(
                     }
                 }),
                 completed_at: ev.recorded_at,
+                completed_on: business_date(ev.recorded_at, done.utc_offset_minutes),
                 reopened_at: None,
                 reopened_by: None,
                 reopen_reason: None,
@@ -4023,7 +4035,7 @@ fn load_statement_state(ws: &BooksWorkspace, account: &AccountCode) -> ErpResult
                     serde_json::from_value::<ReconciliationCompletedPayload>(ev.payload)
                     && &r.account_code == account
                 {
-                    r.completed_on = Some(ev.recorded_at.date_naive());
+                    r.completed_on = Some(business_date(ev.recorded_at, r.utc_offset_minutes));
                     active_reconciliations.insert(r.reconciliation_id.clone(), r);
                 }
             }
@@ -5544,6 +5556,7 @@ DATA:OFXSGML
         let loc_rec = complete_reconciliation(
             &ws,
             CompleteReconciliationRequest {
+                utc_offset_minutes: None,
                 reconciliation_id: "REC-LOC-2026-06".into(),
                 account_code: "2310".into(),
                 cutoff_date: d(2026, 6, 30),
@@ -5586,6 +5599,7 @@ DATA:OFXSGML
         let loan_rec = complete_reconciliation(
             &ws,
             CompleteReconciliationRequest {
+                utc_offset_minutes: None,
                 reconciliation_id: "REC-LOAN-2026-06".into(),
                 account_code: "2500".into(),
                 cutoff_date: d(2026, 6, 30),
@@ -5799,6 +5813,7 @@ DATA:OFXSGML
         let completed = paper_reconcile_complete(
             &ws,
             PaperReconcileCompleteRequest {
+                utc_offset_minutes: None,
                 reconciliation_id: Some("PAPER-JUN-2026".into()),
                 account_code: "1100".into(),
                 statement_date: d(2026, 6, 30),

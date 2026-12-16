@@ -366,7 +366,9 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     fireEvent.click(lock);
     const drawer = screen.getByTestId("banking-reconcile-drawer");
     expect(await within(drawer).findByRole("alert")).toHaveTextContent("An entry changed. Check your matches.");
-    expect(closes[0]).toMatchObject({ statement_opening: "1235.00", statement_closing: "0.00" });
+    expect(closes[0]).toMatchObject({
+      statement_opening: "1235.00", statement_closing: "0.00", utc_offset_minutes: -new Date().getTimezoneOffset() || 0,
+    });
     fireEvent.change(screen.getByLabelText("Statement date"), { target: { value: "2025-03-31" } });
     await within(drawer).findByText("Enter statement balances");
     expect(starting).toHaveValue("");
@@ -1784,7 +1786,8 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     });
     fireEvent.click(screen.getByTestId("paper-reconcile-complete-btn"));
     await waitFor(() => {
-      expect(requests.some((r) => r.path.endsWith("/books/op/books.reconcile.paper_complete"))).toBe(true);
+      expect(requests.find((r) => r.path.endsWith("/books/op/books.reconcile.paper_complete"))?.body)
+        .toMatchObject({ utc_offset_minutes: -new Date().getTimezoneOffset() || 0 });
     });
     bankView.unmount();
 
@@ -2228,7 +2231,8 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
               cleared_entry_ids: ["JE-0"],
               status: "completed",
               completed_by: "jerry",
-              completed_at: "2026-12-01T12:00:00Z",
+              completed_at: "2026-12-02T02:15:00Z",
+              completed_on: "2026-12-01",
             },
           ],
         });
@@ -2506,6 +2510,8 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     await waitFor(() => {
       expect(screen.getByTestId("paper-reconcile-panel")).toHaveTextContent("Prairie Co-op Bill Payment");
       expect(screen.getByTestId("paper-reconcile-history-card")).toHaveTextContent(/Nov 30, 2026.*jerry/);
+      expect(screen.getByTestId("paper-reconcile-history-card")).toHaveTextContent("Dec 1, 2026");
+      expect(screen.getByTestId("paper-reconcile-history-card")).not.toHaveTextContent("Dec 2, 2026");
     });
     fireEvent.click(screen.getByTestId("paper-reconcile-pdf-btn"));
     await waitFor(() => {

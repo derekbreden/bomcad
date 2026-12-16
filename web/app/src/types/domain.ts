@@ -440,6 +440,7 @@ export interface InspectorProperty {
 export interface InspectorSection {
   title: string;
   items: InspectorProperty[];
+  action?: { label: string; onClick: () => void };
 }
 
 export interface SapSourceLineage {
@@ -2134,6 +2135,11 @@ export interface CreateSalesQuoteRequest {
 }
 
 export interface AwardSalesQuoteRequest {
+  company?: string;
+  plant?: string;
+  part_id?: string;
+  requested_ship_date?: string;
+  production_start?: string;
   selected_qty: string | number;
   customer_po?: string;
   create_work_order?: boolean;
@@ -2494,6 +2500,7 @@ export interface SalesOrderBlocker {
 }
 
 export interface SalesOrderDiagnosticsResponse {
+  price_pending?: boolean;
   awaiting_production_until?: string | null;
   company: string;
   order: SalesOrderRecord;
@@ -2802,6 +2809,7 @@ export interface PaperReconcileToggleResult {
 }
 
 export interface PaperReconcileCompleteRequest {
+  utc_offset_minutes?: number;
   company?: string;
   reconciliation_id?: string;
   account_code: string;
@@ -3304,6 +3312,7 @@ export interface ItemWhereUsedResponse {
 // --- Sales Workbench (Shari) ---
 
 export interface SalesOrderReadinessEntry {
+  price_pending?: boolean;
   shipment_holds?: { line_no: number | null; title: string; scheduled_for: string | null }[];
   awaiting_production_until?: string | null;
   scheduled_count?: number;
@@ -4297,6 +4306,7 @@ export interface PaperReconcileHistoryItem {
   status: "completed" | "reopened";
   completed_by: string;
   completed_at: string;
+  completed_on?: string;
   reopened_at?: string | null;
   reopened_by?: string | null;
   reopen_reason?: string | null;

@@ -89,6 +89,7 @@ export function FeedReconciliation({
         });
       } else {
         await bomcadApi.booksOp(activeTenant, "books.reconcile.complete", {
+          utc_offset_minutes: -new Date().getTimezoneOffset(),
           ...statement,
           reconciliation_id: `RECON-${accountCode}-${date.replaceAll("-", "")}`,
           statement_opening: recorded.statement_opening,

@@ -6319,6 +6319,7 @@ mod tests {
         let completed = crate::banking::paper_reconcile_complete(
             &ws,
             crate::banking::PaperReconcileCompleteRequest {
+                utc_offset_minutes: Some(-360),
                 reconciliation_id: Some("PAPER-1100-20260630".into()),
                 account_code: "1100".into(),
                 statement_date: d(2026, 6, 30),
@@ -6342,6 +6343,19 @@ mod tests {
         .unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].status, "completed");
+        let signed = (history[0].completed_at - chrono::Duration::hours(6)).date_naive();
+        assert_eq!(history[0].completed_on, signed);
+        let statement = crate::banking::bank_statement_document(
+            &ws,
+            crate::banking::PaperReconcileStatusRequest {
+                account_code: "1100".into(),
+                statement_date: history[0].statement_date,
+                ending_balance: None,
+                opening_balance: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(statement.reconciled_date, Some(signed));
 
         let closed_jun = close_month(
             &ws,
@@ -7289,6 +7303,7 @@ mod tests {
         paper_reconcile_complete(
             &ws,
             PaperReconcileCompleteRequest {
+                utc_offset_minutes: None,
                 reconciliation_id: Some("PAPER-LOCK-2026".into()),
                 account_code: "1100".into(),
                 statement_date: d(2026, 6, 30),

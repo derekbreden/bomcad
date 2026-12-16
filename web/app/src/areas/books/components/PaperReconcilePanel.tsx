@@ -9,6 +9,7 @@ import { RowActionMenu } from "../../../components/RowActionMenu";
 import {
   countOf,
   formatMoney,
+  localIsoDate,
   formatShortDate,
   parseDecimal,
   todayIsoDate,
@@ -246,6 +247,7 @@ export function PaperReconcilePanel({
     try {
       const reconId = `PAPER-${accountCode}-${statementDate.replace(/-/g, "")}`;
       await bomcadApi.completePaperReconcile(activeTenant, {
+        utc_offset_minutes: -new Date().getTimezoneOffset(),
         company: companyCode,
         reconciliation_id: reconId,
         account_code: accountCode,
@@ -653,15 +655,15 @@ export function PaperReconcilePanel({
                     <tr key={`${item.source}-${item.reconciliation_id}`} data-testid={`paper-recon-history-${item.reconciliation_id}`}>
                       <td className="num date-cell lead-on-phone">
                         {formatShortDate(item.statement_date, true)}
-                        <div className="cell-muted">{item.source === "bank_feed" ? "Bank feed" : "Paper statement"}</div>
+                        <div className="cell-muted">{item.source === "bank_feed" ? "Bank feed" : "Statement"}</div>
                       </td>
                       <td data-label="Reconciled by">
                         <div>{item.completed_by || "—"}</div>
                         <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                           {item.status === "reopened" && item.reopened_at
-                            ? `Reopened ${formatShortDate(item.reopened_at, true)}${item.reopen_reason ? ` · ${item.reopen_reason}` : ""}`
+                            ? `Reopened ${formatShortDate(localIsoDate(new Date(item.reopened_at)), true)}${item.reopen_reason ? ` · ${item.reopen_reason}` : ""}`
                             : item.completed_at
-                              ? formatShortDate(item.completed_at, true)
+                              ? formatShortDate(item.completed_on ?? localIsoDate(new Date(item.completed_at)), true)
                               : null}
                         </div>
                       </td>

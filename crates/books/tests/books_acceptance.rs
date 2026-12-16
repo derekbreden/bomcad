@@ -500,6 +500,7 @@ date,id,description,amount
     let rec_chk = complete_reconciliation(
         &ws,
         CompleteReconciliationRequest {
+            utc_offset_minutes: None,
             reconciliation_id: "REC-CHK-2026-06".into(),
             account_code: "1100".into(),
             cutoff_date: d(2026, 6, 30),
@@ -516,6 +517,7 @@ date,id,description,amount
     let rec_card = complete_reconciliation(
         &ws,
         CompleteReconciliationRequest {
+            utc_offset_minutes: None,
             reconciliation_id: "REC-CARD-2026-06".into(),
             account_code: "2050".into(),
             cutoff_date: d(2026, 6, 30),
