@@ -11,6 +11,7 @@ use bomcad_issues::{
     DecideReleaseRequest, ReleaseDecision, ReleaseReview, ReleaseTicket,
     Deployment, RecordDeploymentRequest, RecordReplyRequest, ReleaseDelivery, ReleaseFollowUps,
     ReportFollowUp, ReportReply,
+    AdjustPurchaseBudgetRequest, BudgetEntry, BudgetPurchase, PurchaseBudget,
     SprintVelocityEntry, StatusCategory, TransitionIssueRequest, UpdateIssueRequest,
     UpdateProjectRequest, Workflow, WorkflowPreset, WorkflowStatus, WorkflowTransition,
 };
@@ -158,6 +159,23 @@ pub async fn release_review(
 ) -> ApiResult<ReleaseReview> {
     let review = IssueEngine::release_review(&ctx.db, ctx.actor(), &path.project_key, &path.sprint_id)?;
     Ok(ApiOk::ok(review).with_tenant(ctx.tenant()))
+}
+
+pub async fn purchase_budgets(
+    ctx: TenantContext,
+    PathParams(path): PathParams<ProjectPath>,
+) -> ApiResult<Vec<PurchaseBudget>> {
+    let budgets = IssueEngine::purchase_budgets(&ctx.db, ctx.actor(), &path.project_key)?;
+    Ok(ApiOk::ok(budgets).with_tenant(ctx.tenant()))
+}
+
+pub async fn adjust_purchase_budget(
+    ctx: TenantContext,
+    PathParams(path): PathParams<ProjectPath>,
+    JsonBody(request): JsonBody<AdjustPurchaseBudgetRequest>,
+) -> ApiResult<Vec<PurchaseBudget>> {
+    let budgets = IssueEngine::adjust_purchase_budget(&ctx.db, ctx.actor(), &path.project_key, request)?;
+    Ok(ApiOk::ok(budgets).with_tenant(ctx.tenant()))
 }
 
 pub async fn release_follow_ups(
@@ -608,6 +626,45 @@ impl_object_schema!(ReleaseFollowUps, "ReleaseFollowUps", {
     "ready": u32,
     "corrections": u32,
     "waiting": u32,
+});
+
+impl_object_schema!(BudgetEntry, "BudgetEntry", {
+    "action": String,
+    "key": String,
+    "quote": String,
+    "revision": u64,
+    "amount_cents": i64,
+    "by": String,
+    "actor_id": String,
+    "at": DateTime<Utc>,
+    "reason": String,
+});
+
+impl_object_schema!(BudgetPurchase, "BudgetPurchase", {
+    "key": String,
+    "title": String,
+    "quote": String,
+    "amount_cents": i64,
+    "status": String,
+});
+
+impl_object_schema!(PurchaseBudget, "PurchaseBudget", {
+    "account": String,
+    "currency": String,
+    "limit_cents": Option<i64>,
+    "committed_cents": i64,
+    "available_cents": Option<i64>,
+    "elsewhere_cents": i64,
+    "requests": Vec<BudgetPurchase>,
+    "history": Vec<BudgetEntry>,
+    "stamp": String,
+    "can_adjust": bool,
+});
+
+impl_object_schema!(AdjustPurchaseBudgetRequest, "AdjustPurchaseBudgetRequest", {
+    "stamp": String,
+    "limit_cents": i64,
+    "reason": String,
 });
 
 impl_object_schema!(ReleaseReview, "ReleaseReview", {

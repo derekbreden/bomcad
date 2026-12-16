@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { IssueRecord } from "../../api/issuesClient";
-import { cents, purchase, sharingBudget, signedSteps, supplierRevision } from "./purchase";
+import { cents, purchase, signedSteps, supplierRevision } from "./purchase";
 import { purchaseCopy } from "./purchaseCopy";
 import { sampleIssues } from "./sampleIssues";
 import { purchaseDraft, purchaseFields } from "./PurchaseFields";
@@ -20,17 +20,66 @@ describe("Capital purchases", () => {
     expect(purchaseFields({ ...draft, price: "999999999999.99" })).toBeNull();
   });
 
-  it("compares only other submitted offers against the same company, board, budget and currency", async () => {
+  it("commits the winning request only, releases it once and signs a separate budget change", async () => {
     const { issues } = sampleIssues("2026-12-15");
-    const lift = (await issues.getIssue(tenant, "CAP-1")).issue;
-    const trailer = (await issues.getIssue(tenant, "CAP-2")).issue;
-    const other = (patch: Partial<IssueRecord>): IssueRecord => ({ ...trailer, key: "OTHER-1", ...patch });
-    expect(sharingBudget(lift, [
-      lift, trailer, trailer, other({ company: "US01" }), other({ project_key: "OTHER" }),
-      other({ status: "draft" }), other({ status: "decided" }),
-      other({ custom_fields: { purchase: { ...purchase(trailer), account: "Equipment" } } }),
-      other({ custom_fields: { purchase: { ...purchase(trailer), currency: "GBP" } } }),
-    ])).toEqual([{ key: "CAP-2", title: trailer.title, amount: 230000 }]);
+    const book = async () => (await issues.purchaseBudgets(tenant, "CAP"))[0];
+    const action = async (key: string, action: string, balance?: number) => {
+      const { issue } = await issues.getIssue(tenant, key);
+      return issues.transitionIssue(tenant, key, { expected_version: issue.version, action, comment: "Fleet",
+        budget_available_cents: balance });
+    };
+    const adjust = (stamp: string, limit_cents: number) =>
+      issues.adjustPurchaseBudget(tenant, "CAP", { stamp, limit_cents, reason: "Additional allocation" });
+    const initial = await book();
+    expect(initial).toMatchObject({ limit_cents: 500000, available_cents: 500000, committed_cents: 0 });
+    expect(initial.history).toMatchObject([{ action: "opening", amount_cents: 500000, by: "Sam Bell", key: "CAP-1" }]);
+    expect(initial.requests.map(r => r.amount_cents)).toEqual([480000, 230000]);
+    await expect(action("CAP-2", "Verify budget", 700000)).rejects.toThrow();
+    await action("CAP-2", "Verify budget", 500000);
+    const candidates = await book();
+    const results = await Promise.allSettled(["CAP-1", "CAP-2"].map(key => action(key, "Approve purchase")));
+    expect(results.map(r => r.status)).toEqual(["fulfilled", "rejected"]);
+    expect(await book()).toMatchObject({ committed_cents: 480000, available_cents: 20000 });
+    await expect(adjust(candidates.stamp, 710000)).rejects.toThrow();
+    await expect(adjust((await book()).stamp, 479999)).rejects.toThrow();
+    await action("CAP-1", "Reopen");
+    expect(await book()).toMatchObject({ committed_cents: 0, available_cents: 500000 });
+    await action("CAP-2", "Approve purchase");
+    await action("CAP-1", "Submit request");
+    await expect(action("CAP-1", "Verify budget", 500000)).rejects.toThrow();
+    const latest = await book();
+    expect(latest.available_cents).toEqual(270000);
+    await adjust(latest.stamp, 710000);
+    await expect(adjust(latest.stamp, 720000)).rejects.toThrow();
+    await action("CAP-1", "Verify budget", 480000);
+    await action("CAP-1", "Approve purchase", 480000);
+    const final = await book();
+    expect(final.available_cents).toBe(0);
+    expect(final.history.filter(h => h.action === "release").map(h => h.amount_cents)).toEqual([480000]);
+    expect(final.history.filter(h => h.action === "limit")).toHaveLength(1);
+  });
+
+  it("shares the amount across boards without disclosing other requests, signatures or notes", async () => {
+    const { issues, addProject } = sampleIssues("2026-12-15");
+    const { issue } = await issues.getIssue(tenant, "CAP-1");
+    await issues.transitionIssue(tenant, issue.key, {
+      expected_version: issue.version, action: "Approve purchase", comment: "Confidential approval",
+    });
+    addProject({ key: "OPS", name: "Operations", workflow_preset: "capex" });
+    for (const currency of ["USD", "CAD"]) {
+      await issues.createIssue(tenant, {
+        title: "Safety inspection", project_key: "OPS", description: "Keep equipment in service.",
+        custom_fields: { purchase: { ...purchase(issue), currency, account: " fleet   EQUIPMENT ", quote: "OP-20" } },
+      });
+    }
+    const [original] = await issues.purchaseBudgets(tenant, "CAP");
+    await issues.adjustPurchaseBudget(tenant, "CAP", { stamp: original.stamp, limit_cents: 510000, reason: "Confidential review" });
+    const other = await issues.purchaseBudgets(tenant, "OPS");
+    const shared = other.find(b => b.currency === "USD")!;
+    expect(shared).toMatchObject({ available_cents: 30000, elsewhere_cents: 480000, requests: [] });
+    expect(shared.history.map(h => h.action).sort()).toEqual(["limit", "opening"]);
+    expect(JSON.stringify(other)).not.toMatch(/CF-1048|Confidential|CAP-1|Sam Bell|truck 6/i);
+    expect(other.find(b => b.currency === "CAD")).toMatchObject({ available_cents: null, committed_cents: 0, history: [] });
   });
 
   it("binds exact terms to each decision, signs a new budget after revisions and withholds stale copies", async () => {
@@ -48,7 +97,7 @@ describe("Capital purchases", () => {
     await step("Recheck budget");
     await expect(step("Approve purchase")).rejects.toThrow();
     for (const invalid of [undefined, 479999, -25, 480000.5]) await expect(step("Verify budget", invalid)).rejects.toThrow();
-    await step("Verify budget", 480000);
+    await step("Verify budget", 500000);
     await step("Approve purchase");
     const original = issue;
     const proposal = supplierRevision(original)!;

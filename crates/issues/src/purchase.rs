@@ -11,7 +11,7 @@ use crate::store::format_utc;
 
 const OFFER: &str = "purchase";
 const LOG: &str = "purchase_log";
-const MAX_CENTS: i64 = 99_999_999_999_999;
+pub(crate) const MAX_CENTS: i64 = 99_999_999_999_999;
 
 fn invalid(message: &str) -> ErpError {
     ErpError::Validation(message.into())
@@ -107,6 +107,7 @@ pub(crate) fn check_edit(issue: &Issue, request: &UpdateIssueRequest) -> ErpResu
 }
 
 pub(crate) fn record(
+    conn: &rusqlite::Connection,
     issue: &mut Issue,
     actor: &Actor,
     request: &TransitionIssueRequest,
@@ -114,7 +115,11 @@ pub(crate) fn record(
 ) -> ErpResult<()> {
     let balance = request.budget_available_cents;
     if balance.is_some()
-        && !(issue.custom_fields.contains_key(OFFER) && request.action == "Verify budget")
+        && !(issue.custom_fields.contains_key(OFFER)
+            && matches!(
+                request.action.as_str(),
+                "Verify budget" | "Approve purchase"
+            ))
     {
         return Err(invalid(
             "Record the available amount when verifying the budget.",
@@ -149,10 +154,11 @@ pub(crate) fn record(
     {
         return Err(invalid("Verify the budget for these terms first."));
     }
+    let checked = crate::budgets::verify(conn, issue, offer, action, balance)?;
     let entry = json!({
         "revision": revision, "action": action, "by": actor.display_name, "actorId": actor.id,
         "at": format_utc(now), "note": request.comment.as_deref().unwrap_or_default().trim(),
-        "offer": offer, "title": issue.title, "purpose": issue.description, "balance": balance,
+        "offer": offer, "title": issue.title, "purpose": issue.description, "balance": checked,
     });
     issue
         .custom_fields

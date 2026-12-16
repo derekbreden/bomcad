@@ -1134,3 +1134,195 @@ fn release_delivery_follows_each_report_through_partial_rollout_failure_and_reop
         .push(bomcad_erp_core::CompanyCode::new("Z9"));
     assert!(Tickets::release_follow_ups(&db, &outside, "MOB").is_err());
 }
+
+#[test]
+fn concurrent_signatures_commit_once_and_reopening_releases_the_original_terms() {
+    let db = TenantDb::open_in_memory().unwrap();
+    let first = actor("Pat", Role::Engineer);
+    let second = actor("Max", Role::Engineer);
+    let finance = actor("Zoe", Role::Engineer);
+    let admin = actor("Lena", Role::Admin);
+    project(&db, &first, "CAP", "capex");
+    project(&db, &second, "OPS", "capex");
+    let request_for = |project: &str, account: &str, currency: &str, quote: &str| {
+        let ticket=Tickets::create_issue(&db,&finance,request(json!({
+            "project_key":project,"title":format!("Private {quote}"), "description":"Safe lifting",
+            "custom_fields":{"purchase":{"account":account,"currency":currency,"supplier":"Shop","quote":quote,
+            "price_cents":230000,"extras_cents":25000,"terms":"Delivered"}}
+        }))).unwrap();
+        let review = take(&db, &finance, &ticket, "Submit request", "Use in the shop").unwrap();
+        take(&db, &finance, &review, "Verify budget", "After repairs").unwrap()
+    };
+    let first_request = request_for("CAP", "Fleet   equipment", "USD", "A");
+    let second_request = request_for("OPS", "  FLEET equipment ", "USD", "B");
+    let budget = |project: &str| {
+        Tickets::purchase_budgets(&db, &admin, project)
+            .unwrap()
+            .into_iter()
+            .find(|b| b.currency == "USD")
+            .unwrap()
+    };
+    assert_eq!(budget("CAP").available_cents, Some(500_000));
+    assert_eq!(budget("CAP").history[0].action, "opening");
+    assert_eq!(budget("CAP").history[0].by, "Zoe");
+    assert_eq!(budget("OPS").history[0].by, "");
+    let barrier = std::sync::Barrier::new(2);
+    let approve = |lead: &Actor, ticket: &IssueDetail| {
+        barrier.wait();
+        take(
+            &db,
+            lead,
+            ticket,
+            "Approve purchase",
+            "Use these exact terms",
+        )
+    };
+    let (a, b) = std::thread::scope(|threads| {
+        let a = threads.spawn(|| approve(&first, &first_request));
+        let b = threads.spawn(|| approve(&second, &second_request));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert_ne!(a.is_ok(), b.is_ok());
+    let (owner, accepted, other, blocked) = if let Ok(ticket) = a {
+        (&first, ticket, &second, second_request)
+    } else {
+        (&second, b.unwrap(), &first, first_request)
+    };
+    let winner = &accepted.issue.project_key;
+    let losing = &blocked.issue.project_key;
+    let blocked_fund = budget(losing);
+    assert_eq!(blocked_fund.committed_cents, 255000);
+    assert_eq!(blocked_fund.elsewhere_cents, 255000);
+    assert_eq!(blocked_fund.available_cents, Some(245000));
+    assert_eq!(blocked_fund.requests.len(), 1);
+    assert!(
+        !serde_json::to_string(&blocked_fund)
+            .unwrap()
+            .contains(&accepted.issue.title)
+    );
+    assert!(take(&db, other, &blocked, "Approve purchase", "Insufficient").is_err());
+    let mut fields = json!(accepted.issue.custom_fields);
+    fields["purchase"]["account"] = json!("Renamed");
+    fields["purchase"]["currency"] = json!("CAD");
+    assert!(
+        Tickets::update_issue(
+            &db,
+            owner,
+            &accepted.issue.key,
+            request(json!({
+                "expected_version":accepted.issue.version, "custom_fields":fields
+            }))
+        )
+        .is_err()
+    );
+    let archive = |value: bool| {
+        let project = Tickets::get_project(&db, &admin, winner).unwrap();
+        Tickets::update_project(
+            &db,
+            &admin,
+            winner,
+            request(json!({
+                "expected_version":project.version,"archived":value,"name":"Equipment"
+            })),
+        )
+        .unwrap();
+    };
+    archive(true);
+    assert_eq!(budget(losing).available_cents, Some(245000));
+    assert!(
+        take(
+            &db,
+            other,
+            &blocked,
+            "Approve purchase",
+            "Still insufficient"
+        )
+        .is_err()
+    );
+    archive(false);
+    let canada = request_for(losing, "Fleet equipment", "CAD", "Canada");
+    take(&db, other, &canada, "Approve purchase", "Canadian fleet").unwrap();
+    assert_eq!(budget(losing).available_cents, Some(245000));
+    let adjust = |actor: &Actor, stamp: &str, limit: i64| {
+        Tickets::adjust_purchase_budget(
+            &db,
+            actor,
+            losing,
+            request(json!({
+                "stamp":stamp,"limit_cents":limit,"reason":"Reallocated from a cancelled repair"
+            })),
+        )
+    };
+    assert!(adjust(other, &blocked_fund.stamp, 600000).is_err());
+    assert!(adjust(&admin, &blocked_fund.stamp, 240000).is_err());
+    let opened = take(&db, owner, &accepted, "Reopen", "Different price").unwrap();
+    assert_eq!(budget(losing).available_cents, Some(500000));
+    assert_eq!(
+        budget(winner)
+            .history
+            .iter()
+            .filter(|h| h.action == "release")
+            .count(),
+        1
+    );
+    assert!(adjust(&admin, &blocked_fund.stamp, 600000).is_err());
+    take(
+        &db,
+        other,
+        &blocked,
+        "Approve purchase",
+        "Capacity released",
+    )
+    .unwrap();
+    let mut fields = json!(opened.issue.custom_fields);
+    fields["purchase"]["quote"] = json!("C");
+    fields["purchase"]["price_cents"] = json!(260000);
+    let changed = Tickets::update_issue(
+        &db,
+        owner,
+        &opened.issue.key,
+        request(json!({
+            "expected_version":opened.issue.version,"custom_fields":fields
+        })),
+    )
+    .unwrap();
+    let review = take(
+        &db,
+        owner,
+        &changed,
+        "Submit request",
+        "Included installation",
+    )
+    .unwrap();
+    let verify = |available: i64| {
+        Tickets::transition_issue(
+            &db,
+            &finance,
+            &review.issue.key,
+            request(json!({
+                "expected_version":review.issue.version,"action":"Verify budget","comment":"Reviewed remaining funds",
+                "budget_available_cents":available
+            })),
+        )
+    };
+    assert!(verify(500000).is_err());
+    let before = budget(losing);
+    adjust(&admin, &before.stamp, 540000).unwrap();
+    assert!(adjust(&admin, &before.stamp, 700000).is_err());
+    assert!(verify(540000).is_err());
+    let verified = verify(285000).unwrap();
+    take(&db, owner, &verified, "Approve purchase", "New terms").unwrap();
+    assert_eq!(budget(winner).available_cents, Some(0));
+    assert_eq!(budget(winner).committed_cents, 540000);
+    assert!(
+        !serde_json::to_string(&budget(winner))
+            .unwrap()
+            .contains("cancelled repair")
+    );
+    let mut outsider = actor("external", Role::Admin);
+    outsider
+        .allowed_companies
+        .push(bomcad_erp_core::CompanyCode::new("Z9"));
+    assert!(Tickets::purchase_budgets(&db, &outsider, losing).is_err());
+    assert!(adjust(&outsider, &budget(losing).stamp, 600000).is_err());
+}

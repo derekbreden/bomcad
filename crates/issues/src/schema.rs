@@ -43,6 +43,16 @@ CREATE TABLE IF NOT EXISTS issues_sprints (
 CREATE INDEX IF NOT EXISTS idx_issues_sprints_project_state
     ON issues_sprints (project_key, state, created_at);
 
+CREATE TABLE IF NOT EXISTS issues_purchase_limits (
+    id INTEGER PRIMARY KEY,
+    company TEXT NOT NULL,
+    project_key TEXT NOT NULL REFERENCES issues_projects(project_key),
+    account TEXT NOT NULL,
+    currency TEXT NOT NULL,
+    entry TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_issues_limits_company ON issues_purchase_limits(company, id);
+
 CREATE TABLE IF NOT EXISTS issues_release_decisions (
     id        INTEGER PRIMARY KEY,
     sprint_id TEXT NOT NULL REFERENCES issues_sprints(id),

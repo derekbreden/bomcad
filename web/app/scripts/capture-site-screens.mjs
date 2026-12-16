@@ -220,7 +220,7 @@ try {
       await button("Save changes").click();
       await sign("Submit request", "Keep the Friday slot and add the warranty.");
       await button("Verify budget").click();
-      await drawer.getByLabel(/Available in Fleet equipment/).fill("5000");
+      await drawer.getByText(/5,000.00 available in Fleet equipment/).waitFor();
       await reason.fill("Checked the fleet account after the van repair.");
       await confirm.scrollIntoViewIfNeeded();
       await record("capital-budget");

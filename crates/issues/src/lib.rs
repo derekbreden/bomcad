@@ -6,6 +6,8 @@
 #![forbid(unsafe_code)]
 
 mod board;
+mod budgets;
+pub use budgets::{AdjustPurchaseBudgetRequest, BudgetEntry, BudgetPurchase, PurchaseBudget};
 mod delivery;
 pub use delivery::{
     Deployment, RecordDeploymentRequest, RecordReplyRequest, ReleaseDelivery, ReleaseFollowUps,

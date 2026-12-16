@@ -4,7 +4,7 @@ import { ArrowDown, ArrowRightLeft, ArrowUp, Check, CheckSquare, ChevronDown, Gr
 import {
   type BoardColumn, type BoardView, type IssueFilterParams, type IssuePriority,
   type IssueProject, type IssueRecord, type IssueSprint, type IssueType, type LinkedEntityKind,
-  type ProjectMetrics, type StatusCategory, type WorkflowPreset,
+  type ProjectMetrics, type PurchaseBudget, type StatusCategory, type WorkflowPreset,
 } from "../../api/issuesClient";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { requestedStart } from "../../lib/studios";
@@ -20,7 +20,8 @@ import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import { outsideSprint } from "./release";
 import { ReleasePanel } from "./ReleaseReview";
 import { PurchaseCard } from "./PurchaseDecision";
-import { purchase } from "./purchase";
+import { budgetFor, purchase } from "./purchase";
+import { PurchaseBudgets, usePurchaseBudgets } from "./PurchaseBudgets";
 import { IssueDetailDrawer } from "./IssueDetailDrawer";
 import { CompleteSprintModal, CreateIssueModal, CreateProjectModal, CreateSprintModal, ProjectSettingsModal } from "./IssueModals";
 import {
@@ -30,7 +31,7 @@ import {
   RESOLUTION_LABELS, STATUS_CATEGORY_LABELS, statusCategoryColor,
 } from "./issueLabels";
 
-type IssuesTab = "board" | "release" | "backlog" | "list" | "metrics";
+type IssuesTab = "board" | "budgets" | "release" | "backlog" | "list" | "metrics";
 type ListSortKey = "key" | "title" | "priority" | "status" | "due" | "points";
 
 const LIST_LINKED_ENTITY_KINDS: LinkedEntityKind[] = [
@@ -146,10 +147,10 @@ function Decision({ issue }: { issue: IssueRecord }) {
 }
 
 function BoardTab({
-  narrow, totals, project, board, sprints, selectedSprintId, onSelectSprintId, memberNames, canWrite,
+  narrow, totals, project, board, budgets, sprints, selectedSprintId, onSelectSprintId, memberNames, canWrite,
   onSelectIssue, onDropIssue, onStartSprint, onOpenCreateSprint, onOpenCompleteSprint, startingSprintId,
 }: {
-  narrow: boolean; totals: ReactNode; project: IssueProject; board: BoardView | undefined; sprints: IssueSprint[]; selectedSprintId: string;
+  narrow: boolean; budgets?: PurchaseBudget[]; totals: ReactNode; project: IssueProject; board: BoardView | undefined; sprints: IssueSprint[]; selectedSprintId: string;
   onSelectSprintId: (id: string) => void; memberNames: Map<string, string>; canWrite: boolean;
   onSelectIssue: (key: string) => void; onDropIssue: (issue: IssueRecord, targetStatus: string) => void;
   onStartSprint: (sprint: IssueSprint) => void; onOpenCreateSprint: () => void;
@@ -369,7 +370,7 @@ function BoardTab({
                           <span style={{ marginLeft: "auto" }}><PriorityLabel priority={issue.priority} /></span>
                         </div>
                         <div style={S.cardTitle}>{issue.title}</div>
-                        {offer && <PurchaseCard issue={issue} offer={offer}
+                        {offer && <PurchaseCard issue={issue} offer={offer} budget={budgetFor(budgets, offer)}
                           lead={resolveIssueMemberName(project.lead_id, memberNames, "project lead")} />}
                         {(!offer || !!issue.blocked_by?.length) && <Decision issue={issue} />}
                         {issue.labels.length > 0 && (
@@ -798,7 +799,10 @@ function TicketBoard() {
   );
   const activeProjectKey = activeProject?.key ?? "";
   const software = !!activeProject && followsPreset(activeProject.workflow, "software");
-  const activeTab = view === "release" && !software ? "board" : view;
+  const purchases = !!activeProject && followsPreset(activeProject.workflow, "capex");
+  const [selectedBudget, setSelectedBudget] = useState("");
+  const budgets = usePurchaseBudgets(activeTenant, queriesEnabled && purchases ? activeProjectKey : undefined);
+  const activeTab = (view === "release" && !software || view === "budgets" && !purchases) ? "board" : view;
   usePageAddress(activeTenant, activeProjectKey && !pendingProjectFromHint
     ? issueHash(activeProjectKey, selectedIssueKey) : undefined);
   const members = membersQuery.data?.members ?? [];
@@ -1095,7 +1099,7 @@ function TicketBoard() {
       <div className="view-header ticket-heading">
         <div className="page-header-left" style={{ alignItems: "center" }}>
           <h1 className="view-title">Ticket board</h1>
-          <select className="select inline-select" aria-label="Select ticket project" data-testid="issues-project-select" value={activeProjectKey} onChange={(e) => { setSelectedProjectKey(e.target.value); setSelectedSprintId(""); if (view === "release") setActiveTab("board"); setFilterStatus(""); setAllProjects(false); }}>
+          <select className="select inline-select" aria-label="Select ticket project" data-testid="issues-project-select" value={activeProjectKey} onChange={(e) => { setSelectedProjectKey(e.target.value); setSelectedSprintId(""); if (view === "release" || view === "budgets") setActiveTab("board"); setFilterStatus(""); setAllProjects(false); }}>
             {projects.map((p) => <option key={p.key} value={p.key}>{p.key} · {p.name}{p.archived ? " (archived)" : ""}</option>)}
           </select>
           {!narrow && totals}
@@ -1122,6 +1126,7 @@ function TicketBoard() {
       <div className="subtabs" role="tablist" aria-label="Ticket views">
         {([
           { id: "board", label: "Board", testId: "issues-tab-board" },
+          ...(purchases ? [{ id: "budgets", label: "Budgets", testId: "issues-tab-budgets" }] : []),
           ...(software ? [{ id: "release", label: "Release", count: repliesDue, testId: "issues-tab-release" }] : []),
           { id: "backlog", label: "Backlog", testId: "issues-tab-backlog", count: board?.backlog_count },
           { id: "list", label: "List & Query", testId: "issues-tab-list" },
@@ -1136,13 +1141,17 @@ function TicketBoard() {
 
       {activeTab === "board" && activeProject && (
         <BoardTab
-          key={activeProjectKey + selectedSprintId} narrow={narrow} totals={totals} project={activeProject} board={board} sprints={sprints} selectedSprintId={selectedSprintId}
+          key={activeProjectKey + selectedSprintId} budgets={budgets.data} narrow={narrow} totals={totals} project={activeProject} board={board} sprints={sprints} selectedSprintId={selectedSprintId}
           onSelectSprintId={setSelectedSprintId} memberNames={memberNames} canWrite={canWrite}
           onSelectIssue={setSelectedIssueKey} onDropIssue={handleDropIssue} onStartSprint={handleStartSprint}
           onOpenCreateSprint={() => setCreateSprintOpen(true)} onOpenCompleteSprint={setCompleteSprintTarget}
           startingSprintId={startingSprintId}
         />
       )}
+
+      {activeTab === "budgets" && purchases && <PurchaseBudgets key={activeProjectKey}
+        tenant={activeTenant} project={activeProjectKey} selected={selectedBudget} choose={setSelectedBudget}
+        open={setSelectedIssueKey} canWrite={canWrite} create={() => setCreateIssueOpen(true)} />}
 
       {activeTab === "release" && activeProject && (activeBoardSprint || sprints.length
         ? <ReleasePanel key={activeProjectKey + (activeBoardSprint ?? sprints[0]).id}
@@ -1362,6 +1371,10 @@ function TicketBoard() {
         const project = next.split("-")[0];
         if (project !== activeProjectKey) { setSelectedProjectKey(project); setSelectedSprintId(""); }
         setSelectedIssueKey(next);
+      }} onBudget={id => {
+        setSelectedIssueKey(null);
+        setSelectedBudget(id);
+        setActiveTab("budgets");
       }} onRelease={sprint => {
         setSelectedIssueKey(null);
         setSelectedSprintId(sprint);

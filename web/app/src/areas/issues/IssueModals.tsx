@@ -1,3 +1,4 @@
+import { usePurchaseBudgets } from "./PurchaseBudgets";
 import { PurchaseFields, purchaseDraft, purchaseFields } from "./PurchaseFields";
 import { emptyReference, linkedTicket, TicketPicker, type TicketReference } from "./TicketPicker";
 import { inBrowserSample } from "../../lib/browserSample";
@@ -357,6 +358,7 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
   const { busy, error, setError, run } = useModalSubmit("Create ticket");
   const [offer, setOffer] = useState(purchaseDraft());
   const capital = projects.some(p => p.key === form.projectKey && followsPreset(p.workflow, "capex"));
+  const budgets = usePurchaseBudgets(tenant, open && capital ? form.projectKey : undefined);
   const purchase = capital ? purchaseFields(offer) : null;
   const [ticket, setTicket] = useState<TicketReference | null>(null);
   const reference = ticket && linkedTicket(ticket);
@@ -440,7 +442,7 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
         </Field>
         </>}
       </div>
-      {capital ? <PurchaseFields draft={offer} onChange={setOffer} /> : <>
+      {capital ? <PurchaseFields budgets={budgets.data} draft={offer} onChange={setOffer} /> : <>
       <Field label="Title" htmlFor="issue-title-input">
         <input id="issue-title-input" data-testid="issue-title-input" className="input" value={form.title} onChange={(ev) => setForm((f) => ({ ...f, title: ev.target.value }))} placeholder="Summarize the work or defect" maxLength={240} required />
       </Field>

@@ -5,6 +5,7 @@ import type {
 import { sampleCompanies, type SampleProfile } from "../../lib/studios";
 import type { QuoteStudy } from "../engineering/quoteStudy";
 import type { TenantMemberDto } from "../../types/domain";
+import { sampleBudgets } from "./sampleBudgets";
 import { sampleRelease } from "./sampleRelease";
 import { listSampleIssues } from "./sampleIssueList";
 import seed from "../../../../../crates/samples/src/software_project.json";
@@ -21,6 +22,7 @@ type BoardActions = Pick<typeof issuesApi,
   "listProjects" | "createProject" | "updateProject" | "getBoard" | "getMetrics" |
   "listIssues" | "createIssue" | "getIssue" | "updateIssue" | "transitionIssue" | "addComment" |
   "addLink" | "removeLink" | "listSprints" | "createSprint" | "startSprint" | "completeSprint" | "releaseReview" | "decideRelease"
+  | "purchaseBudgets" | "adjustPurchaseBudget"
   | "releaseFollowUps" | "recordDeployment" | "recordReleaseReply"
 >;
 
@@ -208,6 +210,7 @@ export function sampleIssues(today: string, profile: SampleProfile = "local_serv
     project.next_issue_number++;
     return detail;
   };
+  const budgets = sampleBudgets(details, projectFor);
   const release = sampleRelease(details, projects, sprints);
   const transition = (detail: IssueDetail, request: TransitionIssueRequest, by = "You") => {
     const { issue } = detail;
@@ -231,7 +234,7 @@ export function sampleIssues(today: string, profile: SampleProfile = "local_serv
       throw new Error("Record measured revisions on a fit review during verification.");
     }
     const verification = release.verify(detail, request, by, at);
-    recordPurchase(issue, request, by, at);
+    recordPurchase(issue, request, by, at, budgets.available(issue));
     const study = reviewedStudy(issue);
     if (study || fit) {
       const note = request.comment?.trim() ?? "";
@@ -281,6 +284,8 @@ export function sampleIssues(today: string, profile: SampleProfile = "local_serv
       return structuredClone(sprint);
     },
     releaseReview: async (_, key, id) => release.read(key, id),
+    purchaseBudgets: async (_, key) => budgets.read(key),
+    adjustPurchaseBudget: async (_, key, request) => budgets.adjust(key, request),
     releaseFollowUps: async (_, key) => release.outstanding(key),
     recordDeployment: async (_, key, id, request) => release.deploy(key, id, request),
     recordReleaseReply: async (_, key, id, request) => release.reply(key, id, request),

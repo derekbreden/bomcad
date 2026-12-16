@@ -5,7 +5,8 @@ import { issueLink } from "./ticketAddress";
 import { emptyReference, linkedTicket, TicketPicker } from "./TicketPicker";
 import { BudgetCheck } from "./PurchaseFields";
 import { ComparePurchase, decisionOwner, EditPurchase, PurchaseDecision } from "./PurchaseDecision";
-import { cents, cost, currentApproval, purchase, signedSteps, total, type Offer } from "./purchase";
+import { usePurchaseBudgets } from "./PurchaseBudgets";
+import { budgetFor, budgetId, cents, cost, currentApproval, purchase, signedSteps, total, type Offer } from "./purchase";
 import { EngineeringDecision } from "./EngineeringDecision";
 import { CheckCorrection, FitDecision } from "./FitDecision";
 import { fitReview, fitSignatures, fitVerified, type FitVerification } from "./fitReview";
@@ -85,11 +86,12 @@ export interface IssueDetailDrawerProps {
   canWrite: boolean;
   onClose: () => void;
   onSelectIssue: (issueKey: string) => void;
+  onBudget?: (id: string) => void;
   onRelease?: (sprint: string) => void;
   onMutated: () => void;
 }
 
-export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sprints, members, canWrite, onClose, onSelectIssue, onRelease, onMutated }: IssueDetailDrawerProps) {
+export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sprints, members, canWrite, onClose, onSelectIssue, onBudget, onRelease, onMutated }: IssueDetailDrawerProps) {
   const queryClient = useQueryClient();
   const { pushToast, reportApiError } = useAppState();
   const openRecord = useOpenRecord();
@@ -113,6 +115,10 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
   const [editingPurchase, setEditingPurchase] = useState<Offer | boolean>(false);
   const [comparing, setComparing] = useState<Offer>();
   const offer = issue && purchase(issue);
+  const budgets = usePurchaseBudgets(tenant, offer ? issue?.project_key : undefined);
+  const budget = budgetFor(budgets.data, offer);
+  const available = budget?.available_cents;
+  const short = !!offer && available != null && available < total(offer);
   const study = issue && reviewedStudy(issue);
   const fit = issue && fitReview(issue);
   const [checkingVersion, setCheckingVersion] = useState<number>();
@@ -123,7 +129,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
   const [drafts, setDrafts] = useState({ title: "", description: "", parent: "", points: "", estimate: "" });
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [copyAddress, setCopyAddress] = useState("");
-  const [transitionPrompt, setTransitionPrompt] = useState<{ version: number; transition: WorkflowTransition; order?: string; balance?: string; resolution: IssueResolution; failed?: boolean; comment: string } | null>(null);
+  const [transitionPrompt, setTransitionPrompt] = useState<{ version: number; transition: WorkflowTransition; order?: string; balance?: string; budgetStamp?: string; resolution: IssueResolution; failed?: boolean; comment: string } | null>(null);
   const [linkForm, setLinkForm] = useState(INITIAL_LINK_FORM);
   const linkTarget = linkForm.mode === "issue"
     ? linkedTicket(linkForm.ticket)
@@ -199,6 +205,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
       onMutated();
     } catch (err) {
       await queryClient.invalidateQueries({ queryKey: ["issues-detail", tenant, issueKey] });
+      if (offer) void budgets.refetch();
       reportApiError(label, err);
     } finally {
       setBusyAction(null);
@@ -243,7 +250,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
     if (tr.require_resolution || tr.require_comment || tr.outcome || tr.human_only || tr.lead_only) {
       const resolution = duplicate ? "duplicate" : openSubtasks.length ? "wont_do" : checking ? "done" :
         software && issue.issue_type === "bug" ? "fixed" : "done";
-      setTransitionPrompt({ version: issue.version, transition: tr, resolution, comment: "" });
+      setTransitionPrompt({ version: issue.version, transition: tr, resolution, comment: "", budgetStamp: budget?.stamp });
       return;
     }
     executeTransition(tr);
@@ -252,10 +259,12 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
   const staleDecision = transitionPrompt && transitionPrompt.version !== issue?.version;
   const limited = !!study && transitionPrompt?.transition.outcome === "limited_approval";
   const checkingBudget = offer && transitionPrompt?.transition.name === "Verify budget";
-  const balance = checkingBudget ? cents(transitionPrompt?.balance ?? "") : null;
+  const approving = offer && transitionPrompt?.transition.name === "Approve purchase";
+  const staleFunds = (checkingBudget || approving) && transitionPrompt?.budgetStamp !== budget?.stamp;
+  const balance = approving || checkingBudget ? available ?? cents(transitionPrompt?.balance ?? "") : null;
   const testResult = checking && transitionPrompt?.transition.require_resolution && positiveResolution(transitionPrompt.resolution);
   const unfinished = openSubtasks.length && transitionPrompt?.transition.require_resolution && positiveResolution(transitionPrompt.resolution);
-  const canConfirm = transitionPrompt && !unfinished && (!checkingBudget || (balance !== null && balance >= total(offer))) && (!limited || !!transitionPrompt.order) && !busyAction && !staleDecision &&
+  const canConfirm = transitionPrompt && !unfinished && (!(checkingBudget || approving) || (!!budget && !staleFunds && !budgets.isError && !budgets.isFetching && balance !== null && balance >= total(offer))) && (!limited || !!transitionPrompt.order) && !busyAction && !staleDecision &&
     (!(transitionPrompt.transition.require_comment || testResult) || Boolean(transitionPrompt.comment.trim()));
   const handleConfirmTransition = (ev: React.FormEvent) => {
     ev.preventDefault();
@@ -437,7 +446,8 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
           study && (fitProblem(study) ? tr.name === "Return for revision" : tr.name === "Record verification" || tr.name === "Approve revision"));
         return (
           <button type="button" key={tr.name} className={active || quickResolve || recommended ? "btn btn-primary" : "btn"}
-            disabled={Boolean(busyAction)}
+            disabled={Boolean(busyAction) || (!!offer && ["Verify budget", "Approve purchase"].includes(tr.name) &&
+              (short || !budget || budgets.isError || budgets.isFetching))}
             onClick={() => quickResolve ? executeTransition(tr, "done") : handleTransitionClick(tr)}>
             {quickResolve && <Check size={14} />}{fit && tr.name === "Record verification" ? "Check a correction" :
               software && tr.name === "Resolve" ? openSubtasks.length ? "Close without a fix" : checking ? "Record result" : tr.name : tr.name}
@@ -455,7 +465,12 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
             : formatIssueStatusLabel(transitionPrompt.transition.to, statusNames)}</>}
           {!study && !offer && transitionPrompt.transition.outcome && " · " + RESOLUTION_LABELS[transitionPrompt.transition.outcome]}
         </span>
-        {checkingBudget && <BudgetCheck offer={offer} value={transitionPrompt.balance ?? ""}
+        {staleFunds && <span className="work-hold" role="alert">The budget changed. Review the commitments and choose the action again.</span>}
+        {(checkingBudget || approving) && available != null && <div className="purchase-balance">
+          <strong>{cost(offer, available)} available in {offer.account}</strong>
+          <span className={short ? "work-hold" : "work-state"}>{cost(offer, Math.abs(available - total(offer)))} {short ? "short" : "would remain"}</span>
+        </div>}
+        {checkingBudget && available == null && <BudgetCheck offer={offer} value={transitionPrompt.balance ?? ""}
           onChange={value => setTransitionPrompt(p => p && { ...p, balance: value })} />}
         {limited && study && <label style={{ ...COL, flexBasis: "100%" }}>Exception applies to
           <select className="select" value={transitionPrompt.order ?? ""} required
@@ -508,14 +523,14 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
     if (reopen && approval && comparing) {
       return <DrawerModal open onClose={onClose} title="Compare supplier quotes" subtitle={issue.key + " · " + issue.title}
         variant="drawer" width="lg" testId="issue-detail-drawer">
-        <ComparePurchase issue={issue} approved={approval} proposal={comparing} busy={!!busyAction}
+        <ComparePurchase budget={budget} issue={issue} approved={approval} proposal={comparing} busy={!!busyAction}
           onCancel={() => setComparing(undefined)} onReopen={reason => executeTransition(reopen, null, reason)} />
       </DrawerModal>;
     }
     if (offer && canWrite && editingPurchase && issue.status === "draft") {
       return <DrawerModal open onClose={onClose} title="Edit purchase request" subtitle={issue.key}
         variant="drawer" width="lg" testId="issue-detail-drawer">
-        <EditPurchase key={issue.key} issue={issue} proposal={editingPurchase === true ? undefined : editingPurchase} busy={!!busyAction} cancel={() => setEditingPurchase(false)}
+        <EditPurchase budgets={budgets.data} key={issue.key} issue={issue} proposal={editingPurchase === true ? undefined : editingPurchase} busy={!!busyAction} cancel={() => setEditingPurchase(false)}
           save={(fields, version) => void runAction("Save purchase request", async () => {
             const updated = await workBoard.updateIssue(tenant, issue.key, {
               ...fields, expected_version: version, custom_fields: { ...issue.custom_fields, ...fields.custom_fields },
@@ -545,11 +560,12 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
           </div>
           {fit ? <FitDecision issue={issue} review={fit} assignee={resolveIssueMemberName(issue.assignee_id, memberNames)} /> :
             offer ? <PurchaseDecision key={issue.key} issue={issue} offer={offer} tenant={tenant}
-            related={relatedIssues} onSelect={onSelectIssue} refresh={() => void detailQuery.refetch()}
+            budget={budget} onBudget={onBudget && (() => onBudget(budgetId(offer)))} onSelect={onSelectIssue} refresh={() => void detailQuery.refetch()}
             compare={reopen ? proposal => { setTransitionPrompt(null); setComparing(proposal); } : undefined}
             edit={canWrite ? proposal => { setTransitionPrompt(null); setEditingPurchase(proposal ?? true); } : undefined} />
             : issue.description && <p>{issue.description}</p>}
           </>}
+          {offer && budgets.isError && <p role="alert">Couldn’t check the budget. <button className="btn-link" onClick={() => void budgets.refetch()}>Retry</button></p>}
           {study && issue.blocked_by.length > 0 && <div className="work-row">{requirements}</div>}
           {decision && detail.attachments.map(file => <button type="button" key={file.id} className="btn-link"
             onClick={() => void handleDownloadAttachment(file.id, file.filename)}>

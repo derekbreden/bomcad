@@ -129,12 +129,12 @@ describe("Tickets trial", () => {
     const approve = { expected_version: issue.version, action: "Approve purchase", comment: "USD 4,800 on Friday." };
     await expect(issues.transitionIssue(tenant, issue.key, { ...approve, comment: " " })).rejects.toThrow(/note/);
     await expect(issues.transitionIssue(tenant, issue.key, { ...approve, resolution: "declined" })).rejects.toThrow(/resolution/);
+    const trailer = await issues.getIssue(tenant, "CAP-2");
+    const check = { expected_version: trailer.issue.version, action: "Verify budget", budget_available_cents: 500000, comment: "USD 5,000 available." };
+    const reviewed = await issues.transitionIssue(tenant, "CAP-2", check);
     const accepted = await issues.transitionIssue(tenant, issue.key, approve);
     expect(accepted.issue).toMatchObject({ status: "decided", resolution: "approved" });
     expect(accepted.comments.at(-1)?.body).toBe(approve.comment);
-    const trailer = await issues.getIssue(tenant, "CAP-2");
-    const check = { expected_version: trailer.issue.version, action: "Verify budget", budget_available_cents: 250000, comment: "Up to USD 2,500." };
-    const reviewed = await issues.transitionIssue(tenant, "CAP-2", check);
     const declined = await issues.transitionIssue(tenant, "CAP-2", {
       expected_version: reviewed.issue.version, action: "Decline purchase", comment: "Rent in summer.",
     });

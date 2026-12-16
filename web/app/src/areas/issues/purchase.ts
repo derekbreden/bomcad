@@ -1,4 +1,4 @@
-import type { IssueRecord, TransitionIssueRequest } from "../../api/issuesClient";
+import type { IssueRecord, PurchaseBudget, TransitionIssueRequest } from "../../api/issuesClient";
 import { formatMoney } from "../../lib/format";
 import type { ReviewEntry } from "./engineeringReview";
 
@@ -75,11 +75,11 @@ export function checkPurchase(issue: IssueRecord, capital: boolean, before?: Iss
   if (error) throw new Error(error);
 }
 
-export function recordPurchase(issue: IssueRecord, request: TransitionIssueRequest, by: string, at: string) {
+export function recordPurchase(issue: IssueRecord, request: TransitionIssueRequest, by: string, at: string, available: number | null) {
   const offer = purchase(issue);
   const balance = request.budget_available_cents ?? null;
   const action = request.action;
-  if (balance !== null && !(offer && action === "Verify budget")) {
+  if (balance !== null && !(offer && ["Verify budget", "Approve purchase"].includes(action))) {
     throw new Error("Record the available amount when verifying the budget.");
   }
   if (!offer) return;
@@ -91,10 +91,16 @@ export function recordPurchase(issue: IssueRecord, request: TransitionIssueReque
   if (["Approve purchase", "Decline purchase"].includes(action) && (last?.action !== "Verify budget" ||
     !matches(last.offer, offer) || last.title !== issue.title || last.purpose !== issue.description ||
     last.balance === null || last.balance < total(offer))) throw new Error("Verify the budget for these terms first.");
+  if (action === "Approve purchase" || action === "Verify budget" && available !== null) {
+    if (available === null || available < total(offer)) {
+      throw new Error("There is no longer enough available in this budget. Review the commitments.");
+    }
+    if (balance !== null && balance !== available) throw new Error("The available amount changed. Review the budget before signing.");
+  }
   const revision = (last?.revision ?? 0) + Number(action === "Submit request");
   const entry: PurchaseEntry = {
     action, by, actorId: by, at, note: request.comment?.trim() ?? "", revision, title: issue.title,
-    purpose: issue.description, balance, offer: structuredClone(offer),
+    purpose: issue.description, balance: action === "Approve purchase" ? available : balance, offer: structuredClone(offer),
   };
   issue.custom_fields.purchase_log = [...steps, entry];
 }
@@ -105,19 +111,12 @@ export function currentApproval(issue: IssueRecord) {
     matches(entry.offer, purchase(issue)) && entry.title === issue.title && entry.purpose === issue.description ? entry : null;
 }
 
-export function sharingBudget(issue: IssueRecord, records: IssueRecord[]) {
-  const offer = purchase(issue);
-  if (!offer || !["decision", "review"].includes(issue.status)) return [];
-  const matches = new Map<string, { key: string; title: string; amount: number }>();
-  const account = offer.account.trim().toLowerCase();
-  for (const other of records) {
-    if (other.key === issue.key || other.company !== issue.company || issue.project_key !== other.project_key ||
-       !["review", "decision"].includes(other.status) || matches.has(other.key)) continue;
-    const related = purchase(other);
-    if (related?.currency !== offer.currency || related.account.trim().toLowerCase() !== account) continue;
-    matches.set(other.key, { key: other.key, title: other.title, amount: total(related) });
-  }
-  return [...matches.values()];
+export function budgetId(offer: Pick<Offer, "account" | "currency">) {
+  return offer.currency + "/" + offer.account.trim().split(/\s+/).join(" ").toLowerCase();
+}
+
+export function budgetFor(budgets: PurchaseBudget[] | undefined, offer: Offer | undefined) {
+  return offer ? budgets?.find(b => budgetId(b) === budgetId(offer)) : undefined;
 }
 
 export function supplierRevision(issue: IssueRecord): Offer | undefined {

@@ -1,6 +1,7 @@
 import { formatMoney } from "../../lib/format";
-import type { IssueRecord } from "../../api/issuesClient";
-import { cost, cents, currencies, maxCents, offerError, purchase, total, type Offer } from "./purchase";
+import { useId } from "react";
+import type { IssueRecord, PurchaseBudget } from "../../api/issuesClient";
+import { budgetId, cost, cents, currencies, maxCents, offerError, purchase, total, type Offer } from "./purchase";
 import "./purchase.css";
 
 export function purchaseDraft(issue?: IssueRecord, offer = issue && purchase(issue)) {
@@ -27,7 +28,8 @@ export function purchaseFields(draft: Draft) {
   return { title, description, custom_fields: { purchase: offer } };
 }
 
-export function PurchaseFields({ draft, onChange }: { draft: Draft; onChange: (next: Draft) => void }) {
+export function PurchaseFields({ draft, onChange, budgets }: { budgets?: PurchaseBudget[]; draft: Draft; onChange: (next: Draft) => void }) {
+  const list = useId();
   const bind = (field: keyof Draft) => ({
     value: draft[field], required: field !== "extras",
     onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) =>
@@ -55,7 +57,10 @@ export function PurchaseFields({ draft, onChange }: { draft: Draft; onChange: (n
     <strong className="work-row" aria-live="polite"><span>Total requested</span>
       {valid ? formatMoney((price + extras) / 100, draft.currency) : draft.price ? "Enter a positive price and costs to two decimal places." : "—"}
     </strong>
-    <label>Budget<input className="input" {...bind("account")} maxLength={150} placeholder="Fleet equipment" /></label>
+    <label>Budget<input className="input" list={list} {...bind("account")} maxLength={150} placeholder="Fleet equipment" /></label>
+    <datalist id={list}>{budgets?.filter(b => b.currency === draft.currency).map(b =>
+      <option key={budgetId(b)} value={b.account}>{b.available_cents != null ? formatMoney(b.available_cents / 100, b.currency) + " available" : b.currency}</option>
+    )}</datalist>
     <label>Business case (internal)
       <textarea className="textarea" {...bind("purpose")} rows={2} placeholder="What happens if you wait or choose another option?" />
     </label>
@@ -66,13 +71,13 @@ export function BudgetCheck({ offer, value, onChange }: { offer: Offer; value: s
   const balance = cents(value);
   const remaining = balance === null ? null : balance - total(offer);
   return <div className="purchase-balance">
-    <label>Available in {offer.account} ({offer.currency})
+    <label>Opening budget for {offer.account} ({offer.currency})
       <input className="input num" value={value} required autoFocus inputMode="decimal"
         placeholder="0.00" onChange={ev => onChange(ev.currentTarget.value)} />
     </label>
     <span className={remaining !== null && remaining >= 0 ? "work-state" : "work-hold"} aria-live="polite">
       {remaining === null ? (value ? "Enter a balance to two decimal places." : "") : remaining < 0 ?
-        cost(offer, -remaining) + " short. Return the request for changes." : cost(offer, remaining) + " remaining"}
+        cost(offer, -remaining) + " short. Return the request for changes." : cost(offer, remaining) + " would remain"}
     </span>
   </div>;
 }

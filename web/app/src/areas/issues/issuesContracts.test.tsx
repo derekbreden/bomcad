@@ -456,6 +456,7 @@ describe("Ticket board", () => {
       if (path.endsWith("/issues/projects")) return jsonResp((await issues.listProjects(TENANT)).filter((p) => p.key === "CAP"));
       if (path.endsWith("/board")) return jsonResp(await issues.getBoard(TENANT, "CAP"));
       if (path.endsWith("/sprints")) return jsonResp([]);
+      if (path.endsWith("/budgets")) return jsonResp(await issues.purchaseBudgets(TENANT, "CAP"));
       if (path.endsWith("/issues/CAP-1")) return jsonResp(await issues.getIssue(TENANT, "CAP-1"));
       if (path.endsWith("/issues/CAP-1/transition")) return jsonResp(await issues.transitionIssue(TENANT, "CAP-1", body as TransitionIssueRequest));
       return jsonResp({});

@@ -622,8 +622,8 @@ impl IssueEngine {
         issue_key: &str,
         req: TransitionIssueRequest,
     ) -> ErpResult<IssueDetail> {
-        let now = Utc::now();
         let transitioned_key = db.with_writer_tx(|tx| {
+            let now = Utc::now();
             ensure_issues_schema(tx)?;
             let mut issue = load_issue(tx, issue_key)?;
             ensure_company_scope(actor, &issue.company, "transition_issue")?;
@@ -638,7 +638,7 @@ impl IssueEngine {
             let project = load_project(tx, &issue.project_key)?;
             let validated = validate_transition(&project, &issue, actor, &req)?;
             crate::review::record_review(&mut issue, actor, &req, now)?;
-            crate::purchase::record(&mut issue, actor, &req, now)?;
+            crate::purchase::record(tx, &mut issue, actor, &req, now)?;
             let verified = crate::release::record_check(tx, &project, &mut issue, actor, &req, now)?;
 
             let next_version = issue.version + 1;

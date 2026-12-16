@@ -204,6 +204,9 @@ export interface IssuePage {
 export type ReleaseTicket = OpenApiSchemas["ReleaseTicket"];
 export type ReleaseReview = OpenApiSchemas["ReleaseReview"];
 export type ReleaseDecision = OpenApiSchemas["ReleaseDecision"];
+export type PurchaseBudget = OpenApiSchemas["PurchaseBudget"];
+export type AdjustPurchaseBudgetRequest = OpenApiSchemas["AdjustPurchaseBudgetRequest"];
+export type BudgetEntry = OpenApiSchemas["BudgetEntry"];
 export type ReleaseDelivery = OpenApiSchemas["ReleaseDelivery"];
 export type ReleaseFollowUps = OpenApiSchemas["ReleaseFollowUps"];
 export type RecordDeploymentRequest = OpenApiSchemas["RecordDeploymentRequest"];
@@ -433,6 +436,12 @@ export const issuesApi = {
 
   releaseReview: (tenant: string, project: string, sprint: string) =>
     apiRequest<ReleaseReview>(`/tenants/${enc(tenant)}/issues/projects/${enc(project)}/sprints/${enc(sprint)}/release`),
+
+  purchaseBudgets: (tenant: string, project: string) =>
+    apiRequest<PurchaseBudget[]>(`/tenants/${enc(tenant)}/issues/projects/${enc(project)}/budgets`),
+
+  adjustPurchaseBudget: (tenant: string, project: string, body: AdjustPurchaseBudgetRequest) =>
+    apiRequest<PurchaseBudget[]>(`/tenants/${enc(tenant)}/issues/projects/${enc(project)}/budgets`, { method: "POST", body }),
 
   releaseFollowUps: (tenant: string, project: string) =>
     apiRequest<ReleaseFollowUps[]>(`/tenants/${enc(tenant)}/issues/projects/${enc(project)}/follow-ups`),
