@@ -3195,6 +3195,15 @@ components:
       required:
         - sales_order_id
       type: object
+    LinkQualityRecord:
+      properties:
+        capa_id:
+          type: string
+        company:
+          type: string
+        ncr_id:
+          type: string
+      type: object
     LinkTarget:
       oneOf:
         - properties:
@@ -10040,6 +10049,54 @@ paths:
         kind: tenant
         permissions:
           - approve_eco
+  /api/tenants/{tenant}/ecm/ecos/{id}/link-quality:
+    post:
+      operationId: link_eco_quality_record
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/LinkQualityRecord"
+        required: true
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Link an NCR or CAPA and its engineering change order
+      tags:
+        - quality
+      x-bomcad-access:
+        allow_agent: false
+        kind: tenant
+        permissions:
+          - manage_quality
   /api/tenants/{tenant}/ecm/ecos/{id}/link-sales-order:
     post:
       operationId: link_ecm_eco_sales_order

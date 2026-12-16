@@ -1193,6 +1193,23 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/tenants/{tenant}/ecm/ecos/{id}/link-quality": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Link an NCR or CAPA and its engineering change order */
+        post: operations["link_eco_quality_record"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tenants/{tenant}/ecm/ecos/{id}/link-sales-order": {
         parameters: {
             query?: never;
@@ -6361,6 +6378,11 @@ export type components = {
         };
         /** @enum {string} */
         LinkedEntityKind: "part" | "eco" | "ncr" | "capa" | "work_order" | "service_visit" | "sales_order" | "purchase_order" | "customer" | "drawing" | "cad_file" | "journal_entry" | "url";
+        LinkQualityRecord: {
+            capa_id?: string;
+            company?: string;
+            ncr_id?: string;
+        };
         LinkTarget: {
             /** @constant */
             kind: "issue";
@@ -10622,6 +10644,44 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": components["schemas"]["ImplementEcoRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    link_eco_quality_record: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LinkQualityRecord"];
             };
         };
         responses: {
