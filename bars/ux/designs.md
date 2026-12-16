@@ -229,6 +229,27 @@ planned to use the form for the second job. Another reader starting by name want
 resend an old invoice. He searched “free invoice app for phone save customer invoices”
 and picked an invoice tracker. The one-off offer stayed out of that search.
 
+The same offer and nine alternatives sent a fresh reader to the staged Invoice maker.
+Ray entered two hours and two outlets, downloaded his $214 Pinecone Cottage invoice,
+and reopened those same lines from Saved invoices. He planned to bill the other job next.
+A separate 375-pixel Chrome check reopened its own $211.42 invoice both from a new tab
+and from an editable file in a clean browser. Changing the hours produced a $235.42
+revision with its own PDF. A private workspace received the original editable invoice,
+and one explicit post made one open invoice with the same customer, lines and total.
+The regenerated workspace PDF kept the sender and invoice number. Downloading the
+editable copy from the posted invoice returned the same draft. Finding the PDF through
+Files on a physical phone remains open.
+
+On the captured phone estimate search, the same sponsored wording sent a fresh reader
+to the staged estimate form. Ray chose Hour, priced eight hours at $85 and entered $320
+for materials. He learned that Customer was required when he chose Review, and split
+cents in the $1,000 total made him check his work. He downloaded the editable estimate
+and reopened Garage workshop under Saved estimates. He would keep the carbon copy until
+he could open the working file on his phone. A separate scripted check used Make invoice
+and carried over the sender, customer, job, lines and tax. The estimate page heading
+remained above the new invoice in that build. The invoice PDF named the source estimate,
+and an edit to the invoice left the original estimate intact.
+
 ## Ruth needs to distinguish two checks for the same amount
 
 Ruth was checking a bank CSV against a client's Excel register. She chose
@@ -338,6 +359,18 @@ found both those fields missing in Review, and returned to New bill. She stopped
 MCP-2106 and Jan 14 entered and intended to attach the scan afterward. The scan approval
 path can carry the file to the bill, but uses the internal receipt ID as the reference and
 calculates a date 30 days from the invoice date. No bill was recorded in either visit.
+
+A separate scripted check posted the fictional $114.49 Mill Creek scan. The supplier’s
+MCP-2131 was replaced with the receipt ID, and the December 31 due date became January 9.
+Receipts reopened the original and saved an exact copy. The saved bill had no control
+for opening that scan.
+
+On a private candidate, Ruth chose New bill again and attached MCP-2106 from that drawer.
+The expense field showed only `6320`, so she went to the chart for Marketing & Advertising
+and returned to enter the invoice again. She posted once and found one open $89.88 bill due
+January 14 with Original invoice available. She stopped there. A separate scripted check
+with MCP-2131 preserved December 31 and retrieved the exact original PDF after relaunch.
+Both checks used the real bill recorder with a fixture-only file transfer.
 
 ## Kelly needs to spot gaps before an ECO review
 
@@ -678,6 +711,25 @@ app searchable custom fields photos offline.” He chose Retinelle for local pho
 searchable measurements. Its [search guide](https://www.retinelle.app/features/search-and-filters/)
 describes filtering numeric custom fields. The model viewer offer stayed out of both
 searches. The visit ended at the click, and he would write lengths on the bags.
+
+Another reader needed a scaled outline of a discontinued coupler with a broken tab. He
+refined his search to “trace photo to scale SVG for Tinkercad using known measurement”
+and chose PrintLab. He would use calipers and a trial print. The visit ended at the click.
+A separate check confirmed that the guide explains how to scale an SVG reference in
+Tinkercad. [PrintLab’s guide](https://weareprintlab.com/blog/how-to-trace-images-in-tinkercad/)
+
+## Open a STEP file or draw a plate
+
+In a paired browser check, the published STEP guide opened a temporary workspace before
+Open model. The staged STEP viewer exposed the picker on the landing. The script supplied
+the same bracket to both. Each showed 10 solids at 120.0 × 80.0 × 59.8 mm and switched to
+4.72 × 3.15 × 2.35 inches.
+
+The staged mounting-plate designer opened a blank drawing. The published route opened a
+five-hole example and offered New. The script put the same two holes in a 120 × 60 mm
+plate on both routes. Each exported the same DXF bytes, with millimetres, the closed
+outline and both hole coordinates and diameters. These were scripted entry and output
+checks. The fresh coupler and ECO searches led to their own results outside the CAD offers.
 
 ## Can Jo tell a caller to make the drive?
 
