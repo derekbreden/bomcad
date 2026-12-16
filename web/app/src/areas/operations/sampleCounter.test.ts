@@ -197,12 +197,35 @@ it("prints a measured cut and its lot on both copies and restores only the lengt
   printShopReceipt(receipt, false);
   expect(print.mock.calls[0][0].rows[1]).toEqual(["Brake cable · CAB · Lot B", "1.25 m"]);
   expect(print.mock.calls[1][0].rows[1]).toEqual(["Brake cable · CAB · Lot B", "1.25 m", "$10.00", "$12.50"]);
-  returnToShop(client, slug, {
+  const memo = returnToShop(client, slug, {
     ...returned, amount: "2.50", tax_amount: "0", rma_restock: { part_id: cable.partId, quantity: "0.25", destination: "fg" },
   });
+  printShopCredit(memo);
+  expect(print.mock.calls[2][0].rows[0]).toEqual([expect.stringContaining("Brake cable"), "0.25 m", "$2.50"]);
   expect(shelf(client).positions.find(row => row.part_id === cable.partId)).toMatchObject({
     on_hand: "2", base_unit: "m", lot_id: "B",
   });
+});
+
+it("restores a cut even if the first return's share of inventory cost rounds to zero", () => {
+  const { client } = store();
+  const cord = { partId: "CORD", name: "Silk cord", unit: "yd" };
+  recordSampleMovement(client, {
+    tenant: slug, company: code, location: "Bins", part: cord.partId, name: cord.name,
+    plant: sale.plant, reason: "Count", price: "0.01", unit: cord.unit, lot: "", currency: "USD", difference: "3",
+    newItem: { id: cord.partId, sku: cord.partId, name: cord.name, base_unit: cord.unit, company: code,
+      kind: "purchased", standard_unit_cost_6dp: "0.01", default_sell_price: "12.75" },
+  });
+  const cut = { part_id: cord.partId, storage_location: "Bins", quantity: "1.5", unit_price: "12.75" };
+  sellBasket(client, slug, [light, cord], { ...basket, tax_rate: "0", amount_paid: "43.12", lines: [first, cut] });
+  for (const [quantity, amount, on_hand, total_value] of [["0.125", "1.59", "1.625", "0.01"], ["1.375", "17.53", "3", "0.03"]]) {
+    const memo = returnToShop(client, slug, {
+      ...returned, credit_id: "CM-" + amount.replace(".", ""), amount, tax_amount: "0",
+      rma_restock: { part_id: cord.partId, quantity, destination: "fg" },
+    });
+    expect(memo).toMatchObject({ returned_unit: "yd", lines: [{ unit_price: "12.75", quantity }] });
+    expect(shelf(client).positions.find(row => row.part_id === cord.partId)).toMatchObject({ on_hand, total_value });
+  }
 });
 
 it("keeps each shelf issue and rounded return on its receipt line, including repeated items", () => {

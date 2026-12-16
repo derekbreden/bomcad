@@ -48,6 +48,15 @@ it("shows the credit used and left on a memo separately from any refund", async 
   expect(detail).toHaveTextContent(/Credit available\s*\$15\.50/);
 });
 
+it("shows the returned length and original shelf price beside the rounded credit", async () => {
+  open([{ ...memo, grand_total: "-4.78", open_amount: "-4.78", returned_unit: "yd",
+    lines: [{ part_id: "COT", description: "Cotton", quantity: "0.375000", unit_price: "12.75" }] }]);
+  fireEvent.click(await screen.findByRole("row", { name: /CM-501/ }));
+  const detail = await screen.findByTestId("properties-inspector");
+  expect(detail).toHaveTextContent("0.375 yd × $12.75");
+  expect(detail).toHaveTextContent(/Credit available\s*\$4\.78/);
+});
+
 it("keeps the credit left at sale on a receipt when the memo has since been spent", async () => {
   open([
     { ...memo, status: "applied", open_amount: "0.00", activity: [first, second] },

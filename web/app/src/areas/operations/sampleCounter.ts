@@ -6,7 +6,7 @@ import type { LedgerMovementsResponse, SalesOrderDiagnosticsResponse } from "../
 import type { BasketRequest, CounterItemLine, PickupRequest, Receipt, ReceiptLine, SaleRequest } from "../../types/counter";
 import { printLedgerTable } from "../books/components/booksExportUtils";
 import { basketTotals, cashChange, decimal, moneyString, returnAmounts } from "../books/receiptAmounts";
-import { receiptItems } from "../books/receiptItems";
+import { itemQuantity, receiptItems } from "../books/receiptItems";
 import { shipSampleOrder } from "./SampleShipment";
 import { recordSampleMovement, sampleIssue } from "./InventorySample";
 import { refreshSampleSupply } from "./SalesSampleOrders";
@@ -41,6 +41,7 @@ export interface ShopCredit {
   customer_name: string;
   source_receipt_id: string;
   source_receipt_line: number;
+  returned_unit: string;
   destination: string;
   grand_total: string;
   subtotal: string;
@@ -252,13 +253,13 @@ export function returnToShop(client: QueryClient, tenant: string, request: ShopR
   const gross = moneyString(decimal(item.subtotal, 2)! + decimal(item.tax_amount, 2)!, 2);
   const share = returnAmounts(line.quantity, prior, quantity, gross, item.tax_amount, sale.currency);
   const cost = returnAmounts(line.quantity, prior, quantity, item.total_cost, "0", sale.currency);
-  if (!share || !decimal(share.credit, 2) || !cost || !decimal(cost.credit, 2) ||
+  if (!share || !decimal(share.credit, 2) || !cost ||
       decimal(share.subtotal, 2) !== decimal(amount, 2) || decimal(share.tax, 2) !== decimal(tax, 2)) {
     throw new Error("Check the quantity left to return, price and tax on this receipt.");
   }
   const memo: ShopCredit = {
     invoice_id: id, date, due_date: date, currency: sale.currency, status: "credit_open",
-    customer_id: customerId, customer_name: name, source_receipt_id: receiptId, source_receipt_line: lineNo, destination,
+    customer_id: customerId, customer_name: name, source_receipt_id: receiptId, source_receipt_line: lineNo, returned_unit: item.unit, destination,
     open_amount: "-" + share.credit, grand_total: "-" + share.credit,
     subtotal: moneyString(-decimal(share.subtotal, 2)!, 2), tax_amount: moneyString(-decimal(share.tax, 2)!, 2),
     activity: [], lines: [{ ...line, quantity, description: line.description + " · Receipt " + receiptId }],
@@ -321,7 +322,7 @@ export function printShopCredit(memo: ShopCredit) {
     subtitle: [memo.invoice_id, memo.customer_name, formatShortDate(memo.date, true), "Sample"].join(" · "),
     headers: ["Item", "Quantity", "Amount"],
     rows: [
-      [line.description, line.quantity, money(memo.subtotal)],
+      [line.description, itemQuantity(line.quantity, memo.returned_unit), money(memo.subtotal)],
       ["Sales tax", "", money(memo.tax_amount)],
       ["Store credit issued", "", money(memo.grand_total)],
       ...memo.activity.map(entry => ["Used on " + entry.reference, formatShortDate(entry.date, true), money(entry.amount)]),

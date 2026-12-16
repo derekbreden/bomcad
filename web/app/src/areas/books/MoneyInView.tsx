@@ -89,6 +89,7 @@ interface RichInvoiceRow extends Omit<DemoInvoice, "status"> {
   status: DemoInvoice["status"] | (typeof invoiceStatuses)[keyof typeof invoiceStatuses];
   shipmentId?: string;
   counterSale?: CounterSale;
+  returnedUnit?: string;
   paid?: string;
   credited?: string;
   lines?: { part_id: string; description: string; quantity: string; unit_price: string; is_service?: boolean }[];
@@ -249,6 +250,7 @@ export function extractLiveInvoices(raw: unknown): RichInvoiceRow[] | null {
       status,
       source: status === "Exchanged" ? "Warranty exchange" : parseDecimal(total) < 0 ? "Credit memo" : formatInvoiceSource(inv, id),
       counterSale: inv.counter_sale as CounterSale | undefined,
+      returnedUnit: typeof inv.returned_unit === "string" ? inv.returned_unit : undefined,
       shipmentId: typeof inv.shipment_id === "string" ? inv.shipment_id : undefined,
       paid: inv.amount_paid != null ? String(inv.amount_paid) : undefined,
       credited: inv.amount_credited != null ? String(inv.amount_credited) : undefined,
@@ -664,7 +666,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
           actions: takeReturn ? [takeReturn] : undefined,
           items: inv.lines.map((line, i) => ({
             label: sold[i]?.label ?? [!line.is_service && line.part_id, line.description].filter(Boolean).join(" · "),
-            value: (sold[i]?.quantityLabel ?? line.quantity) + " × " + amount(line.unit_price),
+            value: (sold[i]?.quantityLabel ?? (inv.returnedUnit ? itemQuantity(line.quantity, inv.returnedUnit) : line.quantity)) + " × " + amount(line.unit_price),
           })),
         }] : []),
       ],

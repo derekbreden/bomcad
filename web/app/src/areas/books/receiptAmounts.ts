@@ -93,7 +93,7 @@ export function returnAmounts(
   const count = decimal(quantity, 6);
   const total = decimal(paid, digits);
   const tax = decimal(originalTax, digits);
-  if (!units || !count || count + prior > units || !total || tax === null || tax > total) return;
+  if (!units || !count || count + prior > units || total === null || tax === null || tax > total) return;
   const share = (n: bigint) => rounded(n * (prior + count), units) - rounded(n * prior, units);
   const subtotal = share(total - tax);
   const included = share(tax);
