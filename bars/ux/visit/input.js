@@ -9,7 +9,14 @@ if (step.click && hit) {
   if (control.tagName === "SELECT") {
     return JSON.stringify([...control.options].filter(o => !o.hidden).map(o => o.label));
   }
-  hit.click();
+  if (typeof hit.click === "function") {
+    hit.click();
+  } else if (!control.matches(":disabled")) {
+    const [clientX, clientY] = step.click;
+    hit.dispatchEvent(new MouseEvent("click", {
+      bubbles: true, cancelable: true, composed: true, clientX, clientY, view: window,
+    }));
+  }
 } else if (step.choice) {
   const option = active?.tagName === "SELECT" && [...active.options].find(o => o.label === step.choice);
   if (!option || option.disabled || option.hidden) return "Choose a visible option first.";

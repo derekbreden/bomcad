@@ -270,11 +270,17 @@ ended at the click. She would keep her folders and spreadsheet for this close. A
 check of the [App Store listing](https://apps.apple.com/us/app/receiptdesk-pro/id6799606451?mt=12)
 found that the app takes Japanese receipts in whole yen. Bomcad had no offer on this query.
 
+A reader starting by name was preparing Friday follow-ups for two clients. She searched
+“track missing receipts by client Excel template” and picked ReceiptSync’s Excel template
+from the captured results. Her next step was to add Last requested to her own workbook.
+She wanted to collect missing paperwork, so the paid offer for finding a scan by total
+stayed out. The replay ended before the workbook opened.
+
 In a clean local Mac company, the empty Books overview was missing the guide’s Upload
 receipts action. The other route, Money Out → Bills & receipts, read Riverbend Hardware,
 Dec 14, 2026, and $47.83 from the fictional scan. Search for `47.83` had no match. Returning
-to the receipts table and choosing Review reopened the original image. The download
-click produced no file in the test. The receipt stayed unposted.
+to the receipts table and choosing Review reopened the original image. The study driver
+could not click the icon within the download link. The receipt stayed unposted.
 
 Upload receipts now sits in the same Books overview header for a new company and one
 with records. In a clean Mac build, one click from the empty overview opened Bills &
@@ -288,8 +294,15 @@ filter returned the $147.83 receipt, and filtering used the rows already on scre
 In a separate return visit, Ruth knew the vendor, date and total. She chose Money Out,
 saw two $47.83 rows and opened the Dec 14 Riverbend Hardware scan in Review. She
 stopped with the original visible after two clicks. With all three rows in view, she
-left the Total filter untouched. In a separate scripted Chrome check, the download
-saved `IMG-0084.png` with the exact bytes of the uploaded training scan.
+left the Total filter untouched. A fresh reader returning to a company with 25 receipts
+used the filter unaided when the visible $47.83 row had the wrong vendor and date.
+She chose the Riverbend row from the two matches and opened `IMG-0084.png`. The scan
+said Paid by card and the form offered Save unpaid bill. She stopped to check the
+card statement. No bill was saved.
+
+In a separate scripted Chrome check, the download saved `IMG-0084.png` with the exact
+bytes of the uploaded training scan. Clicking the link in a private Mac shell also
+saved its training scan unchanged to Downloads.
 
 ## Kelly needs to spot gaps before an ECO review
 
