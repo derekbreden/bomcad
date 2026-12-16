@@ -16,7 +16,7 @@ export function sampleProductionOrder(
           { label: "Due", value: formatShortDate(work.due_date, true) },
           { label: "Complete", value: `${work.qty_completed ?? 0} of ${work.qty_ordered}` },
         ],
-        action: openSale ? { label: `Open ${work.sales_order_id} →`, onClick: openSale } : undefined,
+        actions: openSale ? [{ label: `Open ${work.sales_order_id} →`, onClick: openSale }] : undefined,
       },
       {
         title: "Materials issued",

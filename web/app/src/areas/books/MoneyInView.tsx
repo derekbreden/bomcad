@@ -499,6 +499,11 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
     }
   }, [activeTenant, asOf, isLiveServerConnected, pushToast, queryClient, reportApiError, shop]);
 
+  const receiptActions = useCallback((inv: RichInvoiceRow) => [
+    { label: shop ? "Print receipt" : "Receipt PDF", onClick: () => void handleDownloadInvoicePdf(inv) },
+    { label: shop ? "Gift receipt" : "Gift receipt PDF", onClick: () => void handleDownloadInvoicePdf(inv, true) },
+  ], [handleDownloadInvoicePdf, shop]);
+
   const returnAction = useCallback((inv: RichInvoiceRow) => {
     if (!liveAuthenticated || !canIssueCreditNote || !inv.counterSale || remainingOnReceipt(inv) <= 0) return;
     return { label: "Return", onClick: () => { clearInspected(); setReturnId(inv.id); } };
@@ -523,6 +528,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
     const credit = inv.counterSale?.credit;
     const applied = inv.counterSale && credit && creditAmounts(credit.amount, credit.available, inv.counterSale.currency);
     const cash = inv.counterSale?.cash_tendered && cashChange(inv.paid ?? "", inv.counterSale.cash_tendered, inv.counterSale.currency);
+    const takeReturn = returnAction(inv);
     const kind = exchange ? "Warranty exchange" : memo ? "Credit memo" : inv.counterSale ? "Counter sale" : "Customer invoice";
     inspect({
       id: inv.id,
@@ -537,10 +543,8 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
       sections: [
         {
           title: kind + " " + inv.id,
-          action: liveAuthenticated || shop ? {
-            label: shop ? "Print receipt" : inv.counterSale ? "Receipt PDF" : "Download PDF",
-            onClick: () => void handleDownloadInvoicePdf(inv),
-          } : undefined,
+          actions: (liveAuthenticated || shop) && inv.counterSale ? receiptActions(inv) :
+            liveAuthenticated ? [{ label: "Download PDF", onClick: () => void handleDownloadInvoicePdf(inv) }] : undefined,
           items: [
             { label: "Issued", value: formatShortDate(inv.issueDate, true) },
             { label: exchange ? "Customer charge" : memo ? "Credit issued" : inv.counterSale ? "Receipt total" : "Invoice total", value: amount(inv.total), mono: true },
@@ -585,10 +589,10 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
             { label: "Service", value: name },
             ...(location ? [{ label: "Service address", value: location }] : []),
           ],
-          action: {
+          actions: [{
             label: "Open job " + visit.visit_id,
             onClick: () => { clearInspected(); openRecord("service_visit", visit.visit_id); },
-          },
+          }],
         })),
         ...(activity?.length ? [{
           title: "Account activity",
@@ -599,7 +603,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
         }] : []),
         ...(inv.lines?.length ? [{
           title: memo || exchange ? "Details" : inv.counterSale ? "Items" : "Invoice items",
-          action: returnAction(inv),
+          actions: takeReturn ? [takeReturn] : undefined,
           items: inv.lines.map(line => ({
             label: [!line.is_service && line.part_id, line.description].filter(Boolean).join(" · "),
             value: line.quantity + " × " + amount(line.unit_price),
@@ -607,7 +611,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
         }] : []),
       ],
     });
-  }, [activeTenant, clearInspected, inspect, shop, jobs.data, jobs.isLoading, liveAuthenticated, openRecord, handleDownloadInvoicePdf, returnAction]);
+  }, [activeTenant, clearInspected, inspect, shop, jobs.data, jobs.isLoading, liveAuthenticated, openRecord, handleDownloadInvoicePdf, receiptActions, returnAction]);
   useEffect(() => {
     if (!postedInvoiceId || invoicesQuery.isFetching || invoicesQuery.isLoading || jobs.isLoading || (!liveAuthenticated && !inBrowserSample)) return;
     const posted = invoices.find((inv) => inv.id === postedInvoiceId);
@@ -849,10 +853,13 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
             setCreditDrawerOpen(true);
           };
 
-          if (shop) return <RowActionMenu menuLabel={`Actions for receipt ${inv.id}`}
-            primary={{ label: "Print receipt", onClick: () => void handleDownloadInvoicePdf(inv) }}
-            secondary={{ label: "Gift receipt", onClick: () => void handleDownloadInvoicePdf(inv, true) }}
-          />;
+          if (inv.counterSale && (shop || liveAuthenticated)) {
+            const [receipt, gift] = receiptActions(inv);
+            const takeReturn = returnAction(inv);
+            return <RowActionMenu menuLabel={`Actions for receipt ${inv.id}`}
+              primary={receipt} secondary={takeReturn ?? gift} overflow={takeReturn ? [gift] : undefined}
+            />;
+          }
           if (inBrowserSample) return (
             <button type="button" className="btn btn-sm" onClick={event => {
               event.stopPropagation();
@@ -895,26 +902,19 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
           return (
             <RowActionMenu
               menuLabel={`Actions for invoice ${inv.id}`}
-              primary={{
-                label: inv.counterSale ? "Receipt PDF" : "PDF",
-                onClick: () => void handleDownloadInvoicePdf(inv),
-              }}
-              secondary={returnAction(inv) ?? useCredit}
-              overflow={inv.counterSale
-                ? [{ label: "Gift receipt PDF", onClick: () => void handleDownloadInvoicePdf(inv, true) }]
-                : inv.status === "Paid"
-                  ? [{
-                      label: isAgFarm ? "Credit memo" : "Credit memo or return",
-                      disabled: !canIssueCreditNote,
-                      onClick: openCreditAction,
-                    }]
-                  : undefined}
+              primary={{ label: "PDF", onClick: () => void handleDownloadInvoicePdf(inv) }}
+              secondary={useCredit}
+              overflow={inv.status === "Paid" ? [{
+                label: isAgFarm ? "Credit memo" : "Credit memo or return",
+                disabled: !canIssueCreditNote,
+                onClick: openCreditAction,
+              }] : undefined}
             />
           );
         },
       },
     ],
-    [handleDownloadInvoicePdf, shop, isAgFarm, canPostCashReceipt, canIssueCreditNote, accounts, returnAction],
+    [handleDownloadInvoicePdf, receiptActions, shop, liveAuthenticated, isAgFarm, canPostCashReceipt, canIssueCreditNote, accounts, returnAction],
   );
 
   return (

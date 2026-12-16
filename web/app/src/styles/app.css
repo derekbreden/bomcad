@@ -1050,6 +1050,18 @@ textarea {
   gap: 4px;
 }
 
+.inspector-section .drawer-actions-row {
+  column-gap: 18px;
+}
+
+.inspector-section .btn-link {
+  min-height: 32px;
+}
+
+@media (pointer: coarse) {
+  .inspector-section .btn-link { min-height: 44px; }
+}
+
 .inspector-sap-lineage {
   padding: 10px 12px;
   border-radius: var(--radius-md);

@@ -3335,7 +3335,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
             ...(order.requested_date ? [{ label: "Requested for", value: formatShortDate(order.requested_date, true) }] : []),
             ...(supply.length > 1 ? [{ label: "Plant", value: order.plant }] : []),
           ],
-          action: { label: "Open order", onClick: () => openShelfOrder(order.order_id) },
+          actions: [{ label: "Open order", onClick: () => openShelfOrder(order.order_id) }],
         })),
         ...(row.positions.length > 0
           ? [

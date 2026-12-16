@@ -61,10 +61,16 @@ test("a walk-in takes a paid light, with a gift receipt that Books can reprint",
     await expect(inspector).toContainText("Firefly USB rear light");
     await expect(inspector).toContainText(/Cash received\s*\$50\.00/);
     await expect(inspector).toContainText(/Change given\s*\$26\.00/);
+    await page.reload();
+    await expect(inspector).toContainText(id);
+    await expect(inspector.getByRole("button", { name: "Return", exact: true })).toBeVisible();
+    await print(inspector.getByRole("button", { name: "Gift receipt PDF" }), "gift-receipt", "gift-from-books");
+    await fits();
     await page.screenshot({ path: info.outputPath("books-phone.png") });
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.reload();
     await expect(inspector).toContainText(id);
+    await print(inspector.getByRole("button", { name: "Receipt PDF", exact: true }), "receipt", "receipt-from-books");
     await page.getByRole("button", { name: "Close Properties Inspector" }).click();
     const row = page.getByRole("main").getByRole("row").filter({ hasText: id });
     await page.getByLabel("Search by number, customer or item…").fill("Firefly");
@@ -73,7 +79,7 @@ test("a walk-in takes a paid light, with a gift receipt that Books can reprint",
     await expect(row.getByRole("button", { name: "Pay", exact: true })).toHaveCount(0);
     await page.screenshot({ path: info.outputPath("books.png") });
     await print(row.getByRole("button", { name: "Receipt PDF", exact: true }), "receipt", "reprint");
-    await row.getByRole("button", { name: `Actions for invoice ${id}` }).click();
+    await row.getByRole("button", { name: `Actions for receipt ${id}` }).click();
     await print(page.getByRole("menuitem", { name: "Gift receipt PDF" }), "gift-receipt", "gift-reprint");
     await post("/books/op/books.counter.sale", response.request().postDataJSON());
     const { positions } = await server.apiFetch<{ positions: { on_hand: string; total_value: string }[] }>(

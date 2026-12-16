@@ -564,9 +564,11 @@ export function PropertiesInspector() {
                       </div>
                     ))}
                   </div>
-                  {section.action && <button type="button" className="btn-link" onClick={section.action.onClick}>
-                    {section.action.label}
-                  </button>}
+                  {!!section.actions?.length && <div className="drawer-actions-row">
+                    {section.actions.map(({ label, onClick }) =>
+                      <button type="button" key={label} className="btn-link" onClick={onClick}>{label}</button>
+                    )}
+                  </div>}
                 </section>
               </div>
             ))}

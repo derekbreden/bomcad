@@ -440,7 +440,7 @@ export interface InspectorProperty {
 export interface InspectorSection {
   title: string;
   items: InspectorProperty[];
-  action?: { label: string; onClick: () => void };
+  actions?: { label: string; onClick: () => void }[];
 }
 
 export interface SapSourceLineage {
