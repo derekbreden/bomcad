@@ -1,5 +1,6 @@
 """The public introductions to Bomcad and its studios."""
 
+import csv
 import json
 import shutil
 from html import escape
@@ -11,6 +12,7 @@ from workflows import STARTS, STUDIOS, WORKFLOWS, company, invitation, trial
 SERVICE_ESTIMATE = json.loads(
     (Path(__file__).resolve().parents[1] / "crates/samples/src/service_board.json").read_text()
 )["estimate"]["id"]
+ECO_REVIEW_COLUMNS = ("Jira issue", "Affected part", "Drawing revision", "Review owner")
 
 
 def icon(key, prefix=""):
@@ -369,16 +371,39 @@ def studio_page(key):
 <script type="module" src="../tabs.js"></script>"""
 
 
+def eco_review():
+    examples = (
+        ("ENG-146", "Valve housing", "C", "Morgan Chen"),
+        ("ENG-147", "Seal plate", "", "Lina Park"),
+        ("ENG-148", "", "B", ""),
+    )
+    headings = "".join(f'<th scope="col">{escape(label)}</th>' for label in ECO_REVIEW_COLUMNS)
+    rows = []
+    for issue, *values in examples:
+        cells = "".join(f"<td>{escape(value)}</td>" if value else '<td class="missing">Missing</td>' for value in values)
+        rows.append(f'<tr><th scope="row">{escape(issue)}</th>{cells}</tr>')
+    return f"""<section class="eco-review">
+      <table>
+        <caption>Example review from a Jira export</caption>
+        <thead><tr>{headings}</tr></thead>
+        <tbody>{''.join(rows)}</tbody>
+      </table>
+      <a class="button quiet" href="review-columns.csv" download>Download column headings (.csv)</a>
+      <p>Check the part in SAP and the drawing revision in PDM. Flag any gaps on the original Jira issue.</p>
+    </section>"""
+
+
 def tour_page(slug):
     tour = WORKFLOWS[slug]
     key = tour.studio
     studio = STUDIOS[key]
     start = tour.start or key
+    entry = eco_review() if slug == "engineering-change-orders" else try_it(start, bracket=slug == "step-viewer")
     intro = f"""<header class="tour-intro">
     <p class="crumbs"><a href="../{key}/">{icon(key, "../")}Bomcad {studio.name}</a><span>/</span>{escape(tour.title)}</p>
     <h1>{escape(tour.heading)}</h1>
     <p class="lead">{escape(tour.summary)}</p>
-    {try_it(start, bracket=slug == "step-viewer")}
+    {entry}
   </header>"""
     sections = []
     for i, (file, title, text) in enumerate(tour.steps):
@@ -473,6 +498,8 @@ def write_pages(docs, page):
         publish(f"{key}/", f"{studio.title} · Bomcad {studio.name}", studio.pitch, studio_page(key), key, studio.scenes[0][0])
     for slug, tour in WORKFLOWS.items():
         publish(f"{slug}/", f"{tour.title} · Bomcad {STUDIOS[tour.studio].name}", tour.summary, tour_page(slug), tour.studio, tour.steps[0][0], tour.start or tour.studio)
+    with (docs / "engineering-change-orders" / "review-columns.csv").open("w", newline="") as file:
+        csv.writer(file, lineterminator="\n").writerow(ECO_REVIEW_COLUMNS)
     flange = Path(__file__).resolve().parents[1] / "web/app/src/data/Pump-flange.dxf"
     shutil.copyfile(flange, docs / "mounting-plate" / flange.name)
     return routes

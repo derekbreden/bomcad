@@ -167,9 +167,9 @@ WORKFLOWS = {
         ),
     ),
     "engineering-change-orders": Workflow(
-        "bom", "Engineering change orders", "What does a $2.50 change really cost?",
-        "Follow Northstar’s request for port protection from the sales order to the shop. This example uses the change tools in the installed app.",
-        "eco ecm revision release approval engineering special request change order drawing parts impact PDM",
+        "bom", "Engineering change order tracker for review", "Check open ECOs before review",
+        "Keep Jira issue, affected part, drawing revision and review owner together. Copy the headings for your Jira export.",
+        "eco ecm tracker spreadsheet revision release approval engineering change order drawing parts Jira SAP PDM",
         (
             ("sales-orders", "Check the request", "Northstar wants one protective kit for each of its 30 valves. Open the order at Midwest. Check the quantity and delivery date before proposing a revision."),
             ("engineering-change", "Review the revised bill", "In BOM, open Changes & ECO. This example adds one $2.50 kit per valve. Keeping the selling price puts $75 of margin at stake. Check the supplier’s lead time alongside the new date."),

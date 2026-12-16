@@ -1,5 +1,18 @@
 # First-visit design experiments
 
+## Kelly needs to spot gaps before an ECO review
+
+QA asked again which drawing revision went with a special order. Kelly searched for an
+engineering change order tracker to check a Jira export. Bomcad was absent from the
+captured results. The results led with construction logs. Kelly kept looking for
+something that named the part, drawing revision and review owner.
+
+When the proposed result named all four columns, Kelly stopped at search and took the
+headings back to Jira. A reader who started with only the persona and chose a different
+query opened the [review example](evidence/eco-search/review-columns.png). She planned
+to flag blanks in Jira and verify release in PDM before answering QA. A scripted check
+downloaded the CSV and matched its headings to the page. Organic discovery remains open.
+
 ## Jerry wants to trace a feed receipt before recommending a switch
 
 Jerry searched for simple farm bookkeeping software for a Mac with Schedule F after two

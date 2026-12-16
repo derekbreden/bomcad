@@ -152,6 +152,15 @@ body:has(.zoom[open]) { overflow: hidden; }
 .tour-intro .actions { justify-content: center; }
 .record-options { align-items: flex-start; }
 .record-options .free { margin-top: .45rem; }
+.eco-review { max-width: 47rem; margin: 1.75rem auto 0; text-align: left; }
+.eco-review table { width: 100%; border-collapse: collapse; }
+.eco-review caption { margin-bottom: .65rem; text-align: left; color: var(--soft); font-size: .9rem; }
+.eco-review th, .eco-review td { border-block-end: 1px solid var(--rule); padding: .6rem clamp(.2rem, 1.4vw, .7rem); font-size: .9rem; vertical-align: top; }
+.eco-review thead th { background: var(--sunk); }
+.eco-review tbody th { white-space: nowrap; }
+.eco-review .missing { font-weight: 620; }
+.eco-review .button { margin-top: .85rem; }
+.eco-review p { margin: .85rem 0 .75rem; color: var(--soft); font-size: .92rem; }
 .crumbs, .crumbs a { display: flex; align-items: center; justify-content: center; gap: .6rem; color: var(--soft); font-weight: 530; flex-wrap: wrap; }
 .crumbs { margin-bottom: 1.35rem; }
 .crumbs a { gap: .35rem; text-decoration: none; color: var(--ink); }
