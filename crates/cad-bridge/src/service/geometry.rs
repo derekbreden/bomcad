@@ -9,6 +9,7 @@ use bomcad_fit::{Kind as FitKind, Meant as FitMeant, Options as FitOptions, Stat
 use bomcad_ledger::inventory_service::{
     enforce_read, enforce_write, enforce_write_any, resolve_company_code,
 };
+use bomcad_master::{ItemRecord, ListQuery, MasterStore};
 use bomcad_platform_db::{CadFitRuleRow, CadFitRunRow, TenantDb};
 use bomcad_print::{NcAnalysisOptions, parse_nc_str};
 use bomcad_query::{
@@ -452,14 +453,44 @@ fn fit_part(
     }
     let file = load_tenant_file_row(db, company, file_id)?;
     let kind = file.linked_entity_kind.as_deref().unwrap_or_default().trim().to_ascii_lowercase();
-    let part = file.linked_entity_id.as_deref().map(str::trim)
+    let linked = file.linked_entity_id.as_deref().map(str::trim)
         .filter(|id| !id.is_empty() && matches!(kind.as_str(), "item" | "part" | "cad_model"));
-    if requested.is_some() && requested != part {
+    let part = if let Some(id) = linked {
+        Some(id.to_owned())
+    } else {
+        db.with_reader(|conn| {
+            let mut query = ListQuery {
+                company: Some(company.as_str().to_owned()),
+                limit: Some(1000),
+                ..Default::default()
+            };
+            let mut found = None;
+            loop {
+                let page = MasterStore::list::<ItemRecord>(conn, &query)?;
+                if page.items.is_empty() { break; }
+                query.offset += page.items.len();
+                for row in page.items {
+                    let item = row.data;
+                    if item.cad_file.as_deref() != Some(file_id) { continue; }
+                    if let Some(digest) = item.cad_digest.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                        && !digest.trim_start_matches("sha256:").eq_ignore_ascii_case(&file.sha256)
+                    {
+                        continue;
+                    }
+                    if found.is_some() { return Ok(None); }
+                    found = Some(item.id.to_string());
+                }
+                if query.offset as u64 >= page.total { break; }
+            }
+            Ok(found)
+        })?
+    };
+    if requested.is_some() && requested != part.as_deref() {
         return Err(CadServiceError::Validation(
             "The selected file is not linked to the requested part.".into(),
         ));
     }
-    Ok(part.map(str::to_owned))
+    Ok(part)
 }
 
 /// Runs an all-pairs interference and clearance scan across solids in a 3D scene and
@@ -616,14 +647,17 @@ pub fn clash_scan(
             })
     });
 
+    let incomplete = pairs_checked == 0 || pairs_out.iter().any(|pair| pair["status"] == "unknown");
     let verdict = if clash_count > 0 {
         "fail"
+    } else if incomplete {
+        "unmeasured"
     } else if tight_count > 0 {
         "warn"
     } else {
         "pass"
     };
-    let passed = clash_count == 0 && tight_count == 0;
+    let passed = verdict == "pass";
     let rounded_min = min_clearance_mm.map(|v| (v * 10000.0).round() / 10000.0);
 
     let seq = db.next_sequence(&format!("FITRUN-{}", company.as_str()))?;
@@ -1005,7 +1039,6 @@ mod tests {
     use std::path::PathBuf;
 
     use bomcad_erp_core::{Actor, CompanyCode, ErpError, Role};
-    use bomcad_master::MasterStore;
 
     use super::*;
     use crate::service::CadHostRoots;
@@ -1016,6 +1049,55 @@ mod tests {
             tenants_dir: PathBuf::from("/tmp/bomcad-cad-geom-test"),
             workspace_root: None,
         }
+    }
+
+    #[test]
+    fn file_from_vault_follows_a_single_matching_part_in_the_company() {
+        let db = TenantDb::open_in_memory().unwrap();
+        let company = CompanyCode::new("US01");
+        db.with_writer_tx(|tx| MasterStore::init_schema(tx)).unwrap();
+        db.insert_tenant_file(&bomcad_platform_db::TenantFileRow {
+            file_id: "FILE-HOUSING-A".to_string(),
+            company: company.clone(),
+            filename: "housing_rev_a.step".to_string(),
+            mime_type: "application/step".to_string(),
+            sha256: "a".repeat(64),
+            size_bytes: 1024,
+            storage_rel_path: "files/housing_rev_a.step".to_string(),
+            linked_entity_kind: None,
+            linked_entity_id: None,
+            uploaded_by: "eng-rev".to_string(),
+            created_at: "2026-06-01T00:00:00Z".to_string(),
+            doc_number: Some("DWG-H1".to_string()),
+            revision: Some("A".to_string()),
+            pdm_state: "released".to_string(),
+            checked_out_by: None,
+            checked_out_at: None,
+            supersedes_file_id: None,
+            eco_id: None,
+        })
+        .expect("insert released pdm file");
+        let add_part = |id: &str, company: &str, digest: &str| {
+            let item: ItemRecord = serde_json::from_value(json!({
+                "id": id, "company": company, "sku": id, "name": "Housing",
+                "kind": "manufactured", "base_unit": "ea",
+                "standard_unit_cost_6dp": "0", "default_sell_price": "0",
+                "cad_file": "FILE-HOUSING-A", "cad_digest": digest,
+            })).unwrap();
+            db.with_writer_tx(|tx| MasterStore::create(tx, &item)).unwrap();
+        };
+        let part = |requested: Option<&str>| {
+            fit_part(&db, &company, Some("FILE-HOUSING-A"), false, requested)
+        };
+        add_part("OTHER", "DE01", &"a".repeat(64));
+        add_part("OLDER", "US01", &"b".repeat(64));
+        assert_eq!(part(None).unwrap(), None);
+        add_part("HOUSING", "US01", &format!("sha256:{}", "a".repeat(64)));
+        assert_eq!(part(None).unwrap().as_deref(), Some("HOUSING"));
+        assert!(part(Some("OLDER")).is_err());
+        add_part("COPY", "US01", &"a".repeat(64));
+        assert_eq!(part(None).unwrap(), None);
+        assert!(part(Some("HOUSING")).is_err());
     }
 
     fn make_caller<'a>(

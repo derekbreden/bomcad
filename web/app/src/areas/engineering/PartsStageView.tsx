@@ -1,6 +1,10 @@
 import { cadFilenameStem, fileMatchesPartStrictly, findCadFileForPart, findItemForSolid, isCadModelFilename, isEngineeringVaultFile } from "./partFiles";
 import { boundsDimensionsMm, formatStudioDims } from "./dimensions";
-import { ModelPreview, previewFormats } from "./ModelPreview";
+import { ModelPreview } from "./ModelPreview";
+import { previewFormats } from "./modelFile";
+import { RevisionCompare } from "./RevisionCompare";
+import { localRevision, type RevisionFile } from "./revisionFiles";
+import { usePageAddress } from "../../lib/usePageAddress";
 import { LinkedModelSpacing, monitorUrl } from "./ModelSpacing";
 import { inBrowserSample } from "../../lib/browserSample";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -18,6 +22,7 @@ import {
   FileText,
   FolderSync,
   GitBranch,
+  GitCompareArrows,
   Layers,
   ListTree,
   Maximize2,
@@ -52,12 +57,13 @@ import {
   BKQ_PLANT_GOVERNANCE,
   isHanaSandboxTenant,
 } from "../../data/hanaSandboxData";
+import { FitRunTable } from "./FitRunTable";
+import { fitRecord, fitSignal, modelRuns } from "./fitRecords";
 import { formatEnumLabel, formatPdmState } from "../../lib/enumLabels";
 import {
   arrayBufferToBase64,
   countOf,
   formatDualLength,
-  formatLocalTimestamp,
   formatMoney,
   parseDecimal,
   todayIsoDate,
@@ -96,7 +102,7 @@ interface StagePart {
   /** On hand at each plant that holds the part; empty in the offline preview. */
   stockByPlant?: Array<{ plant: string; onHand: number }>;
   unitCost: string;
-  fitStatus: "in_range" | "tight" | "interference" | "unverified";
+  fitStatus: keyof typeof fitSignal;
   minGapMm: number | null;
   targetGapRangeMm: [number, number] | null;
   heatLot: string;
@@ -668,7 +674,7 @@ export function PartsStageView() {
   });
 
   const fitRunsQuery = useQuery({
-    queryKey: ["cad-fit-runs", activeTenant],
+    queryKey: ["cad-fit-runs", activeTenant, activeCompany],
     queryFn: () => bomcadApi.listCadFitRuns(activeTenant, { company: activeCompany }),
     enabled: liveAuthenticated,
     retry: false,
@@ -725,29 +731,6 @@ export function PartsStageView() {
     return map;
   }, [multiPlantQuery.data]);
 
-  const fitRunByPart = useMemo(() => {
-    const map = new Map<string, { status: StagePart["fitStatus"]; minGapMm: number | null }>();
-    const runs = fitRunsQuery.data?.runs ?? [];
-    for (const run of runs) {
-      const pid = String(run.part_id ?? "").trim();
-      if (!pid || map.has(pid)) continue;
-      const verdict = String(run.verdict ?? "").toLowerCase();
-      const resObj = run.results && typeof run.results === "object" ? run.results : null;
-      const rawMin = resObj?.min_clearance_mm ?? resObj?.least_clearance_mm;
-      const minGap = typeof rawMin === "number" && Number.isFinite(rawMin) ? rawMin : null;
-      const status: StagePart["fitStatus"] =
-        verdict === "fail"
-          ? "interference"
-          : verdict === "warn"
-            ? "tight"
-            : verdict === "pass"
-              ? "in_range"
-              : "unverified";
-      map.set(pid, { status, minGapMm: minGap });
-    }
-    return map;
-  }, [fitRunsQuery.data]);
-
   const livePlmDms = useMemo(() => parseLiveDmsDocs(hanaPlmQuery.data), [hanaPlmQuery.data]);
   const livePlmClassifications = useMemo(
     () => parseLiveClassifications(hanaPlmQuery.data),
@@ -795,9 +778,6 @@ export function PartsStageView() {
       return (isOfflineBkq ? BKQ_ENGINEERING_PARTS : DEMO_ENGINEERING_PARTS).map(fromDemoPart);
     }
     const items = itemsQuery.data?.items ?? [];
-    const blockedSet = new Set(
-      livePlmPlantStatuses.filter((s) => !s.orderAllowed).map((s) => s.matnr),
-    );
     const revMap = new Map<string, string>();
     for (const s of livePlmPlantStatuses) {
       if (s.matnr && s.revlv && s.revlv !== "—") revMap.set(s.matnr, s.revlv);
@@ -809,10 +789,14 @@ export function PartsStageView() {
         const d = (it.data ?? {}) as Record<string, unknown>;
         const id = String(d.id ?? it.id);
         const stock = stockByPart.get(id);
-        const fitRun = fitRunByPart.get(id);
+        const file = findCadFileForPart({
+          id, revision: typeof d.revision === "string" ? d.revision : null,
+          cadFileName: typeof d.cad_file === "string" ? d.cad_file : undefined,
+        }, cadFiles);
+        const latest = modelRuns(fitRunsQuery.data?.runs ?? [], file?.file_id, id)[0];
+        const fitRun = latest && fitRecord(latest);
         const rawRev = typeof d.revision === "string" ? d.revision.trim() : "";
         const rev = rawRev || revMap.get(id) || null;
-        const isBlocked = blockedSet.has(id);
         const obbCached = measuredObbByPart[`${activeTenant}:${id}`] ?? null;
         const category = bomParentIds.has(id) ? "Assembly" : mapCategoryFromItemKind(d.kind);
         return {
@@ -836,8 +820,8 @@ export function PartsStageView() {
           stockOnOrder: stock ? Math.round(stock.onOrder * 100) / 100 : 0,
           stockByPlant: stock?.byPlant ?? [],
           unitCost: String(d.standard_unit_cost_6dp ?? d.default_sell_price ?? "0.00"),
-          fitStatus: isBlocked ? "interference" : (fitRun?.status ?? "unverified"),
-          minGapMm: fitRun ? fitRun.minGapMm : null,
+          fitStatus: fitRun?.status ?? "unverified",
+          minGapMm: fitRun?.minGap ?? null,
           targetGapRangeMm: null,
           heatLot: lotByPart.get(id) ?? "—",
           colorHex: LIVE_PALETTE[idx % LIVE_PALETTE.length],
@@ -846,7 +830,8 @@ export function PartsStageView() {
       });
   }, [
     activeTenant,
-    fitRunByPart,
+    cadFiles,
+    fitRunsQuery.data,
     isLiveServerConnected,
     isOfflineBkq,
     itemsQuery.data,
@@ -919,6 +904,9 @@ export function PartsStageView() {
   const [viewerPickMode, setViewerPickMode] = useState<"select" | "pick">("select");
   const [frameSignal, setFrameSignal] = useState(0);
   const [preview, setPreview] = useState<File | null>(null);
+  const [comparison, setComparison] = useState<{ earlier?: RevisionFile } | null>();
+  usePageAddress(activeTenant, comparison === undefined ? undefined
+    : "#engineering/parts" + (comparison ? "?tab=compare" : ""));
   const openFile = useRef<HTMLInputElement>(null);
   const [localModelBytes, setLocalModelBytes] = useState<Uint8Array | null>(null);
   const [localModelName, setLocalModelName] = useState<string>("");
@@ -960,6 +948,7 @@ export function PartsStageView() {
   const [pendingFocusId, setPendingFocusId] = useState<string | null>(null);
 
   useNavHintListener(() => {
+    if (consumeNavHint("bomcad.parts.compare") === "1") setComparison({});
     if (consumeNavHint("bomcad.parts.focusPdm") === "1") {
       setStudioSubView("vault");
     }
@@ -1205,14 +1194,6 @@ export function PartsStageView() {
 
   const vaultTabCount = selectedPart ? selectedPartFiles.length : engineeringFiles.length;
 
-  const selectedPartFitRuns = useMemo(() => {
-    if (!selectedPart) return [];
-    const lower = selectedPart.id.toLowerCase();
-    return (fitRunsQuery.data?.runs ?? []).filter(
-      (r) => (r.part_id ?? "").trim().toLowerCase() === lower,
-    );
-  }, [fitRunsQuery.data, selectedPart]);
-
   const inspectPart = useCallback(
     (part: StagePart) => {
       const partIdx = activeParts.findIndex((p) => p.id === part.id);
@@ -1306,26 +1287,7 @@ export function PartsStageView() {
         kind: `CAD ${part.category}`,
         area: "engineering",
         title: part.revision ? `${part.name} (Rev ${part.revision})` : part.name,
-        status: {
-          label: isBlockedPart
-            ? "Blocked in a plant"
-            : part.fitStatus === "in_range"
-              ? "Fits"
-              : part.fitStatus === "tight"
-                ? "Tight fit"
-                : part.fitStatus === "unverified"
-                  ? "Fit not checked"
-                  : "Overlaps",
-          tone: isBlockedPart
-            ? "red"
-            : part.fitStatus === "in_range"
-              ? "green"
-              : part.fitStatus === "tight"
-                ? "orange"
-                : part.fitStatus === "unverified"
-                  ? "neutral"
-                  : "red",
-        },
+        status: isBlockedPart ? { label: "Blocked in a plant", tone: "red" } : fitSignal[part.fitStatus],
         deepLink: `bomcad://${activeTenant}/engineering/parts/${part.id}`,
         sapLineage,
         hanaLineageRef,
@@ -1907,15 +1869,19 @@ export function PartsStageView() {
   const floatingInspectorOpen = Boolean(selectedWebglSolid || lastPick);
 
   const activeLinkedFile = useMemo(
-    () =>
-      (remoteModelFileId
-        ? engineeringFiles.find((f) => f.file_id === remoteModelFileId)
-        : undefined) ?? partLinkedCadFile,
-    [engineeringFiles, partLinkedCadFile, remoteModelFileId],
+    () => remoteModelFileId ? engineeringFiles.find(f => f.file_id === remoteModelFileId)
+      : localModelBytes ? undefined : partLinkedCadFile,
+    [engineeringFiles, localModelBytes, partLinkedCadFile, remoteModelFileId],
   );
+  const selectedPartFitRuns = useMemo(
+    () => modelRuns(fitRunsQuery.data?.runs ?? [], activeLinkedFile?.file_id, selectedPart?.id),
+    [activeLinkedFile, fitRunsQuery.data, selectedPart],
+  );
+  const activeFit = selectedPartFitRuns[0] && fitRecord(selectedPartFitRuns[0]);
 
-  const solidItem = findItemForSolid(activeParts, localModelBytes ? undefined : activeLinkedFile, selectedWebglSolid);
+  const solidItem = findItemForSolid(activeParts, activeLinkedFile, selectedWebglSolid);
   const inspectedItem = solidItem ?? selectedPart;
+  const inspectedGap = isLiveServerConnected ? activeFit?.minGap : inspectedItem?.minGapMm;
   useEffect(() => {
     if (!hasLoaded3dModel) return;
     const frame = requestAnimationFrame(() => setFrameSignal(value => value + 1));
@@ -1931,7 +1897,8 @@ export function PartsStageView() {
       partItemStatus.includes("draft") ||
       partItemStatus.includes("in_work") ||
       partItemStatus.includes("block");
-    if (selectedPart.fitStatus === "interference") return { cls: "err", label: "Interference" };
+    const status = isLiveServerConnected ? activeFit?.status : selectedPart.fitStatus;
+    if (status === "interference" || status === "tight" || status === "loose") return fitSignal[status];
     if (activeLinkedFile?.pdm_state) {
       const k = activeLinkedFile.pdm_state.toLowerCase();
       if (k === "released") return { cls: "ok", label: "Released" };
@@ -1944,11 +1911,10 @@ export function PartsStageView() {
       }
       return { cls: "warn", label: formatPdmState(activeLinkedFile.pdm_state) };
     }
-    if (selectedPart.fitStatus === "tight") return { cls: "warn", label: "Tight clearance" };
-    if (selectedPart.fitStatus === "in_range") return { cls: "ok", label: "Fits its assembly" };
+    if (status === "in_range") return { cls: "ok", label: "Fits its assembly" };
     if (!isPartUnreleased && selectedPart.revision) return { cls: "ok", label: "Released" };
     return { cls: "neutral", label: "In work" };
-  }, [activeLinkedFile?.pdm_state, selectedPart]);
+  }, [activeFit?.status, activeLinkedFile?.pdm_state, isLiveServerConnected, selectedPart]);
 
   const handleHandoff = (dest: "eng.cnc" | "eng.fit" | "eng.materials" | "eng.eco") => {
     if (selectedPart?.id) setCtxSelectedPartId(selectedPart.id);
@@ -2542,6 +2508,13 @@ export function PartsStageView() {
 
           <div className="studio-bar-right">
             {isLiveServerConnected && !inBrowserSample && previewChange}
+            <button type="button" className="btn studio-action" aria-label="Compare revisions" title="Compare revisions"
+              onClick={() => setComparison({ earlier: !inBrowserSample && activeLinkedFile && isCadModelFilename(activeLinkedFile.filename)
+                ? { source: activeLinkedFile } : undefined })}>
+              <GitCompareArrows size={14} /><span className="studio-action-label">Compare revisions</span>
+            </button>
+            {comparison && <RevisionCompare key={activeTenant} earlier={comparison.earlier} tenant={activeTenant}
+              theme={theme} vault={cadFiles} onClose={() => setComparison(null)} />}
             {inBrowserSample && <>
               <button type="button" className="btn btn-primary" onClick={() => openFile.current?.click()}>
                 Open model
@@ -2551,7 +2524,11 @@ export function PartsStageView() {
                   setPreview(event.target.files?.[0] ?? null);
                   event.currentTarget.value = "";
                 }} />
-              {preview && <ModelPreview file={preview} theme={theme} onClose={() => setPreview(null)} />}
+              {preview && <ModelPreview file={preview} theme={theme} onClose={() => setPreview(null)}
+                onCompare={unit => {
+                  setComparison({ earlier: localRevision(preview, unit) });
+                  setPreview(null);
+                }} />}
             </>}
             {!inBrowserSample && (!isLiveServerConnected || canEditEng) && (
               <label
@@ -3308,11 +3285,11 @@ export function PartsStageView() {
                             studioUnit,
                           )}
                         </span>
-                        {inspectedItem?.minGapMm !== null && inspectedItem?.minGapMm !== undefined && (
+                        {inspectedGap != null && (
                           <>
                             <span className="kv-k">Min clearance</span>
                             <span className="kv-v num mono">
-                              {formatStudioGap(inspectedItem.minGapMm, studioUnit)}
+                              {formatStudioGap(inspectedGap, studioUnit)}
                             </span>
                           </>
                         )}
@@ -3561,47 +3538,15 @@ export function PartsStageView() {
 
             <div className="card">
               <div className="card-header">
-                <h3 className="card-title">Recorded Fit &amp; Clash Runs</h3>
+                <h3 className="card-title">Earlier checks</h3>
                 <span className="badge badge-neutral mono">{countOf(selectedPartFitRuns.length, "run")}</span>
               </div>
               {selectedPartFitRuns.length === 0 ? (
                 <div className="card-body" style={{ fontSize: "var(--fs-sm)", color: "var(--ink-secondary)" }}>
-                  No fit or clash checks recorded for <strong className="mono">{selectedPart?.id || "this part"}</strong> yet.
+                  No fit or clash checks recorded for <strong className="mono">{activeLinkedFile?.filename || "this model"}</strong> yet.
                 </div>
               ) : (
-                <div className="table-wrap">
-                  <table className="data-table stack-on-phone">
-                    <thead>
-                      <tr>
-                        <th>Run ID</th>
-                        <th>Verdict</th>
-                        <th>Recorded By</th>
-                        <th>Date</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {selectedPartFitRuns.map((run) => {
-                        const v = (run.verdict || "").toLowerCase();
-                        const cls = v === "pass" ? "ok" : v === "warn" ? "warn" : "err";
-                        return (
-                          <tr key={run.run_id}>
-                            <td className="mono cell-focal">{run.run_id}</td>
-                            <td data-label="Verdict">
-                              <span className={`status-signal ${cls}`}>
-                                <span className="dot" />
-                                <span>{formatEnumLabel(run.verdict)}</span>
-                              </span>
-                            </td>
-                            <td data-label="Recorded By">{run.actor_id || "—"}</td>
-                            <td data-label="Date" className="cell-muted">
-                              {formatLocalTimestamp(run.created_at)}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
+                <FitRunTable runs={selectedPartFitRuns} files={cadFiles} />
               )}
             </div>
 

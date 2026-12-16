@@ -13,18 +13,20 @@ import {
 } from "lucide-react";
 import { bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
-import { isLocalDirectCadFormat, requiresServerCadConversion } from "../../components/BomcadViewer3D";
+import { CAD_MODEL_FILE_ACCEPT, isLocalDirectCadFormat, requiresServerCadConversion } from "../../components/BomcadViewer3D";
 import { DrawerModal } from "../../components/DrawerModal";
+import { FitRunTable } from "./FitRunTable";
+import { fitSignal, gapTarget, linkedModelPart, mm, ruleReading } from "./fitRecords";
 import { RecordLink } from "../../components/RecordLink";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { DEMO_ENGINEERING_PARTS } from "../../data/demoWorkspace";
-import { arrayBufferToBase64, countOf, formatDualLength, formatLocalTimestamp } from "../../lib/format";
+import { arrayBufferToBase64, countOf, formatDualLength } from "../../lib/format";
+import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
   CadClashPairDto,
   CadClashScanResponse,
   CadFitRuleDto,
-  CadFitRunDto,
   ItemRecord,
   RunCadFitRulesResponse,
   TenantFileMeta,
@@ -59,16 +61,15 @@ interface FitCheckPair {
   id: string;
   movingPart: string;
   fixedPart: string;
-  status: "interference" | "tight" | "in_range" | "unmeasured";
-  seatedGapMm: number;
-  apartGapMm: number;
+  status: keyof typeof fitSignal;
+  seatedGapMm: number | null;
+  apartGapMm?: number;
   interferenceMm3?: number;
-  targetRangeMm: [number, number];
+  targetRangeMm: [number, number | null];
   pullFrees?: boolean;
   pullClearMm?: number;
   fileId?: string;
   sentence: string;
-  rawVerdict?: string;
 }
 
 const OFFLINE_FIT_PAIRS: FitCheckPair[] = [
@@ -109,22 +110,13 @@ const OFFLINE_FIT_PAIRS: FitCheckPair[] = [
 
 function statusPriority(s: FitCheckPair["status"]): number {
   if (s === "interference") return 0;
-  if (s === "tight") return 1;
-  if (s === "unmeasured") return 2;
+  if (s === "tight" || s === "loose") return 1;
+  if (s === "unverified") return 2;
   return 3;
 }
 
-const FIT_STATUS: Record<FitCheckPair["status"], { cls: string; label: string }> = {
-  interference: { cls: "err", label: "Overlap" },
-  tight: { cls: "warn", label: "Tight" },
-  in_range: { cls: "ok", label: "Clear" },
-  unmeasured: { cls: "neutral", label: "Not measured" },
-};
-
-/** Clashes first, then tight pairs, then the ones that clear. */
 function clashRank(pair: CadClashPairDto): number {
-  if (pair.clash || pair.status === "clash") return 0;
-  return pair.status === "tight" ? 1 : 2;
+  return statusPriority(ruleReading(pair));
 }
 
 function parseLiveFitResponse(
@@ -157,102 +149,41 @@ function parseLiveFitResponse(
     report.gap_mm ??
     res.clearance_mm ??
     res.gap_mm;
-  const gapMm = typeof rawGap === "number" && Number.isFinite(rawGap) ? rawGap : Number(rawGap ?? 0);
-
-  const rawOverlap =
-    report.interference_mm3 ?? report.overlap_mm3 ?? res.interference_mm3 ?? res.overlap_mm3;
-  const interferenceMm3 =
-    typeof rawOverlap === "number" && Number.isFinite(rawOverlap)
-      ? rawOverlap
-      : rawOverlap !== undefined && rawOverlap !== null
-        ? Number(rawOverlap)
-        : undefined;
-
-  const rawState = String(
-    report.state ?? report.verdict ?? report.status ?? res.state ?? res.status ?? "",
-  )
-    .trim()
-    .toLowerCase();
-  const passedFlag =
-    typeof report.passed === "boolean"
-      ? report.passed
-      : typeof res.passed === "boolean"
-        ? res.passed
-        : undefined;
-
-  let status: FitCheckPair["status"];
-  if (
-    rawState === "cuts" ||
-    rawState === "interference" ||
-    rawState === "overlap" ||
-    rawState === "fail" ||
-    gapMm < 0 ||
-    (interferenceMm3 !== undefined && interferenceMm3 > 0.001)
-  ) {
-    status = "interference";
-  } else if (rawState === "tight" || (passedFlag === false && gapMm >= 0)) {
-    status = "tight";
-  } else if (rawState === "unmeasured") {
-    status = "unmeasured";
-  } else if (
-    rawState === "fits" ||
-    rawState === "in_range" ||
-    rawState === "pass" ||
-    rawState === "clear" ||
-    rawState === "loose" ||
-    passedFlag === true
-  ) {
-    status = gapMm < req.minClearanceMm ? "tight" : "in_range";
-  } else {
-    status = gapMm < 0 ? "interference" : gapMm < req.minClearanceMm ? "tight" : "in_range";
-  }
-
-  const meantArr = Array.isArray(report.meant) ? (report.meant as number[]) : null;
-  const targetLo =
-    meantArr && Number.isFinite(Number(meantArr[0])) ? Number(meantArr[0]) : req.minClearanceMm;
-  const targetHi =
-    meantArr && Number.isFinite(Number(meantArr[1]))
-      ? Number(meantArr[1])
-      : Math.max(req.minClearanceMm * 3, req.minClearanceMm + 0.5);
+  const gapMm = typeof rawGap === "number" && Number.isFinite(rawGap) ? rawGap : null;
+  const rawOverlap = report.interference_mm3 ?? res.interference_mm3;
+  const interferenceMm3 = typeof rawOverlap === "number" && Number.isFinite(rawOverlap) ? rawOverlap : undefined;
+  const rawState = String(report.state ?? res.state ?? "").trim().toLowerCase();
+  const meant = Array.isArray(report.meant) ? report.meant : [];
+  const targetLo = Number.isFinite(meant[0]) ? meant[0] : req.minClearanceMm;
+  const targetHi = Number.isFinite(meant[1]) ? meant[1] : null;
+  const status = ruleReading({
+    state: rawState,
+    clearance_mm: gapMm,
+    min_clearance_mm: targetLo,
+    max_clearance_mm: targetHi,
+    interference_mm3: interferenceMm3,
+    passed: typeof res.passed === "boolean" ? res.passed : undefined,
+  });
 
   const pullClear =
     pullObj && typeof pullObj.clear_mm === "number" && Number.isFinite(pullObj.clear_mm)
       ? pullObj.clear_mm
       : undefined;
-  const apartGapMm = pullClear !== undefined ? Math.max(gapMm + pullClear, pullClear) : gapMm + 2.0;
-
-  const reasons = Array.isArray(report.reasons)
-    ? (report.reasons as unknown[]).map(String).filter((s) => s.trim().length > 0)
-    : [];
-  const summaryText =
-    typeof report.summary === "string" && report.summary.trim().length > 0
-      ? report.summary.trim()
-      : typeof res.summary === "string" && res.summary.trim().length > 0
-        ? res.summary.trim()
-        : reasons.length > 0
-          ? reasons.join(" ")
-          : status === "interference"
-            ? `${req.partA} overlaps ${req.partB}${
-                interferenceMm3 !== undefined && interferenceMm3 > 0 ? ` by ${interferenceMm3.toFixed(2)} mm³` : ""
-              }.`
-            : status === "tight"
-              ? `${req.partA} sits ${gapMm.toFixed(3)} mm from ${req.partB}; it needs ${targetLo.toFixed(2)} mm.`
-              : `${req.partA} clears ${req.partB} by ${gapMm.toFixed(3)} mm.`;
+  const summaryText = [report.summary, res.summary].find(v => typeof v === "string" && v.trim())
+    ?? fitSignal[status].label;
 
   return {
     id: `FIT-LIVE-${String(index).padStart(3, "0")}`,
     movingPart: req.partA,
     fixedPart: req.partB,
     status,
-    seatedGapMm: Number.isFinite(gapMm) ? gapMm : 0,
-    apartGapMm: Number.isFinite(apartGapMm) ? apartGapMm : 0,
+    seatedGapMm: gapMm,
     interferenceMm3,
     targetRangeMm: [targetLo, targetHi],
     pullFrees: pullObj && typeof pullObj.frees === "boolean" ? pullObj.frees : undefined,
     pullClearMm: pullClear,
     fileId: req.fileId,
-    sentence: summaryText,
-    rawVerdict: rawState || undefined,
+    sentence: String(summaryText),
   };
 }
 
@@ -284,13 +215,18 @@ export function FitChecksView() {
   // Live clearance fit check form & results
   const [partA, setPartA] = useState("");
   const [partB, setPartB] = useState("");
-  const [minClearanceMm, setMinClearanceMm] = useState("0.15");
+  const [manualGap, setManualGap] = useState<string | null>(null);
   const [selectedFileId, setSelectedFileId] = useState("");
   const [runningFit, setRunningFit] = useState(false);
   const [runningClashScan, setRunningClashScan] = useState(false);
   const [runningFitRules, setRunningFitRules] = useState(false);
   const [uploadingModel, setUploadingModel] = useState(false);
   const [runnerOpen, setRunnerOpen] = useState(false);
+  const [requestedModel, setRequestedModel] = useState<string | null>(null);
+  useNavHintListener(() => {
+    const file = consumeNavHint("bomcad.fit.focusFileId");
+    if (file) setRequestedModel(file);
+  });
   const [showClearPairs, setShowClearPairs] = useState(false);
   const [liveResults, setLiveResults] = useState<FitCheckPair[]>([]);
   const [clashScanResult, setClashScanResult] = useState<CadClashScanResponse | null>(null);
@@ -310,8 +246,21 @@ export function FitChecksView() {
   const [deletingRuleId, setDeletingRuleId] = useState<string | null>(null);
 
   const itemsQuery = useQuery({
-    queryKey: ["master", activeTenant, "items"],
-    queryFn: () => bomcadApi.listMaster<ItemRecord>(activeTenant, "items", { include_archived: false }),
+    queryKey: ["master", activeTenant, "items", activeCompany, "fit"],
+    queryFn: async () => {
+      const parts: ItemRecord[] = [];
+      let offset = 0;
+      let total: number;
+      do {
+        const options = { company: activeCompany, include_archived: false, limit: 1000, offset };
+        const page = await bomcadApi.listMaster<ItemRecord>(activeTenant, "items", options);
+        if (!page.items?.length) break;
+        for (const item of page.items) if (!item.archived) parts.push(item.data);
+        total = page.total;
+        offset += page.items.length;
+      } while (offset < total);
+      return parts;
+    },
     enabled: liveAuthenticated,
     retry: false,
   });
@@ -325,46 +274,28 @@ export function FitChecksView() {
   });
 
   const fitRulesQuery = useQuery({
-    queryKey: ["cad-fit-rules", activeTenant],
+    queryKey: ["cad-fit-rules", activeTenant, activeCompany],
     queryFn: () => bomcadApi.listCadFitRules(activeTenant, { company: activeCompany }),
     enabled: liveAuthenticated,
     retry: false,
   });
 
   const fitRunsQuery = useQuery({
-    queryKey: ["cad-fit-runs", activeTenant],
+    queryKey: ["cad-fit-runs", activeTenant, activeCompany],
     queryFn: () => bomcadApi.listCadFitRuns(activeTenant, { company: activeCompany }),
     enabled: liveAuthenticated,
     retry: false,
   });
 
-  const membersQuery = useQuery({
-    queryKey: ["tenant-members", activeTenant],
-    queryFn: () => bomcadApi.listTenantMembers(activeTenant),
-    enabled: liveAuthenticated && (fitRunsQuery.data?.runs?.length ?? 0) > 0,
-    retry: false,
-  });
-  const memberName = (id: string | null | undefined): string => {
-    const key = (id ?? "").trim().toLowerCase();
-    if (!key) return "—";
-    const m = (membersQuery.data?.members ?? []).find(
-      (x) => x.user_id?.trim().toLowerCase() === key || x.email?.trim().toLowerCase() === key,
-    );
-    return (m?.display_name || m?.email || id || "—").trim();
-  };
+  const fitRunHistory = fitRunsQuery.data?.runs ?? [];
 
-  const fitRunHistory: CadFitRunDto[] = fitRunsQuery.data?.runs ?? [];
-
-  const liveItems = useMemo<ItemRecord[]>(
-    () => (itemsQuery.data?.items ?? []).filter((i) => !i.archived).map((i) => i.data),
-    [itemsQuery.data],
-  );
+  const liveItems = useMemo(() => itemsQuery.data ?? [], [itemsQuery.data]);
   const vaultFiles = useMemo<TenantFileMeta[]>(
     () =>
       (filesQuery.data?.files ?? []).filter(
-        (f) => (f.linked_entity_kind ?? "").trim().toLowerCase() !== "configurator_quote",
+        (f) => (!activeCompany || !f.company || f.company === activeCompany) && (f.linked_entity_kind ?? "").trim().toLowerCase() !== "configurator_quote",
       ),
-    [filesQuery.data],
+    [activeCompany, filesQuery.data],
   );
   const liveCadFiles = useMemo<TenantFileMeta[]>(
     () =>
@@ -379,9 +310,19 @@ export function FitChecksView() {
     return raw.trim().toLowerCase().replace(/^sha256:/, "");
   };
 
-  const filePart = (file?: TenantFileMeta) =>
-    ["item", "part", "cad_model"].includes(file?.linked_entity_kind?.trim().toLowerCase() ?? "")
-      ? file?.linked_entity_id?.trim() ?? "" : "";
+  const fileParts = useMemo(() => {
+    const byFile = new Map<string, ItemRecord[]>();
+    for (const item of liveItems) {
+      if (!item.cad_file) continue;
+      const group = byFile.get(item.cad_file) ?? [];
+      group.push(item);
+      byFile.set(item.cad_file, group);
+    }
+    return new Map(liveCadFiles.map(file =>
+      [file.file_id, linkedModelPart(file, byFile.get(file.file_id) ?? [])],
+    ));
+  }, [liveCadFiles, liveItems]);
+  const filePart = (file?: TenantFileMeta) => fileParts.get(file?.file_id ?? "") ?? "";
 
   const modelForItem = (it: ItemRecord): TenantFileMeta | null => {
     const digest = normalizeDigest(it.cad_digest);
@@ -422,9 +363,14 @@ export function FitChecksView() {
   const selectedFile = liveCadFiles.find((f) => f.file_id === selectedFileId);
   const linkedPart = filePart(selectedFile);
   const savedFitRules = (fitRulesQuery.data?.rules ?? []).filter((rule) => linkedPart && rule.part_id === linkedPart);
-  const modelName = (run: CadFitRunDto) => liveCadFiles.find((f) => f.file_id === run.file_id)?.filename ?? run.file_id;
+  const savedMinimum = savedFitRules.length && savedFitRules.every(rule =>
+    rule.min_clearance_mm === savedFitRules[0].min_clearance_mm) ? savedFitRules[0].min_clearance_mm : null;
+  const minClearanceMm = manualGap ?? String(savedMinimum ?? 0.15);
+  const validGap = minClearanceMm.trim() !== "" && Number.isFinite(Number(minClearanceMm)) && Number(minClearanceMm) >= 0;
 
   useEffect(() => {
+    setManualGap(null);
+    setPose("seated");
     setLiveResults([]);
     setClashScanResult(null);
     setRulesRunResult(null);
@@ -432,22 +378,36 @@ export function FitChecksView() {
     setRuleDrawerOpen(false);
     setPartA("");
     setPartB("");
-  }, [activeTenant, selectedFileId]);
+  }, [activeTenant, activeCompany, selectedFileId]);
 
-  // Auto-select uploaded CAD file (preferring context selectedCadFileId) to prevent empty-scene 422s
   useEffect(() => {
-    if (!liveAuthenticated || liveCadFiles.length === 0) return;
-    if (selectedFileId && liveCadFiles.some((f) => f.file_id === selectedFileId)) return;
-    const preferred =
-      (ctxSelectedCadFileId ? liveCadFiles.find((f) => f.file_id === ctxSelectedCadFileId) : undefined) ??
-      liveCadFiles[0];
+    if (!liveAuthenticated || !filesQuery.data) return;
+    if (requestedModel === "") return;
+    if (requestedModel) {
+      if (filesQuery.isFetching) return;
+      if (!liveCadFiles.some(f => f.file_id === requestedModel)) {
+        setSelectedFileId("");
+        setRequestedModel("");
+        pushToast({ tone: "warn", title: "The revised model is unavailable. Choose an assembly to check." });
+        return;
+      }
+      if (requestedModel !== selectedFileId) {
+        setSelectedFileId(requestedModel);
+        setCtxSelectedCadFileId(requestedModel);
+        return;
+      }
+      setRequestedModel(null);
+      setRunnerOpen(true);
+      return;
+    }
+    if (selectedFileId && liveCadFiles.some(f => f.file_id === selectedFileId)) return;
+    const preferred = liveCadFiles.find(f => f.file_id === ctxSelectedCadFileId) ?? liveCadFiles[0];
     if (preferred) {
       setSelectedFileId(preferred.file_id);
-      if (ctxSelectedCadFileId !== preferred.file_id) {
-        setCtxSelectedCadFileId(preferred.file_id);
-      }
+      if (ctxSelectedCadFileId !== preferred.file_id) setCtxSelectedCadFileId(preferred.file_id);
     }
-  }, [ctxSelectedCadFileId, liveAuthenticated, liveCadFiles, selectedFileId, setCtxSelectedCadFileId]);
+  }, [ctxSelectedCadFileId, filesQuery.data, filesQuery.isFetching, liveAuthenticated, liveCadFiles,
+      pushToast, requestedModel, selectedFileId, setCtxSelectedCadFileId]);
 
   useEffect(() => {
     setPartA(solidNames[0] ?? "");
@@ -461,30 +421,13 @@ export function FitChecksView() {
 
   const selectPair = (pair: FitCheckPair) => {
     setSelectedId(pair.id);
-    const gap = pose === "seated" ? pair.seatedGapMm : pair.apartGapMm;
+    const gap = !isLiveServerConnected && pose === "apart" ? pair.apartGapMm : pair.seatedGapMm;
     inspect({
       id: pair.id,
       kind: "Fit Clearance Check",
       area: "engineering",
       title: `${pair.movingPart.split(" ")[0]} ↔ ${pair.fixedPart.split(" ")[0]}`,
-      status: {
-        label:
-          pair.status === "in_range"
-            ? "In Range"
-            : pair.status === "tight"
-              ? "Tight"
-              : pair.status === "unmeasured"
-                ? "Unmeasured"
-                : "Interference",
-        tone:
-          pair.status === "in_range"
-            ? "green"
-            : pair.status === "tight"
-              ? "orange"
-              : pair.status === "unmeasured"
-                ? "neutral"
-                : "red",
-      },
+      status: fitSignal[pair.status],
       deepLink: `bomcad://${activeTenant}/engineering/fit/${pair.id}`,
       sections: [
         {
@@ -494,13 +437,13 @@ export function FitChecksView() {
             { label: "Fixed Side (Part B)", value: pair.fixedPart },
             {
               label: `Gap (${pose})`,
-              value: formatDualLength(gap, unitDisplay),
+              value: gap == null ? "—" : formatDualLength(gap, unitDisplay),
               mono: true,
-              tone: gap < 0 ? "red" : "green",
+              tone: fitSignal[pair.status].tone,
             },
             {
-              label: "Target Window",
-              value: `${pair.targetRangeMm[0].toFixed(2)} – ${pair.targetRangeMm[1].toFixed(2)} mm`,
+              label: "Required gap",
+              value: gapTarget(...pair.targetRangeMm),
               mono: true,
             },
             ...(pair.interferenceMm3 !== undefined
@@ -522,7 +465,7 @@ export function FitChecksView() {
                   },
                 ]
               : []),
-            ...(pair.fileId ? [{ label: "Source Model", value: pair.fileId, mono: true }] : []),
+            ...(pair.fileId ? [{ label: "Source Model", value: selectedFile?.filename ?? "Unavailable model" }] : []),
           ],
         },
       ],
@@ -548,6 +491,7 @@ export function FitChecksView() {
         content_base64: arrayBufferToBase64(buffer),
       });
       await queryClient.invalidateQueries({ queryKey: ["tenant-files", activeTenant] });
+      setRequestedModel(null);
       setSelectedFileId(uploaded.file_id);
       setCtxSelectedCadFileId(uploaded.file_id);
       pushToast({ tone: "ok", title: `Uploaded ${uploaded.filename}` });
@@ -569,9 +513,8 @@ export function FitChecksView() {
     }
     const a = partA.trim();
     const b = partB.trim();
-    if (!selectedFileId || !a || !b) return;
+    if (!selectedFileId || !a || !b || !validGap || a === b) return;
     const minCl = Number(minClearanceMm);
-    const minClSafe = Number.isFinite(minCl) ? minCl : 0.15;
 
     setRunningFit(true);
     try {
@@ -579,14 +522,14 @@ export function FitChecksView() {
         file_id: selectedFileId,
         part_a: a,
         part_b: b,
-        min_clearance_mm: minClSafe,
+        min_clearance_mm: minCl,
       });
       const parsed = parseLiveFitResponse(
         res,
         {
           partA: a,
           partB: b,
-          minClearanceMm: minClSafe,
+          minClearanceMm: minCl,
           fileId: selectedFileId || undefined,
         },
         liveResults.length + 1,
@@ -609,15 +552,14 @@ export function FitChecksView() {
       });
       return;
     }
-    if (!selectedFileId) return;
-    const threshold = Number(minClearanceMm);
-    const thresholdSafe = Number.isFinite(threshold) && threshold >= 0 ? threshold : 0.15;
+    if (!selectedFileId || !validGap) return;
     setRunningClashScan(true);
     try {
       const res = await bomcadApi.runCadClashScan(activeTenant, {
         company: activeCompany,
         file_id: selectedFileId,
-        clearance_threshold_mm: thresholdSafe,
+        part_id: linkedPart || undefined,
+        clearance_threshold_mm: Number(minClearanceMm),
       });
       setClashScanResult(res);
       setShowClearPairs(false);
@@ -667,7 +609,11 @@ export function FitChecksView() {
       pushToast({ tone: "warn", title: "Give the rule a name, a part and two solids" });
       return;
     }
-    if (!Number.isFinite(minVal)) {
+    if (maxVal !== null && (!Number.isFinite(maxVal) || maxVal < minVal)) {
+      pushToast({ tone: "warn", title: "The largest gap must be at least the smallest gap" });
+      return;
+    }
+    if (!ruleMinMm.trim() || !Number.isFinite(minVal)) {
       pushToast({ tone: "warn", title: "Enter the smallest gap in mm" });
       return;
     }
@@ -681,9 +627,11 @@ export function FitChecksView() {
         solid_a: ruleSolidA.trim(),
         solid_b: ruleSolidB.trim(),
         min_clearance_mm: minVal,
-        max_clearance_mm: maxVal !== null && Number.isFinite(maxVal) ? maxVal : null,
+        max_clearance_mm: maxVal,
         gate_eco: ruleGateEco,
       });
+      setRulesRunResult(null);
+      setManualGap(null);
       await queryClient.invalidateQueries({ queryKey: ["cad-fit-rules", activeTenant] });
       setRuleDrawerOpen(false);
       pushToast({ tone: "ok", title: `Saved fit rule ${ruleName.trim()}` });
@@ -698,6 +646,8 @@ export function FitChecksView() {
     setDeletingRuleId(rule.rule_id);
     try {
       await bomcadApi.deleteCadFitRule(activeTenant, rule.rule_id, activeCompany);
+      setRulesRunResult(null);
+      setManualGap(null);
       await queryClient.invalidateQueries({ queryKey: ["cad-fit-rules", activeTenant] });
       pushToast({ tone: "ok", title: `Deleted fit rule ${rule.name}` });
     } catch (err) {
@@ -714,6 +664,7 @@ export function FitChecksView() {
       const res = await bomcadApi.runCadFitRules(activeTenant, {
         company: activeCompany,
         file_id: selectedFileId,
+        part_id: linkedPart,
         rule_ids: savedFitRules.map((r) => r.rule_id),
       });
       setRulesRunResult(res);
@@ -726,17 +677,13 @@ export function FitChecksView() {
   };
 
   const inspectClashPair = (pair: CadClashPairDto) => {
-    const isClash = pair.clash || pair.status === "clash";
-    const isTight = !isClash && pair.status === "tight";
+    const signal = fitSignal[ruleReading(pair)];
     inspect({
       id: `CLASH:${pair.solid_a}:${pair.solid_b}`,
       kind: "All-Pairs Clash Check",
       area: "engineering",
       title: `${pair.solid_a} ↔ ${pair.solid_b}`,
-      status: {
-        label: isClash ? "Clash" : isTight ? "Tight" : "Pass",
-        tone: isClash ? "red" : isTight ? "orange" : "green",
-      },
+      status: signal,
       deepLink: `bomcad://${activeTenant}/engineering/fit/pair/${encodeURIComponent(pair.solid_a)}`,
       sections: [
         {
@@ -748,16 +695,16 @@ export function FitChecksView() {
               label: "Clearance",
               value: pair.clearance_mm !== null ? formatDualLength(pair.clearance_mm, unitDisplay) : "—",
               mono: true,
-              tone: isClash ? "red" : isTight ? "orange" : "green",
+              tone: signal.tone,
             },
             {
               label: "Intersection Volume",
               value:
                 pair.intersection_volume_mm3 !== null
                   ? `${pair.intersection_volume_mm3.toFixed(3)} mm³`
-                  : "0.000 mm³",
+                  : "—",
               mono: true,
-              tone: (pair.intersection_volume_mm3 ?? 0) > 0 ? "red" : "green",
+              tone: signal.tone,
             },
             ...(pair.error ? [{ label: "Diagnostic", value: pair.error }] : []),
           ],
@@ -766,49 +713,16 @@ export function FitChecksView() {
     });
   };
 
-  const inspectRun = (run: CadFitRunDto) => {
-    const v = (run.verdict || "").toLowerCase();
-    const label = v === "pass" ? "Clear" : v === "warn" || v === "tight" ? "Tight" : "Clash";
-    inspect({
-      id: run.run_id,
-      kind: "Fit check",
-      area: "engineering",
-      title: `${run.part_id || modelName(run)} · ${label}`,
-      status: { label, tone: v === "pass" ? "green" : v === "warn" || v === "tight" ? "orange" : "red" },
-      deepLink: `bomcad://${activeTenant}/engineering/fit/runs/${run.run_id}`,
-      sections: [
-        {
-          title: "Check",
-          items: [
-            { label: "Part", value: run.part_id || "—", mono: true },
-            { label: "Model", value: modelName(run), mono: true },
-            { label: "By", value: memberName(run.actor_id) },
-            { label: "When", value: formatLocalTimestamp(run.created_at) },
-          ],
-        },
-      ],
-    });
-  };
-
-  // The most recent recorded result for a saved rule.
-  const lastRuleResult = (ruleId: string) => {
+  const lastRuleResult = (rule: CadFitRuleDto) => {
     for (const run of fitRunHistory) {
-      if (run.file_id !== selectedFileId) continue;
-      const arr =
-        run.results && Array.isArray((run.results as Record<string, unknown>).results)
-          ? ((run.results as Record<string, unknown>).results as Array<Record<string, unknown>>)
-          : null;
-      const hit = arr?.find((item) => item.rule_id === ruleId);
-      if (hit) {
-        return {
-          passed: Boolean(hit.passed),
-          least_clearance_mm: typeof hit.least_clearance_mm === "number" ? hit.least_clearance_mm : null,
-          summary: typeof hit.summary === "string" ? hit.summary : undefined,
-          error: typeof hit.error === "string" ? hit.error : undefined,
-        };
-      }
+      if (run.file_id !== selectedFileId || run.part_id !== linkedPart) continue;
+      const rows = run.results?.results;
+      if (!Array.isArray(rows)) continue;
+      const hit = (rows as RunCadFitRulesResponse["results"]).find(r => r.rule_id === rule.rule_id);
+      if (hit) return hit.solid_a === rule.solid_a && hit.solid_b === rule.solid_b &&
+        hit.min_clearance_mm === rule.min_clearance_mm &&
+        (hit.max_clearance_mm ?? null) === (rule.max_clearance_mm ?? null) ? hit : undefined;
     }
-    return undefined;
   };
 
   const modelByPart = new Map<string, TenantFileMeta | null>();
@@ -824,8 +738,9 @@ export function FitChecksView() {
   });
 
   const scanPairs = clashScanResult ? [...clashScanResult.pairs].sort((a, b) => clashRank(a) - clashRank(b)) : [];
-  const clearPairCount = scanPairs.filter((p) => clashRank(p) === 2).length;
-  const shownScanPairs = showClearPairs ? scanPairs : scanPairs.filter((p) => clashRank(p) < 2);
+  const clearPairCount = scanPairs.filter((p) => clashRank(p) === 3).length;
+  const missingCount = scanPairs.filter(p => clashRank(p) === 2).length;
+  const shownScanPairs = showClearPairs ? scanPairs : scanPairs.filter((p) => clashRank(p) < 3);
   const partsInVaultMissing = liveItems.filter((it) => !modelByPart.get(it.id) && normalizeDigest(it.cad_digest)).length;
   const modelCount = isLiveServerConnected ? liveItems.length : DEMO_ENGINEERING_PARTS.length;
   const modelsOnFile = isLiveServerConnected ? partsWithModel : DEMO_ENGINEERING_PARTS.length;
@@ -835,7 +750,7 @@ export function FitChecksView() {
       <span>{uploadingModel ? "Uploading…" : "Upload assembly"}</span>
       <input
         type="file"
-        accept=".mesh,.glb,.stl,.step,.stp,.3mf"
+        accept={CAD_MODEL_FILE_ACCEPT + ",.mesh"}
         hidden
         disabled={uploadingModel || runningFit || runningClashScan || runningFitRules}
         onChange={(e) => {
@@ -889,10 +804,12 @@ export function FitChecksView() {
                     disabled={runningFit || runningClashScan || runningFitRules || uploadingModel}
                     value={selectedFileId}
                     onChange={(e) => {
+                      setRequestedModel(null);
                       setSelectedFileId(e.target.value);
                       setCtxSelectedCadFileId(e.target.value || null);
                     }}
                   >
+                    {!selectedFileId && <option disabled value="">Choose an assembly</option>}
                     {liveCadFiles.map((f) => (
                       <option key={f.file_id} value={f.file_id}>
                         {f.filename}
@@ -905,14 +822,14 @@ export function FitChecksView() {
                   {selectedFile && <span> · {linkedPart || "File only"}</span>}
                 </span>
                 <label className="fit-field">
-                  <span>Smallest gap</span>
+                  <span>{manualGap === null && savedMinimum !== null ? "Saved minimum" : "Smallest gap"}</span>
                   <input
                     type="number"
                     step="0.01"
                     min={0}
                     className="input mono num fit-gap-input"
                     value={minClearanceMm}
-                    onChange={(e) => setMinClearanceMm(e.target.value)}
+                    onChange={(e) => setManualGap(e.target.value)}
                     aria-label="Smallest gap in mm"
                   />
                   <span>mm</span>
@@ -930,7 +847,7 @@ export function FitChecksView() {
                       type="button"
                       className="btn btn-primary"
                       data-testid="run-clash-scan-btn"
-                      disabled={runningClashScan || !selectedFileId || solidNames.length < 2}
+                      disabled={runningClashScan || !validGap || !selectedFileId || solidNames.length < 2}
                       onClick={() => void handleRunClashScan()}
                     >
                       <ScanSearch size={13} />
@@ -948,7 +865,7 @@ export function FitChecksView() {
                     type="button"
                     className="btn"
                     data-testid="run-cad-fit-btn"
-                    disabled={runningFit || !partA.trim() || !partB.trim()}
+                    disabled={runningFit || !validGap || !partA.trim() || !partB.trim() || partA === partB}
                     onClick={() => void handleRunLiveFit()}
                   >
                     <Play size={13} />
@@ -975,10 +892,12 @@ export function FitChecksView() {
               <span data-testid="clash-scan-verdict">
                 {clashScanResult.clash_count > 0
                   ? countOf(clashScanResult.clash_count, "clash", "clashes")
+                  : missingCount || !clashScanResult.pairs_checked ? "Incomplete scan"
                   : clashScanResult.tight_count > 0
                     ? `${countOf(clashScanResult.tight_count, "tight fit")}, no clashes`
                     : "No clashes"}
-                {clashScanResult.clash_count > 0 && clashScanResult.tight_count > 0
+                {missingCount > 0 && " · " + countOf(missingCount, "pair") + " not measured"}
+                {(clashScanResult.clash_count > 0 || missingCount > 0) && clashScanResult.tight_count > 0
                   ? ` · ${countOf(clashScanResult.tight_count, "tight fit")}`
                   : ""}
               </span>
@@ -991,7 +910,7 @@ export function FitChecksView() {
             </span>
           </div>
           {scanPairs.length === 0 ? (
-            <div className="card-body fit-note">This model has fewer than two solids to compare.</div>
+            <div className="card-body fit-note">{clashScanResult.pairs_checked ? "All pairs clear the minimum gap." : "This model has fewer than two solids to compare."}</div>
           ) : (
             <div className="table-wrap" data-testid="clash-scan-pairs-table">
               <table className="data-table stack-on-phone fit-table">
@@ -1006,16 +925,16 @@ export function FitChecksView() {
                 </thead>
                 <tbody>
                   {shownScanPairs.map((pair, idx) => {
-                    const rank = clashRank(pair);
+                    const signal = fitSignal[ruleReading(pair)];
                     return (
                       <tr key={`${pair.solid_a}-${pair.solid_b}-${idx}`} onClick={() => inspectClashPair(pair)}>
                         <td className="mono lead-on-phone fit-pair-cell" title={`${pair.solid_a} to ${pair.solid_b}`}>
                           {pair.solid_a} <span className="fit-pair-sep">↔</span> {pair.solid_b}
                         </td>
                         <td className="nowrap" data-label="Result">
-                          <span className={`status-signal ${rank === 0 ? "err" : rank === 1 ? "warn" : "ok"}`}>
+                          <span className={`status-signal ${signal.cls}`}>
                             <span className="dot" />
-                            <span>{rank === 0 ? "Clash" : rank === 1 ? "Tight" : "Clear"}</span>
+                            <span>{signal.label}</span>
                           </span>
                         </td>
                         <td className="align-right mono num nowrap" data-label="Gap (mm)">
@@ -1056,14 +975,14 @@ export function FitChecksView() {
               <Ruler size={14} />
               <span>Pairs checked</span>
             </h2>
-            <div className="segmented" role="group" aria-label="Assembly pose">
+            {!isLiveServerConnected && <div className="segmented" role="group" aria-label="Assembly pose">
               <button type="button" className={pose === "seated" ? "active" : ""} onClick={() => setPose("seated")}>
                 Seated
               </button>
               <button type="button" className={pose === "apart" ? "active" : ""} onClick={() => setPose("apart")}>
                 Apart
               </button>
-            </div>
+            </div>}
           </div>
           <div className="table-wrap">
             <table className="data-table stack-on-phone fit-table" data-testid="fit-results-table">
@@ -1078,8 +997,8 @@ export function FitChecksView() {
               </thead>
               <tbody>
                 {displayedPairs.map((pair) => {
-                  const gap = pose === "seated" ? pair.seatedGapMm : pair.apartGapMm;
-                  const signal = FIT_STATUS[pair.status];
+                  const gap = !isLiveServerConnected && pose === "apart" ? pair.apartGapMm : pair.seatedGapMm;
+                  const signal = fitSignal[pair.status];
                   return (
                     <tr
                       key={pair.id}
@@ -1100,13 +1019,13 @@ export function FitChecksView() {
                         </span>
                       </td>
                       <td className="align-right mono num nowrap" data-label="Gap">
-                        {formatDualLength(gap, unitDisplay)}
+                        {gap == null ? "—" : formatDualLength(gap, unitDisplay)}
                         {pair.interferenceMm3 !== undefined && pair.interferenceMm3 > 0 && (
                           <div className="fit-overlap">{pair.interferenceMm3.toFixed(2)} mm³ overlap</div>
                         )}
                       </td>
                       <td className="align-right mono num nowrap" data-label="Needs">
-                        {pair.targetRangeMm[0].toFixed(2)}–{pair.targetRangeMm[1].toFixed(2)} mm
+                        {gapTarget(...pair.targetRangeMm)}
                       </td>
                       {isLiveServerConnected && canEditEng && (
                         <td className="align-right nowrap row-actions" onClick={(e) => e.stopPropagation()}>
@@ -1177,7 +1096,8 @@ export function FitChecksView() {
                 </thead>
                 <tbody>
                   {savedFitRules.map((rule) => {
-                    const latest = rulesRunResult?.results.find((r) => r.rule_id === rule.rule_id) ?? lastRuleResult(rule.rule_id);
+                    const latest = rulesRunResult?.results.find((r) => r.rule_id === rule.rule_id) ?? lastRuleResult(rule);
+                    const reading = latest && fitSignal[ruleReading(latest)];
                     return (
                       <tr key={rule.rule_id} data-testid={`fit-rule-row-${rule.rule_id}`}>
                         <td className="lead-on-phone" style={{ fontWeight: 600 }}>{rule.name}</td>
@@ -1193,13 +1113,13 @@ export function FitChecksView() {
                         </td>
                         <td className="cell-secondary" data-label="On change orders">{rule.gate_eco ? "Must pass" : "Advisory"}</td>
                         <td data-label="Last check">
-                          {latest ? (
-                            <span className={`status-signal ${latest.passed ? "ok" : "err"}`} title={latest.summary || latest.error}>
+                          {latest && reading ? (
+                            <span className={`status-signal ${reading.cls}`} title={latest.summary || latest.error}>
                               <span className="dot" />
                               <span>
-                                {latest.passed ? "Holds" : "Fails"}
+                                {reading.label}
                                 {latest.least_clearance_mm !== null && latest.least_clearance_mm !== undefined
-                                  ? ` at ${latest.least_clearance_mm.toFixed(2)} mm`
+                                  ? ` at ${mm(latest.least_clearance_mm)}`
                                   : ""}
                               </span>
                             </span>
@@ -1245,38 +1165,7 @@ export function FitChecksView() {
               <span>Earlier checks</span>
             </h2>
           </div>
-          <div className="table-wrap">
-            <table className="data-table stack-on-phone fit-table">
-              <thead>
-                <tr>
-                  <th>When</th>
-                  <th>Assembly</th>
-                  <th>Part</th>
-                  <th>Result</th>
-                  <th>By</th>
-                </tr>
-              </thead>
-              <tbody>
-                {fitRunHistory.slice(0, 10).map((run) => {
-                  const v = (run.verdict || "").toLowerCase();
-                  return (
-                    <tr key={run.run_id} onClick={() => inspectRun(run)}>
-                      <td className="lead-on-phone">{formatLocalTimestamp(run.created_at)}</td>
-                      <td data-label="Assembly">{modelName(run)}</td>
-                      <td data-label="Part">{run.part_id ? <RecordLink kind="part" id={run.part_id} /> : "File only"}</td>
-                      <td data-label="Result">
-                        <span className={`status-signal ${v === "pass" ? "ok" : v === "warn" || v === "tight" ? "warn" : "err"}`}>
-                          <span className="dot" />
-                          <span>{v === "pass" ? "Clear" : v === "warn" || v === "tight" ? "Tight" : "Clash"}</span>
-                        </span>
-                      </td>
-                      <td className="cell-secondary" data-label="By">{memberName(run.actor_id)}</td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+          <FitRunTable runs={fitRunHistory.slice(0, 10)} files={liveCadFiles} />
         </div>
       )}
 

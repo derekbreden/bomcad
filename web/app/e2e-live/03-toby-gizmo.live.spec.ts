@@ -731,4 +731,65 @@ test.describe("Toby at DriftSense Labs", () => {
 
     await auditor.assertClean(page);
   });
+
+  test("remembers the gauge part, saved minimum and measured gap after reopening", async ({ page }, info) => {
+    const path = "/tenants/driftsense-labs/";
+    const gauge = await server.apiFetch<{ file_id: string; sha256: string }>(path + "files", {
+      method: "POST",
+      body: {
+        company: "DRFT", filename: "Pocket.mesh", mime_type: "application/octet-stream",
+        content_base64: buildMeshPayload([
+          { name: "Cheek", min: [0, 0, 0], max: [8, 1, 2.5] },
+          { name: "Shank", min: [0, 1.2, 0.25], max: [12, 5, 2.25] },
+        ]).toString("base64"),
+      },
+    });
+    await server.apiFetch(path + "master/items", {
+      method: "POST",
+      body: {
+        id: "PIN-GAUGE", sku: "PIN-GAUGE", company: "DRFT", name: "Pocket gauge",
+        kind: "manufactured", base_unit: "ea", standard_unit_cost_6dp: "0", default_sell_price: "0",
+        cad_file: gauge.file_id, cad_digest: gauge.sha256,
+      },
+    });
+    await server.authenticatePage(page, "#driftsense-labs/engineering/fit");
+    const fit = page.getByTestId("live-cad-fit-runner");
+    const model = fit.getByRole("combobox", { name: "Assembly" });
+    await model.selectOption(gauge.file_id);
+    await expect(fit).toContainText("PIN-GAUGE");
+    await expect(fit).toContainText("2 solids");
+    await page.getByTestId("header-new-fit-rule-btn").click();
+    await expect(page.getByTestId("fit-rule-part-input")).toHaveValue("PIN-GAUGE");
+    await page.getByTestId("fit-rule-name-input").fill("Pocket print tolerance");
+    await page.getByTestId("fit-rule-min-mm-input").fill("0.25");
+    await page.getByTestId("fit-rule-save-submit-btn").click();
+    await expect(page.getByTestId("saved-fit-rules-card")).toContainText("Pocket print tolerance");
+    await page.reload();
+    await model.selectOption(gauge.file_id);
+    const minimum = fit.getByLabel("Smallest gap in mm");
+    await expect(minimum).toHaveValue("0.25");
+    await page.getByTestId("run-all-fit-rules-btn").click();
+    const history = page.getByTestId("fit-run-history-card");
+    const row = history.getByRole("row").filter({ hasText: "Pocket.mesh" }).first();
+    await expect(row).toContainText("Tight");
+    await expect(row).toContainText("0.20 mm gap");
+    await expect(row).toContainText("At least 0.25 mm");
+    await expect(row).toContainText("PIN-GAUGE");
+    await page.getByTestId("run-clash-scan-btn").click();
+    await expect(page.getByTestId("clash-scan-verdict")).toContainText("1 tight fit");
+    await expect(history.getByRole("row").filter({ hasText: "Pocket.mesh" })).toHaveCount(2);
+    await model.selectOption(asmMeshFileId);
+    await page.evaluate(id => sessionStorage.setItem("bomcad.fit.focusFileId", id), gauge.file_id);
+    await page.reload();
+    await expect(model).toHaveValue(gauge.file_id);
+    await page.getByTestId("run-cad-fit-btn").click();
+    await expect(page.getByTestId("fit-results-table")).toContainText("At least 0.25 mm");
+    await page.keyboard.press("Escape");
+    await model.selectOption(asmMeshFileId);
+    await expect(fit.getByLabel("Smallest gap in mm")).toHaveValue("0.15");
+    await expect(page.getByTestId("saved-fit-rules-card")).toHaveCount(0);
+    await model.selectOption(gauge.file_id);
+    await expect(page.getByTestId("saved-fit-rules-card")).toContainText("Tight at 0.20 mm");
+    await page.screenshot({ path: info.outputPath("pocket.png") });
+  });
 });
