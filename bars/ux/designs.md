@@ -49,6 +49,15 @@ kept his carbon pad for quick calls. In a native-shell study a reader chose Trac
 estimate, named his shop, saw empty Quotes and reopened a $406 estimate after relaunch.
 The study mounted and copied a locally built disk image.
 
+In a callback replay the same sponsored offer led one reader through the guide and local
+desktop setup. He retrieved the quote, changed the hours, and saved a revision with the
+original marked Superseded. A separate reader landed on a prototype that started with
+the estimate fields and downloaded a customer-named editable file. After closing the
+original window, he found the file in Downloads, changed eight labor hours to nine and
+reopened the $1,305 revision. He had to check which copy was newer when the browser
+added a number to its filename. A separate browser check reopened both versions after
+the prototype gave each one a revision number in its filename and save message.
+
 ## Ruth needs to distinguish two checks for the same amount
 
 Ruth was checking a bank CSV against a client's Excel register. She chose
@@ -188,6 +197,14 @@ All three planned to use the existing workbook and verify BOM status in SAP. A s
 browser check downloaded the workbook and reopened its preview. Separate checks verified
 the saved filter and the date-driven follow-up labels. The study used fictional rows and
 stopped before editing a shortage workbook in Excel or checking a record in SAP.
+
+Another reader needed to chase four units after a partial receipt. He searched for a free
+Excel expediting template and chose LineNow. Its example put two confirmed units and two
+without a date in the exception note. With the same search and a sponsored offer for a
+copyable row, a fresh reader checked that the confirmed quantity, promise date and next
+follow-up could be sorted separately. He copied the row and planned to ask the supplier
+for an earlier date for two units and a first date for the other two. The browser check
+verified the copied fields. The visit ended before he edited his existing sheet.
 
 ## Which export report belongs on Ada’s issue?
 
