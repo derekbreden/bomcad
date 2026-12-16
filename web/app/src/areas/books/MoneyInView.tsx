@@ -818,7 +818,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
       {
         id: "customer",
         accessorFn: inv => [inv.customer, ...inv.lines?.map(line => line.part_id + " " + line.description) ?? []].join(" "),
-        header: counter ? "Item" : "Customer",
+        header: counter ? "Item" : "Customer or item",
         cell: ({ row: { original: inv } }) => inv.counterSale ? (
           <div>
             <div>{inv.lines?.slice(0, 2).map(line => line.description).join(", ")}{(inv.lines?.length ?? 0) > 2 && "…"}</div>
@@ -828,11 +828,11 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
       },
       {
         accessorKey: "dueDate",
-        header: counter ? "Date" : "Due",
+        header: "Date",
         cell: ({ row }) => (
           <div className="date-cell">
             {!row.original.counterSale && parseDecimal(row.original.total) > 0 &&
-              <div className="mono date-cell">{formatShortDate(row.original.dueDate, true)}</div>}
+              <div className="mono date-cell">Due {formatShortDate(row.original.dueDate, true)}</div>}
             <div className="mono date-cell" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
               Issued {formatShortDate(row.original.issueDate, true)}
             </div>

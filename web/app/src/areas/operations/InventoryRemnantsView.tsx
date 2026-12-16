@@ -1,3 +1,4 @@
+import { PriceTags } from "./PriceTags";
 import { priceUnit, unitOptions } from "../../lib/stockUnits";
 import { sampleCompanies } from "../../lib/studios";
 import { inBrowserSample } from "../../lib/browserSample";
@@ -678,6 +679,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     : liveAuthenticated && canTakePayment(caps);
   const canHold = inBrowserSample ? canSellHere : liveAuthenticated && caps.can_write_sales && !caps.is_agent;
   const [selling, setSelling] = useState<(CounterItem & { hold?: boolean; credit?: AvailableCredit }) | null>(null);
+  const [tagPart, setTagPart] = useState<string>();
   const [replacement, setReplacement] = useState<string>();
   const [counting, setCounting] = useState<CountItem | "new" | null>(null);
   const [importingStock, setImportingStock] = useState(false);
@@ -995,6 +997,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     setMmbeFilter("all");
     setCounting(null);
     setImportingStock(false);
+    setTagPart(undefined);
     setSelling(null);
     if (!consumed) setShelfSearch("");
     setShelfFilter("all");
@@ -3310,6 +3313,11 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     navigate("ops.sales");
   };
 
+  const tagged = tagPart && shelfRows.find(row => row.partId === tagPart);
+  const priceTagAction = (partId: string) => ({
+    label: "Print price tags", onClick: () => setTagPart(partId),
+  });
+
   const inspectShelfRow = (row: typeof shelfRows[number]) => {
     setSelectedId(row.partId);
     const { orders, supply, buffer, other } = row.availability;
@@ -3326,6 +3334,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       sections: [
         {
           title: "Stock summary",
+          actions: sellingPrice(row.partId) ? [priceTagAction(row.partId)] : undefined,
           items: [
             { label: "Part number", value: row.sku, mono: true },
             ...(sellingPrice(row.partId) ? [{
@@ -3867,6 +3876,10 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               setReplacement(undefined);
               setSelling({ ...item, credit });
             }} />}
+          {tagged && sellingPrice(tagged.partId) && <PriceTags
+            name={tagged.name} sku={tagged.sku} shop={activeTenantObj?.legal_name?.trim() || activeTenant}
+            price={formatMoney(sellingPrice(tagged.partId), companyCurrency)} unit={tagged.unit}
+            onClose={() => setTagPart(undefined)} />}
           {selling && (selling.hold ? canHold : canSellHere) && <CounterSaleDrawer key={activeTenant} item={selling} hold={selling.hold}
             replacementCredit={selling.credit} find={findForSale}
             company={activeCompany} currency={companyCurrency}
@@ -4067,6 +4080,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                       if (hold && primary) overflow.push(front === hold ? primary : hold);
                       if (pickup && sell && !counter) overflow.push(sell);
                       if (!pickup && openOrders) overflow.push(openOrders);
+                      if (price) overflow.push(priceTagAction(row.partId));
                       const topTransferRec = mpPart?.transfer_recommendations?.[0] ?? null;
                       if (topTransferRec && canRequest) {
                         overflow.push({

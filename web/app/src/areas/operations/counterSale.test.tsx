@@ -232,7 +232,7 @@ it("spends the taxed price from the chosen customer's credit and keeps the remai
   expect(screen.getAllByRole("button", { name: /Nell West/ })).toHaveLength(2);
   enter("Find store credit", "cm-501");
   expect(screen.queryByText(/CM-500/)).toBeNull();
-  const submit = screen.getByRole("button", { name: "Record credit sale" });
+  const submit = screen.getByRole("button", { name: "Apply store credit" });
   expect(submit).toBeDisabled();
   fireEvent.click(screen.getByRole("button", { name: /Nell West.*CM-501/ }));
   expect(screen.queryByLabelText("Pay balance by")).toBeNull();
@@ -273,9 +273,9 @@ it.each(["cash", "card"] as const)("takes only the remaining amount by %s after 
   expect(screen.getByRole("dialog")).toHaveTextContent("Credit after sale$0.00");
   expect(screen.getByRole("dialog")).toHaveTextContent("Balance due$12.45");
   expect(screen.getByLabelText("Pay balance by")).toHaveValue("");
-  expect(screen.getByRole("button", { name: "Record credit sale" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Record payment" })).toBeDisabled();
   enter("Pay balance by", payment);
-  const record = screen.getByRole("button", { name: cash ? "Record cash sale" : "Record card payment" });
+  const record = screen.getByRole("button", { name: cash ? "Record $12.45 cash" : "Record $12.45 by card" });
   if (cash) {
     expect(screen.getByLabelText("Cash received")).toHaveAttribute("placeholder", "Exact · $12.45");
     enter("Cash received", "12.44");
@@ -303,10 +303,10 @@ it("requires a fresh choice when another sale spends some of the selected credit
   open();
   enter("Sales tax (%)", "8.25");
   await pickCredit();
-  fireEvent.click(screen.getByRole("button", { name: "Record credit sale" }));
+  fireEvent.click(screen.getByRole("button", { name: "Apply store credit" }));
   const revised = await screen.findByRole("button", { name: /Nell West.*CM-501/ });
   expect(revised).toHaveTextContent("$13.53");
-  expect(screen.getByRole("button", { name: "Record credit sale" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Apply store credit" })).toBeDisabled();
   fireEvent.click(revised);
   expect(screen.getByRole("dialog")).toHaveTextContent("Balance due$12.45");
   expect(post).toHaveBeenCalledTimes(3);
@@ -321,7 +321,7 @@ it("preserves the memo and payment split on a disconnected receipt retry", async
   enter("Sales tax (%)", "8.25");
   await pickCredit();
   enter("Pay balance by", "card");
-  fireEvent.click(screen.getByRole("button", { name: "Record card payment" }));
+  fireEvent.click(screen.getByRole("button", { name: "Record $12.45 by card" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("No confirmation");
   unmount();
   open();

@@ -1,0 +1,21 @@
+.shelf-price-tag {
+  background: white; color: #151515; padding: 4mm; width: min(100%, 78mm); min-height: 42mm;
+  border: .6pt dashed #888; box-sizing: border-box; break-inside: avoid;
+  display: flex; flex-direction: column; justify-content: space-between; gap: 2mm;
+  font: 11pt/1.25 system-ui, sans-serif; overflow-wrap: anywhere;
+}
+.shelf-price-tag header { font-size: 9pt; font-weight: 600; }
+.shelf-price-tag .shelf-tag-name { font-weight: 600; font-size: 14pt; }
+.shelf-price-tag .shelf-tag-price { font-size: 25pt; font-weight: 700; letter-spacing: -.03em; }
+.shelf-price-tag footer { border-top: .7pt solid; padding-top: 2mm; font: 10pt ui-monospace, monospace; }
+
+@media print {
+  @page price-tags { margin: 10mm; }
+  .price-tag-sheet { page: price-tags; font-size: 0; line-height: 0; }
+  .price-tag-sheet .shelf-price-tag {
+    display: inline-flex;
+    vertical-align: top;
+    margin: 0 2mm 2mm 0;
+    max-width: calc(100% - 2mm);
+  }
+}

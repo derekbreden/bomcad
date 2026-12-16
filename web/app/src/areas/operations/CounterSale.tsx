@@ -211,6 +211,16 @@ export function CounterSaleDrawer(props: Props) {
     onChange={next => { setRows(next); setError(""); }}
     onAdd={find ? setAddingAt : undefined} />;
   const cancelAdd = () => setAddingAt("");
+  const recordLabel = () => {
+    if (busy) return "Recording…";
+    if (pickup) return "Complete pickup";
+    if (split) {
+      if (!balancePayment) return "Record payment";
+      return "Record " + money(apply.balance) + (balancePayment === "cash" ? " cash" : " by card");
+    }
+    if (usingCredit) return "Apply store credit";
+    return tender === "cash" ? "Record cash sale" : "Record card payment";
+  };
   return (
     <DrawerModal open width="sm" onClose={addingAt ? cancelAdd : () => { if (!busy) finish(); }}
       title={sale ? "Paid receipt" : pickup ? "Order pickup" : holding && !pending ? "Hold for pickup" : "Counter sale"}
@@ -366,8 +376,7 @@ export function CounterSaleDrawer(props: Props) {
               : "onOrder" in props ? <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => item === first ? props.onOrder(stock?.plant) : props.onOrder(stock?.plant, item.partId)}>Create sales order</button>
               : <button type="button" className="btn btn-ghost" disabled={busy} onClick={onClose}>Back to order</button>}
             {!!item.shelves.length && <button className="btn btn-primary" type="submit" disabled={!valid || busy}>
-              {busy ? "Recording…" : pickup ? "Complete pickup" : tender === "cash" ? "Record cash sale" :
-                tender === "card" ? "Record card payment" : "Record credit sale"}
+              {recordLabel()}
             </button>}
           </div>
         </form>

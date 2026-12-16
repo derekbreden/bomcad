@@ -1,5 +1,4 @@
-import { useEffect, useState } from "react";
-import { createPortal, flushSync } from "react-dom";
+import { PrintSheet } from "../../../components/PrintSheet";
 import { inBrowserSample } from "../../../lib/browserSample";
 import { countOf, formatShortDate } from "../../../lib/format";
 import type { CounterDay } from "../counterDays";
@@ -23,19 +22,7 @@ function Figures({ title, rows }: { title: string; rows: string[][] }) {
 }
 
 export function CountPaper({ day, shop, count, payments, sales, money, detail }: Props) {
-  const [printing, setPrinting] = useState(false);
-  useEffect(() => {
-    const start = () => flushSync(() => setPrinting(true));
-    const finish = () => setPrinting(false);
-    window.addEventListener("beforeprint", start);
-    window.addEventListener("afterprint", finish);
-    return () => {
-      window.removeEventListener("beforeprint", start);
-      window.removeEventListener("afterprint", finish);
-    };
-  }, []);
-  if (!printing) return null;
-  return createPortal(<article className="count-paper">
+  return <PrintSheet className="count-paper">{() => <>
     <table>
       <thead><tr><th colSpan={3}>
         <header>
@@ -85,5 +72,5 @@ export function CountPaper({ day, shop, count, payments, sales, money, detail }:
         })}
       </tbody>}
     </table>
-  </article>, document.body);
+  </>}</PrintSheet>;
 }

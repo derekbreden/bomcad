@@ -1,0 +1,12 @@
+.print-sheet { display: none; }
+
+@media print {
+  html:has(.print-sheet), body:has(> .print-sheet) {
+    height: auto;
+    overflow: visible;
+    background: white;
+    color-scheme: light;
+  }
+  body:has(> .print-sheet) > :not(.print-sheet) { display: none !important; }
+  .print-sheet { display: block; }
+}

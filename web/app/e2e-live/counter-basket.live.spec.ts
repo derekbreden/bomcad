@@ -129,7 +129,7 @@ test("two planters share one payment and a return restores just the second item"
     await capture("apply");
     const [replacement] = await Promise.all([
       page.waitForResponse(r => r.url().endsWith("books.counter.sale")),
-      form.getByRole("button", { name: "Record cash sale" }).click(),
+      form.getByRole("button", { name: "Record $15.05 cash" }).click(),
     ]);
     expect(replacement.ok(), await replacement.text()).toBeTruthy();
     expect(replacement.request().postDataJSON()).toMatchObject({

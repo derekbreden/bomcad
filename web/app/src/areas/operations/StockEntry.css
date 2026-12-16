@@ -37,9 +37,12 @@
 }
 .stock-entry textarea.input { height: auto; resize: vertical; }
 .stock-entry .pickup-note { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; }
+@media print {
+  .stock-entry :is(.pickup-note, .pickup-private) { display: none !important; }
+}
 .stock-entry strong { color: var(--text-primary); font-size: 14px; overflow-wrap: anywhere; }
 .stock-entry .count-previous strong { line-height: 36px; }
-.stock-entry .stock-entry-row, .stock-entry .stock-entry-summary, .stock-entry .stock-entry-actions {
+:is(.stock-entry, .credit-form) .stock-entry-row, .stock-entry .stock-entry-summary, .stock-entry .stock-entry-actions {
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
@@ -62,6 +65,7 @@
   .stock-entry .btn { min-height: 42px; flex: 1; }
 }
 
+.credit-form .stock-entry-row .btn-link { min-height: 32px; }
 .stock-entry .stock-entry-row { font-size: 13px; color: var(--text-secondary); }
 .stock-entry .cell-muted { line-height: 1.5; overflow-wrap: anywhere; }
 

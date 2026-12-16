@@ -1,19 +1,9 @@
-.count-paper { display: none; }
-
 @media print {
   @page cash-count {
     margin: 15mm;
     @bottom-right { content: counter(page) " / " counter(pages); font: 9pt system-ui; color: #43586a; }
   }
-  html:has(.count-paper), body:has(> .count-paper) {
-    height: auto;
-    overflow: visible;
-    background: white;
-    color-scheme: light;
-  }
-  body:has(> .count-paper) > :not(.count-paper) { display: none !important; }
   .count-paper {
-    display: block;
     page: cash-count;
     font: 10pt/1.4 system-ui, sans-serif;
     font-variant-numeric: tabular-nums;

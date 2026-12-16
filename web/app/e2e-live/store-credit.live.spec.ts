@@ -69,7 +69,7 @@ test("a returned gift buys a tube and pays part of another sale without inflatin
     await expect(form).toContainText(/Credit after sale\s*\$13\.53/);
     await expect(form).not.toContainText("Store credit used");
     await capture("apply");
-    await record("Record credit sale", "paid-with-credit");
+    await record("Apply store credit", "paid-with-credit");
     await expect(inspector).toContainText(/Store credit used\s*\$12\.45/);
     await expect(inspector).toContainText(/Credit left at sale\s*\$13\.53/);
     await expect(inspector).not.toContainText("Paid by card");
@@ -85,7 +85,7 @@ test("a returned gift buys a tube and pays part of another sale without inflatin
     await form.getByLabel("Cash received").fill("20");
     await expect(form).toContainText(/Change due\s*\$7\.55/);
     await capture("split");
-    const second = await record("Record cash sale", "paid-with-both");
+    const second = await record("Record $12.45 cash", "paid-with-both");
     await page.reload();
     await expect(inspector).toContainText(/Change given\s*\$7\.55/);
     await expect(inspector).toContainText(/Store credit used\s*\$13\.53/);

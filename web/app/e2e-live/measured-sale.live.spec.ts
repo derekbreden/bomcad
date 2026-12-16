@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { quoteText } from "./helpers/quoteText";
 import { startLiveBomcadServer, attachLiveAuditor } from "./helpers/liveServer";
 
 test("a cut of fabric keeps its yard price when a gift recipient swaps just one pack of buttons", async ({ page }, info) => {
@@ -34,6 +35,30 @@ test("a cut of fabric keeps its yard price when a gift recipient swaps just one 
     }
     await page.getByTestId("shelf-search-input").fill("poppy");
     await expect(page.getByTestId("shelf-row-FAB")).toContainText("$14.00/yd");
+    await button("Actions for FAB").click();
+    await page.getByRole("menuitem", { name: "Print price tags" }).click();
+    const tags = page.getByRole("dialog", { name: "Price tags" });
+    await expect(tags).toContainText("$14.00/yd");
+    await tags.getByLabel("Number of tags").fill("0");
+    await expect(button("Print tags")).toBeDisabled();
+    await tags.getByLabel("Number of tags").fill("4");
+    await capture("tags");
+    await expect(button("Print 4 tags")).toBeEnabled();
+    const sheet = info.outputPath("tags.pdf");
+    await page.pdf({ path: sheet, format: "Letter" });
+    const paper = await quoteText(sheet);
+    expect(paper.split("$14.00/yd")).toHaveLength(5);
+    expect(paper).toContain("Poppy & Pin Fabrics");
+    expect(paper).toContain("Poppy cotton");
+    expect(paper).not.toMatch(/\$6\.00|Cutting table|Unit cost|Number of tags|Inventory/);
+    await button("Done").click();
+    await page.getByTestId("shelf-row-FAB").getByText("Poppy cotton").click();
+    const inspector = page.getByTestId("properties-inspector");
+    await expect(inspector).toContainText("$14.00/yd");
+    await inspector.getByRole("button", { name: "Print price tags" }).click();
+    await expect(button("Print 1 tag")).toBeVisible();
+    await button("Done").click();
+    await button("Close Properties Inspector").click();
     await page.getByTestId("shelf-sell-FAB").click();
     const sale = page.getByRole("dialog", { name: "Counter sale" });
     await sale.getByLabel("Quantity (yd)").fill("1.5");
@@ -73,7 +98,7 @@ test("a cut of fabric keeps its yard price when a gift recipient swaps just one 
     await sale.getByLabel("Pay balance by").selectOption("cash");
     await sale.getByLabel("Cash received").fill("1");
     await capture("exchange");
-    await button("Record cash sale").click();
+    await button("Record $0.81 cash").click();
     await expect(paid).toContainText(/Change due\s*\$0\.19/);
     await capture("change");
     await button("Done").click();
