@@ -108,7 +108,10 @@ impl FitSnapshot {
 
     fn clears(&self, minimum: f64) -> bool {
         self.intersection_volume_mm3 == Some(0.)
-            && self.clearance_mm.is_some_and(|gap| gap >= minimum)
+            && self.surface_distance_mm > 0.
+            && self
+                .clearance_mm
+                .is_some_and(|gap| gap > 0. && (gap >= minimum || close(gap, minimum)))
     }
 }
 

@@ -884,3 +884,41 @@ fn a_fit_review_binds_the_actual_failed_pair_to_a_fresh_verified_revision() {
         4
     );
 }
+
+#[test]
+fn measured_clearance_allows_rounding_at_the_limit_but_never_contact() {
+    let db = TenantDb::open_in_memory().unwrap();
+    let pat = actor("Pat", Role::Engineer);
+    project(&db, &pat, "ENG", "engineering_quality");
+    let submit = |later: &Value, minimum: f64| {
+        Tickets::create_issue(
+            &db,
+            &pat,
+            request(json!({
+                "project_key":"ENG", "title":"Check gap", "issue_type":"change_request",
+                "description":"Check the gap on the new carriage.",
+                "custom_fields":{"fit_review":{
+                    "earlier":measured_pair("a",2.),"later":later,"minimum_mm":minimum
+                }}
+            })),
+        )
+    };
+    let verify = |ticket: IssueDetail, mm: f64| {
+        Tickets::transition_issue(
+            &db,
+            &pat,
+            &ticket.issue.key,
+            request(json!({
+                "action":"Record verification", "expected_version":ticket.issue.version,
+                "comment":"Measured clearance", "fit_verification":{
+                    "baseline":ticket.issue.custom_fields["fit_review"]["later"], "candidate":measured_pair("c",mm)
+                }
+            })),
+        )
+    };
+    let measured = 0.9999999999999991;
+    assert!(submit(&measured_pair("b", measured), 1.).is_err());
+    let contact = measured_pair("b", 0.);
+    assert!(verify(submit(&contact, 1e-8).unwrap(), 0.).is_err());
+    verify(submit(&contact, 1.).unwrap(), measured).unwrap();
+}

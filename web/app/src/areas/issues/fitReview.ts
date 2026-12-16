@@ -62,6 +62,12 @@ function measuredPair(s: FitSnapshot) {
     (s.intersection_volume_mm3 === 0 ? close(s.clearance_mm, s.surface_distance_mm) : s.clearance_mm === 0);
 }
 
+function clears(s: FitSnapshot, minimum: number) {
+  const gap = s.clearance_mm;
+  return s.intersection_volume_mm3 === 0 && s.surface_distance_mm > 0 &&
+    gap !== null && gap > 0 && (gap >= minimum || close(gap, minimum));
+}
+
 function sameBody(a: FitBody, b: FitBody) {
   return a.index === b.index && a.name === b.name &&
     a.bounds.every((p, i) => p.every((n, j) => close(n, b.bounds[i][j])));
@@ -79,7 +85,7 @@ export function fitError(review: FitReview, verification?: FitVerification): str
   if (!measuredPair(earlier) || !measuredPair(later) || earlier.digest === later.digest) {
     return "Measure both solids on two distinct revisions before filing a fit review.";
   }
-  if (later.clearance_mm! >= required) return "The later revision meets the minimum clearance.";
+  if (clears(later, required)) return "The later revision meets the minimum clearance.";
   if (!verification) return;
   const { baseline, candidate } = verification;
   if (!measuredPair(baseline) || !samePair(later, baseline)) return "Start with the failed revision and the same two solids.";
@@ -87,7 +93,7 @@ export function fitError(review: FitReview, verification?: FitVerification): str
     later.part.name !== candidate.part.name || later.neighbor.name !== candidate.neighbor.name) {
     return "Measure the same two named solids in a new revision.";
   }
-  if (candidate.intersection_volume_mm3 !== 0 || candidate.clearance_mm! < required) {
+  if (!clears(candidate, required)) {
     return "The new revision must clear the required " + required + " mm without overlap.";
   }
 }

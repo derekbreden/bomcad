@@ -45,6 +45,16 @@ describe("CAD fit review", () => {
     expect(fitError(review, { baseline: renamed, candidate: pair("c", 1) })).toBeUndefined();
   });
 
+  it("accepts floating-point noise at the specified minimum and never counts touching as clear", () => {
+    const atLimit = pair("c", 0.9999999999999991);
+    expect(fitError({ ...review, later: atLimit })).toMatch(/meets the minimum/);
+    expect(fitError(review, { baseline: later, candidate: atLimit })).toBeUndefined();
+    const contact = pair("b", 0);
+    const tiny = { ...review, later: contact, minimum_mm: 1e-8 };
+    expect(fitError(tiny)).toBeUndefined();
+    expect(fitError(tiny, { baseline: contact, candidate: pair("c", 0) })).toMatch(/without overlap/);
+  });
+
   it("keeps signed evidence on the ticket and requires another measurement after reopening", async () => {
     const { issues } = sampleIssues("2026-12-15", "hardware_d2c");
     for (const extra of [{ review_log: [] }, { fit_verification: {} }, { change_study: {} }]) {
