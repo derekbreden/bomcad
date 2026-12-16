@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 mod counter;
-pub use counter::{CounterPayment, CounterSale};
+pub use counter::{CounterCredit, CounterPayment, CounterSale};
 pub(crate) use counter::record_counter_sale;
 
 use chrono::NaiveDate;
@@ -2883,6 +2883,11 @@ fn prepare_invoice(
         line.unit = sale.unit;
         line.tax_rate = sale.tax_rate / Decimal::from(100);
         line.tax_amount = tax_amount;
+        if let Some(credit) = &sale.credit {
+            dist_lines[0].memo.push_str(&format!(
+                " · Store credit {} · {} {ccy}", credit.credit_id, credit.amount
+            ));
+        }
     }
     let tax_inv = TaxInvoice {
         invoice_id: inv_id.clone(),
@@ -4226,7 +4231,11 @@ pub fn list_customer_invoices(
         let open_amt = item.open_amount;
         let days_past = if open_amt.is_zero() { 0 } else { item.days_past_due };
         let bucket = if open_amt.is_zero() { AgingBucket::Current } else { item.bucket };
-        let status = document_status(item, &activity).to_owned();
+        let status = if m.counter_sale.is_some() && open_amt.is_zero() {
+            "paid"
+        } else {
+            document_status(item, &activity)
+        }.to_owned();
         total_open += open_amt;
         if days_past > 0 && open_amt > Decimal::ZERO {
             total_overdue += open_amt;

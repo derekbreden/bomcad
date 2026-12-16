@@ -2,6 +2,7 @@ mod apply;
 mod receipt;
 pub use receipt::ReceiptReturn;
 pub(crate) use apply::apply_customer_credit;
+pub(super) use apply::{open_credit, stage_credit};
 
 use super::*;
 use crate::accounts::{BooksAccount, account_input, prepare_account};

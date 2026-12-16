@@ -36,7 +36,16 @@ pub(super) fn return_to_receipt(
             invoice.date
         )));
     }
-    if req.customer_id == invoice.customer_id || req.customer_name.eq_ignore_ascii_case("Walk-in") {
+    if sale.credit.is_some() {
+        if req.customer_id != invoice.customer_id || req.customer_name != invoice.customer_name {
+            return Err(ErpError::Validation(format!(
+                "Return the credit to {} on this receipt.",
+                invoice.customer_name
+            )));
+        }
+    } else if req.customer_id == invoice.customer_id
+        || req.customer_name.eq_ignore_ascii_case("Walk-in")
+    {
         return Err(ErpError::Validation(
             "Choose the person receiving the credit.".into(),
         ));

@@ -12,6 +12,7 @@ use bomcad_platform_db::TenantDb;
 pub enum CounterPayment {
     Cash,
     Card,
+    Credit,
 }
 
 impl CounterPayment {
@@ -19,14 +20,44 @@ impl CounterPayment {
         match self {
             Self::Cash => "Cash",
             Self::Card => "Card",
+            Self::Credit => "Store credit",
         }
     }
 
-    fn account(self) -> &'static str {
+    fn account(self) -> Option<&'static str> {
         match self {
-            Self::Cash => small_biz_accounts::UNDEPOSITED_FUNDS,
-            Self::Card => small_biz_accounts::PROCESSOR_CLEARING,
+            Self::Cash => Some(small_biz_accounts::UNDEPOSITED_FUNDS),
+            Self::Card => Some(small_biz_accounts::PROCESSOR_CLEARING),
+            Self::Credit => None,
         }
+    }
+}
+
+/// The amount the customer used and the memo balance they saw before this sale.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CounterCredit {
+    pub credit_id: String,
+    pub customer_id: String,
+    pub customer_name: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub amount: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub available: Decimal,
+}
+
+impl CounterCredit {
+    fn resolve<'a>(&self, invoices: &'a [BooksInvoice]) -> ErpResult<&'a BooksInvoice> {
+        let memo = credits::open_credit(invoices, &self.credit_id, self.available)?;
+        if self.customer_id != memo.customer_id
+            || self.customer_name != memo.customer_name
+            || memo.customer_name.is_empty()
+            || memo.customer_name.eq_ignore_ascii_case("Walk-in")
+        {
+            return Err(ErpError::Validation(
+                "Choose a credit memo for the customer at the counter.".into(),
+            ));
+        }
+        Ok(memo)
     }
 }
 
@@ -53,6 +84,8 @@ pub struct CounterSale {
     #[serde(with = "rust_decimal::serde::str")]
     pub total_cost: Decimal,
     pub payment: CounterPayment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit: Option<CounterCredit>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -65,6 +98,7 @@ pub struct CounterSale {
 
 #[derive(Deserialize)]
 pub(crate) struct CounterSaleRequest {
+    company: CompanyCode,
     receipt_id: String,
     date: NaiveDate,
     part_id: String,
@@ -82,6 +116,7 @@ pub(crate) struct CounterSaleRequest {
     #[serde(deserialize_with = "de_decimal_flex")]
     amount_paid: Decimal,
     payment: CounterPayment,
+    credit: Option<CounterCredit>,
     #[serde(default, deserialize_with = "de_opt_decimal_flex")]
     cash_tendered: Option<Decimal>,
     #[serde(default)]
@@ -89,10 +124,19 @@ pub(crate) struct CounterSaleRequest {
 }
 
 impl CounterSaleRequest {
+    fn credit_amount(&self) -> Decimal {
+        self.credit.as_ref().map_or(Decimal::ZERO, |c| c.amount)
+    }
+
     fn validate(&self, ws: &BooksWorkspace) -> ErpResult<Decimal> {
         if !self.confirmed {
             return Err(ErpError::Validation(
                 "Confirm the payment before recording this sale.".into(),
+            ));
+        }
+        if &self.company != ws.company() {
+            return Err(ErpError::Validation(
+                "Check the company for this sale.".into(),
             ));
         }
         if self.receipt_id.is_empty()
@@ -153,15 +197,29 @@ impl CounterSaleRequest {
                 "Check the price, sales tax and amount paid. The totals differ.".into(),
             ));
         }
+        let credit = self.credit_amount();
+        if self.credit.is_some() && (credit <= Decimal::ZERO || credit > self.amount_paid) {
+            return Err(ErpError::Validation(
+                "Enter a positive credit up to the sale total.".into(),
+            ));
+        }
+        let remaining = self.amount_paid - credit;
+        if remaining.is_zero() != (self.payment == CounterPayment::Credit) {
+            return Err(ErpError::Validation(if remaining.is_zero() {
+                "Store credit covers this sale. Remove the other payment.".into()
+            } else {
+                "Choose cash or card for the balance after store credit.".into()
+            }));
+        }
         if let Some(cash) = self.cash_tendered {
             if self.payment != CounterPayment::Cash {
                 return Err(ErpError::Validation(
-                    "Remove the cash amount for a card sale.".into(),
+                    "Remove the cash amount or choose cash as the payment.".into(),
                 ));
             }
-            if cash < self.amount_paid || cash != round_ccy(cash, ccy) {
+            if cash < remaining || cash != round_ccy(cash, ccy) {
                 return Err(ErpError::Validation(format!(
-                    "Enter enough cash to cover the total in {ccy}."
+                    "Enter enough cash to cover the balance in {ccy}."
                 )));
             }
         }
@@ -178,6 +236,7 @@ impl CounterSaleRequest {
             && line.unit_price == self.unit_price
             && sale.tax_rate == self.tax_rate
             && sale.payment == self.payment
+            && sale.credit == self.credit
             && sale.cash_tendered == self.cash_tendered
             && sale.part_id == self.part_id
             && sale.plant == self.plant
@@ -283,19 +342,29 @@ impl CounterSaleRequest {
             unit_cost: UnitCost::from_total_and_qty(cost, self.quantity, ws.currency())?.amount(),
             total_cost: cost,
             payment: self.payment,
+            credit: self.credit.clone(),
             cash_tendered: self.cash_tendered,
             tax_rate: self.tax_rate,
         };
         Ok((issued, sale))
     }
 
-    fn invoice(&self, item: ItemRecord, tax: Decimal) -> CreateInvoiceRequest {
+    fn invoice(
+        &self,
+        item: ItemRecord,
+        tax: Decimal,
+        memo: Option<&BooksInvoice>,
+    ) -> CreateInvoiceRequest {
+        let (customer_id, customer_name) = match memo {
+            Some(m) => (m.customer_id.clone(), m.customer_name.clone()),
+            None => (format!("WALK-IN-{}", self.receipt_id), "Walk-in".into()),
+        };
         CreateInvoiceRequest {
             invoice_id: self.receipt_id.clone(),
             date: self.date,
             due_date: Some(self.date),
-            customer_id: format!("WALK-IN-{}", self.receipt_id),
-            customer_name: "Walk-in".into(),
+            customer_id,
+            customer_name,
             shipment_id: None,
             estimate_id: None,
             revenue_account: item.revenue_account.map(|a| a.0),
@@ -369,31 +438,45 @@ pub(crate) fn record_counter_sale(
                 item.name
             )));
         }
-        let account = require_active_account(&load_accounts_catalog(ws)?, req.payment.account())?;
+        let memo = req.credit.as_ref().map(|c| c.resolve(&prior)).transpose()?;
         let (issue, sale) = req.prepare_stock(ws, actor, db, &item)?;
         let PreparedInvoice {
             mut invoice,
             events,
             ..
-        } = prepare_invoice(ws, actor, req.invoice(item, tax).into(), Some(sale), &prior)?;
+        } = prepare_invoice(
+            ws,
+            actor,
+            req.invoice(item, tax, memo).into(),
+            Some(sale),
+            &prior,
+        )?;
 
         let staged = InMemoryEventStore::fork_from(db.as_ref())?;
         let start = staged.latest_seq()?;
         staged.append(&issue.events)?;
         staged.append(&events)?;
-        let payment = ArReceiptRequest {
-            receipt_id: req.receipt_id.clone(),
-            company: ws.company().clone(),
-            invoice_id: req.receipt_id.clone(),
-            receipt_date: req.date,
-            amount: req.amount_paid,
-            currency: ws.currency(),
-            fx_rate_to_functional: Decimal::ONE,
-            cash_account: Some(account.code),
-            reference: format!("{} · {}", req.payment.label(), req.receipt_id),
-        };
         let engine = build_finance_engine(ws)?;
-        engine.post_ar_receipt(&staged, actor, &payment)?;
+        let credit = req.credit_amount();
+        if let Some(memo) = memo {
+            let used = credits::stage_credit(ws, &staged, actor, memo, &invoice, credit, req.date)?;
+            staged.append(&[used])?;
+        }
+        if let Some(code) = req.payment.account() {
+            let account = require_active_account(&load_accounts_catalog(ws)?, code)?;
+            let payment = ArReceiptRequest {
+                receipt_id: req.receipt_id.clone(),
+                company: ws.company().clone(),
+                invoice_id: req.receipt_id.clone(),
+                receipt_date: req.date,
+                amount: req.amount_paid - credit,
+                currency: ws.currency(),
+                fx_rate_to_functional: Decimal::ONE,
+                cash_account: Some(account.code),
+                reference: format!("{} · {}", req.payment.label(), req.receipt_id),
+            };
+            engine.post_ar_receipt(&staged, actor, &payment)?;
+        }
         let batch = staged.query(&EventFilter {
             since_seq: Some(start),
             ..Default::default()
@@ -412,14 +495,21 @@ pub(crate) fn record_counter_sale(
             ],
             &batch,
         )?;
-        invoice.amount_paid = req.amount_paid;
-        invoice.open_amount = Decimal::ZERO;
-        invoice.status = "paid".into();
         invoice.activity = engine
             .receivables(&staged, ws.company(), req.date)?
             .activity
             .remove(&req.receipt_id)
             .unwrap_or_default();
+        invoice.amount_paid = activity_sum(&invoice.activity, ReceivableAction::Payment);
+        invoice.amount_credited = activity_sum(&invoice.activity, ReceivableAction::Credit);
+        if invoice.amount_credited != credit || invoice.amount_paid != invoice.grand_total - credit
+        {
+            return Err(ErpError::Validation(
+                "The payments do not match the sale total. Check the credit and payment.".into(),
+            ));
+        }
+        invoice.open_amount = Decimal::ZERO;
+        invoice.status = "paid".into();
         Ok(invoice)
     })
 }

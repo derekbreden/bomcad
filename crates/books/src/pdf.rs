@@ -263,16 +263,28 @@ fn render_receipt(ws: &BooksWorkspace, invoice: &BooksInvoice, gift: bool) -> Er
         let money = |value| format!("{} {ccy}", format_amount(value, ccy));
         let tax = format!("Sales tax ({}%)", sale.tax_rate.normalize());
         let paid = format!("Paid by {}", sale.payment.label().to_lowercase());
-        let mut totals = vec![
+        let mut totals: Vec<(&str, String, bool)> = vec![
             ("Subtotal", money(invoice.subtotal), false),
             (&tax, money(invoice.tax_amount), false),
-            (&paid, money(invoice.amount_paid), true),
         ];
+        if let Some(credit) = &sale.credit {
+            totals.push(("Total paid", money(invoice.grand_total), true));
+            totals.push(("Store credit used", money(credit.amount), false));
+        }
+        if !invoice.amount_paid.is_zero() {
+            totals.push((&paid, money(invoice.amount_paid), sale.credit.is_none()));
+        }
         if let Some(cash) = sale.cash_tendered {
             totals.push(("Cash received", money(cash), false));
             totals.push(("Change", money(cash - invoice.amount_paid), true));
         }
         doc.draw_totals_box(&totals);
+        if let Some(credit) = &sale.credit {
+            doc.draw_paragraph(&format!(
+                "Credit memo {} · {} · Balance after this sale {}",
+                credit.credit_id, credit.customer_name, money(credit.available - credit.amount)
+            ));
+        }
     }
     let contact = build_from_lines(&branding, seller);
     if contact.len() > 1 {

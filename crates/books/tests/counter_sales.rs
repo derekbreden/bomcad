@@ -1,10 +1,13 @@
+use std::io::Read;
 use std::sync::{Arc, Barrier};
 
+use base64::Engine;
 use bomcad_books::finance_service::{
     FinanceCaller, FinanceError, execute_books_op, open_books_workspace,
 };
 use bomcad_books::{
-    BooksInvoice, CounterPayment, build_finance_engine, list_customer_invoices, list_stock,
+    BooksInvoice, BooksWorkspace, CounterPayment, build_finance_engine,
+    dispatch_json_with_workspace, find_existing_journal, list_customer_invoices, list_stock,
 };
 use bomcad_erp_core::{Actor, CompanyCode, EventStore, PlantId, Qty, Role};
 use bomcad_ledger::{
@@ -14,6 +17,7 @@ use bomcad_ledger::{
 use bomcad_master::{BusinessProfile, CompanyRecord, ItemRecord, MasterStore, SalesOrderRecord};
 use bomcad_platform_db::TenantDb;
 use chrono::NaiveDate;
+use flate2::read::ZlibDecoder;
 use rust_decimal::Decimal;
 use serde_json::{Value, from_value, json};
 
@@ -36,6 +40,10 @@ fn sale() -> Value {
 }
 
 impl Shop {
+    fn books(&self) -> BooksWorkspace {
+        open_books_workspace(&self.db, self.dir.path(), &CompanyCode::new("BIKES")).unwrap()
+    }
+
     fn open(qty: i64) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(TenantDb::open(dir.path().join("workspace.sqlite")).unwrap());
@@ -101,6 +109,85 @@ impl Shop {
     fn sell(&self, params: Value) -> Result<BooksInvoice, FinanceError> {
         self.attempt(params, &Actor::system_admin("Jo"), false)
     }
+
+    fn with_store_credit() -> Self {
+        let shop = Self::open(1);
+        shop.db
+            .with_writer_tx(|tx| {
+                let tube: ItemRecord = from_value(json!({
+                    "id":"TUBE", "company":"BIKES", "sku":"TUBE", "name":"Road tube",
+                    "kind":"purchased", "base_unit":"ea", "standard_unit_cost_6dp":"4.00",
+                    "default_sell_price":"12.45"
+                }))?;
+                MasterStore::create(tx, &tube)?;
+                Ok(())
+            })
+            .unwrap();
+        shop.stock(MovementRequest::goods_receipt_po(
+            "BIKES",
+            "SHOP",
+            "Counter 3",
+            "TUBE",
+            Qty::each(4),
+            Decimal::from(4),
+            date(),
+            "PO-13",
+        ));
+        let mut sold = sale();
+        sold["payment"] = json!("card");
+        sold["tax_rate"] = json!("8.25");
+        sold["amount_paid"] = json!("25.98");
+        shop.sell(sold).unwrap();
+        let mut returned = return_gift("CM-LIGHT");
+        returned["tax_amount"] = json!("1.98");
+        shop.gift(returned).unwrap();
+        shop
+    }
+}
+
+fn tube_sale(id: &str, payment: &str, available: &str, amount: &str) -> Value {
+    let mut request = sale();
+    request["receipt_id"] = json!(id);
+    request["part_id"] = json!("TUBE");
+    request["unit_price"] = json!("12.45");
+    request["amount_paid"] = json!("12.45");
+    request["payment"] = json!(payment);
+    request["credit"] = json!({
+        "credit_id":"CM-LIGHT", "customer_id":"NELL", "customer_name":"Nell West",
+        "available":available, "amount":amount
+    });
+    request
+}
+
+fn receipt_text(ws: &BooksWorkspace, id: &str, gift: bool) -> String {
+    let response = dispatch_json_with_workspace(
+        ws,
+        "books.invoices.pdf",
+        json!({
+            "invoice_id":id, "as_of":date(), "gift":gift,
+        }),
+    )
+    .unwrap();
+    let kind = if gift { "gift-receipt" } else { "receipt" };
+    assert_eq!(response["filename"], format!("{kind}-{id}.pdf"));
+    let pdf = base64::engine::general_purpose::STANDARD
+        .decode(response["pdf_base64"].as_str().unwrap())
+        .unwrap();
+    let mut text = String::new();
+    for (offset, _) in pdf
+        .windows(8)
+        .enumerate()
+        .filter(|(_, w)| *w == b"\nstream\n")
+    {
+        let mut decoded = Vec::new();
+        if ZlibDecoder::new(&pdf[offset + 8..])
+            .read_to_end(&mut decoded)
+            .is_ok()
+        {
+            text.push_str(&String::from_utf8_lossy(&decoded));
+        }
+    }
+    text
 }
 
 #[test]
@@ -221,6 +308,10 @@ fn an_already_paid_card_goes_to_processor_clearing_with_tax_separate() {
         Decimal::new(2250, 2)
     );
     let ws = open_books_workspace(&shop.db, shop.dir.path(), &CompanyCode::new("BIKES")).unwrap();
+    let journal = find_existing_journal(&ws, "AR-REC-RCPT-LIGHT")
+        .unwrap()
+        .unwrap();
+    assert_eq!(journal.entry.lines[0].memo, "Card receipt RCPT-LIGHT");
     let trial = build_finance_engine(&ws)
         .unwrap()
         .trial_balance(ws.store(), ws.company(), date())
@@ -240,6 +331,273 @@ fn an_already_paid_card_goes_to_processor_clearing_with_tax_separate() {
         );
     }
     assert_eq!(shop.sell(card).unwrap(), invoice);
+}
+
+#[test]
+fn a_return_pays_for_the_tube_and_leaves_the_remaining_credit_for_later() {
+    let shop = Shop::with_store_credit();
+    let first = tube_sale("RCPT-TUBE", "credit", "25.98", "12.45");
+    let invoice = shop.sell(first.clone()).unwrap();
+    let ws = shop.books();
+    assert_eq!(invoice.customer_id, "NELL");
+    assert_eq!(invoice.customer_name, "Nell West");
+    assert_eq!(invoice.status, "paid");
+    assert_eq!(invoice.open_amount, Decimal::ZERO);
+    assert_eq!(invoice.amount_paid, Decimal::ZERO);
+    assert_eq!(invoice.amount_credited, Decimal::new(1245, 2));
+    assert_eq!(invoice.activity.len(), 1);
+    assert_eq!(invoice.activity[0].reference, "CM-LIGHT");
+    let sales = list_customer_invoices(&ws, date()).unwrap();
+    assert!(sales.reconciles_to_gl && sales.invoices.contains(&invoice));
+    let memo = sales
+        .invoices
+        .iter()
+        .find(|i| i.invoice_id == "CM-LIGHT")
+        .unwrap();
+    assert_eq!(memo.open_amount, Decimal::new(-1353, 2));
+    assert_eq!(memo.activity[0].reference, invoice.invoice_id);
+    assert!(
+        find_existing_journal(&ws, "AR-REC-RCPT-TUBE")
+            .unwrap()
+            .is_none()
+    );
+    let entry = find_existing_journal(&ws, &invoice.journal_entry_id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        entry
+            .entry
+            .lines
+            .iter()
+            .any(|line| line.memo.contains("CM-LIGHT"))
+    );
+    let trial = build_finance_engine(&ws)
+        .unwrap()
+        .trial_balance(ws.store(), ws.company(), date())
+        .unwrap();
+    for (account, cents) in [
+        ("1120", 0),
+        ("1150", 2598),
+        ("1200", -1353),
+        ("4000", -1245),
+        ("5000", 400),
+    ] {
+        assert_eq!(
+            trial.account_debit_minus_credit(account),
+            Decimal::new(cents, 2),
+            "{account}"
+        );
+    }
+    let mut next = tube_sale("RCPT-PAIR", "card", "13.53", "13.53");
+    next["quantity"] = json!("2");
+    next["tax_rate"] = json!("8.25");
+    next["amount_paid"] = json!("26.95");
+    let split = shop.sell(next.clone()).unwrap();
+    assert_eq!(split.amount_paid, Decimal::new(1342, 2));
+    assert_eq!(split.amount_credited, Decimal::new(1353, 2));
+    assert_eq!(split.tax_amount, Decimal::new(205, 2));
+    assert_eq!(split.activity.len(), 2);
+    let sales = list_customer_invoices(&ws, date()).unwrap();
+    assert!(sales.reconciles_to_gl && sales.invoices.contains(&split));
+    assert_eq!(sales.gl_ar_balance, Decimal::ZERO);
+    assert!(
+        sales
+            .invoices
+            .iter()
+            .any(|i| i.invoice_id == "CM-LIGHT" && i.status == "applied")
+    );
+    let trial = build_finance_engine(&ws)
+        .unwrap()
+        .trial_balance(ws.store(), ws.company(), date())
+        .unwrap();
+    assert_eq!(
+        trial.account_debit_minus_credit("1150"),
+        Decimal::new(3940, 2)
+    );
+    assert_eq!(trial.account_debit_minus_credit("1120"), Decimal::ZERO);
+
+    let seq = shop.db.latest_seq().unwrap();
+    assert_eq!(shop.sell(first.clone()).unwrap(), invoice);
+    assert_eq!(shop.sell(next).unwrap(), split);
+    let mut changed = first.clone();
+    changed["credit"]["customer_id"] = json!("OTHER");
+    assert!(matches!(shop.sell(changed), Err(FinanceError::Conflict(_))));
+    let mut spent = first;
+    spent["receipt_id"] = json!("RCPT-SPENT");
+    assert!(shop.sell(spent).is_err());
+    assert_eq!(shop.db.latest_seq().unwrap(), seq);
+
+    let original = receipt_text(&ws, "RCPT-TUBE", false);
+    for text in [
+        "Credit memo CM-LIGHT",
+        "Nell West",
+        "Store credit used",
+        "12.45 USD",
+        "Balance after this sale 13.53 USD",
+    ] {
+        assert!(original.contains(text), "{text}");
+    }
+    assert!(!original.contains("Paid by card") && !original.contains("Cash received"));
+    let gift = receipt_text(&ws, "RCPT-TUBE", true);
+    assert!(gift.contains("Road tube"));
+    for text in [
+        "CM-LIGHT",
+        "Nell West",
+        "Store credit",
+        "12.45 USD",
+        "13.53 USD",
+    ] {
+        assert!(!gift.contains(text), "{text}");
+    }
+    let card = receipt_text(&ws, "RCPT-PAIR", false);
+    for text in [
+        "Credit memo CM-LIGHT",
+        "Paid by card",
+        "13.42 USD",
+        "13.53 USD",
+        "26.95 USD",
+    ] {
+        assert!(card.contains(text), "{text}");
+    }
+}
+
+#[test]
+fn split_cash_gives_change_only_on_the_difference_and_returns_to_the_same_customer() {
+    let shop = Shop::with_store_credit();
+    let mut request = tube_sale("RCPT-CASH", "cash", "25.98", "8");
+    request["cash_tendered"] = json!("10");
+    let split = shop.sell(request).unwrap();
+    assert_eq!(split.amount_paid, Decimal::new(445, 2));
+    assert_eq!(split.amount_credited, Decimal::from(8));
+    let ws = shop.books();
+    let receipt = receipt_text(&ws, "RCPT-CASH", false);
+    for text in [
+        "Credit memo CM-LIGHT",
+        "Paid by cash",
+        "4.45 USD",
+        "10.00 USD",
+        "Change",
+        "5.55 USD",
+        "17.98 USD",
+    ] {
+        assert!(receipt.contains(text), "{text}");
+    }
+    let mut back = return_gift("CM-TUBE");
+    back["source_receipt_id"] = json!(split.invoice_id);
+    back["amount"] = json!("12.45");
+    back["rma_restock"]["part_id"] = json!("TUBE");
+    for (key, value) in [("customer_id", "OTHER"), ("customer_name", "Nell East")] {
+        let mut forged = back.clone();
+        forged[key] = json!(value);
+        assert!(shop.gift(forged).is_err());
+    }
+    let restored = shop.gift(back.clone()).unwrap();
+    assert_eq!(restored.open_amount, Decimal::new(-1245, 2));
+    assert_eq!(restored.customer_id, "NELL");
+    back["credit_id"] = json!("CM-AGAIN");
+    assert!(shop.gift(back).is_err());
+    let sales = list_customer_invoices(&ws, date()).unwrap();
+    assert!(sales.reconciles_to_gl);
+    assert_eq!(sales.gl_ar_balance, Decimal::new(-3043, 2));
+    let trial = build_finance_engine(&ws)
+        .unwrap()
+        .trial_balance(ws.store(), ws.company(), date())
+        .unwrap();
+    assert_eq!(
+        trial.account_debit_minus_credit("1120"),
+        Decimal::new(445, 2)
+    );
+    assert_eq!(
+        trial.account_debit_minus_credit("1150"),
+        Decimal::new(2598, 2)
+    );
+    let stock = list_stock(&ws, date()).unwrap();
+    assert!(stock.reconciles_to_gl);
+    assert_eq!(stock.total_stock_value, Decimal::new(2725, 2));
+}
+
+#[test]
+fn invalid_tenders_or_a_failed_payment_cannot_spend_credit_or_issue_stock() {
+    let shop = Shop::with_store_credit();
+    let request = tube_sale("RCPT-TUBE", "cash", "25.98", "8.00");
+    let seq = shop.db.latest_seq().unwrap();
+    for (key, value) in [
+        ("credit_id", "MISSING"),
+        ("credit_id", "RCPT-LIGHT"),
+        ("customer_id", "SOMEONE-ELSE"),
+        ("customer_name", "Another buyer"),
+        ("available", "24.00"),
+        ("amount", "0"),
+        ("amount", "-1"),
+        ("amount", "0.001"),
+        ("amount", "12.45"),
+        ("amount", "12.46"),
+    ] {
+        let mut bad = request.clone();
+        bad["credit"][key] = json!(value);
+        assert!(shop.sell(bad).is_err(), "{key} {value}");
+    }
+    for (key, value) in [
+        ("company", "OTHER"),
+        ("company", ""),
+        ("payment", "credit"),
+        ("cash_tendered", "4.44"),
+        ("cash_tendered", "4.451"),
+    ] {
+        let mut bad = request.clone();
+        bad[key] = json!(value);
+        assert!(shop.sell(bad).is_err(), "{key} {value}");
+    }
+    let mut actor = Actor::system_admin("Evan");
+    actor.allowed_companies = vec![CompanyCode::new("OTHER")];
+    assert!(shop.attempt(request.clone(), &actor, false).is_err());
+    let mut missing = sale();
+    missing["receipt_id"] = json!("RCPT-EMPTY");
+    missing["payment"] = json!("credit");
+    assert!(shop.sell(missing).is_err());
+    let mut full = tube_sale("RCPT-TUBE", "credit", "25.98", "12.45");
+    full["cash_tendered"] = json!("1");
+    assert!(shop.sell(full).is_err());
+    shop.db.with_writer_tx(|tx| {
+        tx.execute_batch("CREATE TRIGGER decline BEFORE INSERT ON events WHEN NEW.event_type = 'ar.receipt_posted' BEGIN SELECT RAISE(ABORT, 'declined'); END")?;
+        Ok(())
+    }).unwrap();
+    assert!(
+        shop.sell(request)
+            .unwrap_err()
+            .to_string()
+            .contains("declined")
+    );
+    assert_eq!(shop.db.latest_seq().unwrap(), seq);
+    let full = tube_sale("RCPT-TUBE", "credit", "25.98", "12.45");
+    shop.sell(full).unwrap();
+}
+
+#[test]
+fn two_tills_cannot_spend_the_same_displayed_balance_even_when_both_amounts_fit() {
+    let shop = Shop::with_store_credit();
+    let start = Barrier::new(2);
+    let successes = std::thread::scope(|scope| {
+        ["RCPT-A", "RCPT-B"]
+            .map(|id| {
+                let (shop, start) = (&shop, &start);
+                scope.spawn(move || {
+                    let sale = tube_sale(id, "credit", "25.98", "12.45");
+                    start.wait();
+                    shop.sell(sale).is_ok()
+                })
+            })
+            .map(|job| job.join().unwrap())
+    });
+    assert_ne!(successes[0], successes[1]);
+    let ws = shop.books();
+    let report = list_customer_invoices(&ws, date()).unwrap();
+    assert!(report.reconciles_to_gl);
+    assert_eq!(report.gl_ar_balance, Decimal::new(-1353, 2));
+    assert_eq!(
+        list_stock(&ws, date()).unwrap().total_stock_value,
+        Decimal::new(2325, 2)
+    );
 }
 
 #[test]

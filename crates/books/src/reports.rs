@@ -4138,9 +4138,9 @@ impl JournalHumanizer {
             return (raw, clean, payee);
         }
 
-        // Pattern 3: "Cash receipt PAY-... for INV-..." or "AR Receipt ... settling INV-..."
-        let ar_target = raw
-            .strip_prefix("Cash receipt ")
+        let ar_target = ["Cash receipt ", "Card receipt ", "Customer receipt "]
+            .into_iter()
+            .find_map(|prefix| raw.strip_prefix(prefix))
             .and_then(|r| r.split_once(" for ").map(|(_, inv)| inv.trim()))
             .or_else(|| {
                 raw.strip_prefix("AR Receipt ")

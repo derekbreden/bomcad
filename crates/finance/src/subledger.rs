@@ -2179,6 +2179,15 @@ impl FinanceEngine {
             .clone()
             .unwrap_or_else(|| AccountCode::from(accounts::CASH));
 
+        let tender = match cash_account.as_str() {
+            accounts::PROCESSOR_CLEARING => "Card",
+            accounts::CASH | accounts::UNDEPOSITED_FUNDS => "Cash",
+            _ => "Customer",
+        };
+        let mut memo = format!("{tender} receipt {}", receipt.receipt_id);
+        if receipt.receipt_id != item.invoice_id {
+            memo.push_str(&format!(" for {}", item.invoice_id));
+        }
         let mut lines = vec![make_line(
             cash_account,
             true,
@@ -2186,7 +2195,7 @@ impl FinanceEngine {
             receipt.currency,
             cash_fn,
             fn_ccy,
-            format!("Cash receipt {} for {}", receipt.receipt_id, item.invoice_id),
+            memo,
         )];
         if control_clear_fn >= Decimal::ZERO {
             lines.push(
