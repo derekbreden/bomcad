@@ -1853,6 +1853,19 @@ components:
             - type: string
             - type: "null"
       type: object
+    DecideReleaseRequest:
+      properties:
+        approved:
+          type: boolean
+        reason:
+          type: string
+        stamp:
+          type: string
+      required:
+        - stamp
+        - approved
+        - reason
+      type: object
     DecisionNoteBody:
       properties:
         note:
@@ -1864,6 +1877,88 @@ components:
           type: boolean
       required:
         - deleted
+      type: object
+    DeliveryInvoice:
+      properties:
+        company:
+          type: string
+        currency:
+          type: string
+        customer_id:
+          type: string
+        customer_name:
+          type: string
+        customer_po:
+          type: string
+        date:
+          format: date
+          type: string
+        deposit_credit_applied:
+          type: string
+        due_date:
+          format: date
+          type: string
+        expected_version:
+          format: uint64
+          minimum: 0
+          type: integer
+        invoice_id:
+          type: string
+        lines:
+          items:
+            $ref: "#/components/schemas/DeliveryInvoiceLine"
+          type: array
+        revenue_account:
+          type: string
+        ship_to_city:
+          type: string
+        ship_to_country:
+          type: string
+        ship_to_postal_code:
+          type: string
+        ship_to_state:
+          type: string
+        ship_to_street:
+          type: string
+        tax_amount:
+          type: string
+        tax_note:
+          type: string
+      required:
+        - expected_version
+        - company
+        - currency
+        - invoice_id
+        - date
+        - customer_id
+        - customer_name
+        - revenue_account
+        - lines
+        - tax_amount
+      type: object
+    DeliveryInvoiceLine:
+      properties:
+        description:
+          type: string
+        is_service:
+          type: boolean
+        line_no:
+          format: uint32
+          minimum: 0
+          type: integer
+        part_id:
+          type: string
+        quantity:
+          type: string
+        unit_price:
+          type: string
+      required:
+        - line_no
+        - part_id
+        - description
+        - quantity
+        - unit_price
+        - is_service
       type: object
     DispatchCm25Request:
       properties:
@@ -4045,6 +4140,92 @@ components:
             - type: string
             - type: "null"
       type: object
+    PickupRequest:
+      properties:
+        amount_paid:
+          type: string
+        cash_tendered:
+          type: string
+        company:
+          type: string
+        confirmed:
+          type: boolean
+        credit:
+          properties:
+            amount:
+              type: string
+            available:
+              type: string
+            credit_id:
+              type: string
+            customer_id:
+              type: string
+            customer_name:
+              type: string
+          required:
+            - credit_id
+            - customer_id
+            - customer_name
+            - amount
+            - available
+          type: object
+        currency:
+          type: string
+        customer_id:
+          type: string
+        date:
+          format: date
+          type: string
+        line_no:
+          format: uint32
+          minimum: 0
+          type: integer
+        lot_id:
+          type: string
+        order_version:
+          format: uint64
+          minimum: 0
+          type: integer
+        part_id:
+          type: string
+        payment:
+          enum:
+            - cash
+            - card
+            - credit
+          type: string
+        plant:
+          type: string
+        quantity:
+          type: string
+        receipt_id:
+          type: string
+        serial_no:
+          type: string
+        storage_location:
+          type: string
+        tax_rate:
+          type: string
+        unit_price:
+          type: string
+      required:
+        - company
+        - order_version
+        - line_no
+        - customer_id
+        - receipt_id
+        - date
+        - part_id
+        - plant
+        - storage_location
+        - quantity
+        - unit_price
+        - currency
+        - tax_rate
+        - amount_paid
+        - payment
+        - confirmed
+      type: object
     PostEcoCommentRequest:
       properties:
         body:
@@ -4515,6 +4696,31 @@ components:
       required:
         - reason
       type: object
+    ReleaseDecision:
+      properties:
+        actor_id:
+          type: string
+        approved:
+          type: boolean
+        at:
+          format: date-time
+          type: string
+        by:
+          type: string
+        reason:
+          type: string
+        tickets:
+          items:
+            $ref: "#/components/schemas/ReleaseTicket"
+          type: array
+      required:
+        - approved
+        - actor_id
+        - by
+        - at
+        - reason
+        - tickets
+      type: object
     ReleaseMtoWoBody:
       properties:
         company:
@@ -4533,6 +4739,107 @@ components:
           type: string
         wo_id:
           type: string
+      type: object
+    ReleaseReview:
+      properties:
+        can_decide:
+          type: boolean
+        can_go:
+          type: boolean
+        decisions:
+          items:
+            $ref: "#/components/schemas/ReleaseDecision"
+          type: array
+        stamp:
+          type: string
+        tickets:
+          items:
+            $ref: "#/components/schemas/ReleaseTicket"
+          type: array
+      required:
+        - stamp
+        - can_decide
+        - can_go
+        - tickets
+        - decisions
+      type: object
+    ReleaseTicket:
+      properties:
+        assignee_id:
+          anyOf:
+            - type: string
+            - type: "null"
+        check:
+          type: boolean
+        due_date:
+          anyOf:
+            - format: date
+              type: string
+            - type: "null"
+        duplicate_of:
+          items:
+            type: string
+          type: array
+        hold:
+          anyOf:
+            - type: string
+            - type: "null"
+        in_scope:
+          type: boolean
+        key:
+          type: string
+        parent:
+          anyOf:
+            - type: string
+            - type: "null"
+        requires:
+          items:
+            type: string
+          type: array
+        resolution:
+          anyOf:
+            - $ref: "#/components/schemas/Resolution"
+            - type: "null"
+        status:
+          type: string
+        story_points:
+          anyOf:
+            - format: uint32
+              minimum: 0
+              type: integer
+            - type: "null"
+        title:
+          type: string
+        verified_at:
+          anyOf:
+            - format: date-time
+              type: string
+            - type: "null"
+        verified_by:
+          anyOf:
+            - type: string
+            - type: "null"
+        version:
+          format: uint64
+          minimum: 0
+          type: integer
+      required:
+        - key
+        - title
+        - version
+        - in_scope
+        - assignee_id
+        - story_points
+        - due_date
+        - status
+        - resolution
+        - check
+        - verified_by
+        - verified_at
+        - requires
+        - duplicate_of
+        - parent
+        - hold
       type: object
     ReleaseWorkOrderBody:
       properties:
@@ -15361,6 +15668,107 @@ paths:
         kind: tenant
         permissions:
           - write_draft
+  /api/tenants/{tenant}/issues/projects/{project_key}/sprints/{sprint_id}/release:
+    get:
+      operationId: review_release
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: project_key
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: sprint_id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data:
+                        $ref: "#/components/schemas/ReleaseReview"
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: "Review release work, verification and signed decisions"
+      tags:
+        - issues
+      x-bomcad-access:
+        allow_agent: true
+        kind: tenant
+        permissions:
+          - read_all
+    post:
+      operationId: decide_release
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: project_key
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: sprint_id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/DecideReleaseRequest"
+        required: true
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data:
+                        $ref: "#/components/schemas/ReleaseReview"
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Record a release decision against the reviewed sprint
+      tags:
+        - issues
+      x-bomcad-access:
+        allow_agent: false
+        kind: tenant
+        permissions:
+          - write_draft
   /api/tenants/{tenant}/issues/projects/{project_key}/sprints/{sprint_id}/start:
     post:
       operationId: start_sprint
@@ -22393,6 +22801,55 @@ paths:
         kind: tenant
         permissions:
           - read_all
+  /api/tenants/{tenant}/sales/orders/{id}/invoice:
+    post:
+      operationId: post_sales_delivery_invoice
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/DeliveryInvoice"
+        required: true
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data:
+                        $ref: "#/components/schemas/OrderMargin"
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Post the delivered order lines and their receivable together
+      tags:
+        - sales
+      x-bomcad-access:
+        allow_agent: false
+        kind: tenant
+        permissions:
+          - post_invoice
   /api/tenants/{tenant}/sales/orders/{id}/lines/{line_no}/plant:
     patch:
       operationId: override_sales_order_line_plant
@@ -22810,6 +23267,54 @@ paths:
         kind: tenant
         permissions:
           - write_draft
+  /api/tenants/{tenant}/sales/orders/{id}/pickup:
+    post:
+      operationId: pick_up_sales_order
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/PickupRequest"
+        required: true
+      responses:
+        "201":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Created
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: "Collect an order at the counter and record shipment, payment and receipt together"
+      tags:
+        - sales
+      x-bomcad-access:
+        allow_agent: false
+        kind: tenant
+        permissions:
+          - post_stock
   /api/tenants/{tenant}/sales/orders/{id}/request-pricing-approval:
     post:
       operationId: request_pricing_approval

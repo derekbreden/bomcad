@@ -2775,6 +2775,24 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/tenants/{tenant}/issues/projects/{project_key}/sprints/{sprint_id}/release": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Review release work, verification and signed decisions */
+        get: operations["review_release"];
+        put?: never;
+        /** Record a release decision against the reviewed sprint */
+        post: operations["decide_release"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tenants/{tenant}/issues/projects/{project_key}/sprints/{sprint_id}/start": {
         parameters: {
             query?: never;
@@ -4648,6 +4666,23 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/tenants/{tenant}/sales/orders/{id}/invoice": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Post the delivered order lines and their receivable together */
+        post: operations["post_sales_delivery_invoice"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tenants/{tenant}/sales/orders/{id}/lines/{line_no}/plant": {
         parameters: {
             query?: never;
@@ -4762,6 +4797,23 @@ export type paths = {
         put?: never;
         /** Toggle or set the resolved state of a sales order note */
         post: operations["resolve_sales_order_note"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tenants/{tenant}/sales/orders/{id}/pickup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Collect an order at the counter and record shipment, payment and receipt together */
+        post: operations["pick_up_sales_order"];
         delete?: never;
         options?: never;
         head?: never;
@@ -5856,11 +5908,49 @@ export type components = {
             street?: string | null;
             street2?: string | null;
         };
+        DecideReleaseRequest: {
+            approved: boolean;
+            reason: string;
+            stamp: string;
+        };
         DecisionNoteBody: {
             note?: string;
         };
         DeletedReply: {
             deleted: boolean;
+        };
+        DeliveryInvoice: {
+            company: string;
+            currency: string;
+            customer_id: string;
+            customer_name: string;
+            customer_po?: string;
+            /** Format: date */
+            date: string;
+            deposit_credit_applied?: string;
+            /** Format: date */
+            due_date?: string;
+            /** Format: uint64 */
+            expected_version: number;
+            invoice_id: string;
+            lines: components["schemas"]["DeliveryInvoiceLine"][];
+            revenue_account: string;
+            ship_to_city?: string;
+            ship_to_country?: string;
+            ship_to_postal_code?: string;
+            ship_to_state?: string;
+            ship_to_street?: string;
+            tax_amount: string;
+            tax_note?: string;
+        };
+        DeliveryInvoiceLine: {
+            description: string;
+            is_service: boolean;
+            /** Format: uint32 */
+            line_no: number;
+            part_id: string;
+            quantity: string;
+            unit_price: string;
         };
         DispatchCm25Request: {
             company?: string;
@@ -6705,6 +6795,38 @@ export type components = {
             filename?: string | null;
             payload?: string | null;
         };
+        PickupRequest: {
+            amount_paid: string;
+            cash_tendered?: string;
+            company: string;
+            confirmed: boolean;
+            credit?: {
+                amount: string;
+                available: string;
+                credit_id: string;
+                customer_id: string;
+                customer_name: string;
+            };
+            currency: string;
+            customer_id: string;
+            /** Format: date */
+            date: string;
+            /** Format: uint32 */
+            line_no: number;
+            lot_id?: string;
+            /** Format: uint64 */
+            order_version: number;
+            part_id: string;
+            /** @enum {string} */
+            payment: "cash" | "card" | "credit";
+            plant: string;
+            quantity: string;
+            receipt_id: string;
+            serial_no?: string;
+            storage_location: string;
+            tax_rate: string;
+            unit_price: string;
+        };
         PostEcoCommentRequest: {
             body: string;
             company?: string;
@@ -6894,6 +7016,15 @@ export type components = {
         RejectProposalBody: {
             reason: string;
         };
+        ReleaseDecision: {
+            actor_id: string;
+            approved: boolean;
+            /** Format: date-time */
+            at: string;
+            by: string;
+            reason: string;
+            tickets: components["schemas"]["ReleaseTicket"][];
+        };
         ReleaseMtoWoBody: {
             company?: string;
             due_date?: string;
@@ -6903,6 +7034,32 @@ export type components = {
             release_immediately?: boolean;
             start_date?: string;
             wo_id?: string;
+        };
+        ReleaseReview: {
+            can_decide: boolean;
+            can_go: boolean;
+            decisions: components["schemas"]["ReleaseDecision"][];
+            stamp: string;
+            tickets: components["schemas"]["ReleaseTicket"][];
+        };
+        ReleaseTicket: {
+            assignee_id: string | null;
+            check: boolean;
+            due_date: string | null;
+            duplicate_of: string[];
+            hold: string | null;
+            in_scope: boolean;
+            key: string;
+            parent: string | null;
+            requires: string[];
+            resolution: components["schemas"]["Resolution"] | null;
+            status: string;
+            story_points: number | null;
+            title: string;
+            verified_at: string | null;
+            verified_by: string | null;
+            /** Format: uint64 */
+            version: number;
         };
         ReleaseWorkOrderBody: {
             allow_missing_parts_override?: boolean;
@@ -14823,6 +14980,80 @@ export interface operations {
             };
         };
     };
+    review_release: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_key: string;
+                sprint_id: string;
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: components["schemas"]["ReleaseReview"];
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    decide_release: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_key: string;
+                sprint_id: string;
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DecideReleaseRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: components["schemas"]["ReleaseReview"];
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
     start_sprint: {
         parameters: {
             query?: never;
@@ -19682,6 +19913,44 @@ export interface operations {
             };
         };
     };
+    post_sales_delivery_invoice: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeliveryInvoice"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: components["schemas"]["OrderMargin"];
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
     override_sales_order_line_plant: {
         parameters: {
             query?: never;
@@ -19969,6 +20238,44 @@ export interface operations {
         responses: {
             /** @description Success */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    pick_up_sales_order: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PickupRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
                 headers: {
                     [name: string]: unknown;
                 };
