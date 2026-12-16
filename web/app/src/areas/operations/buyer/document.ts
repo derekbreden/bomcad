@@ -5,20 +5,41 @@ import { changeAllowed, offerTerms, replyStudy } from "./offer";
 import css from "./paper.css?raw";
 import replyForm from "./response.js?raw";
 
-const changeByText = "To request changes, replace “Accept” with “Request changes” and the PO line with “Request · ” followed by your message.";
-
-function words(quote: UnifiedQuoteRow) {
-  const {heading, choices} = offerTerms(quote);
-  return {heading, choices: choices.map(c => "Accept · " + c.confirmation)};
+function replyWords(quote: UnifiedQuoteRow) {
+  const { choices } = offerTerms(quote);
+  return [
+    choices.map(c => "Accept " + c.selection + " / Your name").join("\n\n"),
+    "",
+    (choices.length > 1 ? "Copy one line" : "Copy the line") + " and replace “Your name”. Add / PO and your PO number if needed.",
+    "Request changes using “Change” instead of “Accept”. Add / and your request.",
+  ].join("\n");
 }
 
-export function plainReply(quote: UnifiedQuoteRow) {
-  const {heading, choices} = words(quote);
-  return [
-    "Open the attached buyer copy in a browser to reply offline.",
-    "", "You can also reply by text. Keep just one price. Replace your name and leave out the PO line if you don’t have one.",
-    "", heading, ...choices, "Buyer · Your name", "PO · Your reference", "", changeByText,
-  ].join("\r\n");
+export function buyerMessage(quote: UnifiedQuoteRow, seller: string, sample: boolean) {
+  const {currency, lines, options, ship} = offerTerms(quote);
+  const choice = quote.qtyOptions[0]?.batch;
+  const study = replyStudy(quote, options[0]?.choice);
+  const item = choice?.description ?? (lines.length === 1 ? lines[0].description : undefined);
+  const cash = (n: string | number) => formatMoney(n, currency);
+  const details = [
+    (quote.seller || seller) + " · " + (sample ? "Sample quote " : "Quote ") + quote.id,
+    "For " + quote.customerName + " · " + formatShortDate(quote.date, true),
+    quote.previousQuote && "Replaces " + quote.previousQuote,
+    "",
+    quote.title,
+    item && item !== quote.title && item,
+    study && study.partId + " · Rev " + study.toRevision,
+    ...(lines.length > 1 && !choice ? lines.map(l => l.description + " · " + l.qty + " " + l.unit +
+      " at " + cash(l.unit_price) + " = " + cash(l.total)) : []),
+    ship && "Requested ship date " + formatShortDate(ship, true),
+    quote.validUntil && "Valid through " + formatShortDate(quote.validUntil, true),
+    quote.paymentDays == null ? undefined : paymentTermsLabel(quote.paymentDays),
+    quote.notes || undefined,
+    "",
+    (options.length ? "Choose one quantity · " : "") + currency + " before tax",
+    replyWords(quote),
+  ];
+  return details.filter(v => typeof v === "string").join("\n");
 }
 
 function when(date: string) {
@@ -58,9 +79,8 @@ export function buyerDocument(quote: UnifiedQuoteRow, seller: string, sample: bo
       '</strong></div></div><input type="hidden" id="single" data-qty="' +
       esc(lines[0]?.qty || "") + '" data-rate="' + esc(lines[0]?.unit_price || "") + '" data-details="' + esc(choices[0].wording) + '" data-amount="' + money(choices[0].amount) +
       '" data-unit="' + esc(lines[0]?.unit || "") + '" data-terms="' + esc(choices[0].confirmation) + '">';
-  const fallback = '<p>Open this file in a browser for a guided reply. To approve by text, copy the lines for one price. Replace your name and leave out the PO line if you don’t have one.</p>' +
-    choices.map(c => '<p class="words">' + esc(heading) + '\nAccept · ' + esc(c.confirmation) +
-      '\nBuyer · Your name\nPO · Your reference</p>').join("") + '<p>' + changeByText + '</p>';
+  const fallback = '<p>Open this file in a browser for a guided reply, or reply by message.</p><p class="words">' +
+    esc(replyWords(quote)) + '</p>';
   const accepted = '<section class="confirmed"><h2>' + (quote.convertedSoId ? "Order confirmation" : "Quote accepted") + '</h2>' +
     (quote.customerPo ? '<p>Customer PO · <b>' + esc(quote.customerPo) + '</b></p>' : '') +
     (quote.convertedSoId ? '<p>Sales order · <b>' + esc(quote.convertedSoId) + '</b></p>' : '') +

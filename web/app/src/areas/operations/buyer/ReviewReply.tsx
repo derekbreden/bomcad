@@ -124,7 +124,7 @@ export function ReviewReply({input, quotes, onClose, onAccept, onChange, refresh
           <Upload size={22}/>Choose or drop a reply file<small>Reply-… .txt</small>
         </button>
         <label className="sq-field">Or paste the reply
-          <textarea className="input" rows={7} placeholder="Quote number, price and buyer details…" value={text}
+          <textarea className="input" rows={7} placeholder="Accept or Change line, or the full reply…" value={text}
             onChange={e => void load(e.target.value)}/>
         </label>
         {loading && <span role="status">Checking the latest offer…</span>}

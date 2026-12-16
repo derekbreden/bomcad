@@ -1,9 +1,10 @@
 .buyer-actions { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:7px; }
 .buyer-actions + small { margin-top:-6px; }
 .buyer-preview { display:block; width:100%; height:calc(100dvh - 210px); border:1px solid var(--line-default); }
-.buyer-import.dragging { border-color:var(--accent); background:var(--accent-soft); }
+.buyer-import.dragging { border-color:var(--accent); background:var(--accent-tint); }
 .buyer-review, .buyer-request { display:grid; gap:13px; min-width:0; overflow-wrap:anywhere; }
 .buyer-review { font-size:14px; align-content:start; min-height:42vh; }
+.buyer-message { padding:16px; background:var(--accent-tint); border-radius:14px 14px 3px 14px; white-space:pre-wrap; line-height:1.55; user-select:text; font-variant-numeric:tabular-nums; }
 .buyer-file, .buyer-request { padding:18px; border:1px solid var(--line-default); border-radius:10px; }
 .buyer-file { display:grid; place-items:center; gap:8px; min-height:122px; cursor:pointer; font-weight:600; border-style:dashed; color:var(--accent-ink); background:var(--bg-subtle); }
 .buyer-file:hover { border-color:var(--accent); }

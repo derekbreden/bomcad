@@ -1,14 +1,55 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Download, Eye, MessageSquareReply, Paperclip } from "lucide-react";
+import { Check, Copy, Download, Eye, MessageSquare, MessageSquareReply, Paperclip, Share2 } from "lucide-react";
 import { DrawerModal } from "../../../components/DrawerModal";
 import { triggerBlobDownload } from "../../../lib/format";
 import type { UnifiedQuoteRow } from "../SalesQuoteModel";
-import { buyerDocument } from "./document";
+import { buyerDocument, buyerMessage } from "./document";
 import "./buyer.css";
 
-export function BuyerCopy({ quote, seller, sample, onReply }: {
-  quote: UnifiedQuoteRow; seller: string; sample: boolean; onReply?: (text: string) => void;
+function MessageOffer({text, customer, onMessage}: {text:string; customer:string; onMessage?: () => void}) {
+  const [open, setOpen] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [status, setStatus] = useState("");
+  const message = useRef<HTMLDivElement>(null);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      onMessage?.();
+      setCopied(true);
+      setStatus("Paste it into your conversation with " + customer + ".");
+    } catch {
+      if (message.current) window.getSelection()?.selectAllChildren(message.current);
+      setStatus("Copy the selected message into your conversation.");
+    }
+  };
+  const share = async () => {
+    try { await navigator.share({text}); onMessage?.(); }
+    catch (err) {
+      if ((err as Error).name !== "AbortError") setStatus("This device couldn’t share the quote. Copy the message instead.");
+    }
+  };
+  return <>
+    <button className="btn" type="button" onClick={() => {setOpen(true); setCopied(false); setStatus("");}}>
+      <MessageSquare size={14}/> Quote by message
+    </button>
+    {open && createPortal(<DrawerModal open title="Quote by message" subtitle={customer} onClose={() => setOpen(false)}
+      footer={<div className="buyer-footer">
+        {typeof navigator.share === "function" && <button className="btn" type="button" onClick={share}><Share2 size={14}/> Share…</button>}
+        <button className="btn btn-primary" type="button" onClick={copy}>
+          {copied ? <><Check size={14}/> Copied</> : <><Copy size={14}/> Copy message</>}
+        </button>
+      </div>}>
+      <div className="buyer-review">
+        <div className="buyer-message" ref={message}>{text}</div>
+        <small role="status">{status || "Paste the customer’s answer into Open buyer reply to review it here."}</small>
+      </div>
+    </DrawerModal>, document.body)}
+  </>;
+}
+
+export function BuyerCopy({ quote, seller, sample, onReply, onMessage }: {
+  quote: UnifiedQuoteRow; seller: string; sample: boolean; onReply?: (text: string) => void; onMessage?: () => void;
 }) {
   const [preview, setPreview] = useState(false);
   const buyer = useRef<HTMLIFrameElement>(null);
@@ -27,6 +68,7 @@ export function BuyerCopy({ quote, seller, sample, onReply }: {
     return () => window.removeEventListener("message", receive);
   }, [preview, practice, onReply]);
   return <>
+    <MessageOffer text={buyerMessage(quote, seller, sample)} customer={quote.customerName} onMessage={onMessage}/>
     <div className="buyer-actions">
       <button type="button" className="btn" onClick={() => setPreview(true)}>
         <Eye size={14}/>{practice ? "Try the buyer’s reply" : "Preview buyer copy"}

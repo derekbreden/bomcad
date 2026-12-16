@@ -5,7 +5,7 @@ import { todayIsoDate } from "../../../lib/format";
 import { normalizeOrderUnit, type UnifiedQuoteRow } from "../SalesQuoteModel";
 import { quoteDraft } from "../SalesQuoteDocument";
 import { recordSampleQuote } from "../SalesSampleOrders";
-import { buyerDocument, plainReply } from "./document";
+import { buyerDocument, buyerMessage } from "./document";
 import { newSampleKey, offerTerms, proposedEntries, readReply, sampleRevision } from "./offer";
 import { ReviewReply } from "./ReviewReply";
 
@@ -49,8 +49,8 @@ it("offers three exact choices without costs, engineering evidence, previous cor
   expect(page.body.textContent).toContain("MON · Rev B");
   expect(page.body.textContent).toContain(offer.notes);
   expect(html).not.toMatch(/119\.85|218\.05|2157\.13|PRIVATE|12,750|materialCost|customerId/);
-  const text = plainReply(offer);
-  expect(text).toContain(terms.choices[1].confirmation);
+  const text = buyerMessage(offer,"Sunpulse",false);
+  expect(text).toContain("Accept " + terms.choices[1].selection);
   expect(text).not.toMatch(/PRIVATE|119\.85/);
   const pdf = {arrayBuffer:async () => new Uint8Array([37,80,68,70]).buffer} as Blob;
   const draft = await quoteDraft(offer,"buyer@example.test","Sunpulse",pdf);
@@ -123,12 +123,33 @@ it("confirms only the accepted quantity and PO and keeps private correspondence 
   expect(html).not.toMatch(/12 ea|50 ea|PRIVATE|<script>|<form/);
 });
 
-it("lets a buyer respond from a mail preview without scripts or attachments", () => {
-  const quoteText = plainReply(quote).split("\r\n");
-  const start = quoteText.indexOf(terms.heading);
-  const message = [quoteText[start],quoteText[start+2].replace("Accept","Request changes"),
-    quoteText[start+4].replace("Your name","Sol Flores"),"Request · Can you ship Monday?"].join("\n");
-  expect(readReply(message,[quote])).toMatchObject({decision:"change",choice:"20",name:"Sol Flores",message:"Can you ship Monday?"});
+it("accepts one signed line by message and maps a precise counteroffer to the selected price", () => {
+  const text = buyerMessage(quote,"Sunpulse",false);
+  const lines = text.split("\n").filter(l => l.startsWith("Accept "));
+  expect(lines).toHaveLength(3);
+  expect(text).toContain("20 ea at $160.00 = $3,200.00");
+  expect(text).toContain("MON · Rev B");
+  expect(text).not.toMatch(/PRIVATE|119\.85|2157\.13/);
+  const signed = lines[1].replace("Your name","Sol Flores");
+  const requested = signed.replace("Accept","Change");
+  const dated = requested + " / 18 at $155 by " + todayIsoDate(16);
+  expect(readReply(dated,[quote])).toMatchObject({
+    decision:"change",choice:"20",text:dated,name:"Sol Flores",qty:"18",price:"155",ship:todayIsoDate(16),
+  });
+  expect(readReply(requested + " / Can you ship Monday?",[quote])).toMatchObject({
+    decision:"change",choice:"20",name:"Sol Flores",message:"Can you ship Monday?",
+  });
+  expect(readReply(signed + " / PO HPR-834",[quote])).toMatchObject({decision:"accept",choice:"20",po:"HPR-834"});
+  expect(readReply(signed,[quote]).po).toBeUndefined();
+  for (const line of [lines[1], requested, signed.replace("20 ea","12 ea"), signed.replace("160.00","150.00"),
+    signed.replace("3,200","3,200.1"), signed+" / if you ship Monday", signed+" / PO 101 / if you ship Monday",
+    signed+"\nonly on Monday", dated.replace(todayIsoDate(16),"2026-02-31")]) {
+    expect(() => readReply(line,[quote])).toThrow();
+  }
+  for (const stale of [{nextQuote:"Q2"}, {status:"expired"}, {offerKey:newSampleKey()}]) {
+    expect(() => readReply(signed,[{...quote,...stale}])).toThrow();
+  }
+  expect(() => readReply(signed,[quote,{...quote,id:"Q2"}])).toThrow(/more than one quote/);
 });
 
 it("carries measured quantities into the offer and change request in the sold unit", () => {

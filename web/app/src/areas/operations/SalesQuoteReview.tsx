@@ -52,6 +52,7 @@ interface ReviewProps {
 }
 
 export function SalesQuoteReview({ tenant, company, seller, quote, original, correction, onOpenQuote, onCorrect, email, live, canWrite, canRevise, canOrder, canCreateItem, kinds, busy, onRecord, onOrder, plants, onCheck, onOpenOrder, onRevise, onHistory, onReply }: ReviewProps) {
+  const [channel, setChannel] = useState("");
   const [recipient, setRecipient] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<RecordAction | null>(null);
   const [quantity, setQuantity] = useState("");
@@ -102,6 +103,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
     try {
       setError("");
       const message = await quoteDraft(quote, address, seller, saved.blob);
+      setChannel("Email");
       triggerBlobDownload(message, `${quote.id}.eml`);
       setNotice(shareable ? "Draft saved with PDF and buyer copy. Open it in your mail app." : "Email draft saved with PDF attached. Open the file in your mail app.");
     } catch (err) { setError(formatApiError(err).message); }
@@ -111,6 +113,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
     try {
       setError("");
       await navigator.share({ files: [file], title: quote.title });
+      setChannel("");
     } catch (err) {
       if (!(err instanceof DOMException && err.name === "AbortError")) setError("Couldn’t share this file. Download the PDF instead.");
     }
@@ -195,17 +198,17 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
         {quote.buyerNote && <p className="buyer-note"><span>Accepted by</span>{quote.buyerNote}{quote.customerPo && " · PO " + quote.customerPo}</p>}
         {quote.customerRequest && <p className="buyer-note"><span>Buyer’s request · private</span>{quote.customerRequest}</p>}
         {shareable && stage === "sent" && onReply && !confirm && <ImportReply quoteId={quote.id} onOpen={onReply}/>}
-        {active && !correction && stage === "draft" && <label className="sq-field">Email address
-          <input className="input" type="email" value={recipient ?? email} placeholder="Optional" onChange={(e) => setRecipient(e.target.value)}/>
+        {active && !correction && stage === "draft" && !confirm && <label className="sq-field">Email address
+          <input className="input" type="email" value={recipient ?? email} placeholder="Optional" onChange={(e) => { setRecipient(e.target.value); setChannel("Email"); }}/>
         </label>}
         {doc.isError ? <p role="alert">Couldn’t load the document. <button className="btn-link" onClick={() => void doc.refetch()}>Try again</button></p>
           : <button type="button" className={stage === "draft" ? "btn btn-primary" : "btn"} disabled={!saved}
               onClick={() => { if (saved) triggerBlobDownload(saved.blob, saved.filename); }}>
             <Download size={14} />{!saved ? "Preparing document…" : live ? "Download PDF" : "Download printable quote"}
           </button>}
-        {shareable && !confirm && <BuyerCopy quote={quote} seller={seller} sample={!live}
+        {shareable && !confirm && <BuyerCopy quote={quote} seller={seller} sample={!live} onMessage={() => setChannel("Message")}
           onReply={onReply && (content => onReply({content, quoteId:quote.id}))}/>}
-        {active && !correction && stage === "draft" && (
+        {active && !correction && stage === "draft" && !confirm && (
           <>
             <button type="button" className="btn" disabled={!saved} onClick={() => void draft()}><Mail size={14}/> Save email draft with PDF</button>
             {file && navigator.canShare({files: [file]}) && <button type="button" className="btn" onClick={() => void share()}><Share2 size={14}/> Share PDF…</button>}
@@ -223,6 +226,20 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
           <div className="sq-record-action">
             {confirm ? (
               <>
+                {confirm === "send" && live && <>
+                  <label className="sq-field">Shared by
+                    <select className="input" value={channel} onChange={event => setChannel(event.target.value)}>
+                      <option value="">Unspecified</option>
+                      <option>Message</option>
+                      <option>Email</option>
+                      <option>In person</option>
+                    </select>
+                  </label>
+                  {channel === "Email" && <label className="sq-field">Email address
+                    <input className="input" type="email" value={recipient ?? email} placeholder="Optional"
+                      onChange={(e) => setRecipient(e.target.value)}/>
+                  </label>}
+                </>}
                 {confirm === "accept" && quote.qtyOptions.length > 0 && <fieldset className="offer-pick">
                   <legend>Which quantity did they accept?</legend>
                   {quote.qtyOptions.map(o => <label key={o.qty}>
@@ -236,7 +253,8 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
                 </label>
                 <button type="button" className="btn btn-primary" disabled={busy ||
                   (confirm === "accept" && quote.qtyOptions.length > 0 && !quantity)} onClick={async () => {
-                  const recorded = await onRecord(confirm, confirm === "send" ? address : undefined, notes.trim() || undefined,
+                  const delivery = confirm === "send" ? [channel, notes.trim()].filter(Boolean).join(" · ") : notes.trim();
+                  const recorded = await onRecord(confirm, confirm === "send" && channel === "Email" ? address : undefined, delivery || undefined,
                     confirm === "accept" ? quantity || undefined : undefined);
                   if (!recorded) return;
                   if (confirm === "accept") setReference(notes.trim());

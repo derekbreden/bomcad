@@ -90,6 +90,7 @@ it("shows the buyer the revision and requested date while keeping costs and engi
 it("uses the priced inquiry to create a saved document, then records delivery and acceptance only on confirmation", async () => {
   const saved: Record<string, unknown>[] = [];
   const events: string[] = [];
+  const deliveries: Record<string,unknown>[] = [];
   const pdf = new Blob(["%PDF"], {type: "application/pdf"});
   vi.spyOn(bomcadApi, "downloadSalesQuotePdf").mockResolvedValue({blob: pdf, filename: "Q1.pdf", sha256: null});
   const receive = vi.spyOn(format, "triggerBlobDownload").mockImplementation(() => {});
@@ -112,6 +113,7 @@ it("uses the priced inquiry to create a saved document, then records delivery an
     if (path.endsWith("/send") || path.endsWith("/accept")) {
       const status = path.endsWith("/send") ? "sent" : "accepted";
       events.push(status);
+      if (status === "sent") deliveries.push(body);
       saved[0].status = status;
       return ok({quote: saved[0]});
     }
@@ -136,10 +138,14 @@ it("uses the priced inquiry to create a saved document, then records delivery an
   fireEvent.click(await screen.findByRole("button", {name: "Download PDF"}));
   expect(receive).toHaveBeenCalledWith(pdf, "Q1.pdf");
   fireEvent.click(screen.getByTestId("quote-send-Q1"));
+  fireEvent.change(screen.getByLabelText("Shared by"), {target:{value:"Message"}});
+  expect(screen.queryByLabelText("Email address")).toBeNull();
   expect(events).toEqual([]);
   fireEvent.click(screen.getByRole("button", {name: "I sent this quote"}));
   fireEvent.click(await screen.findByTestId("quote-accept-Q1"));
   expect(events).toEqual(["sent"]);
+  expect(deliveries[0]).toMatchObject({notes:"Message"});
+  expect(deliveries[0]).not.toHaveProperty("recipient_email");
   fireEvent.click(screen.getByRole("button", {name: "Customer accepted"}));
   expect(await screen.findByText("Ready for an order")).toBeVisible();
   expect(events).toEqual(["sent","accepted"]);

@@ -1,7 +1,7 @@
 import { arrayBufferToBase64, formatMoney, formatShortDate } from "../../lib/format";
 import { escapeHtml as escape } from "../../lib/printDocument";
 import type { UnifiedQuoteRow } from "./SalesQuoteModel";
-import { buyerDocument, plainReply } from "./buyer/document";
+import { buyerDocument, buyerMessage } from "./buyer/document";
 import { portable } from "./buyer/offer";
 import { requestedShipDate, studyOf } from "./SalesStudy";
 
@@ -13,9 +13,11 @@ export async function quoteDraft(quote: UnifiedQuoteRow, recipient: string, sell
   if (to && !/^[^\s,;<>@]+@[^\s,;<>@]+$/.test(to)) throw new Error("Enter one email address, or leave it blank.");
   const id = quote.id.replace(/[^A-Za-z0-9_-]/g, "_");
   const buyer = portable(quote) ? buyerDocument(quote, seller, false) : undefined;
-  const summary = [`Please find quote ${quote.id} attached.`,
+  const summary = buyer ? [
+    buyerMessage(quote, seller, false).replace(/\r?\n/g, "\r\n"), "",
+    "The PDF and an interactive buyer copy are attached. You can open the buyer copy in a browser to reply offline.",
+  ].join("\r\n") : [`Please find quote ${quote.id} attached.`,
     quote.validUntil ? `The offer is valid through ${formatShortDate(quote.validUntil, true)}.` : "",
-    ...(buyer ? ["", plainReply(quote)] : []),
     "", "Thank you,", seller,
   ].join("\r\n");
   const boundary = "bomcad_" + id;

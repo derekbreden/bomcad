@@ -1,4 +1,4 @@
-import { currencyMinorUnits, todayIsoDate } from "../../../lib/format";
+import { currencyMinorUnits, formatMoney, todayIsoDate } from "../../../lib/format";
 import type { QuoteEntry } from "../SalesQuoteInput";
 import type { UnifiedQuoteRow } from "../SalesQuoteModel";
 import { requestedShipDate, studyOf } from "../SalesStudy";
@@ -42,17 +42,23 @@ export function offerTerms(quote: Quote) {
     const unit = option.batch?.unit || "ea";
     const wording = price(option.qty, unit, option.unitPrice)
       + (Number(option.setupFee) ? " + " + money(option.setupFee) + " setup" : "");
-    return {choice:option.qty, unit, amount: option.totalPrice, wording};
+    return {choice:option.qty, unit, amount: option.totalPrice, wording, rate:option.unitPrice, setup:option.setupFee};
   });
   const lines = quote.lines.map(l => ({...l, total: l.line_total ?? (Number(l.qty) * Number(l.unit_price)).toFixed(digits)}));
   const choices = options.length ? options : [{
-    choice: undefined, unit: lines[0]?.unit || "", amount: lines.reduce((sum,l) => sum + Number(l.total), 0).toFixed(digits),
+    choice: undefined, rate: lines[0]?.unit_price, setup:"0", unit: lines[0]?.unit || "", amount: lines.reduce((sum,l) => sum + Number(l.total), 0).toFixed(digits),
     wording: lines.length === 1 ? price(lines[0].qty, lines[0].unit, lines[0].unit_price) : lines.length + " items",
   }];
+  const selection = (choice: typeof choices[number]) => {
+    const qty = choice.choice || (lines.length === 1 ? lines[0].qty : undefined);
+    const setup = Number(choice.setup) ? " + " + formatMoney(choice.setup, currency) + " setup" : "";
+    const summary = qty ? qty + " " + flat(choice.unit) + " at " + formatMoney(choice.rate, currency) + setup : choice.wording;
+    return summary + " = " + formatMoney(choice.amount, currency) + " #" + quote.offerKey?.slice(0,10);
+  };
   const heading = "Quote " + flat(quote.id) + " · " + quote.offerKey;
   return {
     heading, currency, lines, ship, options, choices: choices.map(choice => ({
-      ...choice, confirmation: choice.wording + " · " + money(choice.amount) + " before tax" + (ship ? " · Ship requested " + ship : ""),
+      ...choice, selection:selection(choice), confirmation: choice.wording + " · " + money(choice.amount) + " before tax" + (ship ? " · Ship requested " + ship : ""),
     })),
   };
 }
@@ -73,14 +79,47 @@ export function replyStudy(quote: Quote, choice?: string) {
 
 export const maxReplyBytes = 8192;
 
+function messageReply(text: string, quotes: Quote[]) {
+  const [line, name, detail, ...extra] = text.split(/\s+\/\s+/);
+  const match = /^(Accept|Change)\s+(.+\s+#([A-F0-9]{10}))$/i.exec(line);
+  if (!match || text.includes("\n") || !name || extra.length) {
+    throw Error("Paste one Accept or Change line with the buyer’s name and any PO or request.");
+  }
+  const code = match[3].toUpperCase();
+  const candidates = quotes.filter(q => q.offerKey?.startsWith(code) && portable(q));
+  if (candidates.length !== 1) throw Error(candidates.length ?
+    "This code matches more than one quote. Ask for the reply file." :
+    "No current offer matches this code. Check the company and the latest quote.");
+  const quote = candidates[0];
+  const {heading, choices} = offerTerms(quote);
+  const option = choices.find(c => flat(c.selection).toLowerCase() === flat(match[2]).toLowerCase());
+  if (!option) throw Error("The quantity or amount differs from this quote. Ask for the original reply.");
+  const accept = match[1].toLowerCase() === "accept";
+  const body = [heading, (accept ? "Accept · " : "Request changes · ") + option.confirmation, "Buyer · " + name];
+  if (accept && detail) {
+    const po = /^PO\s+(.+)$/i.exec(detail);
+    if (!po) throw Error("Check whether the buyer is accepting or asking for changes. A PO starts with “PO ”.");
+    body.push("PO · " + po[1]);
+  }
+  if (!accept && detail) {
+    const target = /^(\d+(?:\.\d+)?)\s*(?:@|at)\s*\$(\d+(?:\.\d+)?)(?:\s+by\s+(\d{4}-\d{2}-\d{2}))?$/i.exec(detail);
+    if (target && changeAllowed(quote) && replyLines(quote, option.choice).length === 1) {
+      body.push("Quantity · " + target[1], "Unit price · " + target[2]);
+      if (target[3]) body.push("Ship date · " + target[3]);
+    } else body.push("Request · " + detail);
+  }
+  return body.join("\n");
+}
+
 export function readReply(input: string, quotes: Quote[]): BuyerReply {
   const text = input.trim().replace(/\r\n/g, "\n");
   if (!text || new TextEncoder().encode(text).length > maxReplyBytes || /[\u0000-\u0009\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(text)) {
     throw Error("Use the short text reply from the buyer, or choose their reply file.");
   }
-  const [heading, response, ...body] = text.split("\n");
+  const full = /^(Accept|Change)\s/i.test(text) ? messageReply(text, quotes) : text;
+  const [heading, response, ...body] = full.split("\n");
   const match = /^Quote (.+) · ([A-F0-9]{24})$/.exec(heading);
-  if (!match) throw Error("Paste the reply starting with the quote number and ending with the buyer’s details.");
+  if (!match) throw Error("Paste the buyer’s Accept or Change line, or the full reply starting with the quote number.");
   const quote = quotes.find(q => flat(q.id) === match[1] && q.offerKey === match[2]);
   if (!quote || !portable(quote)) {
     const prior = quotes.find(q => flat(q.id) === match[1]);
@@ -108,7 +147,7 @@ export function readReply(input: string, quotes: Quote[]): BuyerReply {
     fields.set(field[1], field[2]);
   }
   const name = fields.get("Buyer"), po = fields.get("PO");
-  if (!name || name === "Your name" || name.length > 100 || po === "Your reference" || (po && po.length > 100)) throw Error("Check the buyer’s name and PO with the customer.");
+  if (!name || /^your name$/i.test(name) || name.length > 100 || po === "Your reference" || (po && po.length > 100)) throw Error("Check the buyer’s name and PO with the customer.");
   const reply: BuyerReply = {quote, decision, name, po, choice:option.choice, text};
   if (decision === "accept") return reply;
   const qty = fields.get("Quantity"), price = fields.get("Unit price"), ship = fields.get("Ship date"), message = fields.get("Request");
