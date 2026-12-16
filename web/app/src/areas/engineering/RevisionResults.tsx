@@ -157,10 +157,15 @@ export function RevisionResults({ review, left, right, theme, onMatch, onMeasure
   const [viewError, setViewError] = useState("");
   const candidates = useMemo(() => neighbors(review, part), [review, part]);
   const neighbor = candidates.find(body => body.name === picked) ?? candidates[0];
-  const check = checks.find(fit => fit.part === part.name && fit.neighbor === neighbor?.name);
+  const [scanning, setScanning] = useState(false);
+  const readings = useMemo(() => new Map(checks.filter(fit => fit.part === part.name).map(fit => [fit.neighbor, fit])), [part, checks]);
+  const check = neighbor && readings.get(neighbor.name);
+  const contacts = candidates.filter(body => body.possibleContact);
+  const unmeasured = contacts.filter(body => !readings.has(body.name));
+  const next = !check ? neighbor : scanning ? unmeasured[0] : undefined;
   useEffect(() => {
-    if (neighbor && !check) onMeasure(part.name, neighbor.name);
-  }, [part, neighbor, check, onMeasure]);
+    if (!pairing && next) onMeasure(part.name, next.name);
+  }, [part, next, pairing, onMeasure]);
   const focus = useMemo(() => isolate ? [part.name, ...(neighbor ? [neighbor.name] : [])] : [], [isolate, part, neighbor]);
   const framing = useMemo(() => review.layers.filter(name => focus.includes(layerBody(name))), [review, focus]);
   const points = useMemo(() => {
@@ -183,6 +188,7 @@ export function RevisionResults({ review, left, right, theme, onMatch, onMeasure
   function inspect(body: Body) {
     setPart(body);
     setPicked(undefined);
+    setScanning(false);
     if ((mode === "Earlier" && body.a == null) || (mode === "Later" && body.b == null)) setMode("Overlay");
   }
   return <>
@@ -191,7 +197,7 @@ export function RevisionResults({ review, left, right, theme, onMatch, onMeasure
       <button type="button" className="btn-link" aria-expanded={pairing} onClick={() => setPairing(!pairing)}>
         {matching(review)}
       </button>
-      <button type="button" className="btn-link" disabled={pairing || !!(neighbor && !check && !measuringError)}
+      <button type="button" className="btn-link" disabled={pairing || !!(next && !measuringError)}
         onClick={() => evidence(review, left, right, checks, warning)}>
         <Download size={13} /> Save report
       </button>
@@ -252,6 +258,27 @@ export function RevisionResults({ review, left, right, theme, onMatch, onMeasure
               </>}
           </div>
         </div>}
+        {contacts.length > 1 && <div className="revision-contacts">
+          <button type="button" className="btn-link" aria-expanded={scanning} onClick={() => setScanning(!scanning)}>
+            {scanning ? unmeasured.length ? "Stop checking" : "Hide checks" : "Check possible contacts (" + contacts.length + ")"}
+          </button>
+          {scanning && <>
+            <small role="status">{contacts.length - unmeasured.length} of {contacts.length} checked · {part.label}</small>
+            {measuringError && check && <p role="alert">{measuringError}</p>}
+            <div className="revision-list">
+              {contacts.map(candidate => {
+                const result = readings.get(candidate.name);
+                return <button type="button" key={candidate.name} aria-pressed={candidate === neighbor}
+                  onClick={() => { setPicked(candidate.name); setIsolate(true); setMode("Overlay"); }}>
+                  <strong>{candidate.label}</strong>
+                  <span data-overlap={!!result?.later?.intersection_volume_mm3}>
+                    {result ? gapText(result.earlier) + " → " + gapText(result.later) : "Waiting"}
+                  </span>
+                </button>;
+              })}
+            </div>
+          </>}
+        </div>}
       </section>
     </div>}
     <details className="revision-basis">
@@ -259,7 +286,8 @@ export function RevisionResults({ review, left, right, theme, onMatch, onMeasure
       <p>Earlier · {extent(earlier.bounds)}<br />Later · {extent(later.bounds)}</p>
       <p>Each translation follows corresponding vertices. Other surface changes are the largest sampled
         differences beyond the mesh’s estimated facet error and {length(review.floor)}. Gaps and overlaps
-        use the exported surfaces. Check fine tolerances in the source drawing.</p>
+        use the exported surfaces. The contact check measures parts whose bounding boxes touch or
+        overlap in either model. Check fine tolerances in the source drawing.</p>
       {unpaired && <p>Names can change on export. An unpaired body may be a renamed part.</p>}
     </details>
   </>;

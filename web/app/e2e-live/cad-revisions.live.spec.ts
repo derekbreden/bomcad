@@ -28,6 +28,11 @@ async function compareFiles(page: Page, info: TestInfo) {
   await expect(dialog).toContainText("150 mm³ overlap");
   await expect(dialog.locator("canvas").first()).toBeVisible();
   await page.screenshot({ path: info.outputPath("comparison.png") });
+  await dialog.getByRole("button", { name: "Check possible contacts (2)" }).click();
+  await expect(dialog).toContainText("2 of 2 checked");
+  await expect(dialog.locator(".revision-contacts")).toContainText("11.15 mm gap → 14.458 mm gap");
+  await page.screenshot({ path: info.outputPath("contacts.png") });
+  await dialog.getByRole("button", { name: "Hide checks" }).click();
   await dialog.getByRole("button", { name: "Isolate pair" }).click();
   await page.screenshot({ path: info.outputPath("isolated.png") });
   await dialog.getByRole("button", { name: "Earlier", exact: true }).click();
@@ -39,6 +44,7 @@ async function compareFiles(page: Page, info: TestInfo) {
   await expect(dialog).toContainText("2,625 mm³ added");
   const report = await saveReport(page);
   expect(report).toContain("1 mm gap → 150 mm³ overlap");
+  expect(report).toContain("Fit · carriage / motor");
   expect(report).toContain("Fit · cover / bracket");
   expect(report).toContain("2,625 mm³ added");
   await page.screenshot({ path: info.outputPath("surface.png") });

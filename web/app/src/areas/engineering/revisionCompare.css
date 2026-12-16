@@ -104,6 +104,10 @@
 .revision-fit dt, .revision-basis { color: var(--text-secondary); }
 .revision-basis { font-size: 12px; border-top: 1px solid var(--border-hairline); padding-top: 10px; }
 .revision-basis summary { cursor: pointer; }
+.revision-contacts { display: grid; gap: 6px; margin-top: 10px; }
+.revision-contacts .btn-link { justify-self: start; }
+.revision-contacts small { color: var(--text-secondary); }
+.revision-contacts .revision-list { max-height: 148px; }
 .revision-basis p { margin-top: 8px; }
 .revision-match-list { margin: 12px 0; max-height: 42dvh; overflow-y: auto; }
 .revision-match-list label { display: grid; gap: 10px; grid-template-columns: 1fr 1fr; align-items: center; padding: 8px 0;
