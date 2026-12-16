@@ -6,7 +6,7 @@ import { countOf, formatMoney, formatSignedMoney } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
 import type { SalesOrderRecord } from "../../types/domain";
 import { finishBuild, orderBuild, receiveBuildPart, validCost, type BuildPart } from "./orderBuild";
-import "./sampleBuild.css";
+import "./orderBuild.css";
 
 function Receipt({ part, keep, toggle, receive }: {
   part: BuildPart;

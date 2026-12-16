@@ -12,7 +12,7 @@ use bomcad_ledger::inventory_service::{
     enforce_write_any, parse_date_opt, resolve_company_code,
 };
 use bomcad_ledger::{
-    InventoryClass, LedgerPolicy, LedgerService, MovementRequest, MovementType, RemnantService,
+    LedgerPolicy, LedgerService, MovementRequest, MovementType, RemnantService,
     ReturnRemnantRequest, StockBucket, StockKey, StockLedger,
 };
 use bomcad_master::{
@@ -24,7 +24,8 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::engine::CompleteOrderInput;
+mod completion;
+pub use completion::{CompleteWorkOrderBody, complete_work_order};
 use super::materials::{KitStock, MaterialPlan};
 use crate::service::hydration::{
     ensure_wo_in_ops, hydrate_ops_engine, lookup_wo_scope_readonly, sync_wo_to_master,
@@ -35,7 +36,6 @@ use crate::service::{
 use crate::work_order::{
     KitIssueLine, OperationConfirmationInput, OutsideProcessReceiptInput, OutsideProcessSendInput,
     RemnantReturnInput, ScrapAndRemakeInput, WorkOrder, WorkOrderId,
-    WorkOrderStatus as OpsWorkOrderStatus,
 };
 
 fn default_sloc() -> String {
@@ -144,25 +144,6 @@ pub struct ConfirmWorkOrderBody {
     pub scrap_reason: Option<String>,
     #[serde(default)]
     pub confirmed_at: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct CompleteWorkOrderBody {
-    #[serde(default)]
-    pub company: Option<String>,
-    pub good_qty: FlexDec,
-    #[serde(default)]
-    pub scrap_qty: Option<FlexDec>,
-    #[serde(default)]
-    pub completion_date: Option<String>,
-    #[serde(default = "default_sloc")]
-    pub storage_location: String,
-    #[serde(default)]
-    pub lot_id: Option<String>,
-    #[serde(default)]
-    pub backflush_remaining: Option<bool>,
-    #[serde(default)]
-    pub close_when_complete: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1294,249 +1275,6 @@ pub fn confirm_work_order(
             "company": company.as_str(),
             "work_order_id": wo_id_str,
             "seq": seq,
-            "actor": caller.actor.id,
-        }),
-    ))
-}
-
-pub fn complete_work_order(
-    db: &TenantDb,
-    caller: OpsCaller<'_>,
-    wo_id_str: &str,
-    req: CompleteWorkOrderBody,
-) -> OpsServiceResult<OpsOutcome> {
-    let lcaller = caller.as_ledger_caller();
-    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
-    let wo_id = WorkOrderId::new(wo_id_str);
-
-    let mut ops = hydrate_ops_engine(db, &company, "ops-complete")?;
-    let (scope_company, scope_plant) = lookup_wo_scope_readonly(db, &ops, &company, &wo_id)?;
-    enforce_write(
-        lcaller,
-        &scope_company,
-        scope_plant.as_ref(),
-        Permission::PostStock,
-    )?;
-    ops.require_quality_release(&wo_id)?;
-    let order = ensure_wo_in_ops(db, &mut ops, caller.actor, &company, &wo_id, None)?;
-    enforce_write(
-        lcaller,
-        &order.company,
-        Some(&order.plant),
-        Permission::PostStock,
-    )?;
-
-    let good_qty = req.good_qty.parse("good_qty")?;
-    if good_qty <= Decimal::ZERO {
-        return Err(OpsServiceError::Validation(
-            "Enter a finished quantity greater than zero.".into(),
-        ));
-    }
-    let scrap_qty = match req.scrap_qty {
-        Some(v) => v.parse("scrap_qty")?,
-        None => Decimal::ZERO,
-    };
-    if scrap_qty < Decimal::ZERO {
-        return Err(OpsServiceError::Validation(
-            "Enter a scrap quantity of zero or more.".into(),
-        ));
-    }
-    if ops.is_order_cancelled(&wo_id) {
-        return Err(OpsServiceError::Validation(format!(
-            "Work order {wo_id_str} was cancelled. You can’t record finished units on it."
-        )));
-    }
-    order
-        .require_released("recording finished units")
-        .map_err(OpsServiceError::Validation)?;
-    if let Some(hold) = ops.eco_hold_for(&wo_id) {
-        return Err(OpsServiceError::Validation(format!(
-            "work order '{wo_id_str}' cannot be completed while on ECO stop-work hold '{}' ({})",
-            hold.eco_id, hold.reason
-        )));
-    }
-    let completion_date = parse_date_opt(req.completion_date.as_deref(), "completion_date")?
-        .unwrap_or_else(|| Utc::now().date_naive());
-    let policy = build_tenant_ledger_policy(db, &order.company, "ops-complete")?;
-
-    let mut backflush_stock_event_ids: Vec<EventId> = Vec::new();
-    let mut backflush_jes: Vec<JournalEntry> = Vec::new();
-    let mut pre_master_issued: BTreeMap<PartId, Decimal> = BTreeMap::new();
-    let mut backflushed_by_part: BTreeMap<PartId, Decimal> = BTreeMap::new();
-    if req.backflush_remaining.unwrap_or(false) {
-        let master_wo_opt: Option<WorkOrderRecord> = db.with_reader(|conn| {
-            Ok(MasterStore::get::<WorkOrderRecord>(conn, wo_id_str)?.map(|s| s.data))
-        })?;
-        pre_master_issued = master_wo_opt
-            .as_ref()
-            .map(|m| {
-                m.components
-                    .iter()
-                    .map(|c| (c.part_id.clone(), c.qty_issued))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let targets = collect_remaining_wo_issue_targets(
-            db,
-            &order,
-            master_wo_opt.as_ref(),
-            &pre_master_issued,
-            None,
-        )?;
-        if !targets.is_empty() {
-            let batch = post_wo_issue_movements(
-                db,
-                &ops,
-                caller,
-                &policy,
-                &order,
-                wo_id_str,
-                completion_date,
-                "BF",
-                &format!("Backflush issue to WO {wo_id_str}"),
-                &targets,
-            )?;
-            if !batch.kit_lines_for_ops.is_empty() {
-                let _ = ops.issue_kit(
-                    db,
-                    caller.actor,
-                    &wo_id,
-                    completion_date,
-                    Some(batch.kit_lines_for_ops),
-                )?;
-            }
-            backflush_stock_event_ids = batch.stock_event_ids;
-            backflush_jes = batch.ledger_jes;
-            backflushed_by_part = batch.issued_by_part;
-        }
-    }
-
-    let out = ops.complete_order_with_scrap(
-        db,
-        caller.actor,
-        &wo_id,
-        CompleteOrderInput {
-            good_qty,
-            completion_date,
-            backflush_remaining: false,
-        },
-        scrap_qty,
-    )?;
-
-    let fg_unit_cost = if good_qty > Decimal::ZERO && out.order.wip_completed_fg_cost > Decimal::ZERO
-    {
-        (out.order.wip_completed_fg_cost / out.order.completed_qty.max(good_qty)).round_dp(6)
-    } else if out.order.standard_unit_cost > Decimal::ZERO {
-        out.order.standard_unit_cost
-    } else {
-        db.with_reader(|conn| {
-            Ok(MasterStore::get::<ItemRecord>(conn, out.order.part_id.as_str())?
-                .map(|i| i.data.standard_unit_cost_6dp)
-                .unwrap_or(Decimal::ZERO))
-        })?
-    };
-
-    let base_unit = policy
-        .part_config_for(&out.order.company, &out.order.part_id)
-        .base_unit;
-    let bucket = match &out.order.wbs_id {
-        Some(wbs) => StockBucket::ProjectQStock(wbs.clone()),
-        None => StockBucket::Unrestricted,
-    };
-    let mvt = MovementRequest {
-        movement_type: MovementType::GoodsReceiptFromOrder,
-        company: out.order.company.clone(),
-        plant: out.order.plant.clone(),
-        storage_location: StorageLocation::new(req.storage_location),
-        part_id: out.order.part_id.clone(),
-        qty: Qty::new(good_qty, base_unit),
-        posting_date: completion_date,
-        occurred_at: None,
-        bucket,
-        dest_plant: None,
-        dest_storage_location: None,
-        dest_bucket: None,
-        unit_cost: Some(fg_unit_cost),
-        currency: Some(out.order.currency),
-        fx_rate: None,
-        lot_id: req.lot_id.map(LotId::new),
-        serial_no: None,
-        reference: format!("FG-{wo_id_str}"),
-        order_id: Some(wo_id_str.to_string()),
-        planned_qty: Some(out.order.planned_qty),
-        wbs_id: out.order.wbs_id.clone(),
-        cost_center: None,
-        partner_company: None,
-        source_plant: None,
-        source_storage_location: None,
-        consume_reservation: false,
-        reason: Some(format!("Work order {wo_id_str} completion FG receipt")),
-        git_commit: out.order.git_commit.clone(),
-        correlation_id: None,
-        reverses_event_id: None,
-        service_fee_total: None,
-        dest_inventory_class: Some(InventoryClass::FinishedGoods),
-        target_layer_id: None,
-    };
-    let mvt_res = LedgerService::post_movement(db, caller.actor, &policy, mvt)?;
-
-    let extra_jes: Vec<JournalEntry> = out
-        .journal_entries
-        .into_iter()
-        .filter(|je| {
-            let is_fg_settle = je
-                .lines
-                .iter()
-                .any(|l| l.account.as_str() == "1320" && l.debit > Decimal::ZERO)
-                && je
-                    .lines
-                    .iter()
-                    .any(|l| l.account.as_str() == "1310" && l.credit > Decimal::ZERO);
-            !is_fg_settle || mvt_res.journal_entry.is_none()
-        })
-        .collect();
-    append_journal_entries_to_db(
-        db,
-        &caller.actor.id,
-        "ops-complete",
-        Some(&out.order.plant),
-        &extra_jes,
-    )?;
-
-    let mut final_order = out.order;
-    if req.close_when_complete.unwrap_or(false)
-        && final_order.status == OpsWorkOrderStatus::Completed
-        && let Ok(closed) = ops.close_order(db, caller.actor, &wo_id, completion_date)
-    {
-        append_journal_entries_to_db(
-            db,
-            &caller.actor.id,
-            "ops-complete",
-            Some(&closed.order.plant),
-            &closed.journal_entries,
-        )?;
-        final_order = closed.order;
-    }
-
-    sync_wo_to_master(db, &ops, &final_order);
-    sync_master_wo_issued(db, wo_id_str, &pre_master_issued, &backflushed_by_part)?;
-
-    Ok(OpsOutcome::with_event(
-        json!({
-            "work_order": final_order,
-            "stock_event_id": mvt_res.stock_event_id,
-            "fg_journal_entry": mvt_res.journal_entry,
-            "extra_journal_entries": extra_jes,
-            "backflush_stock_event_ids": backflush_stock_event_ids,
-            "backflush_journal_entries": backflush_jes,
-        }),
-        json!({
-            "kind": "wo.completed",
-            "company": company.as_str(),
-            "work_order_id": wo_id_str,
-            "good_qty": good_qty.to_string(),
-            "scrap_qty": scrap_qty.to_string(),
-            "stock_event_id": mvt_res.stock_event_id,
             "actor": caller.actor.id,
         }),
     ))

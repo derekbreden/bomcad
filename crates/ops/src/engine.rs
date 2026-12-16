@@ -59,6 +59,12 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReceiptBasis {
+    Standard,
+    Actual,
+}
+
 /// Result returned by every state-mutating shop-floor operation.
 #[derive(Debug, Clone)]
 pub struct WorkOrderOutcome {
@@ -1519,7 +1525,14 @@ impl OpsEngine {
         work_order_id: &WorkOrderId,
         input: CompleteOrderInput,
     ) -> ErpResult<WorkOrderOutcome> {
-        self.complete_order_with_scrap(store, actor, work_order_id, input, Decimal::ZERO)
+        self.complete_order_with_scrap(
+            store,
+            actor,
+            work_order_id,
+            input,
+            Decimal::ZERO,
+            ReceiptBasis::Standard,
+        )
     }
 
     /// Completes a work order while recording completion-stage `scrap_qty` into `5120`
@@ -1531,6 +1544,7 @@ impl OpsEngine {
         work_order_id: &WorkOrderId,
         input: CompleteOrderInput,
         scrap_qty: Decimal,
+        basis: ReceiptBasis,
     ) -> ErpResult<WorkOrderOutcome> {
         let order = self.orders.get(work_order_id).ok_or_else(|| {
             ErpError::NotFound(format!("work order '{work_order_id}' not found"))
@@ -1759,15 +1773,19 @@ impl OpsEngine {
             (Decimal::ZERO, None)
         };
 
-        let fg_raw = input
-            .good_qty
-            .checked_mul(updated.standard_unit_cost)
-            .ok_or_else(|| {
-                ErpError::Validation(format!(
-                    "work order '{}' finished goods cost numeric overflow ({} * {})",
-                    updated.id, input.good_qty, updated.standard_unit_cost
-                ))
-            })?;
+        let wip_tx = self.checked_order_wip_tx(&updated)?;
+        let fg_raw = match basis {
+            ReceiptBasis::Actual => wip_tx,
+            ReceiptBasis::Standard => input
+                .good_qty
+                .checked_mul(updated.standard_unit_cost)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "work order '{}' finished goods cost numeric overflow ({} * {})",
+                        updated.id, input.good_qty, updated.standard_unit_cost
+                    ))
+                })?,
+        };
         let fg_tx = Self::round_ccy(fg_raw, updated.currency);
         let fg_acct = Self::inventory_fg_account(&updated.wbs_id);
         let fg_line = JournalLine::debit(
@@ -1784,7 +1802,6 @@ impl OpsEngine {
         .with_part(Some(updated.part_id.clone()), None);
         let fg_fn = fg_line.functional_debit;
 
-        let wip_tx = self.checked_order_wip_tx(&updated)?;
         let wip_fn = updated.wip_functional_balance;
 
         let variance_tx = wip_tx.checked_sub(fg_tx).ok_or_else(|| {
@@ -4292,6 +4309,7 @@ mod tests {
                     backflush_remaining: false,
                 },
                 Decimal::from(2),
+                super::ReceiptBasis::Standard,
             )
             .unwrap();
         assert_eq!(out.order.completed_qty, Decimal::from(8));
@@ -4466,6 +4484,88 @@ mod tests {
             Ok(())
         })
         .expect("seed completion fixture");
+    }
+
+    #[test]
+    fn reviewed_order_receives_the_issued_lot_cost_and_replays_with_no_wip_left() {
+        let db = TenantDb::open_in_memory().unwrap();
+        let co = CompanyCode::new("US01");
+        let plant = PlantId::new("P100");
+        let actor = Actor::system_admin("tester");
+        let caller = OpsCaller {
+            actor: &actor,
+            is_agent: false,
+        };
+        let id = "WO-REVIEW";
+        seed_complete_wo_tenant(
+            &db,
+            &co,
+            &plant,
+            id,
+            vec![WorkOrderComponentRecord {
+                part_id: PartId::new("COMP-BAR"),
+                description: "Alloy Bar".into(),
+                qty_required: Decimal::from(10),
+                qty_issued: Decimal::ZERO,
+                unit: Unit::Ea,
+            }],
+        );
+        let sale: bomcad_master::SalesOrderRecord = serde_json::from_value(json!({
+            "id":"SO-1", "company":co, "plant_id":plant, "customer_id":"C-1",
+            "order_date":"2026-12-14", "currency":"USD", "status":"confirmed",
+            "lines":[{"line_no":1, "item_id":"ASM-DRIVE", "unit":"ea", "qty_ordered":"5",
+                "description":"Configured drive", "unit_price":"23.00", "is_configured_mto":true,
+                "configuration_json":{"study":{"toRevision":"A","materialCost":50}}}]
+        }))
+        .unwrap();
+        db.with_writer_tx(|tx| {
+            MasterStore::create(tx, &sale)?;
+            let mut order = MasterStore::get::<WorkOrderRecord>(tx, id)?.unwrap();
+            order.data.sales_order_id = Some(sale.id.clone());
+            MasterStore::update(tx, &order.data, order.version)?;
+            Ok(())
+        })
+        .unwrap();
+        let policy = build_tenant_ledger_policy(&db, &co, "test").unwrap();
+        LedgerService::post_movement(
+            &db,
+            &actor,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                co.clone(),
+                plant,
+                StorageLocation::new("WH-MKE"),
+                PartId::new("COMP-BAR"),
+                Qty::each(10),
+                Decimal::from(6),
+                d(2026, 12, 14),
+                "PO-1",
+            ),
+        )
+        .unwrap();
+        complete_work_order(
+            &db,
+            caller,
+            id,
+            CompleteWorkOrderBody {
+                company: Some("US01".into()),
+                good_qty: FlexDec::Int(5),
+                scrap_qty: None,
+                completion_date: Some("2026-12-15".into()),
+                storage_location: "WH-MKE".into(),
+                lot_id: Some("FIVE".into()),
+                backflush_remaining: Some(true),
+                close_when_complete: Some(true),
+            },
+        )
+        .unwrap();
+        let engine = hydrate_ops_engine(&db, &co, "verify").unwrap();
+        let order = engine.work_order(&WorkOrderId::new(id)).unwrap();
+        assert_eq!(order.wip_material_cost, Decimal::from(60));
+        assert_eq!(order.wip_completed_fg_cost, Decimal::from(60));
+        assert_eq!(order.variance_posted, Decimal::ZERO);
+        assert_eq!(gl_account_net_balance(&db, &co, "1310"), Decimal::ZERO);
+        assert_eq!(gl_account_net_balance(&db, &co, "1320"), Decimal::from(60));
     }
 
     #[test]

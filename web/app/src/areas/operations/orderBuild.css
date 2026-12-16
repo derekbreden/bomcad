@@ -41,6 +41,24 @@
 .build-covered { color: var(--accent-ink); }
 .order-build [role="alert"] { color: var(--err-ink); }
 .order-build > .btn { justify-self: end; }
+.production-action {
+  display: grid;
+  gap: 9px;
+  min-width: 0;
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+.production-action > .btn { justify-self: end; }
+.production-action .build-part > button,
+.production-action .plan-material { margin-top: 8px; }
+.production-entry { display: grid; gap: 7px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.production-entry label { display: grid; gap: 4px; }
+.production-entry label:last-child { grid-column: 1 / -1; }
+.production-entry input { min-width: 0; }
+.production-action .build-buy .input { width: 105px; }
+.production-action .build-buy label { flex-wrap: wrap; }
+.production-action .build-buy .select { width: auto; max-width: 100%; }
 @container (width < 325px) {
   .build-buy .btn,
   .order-build > .btn { width: 100%; }
