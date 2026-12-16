@@ -47,6 +47,7 @@ test("the pickup list and customer confirmation quote the same amount, then foll
     const row = page.getByTestId("so-row-" + id);
     await expect(row).toContainText("$19.35");
     await expect(row).toContainText("Nell Brooks");
+    await expect(row).toContainText("Ready for pickup");
     await expect(page.getByTestId("sales-orders-table")).not.toContainText(/Ship|18\.00|Plant/);
     await page.screenshot({ path: info.outputPath("orders.png") });
     expect(await confirmation("held")).toMatch(/Due at pickup.*19\.35/);
@@ -59,8 +60,10 @@ test("the pickup list and customer confirmation quote the same amount, then foll
     await card.getByRole("button", { name: "View pickup" }).click();
     const panel = page.getByTestId("sales-order-detail-panel");
     await expect(panel).toContainText(/Due at pickup\s*\$19\.35/);
+    const collect = panel.getByTestId("sales-order-pickup");
+    await expect(collect).toBeEnabled();
     await page.screenshot({ path: info.outputPath("hold.png") });
-    await page.getByTestId("sales-order-pickup").click();
+    await collect.click();
     const payment = page.getByRole("dialog", { name: "Order pickup" });
     await payment.getByLabel("Sales tax (%)").fill("8");
     await payment.getByRole("button", { name: "Complete pickup" }).click();
@@ -73,7 +76,11 @@ test("the pickup list and customer confirmation quote the same amount, then foll
     await page.reload();
     await expect(card).toContainText("Picked up");
     await expect(card).toContainText("$19.44");
-    expect(await confirmation("collected")).toMatch(/Receipt total.*19\.44/);
+    const acknowledgement = await confirmation("collected");
+    expect(acknowledgement).toMatch(/Receipt total.*19\.44/);
+    expect(acknowledgement).not.toMatch(/Pickup date|Due at pickup/i);
+    expect(acknowledgement).toContain(day);
+    expect(acknowledgement).toContain(date);
     await card.click();
     await expect(panel).toContainText("Scheduled pickup " + formatShortDate(day, true));
     await expect(panel).toContainText("Picked up · " + formatShortDate(date, true));
