@@ -69,7 +69,8 @@ async function read(work, home, dir, profile, study, signal) {
   return (await exit)[0];
 }
 
-export async function visit(person, { out, entry = "match", intent, series, searchCaptures, searchBrowser, sponsoredOffers, earlier, fixture, mac = true, phone = false }) {
+export async function visit(person, { out, entry = "match", intent, series, searchCaptures, searchBrowser, sponsoredOffers,
+  earlier, fixture, mac = true, phone = false, pinnedSite }) {
   const profile = people[names.indexOf(person)];
   if (!fixture && !profile) throw Error("Choose " + names.join(", "));
   const started = Date.now();
@@ -88,7 +89,7 @@ export async function visit(person, { out, entry = "match", intent, series, sear
         reader = read(work, home, dir, profile, { person, entry, intent, searchCaptures, searchBrowser, sponsoredOffers, started, phone }, controller.signal);
         reader.catch(() => controller.abort());
       }
-    }, phone);
+    }, phone, pinnedSite);
     console.log(build.mode + " ready in " + build.readyMs + " ms");
     if (fixture) return await fixture(dir, home);
     const code = await reader;

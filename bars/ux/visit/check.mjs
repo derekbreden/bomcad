@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { Room } from "./room.mjs";
-import { origin } from "./search.mjs";
+import { download, origin } from "./search.mjs";
 
 export async function check(dir, home) {
   const room = new Room(dir, home, "home");
@@ -33,7 +33,9 @@ export async function check(dir, home) {
     await click(page.getByText("Download", { exact: true }).first());
     await click(page.getByText("Download for Mac", { exact: true }).first());
     if (room.phone) {
-      assert.match(room.state.frames.at(-1).documentLimit, /Desktop download selected/);
+      const frame = room.state.frames.at(-1);
+      assert.equal(frame.installer, download);
+      assert.ok(frame.documentLimit);
       assert.equal(room.downloaded, undefined);
     } else {
       if (!room.downloaded) await room.turn(["wait"]);

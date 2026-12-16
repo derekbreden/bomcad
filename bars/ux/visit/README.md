@@ -141,11 +141,17 @@ each offer’s required and excluded words alongside what the reader searched fo
 
 ## Measuring the loop
 
-Every invocation starts with new output, a private home and an empty profile. The page
-generator, Vite production build without minification and Cargo run together. The reader starts
-as soon as the site and trial are ready. The download waits for the engine and its package.
-Phone visits build the site and trial. A repeat keeps the earlier viewport unless `--phone` or
-`--preview` sets it for this visit.
+Every invocation starts with new output, a private home and an empty profile. When preparing
+a new build, the page generator, Vite production build without minification and Cargo run
+together. The reader starts as soon as the site and trial are ready. The download waits for
+the engine and its package. A repeat keeps the earlier viewport unless the command specifies
+a device for this visit.
+
+To try an already staged site in the phone room, pass `--site DIRECTORY`. Use the folder
+containing the homepage and `try/index.html`, such as the `site` folder from `--build --phone`
+or the extracted published Pages artifact. The visit makes a private copy and records its
+site and trial fingerprints. In an `--again` visit the original search and reader's starting
+circumstances still carry over.
 Normal Cargo build directories can speed up compilation. No run needs an earlier visit,
 distribution folder or installer. Temporary apps and workspaces are removed after the visit.
 

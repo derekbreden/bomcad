@@ -4,7 +4,7 @@ import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { digest } from "./build.mjs";
+import { digest, prepare } from "./build.mjs";
 import { results, origin, search, searchPage, download, readSearchCapture, readSponsoredOffer, recordedSearchCaptures } from "./search.mjs";
 import { finding, report } from "./report.mjs";
 import { brief, handoff, repeat, sameQuestion, stopAt } from "./handoff.mjs";
@@ -17,6 +17,23 @@ function folder(t) {
   t.after(() => rmSync(dir, { force: true, recursive: true }));
   return dir;
 }
+
+test("A staged site keeps the exact browser files in a private copy", async t => {
+  const source = folder(t);
+  const room = folder(t);
+  mkdirSync(join(source, "try"));
+  writeFileSync(join(source, "index.html"), "Published home");
+  writeFileSync(join(source, "try", "index.html"), "Published trial");
+  const originalDigest = digest(source);
+  const build = await prepare(room, true, undefined, true, source);
+  writeFileSync(join(source, "try", "index.html"), "Updated trial");
+
+  assert.equal(build.mode, "Browser");
+  assert.equal(build.site, originalDigest);
+  assert.equal(build.app, digest(join(room, "site", "try")));
+  assert.equal(readFileSync(join(room, "site", "try", "index.html"), "utf8"), "Published trial");
+  assert.deepEqual(JSON.parse(readFileSync(join(room, "build.json"))), build);
+});
 
 test("Search uses the current site, lets a reader miss it and keeps alternatives on a repeat", t => {
   const dir = folder(t);

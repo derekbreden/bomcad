@@ -10,15 +10,16 @@ import { hasProposedAd, readSearchCapture, readSponsoredOffer, recordedSearchCap
 
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   again: { type: "string" }, out: { type: "string" }, home: { type: "boolean" },
-  preview: { type: "boolean" }, phone: { type: "boolean" }, check: { type: "boolean" }, build: { type: "boolean" },
+  preview: { type: "boolean" }, phone: { type: "boolean" }, site: { type: "string" },
+  check: { type: "boolean" }, build: { type: "boolean" },
   "search-results": { type: "string", multiple: true },
   "live-search": { type: "string" },
   "sponsored-offer": { type: "string", multiple: true },
   help: { type: "boolean", short: "h" },
 } });
-const usage = `node bars/ux/visit.mjs PERSON [--home] [--preview | --phone] [--out DIRECTORY]
-node bars/ux/visit.mjs --again VISIT_DIRECTORY [--preview | --phone] [--search-results FILE]
-node bars/ux/visit.mjs --check | --build [--preview | --phone]
+const usage = `node bars/ux/visit.mjs PERSON [--home] [--preview | --phone | --site DIRECTORY] [--out DIRECTORY]
+node bars/ux/visit.mjs --again VISIT_DIRECTORY [--preview | --phone | --site DIRECTORY] [--search-results FILE]
+node bars/ux/visit.mjs --check | --build [--preview | --phone | --site DIRECTORY]
 
 Choose ${names.join(", ")}. Omit --home to use the closest matching page.
 --again uses the earlier situation, query and captured results unless new search inputs are supplied.
@@ -27,6 +28,7 @@ Repeat --search-results for queries the reader might try. Each capture appears w
 Repeat --sponsored-offer FILE to place the first matching offer above captured results.
 --preview opens the downloaded interface in Chrome against a fresh local server.
 --phone runs the search, site and trial in a phone-sized Chrome browser.
+--site DIRECTORY uses an already staged site in a phone visit. The study keeps a private copy.
 --check drives a scripted route. --build keeps a fresh build without a reader.`;
 
 async function main() {
@@ -38,15 +40,18 @@ async function main() {
   if ((values["search-results"] || searchBrowser !== undefined || offerFiles.length) && (values.check || values.build))
     throw Error("Use a reader visit to study search results.");
   if (searchBrowser !== undefined && !searchBrowser.trim()) throw Error("Select a connected Chrome browser.");
+  if (values.site !== undefined && !values.site.trim()) throw Error("Select a staged site directory.");
+  if (values.site && values.preview) throw Error("A staged site runs in the phone room. Omit --site to build a desktop preview.");
   const out = resolve(values.out || join(root, ".local/visits"));
   const previous = values.again && readVisit(values.again);
-  const phone = values.phone || (!values.preview && previous?.build.mode === "Browser");
+  const pinnedSite = values.site && resolve(values.site);
+  const phone = Boolean(pinnedSite) || values.phone || (!values.preview && previous?.build.mode === "Browser");
   const mac = !values.preview;
   if (values.build) {
     mkdirSync(out, { recursive: true });
     const dir = mkdtempSync(join(out, "build-"));
     console.log(dir);
-    console.table(await prepare(dir, mac, undefined, phone));
+    console.table(await prepare(dir, mac, undefined, phone, pinnedSite));
     return;
   }
   const person = previous?.person ?? positionals[0];
@@ -65,7 +70,7 @@ async function main() {
     throw Error("Supply a capture for the visit’s original search.");
   }
   if (priority) console.log(brief(priority));
-  const dir = await visit(person, { out, mac, phone, entry, intent, series, searchCaptures, searchBrowser, sponsoredOffers,
+  const dir = await visit(person, { out, mac, phone, pinnedSite, entry, intent, series, searchCaptures, searchBrowser, sponsoredOffers,
     earlier: priority?.first, fixture: values.check && check });
   const sources = [{ dir, label: previous ? "Repeated start" : values.check ? "Script" : person }];
   if (previous) sources.unshift({ dir: resolve(values.again), label: "Earlier visit" });

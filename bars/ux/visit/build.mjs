@@ -1,8 +1,8 @@
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
-import { closeSync, constants, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readSync,
-  renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync,
+  readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 export const root = resolve(import.meta.dirname, "../../..");
@@ -89,11 +89,31 @@ async function desktop(dir, dist, engine, build, elapsed) {
   rmSync(disk, { recursive: true, force: true });
 }
 
-export async function prepare(dir, mac = true, onSite, phone = false) {
+export async function prepare(dir, mac = true, onSite, phone = false, pinnedSite) {
   const start = performance.now();
   const elapsed = () => Math.round(performance.now() - start);
   const app = join(dir, "app");
   const site = join(dir, "site");
+  if (pinnedSite) {
+    const source = realpathSync(pinnedSite);
+    if (!statSync(source).isDirectory() || !existsSync(join(source, "index.html"))
+      || !existsSync(join(source, "try", "index.html"))) {
+      throw Error("Choose the staged site root containing the homepage and browser trial.");
+    }
+    cpSync(source, site, { recursive: true, mode: constants.COPYFILE_FICLONE, filter: path => {
+      const entry = lstatSync(path);
+      if (!entry.isDirectory() && !entry.isFile()) throw Error("The staged site includes an entry that is not a regular file or directory.");
+      return true;
+    } });
+    const siteDigest = digest(site);
+    if (siteDigest !== digest(source)) throw Error("The staged site changed while it was being copied.");
+    const appDigest = digest(join(site, "try"));
+    const readyMs = elapsed();
+    const build = { mode: "Browser", pinned: true, site: siteDigest, app: appDigest, browseMs: readyMs, readyMs };
+    writeFileSync(join(dir, "build.json"), JSON.stringify(build));
+    onSite?.(build);
+    return build;
+  }
   const engine = join(dir, "bomcad");
   const build = { commit: run("git", ["rev-parse", "HEAD"]), mode: phone ? "Browser" : mac ? "Mac" : "Preview" };
   if (!phone) build.engineTarget = existsSync(join(target, "debug/build"));

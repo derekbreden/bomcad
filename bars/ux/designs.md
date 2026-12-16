@@ -299,6 +299,13 @@ Study Downloads lists repeated filenames by save order and time. In a phone-widt
 the two rows opened the $565 and $637.50 drafts with their original names and bytes. The
 phone’s Files app remains to be observed.
 
+Asked which figure covered the workbench outlet, a reader returned to Saved estimates.
+He opened the $637.50 draft and pressed Right Arrow 15 times in the materials description
+to read the scope. In a separate empty browser, another reader chose the second of two
+same-named files to open that draft. He used Review estimate to read the whole description
+and checked the same total. That action recorded the first customer copy in his study
+browser. He stopped there.
+
 A reader who expected to revise his price chose the PDF offer but downloaded the editable
 $1,185 draft and found it again by job name. In a separate visit, the customer needed a
 clean copy, and Ray chose the sponsored offer at position two. He entered $260 in parts

@@ -116,11 +116,12 @@ function column(v, title, path, priority) {
       ${drawer("What delighted me", r.delight)}${drawer("My rating", r.verdict)}
       ${drawer("After seeing the product list", v.missed)}</details>` : ""}
     <details><summary>Build and timing</summary>
-      <p>Site ${seconds(build.siteMs)} · Interface ${seconds(build.webMs)}${build.engine ? " · Engine " + seconds(build.engineMs) : ""}. These overlap.</p>
+      ${build.pinned ? `<p>Copied the staged site in ${seconds(build.readyMs)}.</p>` :
+      `<p>Site ${seconds(build.siteMs)} · Interface ${seconds(build.webMs)}${build.engine ? " · Engine " + seconds(build.engineMs) : ""}. These overlap.</p>`}
       <p>${frames.length} screens · ${frames.flatMap(f => f.actions).filter(a => a === "back").length} backtracks</p>
-      ${build.browseMs ? `<p>Site with trial ready in ${seconds(build.browseMs)}.</p>` : ""}
+      ${!build.pinned && build.browseMs ? `<p>Site with trial ready in ${seconds(build.browseMs)}.</p>` : ""}
       ${build.engineTarget == null ? "" : `<p>Existing compiler output · Engine ${build.engineTarget ? "yes" : "no"}${build.mode === "Mac" ? ", Mac " + (build.shellTarget ? "yes" : "no") : ""}.</p>`}
-      <p>Checkout ${html(build.commit.slice(0, 8))}. Local edits are included.</p>
+      ${build.commit ? `<p>Checkout ${html(build.commit.slice(0, 8))}. Local edits are included.</p>` : ""}
       <p>Site ${html(build.site.slice(0, 12))} · App ${html(build.app.slice(0, 12))}${build.engine ? " · Engine " + html(build.engine.slice(0, 12)) : ""}</p>
     </details></div>
   </article>`;
