@@ -9757,6 +9757,25 @@ mod tests {
         let agent = agent_actor("US01");
         let admin = human_actor("admin-1", vec![Role::Admin], vec!["US01"]);
         let sign_off = ActionSignOff::owner_confirmed("admin-1");
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            for id in ["MAIN", "WEST"] {
+                MasterStore::create(
+                    tx,
+                    &PlantRecord {
+                        plant_id: PlantId::new(id),
+                        company: co.clone(),
+                        name: id.into(),
+                        address: Default::default(),
+                        country_iso2: "US".into(),
+                        timezone: "America/Chicago".into(),
+                        calendar_code: "STD".into(),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed both transfer plants");
         let mut ctx = VerificationContext::from_tenant_db(&db, &co).expect("ctx");
         // Seed Books COA into VerificationContext so all accounts validate deterministically.
         let accts: BTreeSet<String> = load_accounts_catalog(&ws)
@@ -9766,10 +9785,6 @@ mod tests {
             .collect();
         ctx.valid_accounts = Some(accts);
         ctx.valid_companies = Some(BTreeSet::from([co.as_str().to_string()]));
-        ctx.valid_plants = Some(BTreeMap::from([(
-            co.as_str().to_string(),
-            BTreeSet::from([plant.as_str().to_string(), "WEST".to_string()]),
-        )]));
 
         // Seed MasterStore Item + BOM + Routing for ECO & Build verification.
         db.with_writer_tx(|tx| {
