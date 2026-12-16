@@ -2,13 +2,13 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { loadBrowserRecords } from "../../data/browserRecords";
-import { todayIsoDate } from "../../lib/format";
+import { formatShortDate, todayIsoDate } from "../../lib/format";
 import { dayAfter } from "../issues/visitDates";
 import { sampleCompanies } from "../../lib/studios";
 import { AppStateProvider } from "../../state/AppStateContext";
 import { InventoryRemnantsView } from "./InventoryRemnantsView";
 import { SalesCpqView } from "./SalesCpqView";
-import { checkSampleStock } from "./SalesSampleOrders";
+import { checkSampleStock, saveSampleOrder } from "./SalesSampleOrders";
 import type { SalesOrderRecord } from "../../types/domain";
 
 vi.mock("../../lib/browserSample", async (original) => ({
@@ -36,6 +36,49 @@ function visit(client: QueryClient, page: "orders" | "quotes" | "inventory") {
     {page === "inventory" ? <InventoryRemnantsView section="stock" /> : <SalesCpqView workspace={page} />}
   </AppStateProvider></QueryClientProvider>);
 }
+
+it("keeps the amount due and pickup date together from the trial list to the receipt, including a tax change", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected network call"));
+  const client = new QueryClient();
+  loadBrowserRecords(client);
+  const {slug, code} = sampleCompanies.smb_general;
+  const pickup = todayIsoDate(3);
+  client.setQueryData(["master-customers-cpq", slug], {
+    items: [{ id: "NELL", data: { id: "NELL", company: code, name: "Nell Brooks" } }],
+  });
+  saveSampleOrder(client, slug, {
+    id: "SO-HOLD", company: code, plant_id: "US01-01", customer_id: "NELL", order_date: todayIsoDate(),
+    currency: "USD", status: "confirmed", requested_date: pickup,
+    lines: [{ line_no: 1, item_id: "FF-R", description: "Rear light", unit: "ea", qty_ordered: "1", unit_price: "18",
+      configuration_json: { pickup_hold: { tax_rate: "7.5" } } }],
+  });
+  const orders = () => {
+    window.history.replaceState(null, "", "/try/?studio=sales&sample=" + slug + "#operations/orders");
+    render(<QueryClientProvider client={client}><AppStateProvider><SalesCpqView /></AppStateProvider></QueryClientProvider>);
+  };
+  orders();
+  const list = await screen.findByTestId("sales-orders-table");
+  expect(list).toHaveTextContent("Pickup date");
+  expect(list).not.toHaveTextContent(/Ship|Plant|18\.00/);
+  expect(screen.getByText("Due at pickup (1)").parentElement).toHaveTextContent("$19.35");
+  expect(screen.getByTestId("so-mobile-card-SO-HOLD")).toHaveTextContent("Pickup " + formatShortDate(pickup, true));
+  fireEvent.click(within(list).getByRole("button", { name: "View pickup" }));
+  const detail = await screen.findByTestId("sales-order-detail-panel");
+  expect(detail).toHaveTextContent("Due at pickup$19.35");
+  click("sales-order-pickup");
+  fill("Sales tax (%)", "8");
+  fireEvent.click(screen.getByRole("button", { name: "Complete pickup" }));
+  await screen.findByRole("dialog", { name: "Paid receipt" });
+  cleanup();
+  orders();
+  expect(await screen.findByTestId("so-row-SO-HOLD")).toHaveTextContent("Picked up$19.44");
+  click("so-mobile-card-SO-HOLD");
+  const collected = await screen.findByTestId("sales-order-detail-panel");
+  expect(collected).toHaveTextContent("Receipt total$19.44");
+  expect(collected).not.toHaveTextContent("Due at pickup");
+  expect(within(collected).getByRole("button", { name: /View receipt RCPT-/ })).toBeEnabled();
+  expect(fetch).not.toHaveBeenCalled();
+});
 
 it("carries a shelf count, selling price and plant into an order and keeps the unsold balance distinct from the count", async () => {
   const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected network call"));

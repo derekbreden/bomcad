@@ -836,6 +836,9 @@ fn a_hold_reserves_the_last_light_without_shipping_billing_or_taking_payment() {
     )
     .unwrap();
     assert_eq!(summary["by_order"]["SO-1"]["can_ship"], true);
+    assert_eq!(summary["by_order"]["SO-1"]["tax_exempt"], false);
+    assert_eq!(summary["open_order_value"].as_str().unwrap().parse::<Decimal>().unwrap(), Decimal::from(24));
+    assert_eq!(summary["pickup_receipts"], json!({}));
     assert_eq!(summary["needs_attention"], 0);
     assert!(shop.books("books.counter.sale", sale()).is_err());
     assert!(shop.books("books.deposits.record", deposit()).is_err());
@@ -857,6 +860,16 @@ fn a_hold_reserves_the_last_light_without_shipping_billing_or_taking_payment() {
     let paid: BooksInvoice = from_value(shop.pickup(sale()).unwrap().data).unwrap();
     assert_eq!(paid.tax_amount, Decimal::new(198, 2));
     assert_eq!(paid.customer_id, "NELL");
+    let summary = get_sales_orders_readiness_summary(
+        &shop.db,
+        &WorkbenchCaller { actor: &shop.clerk, display_name: "Jo", is_agent: false },
+        Some("BIKES"),
+        Vec::new(),
+    ).unwrap();
+    assert_eq!(summary["open_orders"], 0);
+    assert_eq!(summary["pickup_receipts"]["SO-1"], json!({
+        "invoice_id":"RCPT-4", "date":date(), "tax_amount":"1.98", "grand_total":"25.98"
+    }));
     assert_eq!(shop.stock(), Decimal::ZERO);
     assert_eq!(shop.count("ar.receipt_posted"), 1);
     assert_eq!(shop.count("so.shipped"), 1);

@@ -10,6 +10,7 @@ import { SalesCpqView } from "./SalesCpqView";
 
 afterEach(() => {
   cleanup();
+  sessionStorage.clear();
   vi.restoreAllMocks();
 });
 
@@ -217,6 +218,72 @@ function exportedLines(blob: Blob) {
     reader.readAsText(blob);
   });
 }
+
+it("quotes what the customer owes on both layouts, the printed list and CSV without changing the shipment", async () => {
+  const line = { line_no: 1, item_id: "IND-B", description: "Merino wool", qty_ordered: "1", qty_shipped: "0", unit: "ea", unit_price: "18" };
+  const common = {
+    company: "US01", customer_id: "NELL", plant_id: "US01-01", currency: "USD",
+    status: "confirmed", order_date: "2026-12-15", requested_date: "2026-12-18",
+  };
+  const hold = (id: string, tax_rate?: string, status = "confirmed") => ({
+    ...common, id, status, lines: [{ ...line, configuration_json: { pickup_hold: { tax_rate, staff_note: "Yellow bag" } } }],
+  });
+  const orders = [
+    hold("HELD", "7.5"), hold("UNKNOWN"), hold("EXEMPT", "7.5"), hold("ZERO", "0"),
+    hold("COLLECTED", "7.5", "invoiced"), hold("RELEASED", "7.5", "cancelled"),
+    { ...common, id: "SHIP", lines: [{ ...line, unit_price: "19" }] },
+  ];
+  const download = vi.spyOn(format, "triggerBlobDownload").mockImplementation(() => {});
+  vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+    const path = new URL(String(input), "http://localhost").pathname;
+    if (path.endsWith("/master/sales-orders")) return ok({ items: orders.map(data => ({ id: data.id, data })) });
+    if (path.endsWith("/master/customers")) return ok({ items: [{ id: "NELL", data: { name: "Nell Brooks" } }] });
+    if (path.endsWith("/readiness-summary")) return ok({
+      by_order: Object.fromEntries(orders.filter(o => o.status === "confirmed").map(o =>
+        [o.id, { can_ship: true, error_count: 0, warning_count: 0, tax_exempt: o.id === "EXEMPT" }])),
+      open_orders: 5, ready_to_ship: 5, needs_attention: 0, open_order_value: "91",
+      pickup_receipts: { COLLECTED: { invoice_id: "RCPT-1", date: "2026-12-16", tax_amount: "1.44", grand_total: "19.44" } },
+    });
+    return ok({ items: [], quotes: [], families: [], positions: [], members: [], escalations: [] });
+  });
+  renderLive("wool", "smb_general", <SalesCpqView />);
+  await waitFor(() => expect(screen.getByTestId("so-row-HELD")).toHaveTextContent("Ready for pickup"));
+  for (const key of ["so-row-", "so-mobile-card-"]) {
+    const row = (id: string) => screen.getByTestId(key + id);
+    expect(row("HELD")).toHaveTextContent("Dec 18, 2026");
+    expect(row("HELD")).toHaveTextContent("$19.35");
+    expect(row("HELD")).toHaveTextContent("Due at pickup");
+    expect(row("HELD")).not.toHaveTextContent(/Ship|18\.00|Yellow bag/);
+    expect(row("EXEMPT")).toHaveTextContent("$18.00Due at pickup");
+    expect(row("ZERO")).toHaveTextContent("$18.00Due at pickup");
+    expect(row("UNKNOWN")).toHaveTextContent("$18.00Before tax");
+    expect(row("COLLECTED")).toHaveTextContent("Picked up");
+    expect(row("COLLECTED")).toHaveTextContent("$19.44Receipt total");
+    expect(row("RELEASED")).toHaveTextContent("Released");
+    expect(row("RELEASED")).not.toHaveTextContent(/\$|Due|PDF/);
+    expect(row("SHIP")).toHaveTextContent("$19.00");
+    expect(row("SHIP")).not.toHaveTextContent("pickup");
+  }
+  fireEvent.click(screen.getByTestId("orders-sort-total"));
+  const list = screen.getByTestId("sales-orders-table");
+  expect(Array.from(list.querySelectorAll("tbody tr"), tr => tr.firstElementChild?.textContent).slice(0, 3))
+    .toEqual(["COLLECTED", "HELD", "SHIP"]);
+  act(() => { window.dispatchEvent(new Event("beforeprint")); });
+  const paper = within(document.querySelector<HTMLElement>(".sales-print")!);
+  expect(paper.getByText("HELD").parentElement).toHaveTextContent(/Pickup Dec 18, 2026.*\$19\.35/);
+  expect(paper.getByText("SHIP").parentElement).toHaveTextContent(/Ship Dec 18, 2026.*\$19\.00/);
+  expect(paper.getByText("Due at pickup · USD").parentElement).toHaveTextContent("$55.35");
+  expect(paper.getByText("Before tax · USD").parentElement).toHaveTextContent("$18.00");
+  expect(paper.getByText("Receipt total · USD").parentElement).toHaveTextContent("$19.44");
+  act(() => { window.dispatchEvent(new Event("afterprint")); });
+  fireEvent.click(screen.getByTestId("sales-export-open-orders"));
+  const [header, ...csv] = await exportedLines(download.mock.calls[0][0]);
+  expect(header).toContain("Pickup date,Sales tax,Due at pickup");
+  expect(csv.find(row => row.startsWith("HELD,"))).toMatch(/2026-12-15,,US01-01,.*2026-12-18,1.35,19.35$/);
+  expect(csv.find(row => row.startsWith("UNKNOWN,"))).toMatch(/2026-12-18,,$/);
+  expect(csv.find(row => row.startsWith("SHIP,"))).toContain("2026-12-15,2026-12-18,US01-01");
+  expect(csv.join(" ")).not.toMatch(/RELEASED|COLLECTED|Yellow bag/);
+});
 
 it("keeps both references and the same permitted actions in each order layout", async () => {
   const order = {

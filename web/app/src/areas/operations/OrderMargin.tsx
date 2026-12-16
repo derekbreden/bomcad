@@ -6,6 +6,7 @@ import { apiRequest, formatApiError, type OpenApiSchemas } from "../../api/clien
 import { inBrowserSample } from "../../lib/browserSample";
 import { currencyMinorUnits, formatMoney, formatShortDate, todayIsoDate } from "../../lib/format";
 import { InvoiceBalance, useOpenInvoice } from "./InvoiceBalance";
+import { pickupHold } from "./counterCheckout";
 import { useAppState } from "../../state/AppStateContext";
 import type { SalesOrderRecord } from "../../types/domain";
 import { CreateInvoiceModal, type DeliveryInvoice } from "../books/components/InvoiceModals";
@@ -144,6 +145,7 @@ function MarginPanel({ order, view, history, save, kinds, postDelivery }: {
   const open = expanded ?? shipped;
   const needsCost = view.lines.filter(l => Number(l.uncosted) > 0);
   const work = order.lines.some(line => nonStock(kinds?.get(line.item_id)));
+  const shipmentLabel = pickupHold(order) ? "Picked up" : work ? "Delivery" : labels.shipment;
   const missingLabel = (lineNo: number, qty: string) => {
     const line = order.lines.find(l => l.line_no === lineNo);
     return line && nonStock(kinds?.get(line.item_id))
@@ -270,7 +272,7 @@ function MarginPanel({ order, view, history, save, kinds, postDelivery }: {
           <div className="om-pair om-label"><strong>Records</strong><span>Before tax</span></div>
           {records.map((entry, i) => <div className="om-record" key={entry.entry_id ?? i}>
             <div>
-              <span>{work && entry.kind === "shipment" ? "Delivery" : work && entry.kind === "goods" ? "Direct cost" : labels[entry.kind]} · </span>
+              <span>{entry.kind === "shipment" ? shipmentLabel : work && entry.kind === "goods" ? "Direct cost" : labels[entry.kind]} · </span>
               {bookKinds.includes(entry.kind) ? linkButton(entry) : entry.reference}
               <small>{[formatShortDate(entry.date, true), expenses.includes(entry.kind) ? null : entry.detail].filter(Boolean).join(" · ")}</small>
               {entry.receivable && <InvoiceBalance account={entry.receivable} currency={order.currency} records={records}/>}

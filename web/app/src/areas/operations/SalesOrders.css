@@ -4,6 +4,12 @@
   overflow-wrap: anywhere;
 }
 
+.sales-orders-list small.cell-muted {
+  display: block;
+  font-size: var(--text-xs);
+  font-weight: 400;
+}
+
 .sales-orders-list .sales-order-mobile-card-head {
   flex-wrap: wrap;
 }

@@ -25,6 +25,9 @@ pub enum AckStatus {
     PartiallyShipped,
     Shipped,
     Cancelled,
+    Pickup { tax: Option<Decimal> },
+    Collected { date: NaiveDate, tax: Decimal, total: Decimal },
+    Released,
 }
 
 /// Something on the record that keeps the order from shipping and that the customer can act on
@@ -129,31 +132,40 @@ pub fn render_sales_order_ack_pdf(data: &SalesOrderAckDoc) -> PdfResult<Vec<u8>>
         barcode,
     )?;
 
+    let pickup = matches!(
+        data.status,
+        AckStatus::Pickup { .. } | AckStatus::Collected { .. } | AckStatus::Released
+    );
     let mut terms = vec![("Order Date", data.order_date.to_string())];
     if let Some(po) = customer_po {
         terms.push(("Your PO", po.to_string()));
     }
-    if let Some(day) = data.requested_ship_date {
-        terms.push(("Requested Ship", day.to_string()));
+    if let AckStatus::Collected { date, .. } = data.status {
+        terms.push(("Picked Up", date.to_string()));
+    } else if let Some(day) = data.requested_ship_date {
+        let label = if pickup { "Pickup Date" } else { "Requested Ship" };
+        terms.push((label, day.to_string()));
     }
-    if let Some(t) = data.payment_terms.as_deref().filter(|s| !s.trim().is_empty()) {
+    if !pickup && let Some(t) = data.payment_terms.as_deref().filter(|s| !s.trim().is_empty()) {
         terms.push(("Payment Terms", t.trim().to_string()));
     }
     terms.push(("Currency", data.currency.to_string()));
     doc.draw_kv_strip(&terms);
 
-    doc.draw_three_column_cards(
-        "From",
-        &seller_lines(&data.branding, data.contact.as_deref()),
-        "Bill To",
-        &party_lines(&data.bill_to),
-        "Ship To",
-        &party_lines(&data.ship_to),
-    );
+    let seller = seller_lines(&data.branding, data.contact.as_deref());
+    if pickup {
+        doc.draw_two_column_cards("From", &seller, "Customer", &data.bill_to.display_lines());
+    } else {
+        doc.draw_three_column_cards(
+            "From", &seller, "Bill To", &party_lines(&data.bill_to), "Ship To", &party_lines(&data.ship_to),
+        );
+    }
 
     let lines = hold_lines(data);
     if !lines.is_empty() {
-        let title = if data.holds == [ShipmentHold::AwaitingStock] {
+        let title = if pickup {
+            "Before pickup"
+        } else if data.holds == [ShipmentHold::AwaitingStock] {
             "Awaiting stock"
         } else {
             "Shipment on hold"
@@ -162,7 +174,7 @@ pub fn render_sales_order_ack_pdf(data: &SalesOrderAckDoc) -> PdfResult<Vec<u8>>
     }
 
     doc.draw_section_heading("Order Lines");
-    let any_shipped = data.lines.iter().any(|l| !l.qty_shipped.is_zero());
+    let any_shipped = !pickup && data.lines.iter().any(|l| !l.qty_shipped.is_zero());
     let mut columns = vec![
         TableColumn::new("Line", 28.0, Align::Center),
         TableColumn::new("Part", 84.0, Align::Left),
@@ -222,13 +234,25 @@ pub fn render_sales_order_ack_pdf(data: &SalesOrderAckDoc) -> PdfResult<Vec<u8>>
         rows.push(TableRow::new(cells));
     }
     doc.draw_table(&columns, &rows);
-    doc.draw_totals_box(&[(
-        "Order Total",
-        format_money(Money::new(total, data.currency)),
-        true,
-    )]);
+    let money = |amount| format_money(Money::new(amount, data.currency));
+    match data.status {
+        AckStatus::Pickup { tax: Some(tax) } | AckStatus::Collected { tax, .. } => {
+            let final_row = match data.status {
+                AckStatus::Collected { total, .. } => ("Receipt total", money(total), true),
+                _ => ("Due at pickup", money(total + tax), true),
+            };
+            doc.draw_totals_box(&[
+                ("Subtotal", money(total), false),
+                ("Sales tax", money(tax), false),
+                final_row,
+            ]);
+        }
+        AckStatus::Pickup { tax: None } => doc.draw_totals_box(&[("Before tax", money(total), true)]),
+        AckStatus::Released => (),
+        _ => doc.draw_totals_box(&[("Order Total", money(total), true)]),
+    }
 
-    if data.status != AckStatus::Cancelled {
+    if !pickup && data.status != AckStatus::Cancelled {
         doc.draw_paragraph(&format!(
             "Please check quantities, prices and addresses against your purchase order and tell {} of any difference.",
             data.branding.legal_name.trim()
@@ -246,6 +270,9 @@ fn status_badges(data: &SalesOrderAckDoc) -> Vec<(&'static str, BadgeStyle)> {
         AckStatus::PartiallyShipped => ("PARTIALLY SHIPPED", BadgeStyle::Pass),
         AckStatus::Shipped => ("SHIPPED", BadgeStyle::Pass),
         AckStatus::Cancelled => ("CANCELLED", BadgeStyle::Fail),
+        AckStatus::Pickup { .. } => ("HELD FOR PICKUP", BadgeStyle::Neutral),
+        AckStatus::Collected { .. } => ("PICKED UP", BadgeStyle::Pass),
+        AckStatus::Released => ("HOLD RELEASED", BadgeStyle::Neutral),
     };
     if hold_lines(data).is_empty() {
         return vec![status];
@@ -262,8 +289,12 @@ fn status_badges(data: &SalesOrderAckDoc) -> Vec<(&'static str, BadgeStyle)> {
 /// One sentence per hold the customer should know about. A cancelled or fully shipped order has
 /// nothing left to hold.
 fn hold_lines(data: &SalesOrderAckDoc) -> Vec<String> {
-    if matches!(data.status, AckStatus::Cancelled | AckStatus::Shipped) {
-        return Vec::new();
+    match data.status {
+        AckStatus::Cancelled | AckStatus::Shipped | AckStatus::Collected { .. } | AckStatus::Released => return Vec::new(),
+        AckStatus::Pickup { .. } if !data.holds.is_empty() => {
+            return vec!["Please contact us to confirm that your order is ready for pickup.".into()];
+        }
+        _ => {}
     }
     let has = |h: ShipmentHold| data.holds.contains(&h);
     let mut lines = Vec::new();
@@ -406,6 +437,34 @@ mod tests {
 
     fn text_of(doc: &SalesOrderAckDoc) -> String {
         page_text(&render_sales_order_ack_pdf(doc).expect("render acknowledgement"))
+    }
+
+    #[test]
+    fn pickup_amounts_distinguish_tax_at_the_counter_from_the_tax_on_the_paid_receipt() {
+        let mut order = confirmed_order();
+        order.lines[0].qty = Decimal::ONE;
+        order.lines[0].unit_price = Decimal::from(18);
+        order.status = AckStatus::Pickup { tax: Some(Decimal::new(135, 2)) };
+        let held = text_of(&order);
+        for expected in ["HELD FOR PICKUP", "1.35 USD", "Due at pickup", "19.35 USD"] {
+            assert!(held.contains(expected), "{held}");
+        }
+        assert!(!held.to_ascii_lowercase().contains("ship"), "{held}");
+        order.status = AckStatus::Pickup { tax: None };
+        let unknown = text_of(&order);
+        assert!(unknown.contains("Before tax") && !unknown.contains("Due at pickup"), "{unknown}");
+        order.status = AckStatus::Collected {
+            date: NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
+            tax: Decimal::new(144, 2),
+            total: Decimal::new(1944, 2),
+        };
+        let paid = text_of(&order);
+        assert!(paid.contains("2026-12-15") && !paid.contains("PICKUP DATE"), "{paid}");
+        assert!(paid.contains("Receipt total") && paid.contains("19.44 USD"), "{paid}");
+        assert!(!paid.contains("Due at pickup"), "{paid}");
+        order.status = AckStatus::Released;
+        let released = text_of(&order);
+        assert!(released.contains("HOLD RELEASED") && !released.contains("Due at pickup"), "{released}");
     }
 
     #[test]

@@ -1,6 +1,8 @@
 import { SalesOrderPrint } from "./SalesOrderPrint";
 import { CounterSaleDrawer } from "./CounterSale";
 import { PickupDetails } from "./PickupDetails";
+import { computeOrderTotal, orderAmount, pickupSummary, type PickupReceipts, type PickupSummary } from "./orderAmounts";
+import { shopReceipts } from "./sampleCounter";
 import { orderCheckout, pickupHold, refreshShipment, type PickupCheckout } from "./counterCheckout";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -516,13 +518,6 @@ function formatNoteTimestamp(iso: string): string {
   });
 }
 
-function computeOrderTotal(order: ExtendedSalesOrderRecord): number {
-  return (order.lines ?? []).reduce(
-    (sum, l) => sum + parseDecimal(l.qty_ordered) * parseDecimal(l.unit_price),
-    0,
-  );
-}
-
 function computeOpenOrderValue(order: ExtendedSalesOrderRecord): number {
   return (order.lines ?? []).reduce((sum, l) => {
     const openQty = Math.max(0, parseDecimal(l.qty_ordered) - parseDecimal(l.qty_shipped ?? "0"));
@@ -544,6 +539,14 @@ function requestedShipDates(order: ExtendedSalesOrderRecord) {
 
 function requestedShipLabel(order: ExtendedSalesOrderRecord) {
   return requestedShipDates(order).join(" · ");
+}
+
+function orderPrice(order: ExtendedSalesOrderRecord, hold?: PickupSummary) {
+  const amount = orderAmount(order, hold);
+  if (amount === undefined) return "—";
+  return <>{formatMoney(amount, order.currency)}
+    {hold?.label && <small className="cell-muted">{hold.label}</small>}
+  </>;
 }
 
 function isOrderPartiallyShipped(order?: ExtendedSalesOrderRecord | null): boolean {
@@ -2566,6 +2569,22 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
 
   // Order KPIs backed directly by readiness-summary when live
   const readinessByOrder = readinessSummaryQuery.data?.by_order ?? {};
+  const pickups = useMemo(() => {
+    const result = new Map<string, PickupSummary>();
+    const summary = readinessSummaryQuery.data;
+    const receipts: PickupReceipts = inBrowserSample
+      ? Object.fromEntries(shopReceipts(queryClient, activeTenant).flatMap(receipt => {
+          const sale = receipt.counter_sale;
+          return sale.company === activeCompany && sale.pickup ? [[sale.pickup.order_id, receipt]] : [];
+        }))
+      : summary?.pickup_receipts ?? {};
+    for (const { data } of salesOrderEntries) {
+      const exempt = summary?.by_order?.[data.id]?.tax_exempt ?? customerMap.get(data.customer_id)?.tax_exempt;
+      const hold = pickupSummary(data, exempt, receipts[data.id]);
+      if (hold) result.set(data.id, hold);
+    }
+    return result;
+  }, [salesOrderEntries, readinessSummaryQuery.data, customerMap, queryClient, activeTenant, activeCompany]);
   const allHubEscalations = useMemo<OrderHubEscalation[]>(() => {
     const raw = openEscalationsBadgeQuery.data;
     const list = raw && Array.isArray((raw as Record<string, unknown>).escalations)
@@ -2712,8 +2731,9 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         dateInvalid);
     const ready = !closed && !blocked && !awaiting && (rowReadiness?.can_ship ?? !isLiveServerConnected);
     const sortBucket = blocked ? 0 : needsReview ? 1 : awaiting ? 2 : ready ? 3 : !closed ? 4 : 5;
+    const hold = pickups.get(ord.id);
     const label = blocked && rowReadiness?.top_blocker_code === "SERVICE_VISIT" ? "Visit scheduled" : blocked ? "Blocked" : awaiting ? "Awaiting stock" : needsReview ? "Needs review"
-      : ready ? (pickupHold(ord) ? "Ready for pickup" : hasService(ord) ? "Service order" : "Ready to ship") : humanOrderStatus(ord.status).label;
+      : ready ? (hold ? "Ready for pickup" : hasService(ord) ? "Service order" : "Ready to ship") : hold?.state ?? humanOrderStatus(ord.status).label;
     return {
       closed,
       rowReadiness,
@@ -2858,7 +2878,10 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         return mult * da.localeCompare(db) || a.data.id.localeCompare(b.data.id);
       }
       if (ordersSort.col === "total") {
-        const diff = computeOrderTotal(a.data) - computeOrderTotal(b.data);
+        const left = orderAmount(a.data, pickups.get(a.data.id));
+        const right = orderAmount(b.data, pickups.get(b.data.id));
+        if (left === undefined || right === undefined) return Number(left === undefined) - Number(right === undefined);
+        const diff = left - right;
         if (diff !== 0) return mult * diff;
         return a.data.id.localeCompare(b.data.id);
       }
@@ -2885,6 +2908,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     ordersPlantFilter,
     ordersDeptFilter,
     ordersSort,
+    pickups,
     customerMap,
     readinessByOrder,
     openHubEscCountByOrder,
@@ -2892,9 +2916,19 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   ]);
 
   const openOrders = filteredOrderEntries.filter(({ data }) => !isOrderClosedStatus(data.status));
+  const held = [...pickups.values()].filter(hold => hold.state === "Held");
+  const onlyPickups = pickups.size > 0 && pickups.size === salesOrderEntries.length && held.length === orderKpis.openCount;
+  const allDue = held.length > 0 && held.length === orderKpis.openCount &&
+    held.every(hold => hold.label === "Due at pickup" && hold.amount) &&
+    salesOrderEntries.every(({ data }) => data.currency === orderKpis.primaryCurrency);
+  const pickupList = pickups.size > 0 && filteredOrderEntries.every(entry => pickups.has(entry.id));
+  const mixedList = !pickupList && filteredOrderEntries.some(entry => pickups.has(entry.id));
+  const oneLocation = pickupList && new Set(filteredOrderEntries.map(entry => entry.data.plant_id)).size === 1;
   const exportOpenOrders = () => {
+    const includePickup = openOrders.some(entry => pickups.has(entry.id));
     const rows = openOrders.flatMap((entry) => {
       const order = entry.data;
+      const hold = pickups.get(entry.id);
       const { label, rowReadiness } = classifyOrderRow(entry);
       const holds = rowReadiness?.shipment_holds ?? [];
       const reason = (lineNo: number | null) => holds
@@ -2907,11 +2941,12 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         if (openQty <= 0) return [];
         const cells = [
           order.id, resolveCustomerName(order.customer_id, order), order.customer_po, order.order_date,
-          line.requested_date || order.requested_date, resolveLineFulfillmentPlant(line, order.plant_id),
+          hold ? "" : line.requested_date || order.requested_date, resolveLineFulfillmentPlant(line, order.plant_id),
           label, line.line_no, line.configured_sku || line.item_id,
           line.description, line.qty_ordered, line.qty_shipped ?? "0", openQty, line.unit,
-          line.unit_price, (openQty * parseDecimal(line.unit_price)).toFixed(2), order.currency,
+          line.unit_price, hold?.subtotal ?? (openQty * parseDecimal(line.unit_price)).toFixed(2), order.currency,
           orderHold, reason(line.line_no),
+          ...(includePickup ? [hold && order.requested_date, hold?.tax, hold?.label === "Due at pickup" ? hold.amount : ""] : []),
         ];
         return [cells.map((v) => typeof v === "string" && /^\s*[=+@-]/.test(v) ? `'${v}` : v)];
       });
@@ -2919,7 +2954,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     exportRowsToCsv(`open-sales-orders-${activeCompany}-${todayIsoDate()}.csv`, [
       "Order", "Customer", "Customer PO", "Order date", "Requested ship date", "Plant", "Order status",
       "Line", "Part", "Description", "Ordered", "Shipped", "Open", "Unit", "Unit price",
-      "Open amount", "Currency", "Order hold", "Line hold",
+      includePickup ? "Open amount before tax" : "Open amount", "Currency", "Order hold", "Line hold",
+      ...(includePickup ? ["Pickup date", "Sales tax", "Due at pickup"] : []),
     ], rows);
   };
 
@@ -5379,7 +5415,6 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     rowBlockerTip: string,
   ) => {
     const ord = entry.data;
-    if (pickupHold(ord)) return [{ label: "View pickup", onClick: () => openOrderDrawer(ord) }];
     return [
       {
         label:
@@ -5524,10 +5559,14 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
       {subtab === "orders" && salesOrderEntries.length > 0 && (
         <div className="sq-order-tools">
               <div className="inline-metric">
-                <span>Open backlog ({orderKpis.openCount})</span>
-                <strong className="num">
-                  {formatMoney(orderKpis.openValue, orderKpis.primaryCurrency)}
-                </strong>
+                {allDue ? <>
+                  <span>Due at pickup ({held.length})</span>
+                  <strong className="num">{formatMoney(held.reduce((sum, hold) => sum + Number(hold.amount), 0), orderKpis.primaryCurrency)}</strong>
+                </> : onlyPickups ? <span>Awaiting pickup ({orderKpis.openCount})</span> : <>
+                  <span>{pickups.size ? "Open orders" : "Open backlog"} ({orderKpis.openCount})</span>
+                  <strong className="num">{formatMoney(orderKpis.openValue, orderKpis.primaryCurrency)}</strong>
+                  {held.length > 0 && <span>before tax</span>}
+                </>}
                 {orderKpis.awaitingCount > 0 && (
                   <span style={{ color: "var(--warn-ink)" }}>· {orderKpis.awaitingCount} awaiting stock</span>
                 )}
@@ -5547,12 +5586,15 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                 orders={() => filteredOrderEntries.map((entry) => {
                   const ord = entry.data;
                   const state = classifyOrderRow(entry);
+                  const hold = pickups.get(ord.id);
                   return {
                     order: ord.id,
                     customer: resolveCustomerName(ord.customer_id, ord),
                     date: requestedShipLabel(ord),
                     status: state.awaiting ? `${state.label} due ${formatShortDate(state.awaiting)}` : state.label,
-                    amount: computeOrderTotal(ord),
+                    amount: orderAmount(ord, hold),
+                    pickup: !!hold,
+                    amountLabel: hold?.label,
                     currency: ord.currency || "USD",
                   };
                 })}
@@ -5592,8 +5634,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                   ["blocked", "Blocked", orderFilterCounts.blocked],
                   ["awaiting", "Awaiting stock", orderFilterCounts.awaiting],
                   ["needs_review", "Needs review", orderFilterCounts.needsReview],
-                  ["ready", salesOrderEntries.some(entry => pickupHold(entry.data)) ? "Ready" : salesOrderEntries.some(entry => hasService(entry.data)) ? "Ready for delivery" : "Ready to ship", orderFilterCounts.ready],
-                  ["closed", "Shipped", orderFilterCounts.closed],
+                  ["ready", pickups.size ? "Ready" : salesOrderEntries.some(entry => hasService(entry.data)) ? "Ready for delivery" : "Ready to ship", orderFilterCounts.ready],
+                  ["closed", pickups.size ? "Closed" : "Shipped", orderFilterCounts.closed],
                 ] as const
               )
                 .filter(([key, , count]) => key === "all" || count > 0 || ordersFilter === key)
@@ -5752,7 +5794,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                   <colgroup>
                     <col style={{ width: 126 }} />
                     <col />
-                    <col style={{ width: 72 }} />
+                    {!oneLocation && <col style={{ width: 72 }} />}
                     <col style={{ width: 106 }} />
                     <col style={{ width: "min(20%, 216px)" }} />
                     <col style={{ width: 116 }} />
@@ -5765,11 +5807,12 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                           ["order", "Order", ""],
                           ["customer", "Customer", ""],
                           ["plant", "Plant", ""],
-                          ["ship_date", "Req. Ship", ""],
+                          ["ship_date", pickupList ? "Pickup date" : mixedList ? "Requested" : "Req. Ship", ""],
                           ["status", "Status", ""],
-                          ["total", "Total", "r"],
+                          ["total", pickupList || mixedList ? "Amount" : "Total", "r"],
                         ] as const
                       ).map(([colKey, label, clsName]) => {
+                        if (colKey === "plant" && oneLocation) return null;
                         const activeSort = ordersSort.col === colKey;
                         return (
                           <th key={colKey} className={clsName || undefined}>
@@ -5809,8 +5852,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                       const ord = entry.data;
                       const selected = orderDrawerOpen && ord.id === selectedSoId;
                       const custName = resolveCustomerName(ord.customer_id, ord);
-                      const total = computeOrderTotal(ord);
-                      const statusMeta = humanOrderStatus(ord.status);
+                      const hold = pickups.get(ord.id);
                       const cls = classifyOrderRow(entry);
                       const openEscCount = openHubEscCountByOrder.get(ord.id) ?? 0;
                       const escPill =
@@ -5872,7 +5914,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                               </div>
                             )}
                           </td>
-                          <td className="mono cell-muted" style={{ fontSize: "12px" }}>{ord.plant_id}</td>
+                          {!oneLocation && <td className="mono cell-muted" style={{ fontSize: "12px" }}>{ord.plant_id}</td>}
                           <td
                             className="date-cell cell-secondary nowrap"
                             title={
@@ -5883,6 +5925,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                             style={cls.dateInvalid ? { color: "var(--warn-ink)", fontWeight: 550 } : undefined}
                           >
                             {requestedShipDates(ord).map((date) => <div key={date}>{date}</div>)}
+                            {mixedList ? <small className="cell-muted">{hold ? "Pickup" : "Ship"}</small>
+                              : hold && cls.closed && <small className="cell-muted">Scheduled</small>}
                           </td>
                           <td
                             style={{
@@ -6027,7 +6071,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                                 >
                                   <span className="dot hollow" />
                                   <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                                    Cancelled
+                                    {cls.label}
                                   </span>
                                 </span>
                                 {escPill}
@@ -6048,7 +6092,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                                 >
                                   <Check size={12} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
                                   <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                                    {statusMeta.label}
+                                    {cls.label}
                                   </span>
                                 </span>
                                 {escPill}
@@ -6069,7 +6113,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                                 >
                                   <span className="dot" />
                                   <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                                    {statusMeta.label}
+                                    {cls.label}
                                   </span>
                                 </span>
                                 {escPill}
@@ -6077,11 +6121,11 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                             )}
                           </td>
                           <td className="r num money">
-                            {formatMoney(total, ord.currency)}
+                            {orderPrice(ord, hold)}
                           </td>
                           <td className="r" onClick={(e) => e.stopPropagation()}>
-                            {inBrowserSample ? (
-                              <button className="btn-link" onClick={() => openOrderDrawer(ord)}>View order</button>
+                            {hold || inBrowserSample ? (
+                              <button className="btn-link" onClick={() => openOrderDrawer(ord)}>{hold ? "View pickup" : "View order"}</button>
                             ) : (
                             <RowActionMenu
                               primary={
@@ -6090,7 +6134,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                                       label: isReadOnlySalesUser ? "Inspect" : "Resolve",
                                       onClick: () => openOrderDrawer(ord),
                                     }
-                                  : cls.ready && !cls.closed && !pickupHold(ord) && caps.can_post_stock
+                                  : cls.ready && !cls.closed && caps.can_post_stock
                                     ? {
                                         label: "Ship",
                                         onClick: () => openShipDrawerFor(ord),
@@ -6127,8 +6171,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                   const ord = entry.data;
                   const selected = orderDrawerOpen && ord.id === selectedSoId;
                   const custName = resolveCustomerName(ord.customer_id, ord);
-                  const total = computeOrderTotal(ord);
-                  const statusMeta = humanOrderStatus(ord.status);
+                  const hold = pickups.get(ord.id);
                   const cls = classifyOrderRow(entry);
                   const openEscCount = openHubEscCountByOrder.get(ord.id) ?? 0;
                   const lineCount = ord.lines?.length ?? 0;
@@ -6144,8 +6187,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                     ? `Production due ${formatShortDate(cls.awaiting)}`
                     : cls.blocked ? shortTopBlocker
                       : cls.needsReview ? topBlocker || (cls.dateInvalid ? "Requested ship precedes order date" : "") : "";
-                  const canResolve = cls.blocked && !isReadOnlySalesUser;
-                  const canShip = !inBrowserSample && !pickupHold(ord) && !cls.blocked && cls.ready && !cls.closed && caps.can_post_stock;
+                  const canResolve = !hold && cls.blocked && !isReadOnlySalesUser;
+                  const canShip = !inBrowserSample && !hold && !cls.blocked && cls.ready && !cls.closed && caps.can_post_stock;
 
                   return (
                     <div
@@ -6194,7 +6237,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                           ) : cls.statusLower === "cancelled" ? (
                             <span className="status-signal neutral">
                               <span className="dot hollow" />
-                              <span>Cancelled</span>
+                              <span>{cls.label}</span>
                             </span>
                           ) : (
                             <span className="status-signal neutral">
@@ -6203,7 +6246,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                               ) : (
                                 <span className="dot" />
                               )}
-                              <span>{statusMeta.label}</span>
+                              <span>{cls.label}</span>
                             </span>
                           )}
                           {openEscCount > 0 && (
@@ -6248,7 +6291,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                                 : undefined
                             }
                           >
-                            Ship {requestedShipLabel(ord)}
+                            {hold ? cls.closed ? "Scheduled pickup" : "Pickup" : "Ship"} {requestedShipLabel(ord)}
                           </span>
                           <span aria-hidden="true">·</span>
                           <span>
@@ -6275,7 +6318,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                             fontVariantNumeric: "tabular-nums",
                           }}
                         >
-                          {formatMoney(total, ord.currency)}
+                          {orderPrice(ord, hold)}
                         </span>
                         <div className="sales-order-controls">
                           <button
@@ -6288,9 +6331,9 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                               else openOrderDrawer(ord);
                             }}
                           >
-                            {inBrowserSample ? "View order" : canResolve ? "Resolve" : canShip ? "Ship" : "View"}
+                            {hold ? "View pickup" : inBrowserSample ? "View order" : canResolve ? "Resolve" : canShip ? "Ship" : "View"}
                           </button>
-                          {!inBrowserSample && (
+                          {!hold && !inBrowserSample && (
                             <RowActionMenu
                               menuLabel={`Actions for ${ord.id}`}
                               overflow={orderOptions(entry, cls, blockerNote, topBlocker || cls.label)}
@@ -6315,8 +6358,13 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             const money = (amount: string) => formatMoney(amount, activeSelectedOrder.currency);
             const statusMeta = humanOrderStatus(activeSelectedOrder.status);
             const shipClosed = isOrderClosedStatus(activeSelectedOrder.status);
-            if (pickupHold(activeSelectedOrder) && (!shipClosed || pickup?.pending)) {
+            const hold = pickups.get(activeSelectedOrder.id);
+            const margin = <OrderMargin kinds={kinds} key={activeSelectedOrder.id} order={activeSelectedOrder} history={{
+              orders: salesOrderEntries.map(e => e.data), quotes: unifiedQuotes, onOrder: openOrder, onQuote: openQuote,
+            }}/>;
+            if (hold) {
               return <PickupDetails tenant={activeTenant} order={activeSelectedOrder} name={custName} customer={custObj}
+                receipt={hold.receipt} exempt={account?.tax_exempt ?? readinessByOrder[activeSelectedOrder.id]?.tax_exempt}
                 offer={pickup?.offer} pending={!!pickup?.pending} busy={diagnosticsQuery.isFetching}
                 blockers={(activeDiagnostics?.blockers ?? []).filter(b => b.severity === "error").map(b => b.title)}
                 onClose={() => setOrderDrawerOpen(false)} onCollect={setPickupTarget}
@@ -6324,7 +6372,9 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                 onRelease={inBrowserSample || caps.can_write_sales ? () => {
                   setCancelTarget(activeSelectedOrder);
                   setCancelReason("");
-                } : undefined} />;
+                } : undefined}>
+                {hold.state === "Picked up" && !pickup?.pending && margin}
+              </PickupDetails>;
             }
             const cancelled = activeSelectedOrder.status === "cancelled";
             const service = hasService(activeSelectedOrder);
@@ -6946,9 +6996,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                     {inBrowserSample ? <SampleBuild order={activeSelectedOrder}/> :
                       !shipClosed && !!activeSelectedOrder.lines[0]?.configuration_json?.study &&
                         <ProductionBuild key={"build-" + activeSelectedOrder.id} order={activeSelectedOrder}/>}
-                    <OrderMargin kinds={kinds} key={activeSelectedOrder.id} order={activeSelectedOrder} history={{
-                      orders: salesOrderEntries.map(e => e.data), quotes: unifiedQuotes, onOrder: openOrder, onQuote: openQuote,
-                    }}/>
+                    {margin}
                     {stagedApprovalBanner &&
                       stagedApprovalBanner.orderId === activeSelectedOrder.id && (() => {
                         const stagedIds =

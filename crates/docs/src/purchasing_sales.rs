@@ -695,6 +695,49 @@ fn account_owner_name(
     })
 }
 
+fn pickup_ack_status(
+    db: &TenantDb,
+    order: &SalesOrderRecord,
+    exempt: bool,
+) -> DocsResult<AckStatus> {
+    use MasterSalesOrderStatus as Status;
+    if order.status == Status::Cancelled {
+        return Ok(AckStatus::Released);
+    }
+    if matches!(order.status, Status::Invoiced | Status::Closed | Status::Shipped) {
+        let invoices = db.query_documents(&order.company, Some("invoice"), None)?;
+        let mut receipts = bomcad_sales::orders_service::pickup::pickup_receipts([order], &invoices);
+        let receipt = receipts.remove(order.id.as_str()).ok_or_else(|| {
+            DocsError::Validation("Check the pickup receipt in Books before printing.".into())
+        })?;
+        return Ok(AckStatus::Collected {
+            date: receipt.date,
+            tax: receipt.tax_amount,
+            total: receipt.grand_total,
+        });
+    }
+    let [line] = order.lines.as_slice() else {
+        return Err(DocsError::Validation("Check the item held for pickup.".into()));
+    };
+    let rate = line
+        .configuration_json
+        .as_ref()
+        .and_then(|fields| fields["pickup_hold"]["tax_rate"].as_str());
+    let tax = if exempt {
+        Some(Decimal::ZERO)
+    } else if let Some(rate) = rate {
+        let rate = Decimal::from_str_exact(rate)
+            .map_err(|_| DocsError::Validation("Check the pickup tax rate.".into()))?;
+        let (tax, _) = bomcad_books::CounterSaleRequest::amounts(
+            line.qty_ordered, line.unit_price, rate, order.currency,
+        )?;
+        Some(tax)
+    } else {
+        None
+    };
+    Ok(AckStatus::Pickup { tax })
+}
+
 fn build_sales_order_ack_doc(
     db: &TenantDb,
     caller: DocsCaller<'_>,
@@ -800,6 +843,7 @@ fn build_sales_order_ack_doc(
     }
 
     let status = match so.status {
+        _ if so.is_pickup_hold() => pickup_ack_status(db, &so, diagnostics.customer.tax_exempt)?,
         MasterSalesOrderStatus::Draft => AckStatus::Draft,
         MasterSalesOrderStatus::Confirmed | MasterSalesOrderStatus::InProduction => {
             AckStatus::Confirmed
@@ -1084,10 +1128,12 @@ mod tests {
 
     #[test]
     fn the_pickup_staff_note_never_changes_the_customer_acknowledgement() {
+        let mut lines = ack_line();
+        lines[0]["configuration_json"] = json!({"pickup_hold":{"tax_rate":"7.5"}});
         let (db, actor) = seed_ack_fixture(json!({
             "id":"SO-COLLECT", "company":"US01", "plant_id":"P100", "customer_id":"CUST-ACK",
             "order_date":"2026-06-10", "requested_date":"2026-06-25", "currency":"USD",
-            "status":"confirmed", "lines":ack_line()
+            "status":"confirmed", "lines":lines
         }));
         let (lookup, query) = ack_caller_parts();
         let caller = DocsCaller {
@@ -1095,6 +1141,7 @@ mod tests {
         };
         let document = || build_sales_order_ack_doc(&db, caller, "SO-COLLECT", &query).unwrap();
         let plain = document();
+        assert_eq!(plain.status, AckStatus::Pickup { tax: Some(Decimal::new(375, 1)) });
         db.with_writer_tx(|tx| {
             let mut order = MasterStore::get::<SalesOrderRecord>(tx, "SO-COLLECT")?.unwrap();
             order.data.lines[0].configuration_json = Some(json!({

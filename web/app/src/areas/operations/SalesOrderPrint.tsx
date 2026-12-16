@@ -9,7 +9,9 @@ export interface PrintedOrder {
   customer: string;
   date: string;
   status: string;
-  amount: number;
+  amount?: number;
+  pickup?: boolean;
+  amountLabel?: string;
   currency: string;
 }
 
@@ -33,9 +35,13 @@ export function SalesOrderPrint({company, orders}: Props) {
     };
   }, []);
   const rows = printing ? orders() : [];
-  const totals = new Map<string, number>();
+  const pickups = rows.some(row => row.pickup);
+  const mixed = pickups && rows.some(row => !row.pickup);
+  const totals = new Map<string, { currency: string; amount: number }>();
   for (const row of rows) {
-    totals.set(row.currency, (totals.get(row.currency) ?? 0) + row.amount);
+    if (row.amount === undefined) continue;
+    const key = (row.amountLabel ?? (mixed ? "Order total" : "Total")) + " · " + row.currency;
+    totals.set(key, { currency: row.currency, amount: (totals.get(key)?.amount ?? 0) + row.amount });
   }
 
   return (
@@ -49,17 +55,20 @@ export function SalesOrderPrint({company, orders}: Props) {
           <h1>Sales orders</h1>
           <table>
             <thead>
-              <tr><th>Order</th><th>Customer</th><th>Ship date</th><th>Status</th><th>Order total</th></tr>
+              <tr><th>Order</th><th>Customer</th><th>{mixed ? "Requested" : pickups ? "Scheduled pickup" : "Ship date"}</th>
+                <th>Status</th><th>{pickups ? "Amount" : "Order total"}</th></tr>
             </thead>
             <tbody>
               {rows.map((row) => (
                 <tr key={row.order}>
-                  <td>{row.order}</td><td>{row.customer}</td><td>{row.date}</td><td>{row.status}</td>
-                  <td>{formatMoney(row.amount, row.currency)}</td>
+                  <td>{row.order}</td><td>{row.customer}</td>
+                  <td>{mixed && (row.pickup ? "Pickup " : "Ship ")}{row.date}</td><td>{row.status}</td>
+                  <td>{row.amount === undefined ? "—" : formatMoney(row.amount, row.currency)}
+                    {row.amountLabel && <div>{row.amountLabel}</div>}</td>
                 </tr>
               ))}
-              {[...totals].map(([currency, total]) => (
-                <tr key={currency}><th colSpan={4}>Total · {currency}</th><th>{formatMoney(total, currency)}</th></tr>
+              {[...totals].map(([label, { currency, amount }]) => (
+                <tr key={label}><th colSpan={4}>{label}</th><th>{formatMoney(amount, currency)}</th></tr>
               ))}
             </tbody>
           </table>

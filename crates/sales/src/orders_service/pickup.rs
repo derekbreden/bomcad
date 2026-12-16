@@ -2,7 +2,7 @@
 mod hold;
 pub use hold::{STAFF_NOTE_LIMIT, hold_order};
 
-use std::{path::Path, sync::Arc};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use bomcad_books::{
     CounterCheckout, CounterPickup, CounterSaleRequest, check_counter_permissions,
@@ -18,7 +18,7 @@ use bomcad_ledger::{
 };
 use bomcad_master::{CustomerRecord, ItemRecord, MasterStore, SalesOrderRecord, SalesOrderStatus};
 use bomcad_ops::service::transfers::plant_stock_report;
-use bomcad_platform_db::TenantDb;
+use bomcad_platform_db::{DocumentRow, TenantDb};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,56 @@ pub struct PickupRequest {
     pub customer_id: String,
     #[serde(flatten)]
     pub sale: CounterSaleRequest,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PickupReceipt {
+    pub invoice_id: String,
+    pub date: NaiveDate,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub tax_amount: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub grand_total: Decimal,
+}
+
+/// The cashier can confirm a different tax rate at collection. The posted receipt
+/// includes the entire sale, including any portion paid with store credit.
+pub fn pickup_receipts<'a>(
+    orders: impl IntoIterator<Item = &'a SalesOrderRecord>,
+    documents: &[DocumentRow],
+) -> BTreeMap<&'a str, PickupReceipt> {
+    let collected: BTreeMap<_, _> = orders
+        .into_iter()
+        .filter(|order| {
+            matches!(order.status, SalesOrderStatus::Invoiced | SalesOrderStatus::Shipped | SalesOrderStatus::Closed)
+                && order.is_pickup_hold()
+        })
+        .map(|order| (order.id.as_str(), order))
+        .collect();
+    let mut receipts = BTreeMap::new();
+    if collected.is_empty() {
+        return receipts;
+    }
+    for row in documents {
+        if !row.payload_json.contains("\"pickup\"") {
+            continue;
+        }
+        let Ok(invoice) = serde_json::from_str::<serde_json::Value>(&row.payload_json) else {
+            continue;
+        };
+        let sale = &invoice["counter_sale"];
+        if let Some(id) = sale["pickup"]["order_id"].as_str()
+            && let Some(order) = collected.get(id)
+            && row.company == order.company
+            && invoice["customer_id"] == order.customer_id.as_str()
+            && sale["plant"] == order.plant_id.as_str()
+            && sale["currency"] == order.currency.to_string()
+            && let Ok(receipt) = serde_json::from_value(invoice)
+        {
+            receipts.insert(order.id.as_str(), receipt);
+        }
+    }
+    receipts
 }
 
 #[derive(Debug, Clone, Serialize)]

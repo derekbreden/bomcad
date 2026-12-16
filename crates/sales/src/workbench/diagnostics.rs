@@ -1761,13 +1761,10 @@ pub fn get_sales_orders_readiness_summary(
     let mut open_order_value = Decimal::ZERO;
     let mut by_order: BTreeMap<String, Value> = BTreeMap::new();
 
-    for order in &snap.all_orders {
-        if !is_open_sales_order_status(order.status) {
-            continue;
-        }
-        if !caller.actor.can_access_scope(&company, Some(&order.plant_id)) {
-            continue;
-        }
+    let visible = snap.all_orders.iter()
+        .filter(|order| caller.actor.can_access_scope(&company, Some(&order.plant_id)));
+    let receipts = crate::orders_service::pickup::pickup_receipts(visible.clone(), &snap.invoice_docs);
+    for order in visible.filter(|order| is_open_sales_order_status(order.status)) {
         open_orders += 1;
         open_order_value += sales_order_open_value(order);
 
@@ -1799,6 +1796,7 @@ pub fn get_sales_orders_readiness_summary(
             order.id.clone(),
             json!({
                 "can_ship": diag.can_ship,
+                "tax_exempt": diag.customer.tax_exempt,
                 "price_pending": diag.price_pending,
                 "awaiting_production_until": diag.awaiting_production_until,
                 "can_release": diag.can_release,
@@ -1824,6 +1822,7 @@ pub fn get_sales_orders_readiness_summary(
         "ready_to_ship": ready_to_ship,
         "needs_attention": needs_attention,
         "open_order_value": open_order_value.round_dp(2).to_string(),
+        "pickup_receipts": receipts,
         "by_order": by_order,
     }))
 }
