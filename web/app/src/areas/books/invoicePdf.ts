@@ -1,6 +1,14 @@
 import { bomcadApi } from "../../api/client";
 import { triggerBlobDownload } from "../../lib/format";
 
+export interface CounterCredit {
+  credit_id: string;
+  customer_id: string;
+  customer_name: string;
+  amount: string;
+  available: string;
+}
+
 export interface CounterSale {
   returns?: { credit_id: string; date: string; quantity: string }[];
   company: string;
@@ -14,7 +22,8 @@ export interface CounterSale {
   unit: string;
   unit_cost: string;
   total_cost: string;
-  payment: "cash" | "card";
+  payment: "cash" | "card" | "credit";
+  credit?: CounterCredit;
   cash_tendered?: string;
   tax_rate: string;
 }

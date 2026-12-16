@@ -40,6 +40,20 @@ export function cashChange(paid: string, tendered: string, currency: string) {
   return { received: moneyString(received, digits), change: moneyString(received - total, digits) };
 }
 
+export function creditAmounts(total: string, available: string, currency: string) {
+  const digits = currencyMinorUnits(currency);
+  const price = decimal(total, digits);
+  const credit = decimal(available, digits);
+  if (!price || !credit) return;
+  const used = credit < price ? credit : price;
+  return {
+    amount: moneyString(used, digits),
+    balance: moneyString(price - used, digits),
+    remaining: moneyString(credit - used, digits),
+    covered: used === price,
+  };
+}
+
 export function creditNumber() {
   const number = crypto.getRandomValues(new Uint32Array(1))[0].toString(16).toUpperCase().padStart(8, "0");
   return "CM-" + number;

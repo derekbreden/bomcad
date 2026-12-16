@@ -54,3 +54,45 @@
 
 .stock-entry .stock-entry-row { font-size: 13px; color: var(--text-secondary); }
 .stock-entry .cell-muted { line-height: 1.5; overflow-wrap: anywhere; }
+
+.stock-credit, .stock-credit-options {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+}
+
+.stock-credit, .stock-credit-results {
+  border: 1px solid var(--line-default);
+  border-radius: var(--radius-sm);
+}
+
+.stock-credit {
+  padding: 10px 12px;
+  background: var(--bg-panel);
+  overflow-wrap: anywhere;
+}
+
+.stock-credit-results {
+  max-height: 192px;
+  overflow: auto;
+}
+
+.stock-credit-option {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 4px 8px;
+  width: 100%;
+  border: none;
+  padding: 10px 12px;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.stock-credit-option + .stock-credit-option { border-top: 1px solid var(--line-subtle); }
+.stock-credit-option:is(:hover, :focus-visible) { background: var(--bg-hover); }
+.stock-credit-option:focus-visible { outline-offset: -2px; }
+.stock-credit-option .cell-muted { grid-column: 1 / -1; }

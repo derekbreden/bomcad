@@ -3,7 +3,7 @@ import { sampleCompanies } from "../../lib/studios";
 import { formatMoney, formatShortDate } from "../../lib/format";
 import type { StockMovementDto } from "../../types/domain";
 import { printLedgerTable } from "../books/components/booksExportUtils";
-import type { CounterSale } from "../books/invoicePdf";
+import type { CounterCredit, CounterSale } from "../books/invoicePdf";
 import { cashChange, saleTotals } from "../books/receiptAmounts";
 import { sampleIssue } from "./InventorySample";
 import { refreshSampleSupply } from "./SalesSampleOrders";
@@ -14,7 +14,11 @@ export interface Receipt {
   counter_sale: CounterSale;
   subtotal: string;
   tax_amount: string;
+  grand_total: string;
+  amount_credited?: string;
   amount_paid: string;
+  customer_id?: string;
+  customer_name: string;
   lines: [{ description: string; quantity: string; unit_price: string }];
 }
 
@@ -33,10 +37,11 @@ export interface SaleRequest {
   tax_rate: string;
   amount_paid: string;
   payment: CounterSale["payment"];
+  credit?: CounterCredit;
   cash_tendered?: string;
 }
 
-type ShopReceipt = Receipt & { status: "paid"; customer_name: string; grand_total: string; due_date: string };
+type ShopReceipt = Receipt & { status: "paid"; due_date: string };
 
 const key = (tenant: string) => ["counter-receipts", tenant];
 
@@ -49,7 +54,7 @@ export function sellAtCounter(
 ): ShopReceipt {
   const shop = sampleCompanies.smb_general;
   const totals = saleTotals(sale.quantity, sale.unit_price, sale.tax_rate, sale.currency);
-  if (!totals || totals.paid !== sale.amount_paid || item.partId !== sale.part_id ||
+  if (sale.payment === "credit" || sale.credit || !totals || totals.paid !== sale.amount_paid || item.partId !== sale.part_id ||
       tenant !== shop.slug || sale.company !== shop.code || sale.currency !== "USD") {
     throw new Error("Check the item, price and amount received.");
   }

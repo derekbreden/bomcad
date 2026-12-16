@@ -4,11 +4,12 @@ import { useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
-import { cashChange, saleTotals } from "../books/receiptAmounts";
+import { cashChange, creditAmounts, saleTotals } from "../books/receiptAmounts";
 import { formatMoney, formatShortDate, todayIsoDate } from "../../lib/format";
 import { emitNavHints } from "../../lib/navHints";
 import { useAppState } from "../../state/AppStateContext";
 import { downloadInvoicePdf, type CounterSale } from "../books/invoicePdf";
+import { CounterCreditPicker, CounterCreditSummary, useCounterCredits, type AvailableCredit } from "./CounterCreditPicker";
 import type { StockPositionRow } from "./InventoryRemnantsView";
 import "./StockEntry.css";
 
@@ -77,6 +78,8 @@ export function CounterSaleDrawer({ company, currency, item, onClose, onOrder, o
   const [price, setPrice] = useState(item.price);
   const [rate, setRate] = useState("");
   const [payment, setPayment] = useState<CounterSale["payment"]>("cash");
+  const [selectedCredit, setSelectedCredit] = useState<AvailableCredit>();
+  const [balancePayment, setBalancePayment] = useState<"cash" | "card" | "">("");
   const [tendered, setTendered] = useState("");
   const [index, setIndex] = useState(item.shelves.length === 1 ? "0" : "");
   const shelf = index ? item.shelves[Number(index)] : undefined;
@@ -84,18 +87,39 @@ export function CounterSaleDrawer({ company, currency, item, onClose, onOrder, o
   const date = todayIsoDate();
   const money = (value: string) => formatMoney(value, currency);
   const totals = saleTotals(quantity, price, rate, currency);
+  const usingCredit = payment === "credit";
+  const choices = useCounterCredits(activeTenant, company, currency, date, usingCredit && !sale && !pending);
+  const selected = usingCredit && !choices.isError && choices.data?.find(memo =>
+    memo.credit_id === selectedCredit?.credit_id && memo.customer_id === selectedCredit.customer_id &&
+    memo.customer_name === selectedCredit.customer_name && memo.available === selectedCredit.available,
+  );
+  const apply = selected && totals ? creditAmounts(totals.paid, selected.available, currency) : undefined;
+  const credit = selected && apply ? {
+    credit_id: selected.credit_id, customer_id: selected.customer_id, customer_name: selected.customer_name,
+    available: selected.available, amount: apply.amount,
+  } : undefined;
+  const split = apply && !apply.covered;
+  const tender = split && balancePayment ? balancePayment : payment;
+  const due = apply?.balance ?? totals?.paid;
+  const chooseCredit = (memo?: AvailableCredit) => {
+    setError("");
+    setSelectedCredit(memo);
+    setBalancePayment("");
+    setTendered("");
+  };
   const counts = ["ea", "pair", "set", "pack", "roll"].includes(item.unit.toLowerCase());
   const whole = counts && !Number.isInteger(Number(quantity));
   const short = shelf && Number(quantity) > Number(shelf.available);
-  const cash = totals && payment === "cash" ? cashChange(totals.paid, tendered.trim() || totals.paid, currency) : undefined;
-  const valid = !!totals && !!shelf && !short && !whole && cash !== null;
+  const cash = due && tender === "cash" ? cashChange(due, tendered.trim() || due, currency) : undefined;
+  const valid = !!totals && !!shelf && !short && !whole && cash !== null &&
+    (!usingCredit || (!!credit && !choices.isFetching && (!split || !!balancePayment)));
   const save = async () => {
     if (submitting.current || sale) return;
     const request = pending ?? (valid ? {
       receipt_id: receiptNumber(), date, currency, company, part_id: item.partId,
       plant: shelf.plant, storage_location: shelf.storageLocation,
       lot_id: shelf.lotId || undefined, serial_no: shelf.serialNo,
-      quantity, unit_price: price, tax_rate: rate, amount_paid: totals.paid, payment,
+      quantity, unit_price: price, tax_rate: rate, amount_paid: totals.paid, payment: tender, credit,
       cash_tendered: cash?.received,
     } : null);
     if (!request) return;
@@ -122,6 +146,7 @@ export function CounterSaleDrawer({ company, currency, item, onClose, onOrder, o
       if (failure.status && [400, 401, 403, 404, 409, 422].includes(failure.status)) {
         rememberSale(pendingKey, null);
         setPending(null);
+        if (request.credit) void client.invalidateQueries({ queryKey: ["books-invoices", activeTenant] });
         setError(failure.message);
       } else {
         setPending(request);
@@ -150,6 +175,7 @@ export function CounterSaleDrawer({ company, currency, item, onClose, onOrder, o
   };
   const line = sale?.lines[0];
   const paidCash = sale?.counter_sale.cash_tendered && cashChange(sale.amount_paid, sale.counter_sale.cash_tendered, currency);
+  const pendingCredit = pending?.credit && creditAmounts(pending.amount_paid, pending.credit.amount, pending.currency);
   return (
     <DrawerModal open width="sm" onClose={() => { if (!busy) onClose(); }}
       title={sale ? "Paid receipt" : "Counter sale"}
@@ -164,14 +190,20 @@ export function CounterSaleDrawer({ company, currency, item, onClose, onOrder, o
             <span className="money">{money(sale.subtotal)}</span>
           </div>
           <div className="stock-entry-row"><span>Sales tax</span><span className="money">{money(sale.tax_amount)}</span></div>
+          {(paidCash || sale.counter_sale.credit) && (
+            <div className="stock-entry-row"><span>Total paid</span><strong className="money">{money(sale.grand_total)}</strong></div>
+          )}
+          {sale.counter_sale.credit && <CounterCreditSummary credit={sale.counter_sale.credit} currency={currency} />}
           {paidCash && <>
-            <div className="stock-entry-row"><span>Total paid</span><span className="money">{money(sale.amount_paid)}</span></div>
+            {sale.counter_sale.credit && (
+              <div className="stock-entry-row"><span>Cash applied</span><span className="money">{money(sale.amount_paid)}</span></div>
+            )}
             <div className="stock-entry-row"><span>Cash received</span><span className="money">{money(paidCash.received)}</span></div>
           </>}
-          <div className="stock-entry-summary" role="status">
+          {sale.counter_sale.payment !== "credit" && <div className="stock-entry-summary" role="status">
             <strong>{paidCash ? "Change due" : sale.counter_sale.payment === "cash" ? "Cash received" : "Paid by card"}</strong>
             <strong className="money">{money(paidCash ? paidCash.change : sale.amount_paid)}</strong>
-          </div>
+          </div>}
           {error && <p role="alert">{error}</p>}
           <div className="stock-entry-pair">
             <button type="button" className="btn btn-primary" onClick={() => void download(sale, false)}>{inBrowserSample ? "Print receipt" : "Receipt PDF"}</button>
@@ -185,9 +217,17 @@ export function CounterSaleDrawer({ company, currency, item, onClose, onOrder, o
       ) : pending ? (
         <div className="stock-entry">
           <strong>{item.name} · {pending.quantity} × {money(pending.unit_price)}</strong>
+          {pending.credit && <div className="stock-entry-row">
+            <span>{pending.credit.customer_name} · {pending.credit.credit_id}</span>
+            <strong>{money(pending.credit.amount)} credit</strong>
+          </div>}
+          {pendingCredit && !pendingCredit.covered && <div className="stock-entry-row">
+            <span>{pending.payment === "cash" ? "Cash" : "Card"}</span>
+            <strong>{money(pendingCredit.balance)}</strong>
+          </div>}
           <p role="alert">No confirmation for {pending.receipt_id}. Retry this receipt to check whether the sale went through.</p>
           <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void save()}>
-            Retry {money(pending.amount_paid)} {pending.payment} sale
+            Retry {money(pending.amount_paid)} {pending.credit ? "" : pending.payment + " "}sale
           </button>
         </div>
       ) : (
@@ -224,10 +264,11 @@ export function CounterSaleDrawer({ company, currency, item, onClose, onOrder, o
                 <label className="field">Payment received
                   <select className="select" value={payment} onChange={e => {
                     setPayment(e.target.value as CounterSale["payment"]);
-                    setTendered("");
+                    chooseCredit();
                   }}>
                     <option value="cash">Cash</option>
                     <option value="card">Card at terminal</option>
+                    {!inBrowserSample && <option value="credit">Store credit</option>}
                   </select>
                 </label>
               </div>
@@ -236,17 +277,37 @@ export function CounterSaleDrawer({ company, currency, item, onClose, onOrder, o
                 <span>Sales tax {totals ? money(totals.tax) : "—"}</span>
                 <strong>Total {totals ? money(totals.paid) : "—"}</strong>
               </div>
-              {payment === "cash" && <>
+              {usingCredit && (selected ? (
+                <CounterCreditSummary credit={credit ?? selected} currency={currency} onChange={() => chooseCredit()} />
+              ) : (
+                <CounterCreditPicker currency={currency} choices={choices} changed={!!selectedCredit && !error} onChoose={chooseCredit} />
+              ))}
+              {split && <div className="stock-entry-pair">
+                <div className="field" aria-live="polite">Balance due
+                  <strong className="money">{money(apply.balance)}</strong>
+                </div>
+                <label className="field">Pay balance by
+                  <select className="select" value={balancePayment} required onChange={e => {
+                    setBalancePayment(e.target.value as typeof balancePayment);
+                    setTendered("");
+                  }}>
+                    <option value="">Choose payment</option>
+                    <option value="cash">Cash</option>
+                    <option value="card">Card at terminal</option>
+                  </select>
+                </label>
+              </div>}
+              {tender === "cash" && <>
                 <div className="stock-entry-pair">
                   <label className="field">Cash received
                     <input className="input" inputMode="decimal" value={tendered} onChange={e => setTendered(e.target.value)}
-                      placeholder={totals ? "Exact · " + money(totals.paid) : "Exact cash"} />
+                      placeholder={due ? "Exact · " + money(due) : "Exact cash"} />
                   </label>
                   <div className="field" aria-live="polite">Change due
                     <strong className="money">{cash ? money(cash.change) : "—"}</strong>
                   </div>
                 </div>
-                {cash === null && <p role="alert">Enter enough cash to cover the total in {currency}.</p>}
+                {cash === null && due && <p role="alert">Enter at least {money(due)} in cash.</p>}
               </>}
             </fieldset>
           ) : <p role="alert">No stock available for this sale.</p>}
@@ -254,7 +315,8 @@ export function CounterSaleDrawer({ company, currency, item, onClose, onOrder, o
           <div className="stock-entry-row">
             <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => onOrder(shelf?.plant)}>Create sales order</button>
             {!!item.shelves.length && <button className="btn btn-primary" type="submit" disabled={!valid || busy}>
-              {busy ? "Recording…" : payment === "cash" ? "Record cash sale" : "Record card payment"}
+              {busy ? "Recording…" : tender === "cash" ? "Record cash sale" :
+                tender === "card" ? "Record card payment" : "Record credit sale"}
             </button>}
           </div>
         </form>

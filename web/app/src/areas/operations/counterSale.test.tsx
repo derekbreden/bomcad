@@ -1,4 +1,4 @@
-import { saleTotals, returnAmounts } from "../books/receiptAmounts";
+import { creditAmounts, saleTotals, returnAmounts } from "../books/receiptAmounts";
 import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { bomcadApi, BomcadApiError } from "../../api/client";
@@ -107,4 +107,156 @@ it("keeps every cent of tax across partial gift returns", () => {
   expect(returnAmounts("3", ["1", "1"], "1", "0.16", "0.01", "USD")?.credit).toBe("0.05");
   expect(returnAmounts("3", ["1", "1"], "2", "0.16", "0.01", "USD")).toBeUndefined();
   expect(returnAmounts("0.75", ["0.5"], "0.25", "1200", "120", "JPY")?.credit).toBe("400");
+});
+
+const memo = {
+  invoice_id: "CM-501", date: "2026-01-05", customer_name: "Nell West", customer_id: "NW-1",
+  status: "credit_open", open_amount: "-25.98",
+};
+const destination = {
+  credit_id: memo.invoice_id, customer_id: memo.customer_id, customer_name: memo.customer_name,
+};
+const paid = (payment: "cash" | "card" | "credit", cash_tendered?: string) => {
+  const covered = payment === "credit";
+  return {
+    invoice_id: "RCPT-2", date: "2026-12-15", customer_name: memo.customer_name, customer_id: memo.customer_id,
+    subtotal: covered ? "11.50" : "24.00", tax_amount: covered ? "0.95" : "1.98",
+    grand_total: covered ? "12.45" : "25.98", amount_paid: covered ? "0" : "12.45",
+    amount_credited: covered ? "12.45" : "13.53",
+    lines: [{ description: item.name, quantity: "1", unit_price: covered ? "11.50" : "24.00" }],
+    counter_sale: {
+      part_id: item.partId, storage_location: "Lights", payment, cash_tendered,
+      credit: { ...destination, amount: covered ? "12.45" : "13.53", available: covered ? "25.98" : "13.53" },
+    },
+  };
+};
+
+async function pickCredit() {
+  enter("Payment received", "credit");
+  fireEvent.click(await screen.findByRole("button", { name: /Nell West.*CM-501/ }));
+}
+
+it("spends the taxed price from the chosen customer's credit and keeps the remainder", async () => {
+  const post = vi.spyOn(bomcadApi, "booksOp").mockResolvedValueOnce({ invoices: [
+    memo,
+    { ...memo, invoice_id: "CM-500", customer_id: "NW-2" },
+    { ...memo, invoice_id: "CM-499", status: "refunded" },
+    { ...memo, invoice_id: "CM-498", open_amount: "0.00" },
+    { ...memo, invoice_id: "CM-497", customer_name: "Walk-in" },
+    { ...memo, invoice_id: "CM-496", date: "2999-12-15" },
+    { ...memo, invoice_id: "INV-1", open_amount: "24.00", status: "open" },
+  ] }).mockResolvedValueOnce(paid("credit"));
+  open({ ...item, price: "11.50" });
+  enter("Sales tax (%)", "8.25");
+  expect(post).not.toHaveBeenCalled();
+  enter("Payment received", "credit");
+  const search = await screen.findByLabelText("Find store credit");
+  expect(post).toHaveBeenCalledWith("cycles", "books.invoices.list", {
+    company: "US01", as_of: expect.stringMatching(/^\d{4}-\d\d-\d\d$/),
+  });
+  expect(screen.getAllByRole("button", { name: /CM-/ })).toHaveLength(2);
+  fireEvent.change(search, { target: { value: "west nell" } });
+  expect(screen.getAllByRole("button", { name: /Nell West/ })).toHaveLength(2);
+  enter("Find store credit", "cm-501");
+  expect(screen.queryByText(/CM-500/)).toBeNull();
+  const submit = screen.getByRole("button", { name: "Record credit sale" });
+  expect(submit).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: /Nell West.*CM-501/ }));
+  expect(screen.queryByLabelText("Pay balance by")).toBeNull();
+  expect(screen.queryByLabelText("Cash received")).toBeNull();
+  const form = screen.getByRole("dialog");
+  expect(form).toHaveTextContent("Sales tax $0.95");
+  expect(form).toHaveTextContent("Available credit$25.98");
+  expect(form).toHaveTextContent("Store credit used$12.45");
+  expect(form).toHaveTextContent("Credit left$13.53");
+  fireEvent.click(submit);
+  const receipt = await screen.findByRole("dialog", { name: "Paid receipt" });
+  expect(post).toHaveBeenCalledWith("cycles", "books.counter.sale", expect.objectContaining({
+    amount_paid: "12.45", payment: "credit", tax_rate: "8.25", cash_tendered: undefined,
+    credit: { ...destination, available: "25.98", amount: "12.45" },
+  }));
+  expect(receipt).toHaveTextContent("Total paid$12.45");
+  expect(receipt).toHaveTextContent("Store credit used$12.45");
+  expect(receipt).toHaveTextContent("Credit left$13.53");
+  expect(receipt).not.toHaveTextContent("Paid by card");
+  expect(receipt).not.toHaveTextContent("Cash received");
+});
+
+it.each(["cash", "card"] as const)("takes only the remaining amount by %s after credit", async payment => {
+  const cash = payment === "cash";
+  const post = vi.spyOn(bomcadApi, "booksOp")
+    .mockResolvedValueOnce({ invoices: [{ ...memo, open_amount: "-13.53" }] })
+    .mockResolvedValueOnce(paid(payment, cash ? "20.00" : undefined));
+  open();
+  await pickCredit();
+  enter("Sales tax (%)", "8.25");
+  expect(screen.getByRole("dialog")).toHaveTextContent("Balance due$12.45");
+  expect(screen.getByLabelText("Pay balance by")).toHaveValue("");
+  expect(screen.getByRole("button", { name: "Record credit sale" })).toBeDisabled();
+  enter("Pay balance by", payment);
+  const record = screen.getByRole("button", { name: cash ? "Record cash sale" : "Record card payment" });
+  if (cash) {
+    expect(screen.getByLabelText("Cash received")).toHaveAttribute("placeholder", "Exact · $12.45");
+    enter("Cash received", "12.44");
+    expect(record).toBeDisabled();
+    enter("Cash received", "20");
+    expect(screen.getByRole("dialog")).toHaveTextContent("Change due$7.55");
+  }
+  fireEvent.click(record);
+  const receipt = await screen.findByRole("dialog", { name: "Paid receipt" });
+  expect(post).toHaveBeenCalledWith("cycles", "books.counter.sale", expect.objectContaining({
+    amount_paid: "25.98", payment, cash_tendered: cash ? "20.00" : undefined,
+    credit: { ...destination, available: "13.53", amount: "13.53" },
+  }));
+  expect(receipt).toHaveTextContent("Credit left$0.00");
+  expect(receipt).toHaveTextContent("Total paid$25.98");
+  expect(receipt).toHaveTextContent(cash ? "Cash applied$12.45" : "Paid by card$12.45");
+  if (cash) expect(receipt).toHaveTextContent("Change due$7.55");
+});
+
+it("requires a fresh choice when another sale spends some of the selected credit", async () => {
+  const post = vi.spyOn(bomcadApi, "booksOp")
+    .mockResolvedValueOnce({ invoices: [memo] })
+    .mockRejectedValueOnce(new BomcadApiError(409, "conflict", "The credit balance has changed."))
+    .mockResolvedValueOnce({ invoices: [{ ...memo, open_amount: "-13.53" }] });
+  open();
+  enter("Sales tax (%)", "8.25");
+  await pickCredit();
+  fireEvent.click(screen.getByRole("button", { name: "Record credit sale" }));
+  const revised = await screen.findByRole("button", { name: /Nell West.*CM-501/ });
+  expect(revised).toHaveTextContent("$13.53");
+  expect(screen.getByRole("button", { name: "Record credit sale" })).toBeDisabled();
+  fireEvent.click(revised);
+  expect(screen.getByRole("dialog")).toHaveTextContent("Balance due$12.45");
+  expect(post).toHaveBeenCalledTimes(3);
+});
+
+it("preserves the memo and payment split on a disconnected receipt retry", async () => {
+  const post = vi.spyOn(bomcadApi, "booksOp")
+    .mockResolvedValueOnce({ invoices: [{ ...memo, open_amount: "-13.53" }] })
+    .mockRejectedValueOnce(new TypeError("Offline"))
+    .mockResolvedValueOnce(paid("card"));
+  const { unmount } = open();
+  enter("Sales tax (%)", "8.25");
+  await pickCredit();
+  enter("Pay balance by", "card");
+  fireEvent.click(screen.getByRole("button", { name: "Record card payment" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("No confirmation");
+  unmount();
+  open();
+  expect(await screen.findByText(/Nell West · CM-501/)).toBeVisible();
+  expect(screen.getByRole("dialog")).toHaveTextContent("Card$12.45");
+  fireEvent.click(screen.getByRole("button", { name: "Retry $25.98 sale" }));
+  expect(await screen.findByRole("dialog", { name: "Paid receipt" })).toHaveTextContent("Paid by card$12.45");
+  expect(post.mock.calls[2]).toEqual(post.mock.calls[1]);
+});
+
+it("uses the currency's smallest unit when comparing the credit with the sale", () => {
+  expect(creditAmounts("12.456", "12.455", "KWD")).toEqual({
+    amount: "12.455", remaining: "0.000", balance: "0.001", covered: false,
+  });
+  expect(creditAmounts("125", "250", "JPY")).toEqual({
+    amount: "125", remaining: "125", balance: "0", covered: true,
+  });
+  expect(creditAmounts("12.45", "12.455", "USD")).toBeUndefined();
 });
