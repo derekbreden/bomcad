@@ -248,7 +248,7 @@ try {
     for (const theme of ["light", "dark"]) {
       const suffix = `${viewport === PHONE ? "-mobile" : ""}-${theme}`;
       const needs = name => wanted(name) || wanted(name + suffix);
-      if (!["change-price", "change-review", "change-build", "change-margin"].some(needs)) continue;
+      if (!["change-price", "change-review", "change-build", "change-cost", "change-margin"].some(needs)) continue;
       const { context, page } = await open(viewport, theme, "engineering/materials?tab=change", null, "bom");
       const click = name => page.getByRole("button", { name, exact: true }).click();
       const record = async (name, area) => {
@@ -295,6 +295,11 @@ try {
       await click("Receive 37");
       await click("Build 20 units");
       await build.getByText(/20 units built/).waitFor();
+      await click("Trace material costs");
+      const costs = build.getByRole("region", { name: "Material costs" });
+      await costs.getByText("−$117.00", { exact: true }).waitFor();
+      await record("change-cost", costs);
+      await click("Hide material costs");
       await click("Ship order");
       await click("Confirm shipment");
       const margin = page.getByRole("region", { name: "Order margin" });

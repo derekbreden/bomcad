@@ -168,6 +168,7 @@ CROPS = {
     "change-price": (282, 58, 1300, 735),
     "change-review": (700, 0, 900, 985),
     "change-build": (845, 0, 755, 850),
+    "change-cost": (845, 0, 755, 960),
     "change-margin": (845, 0, 755, 890),
     "assembly": (283, 58, 1300, 625),
     "assembly-run": (283, 58, 1300, 625),
