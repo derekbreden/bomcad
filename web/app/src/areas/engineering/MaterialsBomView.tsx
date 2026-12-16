@@ -936,6 +936,7 @@ export function MaterialsBomView() {
           components={studyLines}
           selected={study.component}
           canDraft={liveAuthenticated && caps.can_edit_engineering_master && activeCompany === activeBom.company}
+          canQuote={inBrowserSample || (liveAuthenticated && caps.can_write_sales && !caps.is_agent && activeCompany === activeBom.company)}
           onClose={closeStudy}
           onDraft={() => {
             setStudy(undefined);

@@ -108,9 +108,10 @@ function supply(need: Requirement, { stockByPart, itemById }: BuildData): BomExp
 /** Both the released assembly and the proposed revision use this same plant and cost basis. */
 export function buildPlan(root: BomRecord, quantity: number, data: BuildData) {
   const needs = new Map<string, Requirement>();
+  const direct = new Map<string, { part_id: string; unit: string; amount: number }>();
   const path = new Set<string>();
   let inactiveDatuvCount = 0;
-  const expand = (bom: BomRecord, perAssembly: number, included: boolean, fixedBatch = false) => {
+  const expand = (bom: BomRecord, perAssembly: number, included: boolean, fixedBatch = false, issued = true) => {
     path.add(bom.parent_item_id);
     const plantId = bom.plant_id?.trim() || root.plant_id?.trim() || "";
     const base = Math.max(0.0001, parseDecimal(bom.base_qty) || 1);
@@ -128,30 +129,38 @@ export function buildPlan(root: BomRecord, quantity: number, data: BuildData) {
       const fixed = fixedBatch || !!line.fixed_qty;
       const child = path.has(id) || path.size >= 6 ? undefined : data.bomByParent.get(id);
       if (line.is_phantom && child) {
-        expand(child, per, included, fixed);
+        expand(child, per, included, fixed, issued);
         continue;
       }
       const item = data.itemById.get(id);
       const unitCost = standardCost(item?.standard_unit_cost_6dp);
       const pricedParent = unitCost !== null && unitCost > 0;
       const contributes = !included && (!child || pricedParent || unitCost === null);
-      const demand = Math.ceil((fixed ? per : per * quantity) * 1000) / 1000;
+      const precise = (fixed ? per : per * quantity) * 1000;
+      const demand = Math.ceil(precise - 4 * Number.EPSILON * precise) / 1000;
+      const unit = (line.unit || item?.base_unit || "ea").trim().toLowerCase();
+      if (issued) {
+        const issueKey = id + "|" + unit;
+        const amount = round3((direct.get(issueKey)?.amount ?? 0) + demand);
+        direct.set(issueKey, { part_id: id, unit, amount });
+      }
       const key = plantId + "|" + id;
       const prior = needs.get(key);
       needs.set(key, {
         key, plantId, id, unitCost, scrapPct,
         name: item?.name || id,
         makeOrBuy: source(item),
-        unit: (line.unit || item?.base_unit || "ea").trim().toLowerCase(),
+        unit,
         level: Math.min(prior?.level ?? path.size, path.size),
         qtyPerAssembly: round3((prior?.qtyPerAssembly ?? 0) + per),
         requiredQty: round3((prior?.requiredQty ?? 0) + demand),
         rollupQty: round3((prior?.rollupQty ?? 0) + (contributes ? demand : 0)),
       });
-      if (child) expand(child, per, included || pricedParent, fixed);
+      if (child) expand(child, per, included || pricedParent, fixed, false);
     }
     path.delete(bom.parent_item_id);
   };
   expand(root, 1, false);
-  return { lines: Array.from(needs.values(), need => supply(need, data)), inactiveDatuvCount };
+  const components = Array.from(direct.values(), ({ part_id, unit, amount }) => ({ part_id, unit, qty_required: String(amount) }));
+  return { lines: Array.from(needs.values(), need => supply(need, data)), inactiveDatuvCount, components };
 }
