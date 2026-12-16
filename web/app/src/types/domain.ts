@@ -1904,7 +1904,13 @@ export interface CreateQualityNcrRequest {
   plant?: string;
   ncr_id?: string;
   work_order_id?: string;
+  opened_at: string;
   part_id: string;
+  affected_qty: string;
+  lot_id?: string;
+  serial_no?: string;
+  unit_cost?: string;
+  defect_codes?: string[];
   severity: string;
   description: string;
 }
@@ -1973,7 +1979,7 @@ export interface CreateQualityCapaRequest {
   owner?: string;
   owner_name?: string | null;
   due_date?: string;
-  opened_at?: string;
+  opened_at: string;
 }
 
 export interface MesExecutionDto {
@@ -4151,7 +4157,7 @@ export interface DispositionNcrRequest {
   concession_approver?: string;
   rework_routing_id?: string;
   vendor_rma_ref?: string;
-  decided_at?: string;
+  decided_at: string;
 }
 
 export interface DispositionNcrResponse {

@@ -3,7 +3,7 @@ import { Clock } from "lucide-react";
 import { RecordLink } from "../../components/RecordLink";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { formatEnumLabel } from "../../lib/enumLabels";
-import { todayIsoDate } from "../../lib/format";
+import { formatLocalTimestamp, todayIsoDate } from "../../lib/format";
 import { useShowSapCodes } from "../../lib/preferences";
 import { useAppState } from "../../state/AppStateContext";
 import { ecoAwaitsEngineering, ecoAwaitsReview, isIncomingEcoRequest } from "../../state/attention";
@@ -14,6 +14,7 @@ import {
   ecoRequestSource,
   ecoStatusSignalClass,
   formatBomChangeBadge,
+  formatEcoReason,
   formatEcoStatus,
   formatLaneLabel,
   formatProcessKind,
@@ -284,14 +285,14 @@ export function EcoQueue({
             ...(eco.assignee ? [{ label: "Assignee", value: eco.assignee }] : []),
             ...(sla.workflowVersion ? [{ label: "Workflow Version", value: `v${sla.workflowVersion}`, mono: true }] : []),
             ...(sla.activeStageName ? [{ label: "Active Stage", value: sla.activeStageName }] : []),
-            ...(sla.slaDueAt ? [{ label: "SLA Due", value: sla.slaDueAt.slice(0, 16).replace("T", " "), mono: true }] : []),
+            ...(sla.slaDueAt ? [{ label: "SLA Due", value: formatLocalTimestamp(sla.slaDueAt) }] : []),
             ...(sla.escalationRole ? [{ label: "Escalation Role", value: formatEnumLabel(sla.escalationRole) }] : []),
             ...(eco.due_date ? [{ label: "Due Date", value: eco.due_date, mono: true }] : []),
             ...(eco.effective_date
               ? [{ label: showSapCodes ? "Effective Date (DATUV)" : "Effective Date", value: eco.effective_date, mono: true }]
               : []),
             ...(eco.external_issue_key ? [{ label: "Jira Key", value: eco.external_issue_key, mono: true }] : []),
-            ...(eco.reason ? [{ label: "Reason", value: eco.reason }] : []),
+            ...(eco.reason ? [{ label: "Reason", value: formatEcoReason(eco.reason) }] : []),
           ],
         },
         ...(eco.bom_changes && eco.bom_changes.length > 0
@@ -434,7 +435,7 @@ export function EcoQueue({
               )}
             </div>
           ) : sla.slaDueAt && status !== "draft" ? (
-            <div className="eco-queue-sub mono nowrap">Due {sla.slaDueAt.slice(0, 16).replace("T", " ")}</div>
+            <div className="eco-queue-sub">Due {formatLocalTimestamp(sla.slaDueAt)}</div>
           ) : eco.due_date ? (
             <div className="eco-queue-sub mono nowrap">Due {eco.due_date}</div>
           ) : null}

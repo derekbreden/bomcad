@@ -17,6 +17,10 @@ export const ECO_LANE_LABELS: Record<EcoLaneKey, string> = {
   quality_capa_fix: "Quality / CAPA",
 };
 
+export function formatEcoReason(reason: string): string {
+  return reason === "quality_defect" ? "Quality defect" : reason;
+}
+
 export function formatLaneLabel(raw?: string | null): string {
   return ECO_LANE_LABELS[normalizeLaneKey(raw)];
 }

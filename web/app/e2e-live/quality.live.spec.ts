@@ -74,3 +74,80 @@ test("a valve needs the three drawing readings and no open quality hold", async 
     await server.stop();
   }
 });
+
+test.describe("Evening quality review", () => {
+  test.use({ timezoneId: "America/Chicago" });
+
+  test("two shelf valves stay separate from the active job through corrective action and disposition", async ({ page }) => {
+    const server = await startLiveBomcadServer({ ownerDisplayName: "Kelly Chen" });
+    try {
+      await server.apiFetch("/tenants/seed-sample", {
+        method: "POST", body: { sample: "enterprise_mfg", slug: "valves" },
+      });
+      await page.clock.setFixedTime(new Date("2026-12-16T01:13:00Z"));
+      await page.context().addCookies([{
+        name: server.sessionCookieName, value: server.sessionCookieValue,
+        url: server.url, httpOnly: true, sameSite: "Lax",
+      }]);
+      const field = (id: string) => page.getByTestId(id);
+      const submit = async (endpoint: string, button: string) => {
+        const [response] = await Promise.all([
+          page.waitForResponse((r) => r.url().endsWith(endpoint) && r.request().method() === "POST"),
+          field(button).click(),
+        ]);
+        const body = await response.json();
+        expect(response.ok(), JSON.stringify(body.error)).toBe(true);
+        return body.data;
+      };
+
+      await page.goto(`${server.url}/#tenants/valves/operations/quality`);
+      await field("quality-tab-ncrs").click();
+      await field("create-ncr-btn").click();
+      const hold = field("ncr-wo-input");
+      await expect(hold.locator('option[value="WO-MH-3001"]')).toHaveCount(1);
+      await expect(hold).toHaveValue("");
+      await expect(field("ncr-part-input")).toHaveValue("");
+      await field("ncr-part-input").fill("MHC-VALVE-ASSY");
+      await field("ncr-lot-input").fill("LOT-VLV-2601");
+      await field("ncr-affected-qty-input").fill("2");
+      await field("ncr-description-input").fill("Oil on two packaged valves");
+      const { ncr } = await submit("/quality/ncrs", "ncr-create-submit-btn");
+      expect(ncr).toMatchObject({
+        opened_at: "2026-12-15", work_order_id: null, work_order_quality_hold_placed: false,
+        quarantined_in_stock_ledger: true,
+      });
+      await field(`ncr-row-${ncr.ncr_id}`).getByText("Oil on two packaged valves").click();
+      await expect(page.getByText("Dec 15, 2026", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Open CAPA" }).click();
+      await expect(page.locator("#capa-ncr")).toHaveValue(ncr.ncr_id);
+      await expect(field("capa-corrective-desc-0")).toHaveValue("");
+      await expect(page.locator("#capa-preventive-0-due")).toHaveValue("2026-12-29");
+      await field("capa-root-cause-input").fill("Packing shares a bench with the oil test.");
+      await field("capa-corrective-desc-0").fill("Repack both valves.");
+      await field("capa-preventive-desc-0").fill("Separate the benches.");
+      await page.locator("#capa-corrective-0-due").fill("2026-12-17");
+      await page.locator("#capa-due").fill("2026-12-22");
+      await page.setViewportSize({ width: 390, height: 844 });
+      expect(await field("quality-capa-drawer").evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+      const { capa } = await submit("/quality/capas", "capa-create-submit-btn");
+      expect(capa.opened_at).toBe("2026-12-15");
+      expect(capa.corrective_actions).toMatchObject([
+        { description: "Repack both valves.", due_date: "2026-12-17" },
+        { description: "Separate the benches.", due_date: "2026-12-22" },
+      ]);
+
+      await field(`ncr-disposition-btn-${ncr.ncr_id}`).click();
+      await field("mrb-disposition-select").selectOption("rework");
+      await field("mrb-rationale-input").fill("Repack and inspect the clean valves.");
+      const decision = await submit(`/quality/ncrs/${ncr.ncr_id}/disposition`, "mrb-disposition-submit-btn");
+      expect(decision.ncr.disposition.decided_at).toBe("2026-12-15");
+      await field("quality-tab-capas").click();
+      await field("create-capa-btn").click();
+      await expect(page.locator("#capa-ncr")).toHaveValue("");
+      await expect(field("capa-corrective-desc-0")).toHaveValue("");
+      await expect(field("capa-preventive-desc-0")).toHaveValue("");
+    } finally {
+      await server.stop();
+    }
+  });
+});

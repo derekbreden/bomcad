@@ -44,6 +44,7 @@ import { formatEnumLabel, formatPdmState, formatStatusLabel } from "../../lib/en
 import {
   arrayBufferToBase64,
   countOf,
+  formatLocalTimestamp,
   formatMoney,
   formatSignedMoney,
   parseDecimal,
@@ -74,6 +75,7 @@ import {
   ecoRequestSource,
   ecoStatusSignalClass,
   formatBomChangeBadge,
+  formatEcoReason,
   formatEcoStatus,
   formatLaneLabel,
   formatRoutingChangeBadge,
@@ -225,37 +227,43 @@ function formatEcoActor(
   return candidate;
 }
 
+const eventLabels: Record<string, string> = {
+  created: "Created",
+  submitted: "Submitted for review",
+  signoff_recorded: "Stage decision",
+  changes_requested: "Changes requested",
+  rejected: "Rejected",
+  approved: "Approved",
+  implemented: "Implemented",
+  work_orders_pushed: "Work orders updated",
+  checklist_item_updated: "Checklist updated",
+  updated: "Draft updated",
+  workflow_snapshot_captured: "Review rules saved",
+  sales_order_linked: "Sales order linked",
+  comment_added: "Comment added",
+};
+
 function formatAuditEventLabel(eventType: string): string {
-  const k = eventType.trim().toLowerCase();
-  if (k.includes("created")) return "Created";
-  if (k.includes("submitted")) return "Submitted for Review";
-  if (k.includes("signoff") || k.includes("signed_off")) return "Stage Signed Off";
-  if (k.includes("changes_requested")) return "Changes Requested";
-  if (k.includes("rejected")) return "Rejected";
-  if (k.includes("approved")) return "Approved";
-  if (k.includes("implemented")) return "Implemented";
-  if (k.includes("work_order") || k.includes("pushed")) return "Work Orders Pushed";
-  if (k.includes("jira")) return "JIRA Exported";
-  if (k.includes("checklist")) return "Checklist Updated";
-  if (k.includes("updated") || k.includes("patched")) return "Draft Updated";
-  return k.replace(/[._-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+  const action = eventType.trim().toLowerCase().replace(/^eco\./, "");
+  return eventLabels[action] ?? formatEnumLabel(action);
 }
 
 function summarizeAuditEvent(ev: EcoAuditEvent): string {
-  if (ev.summary && ev.summary.trim()) return ev.summary.trim();
+  if (ev.summary?.trim()) return formatEcoReason(ev.summary.trim());
   const p = ev.payload ?? {};
   const parts: string[] = [];
   if (typeof p.stage_name === "string" && p.stage_name.trim()) parts.push(p.stage_name.trim());
   if (typeof p.decision === "string" && p.decision.trim()) {
-    parts.push(`decision: ${p.decision.replace(/_/g, " ")}`);
+    parts.push(formatStatusLabel(p.decision));
   }
+  if (typeof p.sales_order_id === "string") parts.push(p.sales_order_id);
   if (typeof p.note === "string" && p.note.trim()) parts.push(p.note.trim());
-  if (typeof p.reason === "string" && p.reason.trim()) parts.push(p.reason.trim());
+  if (typeof p.reason === "string" && p.reason.trim()) parts.push(formatEcoReason(p.reason.trim()));
   if (typeof p.external_issue_key === "string" && p.external_issue_key.trim()) {
     parts.push(`key ${p.external_issue_key.trim()}`);
   }
   if (Array.isArray(p.updated_work_order_ids) && p.updated_work_order_ids.length > 0) {
-    parts.push(`WOs: ${(p.updated_work_order_ids as unknown[]).map(String).join(", ")}`);
+    parts.push(p.updated_work_order_ids.map(String).join(", "));
   } else if (typeof p.updated_count === "number") {
     parts.push(`${countOf(p.updated_count, "work order")} updated`);
   }
@@ -1479,13 +1487,13 @@ export function EcoDetailDrawer({
 
   const timelineItems = useMemo(() => {
     const items: Array<
-      | { kind: "comment"; sortKey: string; id: string; comment: (typeof comments)[number] }
-      | { kind: "audit"; sortKey: string; id: string; event: EcoAuditEvent }
+      | { kind: "comment"; sortKey: number; id: string; comment: (typeof comments)[number] }
+      | { kind: "audit"; sortKey: number; id: string; event: EcoAuditEvent }
     > = [];
     for (const c of comments) {
       items.push({
         kind: "comment",
-        sortKey: c.created_at || "",
+        sortKey: Date.parse(c.created_at) || 0,
         id: `comment-${c.id}`,
         comment: c,
       });
@@ -1494,12 +1502,12 @@ export function EcoDetailDrawer({
       const ev = auditEvents[i];
       items.push({
         kind: "audit",
-        sortKey: ev.occurred_at || ev.recorded_at || "",
+        sortKey: Date.parse(ev.occurred_at || ev.recorded_at || "") || 0,
         id: `audit-${ev.id || ev.seq || i}`,
         event: ev,
       });
     }
-    return items.sort((a, b) => a.sortKey.localeCompare(b.sortKey));
+    return items.sort((a, b) => a.sortKey - b.sortKey);
   }, [auditEvents, comments]);
 
   const whereUsedParents = Array.isArray(whereUsedQuery.data?.parents)
@@ -2075,7 +2083,7 @@ export function EcoDetailDrawer({
             {(statusLower !== "draft" ? slaDueAt || eco.due_date : eco.due_date) && (
               <span data-testid="eco-detail-sla-badge">
                 {isOverdue && <span className="badge badge-red">Overdue</span>} Due{" "}
-                <span className="mono">{statusLower !== "draft" && slaDueAt ? slaDueAt.slice(0, 16).replace("T", " ") : eco.due_date}</span>
+                <span>{statusLower !== "draft" && slaDueAt ? formatLocalTimestamp(slaDueAt) : eco.due_date}</span>
               </span>
             )}
             {escalationRole && statusLower === "in_review" && (
@@ -2139,7 +2147,7 @@ export function EcoDetailDrawer({
             </div>
           )}
 
-          {eco.reason && <p className="eco-reason">{eco.reason}</p>}
+          {eco.reason && <p className="eco-reason">{formatEcoReason(eco.reason)}</p>}
 
           {eco.changes_requested_note && (
             <div className="banner banner-warn">
@@ -4563,7 +4571,7 @@ export function EcoDetailDrawer({
                         formatEcoActor(ev.actor_name, ev.actor ?? ev.actor_id, memberDisplayById) ||
                         "System";
                       const summary = summarizeAuditEvent(ev);
-                      const ts = (ev.occurred_at || ev.recorded_at || "").slice(0, 16).replace("T", " ");
+                      const ts = formatLocalTimestamp(ev.occurred_at || ev.recorded_at);
                       return (
                         <div
                           key={item.id}
@@ -4577,6 +4585,7 @@ export function EcoDetailDrawer({
                             display: "flex",
                             justifyContent: "space-between",
                             alignItems: "flex-start",
+                            flexWrap: "wrap",
                             gap: 8,
                           }}
                         >
@@ -4585,7 +4594,7 @@ export function EcoDetailDrawer({
                             <span>{actor}</span>
                             {summary && <span style={{ color: "var(--text-secondary)" }}>— {summary}</span>}
                           </div>
-                          <span className="mono nowrap" style={{ color: "var(--text-muted)" }}>
+                          <span style={{ color: "var(--text-muted)" }}>
                             {ts}
                           </span>
                         </div>
@@ -4605,10 +4614,10 @@ export function EcoDetailDrawer({
                           fontSize: "var(--text-sm)",
                         }}
                       >
-                        <div style={{ display: "flex", justifyContent: "space-between", fontSize: "var(--text-xs)", marginBottom: 4 }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 6, fontSize: "var(--text-xs)", marginBottom: 4 }}>
                           <strong>{commentAuthor}</strong>
-                          <span className="mono" style={{ color: "var(--text-muted)" }}>
-                            {c.created_at.slice(0, 16).replace("T", " ")}
+                          <span style={{ color: "var(--text-muted)" }}>
+                            {formatLocalTimestamp(c.created_at)}
                           </span>
                         </div>
                         <div style={{ whiteSpace: "pre-wrap" }}>{c.body}</div>

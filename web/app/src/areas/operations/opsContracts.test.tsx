@@ -1298,7 +1298,9 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
       if (url.pathname.endsWith("/quality/plans")) return jsonResp({ ok: true, data: { plans: [] } });
       if (url.pathname.endsWith("/quality/inspections")) return jsonResp({ ok: true, data: { inspections: [] } });
       if (url.pathname.endsWith("/files")) return jsonResp({ ok: true, data: { files: [] } });
-      if (url.pathname.endsWith("/master/work-orders")) return jsonResp({ ok: true, data: { items: [] } });
+      if (url.pathname.endsWith("/master/work-orders")) {
+        return jsonResp({ ok: true, data: { items: [{ data: { id: "WO-205", item_id: "PRT-BRK-05" } }] } });
+      }
       return jsonResp({ ok: true, data: {} });
     });
 
@@ -1324,8 +1326,12 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
 
     // 2. NCR creation sends affected_qty, lot_id, serial_no, unit_cost, defect_codes, work_order_id
     fireEvent.click(screen.getByTestId("create-ncr-btn"));
-    fireEvent.change(await screen.findByTestId("ncr-wo-input"), { target: { value: "WO-205" } });
-    fireEvent.change(screen.getByTestId("ncr-part-input"), { target: { value: "PRT-BRK-05" } });
+    const hold = await screen.findByTestId("ncr-wo-input");
+    expect(hold).toHaveValue("");
+    expect(screen.getByTestId("ncr-part-input")).toHaveValue("");
+    fireEvent.change(hold, { target: { value: "WO-205" } });
+    expect(screen.getByTestId("ncr-part-input")).toHaveValue("PRT-BRK-05");
+    expect(screen.getByTestId("ncr-create-submit-btn")).toHaveTextContent("hold WO-205");
     fireEvent.change(screen.getByTestId("ncr-affected-qty-input"), { target: { value: "4" } });
     fireEvent.change(screen.getByTestId("ncr-lot-input"), { target: { value: "LOT-99" } });
     fireEvent.change(screen.getByTestId("ncr-serial-input"), { target: { value: "SN-404" } });

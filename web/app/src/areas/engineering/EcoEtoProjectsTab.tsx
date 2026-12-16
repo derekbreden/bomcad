@@ -23,12 +23,6 @@ import type {
   ItemRecord,
 } from "../../types/domain";
 
-function addDays(iso: string, days: number): string {
-  const d = /^\d{4}-\d{2}-\d{2}$/.test(iso) ? new Date(`${iso}T00:00:00Z`) : new Date();
-  d.setUTCDate(d.getUTCDate() + days);
-  return d.toISOString().slice(0, 10);
-}
-
 export interface EcoEtoProjectsTabProps {
   liveItems: ItemRecord[];
   ecos?: EcoRecordDto[];
@@ -104,7 +98,7 @@ export function EcoEtoProjectsTab({ liveItems, ecos, onOpenEco }: EcoEtoProjects
   const [projCustomerId, setProjCustomerId] = useState("CUST-001");
   const [projContractVal, setProjContractVal] = useState("125000.00");
   const [projStart, setProjStart] = useState(todayIsoDate);
-  const [projFinish, setProjFinish] = useState(() => addDays(todayIsoDate(), 90));
+  const [projFinish, setProjFinish] = useState(() => todayIsoDate(90));
   const [wbsDrafts, setWbsDrafts] = useState<EtoWbsInput[]>([
     { id: "WBS-ENG", code: "1.1", name: "Mechanical & Controls Design", phase: "engineering" },
     { id: "WBS-PROC", code: "1.2", name: "Long-Lead Procurement", phase: "procurement" },
@@ -140,7 +134,7 @@ export function EcoEtoProjectsTab({ liveItems, ecos, onOpenEco }: EcoEtoProjects
     setProjCustomerId(eco.customer_id?.trim() || "CUST-001");
     setProjContractVal("25000.00");
     setProjStart(todayIsoDate());
-    setProjFinish(eco.due_date || addDays(todayIsoDate(), 45));
+    setProjFinish(eco.due_date || todayIsoDate(45));
     const derivedBom: EtoBomLineInput[] = [
       {
         line_no: 1,

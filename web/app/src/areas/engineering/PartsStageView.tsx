@@ -57,6 +57,7 @@ import {
   arrayBufferToBase64,
   countOf,
   formatDualLength,
+  formatLocalTimestamp,
   formatMoney,
   parseDecimal,
   todayIsoDate,
@@ -3592,8 +3593,8 @@ export function PartsStageView() {
                               </span>
                             </td>
                             <td data-label="Recorded By">{run.actor_id || "—"}</td>
-                            <td data-label="Date" className="mono cell-muted">
-                              {run.created_at.slice(0, 16).replace("T", " ")}
+                            <td data-label="Date" className="cell-muted">
+                              {formatLocalTimestamp(run.created_at)}
                             </td>
                           </tr>
                         );

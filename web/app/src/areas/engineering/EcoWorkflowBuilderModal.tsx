@@ -18,7 +18,7 @@ import {
 import { BomcadApiError, apiRequest, bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { formatEnumLabel } from "../../lib/enumLabels";
-import { countOf } from "../../lib/format";
+import { countOf, formatLocalTimestamp } from "../../lib/format";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
   CadFitRuleDto,
@@ -666,9 +666,9 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
                 <tbody>
                   {auditEntries.map((ev, idx) => {
                     const payload = (ev.payload && typeof ev.payload === "object" ? ev.payload : {}) as Record<string, unknown>;
-                    const ts = String(ev.occurred_at ?? ev.recorded_at ?? ev.created_at ?? ev.timestamp ?? "")
-                      .slice(0, 19)
-                      .replace("T", " ");
+                    const ts = formatLocalTimestamp(
+                      String(ev.occurred_at ?? ev.recorded_at ?? ev.created_at ?? ev.timestamp ?? ""), true,
+                    );
                     const actionRaw = String(ev.event_type ?? ev.action ?? "updated");
                     const wfName = String(ev.workflow_name ?? payload.name ?? ev.workflow_id ?? payload.workflow_id ?? ev.aggregate_id ?? "—");
                     const ver = ev.version ?? payload.version;
@@ -704,8 +704,8 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
                         : summary || "Configuration snapshot saved";
                     return (
                       <tr key={String(ev.id ?? ev.event_id ?? ev.seq ?? idx)}>
-                        <td className="mono nowrap" style={{ fontSize: "var(--text-xs)" }}>
-                          {ts || "—"}
+                        <td className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                          {ts}
                         </td>
                         <td>
                           <span className="badge badge-teal">{formatEnumLabel(actionRaw)}</span>

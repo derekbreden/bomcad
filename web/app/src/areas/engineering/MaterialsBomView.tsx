@@ -129,15 +129,6 @@ function normalizeRustUnit(raw: string | undefined): string {
   return VALID_RUST_UNITS.has(lower) ? lower : "ea";
 }
 
-function addDaysIso(days: number): string {
-  const d = new Date();
-  d.setDate(d.getDate() + days);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
-}
-
 function setStudyAddress(open: boolean) {
   const hash = "#engineering/materials" + (open ? "?tab=change" : "");
   if (window.location.hash === hash) return;
@@ -183,7 +174,7 @@ export function MaterialsBomView() {
   const [study, setStudy] = useState<{ tenant: string; component?: string }>();
   const [poModalOpen, setPoModalOpen] = useState(false);
   const [poVendorId, setPoVendorId] = useState("");
-  const [poExpectedDate, setPoExpectedDate] = useState(() => addDaysIso(14));
+  const [poExpectedDate, setPoExpectedDate] = useState(() => todayIsoDate(14));
   const [poSaveAsDraft, setPoSaveAsDraft] = useState(!canIssuePoDirectly);
   const [creatingPo, setCreatingPo] = useState(false);
   const [runningAnalyzer, setRunningAnalyzer] = useState(false);
@@ -536,7 +527,7 @@ export function MaterialsBomView() {
     const poCurrency = selectedVendor.currency?.trim().toUpperCase() || "USD";
     const effectiveDraft = !canIssuePoDirectly || poSaveAsDraft;
     const poStatus = effectiveDraft ? "draft" : "issued";
-    const expectedDate = poExpectedDate || addDaysIso(14);
+    const expectedDate = poExpectedDate || todayIsoDate(14);
     // Each component is ordered into the plant that consumes it.
     const linesByPlant = new Map<string, typeof buyShortageLines>();
     for (const line of buyShortageLines) {

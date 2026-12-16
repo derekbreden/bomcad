@@ -82,18 +82,35 @@ export function formatSignedMoney(
   return absFormatted;
 }
 
-/**
- * Formats an ISO date (`2026-12-09`) into calm Stripe short form (`Dec 9`, no leading zero).
- */
+const localDate = (includeYear: boolean) => new Intl.DateTimeFormat("en-US", {
+  month: "short", day: "numeric", year: includeYear ? "numeric" : undefined,
+});
+const shortDate = localDate(false);
+const fullDate = localDate(true);
+
+/** Calendar days belong to the record. Only timestamps move with the viewer. */
 export function formatShortDate(iso: string | null | undefined, includeYear = false): string {
   if (!iso) return "—";
-  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso.trim());
-  if (!m) return iso;
-  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-  const monthIdx = Number(m[2]) - 1;
-  const day = Number(m[3]);
-  if (monthIdx < 0 || monthIdx > 11 || !Number.isFinite(day)) return iso;
-  return includeYear ? `${months[monthIdx]} ${day}, ${m[1]}` : `${months[monthIdx]} ${day}`;
+  const value = iso.trim();
+  if (!/^\d{4}-\d\d-\d\d/.test(value)) return iso;
+  const date = new Date(value.length === 10 ? `${value}T12:00:00` : value);
+  if (!Number.isFinite(date.valueOf())) return iso;
+  return (includeYear ? fullDate : shortDate).format(date);
+}
+
+const localClock = (seconds: boolean) => new Intl.DateTimeFormat("en-US", {
+  hour: "numeric", minute: "2-digit", second: seconds ? "2-digit" : undefined, timeZoneName: "short",
+});
+const clock = localClock(false);
+const preciseClock = localClock(true);
+
+export function formatLocalTimestamp(iso: string | null | undefined, includeSeconds = false): string {
+  const value = iso?.trim();
+  if (!value) return "—";
+  if (/^\d{4}-\d\d-\d\d$/.test(value)) return formatShortDate(value, true);
+  const date = new Date(value);
+  if (!Number.isFinite(date.valueOf())) return value;
+  return `${fullDate.format(date)} · ${(includeSeconds ? preciseClock : clock).format(date)}`;
 }
 
 export function formatQty(value: string | number | null | undefined, decimals = 2): string {
@@ -126,8 +143,10 @@ export function validDate(value: unknown): value is string {
   return Number.isFinite(date.valueOf()) && date.toISOString().startsWith(value);
 }
 
-export function todayIsoDate(): string {
-  return localIsoDate(new Date());
+export function todayIsoDate(daysAhead = 0): string {
+  const today = new Date();
+  if (daysAhead) today.setDate(today.getDate() + daysAhead);
+  return localIsoDate(today);
 }
 
 export function localIsoDate(d: Date): string {

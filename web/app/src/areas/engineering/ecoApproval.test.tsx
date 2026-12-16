@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { screen, waitFor } from "@testing-library/react";
+import { formatLocalTimestamp } from "../../lib/format";
 import { jsonResp, renderLive } from "../../test/liveView";
 import { EcoDetailDrawer } from "./EcoDetailDrawer";
 
@@ -26,7 +27,10 @@ function mockDetail(opts: { signedEng: boolean; missing: string[]; checklistOpen
             : [],
           checklist: [],
           comments: [],
-          audit_events: [],
+          audit_events: [
+            { event_type: "eco.created", occurred_at: "2026-12-16T01:13:00Z", actor_name: "Kelly", payload: { reason: "quality_defect" } },
+            { event_type: "eco.workflow_snapshot_captured", recorded_at: "2026-12-15T19:14:00-06:00", actor_name: "Kelly" },
+          ],
           current_bom_lines: [],
           open_work_orders: [],
           approval_progress: {
@@ -39,13 +43,27 @@ function mockDetail(opts: { signedEng: boolean; missing: string[]; checklistOpen
       });
     }
     if (url.pathname.endsWith("/files")) return jsonResp({ ok: true, data: { files: [] } });
-    if (url.pathname.endsWith("/comments")) return jsonResp({ ok: true, data: { comments: [] } });
+    if (url.pathname.endsWith("/comments")) return jsonResp({ ok: true, data: { comments: [
+      { id: "note", created_at: "2026-12-16T01:15:00Z", author_name: "Sue", body: "Check packing." },
+    ] } });
     return jsonResp({ ok: true, data: {} });
   });
 }
 
 const drawer = <EcoDetailDrawer ecoId="ECO-9" onClose={vi.fn()} onOpenImplement={vi.fn()} workflows={[]} members={[]} liveItems={[]} />;
 const reviewer = { is_admin: true, can_review_eco: true, can_approve_eco: true, can_edit_engineering_master: true };
+
+it("orders comments and dated decisions by instant and shows the viewer’s local time", async () => {
+  mockDetail({ signedEng: false, missing: [], checklistOpen: 0 });
+  renderLive("mhc", "enterprise_mfg", drawer, { capabilities: reviewer });
+  await screen.findByText("Check packing.");
+  const history = screen.getByTestId("eco-activity-timeline");
+  expect(history.children[0]).toHaveTextContent("Quality defect");
+  expect(history.children[0]).toHaveTextContent(formatLocalTimestamp("2026-12-16T01:13:00Z"));
+  expect(history.children[1]).toHaveTextContent("Review rules saved");
+  expect(history.children[2]).toHaveTextContent(formatLocalTimestamp("2026-12-16T01:15:00Z"));
+  expect(history.children[2]).toHaveTextContent("Check packing.");
+});
 
 describe("Approving a change order's stage says what it does at the point of decision", () => {
   it("names what the change order still needs after this approval", async () => {

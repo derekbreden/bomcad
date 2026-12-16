@@ -18,7 +18,7 @@ import { DrawerModal } from "../../components/DrawerModal";
 import { RecordLink } from "../../components/RecordLink";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { DEMO_ENGINEERING_PARTS } from "../../data/demoWorkspace";
-import { arrayBufferToBase64, countOf, formatDualLength } from "../../lib/format";
+import { arrayBufferToBase64, countOf, formatDualLength, formatLocalTimestamp } from "../../lib/format";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
   CadClashPairDto,
@@ -783,7 +783,7 @@ export function FitChecksView() {
             { label: "Part", value: run.part_id || "—", mono: true },
             { label: "Model", value: modelName(run), mono: true },
             { label: "By", value: memberName(run.actor_id) },
-            { label: "When", value: run.created_at.slice(0, 16).replace("T", " "), mono: true },
+            { label: "When", value: formatLocalTimestamp(run.created_at) },
           ],
         },
       ],
@@ -1261,7 +1261,7 @@ export function FitChecksView() {
                   const v = (run.verdict || "").toLowerCase();
                   return (
                     <tr key={run.run_id} onClick={() => inspectRun(run)}>
-                      <td className="mono lead-on-phone nowrap">{run.created_at.slice(0, 16).replace("T", " ")}</td>
+                      <td className="lead-on-phone">{formatLocalTimestamp(run.created_at)}</td>
                       <td data-label="Assembly">{modelName(run)}</td>
                       <td data-label="Part">{run.part_id ? <RecordLink kind="part" id={run.part_id} /> : "File only"}</td>
                       <td data-label="Result">
