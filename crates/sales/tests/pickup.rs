@@ -4,7 +4,10 @@ use bomcad_books::{
     BooksInvoice,
     finance_service::{FinanceCaller, FinanceError, execute_books_op, open_books_workspace},
 };
-use bomcad_erp_core::{Actor, CompanyCode, EventFilter, EventStore, Qty, Role};
+use bomcad_erp_core::{
+    Actor, Checkpoint, CompanyCode, ErpResult, EventEnvelope, EventFilter, EventId, EventStore,
+    Qty, Role,
+};
 use bomcad_ledger::{
     LedgerService, MovementRequest, StockLedger, inventory_service::build_tenant_ledger_policy,
 };
@@ -524,4 +527,170 @@ fn same_receipt_sent_twice_returns_the_one_paid_sale() {
     );
     assert_eq!(shop.count("ar.receipt_posted"), 1);
     assert_eq!(shop.count("so.shipped"), 1);
+}
+
+/// Interleave pickup after the warehouse reads a FIFO layer, just before its issue posts.
+struct Warehouse<'a> {
+    shop: &'a Shop,
+    collected: std::sync::atomic::AtomicBool,
+}
+
+impl EventStore for Warehouse<'_> {
+    fn append_expected_all(
+        &self,
+        expected: &[(&str, &str, u64)],
+        events: &[EventEnvelope],
+    ) -> ErpResult<Vec<EventEnvelope>> {
+        if !self
+            .collected
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.shop.pickup(sale()).unwrap();
+        }
+        self.shop.db.append_expected_all(expected, events)
+    }
+    fn append(&self, events: &[EventEnvelope]) -> ErpResult<Vec<EventEnvelope>> {
+        self.shop.db.append(events)
+    }
+    fn query(&self, filter: &EventFilter) -> ErpResult<Vec<EventEnvelope>> {
+        self.shop.db.query(filter)
+    }
+    fn get(&self, id: EventId) -> ErpResult<Option<EventEnvelope>> {
+        self.shop.db.get(id)
+    }
+    fn latest_seq(&self) -> ErpResult<u64> {
+        self.shop.db.latest_seq()
+    }
+    fn save_checkpoint(&self, cp: &Checkpoint) -> ErpResult<()> {
+        self.shop.db.save_checkpoint(cp)
+    }
+    fn latest_checkpoint(&self, company: &CompanyCode) -> ErpResult<Option<Checkpoint>> {
+        self.shop.db.latest_checkpoint(company)
+    }
+}
+
+#[test]
+fn a_competing_warehouse_issue_cannot_consume_the_same_light_or_fifo_layer_twice() {
+    for replacement in [false, true] {
+        let shop = Shop::new(1);
+        let policy = build_tenant_ledger_policy(&shop.db, &"BIKES".into(), "warehouse").unwrap();
+        if replacement {
+            let next = MovementRequest::goods_receipt_po(
+                "BIKES",
+                "SHOP",
+                "Counter",
+                "LIGHT",
+                Qty::each(1),
+                Decimal::from(17),
+                date(),
+                "PO-10",
+            );
+            LedgerService::post_movement(&*shop.db, &shop.clerk, &policy, next).unwrap();
+        }
+        let warehouse = Warehouse {
+            shop: &shop,
+            collected: false.into(),
+        };
+        let issue = MovementRequest::sales_delivery(
+            "BIKES",
+            "SHOP",
+            "Counter",
+            "LIGHT",
+            Qty::each(1),
+            date(),
+            "Warehouse delivery",
+        );
+        let result = LedgerService::post_movement(&warehouse, &shop.clerk, &policy, issue);
+        if replacement {
+            assert_eq!(result.unwrap().total_value.amount, Decimal::from(17));
+        } else {
+            assert!(result.is_err());
+        }
+        assert_eq!(shop.count("stock.issued"), 1 + usize::from(replacement));
+        assert_eq!(shop.count("ar.receipt_posted"), 1);
+        assert_eq!(shop.stock(), Decimal::ZERO);
+        assert_eq!(shop.margin().goods_cost, Decimal::new(1125, 2));
+    }
+}
+
+#[test]
+fn walk_ins_and_pickups_can_only_issue_their_share_of_the_same_shelf() {
+    for available in [1, 2] {
+        let shop = Shop::new(available);
+        let mut walk_in = sale();
+        walk_in["receipt_id"] = json!("WALKIN");
+        let barrier = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let walk_in = scope.spawn(|| {
+                barrier.wait();
+                shop.books("books.counter.sale", walk_in)
+            });
+            barrier.wait();
+            shop.pickup(sale()).unwrap();
+            assert_eq!(walk_in.join().unwrap().is_ok(), available == 2);
+        });
+        assert_eq!(shop.stock(), Decimal::ZERO);
+        assert_eq!(shop.count("ar.receipt_posted"), available as usize);
+        assert_eq!(shop.count("stock.issued"), available as usize);
+        assert_eq!(shop.count("so.shipped"), 1);
+    }
+}
+
+#[test]
+fn unrelated_and_external_writes_recheck_the_snapshot_without_losing_either_commit() {
+    use std::cell::Cell;
+    let shop = Shop::new(1);
+    let peer = TenantDb::open(shop.db.path().unwrap()).unwrap();
+    let initial = shop.db.latest_seq().unwrap();
+    let attempts = Cell::new(0);
+    let committed: ErpResult<_> = shop.db.commit_from_snapshot(
+        || {
+            let order = shop
+                .db
+                .with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, "SO-1"))?
+                .unwrap();
+            let turn = attempts.get();
+            attempts.set(turn + 1);
+            std::thread::scope(|scope| match turn {
+                0 => {
+                    scope
+                        .spawn(|| shop.db.next_sequence("OTHER"))
+                        .join()
+                        .unwrap()
+                        .unwrap();
+                }
+                1 => {
+                    scope
+                        .spawn(|| {
+                            peer.with_writer_tx(|tx| {
+                                let mut latest =
+                                    MasterStore::get::<SalesOrderRecord>(tx, "SO-1")?.unwrap();
+                                latest.data.customer_po = Some("PO-CHANGED".into());
+                                MasterStore::update(tx, &latest.data, latest.version)?;
+                                Ok(())
+                            })
+                        })
+                        .join()
+                        .unwrap()
+                        .unwrap();
+                }
+                _ => {}
+            });
+            Ok(order)
+        },
+        |tx, mut row| {
+            row.data.payment_terms_days = 14;
+            MasterStore::update(tx, &row.data, row.version)
+        },
+    );
+    let order = committed.unwrap();
+    assert_eq!(attempts.get(), 3);
+    assert_eq!(order.data.customer_po.as_deref(), Some("PO-CHANGED"));
+    assert_eq!(order.data.payment_terms_days, 14);
+    assert_eq!(shop.db.next_sequence("OTHER").unwrap(), 2);
+    assert_eq!(shop.db.latest_seq().unwrap(), initial);
+    assert!(shop.pickup(sale()).is_err());
+    let mut body = sale();
+    body["order_version"] = json!(order.version);
+    shop.pickup(body).unwrap();
 }
