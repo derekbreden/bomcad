@@ -1,4 +1,4 @@
-import { currencyMinorUnits } from "../../lib/format";
+import { currencyMinorUnits, formatShortDate } from "../../lib/format";
 import type { CounterSale } from "../../types/counter";
 import { decimal } from "./receiptAmounts";
 
@@ -30,6 +30,10 @@ export interface CounterDay {
     source?: string; used?: bigint; memo?: string; tendered?: bigint;
   }[];
   unresolved: string[];
+}
+
+export function counterDayLabel(day: CounterDay, includeCompany = false) {
+  return [formatShortDate(day.date, true), includeCompany && day.company, day.plant, day.currency].filter(Boolean).join(" · ");
 }
 
 export function counterDocuments<T extends Invoice>(invoices: T[]) {

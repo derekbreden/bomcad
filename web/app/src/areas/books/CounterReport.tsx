@@ -11,7 +11,7 @@ import { extractLiveInvoices } from "./MoneyInView";
 import { CountDraft, useCountDraft } from "./components/CountDraft";
 import { CounterTotals } from "./components/CounterTotals";
 import { printLedgerTable } from "./components/booksExportUtils";
-import { afterReturns, counterDays, type CounterDay } from "./counterDays";
+import { afterReturns, counterDayLabel, counterDays, type CounterDay } from "./counterDays";
 import { decimal, moneyString } from "./receiptAmounts";
 import { itemQuantity, receiptItems } from "./receiptItems";
 import "./counterReport.css";
@@ -37,7 +37,6 @@ export function useCounterReport(enabled: boolean) {
 
 type Report = ReturnType<typeof useCounterReport>;
 type Invoices = NonNullable<Report["data"]>["invoices"];
-const location = (day: CounterDay) => [formatShortDate(day.date, true), day.plant, day.currency].join(" · ");
 
 export function CounterReport({ report }: { report: Report }) {
   const { activeTenantObj, activeTenant, activeCompany, navigate } = useAppState();
@@ -61,8 +60,8 @@ export function CounterReport({ report }: { report: Report }) {
       <div className="page-actions">
         {days.length > 1 ? <select className="select" aria-label="Day and location" value={day.key}
           onChange={e => { setKey(e.target.value); client.setQueryData(choice, e.target.value); }}>
-          {days.map(item => <option key={item.key} value={item.key}>{location(item)}</option>)}
-        </select> : day && <strong>{location(day)}</strong>}
+          {days.map(item => <option key={item.key} value={item.key}>{counterDayLabel(item)}</option>)}
+        </select> : day && <strong>{counterDayLabel(day)}</strong>}
         <button type="button" className="btn" onClick={refresh} aria-label="Refresh receipts" title="Refresh receipts" disabled={report.isFetching}>
           <RefreshCw size={14} />
         </button>
@@ -145,7 +144,7 @@ function SalesDay({ day, invoices, name, busy, refresh }: {
     if (!canPrint) return;
     const table = printLedgerTable({
       title: "Daily counter report" + (inBrowserSample ? " · Sample" : ""),
-      subtitle: [name, day.company, location(day)].join(" · "),
+      subtitle: [name, day.company, counterDayLabel(day)].join(" · "),
       headers: ["Record", "Item", "Payment", "Tax", "Amount"],
       rightAlignCols: [3, 4],
       rows: [

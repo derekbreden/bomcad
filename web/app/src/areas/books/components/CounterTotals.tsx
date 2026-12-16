@@ -1,8 +1,8 @@
 import { Fragment, useState } from "react";
 import { DrawerModal } from "../../../components/DrawerModal";
-import { countOf, formatMoney, formatShortDate } from "../../../lib/format";
+import { countOf, formatMoney } from "../../../lib/format";
 import { useAppState } from "../../../state/AppStateContext";
-import { afterReturns, countCash, type CounterDay } from "../counterDays";
+import { afterReturns, countCash, counterDayLabel, type CounterDay } from "../counterDays";
 import { moneyString } from "../receiptAmounts";
 import { CountDraft, useCountDraft } from "./CountDraft";
 import { CountPaper } from "./CountPaper";
@@ -17,10 +17,6 @@ interface Props {
   openDocument: (id: string) => void;
 }
 
-function label(day: CounterDay) {
-  return [formatShortDate(day.date, true), "Company " + day.company, "Location " + day.plant, day.currency].join(" · ");
-}
-
 export function CounterTotals({ days, busy, failed, refresh, openDocument, triggerLabel = "Counter totals" }: Props) {
   const { activeTenantObj, activeTenant } = useAppState();
   const shop = activeTenantObj?.legal_name?.trim() || activeTenant;
@@ -30,10 +26,11 @@ export function CounterTotals({ days, busy, failed, refresh, openDocument, trigg
   const ready = !busy && !failed && !day?.unresolved.length;
   const close = () => setKey("");
   if (!days.length) return null;
+  const multipleCompanies = days.some(item => item.company !== days[0].company);
   return <>
     <button type="button" className="btn" onClick={() => { setKey(days[0].key); refresh(); }}>{triggerLabel}</button>
     {day && <DrawerModal open width="md" title="Counter totals" testId="counter-totals"
-      subtitle={days.length === 1 ? shop + " · " + label(day) : shop} onClose={close} footer={<>
+      subtitle={[shop, !multipleCompanies && day.company, days.length === 1 && counterDayLabel(day)].filter(Boolean).join(" · ")} onClose={close} footer={<>
         <button type="button" className="btn" onClick={refresh} disabled={busy}>
           {busy ? "Updating…" : "Refresh receipts"}
         </button>
@@ -44,7 +41,7 @@ export function CounterTotals({ days, busy, failed, refresh, openDocument, trigg
         {days.length > 1 && <div className="field">
           <label htmlFor="register-day">Day and location</label>
           <select className="select" id="register-day" value={key} onChange={e => setKey(e.target.value)}>
-            {days.map(d => <option key={d.key} value={d.key}>{label(d)}</option>)}
+            {days.map(d => <option key={d.key} value={d.key}>{counterDayLabel(d, multipleCompanies)}</option>)}
           </select>
         </div>}
         {failed && <div role="alert">Couldn’t update this count. Refresh receipts to try again.</div>}

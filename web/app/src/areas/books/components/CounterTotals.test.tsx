@@ -37,10 +37,24 @@ afterEach(() => {
   sessionStorage.clear();
 });
 
+it("keeps the company in the heading when the drawer covers two days at the same shop", () => {
+  const sameShop = days.filter(d => d.company === "US01" && d.plant === "Main" && d.currency === "USD");
+  renderLive("garden", "smb_general", <CounterTotals days={sameShop} busy={false} failed={false}
+    refresh={vi.fn()} openDocument={vi.fn()} />);
+  click("Counter totals");
+  expect(screen.getByText("garden Industrial · US01")).toBeInTheDocument();
+  expect(screen.getAllByRole("option").map(o => o.textContent)).toEqual([
+    "Dec 15, 2026 · Main · USD", "Dec 14, 2026 · Main · USD",
+  ]);
+});
+
 it("keeps each cashier’s draft with the tenant, company, day, location and currency", () => {
   const first = renderLive("garden", "smb_general", <Register />);
   click("Counter totals");
   const select = (key: string) => enter("Day and location", key);
+  const labels = screen.getAllByRole("option").map(o => o.textContent);
+  expect(new Set(labels).size).toBe(days.length);
+  expect(labels).toContain("Dec 15, 2026 · US02 · Main · USD");
   const current = days[0].key;
   enter("Opening cash", "100");
   enter("Cash taken out", "5");
