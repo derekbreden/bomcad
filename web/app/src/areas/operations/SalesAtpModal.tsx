@@ -33,6 +33,7 @@ export interface SalesAtpInitialContext {
   requestedPlant: string;
   qtyRequested: string;
   requestedDate?: string;
+  onChecked?: (plant: string, date: string) => void;
   salesOrderId?: string;
   salesOrderLine?: number;
 }
@@ -222,10 +223,17 @@ function SalesAvailability({
     }
   };
 
+  const checked = initial?.onChecked && result && initial.partId === result.part_id
+    && Number(initial.qtyRequested) === Number(result.qty_requested) ? result : null;
+  function finish() {
+    if (checked) initial?.onChecked?.(checked.requested_plant, checked.requested_date);
+    onClose();
+  }
+
   return (
     <DrawerModal
       open={open}
-      onClose={onClose}
+      onClose={finish}
       variant="modal"
       width="xl"
       testId="sales-atp-modal"
@@ -241,8 +249,8 @@ function SalesAvailability({
       }
       footer={
         <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-          <button type="button" className="btn" onClick={onClose}>
-            Close
+          <button type="button" className={checked ? "btn btn-primary" : "btn"} onClick={finish}>
+            {checked ? `Use ${formatShortDate(checked.requested_date, true)} · ${checked.requested_plant}` : "Close"}
           </button>
         </div>
       }

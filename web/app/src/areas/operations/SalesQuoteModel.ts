@@ -17,7 +17,7 @@ export interface UnifiedQuoteRow {
   totalDisplay: string;
   convertedSoId?: string;
   customerPo?: string;
-  qtyOptions: Array<{ qty: string; unitPrice: string; setupFee: string; totalPrice: string; label?: string }>;
+  qtyOptions: Array<{ qty: string; unitPrice: string; setupFee: string; totalPrice: string; label?: string; leadDays?: number }>;
   lines: Array<{
     line_no: number;
     item_id?: string;
