@@ -7,7 +7,7 @@ import type {
 import type { MultiPlantPartDto } from "./InventoryRemnantsView";
 import { buildMaterials, type BuildPart, type PlantBalance } from "./buildMaterials";
 import { studyOf } from "./SalesStudy";
-import type { UnifiedQuoteRow } from "./SalesQuoteModel";
+import { nonStock, type UnifiedQuoteRow } from "./SalesQuoteModel";
 
 interface Orders { items: { id: string; data: SalesOrderRecord; archived: boolean; version: number }[] }
 export interface SampleSupply { parts: MultiPlantPartDto[]; builds?: Record<string, BuildPart[]> }
@@ -31,7 +31,7 @@ export function recordSampleQuote(client: QueryClient, tenant: string, company: 
 }
 
 export function sampleQuoteOrder(client: QueryClient, tenant: string, company: string, quote: UnifiedQuoteRow,
-  plant: string, customerPo: string, part: string, requestedDate: string) {
+  plant: string, customerPo: string, parts: Record<number, string>, requestedDate: string) {
   const customer = sampleData<{items: {data: CustomerRecord}[]}>(client, ["master-customers-cpq", tenant])
     .items.find(({data}) => data.id === quote.customerId)?.data;
   const orders = sampleData<Orders>(client, ["master-sales-orders", tenant]);
@@ -49,7 +49,7 @@ export function sampleQuoteOrder(client: QueryClient, tenant: string, company: s
     lines: quote.lines.map(({qty, ...line}, i) => ({
       ...line, qty_ordered: qty, qty_shipped: "0", requested_date: requestedDate,
       configuration_json: { ...line.configuration_json, quote_id: quote.id },
-      item_id: (i === 0 && variant) || line.item_id || line.configured_sku || part,
+      item_id: (i === 0 && variant) || line.item_id || line.configured_sku || parts[line.line_no],
       configured_sku: i === 0 && variant ? variant : line.configured_sku,
     })),
   };
@@ -127,8 +127,9 @@ export function refreshSampleSupply(client: QueryClient, tenant: string, company
       const qty = Math.max(0, Number(line.qty_ordered) - Number(line.qty_shipped ?? 0));
       const ahead = Number(plant?.open_demand_qty ?? 0);
       const available = Math.max(0, Number(plant?.available ?? 0) - ahead);
-      const short = decimal(Math.max(0, qty - available));
-      allocate(plant, qty);
+      const kind = items.find(item => item.id === line.item_id)?.kind;
+      const short = nonStock(kind) ? "0" : decimal(Math.max(0, qty - available));
+      if (!nonStock(kind)) allocate(plant, qty);
       if (short !== "0") blockers.push({
         line_no: line.line_no, code: "STOCK_PARTIAL_SHORTAGE", department: "Operations", severity: "error",
         title: `${line.item_id} · ${short} ${line.unit} short`,
@@ -139,7 +140,7 @@ export function refreshSampleSupply(client: QueryClient, tenant: string, company
         ...line, part_id: line.item_id, qty_shipped: line.qty_shipped ?? "0", qty_open: decimal(qty),
         on_hand: plant?.unrestricted ?? "0", available: decimal(available), earlier_demand: decimal(ahead),
         shortfall: short, short_by_date: short,
-        status: short === "0" ? "available" : available > 0 ? "partial" : "short",
+        status: kind && nonStock(kind) ? kind : short === "0" ? "available" : available > 0 ? "partial" : "short",
       };
     });
     const diagnostics: SalesOrderDiagnosticsResponse = {

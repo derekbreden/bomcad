@@ -2,15 +2,19 @@ import { useState } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
-import type { CustomerRecord } from "../../types/domain";
+import type { CustomerRecord, ItemKind } from "../../types/domain";
 import type { SalesCustomer, SalesItem } from "./SalesQuoteModel";
 import { normalizeOrderUnit, VALID_UNITS } from "./SalesQuoteModel";
 
-async function addRecord<T extends { id: string }>(
+export function salesCustomersKey(tenant: string, company: string, live: boolean) {
+  return live ? ["master-customers-cpq", tenant, company] : ["master-customers-cpq", tenant];
+}
+
+async function addRecord<T extends { id: string; company: string }>(
   client: QueryClient, live: boolean, tenant: string, kind: "items" | "customers", record: T,
 ) {
   const master = ["master", tenant, kind];
-  const sales = [kind === "items" ? "master-items-sales" : "master-customers-cpq", tenant];
+  const sales = kind === "items" ? ["master-items-sales", tenant] : salesCustomersKey(tenant, record.company, live);
   const key = !live && kind === "items" ? master : sales;
   type List = { items: { id: string; data: T; version: number; archived: boolean }[]; total?: number };
   const existing = client.getQueryData<List>(key);
@@ -40,6 +44,8 @@ export function NewCustomer({ live, sender, customers, tenant, company, onClose,
   const [name, setName] = useState(sender?.name ?? "");
   const [email, setEmail] = useState(sender?.email ?? "");
   const [phone, setPhone] = useState("");
+  const [address, setAddress] = useState({street: "", city: "", state: "", postal_code: "", country_iso2: "US"});
+  const [billHere, setBillHere] = useState(false);
   const [terms, setTerms] = useState("30");
   const [code, setCode] = useState(() => {
     let n = customers.length + 101;
@@ -54,6 +60,9 @@ export function NewCustomer({ live, sender, customers, tenant, company, onClose,
     try {
       const customer = {
         id: code.trim(), name: name.trim(), email: email.trim() || undefined,
+        ...((address.street.trim() || address.city.trim()) && {
+          shipping_address: address, billing_address: billHere ? address : undefined,
+        }),
         phone: phone.trim() || undefined, company, code: code.trim(), payment_terms_days: Number(terms), customer_tier: "Standard",
       };
       onCreated(await addRecord(client, live, tenant, "customers", customer));
@@ -82,6 +91,17 @@ export function NewCustomer({ live, sender, customers, tenant, company, onClose,
             <input className="input" required type="number" min="0" max="365" value={terms} onChange={(e) => setTerms(e.target.value)} />
           </label>
         </div>
+        <details>
+          <summary style={{cursor: "pointer"}}>Delivery address</summary>
+          <div className="sq-section" style={{paddingTop: 10}}>
+            {([["street", "Street"], ["city", "City"], ["state", "State or province"], ["postal_code", "Postal code"], ["country_iso2", "Country code"]] as const)
+              .map(([field, title]) => <label key={field} className="sq-field">{title}
+                <input className="input" value={address[field]} maxLength={field === "country_iso2" ? 2 : undefined}
+                  onChange={e => setAddress({...address, [field]: e.target.value})}/>
+              </label>)}
+            <label><input type="checkbox" checked={billHere} onChange={e => setBillHere(e.target.checked)}/> Use for billing too</label>
+          </div>
+        </details>
         {error && <p role="alert">{error}</p>}
         <div className="sq-actions">
           <button type="button" className="btn" disabled={busy} onClick={onClose}>Cancel</button>
@@ -100,7 +120,7 @@ export function NewQuoteItem({ live, tenant, company, name, price, unit, lockUni
   const client = useQueryClient();
   const [label, setLabel] = useState(name);
   const [sku, setSku] = useState("");
-  const [kind, setKind] = useState("");
+  const [kind, setKind] = useState<ItemKind | "">("");
   const [cost, setCost] = useState("");
   const [sell, setSell] = useState(price ?? "");
   const [busy, setBusy] = useState(false);
@@ -131,7 +151,7 @@ export function NewQuoteItem({ live, tenant, company, name, price, unit, lockUni
             <input required autoFocus className="input" value={sku} onChange={(e) => setSku(e.target.value)} />
           </label>
           <label className="sq-field">Item type
-            <select className="input" required value={kind} onChange={(e) => setKind(e.target.value)}>
+            <select className="input" required value={kind} onChange={(e) => setKind(e.target.value as ItemKind | "")}>
               <option value="">Choose type</option>
               <option value="manufactured">Manufactured</option>
               <option value="purchased">Purchased</option>

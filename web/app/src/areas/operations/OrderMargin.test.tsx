@@ -72,6 +72,31 @@ it("bills only the four remaining delivered valves and uses the order’s exact 
   expect(sessionStorage.getItem("bomcad.books.focusInvoiceId")).toBe("INV-SO-17-2");
 });
 
+it("bills completed labor as a service alongside delivered goods and keeps the cost open", async () => {
+  const writes: Record<string, unknown>[] = [];
+  const order = { ...sale, lines: [...sale.lines, {
+    line_no: 2, item_id: "INSTALL", description: "Installation", qty_ordered: "8", qty_shipped: "8", unit: "hr", unit_price: "95",
+  }] };
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const path = new URL(String(input), "http://localhost").pathname;
+    if (path.endsWith("/orders/SO-17/margin")) return ok({
+      ...view, lines: [...view.lines, {line_no: 2, unbilled: "8", uncosted: "8"}],
+    });
+    if (path.endsWith("/op/books.invoices.create")) writes.push(JSON.parse(String(init?.body)));
+    return ok({});
+  });
+  renderLive("midwest", "enterprise_mfg", <OrderMargin order={order} kinds={new Map([["INSTALL", "service"]])}/>);
+  expect(await screen.findByText(/Missing cost for 8 hr · Installation/)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Invoice delivery" }));
+  const drawer = within(await screen.findByTestId("create-invoice-drawer"));
+  expect(drawer.getByText("Installation (hr)")).toBeVisible();
+  fireEvent.click(drawer.getByTestId("submit-create-invoice-btn"));
+  await waitFor(() => expect(writes[0]).toMatchObject({ lines: [
+    {part_id: "V1", quantity: "4", is_service: false},
+    {part_id: "INSTALL", quantity: "8", is_service: true, unit_price: "95"},
+  ] }));
+});
+
 it("recovers a posted invoice whose order link is missing and shows missing goods cost separately", async () => {
   const invoice = {kind: "invoice", reference: "INV-SO-17-2", date: "2026-04-06", amount: "200", detail: "PO D-84"};
   const start = {...view, available: [invoice], lines: [{...view.lines[0], uncosted: "1"}]};

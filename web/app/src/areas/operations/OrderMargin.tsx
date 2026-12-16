@@ -9,6 +9,7 @@ import { emitNavHints } from "../../lib/navHints";
 import { useAppState } from "../../state/AppStateContext";
 import type { SalesOrderRecord } from "../../types/domain";
 import { CreateInvoiceModal, type DeliveryInvoice } from "../books/components/InvoiceModals";
+import { nonStock } from "./SalesQuoteModel";
 import { sampleMargin, type SampleDelivery } from "./sampleMargin";
 import { BatchHistory, MarginChange } from "./BatchHistory";
 import { cashEntry, deliveryResult, postedMargin, type History, type Margin as View, type Entry } from "./marginFacts";
@@ -26,20 +27,23 @@ const labels: Record<string, string> = {
 const bookKinds = ["invoice", "credit", "exchange"];
 const expenses = ["freight", "packaging", "labor", "outside", "other"];
 
-export function OrderMargin({ order, history }: { order: SalesOrderRecord; history?: History }) {
+type CatalogKinds = ReadonlyMap<string, string>;
+
+export function OrderMargin({ order, history, kinds }: { order: SalesOrderRecord; history?: History; kinds?: CatalogKinds }) {
   const { activeTenant, liveAuthenticated } = useAppState();
-  if (inBrowserSample) return <SampleMargin order={order} history={history} tenant={activeTenant} />;
+  if (inBrowserSample) return <SampleMargin kinds={kinds} order={order} history={history} tenant={activeTenant} />;
   if (!liveAuthenticated) return null;
-  return <PostedMargin order={order} history={history} tenant={activeTenant} />;
+  return <PostedMargin kinds={kinds} order={order} history={history} tenant={activeTenant} />;
 }
 
 interface Props {
+  kinds?: CatalogKinds;
   order: SalesOrderRecord;
   tenant: string;
   history?: History;
 }
 
-function SampleMargin({ order, tenant, history }: Props) {
+function SampleMargin({ order, tenant, history, kinds }: Props) {
   const client = useQueryClient();
   const costKey = ["sample-order-costs", tenant, order.company, order.id];
   const {data: deliveries = []} = useQuery<SampleDelivery[]>({
@@ -59,10 +63,10 @@ function SampleMargin({ order, tenant, history }: Props) {
     }
     return Promise.resolve();
   }
-  return <MarginPanel order={order} history={history} view={sampleMargin(order, deliveries, costs)} save={save} />;
+  return <MarginPanel kinds={kinds} order={order} history={history} view={sampleMargin(order, deliveries, costs)} save={save} />;
 }
 
-function PostedMargin({ order, tenant, history }: Props) {
+function PostedMargin({ order, tenant, history, kinds }: Props) {
   const client = useQueryClient();
   const { path, options } = postedMargin(tenant, order);
   const { queryKey } = options;
@@ -87,10 +91,10 @@ function PostedMargin({ order, tenant, history }: Props) {
       throw error;
     }
   }
-  return <MarginPanel order={order} history={history} view={view} save={save} />;
+  return <MarginPanel kinds={kinds} order={order} history={history} view={view} save={save} />;
 }
 
-function invoiceFor(order: SalesOrderRecord, view: View, invoiceId: string): DeliveryInvoice {
+function invoiceFor(order: SalesOrderRecord, view: View, invoiceId: string, kinds?: CatalogKinds): DeliveryInvoice {
   return {
     customerId: order.customer_id,
     customerName: view.customer_name,
@@ -100,9 +104,11 @@ function invoiceFor(order: SalesOrderRecord, view: View, invoiceId: string): Del
     },
     lines: order.lines.flatMap(line => {
       const remaining = view.lines.find(l => l.line_no === line.line_no)?.unbilled;
+      const work = kinds?.get(line.item_id) === "service";
+      const description = line.description.trim() || line.item_id;
       return remaining && Number(remaining) > 0 ? [{
-        part_id: line.item_id, description: line.description.trim() || line.item_id,
-        quantity: remaining, unit_price: line.unit_price,
+        part_id: line.item_id, description: work && line.unit !== "ea" ? `${description} (${line.unit})` : description,
+        quantity: remaining, unit_price: line.unit_price, is_service: work,
       }] : [];
     }),
   };
@@ -112,7 +118,8 @@ function ratio(value: number, sales: number) {
   return sales > 0 ? ` · ${(100 * value / sales).toFixed(1)}%` : "";
 }
 
-function MarginPanel({ order, view, history, save }: {
+function MarginPanel({ order, view, history, save, kinds }: {
+  kinds?: CatalogKinds;
   history?: History;
   order: SalesOrderRecord;
   view: View;
@@ -131,6 +138,12 @@ function MarginPanel({ order, view, history, save }: {
   const shipped = order.lines.some(line => Number(line.qty_shipped) > 0);
   const open = expanded ?? shipped;
   const needsCost = view.lines.filter(l => Number(l.uncosted) > 0);
+  const work = order.lines.some(line => nonStock(kinds?.get(line.item_id)));
+  const missingLabel = (lineNo: number, qty: string) => {
+    const line = order.lines.find(l => l.line_no === lineNo);
+    return line && nonStock(kinds?.get(line.item_id))
+      ? `${Number(qty)} ${line.unit} · ${line.description}` : `${Number(qty)} × ${line?.item_id}`;
+  };
   const unbilled = view.lines.some(l => Number(l.unbilled) > 0);
   const invoiceId = `INV-${order.id}-${view.entries.filter(e => e.kind === "invoice").length + 1}`;
   const priorInvoice = view.available.some(e => e.reference === invoiceId && e.kind === "invoice");
@@ -149,7 +162,7 @@ function MarginPanel({ order, view, history, save }: {
   const expenseTypes = new Set(view.entries.filter(e => expenses.includes(e.kind)).map(e => e.kind));
   const costTitle = expenseTypes.size === 1 ? labels[Array.from(expenseTypes)[0]] : "Additional costs";
   const summary = !shipped ? planned : result != null ? (inBrowserSample ? "Estimated on deliveries" : "Delivered margin")
-    : view.gaps.length ? "Review delivery" : needsCost.length ? "Missing goods cost" : "Unbilled delivery";
+    : view.gaps.length ? "Review delivery" : needsCost.length ? (work ? "Missing cost" : "Missing goods cost") : "Unbilled delivery";
   const summaryValue = shipped ? result : estimate == null ? undefined : Number(estimate);
   const summarySales = shipped ? (inBrowserSample ? delivered : net) : Number(view.order_value);
   function clear() {
@@ -188,7 +201,7 @@ function MarginPanel({ order, view, history, save }: {
   const invoiceButton = view.can_invoice && !priorInvoice && (
     <button type="button" className="btn btn-primary" disabled={pending} onClick={() => {
       clear();
-      setInvoice(invoiceFor(order, view, invoiceId));
+      setInvoice(invoiceFor(order, view, invoiceId, kinds));
     }}><ReceiptText size={14} /> Invoice delivery</button>
   );
   const included = (value: number | string, label: string) => (
@@ -214,7 +227,7 @@ function MarginPanel({ order, view, history, save }: {
         </div>
         {included(view.order_value, "Selling price")}
         {view.estimated_cost == null
-          ? <p className="om-muted">No estimate for {view.lines.filter(l => l.estimated_unit_cost == null).map(l => order.lines.find(s => s.line_no === l.line_no)?.item_id).join(", ")}.</p>
+          ? <p className="om-muted">{quote ? "No cost estimate at quote time for " : "No cost estimate on the order for "}{view.lines.filter(l => l.estimated_unit_cost == null).map(l => order.lines.find(s => s.line_no === l.line_no)?.item_id).join(", ")}.</p>
           : <>
             {included(-Number(view.estimated_cost), view.materials_only ? "Estimated materials" : "Estimated cost")}
             <div className="om-pair om-sum"><span>{planned}</span><span>{money(estimate!)}{ratio(Number(estimate), Number(view.order_value))}</span></div>
@@ -229,7 +242,9 @@ function MarginPanel({ order, view, history, save }: {
               {included(net, "Net sales")}
             </>}
           </>}
-          {included(-Number(view.goods_cost), inBrowserSample ? "Estimated cost of goods" : needsCost.length ? "Known cost of goods" : "Cost of goods")}
+          {included(-Number(view.goods_cost), work
+            ? (inBrowserSample ? "Estimated line costs" : needsCost.length ? "Known line costs" : "Cost of delivered items")
+            : (inBrowserSample ? "Estimated cost of goods" : needsCost.length ? "Known cost of goods" : "Cost of goods"))}
           {Number(view.return_cost_change) !== 0 && included(-Number(view.return_cost_change), "Returns and replacements")}
         </>}
         {extra > 0 && included(-extra, costTitle)}
@@ -245,7 +260,7 @@ function MarginPanel({ order, view, history, save }: {
         {!inBrowserSample && unbilled && <p className="om-muted">To invoice · {view.lines.filter(l => Number(l.unbilled) > 0).map(l =>
           `${Number(l.unbilled)} × ${order.lines.find(s => s.line_no === l.line_no)?.item_id}`).join(", ")}</p>}
         {needsCost.map(l => <p className="om-gap" key={l.line_no}>
-          Missing cost for {Number(l.uncosted)} × {order.lines.find(s => s.line_no === l.line_no)?.item_id}.
+          Missing cost for {missingLabel(l.line_no, l.uncosted)}.
         </p>)}
         {view.gaps.map((gap, index) => <p key={index} className="om-gap">{gap}</p>)}
         {priorInvoice && <p className="om-gap">{invoiceId} is in Books. Link it to this order.</p>}
@@ -254,7 +269,7 @@ function MarginPanel({ order, view, history, save }: {
           <div className="om-pair om-label"><strong>Records</strong><span>Before tax</span></div>
           {records.map((entry, i) => <div className="om-record" key={entry.entry_id ?? i}>
             <div>
-              <span>{labels[entry.kind]} · </span>
+              <span>{work && entry.kind === "shipment" ? "Delivery" : work && entry.kind === "goods" ? "Direct cost" : labels[entry.kind]} · </span>
               {bookKinds.includes(entry.kind) ? linkButton(entry) : entry.reference}
               <small>{[formatShortDate(entry.date, true), expenses.includes(entry.kind) ? null : entry.detail].filter(Boolean).join(" · ")}</small>
             </div>
@@ -328,7 +343,7 @@ function MarginPanel({ order, view, history, save }: {
           <label className="field">Cost to include
             <select className="select" value={category} onChange={e => setCategory(e.target.value)}>
               {!inBrowserSample && needsCost.map(l => <option key={l.line_no} value={`goods-${l.line_no}`}>
-                Goods · {Number(l.uncosted)} × {order.lines.find(s => s.line_no === l.line_no)?.item_id}
+                {work ? "Delivery" : "Goods"} · {missingLabel(l.line_no, l.uncosted)}
               </option>)}
               {expenses.map(k => <option key={k} value={k}>{labels[k]}</option>)}
             </select>

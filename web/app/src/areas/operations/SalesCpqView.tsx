@@ -50,7 +50,7 @@ import {
   triggerBlobDownload,
   countOf,
 } from "../../lib/format";
-import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
+import { consumeNavHint, emitNavHints, peekNavHint, useNavHintListener } from "../../lib/navHints";
 import { useShowSapCodes } from "../../lib/preferences";
 import { getProfileConfig } from "../../lib/profiles";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
@@ -82,8 +82,8 @@ import { SalesCustomFamilyDrawer } from "./SalesCustomFamilyDrawer";
 import { exportRowsToCsv } from "../books/components/booksExportUtils";
 import { useSalesCheck } from "./useSalesCheck";
 import { SalesQuotes } from "./SalesQuotes";
-import { normalizeOrderUnit, type QuoteStart, type UnifiedQuoteRow } from "./SalesQuoteModel";
-import { NewQuoteItem } from "./SalesQuoteRecords";
+import { nonStock, normalizeOrderUnit, type QuoteStart, type UnifiedQuoteRow } from "./SalesQuoteModel";
+import { NewQuoteItem, salesCustomersKey } from "./SalesQuoteRecords";
 import { quoteStudyKey, type QuoteStudy } from "../engineering/quoteStudy";
 import { usePageAddress } from "../../lib/usePageAddress";
 import { reviewForStudy } from "../issues/StudyReview";
@@ -1941,13 +1941,14 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   // Award Quote Drawer
   const [awardQuoteTarget, setAwardQuoteTarget] = useState<UnifiedQuoteRow | null>(null);
   const [awardPlant, setAwardPlant] = useState("");
-  const [awardPartId, setAwardPartId] = useState("");
-  const [addAwardPart, setAddAwardPart] = useState(false);
-  const missingAwardItems = awardQuoteTarget?.source === "sales_quote"
-    ? awardQuoteTarget.lines.filter((line) => !line.item_id && !line.configured_sku)
-    : [];
-  const needsAwardPart = missingAwardItems.length > 0 ||
-    (awardQuoteTarget?.mode === "mutually_exclusive_qty_breaks" && !awardQuoteTarget.lines.length);
+  const [awardParts, setAwardParts] = useState<Record<number, string>>({});
+  const [addAwardPart, setAddAwardPart] = useState<number | null>(null);
+  const tierAward = awardQuoteTarget?.mode === "mutually_exclusive_qty_breaks";
+  const missingAwardItems = awardQuoteTarget?.source !== "sales_quote" ? [] :
+    tierAward && !awardQuoteTarget.lines.length
+      ? [{ line_no: 10, unit: "ea", unit_price: awardQuoteTarget.qtyOptions[0]?.unitPrice, description: awardQuoteTarget.title }]
+      : awardQuoteTarget.lines.filter((line) => !line.item_id && !line.configured_sku);
+  const newAwardItem = missingAwardItems.find(line => line.line_no === addAwardPart);
   const [awardSelectedQty, setAwardSelectedQty] = useState("50");
   const [awardCustomerPo, setAwardCustomerPo] = useState("");
   const [awardCreateWo, setAwardCreateWo] = useState(false);
@@ -2009,6 +2010,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
       setAtpInitial(null);
       setAtpModalOpen(true);
     } else if (page === "customers" || page === "customer360") {
+      setOrderDrawerOpen(false);
       setSubtab("customers");
     } else if (page === "configurator") {
       setSubtab("configurator");
@@ -2025,21 +2027,22 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     return () => window.removeEventListener("hashchange", onRoute);
   }, [openSalesPage, workspace]);
   useNavHintListener(() => {
-    let hint = "";
-    try { hint = sessionStorage.getItem("bomcad.sales.tab") ?? ""; } catch { /* No session storage. */ }
-    const isOrderHint = hint === "orders" || hint === "atp";
-    const isQuoteHint = hint === "quotes" || hint === "configurator" || hint === "new";
-    if ((isQuoteHint && workspace !== "quotes") || (isOrderHint && workspace !== "orders")) return;
+    const hint = peekNavHint("bomcad.sales.tab");
+    const customerId = peekNavHint("bomcad.sales.focusCustomerId");
+    const orders = customerId || hint === "customers" || hint === "customer360" || hint === "orders" || hint === "atp" || hint === "price-lists";
+    const quotes = hint === "quotes" || hint === "configurator" || hint === "new";
+    if ((quotes && workspace !== "quotes") || (orders && workspace !== "orders")) return;
     if (hint) {
       consumeNavHint("bomcad.sales.tab");
       openSalesPage(hint);
     }
-    const customerId = consumeNavHint("bomcad.sales.focusCustomerId");
-    if (customerId) {
-      setSelectedCustomerId(customerId);
-      setSubtab("customers");
-    }
     if (workspace === "orders") {
+      if (customerId) {
+        consumeNavHint("bomcad.sales.focusCustomerId");
+        setSelectedCustomerId(customerId);
+        openSalesPage("customers");
+        return;
+      }
       const id = consumeNavHint("bomcad.sales.focusOrderId");
       if (id) openOrder(id);
       const pick = consumeNavHint("bomcad.sales.stock");
@@ -2303,7 +2306,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   });
 
   const customersQuery = useQuery({
-    queryKey: ["master-customers-cpq", activeTenant],
+    queryKey: salesCustomersKey(activeTenant, activeCompany, isLiveServerConnected),
     queryFn: () =>
       bomcadApi.listMaster<ExtendedCustomerRecord>(activeTenant, "customers", {
         company: activeCompany,
@@ -2401,8 +2404,27 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   );
 
   // Derived master data
-  const liveCustomers = useMemo(() => customersQuery.data?.items ?? [], [customersQuery.data]);
+  const focusedAccount = useQuery({
+    queryKey: ["master-customers-cpq", activeTenant, activeCompany, selectedCustomerId],
+    initialData: null,
+    enabled: liveAuthenticated && subtab === "customers" && !!selectedCustomerId && customersQuery.isSuccess &&
+      !customersQuery.data.items.some(({ id }) => id === selectedCustomerId),
+    queryFn: async () => {
+      const { items } = await bomcadApi.listMaster<ExtendedCustomerRecord>(activeTenant, "customers", {
+        company: activeCompany, search: selectedCustomerId ?? "",
+      });
+      return items.find(({ id }) => id === selectedCustomerId) ?? null;
+    },
+    retry: false,
+  });
+  const liveCustomers = useMemo(() => {
+    const accounts = customersQuery.data?.items ?? [];
+    return liveAuthenticated && focusedAccount.data && !accounts.some(({ id }) => id === focusedAccount.data?.id)
+      ? [focusedAccount.data, ...accounts] : accounts;
+  }, [customersQuery.data, focusedAccount.data, liveAuthenticated]);
   const liveItems = useMemo(() => itemsQuery.data?.items ?? [], [itemsQuery.data]);
+  const kinds = useMemo(() => new Map(liveItems.map(item => [item.id, item.data.kind])), [liveItems]);
+  const includesWork = (order: ExtendedSalesOrderRecord) => order.lines.some(line => nonStock(kinds.get(line.item_id)));
   const livePlants = useMemo(() => plantsQuery.data?.items ?? [], [plantsQuery.data]);
   const orderLoading = salesOrdersQuery.isLoading || customersQuery.isLoading || itemsQuery.isLoading || plantsQuery.isLoading;
   useEffect(() => {
@@ -3127,7 +3149,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     const lot = source?.lot ?? "";
     const unavailable = lot !== "" && !stock?.has(lot);
     const qty = (shipLineQtys[line.line_no] ?? "0").trim();
-    return { line, plant, partKey, warehouses, warehouse, qty, lots, withoutLot, lot, unavailable };
+    return { line, plant, partKey, warehouses, warehouse, qty, lots, withoutLot, lot, unavailable,
+      work: nonStock(kinds.get(line.item_id)) };
   }) ?? [];
 
   const changeShipWarehouse = (lines: number[], warehouse: string) => {
@@ -3145,9 +3168,13 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     setShipErrorBanner(null);
 
     const linesToShip: ShipSalesOrderRequest["lines"] = [];
-    for (const { line, warehouse, qty, lots, withoutLot, lot, unavailable } of shippingLines) {
+    for (const { line, warehouse, qty, lots, withoutLot, lot, unavailable, work } of shippingLines) {
       const quantity = parseDecimal(qty);
       if (!(quantity > 0)) continue;
+      if (work) {
+        linesToShip.push({ line_no: line.line_no, quantity_shipped: qty });
+        continue;
+      }
       if (!warehouse.trim()) {
         setShipErrorBanner(`Enter the warehouse for ${line.item_id} on line ${line.line_no}.`);
         document.getElementById(`ship-line-sloc-${line.line_no}`)?.focus();
@@ -4634,13 +4661,17 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   const focusedQuote = unifiedQuotes.find((quote) => quote.id === focusedQuoteId);
   const corrections = useQuoteCorrections(activeTenant, activeCompany, unifiedQuotes, subtab === "quotes" && canStartSale);
   const currentRecord = workspace === "quotes" ? focusedQuoteId : orderDrawerOpen ? selectedSoId : null;
-  usePageAddress(activeTenant, subtab === workspace && !editingQuote ?
-    "#operations/" + workspace + (currentRecord ? "/" + encodeURIComponent(currentRecord) : "") : undefined);
+  const salesAddress = subtab === "customers"
+    ? "#operations/sales/customers" + (selectedCustomerId ? "/" + encodeURIComponent(selectedCustomerId) : "")
+    : subtab === workspace && !editingQuote
+      ? "#operations/" + workspace + (currentRecord ? "/" + encodeURIComponent(currentRecord) : "")
+      : undefined;
+  usePageAddress(activeTenant, salesAddress);
   const beginOrder = (q: UnifiedQuoteRow, selectedPlant: string, reference: string, checkedDate?: string) => {
     if ((!isLiveServerConnected && !inBrowserSample) || getQuoteAwardBlockReason(q, todayIsoDate())) return;
-    setAddAwardPart(false);
+    setAddAwardPart(null);
     setAwardQuoteTarget(q);
-    setAwardPartId("");
+    setAwardParts({});
     const plant = q.lines.find((l) => l.is_configured_mto)?.configured_routing_json?.plant;
     setAwardPlant(typeof plant === "string" ? plant : selectedPlant);
     setAwardCustomerPo(reference);
@@ -4690,7 +4721,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
           throw new Error("Review the engineering decision before placing this order.");
         }
         createdSoId = sampleQuoteOrder(queryClient, activeTenant, activeCompany, awardQuoteTarget,
-          awardPlant, awardCustomerPo, awardPartId, awardShip);
+          awardPlant, awardCustomerPo, awardParts, awardShip);
       } else if (isMasterPersisted) {
         const res = await bomcadApi.awardSalesQuote(activeTenant, awardQuoteTarget.id, {
           selected_qty:
@@ -4699,7 +4730,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               : awardQuoteTarget.lines[0]?.qty || "1",
           company: activeCompany,
           plant: awardPlant || undefined,
-          part_id: needsAwardPart ? awardPartId.trim() : undefined,
+          part_id: tierAward ? awardParts[missingAwardItems[0]?.line_no] : undefined,
+          line_parts: !tierAward && missingAwardItems.length ? awardParts : undefined,
           customer_po: awardCustomerPo.trim() || undefined,
           create_work_order: awardCreateWo,
           requested_ship_date: awardShip,
@@ -6228,6 +6260,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             const custObj = customerMap.get(activeSelectedOrder.customer_id);
             const orderTotal = computeOrderTotal(activeSelectedOrder);
             const account = activeDiagnostics?.customer;
+            const stockItem = activeSelectedOrder.lines.find(line => !nonStock(kinds.get(line.item_id)))?.item_id;
             const money = (amount: string) => formatMoney(amount, activeSelectedOrder.currency);
             const statusMeta = humanOrderStatus(activeSelectedOrder.status);
             const shipClosed = isOrderClosedStatus(activeSelectedOrder.status);
@@ -6631,16 +6664,12 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                       </div>
                     ) : (
                     <div className="drawer-actions-row">
-                      {inBrowserSample && !shipClosed && !shipBlocked && activeSelectedOrder.lines.length > 0 && (
-                        <>
-                        {activeDiagnostics?.can_ship && activeSelectedOrder.status === "confirmed" &&
-                          <SampleShipment key={activeSelectedOrder.id} tenant={activeTenant} order={activeSelectedOrder}/>}
-                        <button type="button" className="btn" data-testid="so-view-stock"
-                          onClick={() => viewStock(activeSelectedOrder.lines[0].item_id)}>
-                          View {activeSelectedOrder.lines[0].item_id} in inventory
-                        </button>
-                        </>
-                      )}
+                      {inBrowserSample && !shipClosed && !shipBlocked && activeDiagnostics?.can_ship && activeSelectedOrder.status === "confirmed" &&
+                        <SampleShipment key={activeSelectedOrder.id} tenant={activeTenant} order={activeSelectedOrder}/>}
+                      {inBrowserSample && !shipClosed && stockItem && <button type="button" className="btn" data-testid="so-view-stock"
+                        onClick={() => viewStock(stockItem)}>
+                        View {stockItem} in inventory
+                      </button>}
                       {!inBrowserSample && !shipClosed && !shipBlocked && activeDiagnostics?.can_ship && caps.can_post_stock && (
                         <button
                           type="button"
@@ -6650,7 +6679,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                           onClick={() => openShipDrawerFor(activeSelectedOrder)}
                         >
                           <Truck size={13} />
-                          <span>Ship order</span>
+                          <span>{includesWork(activeSelectedOrder) ? "Record delivery" : "Ship order"}</span>
                         </button>
                       )}
 
@@ -6826,7 +6855,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                     {inBrowserSample ? <SampleBuild order={activeSelectedOrder}/> :
                       !shipClosed && !!activeSelectedOrder.lines[0]?.configuration_json?.study &&
                         <ProductionBuild key={"build-" + activeSelectedOrder.id} order={activeSelectedOrder}/>}
-                    <OrderMargin key={activeSelectedOrder.id} order={activeSelectedOrder} history={{
+                    <OrderMargin kinds={kinds} key={activeSelectedOrder.id} order={activeSelectedOrder} history={{
                       orders: salesOrderEntries.map(e => e.data), quotes: unifiedQuotes, onOrder: openOrder, onQuote: openQuote,
                     }}/>
                     {stagedApprovalBanner &&
@@ -7400,6 +7429,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                                 parseDecimal(line.qty_ordered) * parseDecimal(line.unit_price);
                               const netShortfall = parseDecimal(avail?.short_by_date ?? avail?.shortfall ?? "0");
                               const stockStatus = avail?.status;
+                              const work = nonStock(kinds.get(line.item_id));
                               const isConfiguredMto = Boolean(
                                 line.is_configured_mto || line.configured_sku,
                               );
@@ -7444,7 +7474,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                                       {line.description}
                                     </div>
                                     {line.requested_date && (
-                                      <div className="cell-muted num">Ship {formatShortDate(line.requested_date, true)}</div>
+                                      <div className="cell-muted num">{work ? "Due" : "Ship"} {formatShortDate(line.requested_date, true)}</div>
                                     )}
                                   </td>
                                   <td data-label="Quantity" className="r mono num" style={{ fontSize: "12px" }}>
@@ -7457,12 +7487,12 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                                         style={{ fontSize: 11, marginTop: 1 }}
                                         data-testid={`so-line-shipped-${line.line_no}`}
                                       >
-                                        {line.qty_shipped} shipped
+                                        {line.qty_shipped} {work ? "complete" : "shipped"}
                                       </div>
                                     )}
                                   </td>
                                   <td data-label="Stock">
-                                    <span
+                                    {work ? (kinds.get(line.item_id) === "service" ? "Service" : "Non-inventory") : <span
                                       className={`status-signal ${
                                         stockStatus === "available"
                                           ? "ok"
@@ -7475,7 +7505,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                                       <span>
                                         {avail ? `${avail.available} available now` : "Not checked"}
                                       </span>
-                                    </span>
+                                    </span>}
                                     {avail?.expected_receipts?.map((w) => (
                                       <div key={w.id} className="cell-muted num" style={{ fontSize: 11, marginTop: 1 }}>
                                         {w.qty} due {formatShortDate(w.due_date)}
@@ -7491,7 +7521,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                                   <td className="r row-actions" onClick={(e) => e.stopPropagation()}>
                                     <RowActionMenu
                                       overflow={[
-                                        {
+                                        ...(!work ? [{
                                           label: "Check availability",
                                           testId: `so-line-atp-${line.line_no}`,
                                           disabled: lineOpenQty <= 0,
@@ -7501,7 +7531,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                                           label: "View in inventory",
                                           testId: `so-line-inventory-${line.line_no}`,
                                           onClick: () => viewStock(line.item_id),
-                                        },
+                                        }] : []),
                                         ...(!shipClosed &&
                                         isLiveServerConnected &&
                                         canEditOrders
@@ -8215,6 +8245,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               canRevise={!caps.is_agent && (caps.can_write_sales || caps.can_configure_quote || caps.is_admin)}
               canOrder={canStartSale && (isLiveServerConnected || inBrowserSample) && !getQuoteAwardBlockReason(focusedQuote, todayIsoDate())}
               canCreateItem={inBrowserSample || canEditCatalog}
+              kinds={kinds}
               busy={quoteLifecycleBusyId === focusedQuote.id}
               onRecord={(action, email, notes) => handleQuoteLifecycleAction(focusedQuote.id, action, email, notes)}
               onRevise={() => openQuoteReviseModal(focusedQuote)}
@@ -10933,15 +10964,14 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         </form>
       </DrawerModal>
 
-      {addAwardPart && awardQuoteTarget && <NewQuoteItem live={isLiveServerConnected} lockUnit tenant={activeTenant} company={activeCompany}
-        name={missingAwardItems[0]?.description ?? awardQuoteTarget.title}
-        unit={missingAwardItems[0]?.unit} price={missingAwardItems[0]?.unit_price}
-        onClose={() => setAddAwardPart(false)} onCreated={(item) => {
-          setAwardPartId(item.id);
-          setAddAwardPart(false);
+      {newAwardItem && <NewQuoteItem live={isLiveServerConnected} lockUnit tenant={activeTenant} company={activeCompany}
+        name={newAwardItem.description} unit={newAwardItem.unit} price={newAwardItem.unit_price}
+        onClose={() => setAddAwardPart(null)} onCreated={(item) => {
+          setAwardParts(parts => ({ ...parts, [newAwardItem.line_no]: item.id }));
+          setAddAwardPart(null);
         }} />}
       <DrawerModal
-        open={Boolean(awardQuoteTarget) && !addAwardPart}
+        open={Boolean(awardQuoteTarget) && !newAwardItem}
         onClose={() => setAwardQuoteTarget(null)}
         title={`Order from ${awardQuoteTarget?.id ?? ""}`}
         subtitle={awardQuoteTarget?.title}
@@ -10958,7 +10988,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               className="btn btn-primary"
               disabled={
                 submittingAward ||
-                (needsAwardPart && !awardPartId) ||
+                missingAwardItems.some(line => !awardParts[line.line_no]) ||
                 Boolean(
                   awardQuoteTarget &&
                     getQuoteAwardBlockReason(awardQuoteTarget, todayIsoDate()),
@@ -10979,25 +11009,19 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
       >
         <form id="award-quote-form" onSubmit={(e) => void handleAwardQuote(e)} className="form-grid">
           {awardQuoteTarget && <QuoteSummary quote={awardQuoteTarget} />}
-          {needsAwardPart && (
-            <div className="field" style={{ gridColumn: "1 / -1" }}>
-              <label htmlFor="award-part">
-                {missingAwardItems.length === 1
-                  ? `Catalog part for ${missingAwardItems[0].description}`
-                  : missingAwardItems.length > 1
-                    ? `One catalog part for lines ${missingAwardItems.map((l) => l.line_no).join(", ")}`
-                    : "Catalog part for this order"}
-              </label>
-              {missingAwardItems.length > 1 && <small>For different parts, revise the quote before creating the order.</small>}
-              <select id="award-part" className="select" value={awardPartId} required onChange={(e) => setAwardPartId(e.target.value)}>
-                <option value="">Choose a part…</option>
-                {liveItems.filter((it) => !it.archived).map(({ id, data }) => <option key={id} value={id}>{id} · {data.name}</option>)}
-                {awardPartId && !liveItems.some((it) => it.id === awardPartId) && <option value={awardPartId}>{awardPartId}</option>}
+          {missingAwardItems.map(line => (
+            <div className="field" key={line.line_no} style={{ gridColumn: "1 / -1", minWidth: 0 }}>
+              <label htmlFor={`award-part-${line.line_no}`}>Catalog item for {line.description}</label>
+              <select id={`award-part-${line.line_no}`} className="select" required value={awardParts[line.line_no] ?? ""}
+                onChange={e => setAwardParts({ ...awardParts, [line.line_no]: e.target.value })}>
+                <option value="">Choose an item sold in {line.unit}…</option>
+                {liveItems.filter(it => !it.archived && it.data.base_unit === line.unit)
+                  .map(({ id, data }) => <option key={id} value={id}>{id} · {data.name}</option>)}
               </select>
-              {(inBrowserSample || canEditCatalog) && missingAwardItems.length <= 1 && <button type="button" className="btn-link"
-                onClick={() => setAddAwardPart(true)}>+ New catalog item</button>}
+              {(inBrowserSample || canEditCatalog) && <button type="button" className="btn-link"
+                onClick={() => setAddAwardPart(line.line_no)}>+ New catalog item</button>}
             </div>
-          )}
+          ))}
           {awardQuoteTarget && awardQuoteTarget.qtyOptions.length > 0 && (
             <div className="field" style={{ gridColumn: "1 / -1" }}>
               <label htmlFor="award-qty">Selected Break Quantity</label>
@@ -11092,7 +11116,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
           setShipOrderTarget(null);
           setShipErrorBanner(null);
         }}
-        title={`Ship order ${shipOrderTarget?.id ?? ""}`}
+        title={`${shipOrderTarget && includesWork(shipOrderTarget) ? "Record delivery for" : "Ship order"} ${shipOrderTarget?.id ?? ""}`}
         subtitle="Posting reduces stock on hand and records the cost of goods sold."
         width="lg"
         testId="ship-sales-order-drawer"
@@ -11117,7 +11141,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               title={!caps.can_post_stock ? "Warehouse or shipping permission required to post goods issue" : undefined}
             >
               <Truck size={13} />
-              <span>{submittingShip ? "Shipping…" : "Post shipment"}</span>
+              <span>{submittingShip ? "Posting…" : shippingLines.some(l => l.work) ? "Confirm delivery" : "Post shipment"}</span>
             </button>
           </div>
         }
@@ -11144,7 +11168,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
           )}
 
           <div className="field" style={{ gridColumn: "1 / -1", maxWidth: 220 }}>
-            <label htmlFor="ship-date">Ship date</label>
+            <label htmlFor="ship-date">{shippingLines.some(l => l.work) ? "Delivery date" : "Ship date"}</label>
             <input
               id="ship-date"
               type="date"
@@ -11158,13 +11182,13 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               Each plant will post a separate shipment.
             </div>
           )}
-          {shippingLines.map(({ line, plant, warehouses, warehouse, qty, lots, withoutLot, lot, unavailable }) => {
+          {shippingLines.map(({ line, plant, warehouses, warehouse, qty, lots, withoutLot, lot, unavailable, work }) => {
             const number = line.line_no;
-            const hasLotChoice = lots.length > 0 || unavailable;
+            const hasLotChoice = !work && (lots.length > 0 || unavailable);
             const shipping = parseDecimal(qty) > 0;
             const required = parseDecimal(qty) > withoutLot;
             const otherLines = shippingLines.filter((other) =>
-              other.plant === plant && other.warehouse !== warehouse && parseDecimal(other.qty) > 0 &&
+              !other.work && other.plant === plant && other.warehouse !== warehouse && parseDecimal(other.qty) > 0 &&
               plantWarehouseIndex.lotsByWarehouse.has(JSON.stringify([...other.partKey, warehouse])),
             );
             const warehouseId = `ship-line-sloc-${number}`;
@@ -11189,10 +11213,10 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                   <div style={{ marginTop: 4, overflowWrap: "anywhere" }}>{line.description}</div>
                 )}
                 <div style={{ marginTop: 4, color: "var(--ink-secondary)", fontSize: 12 }}>
-                  {line.qty_ordered} {line.unit} ordered · {line.qty_shipped ?? "0"} shipped
+                  {line.qty_ordered} {line.unit} ordered · {line.qty_shipped ?? "0"} {work ? "complete" : "shipped"}
                 </div>
                 <div style={{ display: "flex", flexWrap: "wrap", alignItems: "flex-start", gap: 10, marginTop: 12 }}>
-                  <div className="field" style={{ flex: "1 1 160px", minWidth: 0 }}>
+                  {!work && <div className="field" style={{ flex: "1 1 160px", minWidth: 0 }}>
                     <label htmlFor={warehouseId}>Warehouse</label>
                     {warehouses.length > 0 ? (
                       <select
@@ -11216,7 +11240,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                         onChange={(e) => changeShipWarehouse([number], e.target.value)}
                       />
                     )}
-                  </div>
+                  </div>}
                   <div style={{ display: "flex", gap: 10, flex: hasLotChoice ? "2 1 340px" : "0 0 110px", minWidth: 0 }}>
                     {hasLotChoice && (
                       <div className="field" style={{ flex: 1, minWidth: 0 }}>
@@ -11243,14 +11267,14 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                       </div>
                     )}
                     <div className="field" style={{ flex: hasLotChoice ? "0 0 clamp(88px, 28%, 110px)" : 1, minWidth: 0 }}>
-                      <label htmlFor={qtyId}>Ship now ({line.unit})</label>
+                      <label htmlFor={qtyId}>{work ? "Complete" : "Ship now"} ({line.unit})</label>
                       <input
                         id={qtyId}
                         type="number"
                         min={0}
                         step="any"
                         className="input mono num"
-                        aria-label={`Ship now for line ${number} (${line.unit})`}
+                        aria-label={`${work ? "Complete" : "Ship now"} for line ${number} (${line.unit})`}
                         value={qty}
                         onChange={(e) => {
                           const value = e.target.value;
@@ -11261,7 +11285,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                     </div>
                   </div>
                 </div>
-                {otherLines.length > 0 && shipping && (
+                {!work && otherLines.length > 0 && shipping && (
                   <button
                     type="button"
                     className="btn-link"

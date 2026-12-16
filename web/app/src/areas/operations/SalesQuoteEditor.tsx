@@ -14,7 +14,7 @@ import { DeliveryCheck } from "./DeliveryCheck";
 import { requestedShipDate, revisionLine, studyOf } from "./SalesStudy";
 import { checkCorrection } from "./quoteCorrections";
 import { CorrectionTerms } from "./QuoteCorrection";
-import { normalizeOrderUnit } from "./SalesQuoteModel";
+import { normalizeOrderUnit, VALID_UNITS, nonStock } from "./SalesQuoteModel";
 import { makeEntry, readInquiry, readQuoteSheet, type QuoteEntry } from "./SalesQuoteInput";
 import type { QuoteStart, SalesCustomer, SalesItem, UnifiedQuoteRow } from "./SalesQuoteModel";
 
@@ -342,13 +342,17 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, origin
               onClick={() => setEntries(entries.filter((_, j) => i !== j))}><Trash2 size={14} /></button>
             <input aria-label={`Description ${i + 1}`} placeholder="Description shown on the quote" className="input sq-description" value={entry.description}
               onChange={(e) => update(i, { description: e.target.value })} />
-            {repeat && <PriceComparison order={repeat} entries={entries} entry={entry}
+            {repeat && <PriceComparison tracked={!nonStock(item?.kind)} order={repeat} entries={entries} entry={entry}
               current={lookup.isFetching ? NaN : priced[i].unit}
               unitCost={lookup.isFetching ? NaN : priced[i].cost / amount(entry.quantity)}
               stock={stock.isError || stock.isFetching ? [] : (stock.data?.parts ?? []) as MultiPlantPartDto[]}
               useLast={price => update(i, {price})}/>}
-            {!item && (!live || canAddItems) && <div className="sq-source">
-              <button type="button" className="btn-link" onClick={() => setNewItemFor(i)}>+ New catalog item</button>
+            {!item && <div className="sq-source">
+              <label>Unit <select aria-label={`Unit for line ${i + 1}`} value={entry.unit} className="select"
+                onChange={e => update(i, {unit: e.target.value})}>
+                {VALID_UNITS.map(unit => <option key={unit}>{unit}</option>)}
+              </select></label>
+              {(!live || canAddItems) && <button type="button" className="btn-link" onClick={() => setNewItemFor(i)}>+ New catalog item</button>}
             </div>}
             {item && (!revision || i > 0) && <div className="sq-source">
               {lookup.isError ? <span>Price check unavailable. Confirm the price or <button type="button" className="btn-link" onClick={() => void lookup.refetch()}>try again</button>.</span>

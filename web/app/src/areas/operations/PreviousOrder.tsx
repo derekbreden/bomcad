@@ -33,9 +33,9 @@ export function SourceOrder({quote, onOpen}: {quote: UnifiedQuoteRow; onOpen: (i
     </button> : null;
 }
 
-export function PriceComparison({ order, entries, entry, current, unitCost, stock, useLast }: {
+export function PriceComparison({ order, entries, entry, current, unitCost, tracked, stock, useLast }: {
   order: SalesOrderRecord; entries: QuoteEntry[]; entry: QuoteEntry; current: number; unitCost: number;
-  stock: MultiPlantPartDto[]; useLast: (price: string) => void;
+  tracked: boolean; stock: MultiPlantPartDto[]; useLast: (price: string) => void;
 }) {
   const line = order.lines.find(l => l.line_no === entry.previousLine);
   if (!line) return null;
@@ -53,7 +53,7 @@ export function PriceComparison({ order, entries, entry, current, unitCost, stoc
     <div><span>Estimated unit cost</span>
       <span>{Number.isFinite(priorCost) ? formatMoney(priorCost, order.currency) : "Unknown"} → {Number.isFinite(unitCost) ? formatMoney(unitCost) : "Unknown"}</span>
     </div>
-    {!line.is_configured_mto && (shelf ? <div>
+    {tracked && !line.is_configured_mto && (shelf ? <div>
       <span>{shelf.plant} · {stockQty(shelf.free)} free now
         {shelf.demand > 0 && " · " + stockQty(shelf.demand) + " committed"}
         {shelf.reserve > 0 && " · " + stockQty(shelf.reserve) + " safety stock"}</span>

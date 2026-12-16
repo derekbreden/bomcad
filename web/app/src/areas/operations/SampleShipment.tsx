@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Truck } from "lucide-react";
-import type { SalesOrderDiagnosticsResponse, SalesOrderRecord } from "../../types/domain";
+import type { ItemRecord, SalesOrderDiagnosticsResponse, SalesOrderRecord } from "../../types/domain";
 import { todayIsoDate } from "../../lib/format";
 import { sampleIssue } from "./InventorySample";
+import { nonStock } from "./SalesQuoteModel";
 import { refreshSampleSupply } from "./SalesSampleOrders";
 import type { SampleDelivery } from "./sampleMargin";
 
@@ -20,14 +21,20 @@ export function shipSampleOrder(client: QueryClient, tenant: string, company: st
     throw new Error("Check this order’s availability before shipping.");
   }
   const picks = order.lines.map(line => ({
-    part: line.item_id, quantity: Number(line.qty_ordered) - Number(line.qty_shipped ?? 0), unit: line.unit,
+    line_no: line.line_no, part: line.item_id, quantity: Number(line.qty_ordered) - Number(line.qty_shipped ?? 0), unit: line.unit,
   }));
-  const costs = sampleIssue(client, tenant, company, order.plant_id, picks, order.id, "shipment");
+  const stock = picks.filter(p => !nonStock(info.line_availability.find(l => l.line_no === p.line_no)?.status));
+  const costs = stock.length ? sampleIssue(client, tenant, company, order.plant_id, stock, order.id, "shipment") : [];
+  const items = client.getQueryData<{ items: { data: ItemRecord }[] }>(["master", tenant, "items"])?.items;
   const delivery: SampleDelivery = {
     id: "DEL-" + order.id, date: todayIsoDate(),
-    lines: picks.map(({ quantity }, i) => ({
-      line_no: order.lines[i].line_no, qty: String(quantity), unit_cost: (costs[i] / quantity).toFixed(6),
-    })),
+    lines: picks.map(pick => {
+      const cost = costs[stock.indexOf(pick)];
+      const unitCost = cost === undefined
+        ? items?.find(({ data }) => data.id === pick.part)?.data.standard_unit_cost_6dp
+        : (cost / pick.quantity).toFixed(6);
+      return { line_no: pick.line_no, qty: String(pick.quantity), unit_cost: unitCost };
+    }),
   };
   const shipped: SalesOrderRecord = {
     ...order, status: "shipped", lines: order.lines.map(line => ({ ...line, qty_shipped: line.qty_ordered })),
@@ -45,12 +52,16 @@ export function SampleShipment({ tenant, order }: { tenant: string; order: Sales
   const client = useQueryClient();
   const [reviewing, setReviewing] = useState(false);
   const [error, setError] = useState("");
+  const info = client.getQueryData<SalesOrderDiagnosticsResponse>(["sales-order-diagnostics", tenant, order.id, order.company]);
+  const complete = (lineNo: number) => nonStock(info?.line_availability.find(l => l.line_no === lineNo)?.status);
+  const work = order.lines.some(line => complete(line.line_no));
   if (!reviewing) return <button type="button" className="btn btn-primary" onClick={() => setReviewing(true)}>
-    <Truck size={14}/> Ship order
+    <Truck size={14}/> {work ? "Record delivery" : "Ship order"}
   </button>;
   return <section className="sq-shipment" aria-label="Confirm shipment">
-    <strong>Ship from {order.plant_id}</strong>
+    <strong>{work ? "Complete this delivery" : "Ship from " + order.plant_id}</strong>
     {order.lines.map(line => <div key={line.line_no}>
+      {work && (complete(line.line_no) ? "Complete " : "Ship ")}
       {Number(line.qty_ordered) - Number(line.qty_shipped ?? 0)} {line.unit} · {line.description}
     </div>)}
     {error && <p role="alert">{error}</p>}
@@ -61,7 +72,7 @@ export function SampleShipment({ tenant, order }: { tenant: string; order: Sales
         } catch (e) {
           setError(e instanceof Error ? e.message : "Check stock before shipping.");
         }
-      }}>Confirm shipment</button>
+      }}>{work ? "Confirm delivery" : "Confirm shipment"}</button>
       <button className="btn-link" type="button" onClick={() => { setReviewing(false); setError(""); }}>Cancel</button>
     </div>
   </section>;

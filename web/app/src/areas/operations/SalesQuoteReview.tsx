@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowRight, Check, Download, FileText, History, Mail, Share2 } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { formatMoney, formatShortDate, triggerBlobDownload } from "../../lib/format";
-import type { UnifiedQuoteRow } from "./SalesQuoteModel";
+import { nonStock, type UnifiedQuoteRow } from "./SalesQuoteModel";
 import { SourceOrder } from "./PreviousOrder";
 import { DeliveryCheck } from "./DeliveryCheck";
 import { requiredParts, requestedShipDate, studyOf } from "./SalesStudy";
@@ -31,6 +31,7 @@ interface ReviewProps {
   canRevise: boolean;
   canOrder: boolean;
   canCreateItem: boolean;
+  kinds?: ReadonlyMap<string, string>;
   busy: boolean;
   onRecord: (action: RecordAction, email?: string, notes?: string) => Promise<boolean>;
   onOrder: (plant: string, reference: string, date?: string) => void;
@@ -42,7 +43,7 @@ interface ReviewProps {
   onHistory: () => void;
 }
 
-export function SalesQuoteReview({ tenant, company, seller, quote, original, correction, onOpenQuote, onCorrect, email, live, canWrite, canRevise, canOrder, canCreateItem, busy, onRecord, onOrder, plants, onCheck, onOpenOrder, onRevise, onHistory }: ReviewProps) {
+export function SalesQuoteReview({ tenant, company, seller, quote, original, correction, onOpenQuote, onCorrect, email, live, canWrite, canRevise, canOrder, canCreateItem, kinds, busy, onRecord, onOrder, plants, onCheck, onOpenOrder, onRevise, onHistory }: ReviewProps) {
   const [recipient, setRecipient] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<RecordAction | null>(null);
   const [notes, setNotes] = useState("");
@@ -52,6 +53,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
   const routing = quote.lines.find((line) => line.is_configured_mto)?.configured_routing_json?.plant;
   const plant = typeof routing === "string" ? routing : selectedPlant || (plants.length === 1 ? plants[0].id : "");
   const demand = requiredParts(quote);
+  for (const id of demand.keys()) if (nonStock(kinds?.get(id))) demand.delete(id);
   const study = studyOf(quote);
   const decision = useStudyDecision(tenant, study);
   const approved = study && decision.data && approvedChange(decision.data.issue, study) && !decision.isFetching && !decision.isError;
