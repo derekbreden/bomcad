@@ -42,18 +42,23 @@ export function materialCatalog(company: string, plant: string, date: string, ca
   return { items, children, ambiguous };
 }
 
-/** A changed order consumes its reviewed components, never the stock of the original revision. */
-export function buildMaterials(study: BatchRequirements, plant: string, catalog: ItemRecord[], boms: BomRecord[], stock: MultiPlantPartDto[]) {
-  const date = study.effectiveDate;
-  const { items, children, ambiguous } = materialCatalog(study.company, plant, date, catalog, boms);
+type CatalogBatch = { bom: BomRecord; effectiveDate: string; quantity: number };
+
+export function buildMaterials(batch: BatchRequirements | CatalogBatch, plant: string, catalog: ItemRecord[], boms: BomRecord[], stock: MultiPlantPartDto[]) {
+  const date = batch.effectiveDate;
+  const company = "bom" in batch ? batch.bom.company : batch.company;
+  const { items, children, ambiguous } = materialCatalog(company, plant, date, catalog, boms);
   const balances = new Map(stock.map(p => [p.part_id, p.by_plant.find(b => b.plant_id === plant)]));
   const data = { bomByParent: children, itemById: items, stockByPart: new Map(), date };
-  const root = boms.find(b => b.company === study.company && b.id === study.bomId && b.parent_item_id === study.partId &&
-    (!b.plant_id || b.plant_id === plant) && b.revision === study.fromRevision && effectiveOn(b, date));
+  const root = "bom" in batch ? batch.bom :
+    boms.find(b => b.company === company && b.id === batch.bomId && b.parent_item_id === batch.partId &&
+      (!b.plant_id || b.plant_id === plant) && b.revision === batch.fromRevision && effectiveOn(b, date));
+  const partId = "bom" in batch ? batch.bom.parent_item_id : batch.partId;
 
   // Rebuild from the reviewed line so that fixed quantities, scrap and rounding survive a size change.
   function sizing() {
-    const e = study.evidence;
+    if ("bom" in batch) return (qty: number) => buildPlan(batch.bom, qty, data);
+    const e = batch.evidence;
     if (!root || !e) return;
     const lines = root.lines.filter(l => l.component_item_id === e.currentPart && effectiveOn(l, date) &&
       Number(l.qty_per) === Number(e.currentQty) && l.unit === e.unit);
@@ -61,8 +66,8 @@ export function buildMaterials(study: BatchRequirements, plant: string, catalog:
     const revised = { ...root, lines: root.lines.map(l => l === lines[0]
       ? { ...l, component_item_id: e.proposedPart, qty_per: e.proposedQty } : l) };
     const size = (qty: number) => buildPlan(revised, qty, data);
-    const saved = new Map(study.components.map(c => [c.part_id + "|" + c.unit, c]));
-    const evaluated = size(study.quantity).components;
+    const saved = new Map(batch.components.map(c => [c.part_id + "|" + c.unit, c]));
+    const evaluated = size(batch.quantity).components;
     if (evaluated.length === saved.size &&
       evaluated.every(c => {
         const reviewed = saved.get(c.part_id + "|" + c.unit);
@@ -73,11 +78,11 @@ export function buildMaterials(study: BatchRequirements, plant: string, catalog:
   const resize = sizing();
 
   function plan(quantity: number, incoming?: ReadonlyMap<string, number>, spendReserve = false) {
-    const inputs = quantity === study.quantity ? study.components : resize?.(quantity).components;
+    const inputs = !("bom" in batch) && quantity === batch.quantity ? batch.components : resize?.(quantity).components;
     if (!inputs?.length) throw new Error("Reopen the engineering study to check quantities for another batch size.");
     const parts = new Map<string, BuildPart>();
     const dependent = new Map<string, Components>();
-    const stack = new Set([study.partId]);
+    const stack = new Set([partId]);
 
     // Gather a shared assembly's demand across every parent before expanding its missing units.
     function visit(id: string) {
@@ -146,7 +151,7 @@ export function buildMaterials(study: BatchRequirements, plant: string, catalog:
       return duration + longest;
     }
     for (const [id, children] of dependent) durations.set(id, elapsed(id, children));
-    return { parts: [...parts.values()], shopDays: elapsed(study.partId, inputs) };
+    return { parts: [...parts.values()], shopDays: elapsed(partId, inputs) };
   }
   function reprice(quantity: number) {
     if (!root || !resize) return;

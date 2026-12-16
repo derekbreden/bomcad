@@ -1,4 +1,5 @@
 import { inBrowserSample } from "../../lib/browserSample";
+import { usePageAddress } from "../../lib/usePageAddress";
 import { useEffect, useMemo, useState } from "react";
 import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, GitBranch, Layers, Pencil, Plus, ShoppingCart, Sparkles, Trash2 } from "lucide-react";
@@ -22,6 +23,7 @@ import type {
 } from "../../types/domain";
 import type { MultiPlantPartDto } from "../operations/InventoryRemnantsView";
 import { ChangeStudy, changeableLines } from "./ChangeStudy";
+import { BuildQueue } from "./BuildQueue";
 import "./bomEditor.css";
 import { buildPlan, componentUsage, coveredAssemblies, materialCost, materialQty, standardCost, type BomExplosionLine, type PartStock, type PlantStock } from "./buildPlan";
 
@@ -135,13 +137,6 @@ function normalizeRustUnit(raw: string | undefined): string {
   return VALID_RUST_UNITS.has(lower) ? lower : "ea";
 }
 
-function setStudyAddress(open: boolean) {
-  const hash = "#engineering/materials" + (open ? "?tab=change" : "");
-  if (window.location.hash === hash) return;
-  window.history.replaceState(window.history.state, "", hash);
-  window.dispatchEvent(new Event("bomcad:sample-address"));
-}
-
 export function MaterialsBomView() {
   const queryClient = useQueryClient();
   const caps = useCapabilities();
@@ -179,6 +174,8 @@ export function MaterialsBomView() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [study, setStudy] = useState<{ tenant: string; component?: string }>();
   const [poModalOpen, setPoModalOpen] = useState(false);
+  const [queueTenant, setQueueTenant] = useState("");
+  const queueOpen = !!queueTenant && queueTenant === activeTenant;
   const [poVendorId, setPoVendorId] = useState("");
   const [poExpectedDate, setPoExpectedDate] = useState(() => todayIsoDate(14));
   const [poSaveAsDraft, setPoSaveAsDraft] = useState(!canIssuePoDirectly);
@@ -268,8 +265,13 @@ export function MaterialsBomView() {
 
   useNavHintListener(() => {
     const tab = consumeNavHint("bomcad.materials.tab");
+    if (tab === "builds") {
+      setStudy(undefined);
+      setQueueTenant(activeTenant);
+    }
     if (tab === "where-used") setWhereUsedOpen(true);
     if (tab === "change") {
+      setQueueTenant("");
       const bom = consumeNavHint("bomcad.materials.assembly");
       if (bom) {
         setSelectedBomId(bom);
@@ -279,16 +281,8 @@ export function MaterialsBomView() {
     }
   });
 
-  useEffect(() => {
-    if (!inBrowserSample || study?.tenant !== activeTenant) return;
-    const timer = window.setTimeout(() => setStudyAddress(true), 0);
-    return () => window.clearTimeout(timer);
-  }, [study, activeTenant]);
-
-  const closeStudy = () => {
-    setStudy(undefined);
-    if (inBrowserSample) setStudyAddress(false);
-  };
+  usePageAddress(activeTenant, "#engineering/materials" +
+    (queueOpen ? "?tab=builds" : study?.tenant === activeTenant ? "?tab=change" : ""));
 
   const itemById = useMemo(() => {
     const map = new Map<string, ItemRecord>();
@@ -864,6 +858,8 @@ export function MaterialsBomView() {
   const bomLoading = isLiveServerConnected && (bomsQuery.isLoading || itemsQuery.isLoading || multiPlantQuery.isLoading);
   const studyLines = activeBom && changeableLines(activeBom, planData.date);
   const canStudy = activeBom && studyLines && studyLines.length > 0;
+  const canQueue = activeBom && activeBom.company === activeCompany && bomPlantId &&
+    Array.isArray(multiPlantQuery.data?.parts) && !multiPlantQuery.error && !itemsQuery.error && !bomsQuery.error;
   const showPoAction = canCreatePo && buyShortageLines.length > 0;
   const showProposeAction = isLiveServerConnected && canRunAnalyzer && !canCreatePo && buyShortageLines.length > 0;
 
@@ -871,8 +867,11 @@ export function MaterialsBomView() {
     <>
       <div className="view-header">
         <h1 className="view-title">Materials &amp; Bill of Materials</h1>
-        {(canStudy || (canEditBom && (activeBom || !isLiveServerConnected))) && (
+        {(canStudy || canQueue || (canEditBom && (activeBom || !isLiveServerConnected))) && (
           <div className="view-actions">
+            {canQueue && <button className="btn" type="button" onClick={() => setQueueTenant(activeTenant)}>
+              <Layers size={13} /> Plan several builds
+            </button>}
             {canStudy && (
               <button className="btn" type="button" onClick={() => setStudy({ tenant: activeTenant, component: selectedId ?? undefined })}>
                 <GitBranch size={13} /> Preview change
@@ -914,7 +913,7 @@ export function MaterialsBomView() {
           selected={study.component}
           canDraft={liveAuthenticated && caps.can_edit_engineering_master && activeCompany === activeBom.company}
           canQuote={inBrowserSample || (liveAuthenticated && caps.can_write_sales && !caps.is_agent && activeCompany === activeBom.company)}
-          onClose={closeStudy}
+          onClose={() => setStudy(undefined)}
           onDraft={() => {
             setStudy(undefined);
             handleReviseViaEco();
@@ -922,6 +921,10 @@ export function MaterialsBomView() {
         />
       ) : null}
 
+      {queueOpen && activeBom && canQueue && <BuildQueue key={activeTenant + "/" + bomPlantId}
+        source={{ company: activeCompany, plant: bomPlantId, date: planData.date, boms: liveBoms,
+          items: liveItems, stock: multiPlantQuery.data!.parts as MultiPlantPartDto[] }}
+        first={{ bomId: activeBom.id, name: "", quantity: buildQty }} close={() => setQueueTenant("")}/>}
       {(!isLiveServerConnected || liveBoms.length > 0) && (
       <div className="bom-build-line">
         <div className="bom-assembly">

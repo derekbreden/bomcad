@@ -77,7 +77,8 @@ export function startQuery(studio: StudioId, start?: Start) {
 
 export function sampleDownload(page: DestinationId, tenant: string, hash: string, params: URLSearchParams) {
   const requested = requestedStart(params);
-  const task = !hash && requested?.page === page ? requested : sampleStart(page, hash);
+  const returnedToPage = requested?.page === page && hash === "#" + requested.route.split("?")[0];
+  const task = requested?.page === page && (!hash || returnedToPage) ? requested : sampleStart(page, hash);
   const sameCompany = (start: Start) => sampleCompanies[start.sample].slug === tenant;
   const studio = studioFor(page);
   const match = task && sameCompany(task) ? task :

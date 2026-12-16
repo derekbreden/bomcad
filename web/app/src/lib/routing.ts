@@ -420,9 +420,9 @@ export function resolveRouteTarget(
     return { destination: "eng.parts", area: "engineering", tenant, rawPath: cleaned,
       navHints: { ["bomcad.parts." + tab]: "1" } };
   }
-  if (sales === "eng.materials" && tab === "change") {
+  if (sales === "eng.materials" && (tab === "change" || tab === "builds")) {
     return { destination: "eng.materials", area: "engineering", tenant, rawPath: cleaned,
-      navHints: { "bomcad.materials.tab": "change" } };
+      navHints: { "bomcad.materials.tab": tab } };
   }
   const project = queryParams.get("project")?.trim();
   const ticket = /^work\/issues\/([^/]+)$/i.exec(path)?.[1];

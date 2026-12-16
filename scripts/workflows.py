@@ -144,6 +144,18 @@ WORKFLOWS = {
         ),
         start="change",
     ),
+    "build-priorities": Workflow(
+        "bom", "Build priorities", "Who gets the last three boards?",
+        "Two jobs need the same part. Try the emergency repair first and see how many monitors you can still build for Oak Valley.",
+        "allocate components multiple orders shared inventory assembly shortages parts picking stock safety reserve production schedule",
+        (
+            ("builds-stock", "Check the morning plan", "Sunpulse has 18 boards and keeps 15 in reserve. The other three go into Oak Valley’s monitors. That leaves none for the two repairs."),
+            ("builds-rush", "Move the repair up", "Use the up arrow beside Emergency repair. The shop can start both repairs and one monitor. Two more boards would cover the full list, at an estimated $57."),
+            ("builds-whole", "Keep a job together", "Turn off Allow partial builds. The repair can start. Oak Valley waits for all three kits. Print the pick list to see only the parts the shop can use now."),
+            ("builds-delivery", "Try the delivery", "Choose Try receipt for the mainboard. Both jobs fit. Return to stock and download the supplier CSV to ask for a price and delivery date. Your costs and customer names stay private."),
+        ),
+        "builds",
+    ),
     "assembly-costing": Workflow(
         "bom", "Assembly costing", "How much for one? How much for 50?",
         "Price a monitor from its bill of materials and find the parts that would hold up a production run.",
@@ -254,7 +266,8 @@ WORKFLOWS = {
         (
             ("season", "Start with the Hendersons", "Open their weekly mowing agreement. Each visit is $75. Site history shows the work already done at this address. Next week opens the calendar with the upcoming stops."),
             ("season-pause", "Take a week off", "Choose Change visits, then Skip visits. Enter a private reason and select the third visit. It stays in the agreement without putting the crew on the road. If plans change, choose Restore visits."),
-            ("season-move", "Move the first stop out of the rain", "Open the first visit and choose Calendar. Filter by North crew. Choose Select scheduled visits and move the stop to the following day. The rest of the season keeps its dates."),
+            ("season-week", "Who’s going where?", "Open the first visit and choose Calendar, then Week list. Check each day’s addresses and crew. A stop without a crew appears under Unassigned until someone takes it."),
+            ("season-move", "Move the first stop out of the rain", "Return to the calendar and filter by North crew. Choose Select scheduled visits and move the stop to the following day. The rest of the season keeps its dates."),
             ("season-route", "Take the route to work", "Choose Weekly route. Check the new day, time and address. The original date travels with the moved stop. Print the route or copy it for the crew."),
             ("season-customer", "Give the family their dates", "Return to Recurring visits and open the Hendersons’ Customer copy. They can see the move and the skipped week. The private reason stays in the office. To continue next season, choose Renew agreement and set the new rate and end date."),
         ),

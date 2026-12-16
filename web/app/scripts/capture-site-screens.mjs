@@ -51,7 +51,7 @@ print(sys.argv[2], im.size)
 
 async function startServer(workspace) {
   let web = DIST;
-  if (!only.size || [...only].some((name) => /^(cad-|cash-|eng-3d-studio|change|clearance|capital|season)/.test(name))) {
+  if (!only.size || [...only].some((name) => /^(builds-|cad-|cash-|eng-3d-studio|change|clearance|capital|season)/.test(name))) {
     web = path.join(workspace, "web");
     fs.cpSync(DIST, web, { recursive: true });
     execFileSync("bash", ["scripts/stage-browser-sample.sh", path.join(web, "try"), DIST], { cwd: REPO });
@@ -105,6 +105,7 @@ try {
     });
     const page = await context.newPage();
     const query = new URLSearchParams({ theme, ...(studio ? { studio } : { tenant }) });
+    if (route === "engineering/materials?tab=builds") query.set("start", "builds");
     await page.goto(`${base}/${studio ? "try/" : ""}?${query}#${route}`, { waitUntil: "networkidle" });
     page.setDefaultTimeout(15_000);
     await page.waitForTimeout(500);
@@ -180,7 +181,7 @@ try {
     before: (page) => page.getByRole("button", { name: "To invoice" }).click(),
     settle: 300,
   });
-  await sequence(["season", "season-pause", "season-move", "season-route", "season-customer"],
+  await sequence(["season", "season-pause", "season-week", "season-move", "season-route", "season-customer"],
     "work/jobs?tab=recurring", null, "tickets", async (page, record) => {
       const click = name => page.getByRole("button", { name, exact: true }).click();
       const openSeason = () => page.locator(".work-queue .work-entry").filter({ hasText: "Henderson" }).click();
@@ -198,6 +199,10 @@ try {
       await drawer.waitFor({state:"hidden"});
       await stops.first().click();
       await click("Calendar");
+      await page.getByRole("button", { name: /Week list ·/ }).click();
+      await drawer.getByText(/Henderson/).first().waitFor();
+      await record("season-week");
+      await click("Back to calendar");
       await page.getByLabel("Filter by crew").selectOption("North crew");
       await click("Select scheduled visits");
       await record("season-move");
@@ -398,6 +403,17 @@ try {
       await context.close();
     }
   }
+  await sequence(["builds-stock", "builds-rush", "builds-whole", "builds-delivery"],
+    "engineering/materials?tab=builds", null, "bom", async (page, record) => {
+      await page.locator(".build-queue").waitFor();
+      await record("builds-stock");
+      await page.getByRole("button", { name: "Move Emergency repair up" }).click();
+      await record("builds-rush");
+      await page.getByLabel("Allow partial builds").uncheck();
+      await record("builds-whole");
+      await page.getByRole("button", { name: "Try receipt" }).click();
+      await record("builds-delivery");
+    });
   await pair("assembly", "engineering/materials", sunpulse, { before: (page) => assembly(page, 1) });
   await pair("assembly-run", "engineering/materials", sunpulse, { before: (page) => assembly(page, 50) });
   await pair("assembly-uses", "engineering/materials", sunpulse, {

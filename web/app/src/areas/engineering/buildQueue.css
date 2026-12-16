@@ -1,0 +1,32 @@
+.build-queue { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; font-size: 13px; font-variant-numeric: tabular-nums; container-type: inline-size; }
+.build-queue :is(ol,h3,p) { margin: 0; padding: 0; }
+.build-queue h3 { font-size: 15px; }
+.build-queue ol { list-style: none; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.build-queue li { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 12px; border: 1px solid var(--line-default); border-radius: var(--radius-md); }
+.build-queue > .btn { justify-self: start; }
+.build-queue :is(.input, .select) { width: 100%; min-width: 0; }
+.build-queue small { display: block; color: var(--ink-secondary); font-size: 12px; margin-top: 3px; line-height: 1.45; }
+.queue-top, .queue-answer, .queue-trial { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; }
+.queue-top strong { font-size: 17px; }
+.queue-top label, .queue-order { display: flex; align-items: center; gap: 4px; }
+.queue-job, .queue-product { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 8px; align-items: center; }
+.queue-job b { color: var(--ink-secondary); }
+.queue-order .btn { padding: 0; width: 32px; height: 32px; min-height: 32px; justify-content: center; }
+.queue-product { grid-template-columns: minmax(0, 1fr) 86px; }
+.queue-bar { height: 5px; background: var(--line-default); border-radius: 3px; margin-top: 4px; overflow: hidden; }
+.queue-bar i { display: block; height: 100%; background: var(--accent-ink); }
+.queue-answer { overflow-wrap: anywhere; }
+.queue-answer strong { color: var(--ok-ink); }
+.queue-answer .short, .build-queue [role="alert"] { color: var(--err-ink); }
+.queue-parts { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding-top: 6px; }
+.queue-part { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .82fr) 112px; align-items: center; gap: 8px;
+  border-top: 1px solid var(--line-subtle); padding-top: 10px; overflow-wrap: anywhere; }
+.queue-part label { font-size: 12px; }
+.queue-part input { margin-top: 4px; }
+.queue-trial { padding: 10px; border-radius: var(--radius-md); background: var(--accent-tint); }
+@container (max-width: 490px) {
+  .queue-part { grid-template-columns: minmax(0, 1fr) 105px; }
+  .queue-part > div:first-child { grid-column: 1 / -1; }
+  .queue-product { grid-template-columns: minmax(0, 1fr) 68px; }
+  .queue-order .btn { width: 34px; height: 36px; }
+}

@@ -1,5 +1,6 @@
 [
   {"id":"bom","studio":"BOM","label":"Assembly costing","page":"eng.materials","sample":"hardware_d2c","route":"engineering/materials","action":"Cost a build"},
+  {"id":"builds","studio":"BOM","label":"Build priorities","page":"eng.materials","sample":"hardware_d2c","route":"engineering/materials?tab=builds","action":"Try a rush order"},
   {"id":"inventory","studio":"BOM","label":"Inventory","page":"ops.inventory","sample":"enterprise_mfg","route":"operations/inventory","action":"Check stock"},
   {"id":"counter","studio":"BOM","label":"Counter sales","page":"ops.inventory","sample":"smb_general","route":"operations/inventory?tab=counter","action":"Sell from the shelf"},
   {"id":"opening","studio":"BOM","label":"Opening stock","page":"ops.inventory","sample":"smb_general","route":"operations/inventory?tab=opening","action":"Try the stock import"},

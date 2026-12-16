@@ -100,6 +100,15 @@ function source(item?: ItemRecord): Requirement["makeOrBuy"] {
   return ["purchased", "raw_bar_stock", "service"].includes(item.kind) ? "Buy" : "Make";
 }
 
+export function orderQuantity(shortage: number, item: ItemRecord | undefined, plant: string) {
+  if (shortage <= 0) return 0;
+  const planning = item?.plant_mrp?.[plant];
+  const lot = parseDecimal(planning?.min_lot_size);
+  const multiple = parseDecimal(planning?.rounding_value);
+  const order = Math.max(shortage, lot);
+  return materialQty(multiple > 0 ? Math.ceil(materialQty(order) / multiple - 1e-9) * multiple : order);
+}
+
 function supply(need: Requirement, { stockByPart, itemById }: BuildData): BomExplosionLine {
   const { id, plantId } = need;
   const part = stockByPart.get(id);
@@ -112,10 +121,6 @@ function supply(need: Requirement, { stockByPart, itemById }: BuildData): BomExp
   }
   const usable = Math.max(0, stock?.projected ?? 0);
   const shortage = Math.max(0, materialQty(need.requiredQty - usable));
-  const planning = itemById.get(id)?.plant_mrp?.[plantId];
-  const lot = parseDecimal(planning?.min_lot_size);
-  const multiple = parseDecimal(planning?.rounding_value);
-  const purchase = shortage > 0 ? Math.max(shortage, lot) : 0;
   return {
     ...need,
     stock,
@@ -123,7 +128,7 @@ function supply(need: Requirement, { stockByPart, itemById }: BuildData): BomExp
     elsewhere,
     usableQty: materialQty(usable),
     shortageQty: materialQty(shortage),
-    moqRoundedOrderQty: materialQty(multiple > 0 ? Math.ceil(purchase / multiple) * multiple : purchase),
+    moqRoundedOrderQty: orderQuantity(shortage, itemById.get(id), plantId),
   };
 }
 

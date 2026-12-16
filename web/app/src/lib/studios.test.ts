@@ -6,6 +6,15 @@ import { companyPages, findStudio, studioFor, studios, requestedStart, sampleSta
 import { linkedSample, browserStart, initialSample, sampleAt, sampleCompany, samplePages } from "./browserSample";
 
 describe("Studio navigation", () => {
+  it("keeps the build list when its drawer closes and honors a different task on the same page", () => {
+    const address = new URLSearchParams("studio=bom&start=builds");
+    const company = sampleCompany("hardware_d2c").slug;
+    const link = "#engineering/materials?tab=builds";
+    expect(resolveRouteTarget(link).navHints?.["bomcad.materials.tab"]).toBe("builds");
+    expect(sampleDownload("eng.materials", company, link, address)).toBe("?studio=bom&start=builds");
+    expect(sampleDownload("eng.materials", company, "#engineering/materials", address)).toBe("?studio=bom&start=builds");
+    expect(sampleDownload("eng.materials", company, "#engineering/materials?tab=change", address)).toBe("?studio=bom&start=change");
+  });
   it("gives each collection exactly one home", () => {
     const pages = [...studios.flatMap(s => [...s.pages]), ...companyPages];
     expect(pages.sort()).toEqual(DESTINATIONS.map(d => d.id).sort());
