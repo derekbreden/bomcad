@@ -3619,6 +3619,32 @@ components:
         - components
         - paths
       type: object
+    OrderInvoiceCredit:
+      properties:
+        amount:
+          type: string
+        date:
+          format: date
+          type: string
+        reference:
+          type: string
+      required:
+        - reference
+        - date
+        - amount
+      type: object
+    OrderLineBilling:
+      properties:
+        delivered:
+          type: string
+        invoice_ids:
+          items:
+            type: string
+          type: array
+      required:
+        - delivered
+        - invoice_ids
+      type: object
     OrderMargin:
       properties:
         additional_cost:
@@ -3778,6 +3804,8 @@ components:
           type: string
         kind:
           type: string
+        receivable:
+          $ref: "#/components/schemas/OrderReceivable"
         reference:
           type: string
       required:
@@ -3789,6 +3817,8 @@ components:
       type: object
     OrderMarginLine:
       properties:
+        billing:
+          $ref: "#/components/schemas/OrderLineBilling"
         estimated_unit_cost:
           type: string
         line_no:
@@ -3803,6 +3833,25 @@ components:
         - line_no
         - unbilled
         - uncosted
+      type: object
+    OrderReceivable:
+      properties:
+        credits:
+          items:
+            $ref: "#/components/schemas/OrderInvoiceCredit"
+          type: array
+        due_date:
+          format: date
+          type: string
+        open_amount:
+          type: string
+        total:
+          type: string
+      required:
+        - total
+        - open_amount
+        - due_date
+        - credits
       type: object
     OutsideProcessReceiveBody:
       properties:

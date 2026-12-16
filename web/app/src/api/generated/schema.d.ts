@@ -6524,6 +6524,16 @@ export type components = {
             paths: Record<string, never>;
             "x-wildcard-mounts"?: Record<string, never>[];
         };
+        OrderInvoiceCredit: {
+            amount: string;
+            /** Format: date */
+            date: string;
+            reference: string;
+        };
+        OrderLineBilling: {
+            delivered: string;
+            invoice_ids: string[];
+        };
         OrderMargin: {
             additional_cost: string;
             available: components["schemas"]["OrderMarginEntry"][];
@@ -6583,14 +6593,23 @@ export type components = {
             detail: string;
             entry_id?: string;
             kind: string;
+            receivable?: components["schemas"]["OrderReceivable"];
             reference: string;
         };
         OrderMarginLine: {
+            billing?: components["schemas"]["OrderLineBilling"];
             estimated_unit_cost?: string;
             /** Format: uint32 */
             line_no: number;
             unbilled: string;
             uncosted: string;
+        };
+        OrderReceivable: {
+            credits: components["schemas"]["OrderInvoiceCredit"][];
+            /** Format: date */
+            due_date: string;
+            open_amount: string;
+            total: string;
         };
         OutsideProcessReceiveBody: {
             cert_ref?: string;
