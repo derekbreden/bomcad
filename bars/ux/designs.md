@@ -40,10 +40,19 @@ the quote form, and reopened his editable $708.75 estimate after restarting the 
 desktop preview. He stopped with the editable job. The preview supplied installation
 and sign-in.
 
+A search for “simple electrician estimate form save on Mac no subscription” raised the
+same need in different words. With a sponsored offer to reopen the job by customer,
+the matched reader chose desktop and retrieved his $955 draft after relaunching the
+preview. In a separate name-only visit, “simple electrician estimate template free Mac”
+earned the printable offer. The reader reopened a $400 customer-named HTML file and
+kept his carbon pad for quick calls. In a native-shell study a reader chose Track an
+estimate, named his shop, saw empty Quotes and reopened a $406 estimate after relaunch.
+The study mounted and copied a locally built disk image.
+
 ## Ruth needs to distinguish two checks for the same amount
 
-Ruth was checking a bank CSV against a client's Excel register. The captured results
-omitted Bomcad. She chose [AccountingToolsLab](https://www.accountingtoolslab.com/tools/bank-reconciliation)
+Ruth was checking a bank CSV against a client's Excel register. She chose
+[AccountingToolsLab](https://www.accountingtoolslab.com/tools/bank-reconciliation)
 for its unmatched rows and possible duplicate review. The replay ended at that choice.
 The tool's page says it compares the two files on the device.
 
@@ -62,15 +71,21 @@ In the replay with the full example, Ruth read the checkmark on 1425 and stayed 
 for her client's existing register. She chose to look for a two-file comparison and still
 wanted to see the unmatched lines on both sides. Two readers starting by name came with
 PDF statements. Both recognized that a bank CSV was the input the guide expected and
-left at search. A standalone comparison of two files and the native launch path for this
-task remain open.
+left at search. The native launch path for this task remains open.
+
+Another reader searched “Excel compare bank statement to QuickBooks export find unmatched
+transactions.” She chose the result that named both files and offered spreadsheet formulas.
+In a matched sponsored replay, a reader pasted her own fictional exports into a local
+prototype. She verified check 402 by its reference and found 401 and 403 left on opposite
+sides. She would finish in the client's Excel register. In a scripted repeat with references
+removed, the repeated amounts stayed unresolved in the exported CSV.
 
 ## Kelly needs to spot gaps before an ECO review
 
 QA asked again which drawing revision went with a special order. Kelly searched for an
-engineering change order tracker to check a Jira export. Bomcad was absent from the
-captured results. The results led with construction logs. Kelly kept looking for
-something that named the part, drawing revision and review owner.
+engineering change order tracker to check a Jira export. The captured results led with
+construction logs. Kelly kept looking for something that named the part, drawing revision
+and review owner.
 
 When the proposed result named all four columns, Kelly stopped at search and took the
 headings back to Jira. A reader who started with only the persona and chose a different
@@ -78,11 +93,21 @@ query opened the [review example](evidence/eco-search/review-columns.png). She p
 to flag blanks in Jira and verify release in PDM before answering QA. A scripted check
 downloaded the CSV and matched its headings to the page.
 
+Another reader already had two SAP exports and searched for a way to compare them offline
+in Excel. She chose a guide about matching rows by their keys. In a matched sponsored
+replay, Kelly opened both `.xlsx` files in a local prototype and found the added washer,
+removed retainer and spring seat quantity change. She held approval where two shim rows
+had identical totals and different quantities by row. In a follow-up she saw the same
+filenames on example output before picking either file and withheld her decision. A
+repeat went directly to file choice. A fresh reader selected both files unaided and
+used the source rows to distinguish the quantity change from the shim rows she still
+needed to verify in SAP.
+
 ## Jerry wants to trace a feed receipt before recommending a switch
 
 Jerry searched for simple farm bookkeeping software for a Mac with Schedule F after two
-callers needed help getting from a shoebox of receipts to year-end totals. Bomcad was absent
-from the captured results. A reader chose FarmBiz for the checkbook and Schedule F report.
+callers needed help getting from a shoebox of receipts to year-end totals. A reader chose
+FarmBiz for the checkbook and Schedule F report.
 The replay ended at that choice, with Mac support and the receipt still to check.
 
 With the existing farm guide inserted second, a fresh reader chose Bomcad for the browser
@@ -91,8 +116,8 @@ the receipt number, then verified that the same amount appeared on [line 16 of t
 report](evidence/farm-search/feed-on-schedule-f.png). He would show this to a caller and
 keep their books in place until he could verify their own records on a Mac.
 
-A reader starting by name added “no subscription” to his query. In the recorded results,
-Bomcad was absent. He chose Michigan State Extension to check costs and Mac compatibility.
+A reader starting by name added “no subscription” to his query. He chose Michigan State
+Extension to check costs and Mac compatibility.
 The replay ended at that choice. Two controlled repeats earned the click from the second
 position. Both readers checked their own sample feed amount against line 16 and the change
 in total expenses. The invitation to try the sample left one reader wanting to verify the
@@ -161,7 +186,7 @@ stopped before editing a shortage workbook in Excel or checking a record in SAP.
 When Nia already believed both reports belonged together, she found Linear’s command for
 linking an existing issue in the [first captured result](evidence/export-reports/linear-search.png)
 and ended the visit at search. [Linear’s Slack guide](https://linear.app/docs/slack#add-slack-messages-to-existing-issues)
-documents that choice. Bomcad was absent from the captured results.
+documents that choice.
 
 In a separate situation, both messages said “PDF export is broken.” We inserted the same
 offer to compare the reports into the captured results for two fresh readers. Each opened
@@ -192,8 +217,8 @@ They used fictional records, and the study stopped before changes to Slack or Li
 Mateo starts by looking for a way to move missed visits in Jobber. The [captured
 results](evidence/rain/captured-results.png) already link to [Jobber’s new schedule
 instructions](https://help.getjobber.com/en/articles/schedule-overview-new-schedule/),
-which cover moving selected visits together. Bomcad was absent from the captured results.
-The reader chose Jobber; the replay ended at that choice.
+which cover moving selected visits together. The reader chose Jobber and the replay
+ended at that choice.
 
 Juniper Cafe needs 45 minutes and opens at 08:00. North’s first opening is 08:40. The
 other two missed stops fit Wednesday. Each prototype result was inserted at the same
@@ -225,8 +250,7 @@ Applying a plan and preserving visit history in the live calendar remain unteste
 Max’s long HO passenger car rubs on a curved tunnel portal. His first useful result is
 two offsets from track center that he can mark on cardboard or in Tinkercad. The
 [captured search](evidence/tunnel/captured-results.png) offered several clearance calculators.
-Bomcad was absent. The replay ended after Max chose the result that described both
-swept distances.
+The replay ended after Max chose the result that described both swept distances.
 
 We gave five fresh readers the same situation, measured car and curve, and competing
 results. Each proposed result was inserted separately at the same position in the captured
@@ -325,10 +349,9 @@ another computer can show whether that difference is worth both copies.
 
 ### One printable price for a garage workshop
 
-Ray was copying a price from his van slips into a text. Bomcad was absent when he searched
-for a free printable electrician's estimate. The reader with the captured results picked
-a free PDF that mentioned cable, outlets and labor. In a replay with a finished-estimate
-offer inserted, a fresh reader made the same choice.
+Ray was copying a price from his van slips into a text. He searched for a free printable
+electrician's estimate and picked a PDF that mentioned cable, outlets and labor. In a
+replay with a finished-estimate offer inserted, a fresh reader made the same choice.
 
 At the same position, a result promising a form he could fill in and print earned Ray's
 click. He entered parts and labor, saw $505, and left when the customer copy carried the
