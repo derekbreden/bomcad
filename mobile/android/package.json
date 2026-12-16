@@ -1,6 +1,6 @@
 {
   "name": "@bomcad/mobile-android",
-  "version": "2.4.13",
+  "version": "2.4.14",
   "private": true,
   "type": "module",
   "description": "Bomcad Android Capacitor v6 offline PWA shell with persistent IndexedDB/Service Worker storage, LAN trust policy, and unified window.bomcadNative bridge.",
