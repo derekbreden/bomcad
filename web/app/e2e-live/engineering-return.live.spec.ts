@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { quoteText } from "./helpers/quoteText";
 import { test, expect } from "@playwright/test";
 import type { SalesOrderRecord } from "../src/types/domain";
 import { startLiveBomcadServer } from "./helpers/liveServer";
@@ -10,20 +10,6 @@ interface Offer {
   customer_po?: string;
   lifecycle_status: string;
   lines: { unit_price: string; configuration_json: { study: QuoteStudy; replaces_quote_id?: string } }[];
-}
-
-async function quoteText(path: string) {
-  const { getDocument } = await import("pdfjs-dist/legacy/build/pdf.mjs");
-  const task = getDocument({ data: new Uint8Array(await readFile(path)) });
-  try {
-    const pdf = await task.promise;
-    expect(pdf.numPages).toBe(1);
-    const page = await pdf.getPage(1);
-    const content = await page.getTextContent();
-    return content.items.map(item => "str" in item ? item.str : "").join(" ").replace(/\s+/g, " ");
-  } finally {
-    await task.destroy();
-  }
 }
 
 test("return a failed fit to the salesperson and keep customer acceptance on its own revision", async ({ page }, info) => {
