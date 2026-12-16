@@ -2,6 +2,7 @@
 //! (with optional work-order creation and customer deposit), and PDF rendering.
 
 mod configuration;
+mod history;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -180,43 +181,6 @@ const CRM_QUOTE_LIFECYCLE_AGG: &str = "crm_quote_lifecycle";
 const CRM_EV_QUOTE_REVISED: &str = "crm.quote_revised";
 const CRM_EV_QUOTE_LIFECYCLE_CHANGED: &str = "crm.quote_lifecycle_changed";
 
-fn load_quote_lifecycle_statuses(
-    db: &TenantDb,
-    company: &CompanyCode,
-) -> ErpResult<BTreeMap<String, String>> {
-    let events = db.query(&EventFilter {
-        company: Some(company.clone()),
-        aggregate_type: Some(CRM_QUOTE_LIFECYCLE_AGG.to_string()),
-        ..Default::default()
-    })?;
-    let mut map: BTreeMap<String, String> = BTreeMap::new();
-    for ev in events {
-        match ev.event_type.as_str() {
-            CRM_EV_QUOTE_REVISED => {
-                if let Some(prev) = ev.payload.get("previous_quote_id").and_then(Value::as_str) {
-                    map.insert(prev.to_string(), "superseded".to_string());
-                }
-                if let Some(next) = ev.payload.get("new_quote_id").and_then(Value::as_str) {
-                    map.insert(next.to_string(), "draft".to_string());
-                }
-            }
-            CRM_EV_QUOTE_LIFECYCLE_CHANGED => {
-                if let (Some(qid), Some(to_status)) = (
-                    ev.payload.get("quote_id").and_then(Value::as_str),
-                    ev.payload.get("to_status").and_then(Value::as_str),
-                ) {
-                    let norm = to_status.trim().to_ascii_lowercase();
-                    if !norm.is_empty() {
-                        map.insert(qid.to_string(), norm);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(map)
-}
-
 fn resolve_quote_lifecycle_status(
     quote: &QuoteEstimateRecord,
     crm_status: Option<&str>,
@@ -334,8 +298,8 @@ pub(crate) fn ensure_quote_awardable(
     quote: Option<&QuoteEstimateRecord>,
     today: NaiveDate,
 ) -> SalesOrdersResult<String> {
-    let lifecycle_statuses = load_quote_lifecycle_statuses(db, company)?;
-    let crm_lifecycle = lifecycle_statuses.get(quote_id).map(String::as_str);
+    let lifecycle_statuses = history::read(db, company)?;
+    let crm_lifecycle = lifecycle_statuses.get(quote_id).map(|event| event.status.as_str());
     let books_state = load_books_estimate_state(db, company, quote_id)?;
 
     if let Some(q) = quote {
@@ -459,7 +423,7 @@ pub(crate) fn quote_rows(
     quotes: impl IntoIterator<Item = QuoteEstimateRecord>,
 ) -> ErpResult<Vec<Value>> {
     let today = Utc::now().date_naive();
-    let statuses = load_quote_lifecycle_statuses(db, company)?;
+    let statuses = history::read(db, company)?;
     quotes
         .into_iter()
         .map(|mut quote| {
@@ -468,11 +432,14 @@ pub(crate) fn quote_rows(
             }
             let status = resolve_quote_lifecycle_status(
                 &quote,
-                statuses.get(&quote.id).map(String::as_str),
+                statuses.get(&quote.id).map(|event| event.status.as_str()),
                 today,
             );
             let mut row = serde_json::to_value(&quote)?;
             row["lifecycle_status"] = Value::String(status);
+            if let Some(po) = statuses.get(&quote.id).and_then(|event| event.customer_po.as_ref()) {
+                row["customer_po"] = json!(po);
+            }
             Ok(row)
         })
         .collect()
@@ -557,7 +524,7 @@ pub fn create_quote(
         valid_until,
         title: req.title.trim().to_string(),
         mode,
-        lines: req.lines,
+        lines: configuration::price_basis(db, &company, req.lines)?,
         qty_options: req.qty_options,
         tax_amount,
         status: QuoteStatus::Draft,
@@ -625,6 +592,16 @@ pub fn award_quote(
     let prior_lifecycle_status =
         ensure_quote_awardable(db, &company, &quote.id, Some(&quote), today)?;
 
+    let revision =
+        configuration::reviewed_revision(&quote.lines, &prior_lifecycle_status, &plant, today)?;
+    if revision.is_some() && (!req.create_work_order || !quote.qty_options.is_empty()) {
+        return Err(SalesOrdersError::Validation(
+            "Create the work order for the approved batch with the sales order.".into(),
+        ));
+    }
+    if let Some(date) = revision.as_ref().and_then(|rev| rev.requested) {
+        lead_days = (date - today).num_days();
+    }
     let selected_qty = req.selected_qty.parse("selected_qty")?;
     if selected_qty <= Decimal::ZERO {
         return Err(SalesOrdersError::Validation(
@@ -831,6 +808,7 @@ pub fn award_quote(
         )));
     }
 
+    configuration::identify_lines(&mut so_master_lines, quote_id, revision.as_ref())?;
     let mut seen_line_nos = BTreeSet::new();
     for line in &so_master_lines {
         if line.qty_ordered <= Decimal::ZERO {
@@ -892,12 +870,15 @@ pub fn award_quote(
         can_release: bool,
     }
 
+    let finished_item = revision.as_ref().map(|r| {
+        r.finished_item(db, caller, &company, &plant, &so_master_lines[0])
+    }).transpose()?;
     let prepared_wo: Option<PreparedWorkOrder> = if req.create_work_order
         && let Some(first_line) = so_master_lines.first()
     {
         check_item_mmsta_block_db(db, first_line.item_id.as_str(), plant.as_str(), "WO")?;
         let mut ops = hydrate_ops_engine(db, &company, "sales-award")?;
-        let rev = Revision::new("A");
+        let rev = Revision::new(revision.as_ref().map_or("A", |r| r.name));
         let routing_id = register_configured_routing_for_wo(
             db,
             &mut ops,
@@ -1041,6 +1022,10 @@ pub fn award_quote(
                 expected: stored.version,
                 actual: live.version,
             });
+        }
+        if let (Some(change), Some(item)) = (&revision, &finished_item) {
+            bomcad_issues::require_study_approval(tx, &company, change.study)?;
+            MasterStore::create(tx, item)?;
         }
         MasterStore::create(tx, &so_record)?;
         MasterStore::update(tx, &quote, stored.version)?;
@@ -1318,7 +1303,7 @@ pub fn render_quote_pdf_bytes(
             .iter()
             .map(|l| QuoteLineItem {
                 line_no: l.line_no,
-                item_code: l.item_id.as_ref().map(|p| p.as_str().to_string()),
+                item_code: configuration::customer_item_code(l),
                 description: l.description.clone(),
                 quantity: l.qty,
                 unit: l.unit.to_string(),
@@ -1334,10 +1319,10 @@ pub fn render_quote_pdf_bytes(
         }
     };
 
-    let statuses = load_quote_lifecycle_statuses(db, &company)?;
+    let statuses = history::read(db, &company)?;
     let status = resolve_quote_lifecycle_status(
         &quote,
-        statuses.get(&quote.id).map(String::as_str),
+        statuses.get(&quote.id).map(|event| event.status.as_str()),
         Utc::now().date_naive(),
     );
     let state = match status.as_str() {
@@ -1363,7 +1348,7 @@ pub fn render_quote_pdf_bytes(
         project_title: Some(quote.title.clone()),
         payment_terms,
         pricing,
-        scope_notes: quote.notes.into_iter().collect(),
+        scope_notes: configuration::customer_scope(&quote),
         terms_and_conditions: Vec::new(),
         include_acceptance_signature: true,
         page_size_a4: false,
@@ -1388,6 +1373,8 @@ pub fn render_quote_pdf_bytes(
 
 #[cfg(test)]
 mod tests {
+    mod revision;
+
     use bomcad_erp_core::{Actor, Role};
     use bomcad_master::{ItemKind, PlantRecord};
 
@@ -1490,6 +1477,7 @@ mod tests {
         let line = &order["lines"][0];
         assert_eq!(line["qty_ordered"], "3");
         assert_eq!(line["unit_price"], "720.00");
+        assert_eq!(line["configuration_json"]["quote_id"], "QT-VALVE");
         assert_eq!(line["configuration_json"]["selections"]["seal_kit"], "Viton");
         assert_eq!(order["plant_id"], "P100");
         let (stored, _) = super::super::ensure_so_in_event_store(&db, &rep, &"US01".into(), order["id"].as_str().unwrap()).unwrap();

@@ -1,0 +1,129 @@
+use super::*;
+
+fn revised_line() -> QuoteLineRecord {
+    let components = json!([{"part_id":"BOARD","unit":"ea","qty_required":"10"}]);
+    serde_json::from_value(json!({
+        "line_no": 10, "item_id": "PART-DEP-1", "description": "Manifold with two boards",
+        "qty":"5", "unit":"ea", "unit_price":"400.00", "line_total":"2000.00",
+        "is_configured_mto":true,
+        "configured_bom_json": { "lines":components },
+        "configuration_json":{
+            "study": {
+                "partId":"PART-DEP-1", "company":"US01", "plant":"P100", "toRevision":"B",
+                "quantity":5, "unit":"ea", "components":components, "materialCost":650,
+                "change":"Check clearances"
+            },
+            "estimated_unit_cost":"1", "additional_batch_cost":"121.23"
+        }
+    }))
+    .unwrap()
+}
+
+#[test]
+fn price_uses_the_catalog_or_the_reviewed_batch_and_charges_setup_once() {
+    let db = seed_quote_fixture("QT-BASE");
+    let mut stock = revised_line();
+    stock.is_configured_mto = false;
+    stock.configuration_json = Some(json!({"estimated_unit_cost":"1"}));
+    let lines =
+        configuration::price_basis(&db, &"US01".into(), vec![stock, revised_line()]).unwrap();
+    let cost = |i: usize| {
+        lines[i].configuration_json.as_ref().unwrap()["estimated_unit_cost"]
+            .as_str()
+            .unwrap()
+            .parse::<Decimal>()
+            .unwrap()
+    };
+    assert_eq!(cost(0), Decimal::from(120));
+    assert_eq!(cost(1), Decimal::new(154246, 3));
+    assert_eq!(
+        configuration::customer_item_code(&lines[1]).unwrap(),
+        "PART-DEP-1 · Rev B"
+    );
+}
+
+#[test]
+fn engineering_approval_covers_only_one_exact_batch() {
+    let today = Utc::now().date_naive();
+    let check = |line: QuoteLineRecord, status: &str| {
+        configuration::reviewed_revision(&[line], status, &"P100".into(), today).is_ok()
+    };
+    assert!(check(revised_line(), "accepted"));
+    assert!(!check(revised_line(), "sent"));
+    let mut wrong_qty = revised_line();
+    wrong_qty.qty = Decimal::from(6);
+    assert!(!check(wrong_qty, "accepted"));
+    let mut wrong_parts = revised_line();
+    wrong_parts.configured_bom_json.as_mut().unwrap()["lines"][0]["qty_required"] = json!("5");
+    assert!(!check(wrong_parts, "accepted"));
+    let mut rerouted = revised_line();
+    rerouted.configuration_json.as_mut().unwrap()["study"]["plant"] = json!("P200");
+    assert!(!check(rerouted, "accepted"));
+}
+
+#[test]
+fn a_component_cannot_override_the_total_with_a_per_unit_quantity_or_cost() {
+    let db = seed_quote_fixture("QT-BASE");
+    for field in ["qty", "qty_per", "unit_cost"] {
+        let mut line = revised_line();
+        let components = &mut line.configuration_json.as_mut().unwrap()["study"]["components"];
+        components[0][field] = json!("1");
+        line.configured_bom_json = Some(json!({"lines": components}));
+        assert!(configuration::price_basis(&db, &"US01".into(), vec![line]).is_err());
+    }
+}
+
+#[test]
+fn customer_acceptance_alone_cannot_release_the_build_or_leave_a_sku_on_file() {
+    let db = seed_quote_fixture("QT-BASE");
+    db.with_writer_tx(|tx| {
+        let mut parent = MasterStore::get::<ItemRecord>(tx, "PART-DEP-1")?
+            .unwrap()
+            .data;
+        parent.id = PartId::new("BOARD");
+        parent.sku = "BOARD".into();
+        MasterStore::create(tx, &parent)?;
+        let mut quote = MasterStore::get::<QuoteEstimateRecord>(tx, "QT-BASE")?
+            .unwrap()
+            .data;
+        quote.id = "QT-REV".into();
+        quote.lines = vec![revised_line()];
+        quote.status = QuoteStatus::Approved;
+        MasterStore::create(tx, &quote)?;
+        Ok(())
+    })
+    .unwrap();
+    let mut owner = sales_rep_actor();
+    owner.roles = vec![Role::Admin];
+    let caller = SalesOrdersCaller {
+        actor: &owner,
+        is_agent: false,
+    };
+    let mut request = default_award_req();
+    request.create_work_order = true;
+    let err = award_quote(&db, caller, "QT-REV", request).unwrap_err();
+    assert!(err.to_string().contains("engineering review"), "{err}");
+    db.with_reader(|conn| {
+        assert!(MasterStore::get::<ItemRecord>(conn, "PART-DEP-1-B-QT-REV")?.is_none());
+        assert!(
+            MasterStore::get::<QuoteEstimateRecord>(conn, "QT-REV")?
+                .unwrap()
+                .data
+                .converted_so_id
+                .is_none()
+        );
+        Ok(())
+    })
+    .unwrap();
+    let company = CompanyCode::new("US01");
+    assert!(
+        list_all_master::<SalesOrderRecord>(&db, &company)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        list_all_master::<WorkOrderRecord>(&db, &company)
+            .unwrap()
+            .is_empty()
+    );
+}

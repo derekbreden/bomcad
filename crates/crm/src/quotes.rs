@@ -44,6 +44,8 @@ struct QuoteLifecycleEventPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recipient_email: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    customer_po: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     notes: Option<String>,
     actor_id: String,
     occurred_at: DateTime<Utc>,
@@ -102,6 +104,8 @@ pub struct QuoteActionRequest {
     pub company: Option<String>,
     #[serde(default)]
     pub recipient_email: Option<String>,
+    #[serde(default)]
+    pub customer_po: Option<String>,
     #[serde(default)]
     pub notes: Option<String>,
     #[serde(default)]
@@ -395,6 +399,7 @@ impl CrmEngine {
                 quote_id: saved.id.clone(),
                 from_status: current.to_string(),
                 to_status: "sent".to_string(),
+                customer_po: None,
                 recipient_email: recipient_email.clone(),
                 notes: trim_opt(req.notes.as_deref()),
                 actor_id: ctx.actor.id.clone(),
@@ -453,6 +458,7 @@ impl CrmEngine {
                 quote_id: saved.id.clone(),
                 from_status: current.to_string(),
                 to_status: "accepted".to_string(),
+                customer_po: trim_opt(req.customer_po.as_deref()),
                 recipient_email: None,
                 notes: trim_opt(req.notes.as_deref()),
                 actor_id: ctx.actor.id.clone(),
@@ -501,6 +507,7 @@ impl CrmEngine {
                 quote_id: saved.id.clone(),
                 from_status: current.to_string(),
                 to_status: "expired".to_string(),
+                customer_po: None,
                 recipient_email: None,
                 notes: trim_opt(req.reason.as_deref()).or_else(|| trim_opt(req.notes.as_deref())),
                 actor_id: ctx.actor.id.clone(),
@@ -773,6 +780,7 @@ mod tests {
                     quote_id: qid.to_string(),
                     from_status: "draft".to_string(),
                     to_status: "sent".to_string(),
+                    customer_po: None,
                     recipient_email: Some("buyer@acme.test".to_string()),
                     notes: None,
                     actor_id: admin.id.clone(),
@@ -867,6 +875,7 @@ mod tests {
                 quote_id: "QT-ACC-EXP".to_string(),
                 from_status: "sent".to_string(),
                 to_status: "accepted".to_string(),
+                customer_po: None,
                 recipient_email: None,
                 notes: None,
                 actor_id: admin.id.clone(),
