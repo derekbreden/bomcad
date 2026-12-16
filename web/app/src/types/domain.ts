@@ -2509,6 +2509,17 @@ export interface SalesOrderBlocker {
 }
 
 export interface SalesOrderDiagnosticsResponse {
+  pickup?: {
+    order_version: number;
+    line_no: number;
+    plant: string;
+    shelves: {
+      storage_location: string;
+      lot_id?: string;
+      serial_no?: string;
+      available: string;
+    }[];
+  };
   price_pending?: boolean;
   awaiting_production_until?: string | null;
   company: string;

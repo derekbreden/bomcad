@@ -11,6 +11,7 @@ import { inBrowserSample } from "../lib/browserSample";
  */
 
 import type { components } from "./generated/schema";
+import type { PickupRequest, Receipt } from "../types/counter";
 import type {
   AuthTenantMembership,
   CapabilityMap,
@@ -1058,7 +1059,7 @@ export const bomcadApi = {
   listMaster: <T = Record<string, unknown>>(
     tenant: string,
     kind: MasterEntitySlug,
-    query?: { company?: string; search?: string; include_archived?: boolean; limit?: number },
+    query?: { company?: string; search?: string; include_archived?: boolean; limit?: number; offset?: number },
   ) =>
     apiRequest<{
       items: Array<{ id: string; version: number; archived: boolean; data: T }>;
@@ -1776,6 +1777,11 @@ export const bomcadApi = {
     apiRequest<Record<string, unknown>>(
       `/tenants/${encodeURIComponent(tenant)}/procure/requisitions/${encodeURIComponent(reqId)}/convert-to-po`,
       { method: "POST", body: payload },
+    ),
+  pickupSalesOrder: (tenant: string, id: string, body: PickupRequest) =>
+    apiRequest<Receipt>(
+      `/tenants/${encodeURIComponent(tenant)}/sales/orders/${encodeURIComponent(id)}/pickup`,
+      { method: "POST", body },
     ),
   shipSalesOrder: (
     tenant: string,

@@ -1,5 +1,6 @@
 import { inBrowserSample } from "../../lib/browserSample";
-import { printShopReceipt, sellAtCounter } from "./sampleCounter";
+import { pickupAtCounter, printShopReceipt, sellAtCounter } from "./sampleCounter";
+import { pendingSale, rememberSale, refreshShipment, type PickupCheckout } from "./counterCheckout";
 import { useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { bomcadApi, formatApiError } from "../../api/client";
@@ -9,7 +10,7 @@ import { formatMoney, formatShortDate, todayIsoDate } from "../../lib/format";
 import { emitNavHints } from "../../lib/navHints";
 import { useAppState } from "../../state/AppStateContext";
 import { downloadInvoicePdf } from "../books/invoicePdf";
-import type { CounterSale, Receipt, SaleRequest } from "../../types/counter";
+import type { CounterSale, PickupRequest, Receipt, SaleRequest } from "../../types/counter";
 import { CounterCreditPicker, CounterCreditSummary, useCounterCredits, type AvailableCredit } from "./CounterCreditPicker";
 import type { StockPositionRow } from "./InventoryRemnantsView";
 import "./StockEntry.css";
@@ -39,43 +40,40 @@ function receiptNumber() {
   return "RCPT-" + Array.from(random, b => b.toString(16).padStart(2, "0")).join("").toUpperCase();
 }
 
-function pendingSale(key: string): SaleRequest | null {
-  try { return JSON.parse(sessionStorage.getItem(key) ?? "null"); } catch { return null; }
-}
-
-function rememberSale(key: string, request: SaleRequest | null) {
-  try {
-    if (request) sessionStorage.setItem(key, JSON.stringify(request));
-    else sessionStorage.removeItem(key);
-  } catch {
-    // On a device without tab storage, the open drawer still holds the receipt for retries.
-  }
-}
-
 function locationName(shelf: Shelf, plants: boolean) {
   return [plants && shelf.plant, shelf.storageLocation, shelf.lotId && "Lot " + shelf.lotId,
     shelf.serialNo && "Serial " + shelf.serialNo].filter(Boolean).join(" · ");
 }
 
-interface Props {
+type Props = {
+  onClose: () => void;
+} & ({
   company: string;
   currency: string;
   item: CounterItem;
-  onClose: () => void;
   onOrder: (plant?: string) => void;
   onSaved: () => void;
-}
+} | {
+  pickup: PickupCheckout;
+  stale: boolean;
+});
 
-export function CounterSaleDrawer({ company, currency, item, onClose, onOrder, onSaved }: Props) {
+export function CounterSaleDrawer(props: Props) {
+  const { onClose } = props;
+  const pickup = "pickup" in props ? props.pickup : undefined;
+  const { company, currency, item } = "pickup" in props ? props.pickup : props;
   const { activeTenant, authUser, navigate, reportApiError } = useAppState();
   const client = useQueryClient();
-  const pendingKey = JSON.stringify(["counter-sale", activeTenant, company, authUser?.email, item.partId]);
-  const [pending, setPending] = useState(() => inBrowserSample ? null : pendingSale(pendingKey));
+  const pendingKey = pickup?.key ?? JSON.stringify(["counter-sale", activeTenant, company, authUser?.email, item.partId]);
+  const [pending, setPending] = useState<SaleRequest | undefined>(() =>
+    inBrowserSample ? undefined : pendingSale(pendingKey)?.request,
+  );
   const [sale, setSale] = useState<Receipt>();
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
   const [error, setError] = useState("");
-  const [quantity, setQuantity] = useState("1");
+  const [enteredQuantity, setQuantity] = useState("1");
+  const quantity = pickup?.quantity ?? enteredQuantity;
   const [price, setPrice] = useState(item.price);
   const [rate, setRate] = useState("");
   const [payment, setPayment] = useState<CounterSale["payment"]>("cash");
@@ -88,8 +86,9 @@ export function CounterSaleDrawer({ company, currency, item, onClose, onOrder, o
   const date = todayIsoDate();
   const money = (value: string) => formatMoney(value, currency);
   const totals = saleTotals(quantity, price, rate, currency);
+  const subtotal = pickup && (totals ?? saleTotals(quantity, price, "0", currency))?.subtotal;
   const usingCredit = payment === "credit";
-  const choices = useCounterCredits(activeTenant, company, currency, date, usingCredit && !sale && !pending);
+  const choices = useCounterCredits(activeTenant, company, currency, date, usingCredit && !sale && !pending, pickup?.customerId);
   const selected = usingCredit && !choices.isError && choices.data?.find(memo =>
     memo.credit_id === selectedCredit?.credit_id && memo.customer_id === selectedCredit.customer_id &&
     memo.customer_name === selectedCredit.customer_name && memo.available === selectedCredit.available,
@@ -112,7 +111,8 @@ export function CounterSaleDrawer({ company, currency, item, onClose, onOrder, o
   const whole = counts && !Number.isInteger(Number(quantity));
   const short = shelf && Number(quantity) > Number(shelf.available);
   const cash = due && tender === "cash" ? cashChange(due, tendered.trim() || due, currency) : undefined;
-  const valid = !!totals && !!shelf && !short && !whole && cash !== null &&
+  const stale = "stale" in props && props.stale;
+  const valid = !stale && !!totals && !!shelf && !short && !whole && cash !== null &&
     (!usingCredit || (!!credit && !choices.isFetching && (!split || !!balancePayment)));
   const save = async () => {
     if (submitting.current || sale) return;
@@ -128,16 +128,28 @@ export function CounterSaleDrawer({ company, currency, item, onClose, onOrder, o
     setBusy(true);
     setError("");
     try {
-      if (!inBrowserSample) rememberSale(pendingKey, request);
-      const receipt = inBrowserSample ? sellAtCounter(client, activeTenant, item, request)
-        : await bomcadApi.booksOp<Receipt>(activeTenant, "books.counter.sale", { ...request, confirmed: true });
-      if (!inBrowserSample) rememberSale(pendingKey, null);
-      setPending(null);
+      if (!inBrowserSample) rememberSale(pendingKey, { request, pickup });
+      let receipt: Receipt;
+      if (pickup) {
+        const body: PickupRequest = {
+          ...request, order_version: pickup.orderVersion, line_no: pickup.lineNo,
+          customer_id: pickup.customerId, confirmed: true,
+        };
+        receipt = inBrowserSample
+          ? await pickupAtCounter(client, activeTenant, pickup.orderId, body)
+          : await bomcadApi.pickupSalesOrder(activeTenant, pickup.orderId, body);
+      } else {
+        receipt = inBrowserSample ? sellAtCounter(client, activeTenant, item, request)
+          : await bomcadApi.booksOp<Receipt>(activeTenant, "books.counter.sale", { ...request, confirmed: true });
+      }
+      if (!inBrowserSample) rememberSale(pendingKey);
+      setPending(undefined);
       setSale(receipt);
       for (const name of ["books-invoices", "books-undeposited", "statements", "books-overview", "overview"]) {
         void client.invalidateQueries({ queryKey: [name, activeTenant] });
       }
-      onSaved();
+      if ("onSaved" in props) props.onSaved();
+      else if (!inBrowserSample) void refreshShipment(client, activeTenant);
     } catch (err) {
       if (inBrowserSample) {
         setError((err as Error).message);
@@ -145,8 +157,9 @@ export function CounterSaleDrawer({ company, currency, item, onClose, onOrder, o
       }
       const failure = formatApiError(err);
       if (failure.status && [400, 401, 403, 404, 409, 422].includes(failure.status)) {
-        rememberSale(pendingKey, null);
-        setPending(null);
+        rememberSale(pendingKey);
+        setPending(undefined);
+        if (pickup) void refreshShipment(client, activeTenant);
         if (request.credit) void client.invalidateQueries({ queryKey: ["books-invoices", activeTenant] });
         setError(failure.message);
       } else {
@@ -179,10 +192,11 @@ export function CounterSaleDrawer({ company, currency, item, onClose, onOrder, o
   const pendingCredit = pending?.credit && creditAmounts(pending.amount_paid, pending.credit.amount, pending.currency);
   return (
     <DrawerModal open width="sm" onClose={() => { if (!busy) onClose(); }}
-      title={sale ? "Paid receipt" : "Counter sale"}
-      subtitle={sale ? sale.invoice_id + " · " + formatShortDate(sale.date, true) : formatShortDate(pending?.date ?? date, true)}>
+      title={sale ? "Paid receipt" : pickup ? "Order pickup" : "Counter sale"}
+      subtitle={[pickup?.orderId, sale?.invoice_id, formatShortDate(sale?.date ?? pending?.date ?? date, true)].filter(Boolean).join(" · ")}>
       {sale && line ? (
         <div className="stock-entry">
+          {pickup && <strong>{sale.customer_name}</strong>}
           <div><strong>{line.description}</strong>
             <div className="cell-muted">{sale.counter_sale.part_id} · {sale.counter_sale.storage_location}</div>
           </div>
@@ -217,6 +231,7 @@ export function CounterSaleDrawer({ company, currency, item, onClose, onOrder, o
         </div>
       ) : pending ? (
         <div className="stock-entry">
+          {pickup && <strong>{pickup.customerName}</strong>}
           <strong>{item.name} · {pending.quantity} × {money(pending.unit_price)}</strong>
           {pending.credit && <div className="stock-entry-row">
             <span>{pending.credit.customer_name} · {pending.credit.credit_id}</span>
@@ -231,22 +246,32 @@ export function CounterSaleDrawer({ company, currency, item, onClose, onOrder, o
             Retry {money(pending.amount_paid)} {pending.credit ? "" : pending.payment + " "}sale
           </button>
         </div>
+      ) : stale ? (
+        <div className="stock-entry">
+          <strong>{pickup?.customerName} · {item.name}</strong>
+          <p role="alert">{error || "The order or held stock changed. Check the order before taking payment."}</p>
+          <button type="button" className="btn btn-primary" onClick={onClose} disabled={busy}>Back to order</button>
+        </div>
       ) : (
         <form className="stock-entry" onSubmit={e => { e.preventDefault(); void save(); }}>
+          {pickup && <strong>{pickup.customerName}</strong>}
           <div><strong>{item.name}</strong>
-            <div className="cell-muted">{item.partId}{item.shelves.length === 1 && shelf && " · " + locationName(shelf, false)}</div>
+            <div className="cell-muted">{item.partId}{item.shelves.length === 1 && shelf && " · " + locationName(shelf, !!pickup)}</div>
           </div>
           {item.shelves.length ? (
             <fieldset disabled={busy}>
-              {item.shelves.length > 1 && <label className="field">Sell from
+              {item.shelves.length > 1 && <label className="field">{pickup ? "Pick up from" : "Sell from"}
                 <select className="select" required value={index} onChange={e => { setIndex(e.target.value); setQuantity("1"); }}>
                   <option value="">Choose a location or lot</option>
                   {item.shelves.map((s, i) => <option value={i} key={i}>
-                    {locationName(s, severalPlants)} · {s.available} {item.unit} available
+                    {locationName(s, !!pickup || severalPlants)} · {s.available} {item.unit} available
                   </option>)}
                 </select>
               </label>}
-              <div className="stock-entry-pair">
+              {pickup ? <div className="stock-entry-row">
+                <span>{quantity} {item.unit} × {money(price)}</span>
+                <strong className="money">{subtotal ? money(subtotal) : "—"}</strong>
+              </div> : <div className="stock-entry-pair">
                 <label className="field">Quantity ({item.unit})
                   <input className="input" required inputMode={counts ? "numeric" : "decimal"} value={quantity}
                     readOnly={!!shelf?.serialNo} onChange={e => setQuantity(e.target.value)} />
@@ -254,10 +279,10 @@ export function CounterSaleDrawer({ company, currency, item, onClose, onOrder, o
                 <label className="field">Unit price ({currency})
                   <input className="input" required inputMode="decimal" value={price} onChange={e => setPrice(e.target.value)} />
                 </label>
-              </div>
+              </div>}
               {whole ? <p role="alert">Enter a whole quantity.</p> : short ? (
                 <p role="alert">{shelf.available} {item.unit} available after orders and reserves.</p>
-              ) : shelf && <div className="cell-muted">{shelf.available} {item.unit} available for sale</div>}
+              ) : !pickup && shelf && <div className="cell-muted">{shelf.available} {item.unit} available for sale</div>}
               <div className="stock-entry-pair">
                 <label className="field">Sales tax (%)
                   <input className="input" required inputMode="decimal" value={rate} placeholder="0 for no tax" onChange={e => setRate(e.target.value)} />
@@ -314,9 +339,11 @@ export function CounterSaleDrawer({ company, currency, item, onClose, onOrder, o
           ) : <p role="alert">No stock available for this sale.</p>}
           {error && <p role="alert">{error}</p>}
           <div className="stock-entry-row">
-            <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => onOrder(shelf?.plant)}>Create sales order</button>
+            {"onOrder" in props
+              ? <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => props.onOrder(shelf?.plant)}>Create sales order</button>
+              : <button type="button" className="btn btn-ghost" disabled={busy} onClick={onClose}>Back to order</button>}
             {!!item.shelves.length && <button className="btn btn-primary" type="submit" disabled={!valid || busy}>
-              {busy ? "Recording…" : tender === "cash" ? "Record cash sale" :
+              {busy ? "Recording…" : pickup ? "Complete pickup" : tender === "cash" ? "Record cash sale" :
                 tender === "card" ? "Record card payment" : "Record credit sale"}
             </button>}
           </div>

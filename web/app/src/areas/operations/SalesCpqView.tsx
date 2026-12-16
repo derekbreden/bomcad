@@ -1,4 +1,6 @@
 import { SalesOrderPrint } from "./SalesOrderPrint";
+import { CounterSaleDrawer } from "./CounterSale";
+import { orderCheckout, refreshShipment, samePickup, type PickupCheckout } from "./counterCheckout";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -1653,14 +1655,15 @@ function normalizeSalesRoleKey(raw: string): string {
 // ============================================================================
 
 export function SalesCpqView({ workspace = "orders" }: { workspace?: SalesWorkspaceName }) {
-  const { activeTenant, activeCompany, liveAuthenticated } = useAppState();
-  const scope = JSON.stringify([workspace, activeTenant, activeCompany, liveAuthenticated]);
+  const { activeTenant, activeCompany, authUser, liveAuthenticated } = useAppState();
+  const scope = JSON.stringify([workspace, activeTenant, activeCompany, authUser?.email, liveAuthenticated]);
   return <SalesWorkspace key={scope} workspace={workspace} />;
 }
 
 function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   const {
     activeTenant,
+    authUser,
     activeTenantObj,
     activeTenantProfile,
     activeRoles,
@@ -1779,6 +1782,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
 
   // Ship Sales Order Drawer
   const [shipOrderTarget, setShipOrderTarget] = useState<ExtendedSalesOrderRecord | null>(null);
+  const [pickupTarget, setPickupTarget] = useState<PickupCheckout | null>(null);
   const [shipDate, setShipDate] = useState(todayIsoDate);
   const [shipLineQtys, setShipLineQtys] = useState<Record<number, string>>({});
   const [shipLineSources, setShipLineSources] = useState<Record<number, { warehouse: string; lot: string }>>({});
@@ -2106,6 +2110,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         !rescheduleTarget &&
         !cancelTarget &&
         !shipOrderTarget &&
+        !pickupTarget &&
         !atpModalOpen &&
         !priceListsOpen &&
         !customFamilyOpen &&
@@ -2127,6 +2132,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     rescheduleTarget,
     cancelTarget,
     shipOrderTarget,
+    pickupTarget,
     atpModalOpen,
     priceListsOpen,
     customFamilyOpen,
@@ -2546,6 +2552,11 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     }
     return selectedSoEntry.data;
   }, [selectedSoEntry, activeDiagnostics]);
+
+  const pickup = orderDrawerOpen && activeSelectedOrder && (inBrowserSample || liveAuthenticated)
+    ? orderCheckout(activeTenant, activeCompany, authUser?.email, activeSelectedOrder.id,
+        diagnosticsQuery.isError ? null : activeDiagnostics, inBrowserSample)
+    : undefined;
 
   // Order KPIs backed directly by readiness-summary when live
   const readinessByOrder = readinessSummaryQuery.data?.by_order ?? {};
@@ -3253,14 +3264,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         storage_location: warehouses.size === 1 ? linesToShip[0].storage_location : undefined,
         lines: linesToShip,
       });
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["sales-order-diagnostics", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["sales-orders-readiness", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["sales-escalations", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
-      ]);
+      await refreshShipment(queryClient, activeTenant);
       pushToast({
         tone: "ok",
         title: `Shipment posted for ${shipOrderTarget.id}`,
@@ -6267,7 +6271,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
           )}
 
           {orderDrawerOpen && activeSelectedOrder && selectedSoEntry && (() => {
-            const custName = resolveCustomerName(activeSelectedOrder.customer_id, activeSelectedOrder);
+            const custName = activeDiagnostics?.customer?.name || resolveCustomerName(activeSelectedOrder.customer_id, activeSelectedOrder);
             const custObj = customerMap.get(activeSelectedOrder.customer_id);
             const orderTotal = computeOrderTotal(activeSelectedOrder);
             const account = activeDiagnostics?.customer;
@@ -6612,7 +6616,11 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                         <div className="drawer-amount num" style={{ marginTop: 0 }}>
                           {formatMoney(orderTotal, activeSelectedOrder.currency)}
                         </div>
-                        {onlyVisits ? (
+                        {pickup?.pending ? (
+                          <span className="status-signal warn"><span className="dot" />Check payment</span>
+                        ) : pickup?.current ? (
+                          <span className="status-signal ok"><span className="dot" />Ready for pickup</span>
+                        ) : onlyVisits ? (
                           <span className="status-signal neutral"><span className="dot" />Visit scheduled</span>
                         ) : shipBlocked ? (
                           <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -6678,22 +6686,30 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                   </div>
 
                   <div className="drawer-body">
-                    {diagnosticsQuery.isLoading ? (
+                    {diagnosticsQuery.isLoading && !pickup?.pending ? (
                       <div className="drawer-actions-row cell-muted" role="status">
                         Checking stock, holds and shipping details…
                       </div>
                     ) : (
                     <div className="drawer-actions-row">
+                      {pickup?.offer && (
+                        <button type="button" className="btn btn-primary" data-testid="sales-order-pickup"
+                          disabled={!pickup.pending && diagnosticsQuery.isFetching}
+                          onClick={() => setPickupTarget(pickup.offer ?? null)}>
+                          <ShoppingCart size={13} />
+                          <span>{pickup.pending ? "Check pickup payment" : "Collect payment at pickup"}</span>
+                        </button>
+                      )}
                       {inBrowserSample && !shipClosed && !shipBlocked && activeDiagnostics?.can_ship && activeSelectedOrder.status === "confirmed" &&
                         <SampleShipment key={activeSelectedOrder.id} tenant={activeTenant} order={activeSelectedOrder}/>}
                       {inBrowserSample && !shipClosed && stockItem && <button type="button" className="btn" data-testid="so-view-stock"
                         onClick={() => viewStock(stockItem)}>
                         View {stockItem} in inventory
                       </button>}
-                      {!inBrowserSample && !shipClosed && !shipBlocked && activeDiagnostics?.can_ship && caps.can_post_stock && (
+                      {!inBrowserSample && !pickup?.pending && !shipClosed && !shipBlocked && activeDiagnostics?.can_ship && caps.can_post_stock && (
                         <button
                           type="button"
-                          className="btn btn-primary"
+                          className={pickup?.offer ? "btn" : "btn btn-primary"}
                           data-testid="so-action-ship"
                           title={shipTooltip}
                           onClick={() => openShipDrawerFor(activeSelectedOrder)}
@@ -6706,7 +6722,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                       {!shipClosed && shipBlocked && primaryNextStep && (
                         <button
                           type="button"
-                          className="btn btn-primary"
+                          className={pickup?.offer ? "btn" : "btn btn-primary"}
                           data-testid={primaryNextStep.testId}
                           onClick={primaryNextStep.onClick}
                         >
@@ -11148,6 +11164,15 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
           </>}
         </form>
       </DrawerModal>
+
+      {pickupTarget && (
+        <CounterSaleDrawer
+          key={pickupTarget.key}
+          pickup={pickupTarget}
+          stale={!samePickup(pickupTarget, pickup?.current)}
+          onClose={() => setPickupTarget(null)}
+        />
+      )}
 
       {/* Ship Sales Order Drawer */}
       <DrawerModal

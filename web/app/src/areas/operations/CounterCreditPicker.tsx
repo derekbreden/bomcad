@@ -16,7 +16,9 @@ interface Memo {
 
 export type AvailableCredit = Omit<CounterCredit, "amount"> & { date: string };
 
-export function useCounterCredits(tenant: string, company: string, currency: string, date: string, enabled: boolean) {
+export function useCounterCredits(
+  tenant: string, company: string, currency: string, date: string, enabled: boolean, customerId?: string,
+) {
   return useQuery({
     queryKey: ["books-invoices", tenant, date, company, "counter-credit", currency],
     queryFn: async () => {
@@ -34,6 +36,7 @@ export function useCounterCredits(tenant: string, company: string, currency: str
         }] : [];
       });
     },
+    select: credits => customerId ? credits.filter(memo => memo.customer_id === customerId) : credits,
     enabled,
     retry: false,
   });
