@@ -53,6 +53,7 @@ pub struct SeedSampleRequest {
     pub legal_name: Option<String>,
     #[serde(default)]
     pub reuse_existing: bool,
+    pub utc_offset_minutes: Option<i16>,
 }
 
 /// Static metadata for a built-in sample workspace profile.
@@ -219,7 +220,7 @@ pub fn seed_sample_workspace_db(
         allowed_companies: vec![company_code.clone()],
         allowed_plants: Vec::new(),
     };
-    let as_of = today.unwrap_or_else(|| Utc::now().date_naive());
+    let as_of = today.unwrap_or_else(|| bomcad_erp_core::calendar::business_date(Utc::now(), None));
 
     let (seeded_summary, files) = match spec.sample_key {
         "hardware_d2c" => hardware_d2c::seed_hardware_d2c_workspace(

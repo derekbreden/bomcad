@@ -596,7 +596,10 @@ impl App {
             &legal_name,
             user_id,
             display_name,
-            None,
+            Some(bomcad_erp_core::calendar::business_date(
+                chrono::Utc::now(),
+                req.utc_offset_minutes,
+            )),
         )?;
         Ok((false, payload))
     }

@@ -554,4 +554,5 @@ impl_object_schema!(SeedSampleRequest, "SeedSampleRequest", {
     "slug": Option<String> => opt,
     "legal_name": Option<String> => opt,
     "reuse_existing": bool => opt,
+    "utc_offset_minutes": Option<i32> => opt,
 });

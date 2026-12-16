@@ -934,7 +934,7 @@ export const bomcadApi = {
   seedSampleTenant: (body: SeedSampleTenantRequest) =>
     apiRequest<SeedSampleTenantResponse>("/tenants/seed-sample", {
       method: "POST",
-      body,
+      body: withLocalDay(body),
     }),
   fetchBinary: async (pathOrUrl: string): Promise<ArrayBuffer> => {
     const base = getApiBaseUrl();
