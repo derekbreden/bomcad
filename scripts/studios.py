@@ -413,6 +413,7 @@ def tour_page(slug):
     key = tour.studio
     studio = STUDIOS[key]
     start = tour.start or key
+    lead = tour.summary
     if slug == "engineering-change-orders":
         entry = eco_review()
     elif slug == "checkbook":
@@ -420,12 +421,18 @@ def tour_page(slug):
             (f"../{invitation(start)}#get", "Get the desktop app", "Your register stays on your computer."),
             ("#bank-matching", "See the worked example", "Two equal checks and one bank debit."),
         ])
+    elif slug == "farm-bookkeeping":
+        lead = "Free on your Mac or Windows PC, with no subscription. See how an existing tractor payment appears on Schedule F."
+        entry = record_options([
+            ("../" + trial(start), "Open sample Schedule F", "On line 21b, open the interest account. See the whole payment under Journal lines."),
+            ("../" + trial("books"), "Open the sample checkbook", "Choose Write check to try a farm and household split."),
+        ])
     else:
         entry = try_it(start, bracket=slug == "step-viewer")
     intro = f"""<header class="tour-intro">
     <p class="crumbs"><a href="../{key}/">{icon(key, "../")}Bomcad {studio.name}</a><span>/</span>{escape(tour.title)}</p>
     <h1>{escape(tour.heading)}</h1>
-    <p class="lead">{escape(tour.summary)}</p>
+    <p class="lead">{escape(lead)}</p>
     {entry}
   </header>"""
     sections = []
@@ -435,9 +442,10 @@ def tour_page(slug):
         link = sample_link(file, start) if i else ""
         if slug == "checkbook" and file == "books-deposit":
             link = f' <a class="text-link" href="../{trial(start)}">Try a deposit in the sample register →</a>'
+        sequence = "" if slug == "farm-bookkeeping" else f" <span>/</span> {i+1} of {len(tour.steps)}"
         sections.append(f"""<section class="step"{section_id}>
       <div class="lesson">
-        <p class="eyebrow">{company(start)} <span>/</span> {i+1} of {len(tour.steps)}</p>
+        <p class="eyebrow">{company(start)}{sequence}</p>
         <h2>{escape(title)}</h2>
         <p>{escape(text)}{link}</p>
       </div>

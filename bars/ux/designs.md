@@ -306,6 +306,12 @@ keep a next-call date beside the supplier promise for each PO line in his own sh
 Bomcad’s purchasing guide and Expedite drawer give him delivery and promise dates. The
 separate call date that decides who to contact today remains open.
 
+On the same capture, an offer with a separate next-call date earned the click. In a
+local worksheet the reader saved a fictional PO line with a December 18 promise and a
+December 16 next call, then found it again in Today and overdue. He took the filter idea
+back to his spreadsheet so he could mark calls complete, and kept SAP as the order
+record. A separate browser check verified the exact values in the copied row.
+
 ## Which export report belongs on Ada’s issue?
 
 When Nia already believed both reports belonged together, she found Linear’s command for
