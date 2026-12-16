@@ -179,12 +179,16 @@ def try_it(key):
     link = "../" + trial(key)
     action = STARTS[key]["action"]
     button = f'<a class="button" href="{link}">{escape(action)} <span aria-hidden="true">→</span></a>'
-    if key == "billing":
-        sample = record_options([(link, "Try a completed visit", "Temporary records in your browser.")])
+    if key in ("billing", "capex"):
+        label, note, setup = {
+            "billing": ("Try a completed visit", "Temporary records in your browser.", "Get the desktop app"),
+            "capex": ("Open the lift request", "An editable sample in your browser. Your decision stays in the sample.", "Set up Bomcad"),
+        }[key]
+        sample = record_options([(link, label, note)])
         return sample + f'''
     <div class="actions">
       {workspace_entry(key)}
-      <a class="text-link" href="../{invitation(key)}#get">Get the desktop app</a>
+      <a class="text-link" href="../{invitation(key)}#get">{setup}</a>
     </div>'''
     if key == "inventory":
         return f'''<div class="actions">
