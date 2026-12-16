@@ -9,7 +9,7 @@ interface Invoice {
   paid?: string;
   credited?: string;
   taxAmount?: string;
-  counterSale?: Pick<CounterSale, "company" | "plant" | "currency" | "payment" | "returns" | "credit">;
+  counterSale?: Pick<CounterSale, "company" | "plant" | "currency" | "payment" | "returns" | "credit" | "cash_tendered">;
 }
 
 export interface CounterDay {
@@ -25,7 +25,10 @@ export interface CounterDay {
   credit: bigint;
   creditUsed: bigint;
   taxReturned: bigint;
-  entries: { id: string; kind: "Cash" | "Card" | "Store credit"; amount: bigint; source?: string; used?: bigint; memo?: string }[];
+  entries: {
+    id: string; kind: "Cash" | "Card" | "Store credit"; amount: bigint;
+    source?: string; used?: bigint; memo?: string; tendered?: bigint;
+  }[];
   unresolved: string[];
 }
 
@@ -54,12 +57,15 @@ export function counterDays(invoices: Invoice[]) {
     }
     const day = forDate(row.issueDate);
     const amount = decimal(row.paid ?? "", digits);
+    const cash = row.counterSale.cash_tendered;
+    const tendered = cash == null ? undefined : decimal(cash, digits);
     const tax = decimal(row.taxAmount ?? "", digits);
     const total = decimal(row.total, digits);
     const used = applied ? decimal(applied.amount, digits) : 0n;
     const credited = decimal(row.credited ?? "0", digits);
     if (!total || amount === null || used === null || credited !== used || total !== amount + used ||
-        tax === null || tax > total || (applied && !used) ||
+        tax === null || tax > total || (applied && !used) || tendered === null ||
+        (tendered !== undefined && (payment !== "cash" || tendered < amount)) ||
         (payment === "credit" ? amount !== 0n : !amount || (payment !== "cash" && payment !== "card"))) {
       day.unresolved.push(row.id);
     } else {
@@ -68,7 +74,7 @@ export function counterDays(invoices: Invoice[]) {
       day.tax += tax;
       day.entries.push({
         id: row.id, kind: payment === "cash" ? "Cash" : payment === "card" ? "Card" : "Store credit",
-        amount: total, used, memo: applied?.credit_id,
+        amount: total, used, memo: applied?.credit_id, tendered,
       });
     }
     for (const { credit_id: id, date } of returns ?? []) {

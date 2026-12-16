@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { startLiveBomcadServer, attachLiveAuditor } from "./helpers/liveServer";
-import { todayIsoDate } from "../src/lib/format";
+import { quoteText } from "./helpers/quoteText";
+import { formatShortDate, todayIsoDate } from "../src/lib/format";
 
 test("a returned gift buys a tube and pays part of another sale without inflating the till", async ({ page }, info) => {
   const server = await startLiveBomcadServer();
@@ -104,6 +105,15 @@ test("a returned gift buys a tube and pays part of another sale without inflatin
     await totals.getByLabel("Counted cash").fill("62.45");
     await expect(totals).toContainText("Cash matches");
     await capture("register");
+    const count = info.outputPath("cash-count.pdf");
+    await page.pdf({ path: count, format: "Letter" });
+    const paper = await quoteText(count);
+    for (const value of [
+      "Three Speed Bikes", formatShortDate(date, true), "Location " + plant, "Counted cash $62.45", "Cash matches",
+      "Counted by", "Received by", "Cash $12.45", "$20.00 tendered", "$7.55 change", "Store credit CM-LIGHT $13.53",
+      "Store credit issued for RCPT-GIFT", "-$25.98", second,
+    ]) expect(paper).toContain(value);
+    expect(paper).not.toMatch(/Refresh receipts|Clear cash draft|Print count|Pat Lane|Search/);
     await totals.getByRole("button", { name: second }).click();
     await expect(inspector).toContainText(second);
     await inspector.getByRole("button", { name: "Return", exact: true }).click();

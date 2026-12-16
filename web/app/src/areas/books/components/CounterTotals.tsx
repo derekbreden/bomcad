@@ -1,10 +1,11 @@
 import { Fragment, useState } from "react";
 import { DrawerModal } from "../../../components/DrawerModal";
 import { countOf, formatMoney, formatShortDate } from "../../../lib/format";
+import { useAppState } from "../../../state/AppStateContext";
 import { afterReturns, countCash, type CounterDay } from "../counterDays";
 import { moneyString } from "../receiptAmounts";
-import { printLedgerTable } from "./booksExportUtils";
 import { CountDraft, useCountDraft } from "./CountDraft";
+import { CountPaper } from "./CountPaper";
 import "./creditForm.css";
 
 interface Props {
@@ -17,10 +18,12 @@ interface Props {
 }
 
 function label(day: CounterDay) {
-  return [formatShortDate(day.date, true), day.company, day.plant, day.currency].join(" · ");
+  return [formatShortDate(day.date, true), "Company " + day.company, "Location " + day.plant, day.currency].join(" · ");
 }
 
 export function CounterTotals({ days, busy, failed, refresh, openDocument, triggerLabel = "Counter totals" }: Props) {
+  const { activeTenantObj, activeTenant } = useAppState();
+  const shop = activeTenantObj?.legal_name?.trim() || activeTenant;
   const [key, setKey] = useState("");
   const day = days.find(item => item.key === key);
   const draft = useCountDraft(day, "Cash");
@@ -30,7 +33,7 @@ export function CounterTotals({ days, busy, failed, refresh, openDocument, trigg
   return <>
     <button type="button" className="btn" onClick={() => { setKey(days[0].key); refresh(); }}>{triggerLabel}</button>
     {day && <DrawerModal open width="md" title="Counter totals" testId="counter-totals"
-      subtitle={days.length === 1 ? label(day) : undefined} onClose={close} footer={<>
+      subtitle={days.length === 1 ? shop + " · " + label(day) : shop} onClose={close} footer={<>
         <button type="button" className="btn" onClick={refresh} disabled={busy}>
           {busy ? "Updating…" : "Refresh receipts"}
         </button>
@@ -46,14 +49,14 @@ export function CounterTotals({ days, busy, failed, refresh, openDocument, trigg
         </div>}
         {failed && <div role="alert">Couldn’t update this count. Refresh receipts to try again.</div>}
         {day.unresolved.length > 0 && <div role="alert">Check the amounts on {day.unresolved.join(", ")} before counting cash.</div>}
-        <CashCount day={day} key={key} draft={draft} ready={ready} onOpen={id => { close(); openDocument(id); }} />
+        <CashCount day={day} shop={shop} key={key} draft={draft} ready={ready} onOpen={id => { close(); openDocument(id); }} />
       </div>
     </DrawerModal>}
   </>;
 }
 
-function CashCount({ day, onOpen, draft, ready }: {
-  day: CounterDay; onOpen: (id: string) => void; draft: ReturnType<typeof useCountDraft>; ready: boolean;
+function CashCount({ day, shop, onOpen, draft, ready }: {
+  day: CounterDay; shop: string; onOpen: (id: string) => void; draft: ReturnType<typeof useCountDraft>; ready: boolean;
 }) {
   const { opening, counted, removed } = draft.count;
   const [printError, setPrintError] = useState(false);
@@ -64,34 +67,35 @@ function CashCount({ day, onOpen, draft, ready }: {
   const money = (value: bigint) => formatMoney(moneyString(value, digits), currency);
   const difference = !ready || draft.changed || variance === null ? "" : variance === 0n ? "Cash matches" :
     variance < 0n ? money(-variance) + " short" : money(variance) + " over";
-  const summary = [
+  const payments = [
     ["Cash received", money(cash)], ["Card payments", money(card)],
     ["Total received", money(cash + card)],
-    ...(creditUsed ? [["Store credit used", money(creditUsed)], ["Gross sales with tax", money(net.gross)]] : []),
+    ...(creditUsed ? [["Store credit used", money(creditUsed)]] : []),
+  ];
+  const sales = [
+    [credit ? "Gross sales with tax" : "Sales including tax", money(net.gross)],
     ["Sales tax included", money(tax)],
-    ...(credit ? [
-      ["Store credit issued", money(credit)], ["Net sales before tax", money(net.beforeTax)], ["Tax after returns", money(net.tax)],
-    ] : []),
+    ...(credit ? [["Store credit issued", money(credit)], ["Tax after returns", money(net.tax)]] : []),
+    [credit ? "Net sales before tax" : "Sales before tax", money(net.beforeTax)],
   ];
   function detail(e: CounterDay["entries"][number]) {
-    if (e.source) return "Store credit for " + e.source;
+    if (e.source) return "Store credit issued for " + e.source;
     if (!e.used) return e.kind;
-    const credit = "Store credit · " + e.memo;
+    const credit = "Store credit " + e.memo;
     return e.amount === e.used ? credit : e.kind + " " + money(e.amount - e.used) + " · " + credit + " " + money(e.used);
   }
+  const count = difference && start !== null && end !== null && totals.removed !== null && expected !== null ? {
+    opening: money(start), removed: money(totals.removed), expected: money(expected), counted: money(end), difference,
+  } : undefined;
   function printCount(event: React.FormEvent) {
     event.preventDefault();
-    if (!difference || start === null || end === null || totals.removed === null || expected === null) return;
-    setPrintError(!printLedgerTable({
-      title: "Counter totals · Draft count", subtitle: label(day),
-      headers: ["Record", "Details", "Amount"], rightAlignCols: [2],
-      rows: [
-        ...summary.map(([name, amount]) => [name, "", amount]),
-        ["Opening cash", "", money(start)], ["Cash taken out", "", money(totals.removed)],
-        ["Expected cash", "", money(expected)], ["Counted cash", difference, money(end)],
-        ...entries.map(e => [e.id, detail(e), money(e.amount)]),
-      ],
-    }));
+    if (!count) return;
+    try {
+      window.print();
+      setPrintError(false);
+    } catch {
+      setPrintError(true);
+    }
   }
   function field(id: string, title: string, name: "opening" | "removed" | "counted", optional = false) {
     return <div className="field">
@@ -102,7 +106,8 @@ function CashCount({ day, onOpen, draft, ready }: {
     </div>;
   }
   return <form id="drawer-count" className="credit-form" onSubmit={printCount}>
-    <dl>{summary.map(([title, amount]) => <Fragment key={title}>
+    <CountPaper shop={shop} day={day} count={count} payments={payments} sales={sales} money={money} detail={detail} />
+    <dl>{[...payments, ...sales].map(([title, amount]) => <Fragment key={title}>
       <dt>{title}</dt><dd className="money">{amount}</dd>
     </Fragment>)}</dl>
     <div className="form-line-grid">
@@ -116,7 +121,7 @@ function CashCount({ day, onOpen, draft, ready }: {
       <dt>Expected cash</dt><dd>{ready && expected !== null && expected >= 0n ? money(expected) : "—"}</dd>
       {difference && <><dt>Drawer count</dt><dd>{difference}</dd></>}
     </dl>
-    {printError && <div role="alert">Couldn’t open the count. Allow pop-ups and try again.</div>}
+    {printError && <div role="alert">Couldn’t print the count. Try Print from the browser menu.</div>}
     <strong>{countOf(entries.length, "counter record")}</strong>
     <dl>{entries.map(e => <Fragment key={e.id}>
       <dt><button type="button" className="btn-link" onClick={() => onOpen(e.id)}>{e.id}</button>

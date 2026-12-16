@@ -1,4 +1,4 @@
-import { fireEvent, screen, within } from "@testing-library/react";
+import { act, fireEvent, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { jsonResp, renderLive } from "../../test/liveView";
 import * as exports from "./components/booksExportUtils";
@@ -89,7 +89,7 @@ it("leads to an incomplete receipt before anyone can print a partial day or coun
 });
 
 it("resumes the drawer and terminal drafts after reloading a day and flags changed payments before printing", async () => {
-  const print = vi.spyOn(exports, "printLedgerTable").mockReturnValue(true);
+  const print = vi.spyOn(window, "print").mockImplementation(() => { window.dispatchEvent(new Event("beforeprint")); });
   const cash = { ...light, grand_total: "27.95", amount_paid: "27.95" };
   const card = { ...light, invoice_id: "RC-302", grand_total: "15.05", amount_paid: "15.05",
     counter_sale: { ...tender, payment: "card" } };
@@ -114,7 +114,12 @@ it("resumes the drawer and terminal drafts after reloading a day and flags chang
   expect(screen.getByLabelText("Opening cash")).toHaveValue("100");
   expect(screen.getByLabelText("Counted cash")).toHaveValue("127.95");
   click("Print count");
-  expect(print.mock.calls[0][0].title).toContain("Draft");
+  const sheet = document.querySelector("article.count-paper");
+  expect(sheet).toHaveTextContent("Draft cash count");
+  expect(sheet).toHaveTextContent("bikes Industrial");
+  expect(sheet).toHaveTextContent("Counted cash $127.95");
+  act(() => { window.dispatchEvent(new Event("afterprint")); });
+  expect(sheet).not.toBeInTheDocument();
   second.unmount();
 
   shop([cash, { ...card, invoice_id: "REPLACEMENT" }, { ...cash, invoice_id: "EXTRA" }]);
@@ -136,6 +141,10 @@ it("resumes the drawer and terminal drafts after reloading a day and flags chang
   expect(screen.getByRole("button", { name: "Print count" })).toBeDisabled();
   fireEvent.submit(screen.getByLabelText("Counted cash").closest("form")!);
   expect(print).toHaveBeenCalledTimes(1);
+  act(() => { window.dispatchEvent(new Event("beforeprint")); });
+  expect(document.querySelector("article.count-paper")).toHaveTextContent("Cash count incomplete");
+  expect(document.querySelector("article.count-paper")).not.toHaveTextContent(/Cash matches|127.95/);
+  act(() => { window.dispatchEvent(new Event("afterprint")); });
   click("Close");
   click("Count cash");
   await screen.findByText(/Cash payments changed/);

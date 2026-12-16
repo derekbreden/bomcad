@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { fireEvent, screen } from "@testing-library/react";
+import { act, fireEvent, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { useAppState } from "../../../state/AppStateContext";
 import { renderLive } from "../../../test/liveView";
@@ -86,4 +86,37 @@ it("withholds a match until a refresh succeeds and warns when a browser cannot s
   click("ready");
   expect(screen.getByLabelText("Counted cash")).toHaveValue("127.95");
   expect(screen.getByText("Cash matches")).toBeInTheDocument();
+});
+
+it("prints the selected drawer and its variance from the browser without including other receipts or controls", () => {
+  renderLive("garden", "smb_general", <Register />);
+  click("Counter totals");
+  const sheet = () => {
+    act(() => { window.dispatchEvent(new Event("beforeprint")); });
+    const article = document.querySelector("article.count-paper")!;
+    expect(article.querySelector("input, button, select, a")).toBeNull();
+    const text = article.textContent;
+    act(() => { window.dispatchEvent(new Event("afterprint")); });
+    return text;
+  };
+  for (const day of days) {
+    enter("Day and location", day.key);
+    enter("Opening cash", "50");
+    enter("Cash taken out", "5");
+    enter("Counted cash", "72.80");
+    const paper = sheet();
+    expect(paper).toContain("garden Industrial");
+    expect(paper).toContain("Company " + day.company + " · Location " + day.plant + " · " + day.currency);
+    expect(paper).toContain(day.date.endsWith("14") ? "Dec 14, 2026" : "Dec 15, 2026");
+    expect(paper).toMatch(/72.95.*72.80.*0.15 short/);
+    expect(paper).toContain(day.entries[0].id);
+    for (const other of days.filter(item => item !== day)) expect(paper).not.toContain(other.entries[0].id);
+    expect(paper).not.toMatch(/Clear|Refresh|Print count|@bomcad/);
+  }
+  enter("Counted cash", "73");
+  expect(sheet()).toContain("0.05 over");
+  for (const state of ["busy", "failed"]) {
+    click(state);
+    expect(sheet()).not.toMatch(/over|Counted by|Expected cash/);
+  }
 });

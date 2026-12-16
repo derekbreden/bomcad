@@ -1,0 +1,63 @@
+.count-paper { display: none; }
+
+@media print {
+  @page cash-count {
+    margin: 15mm;
+    @bottom-right { content: counter(page) " / " counter(pages); font: 9pt system-ui; color: #43586a; }
+  }
+  html:has(.count-paper), body:has(> .count-paper) {
+    height: auto;
+    overflow: visible;
+    background: white;
+    color-scheme: light;
+  }
+  body:has(> .count-paper) > :not(.count-paper) { display: none !important; }
+  .count-paper {
+    display: block;
+    page: cash-count;
+    font: 10pt/1.4 system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+    color: #0a2540;
+    overflow-wrap: anywhere;
+  }
+  .count-paper :is(h1, h2, dl, dd) { margin: 0; }
+  .count-paper table { width: 100%; border-collapse: collapse; }
+  .count-paper tr { break-inside: avoid; }
+  .count-paper :is(th, td) { padding: 4pt 0; text-align: left; vertical-align: top; }
+  .count-paper thead th { padding: 0 0 12pt; border-bottom: 1.5pt solid; font-weight: 400; }
+  .count-paper header, .count-result, .count-summary dl > div {
+    display: flex;
+    justify-content: space-between;
+    gap: 12pt;
+    align-items: baseline;
+  }
+  .count-paper header { align-items: flex-end; color: #43586a; }
+  .count-paper h1 { font-size: 18pt; margin-bottom: 4pt; color: #0a2540; }
+  .count-paper header div:last-child { flex-shrink: 0; text-align: right; }
+  .count-paper header strong { display: block; font-size: 13pt; color: #0a2540; margin-bottom: 4pt; }
+  .count-equation, .count-handoff, .count-summary { display: grid; }
+  .count-equation { grid-template-columns: repeat(4, 1fr); gap: 28pt; padding: 10pt 0 14pt; }
+  .count-equation div { position: relative; }
+  .count-equation dt, .count-paper small { color: #43586a; font-size: 9pt; }
+  .count-equation dd { font-size: 13pt; font-weight: 600; }
+  .count-equation div + div::before { content: "+"; position: absolute; left: -21pt; bottom: 0; font-size: 13pt; }
+  .count-equation div:nth-child(3)::before { content: "−"; }
+  .count-equation div:last-child { justify-self: end; text-align: right; }
+  .count-equation div:last-child::before { content: "="; }
+  .count-result { border-block: .75pt solid #a3b1bf; padding: 8pt 0; font-size: 12pt; }
+  .count-result span strong { margin-left: 6pt; font-size: 16pt; }
+  .count-handoff { grid-template-columns: 2fr 2fr 1fr; gap: 20pt; margin: 24pt 0; }
+  .count-handoff span { display: flex; align-items: end; gap: 7pt; font-size: 9pt; }
+  .count-handoff span::after { content: ""; border-bottom: .75pt solid #6e7e8e; flex: 1; }
+  .count-handoff span:last-child { grid-column: 1 / -1; }
+  .count-summary { grid-template-columns: 1fr 1fr; gap: 32pt; margin-bottom: 10pt; }
+  .count-paper h2 { font-size: 11pt; border-bottom: .75pt solid #a3b1bf; padding-bottom: 4pt; }
+  .count-summary dl > div { margin-top: 5pt; }
+  .count-summary dd { font-weight: 600; text-align: right; }
+  .count-paper tbody tr > :not([colspan]) { border-bottom: .5pt solid #bdc8d2; }
+  .count-paper tbody td:not([colspan]) { padding-block: 3pt; }
+  .count-paper tbody tr > :first-child:not([colspan]) { width: 29%; }
+  .count-paper tbody tr > :nth-child(2) { padding-inline: 6pt; }
+  .count-paper tbody tr > :nth-child(3) { width: 18%; text-align: right; font-weight: 600; }
+  .count-paper tbody tr:has(th) { break-after: avoid; }
+}

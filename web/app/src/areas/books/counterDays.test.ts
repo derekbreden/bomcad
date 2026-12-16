@@ -76,6 +76,19 @@ it("keeps an unmatched credit or missing tender out of a finished count", () => 
   expect(countCash(day, "10", "0", "10").variance).toBeNull();
 });
 
+it("keeps tendered bills separate from the cash sale and flags impossible change", () => {
+  const [day] = counterDays([
+    { ...light, counterSale: { ...sale, cash_tendered: "40.00" } },
+    { ...light, id: "SHORT", counterSale: { ...sale, cash_tendered: "25.79" } },
+    { ...light, id: "CARD", counterSale: { ...sale, payment: "card", cash_tendered: "50" } },
+    { ...light, id: "INVALID", counterSale: { ...sale, cash_tendered: "40.555" } },
+  ]);
+  expect(day.cash).toBe(2580n);
+  expect(day.entries).toMatchObject([{ id: "RC-1", tendered: 4000n }]);
+  expect(day.unresolved).toEqual(["SHORT", "CARD", "INVALID"]);
+  expect(countCash(day, "10", "", "35.80").variance).toBeNull();
+});
+
 it("shows sales and tax after a gift return even when the credit is spent on the same day", () => {
   const memo = { id: "CM-1", issueDate: light.issueDate, total: "-32.25", taxAmount: "-2.25" };
   const credit = { credit_id: memo.id, customer_id: "T", customer_name: "Tess", available: "32.25", amount: "21.50" };
