@@ -547,7 +547,7 @@ async fn end_to_end_configurator_and_sales_workbench_routes() {
                         "description": "Heavy Duty Cable Drum",
                         "qty_ordered": "10",
                         "unit": "ea",
-                        "unit_price": "200.00",
+                        "unit_price": "130.00",
                         "requested_date": "2026-06-15"
                     },
                     {
@@ -897,24 +897,32 @@ async fn end_to_end_configurator_and_sales_workbench_routes() {
         &atp,
     );
 
-    let (st, _, sto) = send_json(
-        &router,
-        json_req(
-            Method::POST,
-            "/api/tenants/volttrack-sales/sales/atp/stage-rescue-sto",
-            Some(&sales_auth),
-            None,
-            Some(json!({
-                "company": "VT01",
-                "from_plant": "US-02",
-                "to_plant": "US-01",
-                "part_id": "ITEM-SUB",
-                "qty": "4",
-                "sales_order_id": "SO-WB-1001"
-            })),
-        ),
-    )
-    .await;
+    let request_transfer = |due: Option<&str>| json_req(
+        Method::POST,
+        "/api/tenants/volttrack-sales/sales/atp/stage-rescue-sto",
+        Some(&sales_auth),
+        None,
+        Some(json!({
+            "company": "VT01", "from_plant": "US-02", "to_plant": "US-01",
+            "part_id": "ITEM-SUB", "qty": "4", "sales_order_id": "SO-WB-1001",
+            "due_date": due,
+        })),
+    );
+    let (st, _, no_stock) = send_json(&router, request_transfer(None)).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{no_stock}");
+    let (st, _, receipt) = send_json(&router, json_req(
+        Method::POST, "/api/tenants/volttrack-sales/ledger/movements",
+        Some(&owner_auth), None,
+        Some(json!({
+            "company": "VT01", "plant": "US-02", "storage_location": "FG01",
+            "movement_type": "101", "part_id": "ITEM-SUB", "qty": "40", "unit": "ea",
+            "unit_cost": "110.00", "posting_date": "2026-06-01",
+        })),
+    )).await;
+    assert_eq!(st, StatusCode::CREATED, "{receipt}");
+    let (st, _, too_soon) = send_json(&router, request_transfer(Some("2000-01-01"))).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{too_soon}");
+    let (st, _, sto) = send_json(&router, request_transfer(None)).await;
     assert_eq!(st, StatusCode::CREATED, "{sto}");
     assert_matches_openapi(
         &spec,
