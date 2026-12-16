@@ -5,6 +5,7 @@ import { jsonResp, renderLive } from "../../test/liveView";
 import type { SalesOrderRecord } from "../../types/domain";
 import { todayIsoDate } from "../../lib/format";
 import { OrderMargin } from "./OrderMargin";
+import { bidBatch, orderBatch, unitDifference } from "./marginFacts";
 import { sampleMargin } from "./sampleMargin";
 
 afterEach(() => {
@@ -104,4 +105,85 @@ it("keeps a browser delivery estimate apart from posted revenue and preserves an
   const noBasis = sampleMargin({...sale, lines: [{...sale.lines[0], configuration_json: undefined}]}, [], []);
   expect(noBasis.estimated_margin).toBeUndefined();
   expect(noBasis.lines[0].uncosted).toBe("6");
+});
+
+it("compares the same customer’s earlier batch on shipped units and separates payments from contribution", async () => {
+  const source: SalesOrderRecord = {...sale, id: "SO-16",
+    lines: [{...sale.lines[0], unit_price: "70", qty_ordered: "4", qty_shipped: "4"}]};
+  const current: SalesOrderRecord = {...sale, id: "SO-18", status: "shipped",
+    lines: [{...sale.lines[0], unit_price: "75", qty_ordered: "8", qty_shipped: "8",
+      configuration_json: {estimated_unit_cost: "27.50", repeat_order_id: source.id}}]};
+  const currentView: typeof view = {
+    ...view, can_invoice: false, order_value: "600", estimated_cost: "220", estimated_margin: "380",
+    delivered_estimate: "380", delivered_value: "600", invoiced: "600", credits: "75", goods_cost: "236",
+    return_cost_change: "-29.50", additional_cost: "18.25", contribution: "300.25",
+    lines: [{line_no: 1, estimated_unit_cost: "27.50", unbilled: "0", uncosted: "0"}],
+    entries: [
+      {kind: "invoice", reference: "INV-18", date: "2026-04-08", detail: "8 valves", amount: "600"},
+      {kind: "receipt", reference: "DEP-18", date: "2026-04-09", detail: "INV-18", amount: "630"},
+      {kind: "refund", reference: "BANK-2", date: "2026-04-10", detail: "CR-18", amount: "-78.75"},
+      {kind: "freight", reference: "UPS 4219", date: "2026-04-15", detail: "", amount: "18.25"},
+    ],
+  };
+  const previous = {...currentView, order_value: "280", estimated_cost: "110", estimated_margin: "170",
+    delivered_value: "280", delivered_estimate: "170", invoiced: "280", credits: "0", goods_cost: "118",
+    return_cost_change: "0", additional_cost: "8", contribution: "154", entries: []};
+  const calls: string[] = [];
+  vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+    const path = new URL(String(input), "http://localhost").pathname;
+    calls.push(path);
+    return ok(path.endsWith("/orders/SO-16/margin") ? previous : currentView);
+  });
+  const onOrder = vi.fn(), onQuote = vi.fn();
+  renderLive("midwest", "enterprise_mfg", <OrderMargin order={current} history={{
+    orders: [current, {...source, customer_id: "OTHER", id: "PRIVATE"}, {...source, id: "EU", currency: "EUR"}, source],
+    quotes: [{id: "Q-11", source: "sales_quote", customerId: sale.customer_id, customerName: "Northstar",
+      date: "2026-04-01", status: "declined", title: "Ten valves", totalDisplay: "$720.00", mode: "standard_lines",
+      qtyOptions: [], lines: [{item_id: "V1", description: "Valve", line_no: 10, qty: "10", unit_price: "72", unit: "ea",
+        configuration_json: {estimated_unit_cost: "29.50"}}]}], onOrder, onQuote,
+  }}/>);
+  expect(await screen.findByText("$551.25")).toBeVisible();
+  expect(screen.getByText("Payment · DEP-18")).toBeVisible();
+  expect(screen.getByText("Refund · BANK-2")).toBeVisible();
+  expect(calls).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", {name: "What changed?"}));
+  const impact = screen.getByRole("group", {name: "Changes from estimate"});
+  expect(impact).toHaveTextContent("−$16.00");
+  expect(impact).toHaveTextContent("+$29.50");
+  expect(impact).toHaveTextContent("−$18.25");
+  expect(impact).not.toHaveTextContent("630");
+  fireEvent.click(screen.getByRole("button", {name: "Compare orders and quotes"}));
+  const section = within(screen.getByRole("region", {name: "Customer history"}));
+  expect(await section.findByText(/−\$0.97 per shipped unit/)).toBeVisible();
+  expect(section.getByText("$300.25")).toBeVisible();
+  expect(section.getAllByRole("option")).toHaveLength(2);
+  expect(calls).toHaveLength(2);
+  fireEvent.click(section.getByRole("button", {name: "SO-16"}));
+  expect(onOrder).toHaveBeenCalledWith("SO-16");
+  fireEvent.change(section.getByLabelText("Compare with"), {target: {value: "bid/Q-11/0"}});
+  expect(section.getByText("$425.00")).toBeVisible();
+  expect(section.getByText("Quote only")).toBeVisible();
+  expect(section.queryByText(/per shipped unit/)).toBeNull();
+  fireEvent.click(section.getByRole("button", {name: "Q-11"}));
+  expect(onQuote).toHaveBeenCalledWith("Q-11");
+  expect(calls).toHaveLength(2);
+});
+
+it("does not infer profit for an unbilled shipment, an unmatched bid or a changed product", () => {
+  const current = orderBatch(sale, view, false);
+  expect(current).toMatchObject({status: "Unbilled", shipped: 6, expected: 135});
+  expect(current.result).toBeUndefined();
+  expect(unitDifference(current, {...current, result: 100})).toBeUndefined();
+  const known = orderBatch(sale, {...view, contribution: "115.75"}, false);
+  expect(unitDifference(known, {...known, product: "OTHER"})).toBeUndefined();
+  expect(unitDifference(known, {...known, unit: "set"})).toBeUndefined();
+  const quote = {
+    id: "QT-17", source: "sales_quote" as const, customerId: sale.customer_id, customerName: "Northstar",
+    date: "2026-04-01", status: "sent", title: "Valve kits", totalDisplay: "$720.00", mode: "standard_lines" as const,
+    qtyOptions: [], lines: [{item_id: "V1", description: "Valve", line_no: 10, qty: "10", unit_price: "72", unit: "ea"}],
+  };
+  expect(bidBatch(quote).estimate).toBeUndefined();
+  const tier = bidBatch(quote, {qty: "25", unitPrice: "57", setupFee: "63", totalPrice: "1488"});
+  expect(tier).toMatchObject({sale: 1488, count: 25, setup: 63, price: 57});
+  expect(tier.result).toBeUndefined();
 });

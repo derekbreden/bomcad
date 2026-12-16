@@ -62,7 +62,16 @@ impl Shop {
             )])
             .unwrap();
     }
+    fn receivable(&self, id: &str, kind: &str, grand: &str) {
+        self.event("ar",id,"ar.invoice_posted",json!({
+            "invoice_id":id, "journal_entry_id":format!("JE-{id}"), "kind":kind,
+            "posting_date":"2026-04-03","due_date":"2026-05-03","counterparty_name":"Northstar",
+            "counterparty_tax_id":"", "control_account":"1200","currency":"USD",
+            "functional_currency":"USD","booking_fx_rate":"1","grand_total":grand, "functional_grand_total":grand
+        }));
+    }
     fn invoice(&self, id: &str, customer: &str, quantity: &str) {
+        self.receivable(id, "standard", "78.75");
         self.event("books_invoice",id,"books.invoice_recorded",json!({
             "invoice_id":id,"customer_id":customer,"date":"2026-04-03","subtotal":"75","grand_total":"78.75",
             "lines":[{"part_id":"PART","quantity":quantity}]
@@ -236,11 +245,13 @@ fn spending_existing_store_credit_pays_the_invoice_without_discounting_the_new_s
             "subtotal":"-25","grand_total":"-25","lines":[]
         }}),
     );
+    shop.receivable("STORE", "credit_note", "25");
     shop.event(
         "ar",
         "INV1",
         "ar.credit_note_applied",
-        json!({"credit_note_id":"STORE","target_invoice_id":"INV1","amount":"25"}),
+        json!({"application_id":"APP1","credit_note_id":"STORE","target_invoice_id":"INV1","amount":"25",
+            "functional_amount":"25", "currency":"USD", "functional_currency":"USD", "apply_date":"2026-04-06"}),
     );
     let view = shop
         .save("SO1", json!({"action":"link","document_id":"INV1"}))
@@ -253,4 +264,60 @@ fn spending_existing_store_credit_pays_the_invoice_without_discounting_the_new_s
             .iter()
             .any(|entry| entry.reference == "CASH1")
     );
+}
+
+#[test]
+fn customer_payments_and_refunds_follow_their_documents_without_increasing_margin() {
+    let shop = Shop::new();
+    shop.order("SO1", "USD");
+    shop.invoice("INV1", "C1", "3");
+    shop.invoice("OTHER", "C1", "3");
+    shop.receivable("RET", "credit_note", "10.50");
+    shop.event(
+        "books_invoice",
+        "RET",
+        "books.credit_recorded",
+        json!({"invoice":{
+            "invoice_id":"RET","customer_id":"C1","date":"2026-04-04","status":"refunded",
+            "subtotal":"-10","grand_total":"-10.50","lines":[]
+        }}),
+    );
+    for id in ["INV1", "RET"] {
+        shop.save("SO1", json!({"action":"link","document_id":id}))
+            .unwrap();
+    }
+    shop.save("SO1",json!({"action":"record","category":"goods","reference":"PARTS","date":"2026-04-02","amount":"33","line_no":1})).unwrap();
+    for (doc, event, reference, amount) in [
+        ("INV1", "ar.receipt_posted", "DEP-1", "10.00"),
+        ("INV1", "ar.receipt_posted", "DEP-2", "68.75"),
+        ("OTHER", "ar.receipt_posted", "UNRELATED", "32.00"),
+        ("RET", "ar.credit_note_refunded", "BANK-1", "10.50"),
+    ] {
+        shop.event("ar",doc,event,json!({
+            "invoice_id":doc, "settlement_id":reference,"journal_entry_id":format!("JE-{reference}"),
+            "settlement_date":"2026-04-05","currency":"USD","functional_currency":"USD",
+            "amount":amount,"settlement_fx_rate":"1","booked_functional_amount":amount,
+            "cash_functional_amount":amount,"realized_fx_gain_loss":"0"
+        }));
+    }
+    let result = shop.get("SO1");
+    assert_eq!(result.contribution, Some(Decimal::from(32)));
+    let receipts: Vec<_> = result
+        .entries
+        .iter()
+        .filter(|e| e.kind == "receipt")
+        .collect();
+    assert_eq!(receipts.len(), 2);
+    assert!(
+        receipts
+            .iter()
+            .all(|e| e.detail == "INV1" && e.entry_id.is_none())
+    );
+    assert_eq!(
+        receipts.iter().map(|e| e.amount).sum::<Decimal>(),
+        Decimal::new(7875, 2)
+    );
+    let refund = result.entries.iter().find(|e| e.kind == "refund").unwrap();
+    assert_eq!(refund.amount, Decimal::new(-1050, 2));
+    assert_eq!(refund.reference, "BANK-1");
 }

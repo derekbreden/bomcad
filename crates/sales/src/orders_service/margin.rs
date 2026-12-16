@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bomcad_erp_core::{
     CompanyCode, Currency, EventEnvelope, EventFilter, EventId, EventStore, Money, Permission,
 };
+use bomcad_finance::{FinanceEngine, ReceivableAction};
 use bomcad_master::{CompanyRecord, MasterStore, SalesOrderRecord};
 use bomcad_platform_db::TenantDb;
 use chrono::NaiveDate;
@@ -143,13 +144,6 @@ struct Document {
     #[serde(default)]
     customer_po: Option<String>,
     lines: Vec<Item>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Application {
-    credit_note_id: String,
-    target_invoice_id: String,
-    amount: Decimal,
 }
 
 struct OrderFile {
@@ -687,28 +681,35 @@ impl OrderFile {
             docs.insert(doc.invoice_id.clone(), (credit, doc));
         }
         let mut automatic = BTreeMap::new();
-        for e in events(db, company, "ar", None, Some("ar.credit_note_applied"))? {
-            let app: Application = decode(e.payload)?;
-            // Spending an existing store credit pays for a new sale. Its return belongs to the original sale.
-            if !issued_against_invoice.contains(&app.credit_note_id)
-                || !attached.contains_key(&app.target_invoice_id)
-            {
+        let balances = if attached.is_empty() {
+            Default::default()
+        } else {
+            FinanceEngine::new("order-margin").receivables(db, company, NaiveDate::MAX)?
+        };
+        for (target, activity) in &balances.activity {
+            if !attached.contains_key(target) {
                 continue;
             }
-            let fully_applied = docs
-                .get(&app.credit_note_id)
-                .is_some_and(|(is_credit, d)| *is_credit && d.grand_total.abs() == app.amount);
-            if !fully_applied
-                || (used.contains(&app.credit_note_id)
-                    && !attached.contains_key(&app.credit_note_id))
+            // Spending store credit on a later purchase does not discount that sale.
+            for app in activity
+                .iter()
+                .filter(|e| e.kind == ReceivableAction::Credit)
             {
-                view.gaps.push(format!(
-                    "Check the allocation of {} to {} in Books.",
-                    app.credit_note_id, app.target_invoice_id
-                ));
-                continue;
+                let credit = &app.reference;
+                if !issued_against_invoice.contains(credit) {
+                    continue;
+                }
+                let full = docs
+                    .get(credit)
+                    .is_some_and(|(is_credit, d)| *is_credit && d.grand_total.abs() == app.amount);
+                if !full || (used.contains(credit) && !attached.contains_key(credit)) {
+                    view.gaps.push(format!(
+                        "Check the allocation of {credit} to {target} in Books."
+                    ));
+                    continue;
+                }
+                automatic.insert(credit.clone(), target.clone());
             }
-            automatic.insert(app.credit_note_id, app.target_invoice_id);
         }
         for id in attached.keys() {
             if !docs.contains_key(id) {
@@ -759,6 +760,32 @@ impl OrderFile {
                 continue;
             }
             view.entries.push(entry);
+            if !doc.grand_total.is_zero()
+                && !balances
+                    .items
+                    .iter()
+                    .any(|item| item.invoice_id == id && item.currency == order.currency)
+            {
+                view.gaps
+                    .push(format!("Check the posting and currency of {id} in Books."));
+                view.can_invoice = false;
+                continue;
+            }
+            for activity in balances.activity.get(&id).into_iter().flatten() {
+                let (kind, amount) = match activity.kind {
+                    ReceivableAction::Payment => ("receipt", activity.amount),
+                    ReceivableAction::Refund => ("refund", -activity.amount),
+                    ReceivableAction::AppliedTo | ReceivableAction::Credit => continue,
+                };
+                view.entries.push(MarginEntry {
+                    kind: kind.into(),
+                    reference: activity.reference.clone(),
+                    date: activity.date,
+                    amount,
+                    detail: id.clone(),
+                    entry_id: None,
+                });
+            }
             if credit {
                 if issued_against_invoice.contains(&id) && parent.is_none() {
                     view.gaps.push(format!(

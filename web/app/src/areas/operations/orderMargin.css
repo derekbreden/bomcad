@@ -94,3 +94,32 @@
 @media print {
   .order-margin { display: none !important; }
 }
+
+.om-history { border-top: 1px solid var(--line-default); margin-top: 14px; padding-top: 10px; }
+.om-history section { padding: 10px 0 0; }
+.om-history label { font-weight: 600; color: var(--ink-primary); }
+.om-history select { margin: 5px 0; width: 100%; min-width: 0; font-weight: 400; text-overflow: ellipsis; }
+.om-compare { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 12px; }
+.om-compare th, .om-compare td {
+  box-sizing: border-box;
+  padding: 5px 0 5px 5px;
+  background: none;
+  border: 0;
+  font: inherit;
+  text-transform: none;
+  letter-spacing: normal;
+  white-space: normal;
+  color: inherit;
+  text-align: right;
+  vertical-align: baseline;
+  overflow-wrap: anywhere;
+}
+.om-compare thead th { font-weight: 600; padding-block: 9px; }
+.om-compare th:first-child { width: 34%; padding-left: 0; text-align: left; color: var(--ink-secondary); }
+.om-compare .om-emphasis > * { font-weight: 600; border-block: 1px solid var(--line-default); padding-block: 8px; }
+.om-cash-comparison { display: grid; grid-template-columns: 34% 33% 33%; font-size: 12px; margin-top: 10px; }
+.om-cash-comparison span:not(:first-child) { text-align: right; }
+.om-change, .om-variance > div { padding: 9px 12px; background: var(--bg-subtle); border-radius: var(--radius-md); }
+.om-change { font-weight: 600; text-align: right; }
+.om-variance { font-size: 12px; margin: 4px 0; }
+.om-variance > div { margin-top: 6px; }

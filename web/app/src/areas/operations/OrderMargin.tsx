@@ -10,10 +10,10 @@ import { useAppState } from "../../state/AppStateContext";
 import type { SalesOrderRecord } from "../../types/domain";
 import { CreateInvoiceModal, type DeliveryInvoice } from "../books/components/InvoiceModals";
 import { sampleMargin, type SampleDelivery } from "./sampleMargin";
+import { BatchHistory, MarginChange } from "./BatchHistory";
+import { cashEntry, deliveryResult, postedMargin, type History, type Margin as View, type Entry } from "./marginFacts";
 import "./orderMargin.css";
 
-type View = OpenApiSchemas["OrderMargin"];
-type Entry = OpenApiSchemas["OrderMarginEntry"];
 type Change = OpenApiSchemas["OrderMarginChange"];
 type Expense = Extract<Change, { action: "record" }>;
 type Input = Omit<Expense, "company" | "expected_version"> | { action: "remove"; entry_id: string } | { action: "link"; document_id: string };
@@ -26,19 +26,20 @@ const labels: Record<string, string> = {
 const bookKinds = ["invoice", "credit", "exchange"];
 const expenses = ["freight", "packaging", "labor", "outside", "other"];
 
-export function OrderMargin({ order }: { order: SalesOrderRecord }) {
+export function OrderMargin({ order, history }: { order: SalesOrderRecord; history?: History }) {
   const { activeTenant, liveAuthenticated } = useAppState();
-  if (inBrowserSample) return <SampleMargin order={order} tenant={activeTenant} />;
+  if (inBrowserSample) return <SampleMargin order={order} history={history} tenant={activeTenant} />;
   if (!liveAuthenticated) return null;
-  return <PostedMargin order={order} tenant={activeTenant} />;
+  return <PostedMargin order={order} history={history} tenant={activeTenant} />;
 }
 
 interface Props {
   order: SalesOrderRecord;
   tenant: string;
+  history?: History;
 }
 
-function SampleMargin({ order, tenant }: Props) {
+function SampleMargin({ order, tenant, history }: Props) {
   const client = useQueryClient();
   const costKey = ["sample-order-costs", tenant, order.company, order.id];
   const {data: deliveries = []} = useQuery<SampleDelivery[]>({
@@ -58,17 +59,14 @@ function SampleMargin({ order, tenant }: Props) {
     }
     return Promise.resolve();
   }
-  return <MarginPanel order={order} view={sampleMargin(order, deliveries, costs)} save={save} />;
+  return <MarginPanel order={order} history={history} view={sampleMargin(order, deliveries, costs)} save={save} />;
 }
 
-function PostedMargin({ order, tenant }: Props) {
+function PostedMargin({ order, tenant, history }: Props) {
   const client = useQueryClient();
-  const queryKey = ["order-margin", tenant, order.company, order.id, order.lines, order.billing_block];
-  const path = `/tenants/${encodeURIComponent(tenant)}/sales/orders/${encodeURIComponent(order.id)}/margin`;
-  const query = useQuery({
-    queryKey, staleTime: 0, refetchOnMount: "always", retry: false,
-    queryFn: ({signal}) => apiRequest<View>(path, {query: { company: order.company }, signal}),
-  });
+  const { path, options } = postedMargin(tenant, order);
+  const { queryKey } = options;
+  const query = useQuery(options);
   if (query.isError) return (
     <div className="order-margin">
       <span role="alert">Couldn’t load order margin. {formatApiError(query.error).message}</span>{" "}
@@ -89,7 +87,7 @@ function PostedMargin({ order, tenant }: Props) {
       throw error;
     }
   }
-  return <MarginPanel order={order} view={view} save={save} />;
+  return <MarginPanel order={order} history={history} view={view} save={save} />;
 }
 
 function invoiceFor(order: SalesOrderRecord, view: View, invoiceId: string): DeliveryInvoice {
@@ -114,7 +112,8 @@ function ratio(value: number, sales: number) {
   return sales > 0 ? ` · ${(100 * value / sales).toFixed(1)}%` : "";
 }
 
-function MarginPanel({ order, view, save }: {
+function MarginPanel({ order, view, history, save }: {
+  history?: History;
   order: SalesOrderRecord;
   view: View;
   save: (change: Input) => Promise<void>;
@@ -136,11 +135,11 @@ function MarginPanel({ order, view, save }: {
   const invoiceId = `INV-${order.id}-${view.entries.filter(e => e.kind === "invoice").length + 1}`;
   const priorInvoice = view.available.some(e => e.reference === invoiceId && e.kind === "invoice");
   const net = Number(view.invoiced) - Number(view.credits);
-  const goods = Number(view.goods_cost) + Number(view.return_cost_change);
   const extra = Number(view.additional_cost);
   const delivered = Number(view.delivered_value);
-  const sampleResult = inBrowserSample && shipped && !needsCost.length ? delivered - goods - extra : undefined;
-  const result = view.contribution != null ? Number(view.contribution) : sampleResult;
+  const result = deliveryResult(view, inBrowserSample);
+  const payments = view.entries.filter(cashEntry);
+  const records = view.entries.filter(e => !cashEntry(e));
   const estimate = view.estimated_margin;
   const quote = order.lines.find(l => l.configuration_json?.quote_id)?.configuration_json?.quote_id;
   const planned = view.materials_only ? "After materials" : "Estimated margin";
@@ -207,7 +206,12 @@ function MarginPanel({ order, view, save }: {
         </strong>
       </button>
       {open && <div className="om-body">
-        <div className="om-pair om-label"><strong>{String(quote || "At order")}</strong><span>Whole order</span></div>
+        <div className="om-pair om-label">
+          {history && typeof quote === "string" && history.quotes.some(q => q.id === quote && q.customerId === order.customer_id)
+            ? <button type="button" className="om-link" onClick={() => history.onQuote(quote)}>{quote}<ArrowUpRight size={13} aria-hidden/></button>
+            : <strong>{String(quote || "At order")}</strong>}
+          <span>Whole order</span>
+        </div>
         {included(view.order_value, "Selling price")}
         {view.estimated_cost == null
           ? <p className="om-muted">No estimate for {view.lines.filter(l => l.estimated_unit_cost == null).map(l => order.lines.find(s => s.line_no === l.line_no)?.item_id).join(", ")}.</p>
@@ -236,6 +240,7 @@ function MarginPanel({ order, view, save }: {
             <span>Vs. {money(view.delivered_estimate)} {view.materials_only ? "after materials" : "estimated"} for this delivery</span>
             <span>{formatMoney(result - Number(view.delivered_estimate), order.currency, true)}</span>
           </div>}
+          <MarginChange view={view} currency={order.currency} costTitle={costTitle}/>
         </>}
         {!inBrowserSample && unbilled && <p className="om-muted">To invoice · {view.lines.filter(l => Number(l.unbilled) > 0).map(l =>
           `${Number(l.unbilled)} × ${order.lines.find(s => s.line_no === l.line_no)?.item_id}`).join(", ")}</p>}
@@ -244,9 +249,10 @@ function MarginPanel({ order, view, save }: {
         </p>)}
         {view.gaps.map((gap, index) => <p key={index} className="om-gap">{gap}</p>)}
         {priorInvoice && <p className="om-gap">{invoiceId} is in Books. Link it to this order.</p>}
-        {view.entries.length > 0 && <>
+        {history && <BatchHistory order={order} view={view} history={history}/>}
+        {records.length > 0 && <>
           <div className="om-pair om-label"><strong>Records</strong><span>Before tax</span></div>
-          {view.entries.map((entry, i) => <div className="om-record" key={entry.entry_id ?? i}>
+          {records.map((entry, i) => <div className="om-record" key={entry.entry_id ?? i}>
             <div>
               <span>{labels[entry.kind]} · </span>
               {bookKinds.includes(entry.kind) ? linkButton(entry) : entry.reference}
@@ -259,6 +265,22 @@ function MarginPanel({ order, view, save }: {
                   onClick={() => { clear(); setRemove(entry); }}>{bookKinds.includes(entry.kind) ? "Unlink" : "Remove"}</button>}
             </div>
           </div>)}
+        </>}
+        {payments.length > 0 && <>
+          <div className="om-pair om-label"><strong>Payments and refunds</strong><span>Including tax</span></div>
+          {payments.map((entry, i) => {
+            const invoice = records.find(e => bookKinds.includes(e.kind) && e.reference === entry.detail);
+            return <div className="om-record" key={i}>
+              <div>{entry.kind === "refund" ? "Refund" : "Payment"} · {entry.reference}
+                <small>{formatShortDate(entry.date, true)} · {invoice ?
+                  <button type="button" className="om-link" onClick={() => openBook(invoice)}>Open {invoice.reference}</button> : entry.detail}</small>
+              </div>
+              <span>{money(entry.amount)}</span>
+            </div>;
+          })}
+          {payments.length > 1 && <div className="om-pair om-sum"><span>Net payments</span>
+            <span>{money(payments.reduce((sum, entry) => sum + Number(entry.amount), 0))}</span>
+          </div>}
         </>}
         {remove && <div className="om-form">
           <span>Remove {remove.reference} from this order? Books keeps its records.</span>
