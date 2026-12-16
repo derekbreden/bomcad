@@ -410,10 +410,10 @@ pub fn render_eco_release_packet_pdf_with_signers(
         title_line,
         format!(
             "Engineering Reason: {}",
-            if data.reason.trim().is_empty() {
-                "Controlled Engineering Revision"
-            } else {
-                data.reason.trim()
+            match data.reason.trim() {
+                "" => "Controlled Engineering Revision",
+                "quality_defect" => "Quality defect",
+                reason => reason,
             }
         ),
     ];
@@ -1173,6 +1173,18 @@ mod tests {
             notes: Vec::new(),
             page_size_a4: false,
         }
+    }
+
+    #[test]
+    fn eco_packet_names_the_quality_reason_and_both_records() {
+        let mut change = sample_eco_doc("draft");
+        change.reason = "quality_defect".into();
+        change.source_ncr_id = Some("NCR-2026-0001".into());
+        change.source_capa_id = Some("CAPA-2026-0001".into());
+        let text = extract_pdf_text(&render_eco_release_packet_pdf(&change).unwrap());
+        assert!(text.contains("Quality defect"));
+        assert!(text.contains("NCR-2026-0001"));
+        assert!(text.contains("CAPA-2026-0001"));
     }
 
     #[test]
