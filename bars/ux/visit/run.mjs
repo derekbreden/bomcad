@@ -42,7 +42,10 @@ async function read(work, home, dir, profile, study, signal) {
   const cwd = join(work, "desk");
   mkdirSync(cwd);
   writeFileSync(join(home, "study.json"), JSON.stringify(study));
-  const prompt = readFileSync(join(here, "prompt.md"), "utf8") + "\n## " + profile +
+  const device = study.phone
+    ? "You’re on your phone today. Follow the download choice as far as you would on your phone."
+    : "You’re on your own Mac today.";
+  const prompt = device + "\n\n" + readFileSync(join(here, "prompt.md"), "utf8") + "\n## " + profile +
     (intent ? "\nToday's circumstances\n" + JSON.stringify(intent) : "");
   const agent = spawn("codex", ["exec", "--ephemeral", "--skip-git-repo-check", "--trust", "--json", "-"],
     { cwd, env: { PATH: process.env.PATH, HOME: homedir(), TMPDIR: tmpdir(),
@@ -66,7 +69,7 @@ async function read(work, home, dir, profile, study, signal) {
   return (await exit)[0];
 }
 
-export async function visit(person, { out, entry = "match", intent, series, searchCaptures, searchBrowser, sponsoredOffers, earlier, fixture, mac = true }) {
+export async function visit(person, { out, entry = "match", intent, series, searchCaptures, searchBrowser, sponsoredOffers, earlier, fixture, mac = true, phone = false }) {
   const profile = people[names.indexOf(person)];
   if (!fixture && !profile) throw Error("Choose " + names.join(", "));
   const started = Date.now();
@@ -82,10 +85,10 @@ export async function visit(person, { out, entry = "match", intent, series, sear
     const build = await prepare(home, mac, site => {
       console.log("Site and trial ready in " + site.browseMs + " ms");
       if (!fixture) {
-        reader = read(work, home, dir, profile, { person, entry, intent, searchCaptures, searchBrowser, sponsoredOffers, started }, controller.signal);
+        reader = read(work, home, dir, profile, { person, entry, intent, searchCaptures, searchBrowser, sponsoredOffers, started, phone }, controller.signal);
         reader.catch(() => controller.abort());
       }
-    });
+    }, phone);
     console.log(build.mode + " ready in " + build.readyMs + " ms");
     if (fixture) return await fixture(dir, home);
     const code = await reader;

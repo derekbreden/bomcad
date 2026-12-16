@@ -89,15 +89,15 @@ async function desktop(dir, dist, engine, build, elapsed) {
   rmSync(disk, { recursive: true, force: true });
 }
 
-export async function prepare(dir, mac = true, onSite) {
+export async function prepare(dir, mac = true, onSite, phone = false) {
   const start = performance.now();
   const elapsed = () => Math.round(performance.now() - start);
   const app = join(dir, "app");
   const site = join(dir, "site");
   const engine = join(dir, "bomcad");
-  const build = { commit: run("git", ["rev-parse", "HEAD"]), mode: mac ? "Mac" : "Preview" };
-  build.engineTarget = existsSync(join(target, "debug/build"));
-  if (mac) build.shellTarget = existsSync(join(native, "debug/build"));
+  const build = { commit: run("git", ["rev-parse", "HEAD"]), mode: phone ? "Browser" : mac ? "Mac" : "Preview" };
+  if (!phone) build.engineTarget = existsSync(join(target, "debug/build"));
+  if (!phone && mac) build.shellTarget = existsSync(join(native, "debug/build"));
   const compile = async (cmd, args, cwd = root) => execute(cmd, args, { env, cwd, maxBuffer: 8_000_000 });
   const frontend = [
     compile("python3", ["scripts/build-site.py", "--output", site])
@@ -106,26 +106,34 @@ export async function prepare(dir, mac = true, onSite) {
       "--outDir", app, "--emptyOutDir"], join(root, "web/app"))
       .then(() => { build.webMs = elapsed(); }),
   ];
-  const builds = Promise.allSettled([
-    ...frontend,
-    compile("cargo", ["build", "-p", "bomcad", "--locked", "-j", "3", "--target-dir", target])
+  const tasks = [...frontend];
+  if (!phone) {
+    tasks.push(compile("cargo", ["build", "-p", "bomcad", "--locked", "-j", "3", "--target-dir", target])
       .then(() => {
         copyFileSync(join(target, "debug/bomcad"), engine, constants.COPYFILE_FICLONE);
         build.engineMs = elapsed();
-      }),
-  ]);
+      }));
+  }
+  const builds = Promise.allSettled(tasks);
   try {
     await Promise.all(frontend);
     run("bash", ["scripts/stage-browser-sample.sh", join(site, "try"), app]);
-    build.filename = mac ? "Bomcad-mac.dmg" : "Bomcad-mac.zip";
-    if (!mac) build.launch = "browser";
     build.browseMs = elapsed();
+    if (phone) {
+      build.site = digest(site);
+      build.app = digest(app);
+      build.readyMs = elapsed();
+    } else {
+      build.filename = mac ? "Bomcad-mac.dmg" : "Bomcad-mac.zip";
+      if (!mac) build.launch = "browser";
+    }
     writeFileSync(join(dir, "build.json"), JSON.stringify(build));
     onSite?.(build);
   } finally {
     const failed = (await builds).find(job => job.status === "rejected");
     if (failed) throw failed.reason;
   }
+  if (phone) return build;
   const file = join(dir, build.filename);
   if (mac) await desktop(dir, app, engine, build, elapsed);
   else run("zip", ["-qr0", file, "."], app);

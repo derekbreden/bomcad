@@ -64,6 +64,8 @@ function column(v, title, path, priority) {
   const first = frames.find(f => f.downloaded);
   const app = frames.find(f => f.surface === build.mode);
   const assisted = app && build.mode === "Preview" && build.launch !== "browser";
+  const surface = assisted ? "Assisted preview" : app ? build.mode
+    : build.mode === "Browser" ? "Phone-sized Chrome" : "Browser";
   const decision = decisionFrame(v)?.id;
   const important = decision || frames.length;
   const { conditional } = priority;
@@ -87,7 +89,7 @@ function column(v, title, path, priority) {
     </figure>`).join("");
   return `<article class="${result}">
     <div>
-      <div class="caption">${html(title)} · ${assisted ? "Assisted preview" : app ? build.mode : "Browser"}</div>
+      <div class="caption">${html(title)} · ${surface}</div>
       <h2>${html(finding(v))}</h2>
       ${offerTerms.join("")}
       ${searchLabels.join("")}
@@ -111,12 +113,12 @@ function column(v, title, path, priority) {
       ${drawer("What delighted me", r.delight)}${drawer("My rating", r.verdict)}
       ${drawer("After seeing the product list", v.missed)}</details>` : ""}
     <details><summary>Build and timing</summary>
-      <p>Site ${seconds(build.siteMs)} · Interface ${seconds(build.webMs)} · Engine ${seconds(build.engineMs)}. These overlap.</p>
+      <p>Site ${seconds(build.siteMs)} · Interface ${seconds(build.webMs)}${build.engine ? " · Engine " + seconds(build.engineMs) : ""}. These overlap.</p>
       <p>${frames.length} screens · ${frames.flatMap(f => f.actions).filter(a => a === "back").length} backtracks</p>
       ${build.browseMs ? `<p>Site with trial ready in ${seconds(build.browseMs)}.</p>` : ""}
       ${build.engineTarget == null ? "" : `<p>Existing compiler output · Engine ${build.engineTarget ? "yes" : "no"}${build.mode === "Mac" ? ", Mac " + (build.shellTarget ? "yes" : "no") : ""}.</p>`}
       <p>Checkout ${html(build.commit.slice(0, 8))}. Local edits are included.</p>
-      <p>Site ${html(build.site.slice(0, 12))} · App ${html(build.app.slice(0, 12))} · Engine ${html(build.engine.slice(0, 12))}</p>
+      <p>Site ${html(build.site.slice(0, 12))} · App ${html(build.app.slice(0, 12))}${build.engine ? " · Engine " + html(build.engine.slice(0, 12)) : ""}</p>
     </details></div>
   </article>`;
 }

@@ -10,15 +10,15 @@ import { hasProposedAd, readSearchCapture, readSponsoredOffer } from "./visit/se
 
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   again: { type: "string" }, out: { type: "string" }, home: { type: "boolean" },
-  preview: { type: "boolean" }, check: { type: "boolean" }, build: { type: "boolean" },
+  preview: { type: "boolean" }, phone: { type: "boolean" }, check: { type: "boolean" }, build: { type: "boolean" },
   "search-results": { type: "string", multiple: true },
   "live-search": { type: "string" },
   "sponsored-offer": { type: "string", multiple: true },
   help: { type: "boolean", short: "h" },
 } });
-const usage = `node bars/ux/visit.mjs PERSON [--home] [--preview] [--out DIRECTORY]
-node bars/ux/visit.mjs --again VISIT_DIRECTORY [--preview] [--search-results FILE]
-node bars/ux/visit.mjs --check | --build [--preview]
+const usage = `node bars/ux/visit.mjs PERSON [--home] [--preview | --phone] [--out DIRECTORY]
+node bars/ux/visit.mjs --again VISIT_DIRECTORY [--preview | --phone] [--search-results FILE]
+node bars/ux/visit.mjs --check | --build [--preview | --phone]
 
 Choose ${names.join(", ")}. Omit --home to use the closest matching page.
 --again supplies the earlier situation and query. Subsequent choices are conditional.
@@ -26,6 +26,7 @@ Repeat --search-results for queries the reader might try. Each capture appears w
 --live-search BROWSER captures a new query in the selected Chrome browser.
 Repeat --sponsored-offer FILE to place the first matching offer above captured results.
 --preview opens the downloaded interface in Chrome against a fresh local server.
+--phone runs the search, site and trial in a phone-sized Chrome browser.
 --check drives a scripted route. --build keeps a fresh build without a reader.`;
 
 async function main() {
@@ -38,15 +39,16 @@ async function main() {
     throw Error("Use a reader visit to study search results.");
   if (searchBrowser !== undefined && !searchBrowser.trim()) throw Error("Select a connected Chrome browser.");
   const out = resolve(values.out || join(root, ".local/visits"));
+  const previous = values.again && readVisit(values.again);
+  const phone = values.phone || (!values.preview && previous?.build.mode === "Browser");
   const mac = !values.preview;
   if (values.build) {
     mkdirSync(out, { recursive: true });
     const dir = mkdtempSync(join(out, "build-"));
     console.log(dir);
-    console.table(await prepare(dir, mac));
+    console.table(await prepare(dir, mac, undefined, phone));
     return;
   }
-  const previous = values.again && readVisit(values.again);
   const person = previous?.person ?? positionals[0];
   const entry = previous?.entry ?? (values.home ? "home" : "match");
   const searchCaptures = (values["search-results"] ?? []).map(path => readSearchCapture(resolve(path)));
@@ -60,7 +62,7 @@ async function main() {
     throw Error("Supply a capture for the visit’s original search.");
   }
   if (priority) console.log(brief(priority));
-  const dir = await visit(person, { out, mac, entry, intent, series, searchCaptures, searchBrowser, sponsoredOffers,
+  const dir = await visit(person, { out, mac, phone, entry, intent, series, searchCaptures, searchBrowser, sponsoredOffers,
     earlier: priority?.first, fixture: values.check && check });
   const sources = [{ dir, label: previous ? "Repeated start" : values.check ? "Script" : person }];
   if (previous) sources.unshift({ dir: resolve(values.again), label: "Earlier visit" });

@@ -6,6 +6,7 @@ export async function check(dir, home) {
   const room = new Room(dir, home, "home");
   room.state.kind = "script";
   const click = async locator => {
+    await locator.scrollIntoViewIfNeeded();
     const box = await locator.boundingBox();
     assert(box, "Missing link");
     const point = [box.x + box.width / 2, box.y + box.height / 2].map(Math.round);
@@ -19,8 +20,9 @@ export async function check(dir, home) {
     }, null, { polling: 200, timeout: 6000 });
   };
   try {
-    await assert.rejects(room.act("open " + room.build.filename), /No such download/);
-    await room.start({ query: "checkbook software mac" });
+    if (!room.phone) await assert.rejects(room.act("open " + room.build.filename), /No such download/);
+    const first = await room.start({ query: "checkbook software mac" });
+    if (room.phone) assert.equal(first.data.readUInt32BE(16), 375);
     const page = room.page;
     await click(page.locator(`a[href="${origin}"]`));
     assert.equal(page.url(), origin);
@@ -30,18 +32,23 @@ export async function check(dir, home) {
     await room.turn(["back"]);
     await click(page.getByText("Download", { exact: true }).first());
     await click(page.getByText("Download for Mac", { exact: true }).first());
-    if (!room.downloaded) await room.turn(["wait"]);
-    assert(room.downloaded);
-    const launch = await room.turn(["open " + room.build.filename]);
-    await checkPreviewSession();
-    const pid = room.desktop.child.pid;
-    const reopened = await room.turn(["relaunch"]);
-    await checkPreviewSession();
-    assert.notEqual(room.desktop.child.pid, pid);
-    for (const picture of [launch, reopened]) {
-      assert.equal(picture.frame.surface, room.build.mode);
-      assert(picture.frame.downloaded);
-      assert.equal(picture.data.readUInt32BE(16), 1440);
+    if (room.phone) {
+      assert.match(room.state.frames.at(-1).documentLimit, /Desktop download selected/);
+      assert.equal(room.downloaded, undefined);
+    } else {
+      if (!room.downloaded) await room.turn(["wait"]);
+      assert(room.downloaded);
+      const launch = await room.turn(["open " + room.build.filename]);
+      await checkPreviewSession();
+      const pid = room.desktop.child.pid;
+      const reopened = await room.turn(["relaunch"]);
+      await checkPreviewSession();
+      assert.notEqual(room.desktop.child.pid, pid);
+      for (const picture of [launch, reopened]) {
+        assert.equal(picture.frame.surface, room.build.mode);
+        assert(picture.frame.downloaded);
+        assert.equal(picture.data.readUInt32BE(16), 1440);
+      }
     }
     assert.deepEqual(room.state.problems, []);
     console.table(room.state.frames.map(({ surface, ms, elapsedMs }) => ({ surface, ms, elapsedMs })));

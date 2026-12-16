@@ -40,7 +40,10 @@ side by side and link to the earlier pictures, so keep the evidence directories 
   the test Mac's account name when available. A local input bridge delivers pictures and
   basic controls while the window stays out of the way. Native pickers,
   Finder steps, quarantine, signing by a publisher and updates need a separate check with the
-  released installer. Windows and phones require their own devices.
+  released installer. Windows installation requires its own device.
+- **Phone** uses a 375 × 812 touch viewport in Chrome for the search, site and browser trial.
+  Run `--phone` to see what the reader can do there and where they would switch to a computer.
+  A desktop download choice is recorded at the link. Use a phone for its own browser and files.
 - **Search** uses current page titles and descriptions on a controlled results page. The
   closest text match can be a deep page. An unmatched search can miss Bomcad. Use `--home`
   to hold the candidate at the home page. Alternatives are invented exits. This setup measures
@@ -124,6 +127,8 @@ study scope alongside what the reader actually searched for.
 Every invocation starts with new output, a private home and an empty profile. The page
 generator, Vite production build without minification and Cargo run together. The reader starts
 as soon as the site and trial are ready. The download waits for the engine and its package.
+Phone visits build the site and trial. A repeat keeps the earlier viewport unless `--phone` or
+`--preview` sets it for this visit.
 Normal Cargo build directories can speed up compilation. No run needs an earlier visit,
 distribution folder or installer. Temporary apps and workspaces are removed after the visit.
 

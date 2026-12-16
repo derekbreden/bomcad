@@ -10,6 +10,10 @@ import { search, searchPage, origin, results, download, hasProposedAd, matchesSp
 const chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const siteOrigin = new URL(origin).origin;
 const documents = "https://downloads.test/";
+const phoneViewport = { width: 375, height: 812 };
+const desktopDownloads = new Set([download, new URL("Bomcad-windows-setup.exe", download).href,
+  new URL("Bomcad-windows.msi", download).href]);
+const desktopDownloadLimit = "Desktop download selected. Transfer and installation are outside this phone-browser visit.";
 
 function asset(base, url) {
   const path = resolve(base, "." + decodeURIComponent(url.pathname));
@@ -27,7 +31,8 @@ export class Room {
     this.searchCaptures = searchCaptures;
     this.liveSearch = liveSearch;
     this.build = JSON.parse(readFileSync(join(home, "build.json")));
-    this.desktop = this.build.mode === "Mac" ? new Desktop(home) : new Preview(home);
+    this.phone = this.build.mode === "Browser";
+    if (!this.phone) this.desktop = this.build.mode === "Mac" ? new Desktop(home) : new Preview(home);
     this.documents = new Map();
     const paidSearch = sponsoredOffers.length > 0 || searchCaptures.some(hasProposedAd);
     this.state = { frames: [], entry, build: this.build, problems: [], sponsoredOffers, ...(paidSearch ? { paidSearch } : {}) };
@@ -42,18 +47,21 @@ export class Room {
     if (this.state.intent) throw Error("Your original search is already recorded.");
     this.state.intent = intent;
     this.save();
-    const mac = this.build.filename;
-    const image = join(this.home, mac);
-    this.server = createServer((req, res) => {
-      if (req.url !== "/" + mac) return res.writeHead(404).end();
-      res.writeHead(200, { "Content-Disposition": "attachment; filename=" + mac,
-        "Content-Type": "application/octet-stream", "Content-Length": statSync(image).size });
-      createReadStream(image).pipe(res);
-    });
-    this.server.listen(0, "127.0.0.1");
-    await once(this.server, "listening");
+    if (!this.phone) {
+      const mac = this.build.filename;
+      const image = join(this.home, mac);
+      this.server = createServer((req, res) => {
+        if (req.url !== "/" + mac) return res.writeHead(404).end();
+        res.writeHead(200, { "Content-Disposition": "attachment; filename=" + mac,
+          "Content-Type": "application/octet-stream", "Content-Length": statSync(image).size });
+        createReadStream(image).pipe(res);
+      });
+      this.server.listen(0, "127.0.0.1");
+      await once(this.server, "listening");
+    }
     this.context = await chromium.launchPersistentContext(join(this.home, "profile"), {
-      executablePath: chrome, headless: true, viewport: { width: 1366, height: 820 },
+      executablePath: chrome, headless: true, viewport: this.phone ? phoneViewport : { width: 1366, height: 820 },
+      isMobile: this.phone, hasTouch: this.phone,
       acceptDownloads: true, serviceWorkers: "block",
     });
     this.context.setDefaultTimeout(8000);
@@ -116,7 +124,7 @@ export class Room {
   }
 
   get localDownload() {
-    return "http://127.0.0.1:" + this.server.address().port + "/" + this.build.filename;
+    if (this.server) return "http://127.0.0.1:" + this.server.address().port + "/" + this.build.filename;
   }
 
   async route(route) {
@@ -158,6 +166,10 @@ export class Room {
       return path ? route.fulfill({ path, contentType: "text/html; charset=utf-8", headers: {
         "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:",
       } }) : route.fulfill({ status: 404, body: "Download not found" });
+    }
+    if (this.phone && req.isNavigationRequest() && desktopDownloads.has(url.href)) {
+      this.notice = this.documentLimit = desktopDownloadLimit;
+      return route.fulfill({ status: 204 });
     }
     if (url.href === download) {
       while (!this.build.readyMs) {
@@ -220,7 +232,7 @@ export class Room {
       return;
     }
     if (action === "switch") {
-      if (!this.desktop.child) throw Error("Only the browser is open.");
+      if (!this.desktop?.child) throw Error("Only the browser is open.");
       this.inApp = !this.inApp;
       return;
     }
@@ -243,7 +255,7 @@ export class Room {
     let step;
     if (op === "click" && Number.isFinite(a + b)) step = { click: [a, b] };
     else if (op === "type") step = { text: value };
-    else if (op === "scroll" && Number.isFinite(a)) step = { scroll: a, at: [b ?? 650, c ?? 450] };
+    else if (op === "scroll" && Number.isFinite(a)) step = { scroll: a, at: [b ?? (this.phone ? phoneViewport.width / 2 : 650), c ?? 450] };
     else if (op === "choose") step = { choice: value };
     else if (op === "key" && /^([a-zA-Z0-9]|Enter|Tab|Escape|SelectAll|Backspace|Space|Arrow(Up|Down|Left|Right))$/.test(value))
       step = { key: value };
@@ -255,7 +267,8 @@ export class Room {
     }
     const p = this.inApp ? this.desktop.page : this.page;
     if (step.click) {
-      await p.mouse.click(a, b);
+      if (this.phone) await p.touchscreen.tap(a, b);
+      else await p.mouse.click(a, b);
       const choices = await p.evaluate(() => document.activeElement?.tagName === "SELECT"
         ? [...document.activeElement.options].filter(o => !o.hidden).map(o => o.label) : null).catch(() => null);
       if (choices) this.notice = JSON.stringify(choices);
@@ -285,7 +298,7 @@ export class Room {
     for (const action of actions) {
       await this.act(action);
       used.push(action.startsWith("type ") ? "type" : action);
-      if (this.left || this.pending || this.page.url() !== initial || /^(open |switch|relaunch|back|search )/.test(action)) break;
+      if (this.left || this.pending || this.documentLimit || this.page.url() !== initial || /^(open |switch|relaunch|back|search )/.test(action)) break;
     }
     const changedPage = this.page.url() !== previous?.url;
     await wait(this.inApp ? 300 : changedPage && this.page.url().startsWith(origin + "try/") ? 540 : 170);
@@ -311,8 +324,8 @@ export class Room {
 
   async close() {
     this.closed = true;
-    await this.desktop.close();
-    await this.desktop.context?.close();
+    await this.desktop?.close();
+    await this.desktop?.context?.close();
     await this.context?.close();
     this.server?.close();
     this.server?.closeAllConnections();
