@@ -64,7 +64,11 @@ fn quarter(ws: &BooksWorkspace) -> BTreeMap<String, String> {
     let artifact = build_accountant_zip_bytes(ws, nd(2026, 7, 1), nd(2026, 9, 30), "smb_general")
         .unwrap();
     let mut archive = ZipArchive::new(Cursor::new(artifact.zip_bytes.as_slice())).unwrap();
-    let csv = read_zip_entry(&mut archive, "06_cogs_inventory_rollforward.csv");
+    schedule(&mut archive)
+}
+
+fn schedule(archive: &mut ZipArchive<Cursor<&[u8]>>) -> BTreeMap<String, String> {
+    let csv = read_zip_entry(archive, "06_cogs_inventory_rollforward.csv");
     let mut rows = BTreeMap::new();
     for row in csv::Reader::from_reader(csv.as_slice()).records() {
         let row = row.unwrap();
@@ -194,4 +198,72 @@ fn customer_cash_cannot_cover_a_loss_or_erase_an_unrelated_supplier_credit() {
     assert_eq!(rows[CALCULATED], "22.00");
     assert_eq!(rows[RECORDED], "12.00");
     assert_eq!(rows[DIFFERENCE], "10.00");
+}
+
+#[test]
+fn small_business_export_includes_automated_stock_accounts_outside_the_manual_chart() {
+    use std::sync::Arc;
+
+    use bomcad_erp_core::CompanyCode;
+    use bomcad_master::MasterStore;
+    use bomcad_platform_db::TenantDb;
+
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
+    let company = CompanyCode::new("SHOP");
+    let profile = BusinessProfile::SmbGeneral;
+    db.with_writer_tx(|tx| {
+        MasterStore::init_schema(tx)?;
+        MasterStore::seed_coa_for_profile(tx, company.as_str(), profile)?;
+        Ok(())
+    })
+    .unwrap();
+    let ws = BooksWorkspace::open_on_tenant_db(
+        db, company, dir.path().join("attachments"), Some(profile),
+    )
+    .unwrap();
+    let manual = load_accounts_catalog(&ws).unwrap();
+    for code in ["1300", "2110", "5120"] {
+        assert!(!manual.contains_key(&AccountCode::from(code)));
+    }
+
+    let date = nd(2026, 7, 1);
+    post(&ws, date, "OPEN-SHELF", &[("1300", "100"), ("3000", "-100")]);
+    post(&ws, date, "RECEIVE", &[("1300", "60"), ("2110", "-60")]);
+    post(&ws, date, "SEND-BACK", &[("2110", "12"), ("1300", "-12")]);
+    post(&ws, date, "SALE", &[("1120", "45"), ("4000", "-45")]);
+    post(&ws, date, "DELIVER", &[("5000", "30"), ("1300", "-30")]);
+    post(&ws, date, "CREDIT", &[("4000", "12"), ("1200", "-12")]);
+    post(&ws, date, "RESTOCK", &[("1300", "8"), ("5000", "-8")]);
+    post(&ws, nd(2026, 8, 4), "COUNT", &[("5120", "10"), ("1300", "-10")]);
+
+    let artifact = build_accountant_zip_bytes_extended(
+        &ws, date, nd(2026, 9, 30), "smb_general", true,
+    )
+    .unwrap();
+    let mut archive = ZipArchive::new(Cursor::new(artifact.zip_bytes.as_slice())).unwrap();
+    let rows = schedule(&mut archive);
+    assert_eq!(rows[OPENING], "100.00");
+    assert_eq!(rows[PURCHASES], "48.00");
+    assert_eq!(rows[DIRECT], "0.00");
+    assert_eq!(rows[ENDING], "116.00");
+    assert_eq!(rows[CALCULATED], "32.00");
+    assert_eq!(rows[RECORDED], "22.00");
+    assert_eq!(rows[DIFFERENCE], "10.00");
+
+    let mut csv = |file| String::from_utf8(read_zip_entry(&mut archive, file)).unwrap();
+    let pl = csv("02_profit_and_loss_accrual.csv");
+    assert!(pl.contains("Total,,Total Cost of Goods Sold,,-22.00"), "{pl}");
+    assert!(pl.contains("Summary,,Gross Profit,,11.00"), "{pl}");
+    assert!(pl.contains("Inventory and Production Variances,5120,Scrap and Cycle-Count Variance,"), "{pl}");
+    assert!(pl.contains("Net Income,,Net Accrual Income,,1.00"), "{pl}");
+    let bs = csv("03_balance_sheet.csv");
+    assert!(bs.contains("Asset,1300,Raw Material Inventory,Asset,116.00"), "{bs}");
+    assert!(bs.contains("Liability,2110,GR/IR Clearing,Clearing,48.00"), "{bs}");
+    let gl = csv("05_general_ledger_detail.csv");
+    assert!(gl.contains(",5120,Scrap and Cycle-Count Variance,"), "{gl}");
+    assert!(gl.contains(",4000,Sales & Product Revenue,"), "{gl}");
+    let bridge = csv("11_cash_to_accrual_bridge.csv");
+    assert!(bridge.contains(",5120,Scrap and Cycle-Count Variance,-10.00,"), "{bridge}");
+    assert_eq!(load_accounts_catalog(&ws).unwrap(), manual);
 }

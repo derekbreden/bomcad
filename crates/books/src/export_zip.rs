@@ -29,6 +29,7 @@ use bomcad_erp_core::{
     AccountCode, AccountType, DimensionTags, ErpError, ErpResult, EventFilter, EventStore,
     FiscalPeriod, JournalEntry, JournalLine, accounts,
 };
+use bomcad_finance::{ChartOfAccounts, IncomeStatement};
 use bomcad_master::BusinessProfile;
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use flate2::read::GzDecoder;
@@ -138,10 +139,10 @@ pub fn build_accountant_zip_bytes_extended(
     }
 
     let profile_norm = normalize_profile_for_workspace(ws, profile);
-    let catalog = load_accounts_catalog(ws)?;
     let engine = build_finance_engine(ws)?;
     let stmts = financial_statements(ws, from, to, AccountingBasis::Accrual)?;
     let all_entries = engine.load_journal_entries(ws.store(), ws.company())?;
+    let catalog = export_accounts(ws, engine.coa(), &all_entries, to)?;
 
     // Build cross-referenced Payee / Check# metadata lookup tables from vault events.
     let enrich = build_gl_enrichment(ws, &all_entries)?;
@@ -156,7 +157,7 @@ pub fn build_accountant_zip_bytes_extended(
     });
 
     // 01. Cash-Basis P&L grouped by tax_line_hint (driven by canonical `reports.rs` cash engine).
-    let pl_cash = build_cash_basis_pl_csv(ws, &catalog, from, to, &profile_norm)?;
+    let pl_cash = build_cash_basis_pl_csv(ws, &catalog, &stmts.income_statement, &profile_norm)?;
     ordered_files.push(("01_profit_and_loss_cash.csv".into(), pl_cash.into_bytes()));
 
     // 02. Accrual P&L grouped by tax_line_hint (per-line parity with Cash P&L).
@@ -164,8 +165,7 @@ pub fn build_accountant_zip_bytes_extended(
         &catalog,
         engine.coa(),
         &all_entries,
-        from,
-        to,
+        &stmts.income_statement,
         &profile_norm,
     )?;
     ordered_files.push((
@@ -621,14 +621,44 @@ pub fn import_cpa_adjusting_entries_csv_with_options(
     })
 }
 
-// =============================================================================
-// 01 & 02 — Cash-Basis & Accrual P&L Grouped by tax_line_hint
-// =============================================================================
+// Stock movements can post to control accounts outside a company's manual-entry chart.
+fn export_accounts(
+    ws: &BooksWorkspace,
+    coa: &ChartOfAccounts,
+    entries: &[JournalEntry],
+    to: NaiveDate,
+) -> ErpResult<BTreeMap<AccountCode, BooksAccount>> {
+    let mut catalog = load_accounts_catalog(ws)?;
+    for entry in entries.iter().filter(|e| e.posting_date <= to) {
+        for line in &entry.lines {
+            let code = &line.account;
+            if catalog.contains_key(code) {
+                continue;
+            }
+            let account_type = coa.classify(code);
+            let canonical = bomcad_finance::sap_alpha_strip(code.as_str());
+            let account = BooksAccount {
+                code: code.clone(),
+                name: coa.name_or_code(code),
+                account_type,
+                role: AccountRole::from_master_role(None, canonical, account_type),
+                active: true,
+                is_system: true,
+                parent_code: None,
+                tax_line_hint: None,
+                balance: Decimal::ZERO,
+            };
+            catalog.insert(code.clone(), account);
+        }
+    }
+    Ok(catalog)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum PlSection {
     Revenue,
     Cogs,
+    Variance,
     OperatingExpense,
     Form4797Dispositions,
 }
@@ -638,6 +668,7 @@ impl PlSection {
         match self {
             Self::Revenue => "Revenue",
             Self::Cogs => "Cost of Goods Sold",
+            Self::Variance => "Inventory and Production Variances",
             Self::OperatingExpense => "Operating Expense",
             Self::Form4797Dispositions => {
                 "Form 4797 Asset & Breeding Livestock Dispositions (Not Subject to Self-Employment Tax)"
@@ -650,21 +681,24 @@ fn classify_pl_section(
     acct: &BooksAccount,
     line_hint: Option<&str>,
     is_ag_farm: bool,
+    income: &IncomeStatement,
 ) -> Option<PlSection> {
     if is_form_4797_account(Some(acct), acct.code.as_str(), line_hint, is_ag_farm) {
         return Some(PlSection::Form4797Dispositions);
     }
     match acct.account_type {
         AccountType::Revenue => Some(PlSection::Revenue),
-        AccountType::Expense => {
-            if matches!(acct.role, AccountRole::Cogs | AccountRole::WarrantyRma)
-                || acct.code.as_str().starts_with('5')
-            {
-                Some(PlSection::Cogs)
-            } else {
-                Some(PlSection::OperatingExpense)
-            }
-        }
+        AccountType::Expense => Some(match income.account_sections.get(&acct.code).map(String::as_str) {
+            Some("cogs") => PlSection::Cogs,
+            Some("variance") => PlSection::Variance,
+            // Cash may settle a bill whose accrual falls outside the period.
+            None => match acct.role {
+                AccountRole::Cogs | AccountRole::WarrantyRma => PlSection::Cogs,
+                AccountRole::Variance | AccountRole::CostAbsorption => PlSection::Variance,
+                _ => PlSection::OperatingExpense,
+            },
+            _ => PlSection::OperatingExpense,
+        }),
         _ => None,
     }
 }
@@ -674,12 +708,11 @@ fn classify_pl_section(
 fn build_cash_basis_pl_csv(
     ws: &BooksWorkspace,
     catalog: &BTreeMap<AccountCode, BooksAccount>,
-    from: NaiveDate,
-    to: NaiveDate,
+    income: &IncomeStatement,
     profile: &str,
 ) -> ErpResult<String> {
     let is_ag_farm = matches!(profile, "ag_farm" | "farm" | "schedule_f");
-    let cash_lines = collect_cash_basis_pnl_lines(ws, from, to)?;
+    let cash_lines = collect_cash_basis_pnl_lines(ws, income.from, income.to)?;
     let mut buckets: BTreeMap<(PlSection, String, AccountCode), Decimal> = BTreeMap::new();
 
     for line in cash_lines {
@@ -694,17 +727,13 @@ fn build_cash_basis_pl_csv(
             .as_ref()
             .and_then(|d| d.tax_line_hint.as_deref());
         let hint = resolve_tax_line_hint(acct, line_hint, profile);
-        let Some(sec) = classify_pl_section(acct, Some(hint.as_str()), is_ag_farm) else {
+        let Some(sec) = classify_pl_section(acct, Some(&hint), is_ag_farm, income) else {
             continue;
         };
-        let signed = match sec {
-            PlSection::Revenue => line.signed_amount,
-            PlSection::Cogs | PlSection::OperatingExpense => -line.signed_amount,
-            PlSection::Form4797Dispositions => match acct.account_type {
-                AccountType::Revenue => line.signed_amount,
-                AccountType::Expense => -line.signed_amount,
-                _ => line.signed_amount,
-            },
+        let signed = if acct.account_type == AccountType::Expense {
+            -line.signed_amount
+        } else {
+            line.signed_amount
         };
         *buckets
             .entry((sec, hint, acct.code.clone()))
@@ -723,18 +752,18 @@ fn build_cash_basis_pl_csv(
 /// `build_cash_basis_pl_csv` 1:1 (including Form 4797 SE-tax separation).
 fn build_accrual_pl_csv(
     catalog: &BTreeMap<AccountCode, BooksAccount>,
-    coa: &bomcad_finance::ChartOfAccounts,
+    coa: &ChartOfAccounts,
     entries: &[JournalEntry],
-    from: NaiveDate,
-    to: NaiveDate,
+    income: &IncomeStatement,
     profile: &str,
 ) -> ErpResult<String> {
     let is_ag_farm = matches!(profile, "ag_farm" | "farm" | "schedule_f");
     let mut buckets: BTreeMap<(PlSection, String, AccountCode), Decimal> = BTreeMap::new();
 
     for e in entries {
-        if e.posting_date < from
-            || e.posting_date > to
+        if e.posting_date < income.from
+            || e.posting_date > income.to
+            || bomcad_finance::effective_ledger(e) != "0L"
             || bomcad_finance::is_year_end_closing_entry(e, coa)
         {
             continue;
@@ -743,12 +772,8 @@ fn build_accrual_pl_csv(
             let Some(acct) = catalog.get(&l.account) else {
                 continue;
             };
-            let raw_signed = match acct.account_type {
-                AccountType::Revenue => l.functional_credit - l.functional_debit,
-                AccountType::Expense => l.functional_debit - l.functional_credit,
-                _ => continue,
-            };
-            if raw_signed.is_zero() {
+            let signed = l.functional_credit - l.functional_debit;
+            if signed.is_zero() || !matches!(acct.account_type, AccountType::Revenue | AccountType::Expense) {
                 continue;
             }
             let line_hint = l
@@ -756,17 +781,8 @@ fn build_accrual_pl_csv(
                 .as_ref()
                 .and_then(|d| d.tax_line_hint.as_deref());
             let hint = resolve_tax_line_hint(acct, line_hint, profile);
-            let Some(sec) = classify_pl_section(acct, Some(hint.as_str()), is_ag_farm) else {
+            let Some(sec) = classify_pl_section(acct, Some(&hint), is_ag_farm, income) else {
                 continue;
-            };
-            let signed = match sec {
-                PlSection::Revenue => raw_signed,
-                PlSection::Cogs | PlSection::OperatingExpense => -raw_signed,
-                PlSection::Form4797Dispositions => match acct.account_type {
-                    AccountType::Revenue => raw_signed,
-                    AccountType::Expense => -raw_signed,
-                    _ => raw_signed,
-                },
             };
             *buckets
                 .entry((sec, hint, acct.code.clone()))
@@ -799,11 +815,13 @@ fn render_pl_csv(
 
     let mut total_rev = Decimal::ZERO;
     let mut total_cogs = Decimal::ZERO;
+    let mut total_variances = Decimal::ZERO;
     let mut total_opex = Decimal::ZERO;
 
     for section in [
         PlSection::Revenue,
         PlSection::Cogs,
+        PlSection::Variance,
         PlSection::OperatingExpense,
     ] {
         // Group rows within this section by `tax_line_hint`.
@@ -812,6 +830,9 @@ fn render_pl_csv(
             if *sec == section && !amt.is_zero() {
                 by_hint.entry(hint.as_str()).or_default().push((code, amt));
             }
+        }
+        if section == PlSection::Variance && by_hint.is_empty() {
+            continue;
         }
 
         let mut sec_total = Decimal::ZERO;
@@ -868,6 +889,17 @@ fn render_pl_csv(
                 ])
                 .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
             }
+            PlSection::Variance => {
+                total_variances = sec_total;
+                wtr.write_record([
+                    "Total",
+                    "",
+                    "Total Inventory and Production Variances",
+                    "",
+                    &fmt_money_2(total_variances),
+                ])
+                .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+            }
             PlSection::OperatingExpense => {
                 total_opex = sec_total;
                 wtr.write_record([
@@ -883,7 +915,7 @@ fn render_pl_csv(
         }
     }
 
-    let net_income = total_rev + total_cogs + total_opex;
+    let net_income = total_rev + total_cogs + total_variances + total_opex;
     wtr.write_record([
         "Net Income",
         "",
@@ -2390,7 +2422,7 @@ fn build_cash_to_accrual_bridge_csv(
         let Some(acct) = catalog.get(&code) else {
             continue;
         };
-        let Some(sec) = classify_pl_section(acct, acct.tax_line_hint.as_deref(), is_ag_farm) else {
+        let Some(sec) = classify_pl_section(acct, acct.tax_line_hint.as_deref(), is_ag_farm, accrual_is) else {
             continue;
         };
         let accr_raw = accrual_is
@@ -2406,16 +2438,10 @@ fn build_cash_to_accrual_bridge_csv(
         if accr_raw.is_zero() && cash_raw.is_zero() {
             continue;
         }
-        let (accr_signed, cash_signed) = match sec {
-            PlSection::Revenue => (accr_raw, cash_raw),
-            PlSection::Cogs | PlSection::OperatingExpense => (-accr_raw, -cash_raw),
-            PlSection::Form4797Dispositions => {
-                if acct.account_type == AccountType::Expense {
-                    (-accr_raw, -cash_raw)
-                } else {
-                    (accr_raw, cash_raw)
-                }
-            }
+        let (accr_signed, cash_signed) = if acct.account_type == AccountType::Expense {
+            (-accr_raw, -cash_raw)
+        } else {
+            (accr_raw, cash_raw)
         };
         let diff = cash_signed - accr_signed;
         wtr.write_record([
