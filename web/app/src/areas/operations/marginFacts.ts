@@ -32,19 +32,29 @@ export function cashEntry(entry: Entry) {
   return entry.kind === "receipt" || entry.kind === "refund";
 }
 
-export function changes(view: Margin, currency: string, sample: boolean, costTitle: string) {
+export function batchAllowance(order: SalesOrderRecord) {
+  return order.lines.reduce((sum, line) => {
+    const cost = Number(line.configuration_json?.additional_batch_cost);
+    return cost > 0 && Number.isFinite(cost) && Number(line.qty_ordered) > 0
+      ? sum + cost * Number(line.qty_shipped ?? 0) / Number(line.qty_ordered) : sum;
+  }, 0);
+}
+
+export function changes(view: Margin, order: SalesOrderRecord, sample: boolean, costTitle: string) {
+  const allowance = batchAllowance(order);
   const actual = deliveryResult(view, sample);
   if (actual == null || view.delivered_estimate == null) return [];
   const delivered = Number(view.delivered_value);
   const projectedCost = delivered - Number(view.delivered_estimate);
+  const unitImpact = projectedCost - allowance - Number(view.goods_cost);
   const rows = [
     { name: "Invoice price", amount: sample ? 0 : Number(view.invoiced) - delivered },
     { name: "Customer credits", amount: -Number(view.credits) },
-    { name: "Goods cost vs. estimate", amount: projectedCost - Number(view.goods_cost) },
+    { name: unitImpact < 0 ? "Higher direct costs" : "Lower direct costs", amount: unitImpact },
     { name: "Returns and replacements", amount: -Number(view.return_cost_change) },
-    { name: costTitle, amount: -Number(view.additional_cost) },
+    { name: allowance ? "Other batch costs vs. estimate" : costTitle, amount: allowance - Number(view.additional_cost) },
   ];
-  return rows.filter(r => normalizeZero(r.amount, currencyMinorUnits(currency)) !== 0);
+  return rows.filter(r => normalizeZero(r.amount, currencyMinorUnits(order.currency)) !== 0);
 }
 
 export interface History {

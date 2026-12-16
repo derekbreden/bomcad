@@ -39,12 +39,13 @@ export function sampleMargin(
     for (const item of delivery.lines) {
       const line = lines.find(l => l.line_no === item.line_no);
       if (!line) continue;
-      const cost = item.unit_cost || line.estimated_unit_cost;
+      const original = order.lines.find(l => l.line_no === item.line_no)!;
+      const allowance = Number(original.configuration_json?.additional_batch_cost ?? 0);
+      const cost = item.unit_cost || Number(line.estimated_unit_cost) - allowance / Number(original.qty_ordered);
       if (!cost || Number(cost) <= 0) continue;
       line.uncosted = String(Math.max(0, Number(line.uncosted) - Number(item.qty)));
       value += Number(cost) * Number(item.qty);
-      const part = order.lines.find(l => l.line_no === item.line_no)?.item_id;
-      details.push(`${part} × ${item.qty}${item.unit_cost ? "" : " at quote cost"}`);
+      details.push(`${original.item_id} × ${item.qty}${item.unit_cost ? "" : " at quote cost"}`);
     }
     goods += value;
     return { kind: "shipment", reference: delivery.id, date: delivery.date, detail: details.join(", "), amount: String(value) };

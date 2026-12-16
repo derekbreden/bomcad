@@ -12,8 +12,8 @@ import { stockQty } from "./planningStock";
 
 const date = (day: string) => formatShortDate(day, true);
 
-export function MarginChange({ view, currency, costTitle }: { view: Margin; currency: string; costTitle: string }) {
-  const rows = changes(view, currency, inBrowserSample, costTitle);
+export function MarginChange({ view, order, costTitle }: { view: Margin; order: SalesOrderRecord; costTitle: string }) {
+  const rows = changes(view, order, inBrowserSample, costTitle);
   const [open, setOpen] = useState(false);
   if (!rows.length) return null;
   return <div className="om-variance">
@@ -22,7 +22,7 @@ export function MarginChange({ view, currency, costTitle }: { view: Margin; curr
     </button>
     {open && <div role="group" aria-label="Changes from estimate">
       {rows.map(({name, amount}) => <div className="om-pair" key={name}>
-        <span>{name}</span><span className={amount < 0 ? "om-loss" : ""}>{formatSignedMoney(amount, currency)}</span>
+        <span>{name}</span><span className={amount < 0 ? "om-loss" : ""}>{formatSignedMoney(amount, order.currency)}</span>
       </div>)}
     </div>}
   </div>;
@@ -67,18 +67,23 @@ export function BatchHistory({ order, view, history }: Props) {
   </div>;
 }
 
+export function useOrderReport(tenant: string, order: SalesOrderRecord, live: boolean) {
+  const client = useQueryClient();
+  const { options } = postedMargin(tenant, order);
+  const query = useQuery({...options, enabled: live});
+  const key = [tenant, order.company, order.id];
+  const view = !live ? sampleMargin(order,
+    client.getQueryData<SampleDelivery[]>(["sample-deliveries", ...key]) ?? [],
+    client.getQueryData<Entry[]>(["sample-order-costs", ...key]) ?? [],
+  ) : query.data;
+  return { query, view: view?.lines ? view : undefined };
+}
+
 function EarlierOrder({order, current, onOpen}: {
   order: SalesOrderRecord; current: Batch; onOpen: (id: string) => void;
 }) {
   const { activeTenant } = useAppState();
-  const client = useQueryClient();
-  const { options } = postedMargin(activeTenant, order);
-  const query = useQuery({...options, enabled: !inBrowserSample});
-  const key = [activeTenant, order.company, order.id];
-  const view = inBrowserSample ? sampleMargin(order,
-    client.getQueryData<SampleDelivery[]>(["sample-deliveries", ...key]) ?? [],
-    client.getQueryData<Entry[]>(["sample-order-costs", ...key]) ?? [],
-  ) : query.data;
+  const { query, view } = useOrderReport(activeTenant, order, !inBrowserSample);
   if (query.isError) return <p role="alert">Couldn’t load this order.
     {" "}<button type="button" className="om-link" onClick={() => void query.refetch()}>Retry</button></p>;
   if (!view || query.isFetching) return <p role="status">Checking deliveries…</p>;

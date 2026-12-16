@@ -11,24 +11,62 @@
 }
 .previous-order {
   background: var(--bg-subtle);
-  padding: 12px 14px;
+  padding: 12px 15px;
   border-radius: var(--radius-md);
   border: 1px solid var(--line-default);
 }
 .previous-order strong, .price-comparison strong { color: var(--ink-primary); font-weight: 600; }
-.previous-order > div, .price-comparison > div {
+.previous-order header, .price-comparison > div {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
   gap: 3px 10px;
 }
-.previous-order > div > span { margin-left: auto; }
+.previous-order header span:last-child { margin-left: auto; }
 .previous-order summary { color: var(--accent-ink); cursor: pointer; }
 .previous-order p { margin: 4px 0 0; white-space: pre-wrap; }
+.previous-result {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin: 5px 0;
+  gap: 7px 14px;
+}
+.previous-order dd { margin: 0; color: var(--ink-primary); font-weight: 550; }
+.previous-result dd { font-size: 16px; letter-spacing: -.25px; }
+.previous-changes {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) auto;
+  margin: 8px 0;
+  gap: 4px 12px;
+  max-width: 355px;
+}
+.previous-changes div { display: contents; }
+.previous-changes dd { text-align: right; }
 .price-comparison { gap: 3px; }
 .price-comparison .btn-link { font-size: inherit; }
-.price-comparison .sq-warning { color: var(--warn-ink); }
-.sq-summary .sq-repeat-fees { margin: -6px 0 12px; }
+.price-comparison .sq-warning, .previous-order .sq-warning { color: var(--warn-ink); }
+.sq-summary .sq-repeat-fees { margin: -6px 0 12px; text-align: left; line-height: 1.4; white-space: normal; }
+.repeat-target {
+  display: grid;
+  gap: 9px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line-default);
+  grid-template-columns: minmax(0, 1fr);
+}
+.repeat-target > label:first-child {
+  grid-template-columns: minmax(0,1fr) 76px;
+  align-items: center;
+}
+.repeat-target > label:first-child input { text-align: right; }
+.repeat-target small { margin: 0; }
+.repeat-goals { display: flex; flex-wrap: wrap; gap: 3px 12px; }
+.repeat-goals .btn-link { font-size: 12px; padding: 0; }
+.repeat-goals .btn-link[aria-pressed=true] { font-weight: 600; color: var(--ink-primary); }
+@media (max-width: 680px) {
+  .previous-result { grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .previous-order header span:last-child { margin-left: 0; }
+}
 @media print {
-  .previous-order, .price-comparison, .previous-order-link { display: none !important; }
+  .previous-order, .price-comparison, .previous-order-link, .repeat-target { display: none !important; }
 }

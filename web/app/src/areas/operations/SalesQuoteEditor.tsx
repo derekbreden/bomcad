@@ -5,8 +5,10 @@ import { bomcadApi, formatApiError } from "../../api/client";
 import { NewCustomer, NewQuoteItem } from "./SalesQuoteRecords";
 import { formatMoney, todayIsoDate } from "../../lib/format";
 import type { ItemRecord, BomRecord, QuoteLineRecord, SalesOrderRecord, SalesPriceLookupResponse } from "../../types/domain";
-import { priceStudy, type QuoteStudy } from "../engineering/quoteStudy";
-import { PriceComparison, PreviousOrder } from "./PreviousOrder";
+import { batchPrice, type QuoteStudy } from "../engineering/quoteStudy";
+import { PriceComparison, PreviousOrder, RepeatTarget, type PriorOrder } from "./PreviousOrder";
+import { useOrderReport } from "./BatchHistory";
+import { previousResult, quoteAmount, recordedCost } from "./repeatPricing";
 import { repeatEntries, repeatProblem, repeatReference, repeatStudy } from "./repeatOffer";
 import { useCatalog, usePlantStock } from "./useMaterialRecords";
 import type { MultiPlantPartDto } from "./InventoryRemnantsView";
@@ -45,7 +47,22 @@ function amount(value: string | null): number {
   return Number(value);
 }
 
-export function SalesQuoteEditor({ tenant, company, source, study: draft, original, repeat, live, canAddItems, customers: savedCustomers, items: savedItems, onCancel, onConfigure, onSaved }: EditorProps) {
+export function SalesQuoteEditor(props: EditorProps) {
+  return props.repeat ? <RepeatEditor {...props} repeat={props.repeat}/> : <QuoteForm {...props}/>;
+}
+
+function RepeatEditor(props: EditorProps & {repeat: SalesOrderRecord}) {
+  const {tenant, repeat, live} = props;
+  const {view, query} = useOrderReport(tenant, repeat, live);
+  const history = {
+    result: view && !query.isError ? previousResult(repeat, view, !live) : undefined,
+    loading: query.isFetching,
+    retry: () => void query.refetch(),
+  };
+  return <QuoteForm {...props} history={history}/>;
+}
+
+function QuoteForm({ tenant, company, source, study: draft, original, repeat, live, canAddItems, customers: savedCustomers, items: savedItems, onCancel, onConfigure, onSaved, history }: EditorProps & {history?: PriorOrder}) {
   const queryClient = useQueryClient();
   const samplePrices = live ? undefined : queryClient.getQueryData<SalesPriceLookupResponse[]>(["sales-sample-prices", tenant]);
   const [newItemFor, setNewItemFor] = useState<number | null>(null);
@@ -59,13 +76,16 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, origin
   const drawings = items.filter((item) => item.cad_file || item.cad_part_id);
   const sampleValve = items.find((i) => i.id === "MHC-VALVE-ASSY");
   const prior = studyOf(repeat);
-  const previousExtra = Number(repeat?.lines[0]?.configuration_json?.additional_batch_cost);
+  const previous = history?.result;
   const revision = draft ?? prior;
   const [customerId, setCustomerId] = useState(original?.customerId ?? repeat?.customer_id ?? (!live && (draft || source === "design") ? customers[0]?.id ?? "" : ""));
   const [title, setTitle] = useState(() => revision ? [
     revision.partName, "Rev " + revision.toRevision, original && original.status !== "draft" && "Update to " + original.id,
   ].filter(Boolean).join(" · ") : "");
-  const [extra, setExtra] = useState(String(original?.lines[0]?.configuration_json?.additional_batch_cost ?? ""));
+  const [chosenTarget, setChosenTarget] = useState<number>();
+  const [extra, setExtra] = useState(() => original
+    ? String(original.lines[0]?.configuration_json?.additional_batch_cost ?? "")
+    : repeat ? "" : draft?.additionalBatchCost ?? "");
   const [shipDate, setShipDate] = useState(original && requestedShipDate(original) || "");
   const [reference, setReference] = useState("");
   const [validUntil, setValidUntil] = useState(() => original?.validUntil || validForMonth());
@@ -99,8 +119,10 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, origin
       study = repeatStudy(tenant, repeat, Number(entries[0].quantity), today, repeatRequest, catalog.data, boms.data);
     } catch (e) { problem = (e as Error).message; }
   }
+  const budget = !!repeat && entries[0]?.previousLine != null;
+  const previousBudget = previous?.extra || previous?.allowance;
   const target = study && study.targetMargin !== null && study.materialCost !== null
-    ? priceStudy(study.materialCost + Number(extra), study.quantity, undefined, {by: "margin", value: String(study.targetMargin)})
+    ? batchPrice(study.materialCost, study.quantity, extra, undefined, {by: "margin", value: String(study.targetMargin)})
     : undefined;
   const request = entries.map((entry) => ({
     company, customer_id: customerId || undefined, part_id: entry.part,
@@ -123,24 +145,28 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, origin
     const chosen = entry.price ?? suggested;
     const unit = amount(chosen);
     const quantity = amount(entry.quantity);
-    const unitCost = amount(item ? price?.unit_cost ?? item.standard_unit_cost_6dp ?? null : entry.cost ?? null);
+    const recorded = repeat && recordedCost(repeat, entry, item?.kind, previous);
+    const stale = entry.recorded && (!recorded || recorded.quantity !== entry.recorded.quantity || recorded.amount !== entry.recorded.amount);
+    const currentCost = amount(item ? price?.unit_cost ?? item.standard_unit_cost_6dp ?? null : entry.cost ?? null);
+    const unitCost = entry.recorded ? Number(entry.recorded.amount) / Number(entry.recorded.quantity) : currentCost;
     const invalidCost = !item && !!entry.cost && (!/^\d+(?:\.\d{1,6})?$/.test(entry.cost) || !Number.isFinite(unitCost * quantity));
-    const cost = i === 0 && study ? study.materialCost === null ? NaN : study.materialCost + Number(extra)
-      : quantity * unitCost;
-    const total = Number((unit * quantity).toFixed(2));
+    const direct = i === 0 && study ? study.materialCost ?? NaN : quantity * unitCost;
+    const cost = direct + (i === 0 && (budget || study) ? Number(extra) : 0);
+    const total = quoteAmount(unit * quantity);
     const valid = !!entry.description.trim() && quantity > 0 && Number.isFinite(total)
       && /^\d+(\.\d{1,2})?$/.test(chosen) && !lookup.isFetching;
-    return { item, suggested, chosen, unit, total, valid, cost, unitCost, lookup, invalidCost };
+    return { item, suggested, chosen, unit, total, valid, cost, currentCost, unitCost, lookup, invalidCost, recorded, stale };
   });
   const subtotal = priced.reduce((sum, p) => sum + p.total, 0);
-  const cost = priced.reduce((sum, p) => sum + p.cost, 0);
+  const cost = quoteAmount(priced.reduce((sum, p) => sum + quoteAmount(p.cost), 0));
   const margin = subtotal > 0 && Number.isFinite(cost) ? (subtotal - cost) / subtotal * 100 : null;
   const checking = priced.some((p) => p.lookup.isFetching);
   const priceApproval = priced.some((p) => p.lookup.data?.requires_pricing_approval || p.lookup.data?.below_margin_floor);
   const complete = priced.every((p) => p.valid);
   const issue = problem || (!customer ? "Choose a customer." : validUntil < today ? "Choose a current or future date."
     : shipDate && shipDate < today ? "Choose today or a future ship date."
-    : study && extra && (!/^\d+(\.\d{1,2})?$/.test(extra) || !Number.isFinite(Number(extra))) ? "Enter other costs in dollars and cents."
+    : (study || budget) && extra && (!/^\d+(\.\d{1,2})?$/.test(extra) || !Number.isFinite(Number(extra))) ? "Enter other costs in dollars and cents."
+    : priced.some(p => p.stale) ? "The delivery changed. Switch to the current cost before saving."
     : priced.some(p => p.invalidCost) ? "Check the private cost per unit. Use a positive amount or zero, or leave it blank."
     : checking ? "Checking prices…" : !complete ? "Include a description, positive quantity and unit price on every line." : "");
   const update = (index: number, change: Partial<QuoteEntry>) => {
@@ -173,14 +199,14 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, origin
       qty: entry.quantity, unit: normalizeOrderUnit(entry.unit), unit_price: priced[i].unit.toFixed(2),
       line_total: priced[i].total.toFixed(2), taxable: true,
       ...(i === 0 && study ? revisionLine({
-        ...study, description: entry.description.trim(), unitPrice: priced[i].unit.toFixed(2),
+        ...study, targetMargin: chosenTarget ?? study.targetMargin, description: entry.description.trim(), unitPrice: priced[i].unit.toFixed(2),
       }, extra, shipDate) : (!live || !entry.part) && Number.isFinite(priced[i].unitCost)
-        ? { configuration_json: { estimated_unit_cost: priced[i].unitCost.toFixed(6) } } : {}),
+        ? { configuration_json: { estimated_unit_cost: (priced[i].cost / amount(entry.quantity)).toFixed(6) } } : {}),
     }));
     if (!study && shipDate) {
       lines[0].configuration_json = { ...lines[0].configuration_json, requested_ship_date: shipDate };
     }
-    if (repeat) repeatReference(lines, entries, repeat);
+    if (repeat) repeatReference(lines, entries, repeat, !study && budget ? extra : "");
     if (original) {
       lines[0].configuration_json = { ...lines[0].configuration_json, replaces_quote_id: original.id };
     }
@@ -271,7 +297,7 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, origin
       }} />}
     <form className="sq-editor" data-testid="standard-quote-builder" onSubmit={(e) => { e.preventDefault(); void save(); }}>
       <fieldset disabled={saving} className="sq-fields">
-        {repeat && <PreviousOrder order={repeat}/>}
+        {repeat && history && <PreviousOrder order={repeat} history={history}/> }
         {original && study && <CorrectionTerms original={original} revised={study} price={priced[0].valid ? formatMoney(priced[0].unit) : "—"}
           total={complete ? formatMoney(subtotal) : "—"} shipDate={shipDate} validUntil={validUntil}/>}
         {isInquiry && <details className="sq-inquiry" open={!entries.some((l) => l.part)}>
@@ -329,7 +355,7 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, origin
           const fromDrawing = item?.cad_file || item?.cad_part_id;
           return <div className="sq-line" role="group" aria-label={`Line ${i + 1}`} key={i}>
             <label className="sq-field sq-product">Item
-              <select className="input" data-testid={`quote-item-${i}`} disabled={!!revision && i === 0} value={entry.part} onChange={(e) => update(i, { ...makeEntry(items.find((it) => it.id === e.target.value), entry.quantity), cost: undefined, previousLine: undefined })}>
+              <select className="input" data-testid={`quote-item-${i}`} disabled={!!revision && i === 0} value={entry.part} onChange={(e) => update(i, { ...makeEntry(items.find((it) => it.id === e.target.value), entry.quantity), cost: undefined, previousLine: undefined, recorded: undefined })}>
                 <option value="">Custom description</option>
                 {items.map((it) => <option key={it.id} value={it.id}>{it.sku || it.id} · {it.name}</option>)}
               </select>
@@ -348,8 +374,9 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, origin
               onChange={(e) => update(i, { description: e.target.value })} />
             {repeat && <PriceComparison tracked={!nonStock(item?.kind)} order={repeat} entries={entries} entry={entry}
               current={lookup.isFetching ? NaN : priced[i].unit}
-              unitCost={lookup.isFetching ? NaN : priced[i].cost / amount(entry.quantity)}
+              unitCost={lookup.isFetching ? NaN : i === 0 && study ? (study.materialCost ?? NaN) / study.quantity : priced[i].currentCost}
               stock={stock.isError || stock.isFetching ? [] : (stock.data?.parts ?? []) as MultiPlantPartDto[]}
+              recorded={priced[i].recorded} onRate={recorded => update(i, {recorded})}
               useLast={price => update(i, {price})}/>}
             {!item && <div className="sq-source sq-unlisted">
               <label>Unit <select aria-label={`Unit for line ${i + 1}`} value={entry.unit} className="select"
@@ -383,14 +410,14 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, origin
         <small>{entries.length} {entries.length === 1 ? "item" : "items"} · before tax</small>
         <div className="sq-margin">
           <h3><LockKeyhole size={13} /> Internal estimate</h3>
-          {study && <>
-            <dl><dt>Materials · Rev {study.toRevision}</dt><dd>{study.materialCost !== null ? formatMoney(study.materialCost) : "Unknown"}</dd></dl>
+          {(study || budget) && <>
+            {study && <dl><dt>Materials · Rev {study.toRevision}</dt><dd>{study.materialCost !== null ? formatMoney(study.materialCost) : "Unknown"}</dd></dl>}
             <label className="sq-field sq-extra">Other costs for this batch
               <input className="input" inputMode="decimal" placeholder="Labor, setup, freight…" value={extra} onChange={e => setExtra(e.target.value)}/>
             </label>
-            {prior && !extra && previousExtra > 0 &&
-              <button type="button" className="btn-link sq-repeat-fees" onClick={() => setExtra(previousExtra.toFixed(2))}>
-                Use last batch’s {formatMoney(previousExtra)}
+            {previous && !previous.status && !extra && !!previousBudget &&
+              <button type="button" className="btn-link sq-repeat-fees" onClick={() => setExtra(previousBudget.toFixed(2))}>
+                Allow {formatMoney(previousBudget)} once, {previous.missingAllowance ? "as estimated" : "as last time"}
               </button>}
           </>}
           <dl>
@@ -398,12 +425,17 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, origin
             <dt>{study ? "After costs" : "Gross profit"}</dt><dd>{Number.isFinite(cost) && complete ? formatMoney(subtotal - cost) : "—"}</dd>
             <dt>{study ? "Est. margin" : "Margin"}</dt><dd>{margin !== null && complete ? `${margin.toFixed(1)}%` : "—"}</dd>
           </dl>
-          {study && target?.unitPrice && target.unitPrice !== priced[0]?.chosen &&
+          {study && !repeat && target?.unitPrice && target.unitPrice !== priced[0]?.chosen &&
             <button type="button" className="btn-link sq-reprice" onClick={() => update(0, {price: target.unitPrice})}>
               Use {formatMoney(target.unitPrice)} each for {study.targetMargin}% on this build
             </button>}
           {study && !extra && <small>Excludes labor, setup and freight.</small>}
           {prior && <small>This batch needs a new engineering review.</small>}
+          {repeat?.currency === "USD" && <RepeatTarget previous={previous} target={study?.targetMargin}
+            entries={entries} cost={cost} totals={priced.map(p => p.total)} onPrice={(i, price, target) => {
+              if (study && entries.length === 1) setChosenTarget(target);
+              update(i, {price});
+            }}/>}
           {priceApproval && <p className="sq-warning">Check pricing approval before offering these terms.</p>}
           {entries.some((e) => !e.part && e.description) && <small>Custom lines need a catalog item to fulfill an order.</small>}
         </div>

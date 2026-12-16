@@ -87,12 +87,14 @@ export function repeatStock(
   return { plant, free, demand, reserve, required, short: Math.max(0, Number((required - free).toFixed(6))) };
 }
 
-export function repeatReference(lines: QuoteLineRecord[], entries: QuoteEntry[], order: SalesOrderRecord) {
+export function repeatReference(lines: QuoteLineRecord[], entries: QuoteEntry[], order: SalesOrderRecord, extra: string) {
   for (const [i, line] of lines.entries()) {
     if (i && !entries[i].previousLine) continue;
     line.configuration_json = {
       ...line.configuration_json,
       repeat_order_id: order.id,
+      ...(entries[i].recorded && { repeat_cost: entries[i].recorded }),
+      ...(i === 0 && extra && { additional_batch_cost: Number(extra).toFixed(2) }),
       ...(entries[i].previousLine != null && { repeat_line_no: entries[i].previousLine }),
     };
   }

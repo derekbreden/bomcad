@@ -255,7 +255,7 @@ function MarginPanel({ order, view, history, save, kinds, postDelivery }: {
             <span>Vs. {money(view.delivered_estimate)} {view.materials_only ? "after materials" : "estimated"} for this delivery</span>
             <span>{formatMoney(result - Number(view.delivered_estimate), order.currency, true)}</span>
           </div>}
-          <MarginChange view={view} currency={order.currency} costTitle={costTitle}/>
+          <MarginChange view={view} order={order} costTitle={costTitle}/>
         </>}
         {!inBrowserSample && unbilled && <p className="om-muted">To invoice · {view.lines.filter(l => Number(l.unbilled) > 0).map(l =>
           `${Number(l.unbilled)} × ${order.lines.find(s => s.line_no === l.line_no)?.item_id}`).join(", ")}</p>}
