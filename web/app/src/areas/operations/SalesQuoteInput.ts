@@ -1,6 +1,7 @@
 import type { SalesCustomer, SalesItem } from "./SalesQuoteModel";
 
 export interface QuoteEntry {
+  previousLine?: number;
   part: string;
   description: string;
   quantity: string;

@@ -1,8 +1,8 @@
 import type { QuoteStudy } from "../engineering/quoteStudy";
-import type { QuoteLineRecord } from "../../types/domain";
+import type { QuoteLineRecord, SalesOrderRecord } from "../../types/domain";
 import type { UnifiedQuoteRow } from "./SalesQuoteModel";
 
-export function studyOf(quote: UnifiedQuoteRow | null | undefined) {
+export function studyOf(quote: UnifiedQuoteRow | SalesOrderRecord | null | undefined) {
   const study = quote?.lines[0]?.configuration_json?.study as QuoteStudy | undefined;
   return study?.partId && study.toRevision && study.quantity > 0 && Array.isArray(study.components) ? study : undefined;
 }

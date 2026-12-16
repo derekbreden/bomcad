@@ -1,5 +1,5 @@
 import type { BomRecord, ItemRecord } from "../../types/domain";
-import { buildPlan, effectiveOn, round3 } from "../engineering/buildPlan";
+import { buildPlan, effectiveOn, materialCost, round3 } from "../engineering/buildPlan";
 import type { QuoteStudy } from "../engineering/quoteStudy";
 import type { MultiPlantPartDto } from "./InventoryRemnantsView";
 
@@ -50,16 +50,16 @@ export function buildMaterials(study: QuoteStudy, plant: string, catalog: ItemRe
     if (lines.length !== 1) return;
     const revised = { ...root, lines: root.lines.map(l => l === lines[0]
       ? { ...l, component_item_id: e.proposedPart, qty_per: e.proposedQty } : l) };
-    const size = (qty: number) => buildPlan(revised, qty, data).components;
+    const size = (qty: number) => buildPlan(revised, qty, data);
     const saved = new Map(study.components.map(c => [c.part_id + "|" + c.unit, Number(c.qty_required)]));
-    const evaluated = size(study.quantity);
+    const evaluated = size(study.quantity).components;
     if (evaluated.length === saved.size &&
       evaluated.every(c => saved.get(c.part_id + "|" + c.unit) === Number(c.qty_required))) return size;
   }
   const resize = sizing();
 
   function plan(quantity: number, incoming?: ReadonlyMap<string, number>, spendReserve = false) {
-    const inputs = quantity === study.quantity ? study.components : resize?.(quantity);
+    const inputs = quantity === study.quantity ? study.components : resize?.(quantity).components;
     if (!inputs?.length) throw new Error("Reopen the engineering study to check quantities for another batch size.");
     const parts = new Map<string, BuildPart>();
     const dependent = new Map<string, Components>();
@@ -126,5 +126,11 @@ export function buildMaterials(study: QuoteStudy, plant: string, catalog: ItemRe
     for (const [id, children] of dependent) durations.set(id, elapsed(id, children));
     return { parts: [...parts.values()], shopDays: elapsed(study.partId, inputs) };
   }
-  return { items, balances, plan, canResize: !!resize };
+  function reprice(quantity: number) {
+    if (!root || !resize) return;
+    const revised = resize(quantity);
+    return { quantity, components: revised.components, materialCost: materialCost(revised.lines),
+      currentMaterialCost: materialCost(buildPlan(root, quantity, data).lines) };
+  }
+  return { items, balances, plan, reprice, canResize: !!resize };
 }

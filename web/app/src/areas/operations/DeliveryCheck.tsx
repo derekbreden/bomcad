@@ -1,7 +1,6 @@
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useCatalog, usePlantStock } from "./useMaterialRecords";
 import { ArrowUpRight, CalendarClock, ChevronDown, ChevronRight } from "lucide-react";
-import { bomcadApi } from "../../api/client";
 import { countOf, formatShortDate, todayIsoDate } from "../../lib/format";
 import type { BomRecord, ItemRecord, PlantRecord, PurchaseOrderRecord, WorkOrderRecord } from "../../types/domain";
 import type { QuoteStudy } from "../engineering/quoteStudy";
@@ -31,14 +30,6 @@ function weekday(date: string) {
 }
 function short(date: string) {
   return formatShortDate(date, date.slice(0, 4) !== todayIsoDate().slice(0, 4));
-}
-
-function useCatalog<T>(tenant: string, kind: "plants" | "items" | "boms" | "purchase-orders" | "work-orders", live: boolean) {
-  return useQuery({
-    queryKey: ["master", tenant, kind], enabled: live, retry: false, staleTime: live ? 0 : Infinity,
-    queryFn: () => bomcadApi.listMaster<T>(tenant, kind, { include_archived: false }),
-    select: data => data.items.filter(r => !r.archived).map(r => r.data),
-  });
 }
 
 function headline(plan: Plan, qty: number, target: string, today: string) {
@@ -108,10 +99,7 @@ export function DeliveryCheck({ study, tenant, company, live, requested, plant =
   const boms = useCatalog<BomRecord>(tenant, "boms", live);
   const purchase = useCatalog<PurchaseOrderRecord>(tenant, "purchase-orders", live);
   const work = useCatalog<WorkOrderRecord>(tenant, "work-orders", live);
-  const stock = useQuery({
-    queryKey: ["ops-multi-plant-stock", tenant, company], enabled: live, retry: false, staleTime: live ? 0 : Infinity,
-    queryFn: () => bomcadApi.getMultiPlantStock(tenant, { company }),
-  });
+  const stock = usePlantStock(tenant, company, live);
   const [batch, setBatch] = useState(String(study.quantity));
   const [date, setDate] = useState<string>();
   const [days, setDays] = useState("");

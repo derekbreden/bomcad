@@ -4,6 +4,7 @@ import { ArrowRight, Check, Download, FileText, History, Mail, Share2 } from "lu
 import { bomcadApi, formatApiError } from "../../api/client";
 import { formatMoney, formatShortDate, triggerBlobDownload } from "../../lib/format";
 import type { UnifiedQuoteRow } from "./SalesQuoteModel";
+import { SourceOrder } from "./PreviousOrder";
 import { DeliveryCheck } from "./DeliveryCheck";
 import { requiredParts, requestedShipDate, studyOf } from "./SalesStudy";
 import { StudyReview, useStudyDecision } from "../issues/StudyReview";
@@ -24,9 +25,10 @@ interface ReviewProps {
   canCreateItem: boolean;
   busy: boolean;
   onRecord: (action: RecordAction, email?: string, notes?: string) => Promise<boolean>;
-  onOrder: (plant: string, reference: string) => void;
+  onOrder: (plant: string, reference: string, date?: string) => void;
   plants: {id: string; name: string}[];
-  onCheck: (part: string, quantity: number, plant: string, byDate?: string) => void;
+  onCheck: (part: string, quantity: number, plant: string, byDate?: string,
+    checked?: (plant: string, date: string) => void) => void;
   onOpenOrder: (id: string) => void;
   onRevise: () => void;
   onHistory: () => void;
@@ -38,6 +40,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, email, live, 
   const [notes, setNotes] = useState("");
   const [reference, setReference] = useState("");
   const [selectedPlant, setSelectedPlant] = useState("");
+  const [checkedDate, setCheckedDate] = useState<string>();
   const routing = quote.lines.find((line) => line.is_configured_mto)?.configured_routing_json?.plant;
   const plant = typeof routing === "string" ? routing : selectedPlant || (plants.length === 1 ? plants[0].id : "");
   const demand = requiredParts(quote);
@@ -94,6 +97,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, email, live, 
       <section className="sq-review-main">
         <div className="sq-document-bar">
           <span className={`sq-status is-${stage}`} data-testid={`quote-status-${quote.id}`}>{label}</span>
+          <SourceOrder quote={quote} onOpen={onOpenOrder}/>
           {active && <button type="button" className="btn-link" onClick={onHistory}><History size={14}/> History</button>}
           {active && canRevise && stage !== "converted" && stage !== "accepted" && quote.status !== "superseded" && (
             <button type="button" className="btn-link" data-testid={`quote-revise-${quote.id}`} onClick={onRevise}>Revise quote</button>
@@ -122,7 +126,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, email, live, 
                 {shipDate && <><dt>Requested ship date</dt><dd>{formatShortDate(shipDate, true)}</dd></>}
               </dl>
             </div>
-            <h3>{quote.title}</h3>
+            {(quote.lines.length !== 1 || quote.title !== quote.lines[0].description) && <h3>{quote.title}</h3>}
             {quote.qtyOptions.length ? (
               <div className="sq-tiers">
                 {quote.qtyOptions.map((o) => <div key={o.qty}>
@@ -212,9 +216,15 @@ export function SalesQuoteReview({ tenant, company, seller, quote, email, live, 
                 {plants.map((p) => <option key={p.id} value={p.id}>{p.id} · {p.name}</option>)}
               </select>
             </label>}
+            {checkedDate && <span>Requested for {formatShortDate(checkedDate, true)}</span>}
             {[...demand].map(([part, qty]) => (
               <button key={part} type="button" className="btn" data-testid={`quote-stock-${part}`}
-                disabled={!plant && plants.length > 1} onClick={() => onCheck(part, qty, plant)}>
+                disabled={!plant && plants.length > 1} onClick={() => onCheck(part, qty, plant, checkedDate || shipDate,
+                  study ? undefined : (from, date) => {
+                    if (routing && from !== routing) return;
+                    setSelectedPlant(from);
+                    setCheckedDate(date);
+                  })}>
                 <span>{Number(qty.toFixed(6))} × {part}</span><ArrowRight size={13} />
               </button>
             ))}
@@ -223,7 +233,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, email, live, 
         {canOrder && (!study || (approved && stage === "accepted")) && !confirm && (
           study && !canCreateItem ? <p>A teammate who can add catalog items and create orders can start this build.</p> :
           <button className={stage === "accepted" ? "btn btn-primary" : "btn-link"}
-            data-testid={`quote-award-${quote.id}`} onClick={() => onOrder(plant, reference || quote.customerPo || "")}>Create order <ArrowRight size={14}/></button>
+            data-testid={`quote-award-${quote.id}`} onClick={() => onOrder(plant, reference || quote.customerPo || "", checkedDate)}>Create order <ArrowRight size={14}/></button>
         )}
         {quote.convertedSoId && <button type="button" className="btn btn-primary" onClick={() => onOpenOrder(quote.convertedSoId!)}>
           Open {quote.convertedSoId} <ArrowRight size={14}/>

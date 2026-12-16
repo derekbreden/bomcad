@@ -4,9 +4,11 @@ import { afterEach, expect, it, vi } from "vitest";
 import { loadBrowserRecords } from "../../data/browserRecords";
 import { todayIsoDate } from "../../lib/format";
 import { sampleCompanies } from "../../lib/studios";
-import type { BomRecord, ItemRecord, PurchaseOrderRecord, WorkOrderRecord } from "../../types/domain";
+import type { BomRecord, ItemRecord, PurchaseOrderRecord, SalesOrderRecord, WorkOrderRecord } from "../../types/domain";
 import type { QuoteStudy } from "../engineering/quoteStudy";
 import { dayAfter } from "../issues/visitDates";
+import { repeatStudy } from "./repeatOffer";
+import { changeIdentity } from "../issues/engineeringReview";
 import { plantCalendar } from "./plantCalendar";
 import { DeliveryCheck } from "./DeliveryCheck";
 import { buildMaterials } from "./buildMaterials";
@@ -174,4 +176,25 @@ it("uses the plant working week and closures for receiving, assembly and the las
   const continuous = plantCalendar({calendar_code: "24X7", country_iso2: "US"});
   expect(continuous.shift("2026-12-24", 1)).toBe("2026-12-25");
   expect(continuous.shift(friday, 2)).toBe("2026-12-20");
+});
+
+it("rebuilds a changed order from the active BOM with distinct review evidence for every batch", () => {
+  const { boms, items } = data();
+  const old = { ...study, ticketId: "ECO-112", evidence: {...study.evidence!, salesOrders: ["SO-101"]} };
+  const order: SalesOrderRecord = {
+    id: "SO-109", company, plant_id: plant, customer_id: "C-RANCH", order_date: today, currency: "USD",
+    lines: [{line_no: 10, item_id: "CUSTOM-SKU", unit: "ea", description: study.description, qty_ordered: "12",
+      unit_price: "171.43", is_configured_mto: true, configuration_json: {study: old}}],
+  };
+  const again = (quantity: number, id: string) => repeatStudy(tenant, order, quantity, today, id, items, boms);
+  const sized = again(8, "new");
+  expect(sized).toMatchObject({quantity: 8, materialCost: 822, currentMaterialCost: 450, unitPrice: "",
+    evidence: {repeatRequest: "new", salesOrders: [], workOrders: []}});
+  expect(Number(sized.components.find(c => c.part_id === core)?.qty_required)).toBe(16);
+  expect(sized.ticketId).toBeUndefined();
+  expect(old.ticketId).toBe("ECO-112");
+  expect(changeIdentity(again(12, "first"))).not.toBe(changeIdentity(again(12, "second")));
+  expect(() => again(0, "none")).toThrow(/whole units/);
+  boms.find(b => b.parent_item_id === root)!.revision = "C";
+  expect(() => again(12, "invalid")).toThrow(/active bill/);
 });

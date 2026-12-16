@@ -88,9 +88,11 @@ import { quoteStudyKey, type QuoteStudy } from "../engineering/quoteStudy";
 import { usePageAddress } from "../../lib/usePageAddress";
 import { reviewForStudy } from "../issues/StudyReview";
 import { requestedShipDate, studyOf } from "./SalesStudy";
+import { leadDays, OrderDates, ProductionDates } from "./SalesSchedule";
 import { SalesQuoteEditor } from "./SalesQuoteEditor";
 import { recordSampleQuote, sampleQuoteOrder, saveSampleOrder } from "./SalesSampleOrders";
 import { SampleShipment } from "./SampleShipment";
+import { repeatOrderKey } from "./repeatOffer";
 import { OrderMargin } from "./OrderMargin";
 import { SampleBuild } from "./SampleBuild";
 import { ProductionBuild } from "./ProductionBuild";
@@ -1707,6 +1709,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
       caps.can_manage_quality ||
       caps.can_manage_finance_master ||
       caps.is_admin);
+  const isFinanceApprover = caps.can_manage_finance_master || caps.is_admin;
   const canRequestMarginApproval =
     !caps.is_agent && !isAuditor && (caps.can_write_sales || caps.can_write_draft || caps.is_admin);
   const canRequestEtoException =
@@ -1904,7 +1907,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
 
   // --------------------------------------------------------------------------
   const [quoteBuilderOpen, setQuoteBuilderOpen] = useState(false);
-  const [editingQuote, setEditingQuote] = useState<QuoteStart | null>(null);
+  const [editingQuote, setEditingQuote] = useState<QuoteStart | { order: ExtendedSalesOrderRecord } | null>(null);
   const canStartSale = inBrowserSample || caps.can_write_sales;
   const [quoteStudy, setQuoteStudy] = useState<QuoteStudy>();
 
@@ -1943,6 +1946,10 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   const [awardSelectedQty, setAwardSelectedQty] = useState("50");
   const [awardCustomerPo, setAwardCustomerPo] = useState("");
   const [awardCreateWo, setAwardCreateWo] = useState(false);
+  const [awardDate, setAwardDate] = useState<string>();
+  const [awardStart, setAwardStart] = useState(todayIsoDate);
+  const awardShip = awardDate ?? (awardQuoteTarget
+    ? addDaysIso(todayIsoDate(), leadDays(awardQuoteTarget, awardSelectedQty)) : "");
   const [awardDepositPct, setAwardDepositPct] = useState("0");
   const [submittingAward, setSubmittingAward] = useState(false);
 
@@ -2041,7 +2048,17 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
       }
     } else {
       const id = consumeNavHint("bomcad.sales.focusQuoteId");
-      if (consumeNavHint("bomcad.quotes.start") === "change") {
+      const start = consumeNavHint("bomcad.quotes.start");
+      if (start === "repeat" && canStartSale) {
+        const key = repeatOrderKey(activeTenant, activeCompany);
+        const order = queryClient.getQueryData<ExtendedSalesOrderRecord>(key);
+        queryClient.removeQueries({ queryKey: key });
+        if (order?.company === activeCompany) {
+          setFocusedQuoteId(null);
+          setSubtab("quotes");
+          setEditingQuote({ order });
+        }
+      } else if (start === "change") {
         const key = quoteStudyKey(activeTenant, activeCompany);
         const study = queryClient.getQueryData<QuoteStudy>(key);
         if (study && study.tenant === activeTenant && study.company === activeCompany && canStartSale) {
@@ -3309,7 +3326,6 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
       !hasActiveCreditIssue &&
       !hasLiveDeliveryBlock &&
       !hasLiveBillingBlock;
-    const isFinanceApprover = caps.can_manage_finance_master || caps.is_admin;
 
     if (requestApproval && hasAccountOnlyBlock) {
       const custName = resolveCustomerName(blocksTarget.customer_id, blocksTarget);
@@ -3612,7 +3628,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
 
     setSubmittingReschedule(true);
     try {
-      await bomcadApi.rescheduleSalesOrder(activeTenant, rescheduleTarget.id, {
+      const updated = await bomcadApi.rescheduleSalesOrder(activeTenant, rescheduleTarget.id, {
+        company: activeCompany,
         requested_date: rescheduleDate,
         reason: rescheduleReason.trim() || undefined,
       });
@@ -3621,12 +3638,17 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         queryClient.invalidateQueries({
           queryKey: ["sales-order-diagnostics", activeTenant, rescheduleTarget.id],
         }),
+        queryClient.invalidateQueries({ queryKey: ["ops-work-orders", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["master-work-orders", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["work-order-availability", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["ops-multi-plant-stock", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["sales-orders-readiness", activeTenant] }),
       ]);
       pushToast({
         tone: "ok",
         title: `Rescheduled ${rescheduleTarget.id}`,
-        detail: `New requested ship date: ${rescheduleDate}.`,
+        detail: [formatShortDate(rescheduleDate, true),
+          ...(Array.isArray(updated?.work_order_ids) ? updated.work_order_ids : [])].join(" · "),
       });
       setRescheduleTarget(null);
     } catch (err) {
@@ -3829,7 +3851,6 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     blocker: ExtendedSalesOrderBlocker,
   ) => {
     const reason = `${blocker.title}: ${blocker.detail}`;
-    const isFinanceApprover = caps.can_manage_finance_master || caps.is_admin;
     if (!isLiveServerConnected) {
       const fakeProp = `PROP-${Date.now().toString().slice(-4)}`;
       setStagedApprovalBanner({
@@ -4528,6 +4549,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         setupFee: String(o.setup_fee ?? "0.00"),
         totalPrice: String(o.total_price ?? "0.00"),
         label: o.label ? String(o.label) : undefined,
+        leadDays: o.lead_time_days == null ? undefined : Number(o.lead_time_days),
       }));
       const lines = rawLines.map((l, idx) => ({
         line_no: Number(l.line_no ?? (idx + 1) * 10),
@@ -4647,7 +4669,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   const currentRecord = workspace === "quotes" ? focusedQuoteId : orderDrawerOpen ? selectedSoId : null;
   usePageAddress(activeTenant, subtab === workspace && !editingQuote ?
     "#operations/" + workspace + (currentRecord ? "/" + encodeURIComponent(currentRecord) : "") : undefined);
-  const beginOrder = (q: UnifiedQuoteRow, selectedPlant: string, reference: string) => {
+  const beginOrder = (q: UnifiedQuoteRow, selectedPlant: string, reference: string, checkedDate?: string) => {
     if ((!isLiveServerConnected && !inBrowserSample) || getQuoteAwardBlockReason(q, todayIsoDate())) return;
     setAddAwardPart(false);
     setAwardQuoteTarget(q);
@@ -4655,6 +4677,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     const plant = q.lines.find((l) => l.is_configured_mto)?.configured_routing_json?.plant;
     setAwardPlant(typeof plant === "string" ? plant : selectedPlant);
     setAwardCustomerPo(reference);
+    setAwardDate(studyOf(q) ? requestedShipDate(q) : checkedDate || requestedShipDate(q));
+    setAwardStart(todayIsoDate());
     setAwardDepositPct("0");
     setAwardSelectedQty(q.qtyOptions[0]?.qty ?? q.lines[0]?.qty ?? "1");
     setAwardCreateWo(!!studyOf(q));
@@ -4699,7 +4723,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
           throw new Error("Review the engineering decision before placing this order.");
         }
         createdSoId = sampleQuoteOrder(queryClient, activeTenant, activeCompany, awardQuoteTarget,
-          awardPlant, awardCustomerPo, awardPartId, requestedShipDate(awardQuoteTarget) ?? addDaysIso(todayIsoDate(), 14));
+          awardPlant, awardCustomerPo, awardPartId, awardShip);
       } else if (isMasterPersisted) {
         const res = await bomcadApi.awardSalesQuote(activeTenant, awardQuoteTarget.id, {
           selected_qty:
@@ -4711,6 +4735,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
           part_id: needsAwardPart ? awardPartId.trim() : undefined,
           customer_po: awardCustomerPo.trim() || undefined,
           create_work_order: awardCreateWo,
+          requested_ship_date: awardShip,
+          production_start: awardCreateWo ? awardStart : undefined,
           ...(effectiveDepositPct ? { deposit_pct: effectiveDepositPct } : {}),
         });
         createdSoId = String(
@@ -4725,7 +4751,6 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
       } else {
         // Books-only estimate not yet mirrored: route through backend estimate converter so catalog service SKUs are auto-ensured
         const custObj = customerMap.get(awardQuoteTarget.customerId);
-        const today = todayIsoDate();
         const plantId = livePlants[0]?.data?.plant_id ?? livePlants[0]?.id ?? undefined;
         const converted = await bomcadApi.convertBooksEstimateToSalesOrder(
           activeTenant,
@@ -4735,7 +4760,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             plant: plantId,
             customer_id: awardQuoteTarget.customerId || undefined,
             customer_name: custObj?.name || undefined,
-            requested_ship_date: addDaysIso(today, 14),
+            requested_ship_date: awardShip,
             customer_po: awardCustomerPo.trim() || awardQuoteTarget.id,
             lines: awardQuoteTarget.lines.map((l) => {
               const rawSku = l.item_id?.trim() ?? "";
@@ -6717,6 +6742,13 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                           </button>
                         )}
 
+                      {canStartSale && activeSelectedOrder.lines.length > 0 && (inBrowserSample || isLiveServerConnected) && (
+                        <button type="button" className="btn" data-testid="so-quote-again" onClick={() => {
+                          queryClient.setQueryData(repeatOrderKey(activeTenant, activeCompany), activeSelectedOrder);
+                          emitNavHints({ "bomcad.quotes.start": "repeat" });
+                          navigate("ops.quotes");
+                        }}>Quote again</button>
+                      )}
                       {!inBrowserSample && <>
                       <button
                         type="button"
@@ -7261,7 +7293,13 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                                         })()}
                                       </div>
                                       <div className="issue-acts" style={{ flexWrap: "wrap", rowGap: 6 }}>
-                                        {code === "BELOW_MARGIN_FLOOR" && canRequestMarginApproval && (
+                                        {blocker.price_request && isFinanceApprover && (
+                                          <button type="button" className="btn-link" onClick={() => {
+                                            setFocusedProposalId(blocker.price_request!);
+                                            navigate("ops.review");
+                                          }}>Review {blocker.price_request} →</button>
+                                        )}
+                                        {code === "BELOW_MARGIN_FLOOR" && !blocker.price_request && canRequestMarginApproval && (
                                           <button
                                             type="button"
                                             className="btn-link"
@@ -8172,7 +8210,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         <>
           {editingQuote && canStartSale ? (
             <SalesQuoteEditor
-              source={editingQuote}
+              source={typeof editingQuote === "string" ? editingQuote : "blank"}
+              repeat={typeof editingQuote === "object" ? editingQuote.order : undefined}
               study={editingQuote === "change" ? quoteStudy : undefined}
               canAddItems={canEditCatalog}
               tenant={activeTenant}
@@ -8181,7 +8220,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               customers={liveCustomers.filter((c) => !c.archived).map((c) => ({ ...c.data, id: c.id }))}
               items={liveItems.filter((item) => !item.archived).map((item) => ({ ...item.data, id: item.id }))}
               onConfigure={() => setSubtab("configurator")}
-              onCancel={() => setEditingQuote(null)}
+              onCancel={() => typeof editingQuote === "object" ? openOrder(editingQuote.order.id) : setEditingQuote(null)}
               onSaved={openQuote}
             />
           ) : focusedQuote ? (
@@ -8202,15 +8241,15 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               onRevise={() => openQuoteReviseModal(focusedQuote)}
               onHistory={() => setQuoteRevisionsModalId(focusedQuote.id)}
               plants={livePlants.filter((p) => !p.archived).map(({id, data}) => ({ id: data.plant_id || id, name: data.name || id }))}
-              onCheck={(partId, qty, plant, byDate) => {
+              onCheck={(partId, qty, plant, byDate, onChecked) => {
                 setAtpInitial({
-                  partId, requestedPlant: plant, qtyRequested: String(Number(qty.toFixed(6))),
+                  partId, requestedPlant: plant, qtyRequested: String(Number(qty.toFixed(6))), onChecked,
                   requestedDate: byDate ?? requestedShipDate(focusedQuote) ?? addDaysIso(todayIsoDate(), 14),
                   description: `${focusedQuote.id} · ${focusedQuote.customerName}`,
                 });
                 setAtpModalOpen(true);
               }}
-              onOrder={(plant, reference) => beginOrder(focusedQuote, plant, reference)}
+              onOrder={(plant, reference, date) => beginOrder(focusedQuote, plant, reference, date)}
               onOpenOrder={openOrder}
             />
           ) : (
@@ -10845,6 +10884,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             <input
               id="so-resched-date"
               data-testid="so-reschedule-date-input"
+              min={rescheduleTarget?.order_date}
               type="date"
               className="input mono"
               required
@@ -10852,6 +10892,10 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               onChange={(e) => setRescheduleDate(e.target.value)}
             />
           </div>
+          {isLiveServerConnected && rescheduleTarget && <ProductionDates
+            tenant={activeTenant} company={activeCompany} order={rescheduleTarget.id}
+            previous={rescheduleTarget.requested_date} due={rescheduleDate}
+            canSchedule={caps.is_admin || caps.can_release_production} />}
           <div className="field">
             <label htmlFor="so-resched-reason">Reason (Optional)</label>
             <input
@@ -11006,6 +11050,9 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             </div>
           )}
 
+          {awardQuoteTarget && <OrderDates ship={awardShip} start={awardCreateWo && !inBrowserSample ? awardStart : undefined}
+            locked={Boolean(studyOf(awardQuoteTarget) && requestedShipDate(awardQuoteTarget))}
+            onShip={setAwardDate} onStart={setAwardStart} />}
           <div className="field" style={{ gridColumn: "1 / -1" }}>
             <label htmlFor="award-po">Customer PO Number</label>
             <input
@@ -11017,7 +11064,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             />
           </div>
 
-          {!inBrowserSample && <>
+          {!inBrowserSample && awardQuoteTarget?.source === "sales_quote" && <>
           {canPostDeposit ? (
             <div className="field">
               <label htmlFor="award-deposit">Customer Deposit (%)</label>
