@@ -1,0 +1,88 @@
+.estimate-guide { --wide: 73rem; }
+.estimate-intro {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) minmax(0,1.07fr);
+  align-items: center;
+  gap: clamp(2rem,6vw,5rem);
+  padding-block: clamp(2.5rem,6vw,5.1rem) clamp(2.15rem,5vw,4rem);
+}
+.estimate-intro .welcome-intro { margin: 0; }
+.estimate-studio {
+  display: flex;
+  align-items: center;
+  gap: .45rem;
+  margin-bottom: .9rem;
+  color: var(--soft);
+  font-size: .92rem;
+  font-weight: 580;
+}
+.estimate-studio .mini { width: 2.1rem; margin-left: -.21rem; }
+.estimate-intro h1 {
+  font-size: clamp(2.35rem,4.9vw,4.15rem);
+  line-height: 1.035;
+  letter-spacing: -.055em;
+  text-wrap: pretty;
+}
+.estimate-intro .lead { margin: 1.15rem 0 0; max-width: 40ch; text-wrap: pretty; }
+.estimate-intro .actions { gap: .75rem 1.15rem; }
+.estimate-intro .free { margin-top: .8rem; }
+.first-open { margin-top: 1rem; color: var(--soft); font-size: .92rem; }
+.first-open strong { color: var(--ink); }
+
+.job-example {
+  background: color-mix(in srgb, var(--tint) 8%, var(--ground));
+  border: 1px solid var(--rule);
+  border-radius: 1.3rem;
+  padding: clamp(1.125rem,3vw,2rem);
+}
+.job-example h2 { text-wrap: pretty; }
+.job-example .customer { margin: .35rem 0 1.05rem; color: var(--soft); }
+.job-example table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.job-example :is(th,td) { padding: .6rem .5rem .6rem 0; border-bottom: 1px solid var(--rule); }
+.job-example tr > :first-child { text-align: left; }
+.job-example tr > :not(:first-child) { text-align: right; white-space: nowrap; }
+.job-example tr > :last-child { padding-right: 0; }
+.job-example thead { color: var(--soft); font-size: .82rem; }
+.job-example tbody th { font-weight: 570; }
+.job-example tbody small { display: block; color: var(--soft); font-weight: 400; }
+.job-example tfoot :is(th,td) { border-bottom: 0; font-weight: 680; padding-bottom: 0; }
+
+.app-screens {
+  display: grid;
+  grid-template-columns: repeat(2,minmax(0,1fr));
+  gap: clamp(1.6rem,4vw,3.2rem);
+  margin-top: .65rem;
+  border-top: 1px solid var(--rule);
+  padding-top: 2rem;
+}
+.app-screens figure { margin: 0; min-width: 0; }
+.app-screens figcaption { min-height: 6.25rem; }
+.app-screens h2 { font-size: clamp(1.45rem,2.6vw,1.95rem); text-wrap: pretty; }
+.app-screens figcaption p { margin: .5rem 0 1.05rem; color: var(--soft); max-width: 44ch; }
+.app-screen {
+  display: block;
+  overflow: hidden;
+  background: var(--panel);
+  border-radius: .8rem;
+  box-shadow: 0 0 0 1px var(--rule-strong), var(--shadow);
+  cursor: zoom-in;
+}
+.app-screen img { width: 100%; }
+
+@media (max-width: 54rem) {
+  .estimate-intro { grid-template-columns: 1fr; }
+  .estimate-intro h1 { max-width: 18ch; }
+  .job-example { max-width: 34rem; }
+}
+@media (max-width: 39rem) {
+  .estimate-intro { padding-top: 1.25rem; gap: 1.25rem; }
+  .estimate-intro .lead { margin-top: .85rem; }
+  .estimate-intro .free { margin-top: .7rem; }
+  .first-open { margin-top: .75rem; }
+  .job-example table { font-size: .91rem; }
+  .job-example .customer { margin-bottom: .8rem; }
+  .job-example :is(th,td) { padding-block: .48rem; }
+  .job-example tfoot :is(th,td) { padding-bottom: 0; }
+  .app-screens { grid-template-columns: 1fr; }
+  .app-screens figcaption { min-height: 0; }
+}

@@ -121,6 +121,9 @@ catalog and shipping. A separate disposable check saved a two-line estimate in B
 reopened it after restarting, and converted it to a $665.20 invoice with the same
 customer, labor, materials and $32.70 tax. Another check completed that route with a
 customer entered by name on the estimate.
+The [electrical estimate and invoice guide](../../docs/electrical-estimate-and-invoice/index.html)
+shows that example beside the signed Mac download and names Estimate and bill a job
+as the choice at first open.
 
 With the same offer and results, a staged guide showed the same garage prices on an
 estimate and invoice. The reader chose Estimate and bill a job at first open and
