@@ -2144,6 +2144,7 @@ export interface AwardSalesQuoteRequest {
   company?: string;
   plant?: string;
   part_id?: string;
+  line_parts?: Record<number, string>;
   requested_ship_date?: string;
   production_start?: string;
   selected_qty: string | number;

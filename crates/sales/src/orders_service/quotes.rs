@@ -104,6 +104,8 @@ pub struct AwardSalesQuoteRequest {
     pub deposit_pct: Option<FlexDec>,
     #[serde(default)]
     pub part_id: Option<String>,
+    #[serde(default)]
+    pub line_parts: BTreeMap<u32, String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -653,7 +655,7 @@ pub fn award_quote(
             ))
         })?;
 
-    let resolve_catalog_part = |raw_id: &str, line_label: &str| -> SalesOrdersResult<PartId> {
+    let resolve_catalog_part = |raw_id: &str, line_label: &str, unit: Option<Unit>| -> SalesOrdersResult<PartId> {
         let trimmed = raw_id.trim();
         if trimmed.is_empty() {
             return Err(SalesOrdersError::Validation(format!(
@@ -665,34 +667,40 @@ pub fn award_quote(
                 && s.data.company == company
                 && !s.status.eq_ignore_ascii_case("archived")
             {
-                return Ok(Some(s.data.id));
+                return Ok(Some((s.data.id, s.data.base_unit)));
             }
             if let Some(s) =
                 MasterStore::get_by_code::<ItemRecord>(conn, company.as_str(), trimmed)?
                 && !s.status.eq_ignore_ascii_case("archived")
             {
-                return Ok(Some(s.data.id));
+                return Ok(Some((s.data.id, s.data.base_unit)));
             }
             if let Some(s) = MasterStore::get::<ServiceItemRecord>(conn, trimmed)?
                 && s.data.company == company
                 && !s.status.eq_ignore_ascii_case("archived")
             {
-                return Ok(Some(PartId::new(s.data.id)));
+                return Ok(Some((PartId::new(s.data.id), s.data.unit)));
             }
             if let Some(s) =
                 MasterStore::get_by_code::<ServiceItemRecord>(conn, company.as_str(), trimmed)?
                 && !s.status.eq_ignore_ascii_case("archived")
             {
-                return Ok(Some(PartId::new(s.data.id)));
+                return Ok(Some((PartId::new(s.data.id), s.data.unit)));
             }
             Ok(None)
         })?;
-        resolved.ok_or_else(|| {
+        let (item, base_unit) = resolved.ok_or_else(|| {
             SalesOrdersError::Validation(format!(
                 "Cannot award quote '{quote_id}': item '{}' on {line_label} does not exist in the item catalog. Create the item or select a valid SKU before awarding.",
                 trimmed
             ))
-        })
+        })?;
+        if let Some(expected) = unit && expected != base_unit {
+            return Err(SalesOrdersError::Validation(format!(
+                "{line_label} is quoted in {expected}. Choose an item sold in {expected} instead of {base_unit}."
+            )));
+        }
+        Ok(item)
     };
 
     let currency = company_currency(db, &company)?;
@@ -700,6 +708,15 @@ pub fn award_quote(
     let mut so_master_lines: Vec<SalesOrderLineRecord> = Vec::new();
     let mut order_total = Decimal::ZERO;
 
+    if req.line_parts.keys().any(|id| {
+        !quote.qty_options.is_empty() || !quote.lines.iter().any(|line| {
+            line.line_no == *id && line.item_id.is_none() && line.configured_sku.is_none()
+        })
+    }) {
+        return Err(SalesOrdersError::Validation(
+            "Choose a catalog item only for lines without one.".into(),
+        ));
+    }
     if !quote.qty_options.is_empty() {
         let opt = quote
             .qty_options
@@ -726,10 +743,10 @@ pub fn award_quote(
                 ))
             })?;
         let item_id = if is_mto {
-            resolve_catalog_part(&raw_item_id, "selected quantity-break option")
+            resolve_catalog_part(&raw_item_id, "selected quantity-break option", None)
                 .unwrap_or_else(|_| PartId::new(&raw_item_id))
         } else {
-            resolve_catalog_part(&raw_item_id, "selected quantity-break option")?
+            resolve_catalog_part(&raw_item_id, "selected quantity-break option", None)?
         };
         let eff_unit_price = if opt.total_price > Decimal::ZERO && selected_qty > Decimal::ZERO {
             (opt.total_price / selected_qty).round_dp(6)
@@ -763,36 +780,24 @@ pub fn award_quote(
     } else if !quote.lines.is_empty() {
         for l in &quote.lines {
             let is_mto = configuration::is_configured(l);
-            let raw_item_id = l
-                .item_id
-                .as_ref()
-                .map(|p| p.as_str().trim().to_string())
+            let raw_item_id = l.item_id.as_ref().map(|p| p.as_str())
+                .or(l.configured_sku.as_deref())
+                .or_else(|| req.line_parts.get(&l.line_no).map(String::as_str))
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    l.configured_sku
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned)
-                })
-                .or_else(|| {
-                    req.part_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned)
-                })
                 .ok_or_else(|| {
                     SalesOrdersError::Validation(format!(
                         "Cannot award quote '{}': line {} is missing a valid catalog item SKU.",
                         quote.id, l.line_no
                     ))
                 })?;
+            let label = format!("Line {}", l.line_no);
             let item_id = if is_mto {
-                resolve_catalog_part(&raw_item_id, &format!("line {}", l.line_no))
-                    .unwrap_or_else(|_| PartId::new(&raw_item_id))
+                resolve_catalog_part(raw_item_id, &label, None)
+                    .unwrap_or_else(|_| PartId::new(raw_item_id))
             } else {
-                resolve_catalog_part(&raw_item_id, &format!("line {}", l.line_no))?
+                let expected = req.line_parts.contains_key(&l.line_no).then_some(l.unit);
+                resolve_catalog_part(raw_item_id, &label, expected)?
             };
             let ext = (l.qty * l.unit_price).round_dp(2);
             order_total += ext;
@@ -1386,6 +1391,7 @@ pub fn render_quote_pdf_bytes(
 #[cfg(test)]
 mod tests {
     mod dates;
+    mod fulfillment;
     mod history;
     mod revision;
 
@@ -1640,6 +1646,7 @@ mod tests {
             create_work_order: false,
             deposit_pct: None,
             part_id: None,
+            line_parts: BTreeMap::new(),
         }
     }
 

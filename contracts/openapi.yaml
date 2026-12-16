@@ -214,6 +214,10 @@ components:
         customer_po:
           type: string
         deposit_pct: {}
+        line_parts:
+          additionalProperties:
+            type: string
+          type: object
         part_id:
           type: string
         plant:

@@ -294,6 +294,7 @@ pub fn ship_order(
         ));
     }
 
+    let policy = build_tenant_ledger_policy(db, &so.company, "sales")?;
     let ledger = StockLedger::project(db, &so.company)?;
     type LotBalances = BTreeMap<Option<LotId>, Decimal>;
     let mut stock: BTreeMap<
@@ -343,7 +344,8 @@ pub fn ship_order(
             .map(StorageLocation::new);
 
         let so_line = so.lines.iter().find(|sl| sl.line_no == l.line_no);
-        let warehouses = so_line.map(|line| {
+        let stocked = so_line.filter(|line| !policy.part_config_for(&so.company, &line.part_id).non_stock);
+        let warehouses = stocked.map(|line| {
             let bucket = match &line.wbs_id {
                 Some(wbs) => StockBucket::ProjectQStock(wbs.clone()),
                 None => StockBucket::Unrestricted,
@@ -390,7 +392,7 @@ pub fn ship_order(
                 .unwrap_or_else(|| StorageLocation::new("MAIN"))
         };
 
-        if let (Some(line), Some(locations)) = (so_line, warehouses) {
+        if let (Some(line), Some(locations)) = (stocked, warehouses) {
             let lots = locations.entry(resolved_sloc.clone()).or_default();
             let available = lots.get(&line_lot).copied().unwrap_or_default();
             if ship_qty > available {
@@ -439,7 +441,6 @@ pub fn ship_order(
         }
     }
 
-    let policy = build_tenant_ledger_policy(db, &so.company, "sales")?;
     let carrier = req
         .carrier
         .unwrap_or_else(|| "Standard Freight".to_string());

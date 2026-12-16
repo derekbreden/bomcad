@@ -1211,7 +1211,15 @@ pub fn ship_sales_order(
         let mut stock_event_ids = Vec::new();
         let mut journal_entry_ids = Vec::new();
 
-        if inp.serial_nos.is_empty() {
+        let non_stock = policy.part_config_for(&order.company, &so_line.part_id).non_stock;
+        if non_stock {
+            if inp.lot_id.is_some() || !inp.serial_nos.is_empty() || inp.consume_reservation {
+                return Err(ErpError::Validation(format!(
+                    "Line {} has no stock to reserve or track by lot or serial number.",
+                    so_line.line_no
+                )));
+            }
+        } else if inp.serial_nos.is_empty() {
             let mut mov = MovementRequest::sales_delivery(
                 order.company.clone(),
                 ship_plant.clone(),
@@ -1293,7 +1301,7 @@ pub fn ship_sales_order(
             part_id: so_line.part_id,
             quantity_shipped: inp.quantity,
             unit: so_line.unit,
-            storage_location: Some(inp.storage_location.clone()),
+            storage_location: (!non_stock).then(|| inp.storage_location.clone()),
             lot_id: inp.lot_id.clone(),
             serial_nos: inp.serial_nos.clone(),
             cogs_value: line_cogs.rounded(),

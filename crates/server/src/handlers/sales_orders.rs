@@ -16,6 +16,7 @@ use bomcad_sales::orders_service::quotes::{
 use bomcad_sales::orders_service::{SalesOrdersCaller, SalesOrdersError};
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
+use std::collections::BTreeMap;
 
 use crate::caller::TenantContext;
 use crate::envelope::{
@@ -153,6 +154,7 @@ impl ApiSchema for AwardSalesQuoteRequest {
                 ("create_work_order", bool::schema(r), false),
                 ("deposit_pct", JsonValue::schema(r), false),
                 ("part_id", String::schema(r), false),
+                ("line_parts", BTreeMap::<String, String>::schema(r), false),
             ])
         })
     }

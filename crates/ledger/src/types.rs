@@ -463,6 +463,8 @@ pub enum ValuationMethod {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartValuationConfig {
     pub part_id: PartId,
+    #[serde(default)]
+    pub non_stock: bool,
     pub base_unit: Unit,
     pub valuation_method: ValuationMethod,
     pub inventory_class: InventoryClass,
@@ -482,6 +484,7 @@ impl PartValuationConfig {
     ) -> Self {
         Self {
             part_id: part_id.into(),
+            non_stock: false,
             base_unit,
             valuation_method,
             inventory_class,
@@ -695,6 +698,7 @@ impl LedgerPolicy {
         }
         let default_cfg = PartValuationConfig {
             part_id: part_id.clone(),
+            non_stock: false,
             base_unit: self.default_base_unit,
             valuation_method: self.default_valuation,
             inventory_class: self.default_inventory_class,

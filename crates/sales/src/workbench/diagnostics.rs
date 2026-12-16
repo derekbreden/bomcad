@@ -1115,7 +1115,13 @@ fn evaluate_order_with_snapshot(
         .as_ref()
         .or_else(|| ship_to_partner.and_then(|c| c.shipping_address.as_ref()))
         .or_else(|| customer.and_then(|c| c.shipping_address.as_ref()));
-    if !is_address_populated(effective_ship_to) {
+    let non_stock = |item: Option<&StoredEntity<ItemRecord>>| {
+        item.is_some_and(|s| matches!(s.data.kind, ItemKind::Service | ItemKind::NonInventory))
+    };
+    let needs_shipping = order.lines.iter().any(|line| {
+        line.qty_shipped < line.qty_ordered && !non_stock(snap.resolve_item(line.item_id.as_str()))
+    });
+    if needs_shipping && !is_address_populated(effective_ship_to) {
         push_blocker(
             &mut blockers,
             "MISSING_SHIP_TO",
@@ -1402,9 +1408,7 @@ fn evaluate_order_with_snapshot(
         }
 
         let line_plant = effective_line_plant(order, line);
-        let exempt_from_stock = stored_item.is_some_and(|s| {
-            matches!(s.data.kind, ItemKind::Service | ItemKind::NonInventory)
-        });
+        let exempt_from_stock = non_stock(stored_item);
 
         let supply = coverage
             .and_then(|lines| lines.get(&line.line_no))

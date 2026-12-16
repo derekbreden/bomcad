@@ -5152,6 +5152,9 @@ export type components = {
             create_work_order?: boolean;
             customer_po?: string;
             deposit_pct?: unknown;
+            line_parts?: {
+                [key: string]: string;
+            };
             part_id?: string;
             plant?: string;
             production_start?: string;

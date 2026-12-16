@@ -273,6 +273,7 @@ pub fn build_tenant_ledger_policy(
             inv_class,
             currency,
         );
+        cfg.non_stock = matches!(item.kind, ItemKind::Service | ItemKind::NonInventory);
         for conv in &item.uom_conversions {
             if let Ok(from_u) = Unit::parse(&conv.from_unit)
                 && conv.factor > Decimal::ZERO
