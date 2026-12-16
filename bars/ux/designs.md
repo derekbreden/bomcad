@@ -1,5 +1,36 @@
 # First-visit design experiments
 
+## Which export report belongs on Ada’s issue?
+
+When Nia already believed both reports belonged together, she found Linear’s command for
+linking an existing issue in the [first captured result](evidence/export-reports/linear-search.png)
+and ended the visit at search. [Linear’s Slack guide](https://linear.app/docs/slack#add-slack-messages-to-existing-issues)
+documents that choice. Bomcad was absent from the captured results.
+
+In a separate situation, both messages said “PDF export is broken.” We inserted the same
+offer to compare the reports into the captured results for two fresh readers. Each opened
+the prototype. Harbor’s export stalled without a file, matching Ada’s open EXP-248.
+Juniper opened a PDF with headings and no data rows.
+
+| What Nia saw | What she decided |
+| --- | --- |
+| The issue and both original messages | Put Harbor on Ada’s issue and keep Juniper separate for triage. |
+| [The two outcomes beside their sources](evidence/export-reports/download-outcomes.png) | Made the same split and said the download outcome made the distinction easy to verify. |
+
+Both readers [reopened a local draft](evidence/export-reports/reopened-note.png) with the
+two original Slack links. Both paused before opening the prototype records because the
+source of the copy was unclear. These were staged records.
+
+In a [visit with an incomplete report](evidence/export-reports/missing-download-fact.png),
+Juniper only said the export did not work. Nia kept it pending, asked whether a file had
+arrived, and put Harbor on the existing issue in her draft. In a different visit, Nia had
+both complete reports and the owner in her own note. She [finished at search](evidence/export-reports/enough-at-search.png)
+with Linear’s command and her own decision. The paste offer never earned a click in that
+visit.
+
+The prototypes helped when the review needed to expose a difference or a missing fact.
+They used fictional records, and the study stopped before changes to Slack or Linear.
+
 ## Mateo needs to recover a rained-out morning
 
 Mateo starts by looking for a way to move missed visits in Jobber. The [captured
