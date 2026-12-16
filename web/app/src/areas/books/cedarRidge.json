@@ -15,6 +15,27 @@
       "balance": "0"
     },
     {
+      "code": "6160",
+      "name": "Feed Purchased",
+      "account_type": "expense",
+      "role": "expense",
+      "balance": "0"
+    },
+    {
+      "code": "6190",
+      "name": "Gasoline, Diesel & Oil",
+      "account_type": "expense",
+      "role": "expense",
+      "balance": "1596.00"
+    },
+    {
+      "code": "6280",
+      "name": "Supplies",
+      "account_type": "expense",
+      "role": "expense",
+      "balance": "640.00"
+    },
+    {
       "code": "6320",
       "name": "Commodity Checkoff Fees",
       "account_type": "expense",
@@ -518,6 +539,13 @@
           "line": "15"
         },
         {
+          "accounts": [
+            {
+              "account_code": "6160",
+              "account_name": "Feed Purchased",
+              "amount": "0.00"
+            }
+          ],
           "amount": "0.00",
           "irs_reference": "Schedule F Line 16",
           "label": "Feed",
@@ -842,6 +870,13 @@
           "line": "15"
         },
         {
+          "accounts": [
+            {
+              "account_code": "6160",
+              "account_name": "Feed Purchased",
+              "amount": "0.00"
+            }
+          ],
           "amount": "0.00",
           "irs_reference": "Schedule F Line 16",
           "label": "Feed",

@@ -12,7 +12,7 @@
   {"id":"books","studio":"Books","label":"Checkbook","page":"books.banking","sample":"ag_farm","route":"books/banking","action":"Open the checkbook"},
   {"id":"cash","studio":"Books","label":"Cash plan","page":"books.banking","sample":"ag_farm","route":"books/banking?tab=cash","action":"Try a late payment"},
   {"id":"reports","studio":"Books","label":"Farm reports","page":"books.reports","sample":"ag_farm","route":"books/reports","action":"Open farm reports"},
-  {"id":"billing","studio":"Books","label":"Service invoices","page":"books.money-in","sample":"local_service","route":"books/money-in","action":"Review invoices"},
+  {"id":"billing","studio":"Books","label":"Service invoices","page":"books.money-in","sample":"local_service","route":"books/money-in?tab=invoices","action":"Open invoices"},
   {"id":"tickets","studio":"Tickets","label":"Crew schedule","page":"work.jobs","sample":"local_service","route":"work/jobs","action":"Open the schedule"},
   {"id":"recurring","studio":"Tickets","label":"Recurring visits","page":"work.jobs","sample":"local_service","route":"work/jobs?tab=recurring","action":"Plan the season"},
   {"id":"software","studio":"Tickets","label":"Software bugs","page":"work.issues","sample":"local_service","route":"work/issues?project=APP","action":"Open the software board"},

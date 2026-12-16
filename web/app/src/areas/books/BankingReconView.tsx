@@ -642,7 +642,7 @@ export function BankingReconView() {
 
   const handlePreviewRegisterPosted = (accountCode: string, entry: JournalEntryView) => {
     if (sample) {
-      orchard.deposit(entry);
+      orchard.post(entry);
       setRegFilterChip("all");
       setRegSearch(""); setRegFrom(""); setRegTo("");
       setSelectedRegisterId(entry.id);
@@ -2020,7 +2020,7 @@ export function BankingReconView() {
           {(sample || caps.can_post_journal) && (
               <button
                 type="button"
-                className={sample ? "btn btn-primary" : "btn"}
+                className="btn"
                 onClick={() => setRecordDepositOpen(true)}
                 data-testid="checkbook-record-deposit-btn"
               >
@@ -2028,24 +2028,14 @@ export function BankingReconView() {
               </button>
           )}
           {!sample && caps.can_post_journal && (
-            <>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setTransferOpen(true)}
-                data-testid="checkbook-transfer-btn"
-              >
-                Transfer
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => setWriteCheckOpen(true)}
-                data-testid="checkbook-write-check-btn"
-              >
-                Write check
-              </button>
-            </>
+            <button type="button" className="btn" onClick={() => setTransferOpen(true)} data-testid="checkbook-transfer-btn">
+              Transfer
+            </button>
+          )}
+          {(sample || caps.can_post_journal) && (
+            <button type="button" className="btn btn-primary" onClick={() => setWriteCheckOpen(true)} data-testid="checkbook-write-check-btn">
+              Write check
+            </button>
           )}
           <label
             className={activeTab === "feed" ? "btn btn-primary" : "btn"}
@@ -3115,6 +3105,7 @@ export function BankingReconView() {
       {/* Checkbook Quick Action Modals */}
       {printing.dialog}
       <CheckbookWriteCheckModal
+        samplePeriod={sample?.report.cash}
         onPrint={printing.print}
         open={writeCheckOpen}
         onClose={() => setWriteCheckOpen(false)}

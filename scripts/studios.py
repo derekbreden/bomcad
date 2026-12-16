@@ -253,6 +253,7 @@ CROPS = {
     "ops-shop": (286, 58, 1300, 534),
     "engineering-change": (501, 0, 1099, 989),
     "example-sparkline": (286, 58, 1300, 570),
+    "open-service-invoice": (1040, 0, 560, 700),
 }
 
 

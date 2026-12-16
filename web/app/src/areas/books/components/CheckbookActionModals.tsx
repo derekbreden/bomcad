@@ -168,6 +168,7 @@ export interface CheckbookWriteCheckModalProps {
   bankAccounts: CheckbookAccountOption[];
   allAccounts: CheckbookAccountOption[];
   onPreviewPosted?: (accountCode: string, entry: JournalEntryView) => void;
+  samplePeriod?: { from: string; to: string };
 }
 
 interface CheckSplitDraft {
@@ -200,6 +201,7 @@ export function CheckbookWriteCheckModal({
   bankAccounts,
   allAccounts,
   onPreviewPosted,
+  samplePeriod,
 }: CheckbookWriteCheckModalProps) {
   const {
     activeTenant,
@@ -243,7 +245,9 @@ export function CheckbookWriteCheckModal({
         ? defaultBankAccount
         : bankAccounts.find((b) => b.code === "1100")?.code ?? defaultBankAccount ?? "1100";
     setBankAccount(resolvedBank);
-    setDate(todayIsoDate());
+    const today = todayIsoDate();
+    setDate(samplePeriod && (today < samplePeriod.from || today > samplePeriod.to) ? samplePeriod.to : today);
+    setCheckNumber("");
     setPayeeVendorId("");
     setPayeeVendor1099(false);
     setPayeeName("");
@@ -251,7 +255,7 @@ export function CheckbookWriteCheckModal({
     setLines([emptyCheckLine]);
     setCheckAmount("");
     setShowTags(false);
-  }, [open, defaultBankAccount, bankAccounts]);
+  }, [open, defaultBankAccount, bankAccounts, samplePeriod]);
 
   useEffect(() => {
     if (open && nextNumQuery.data?.next_check_number) {
@@ -269,8 +273,8 @@ export function CheckbookWriteCheckModal({
   const unbalanced = invalid || (split && (!written || written < 0 || remaining !== 0 || amounts.includes(0)));
 
   const checkCategoryAccounts = useMemo(
-    () => allAccounts.filter((a) => a.active && a.code !== bankAccount),
-    [allAccounts, bankAccount],
+    () => allAccounts.filter((a) => a.active && a.code !== bankAccount && (!samplePeriod || a.role === "expense")),
+    [allAccounts, bankAccount, samplePeriod],
   );
 
   const submitCheck = async (choice: CheckChoice) => {
@@ -306,15 +310,17 @@ export function CheckbookWriteCheckModal({
 
     if (!isLiveServerConnected) {
       const bankName = bankAccounts.find((a) => a.code === bankAccount)?.name ?? `Account ${bankAccount}`;
-      const numLabel = checkNumber.trim() || "1043";
+      const number = checkNumber.trim() || (samplePeriod ? "" : "1043");
+      const reference = number ? `CHK #${number}` : "CHECK";
       const grossDebit = cleanedLines
         .filter((cl) => parseDecimal(cl.amount) > 0)
         .reduce((sum, cl) => sum + parseDecimal(cl.amount), 0);
-      onPreviewPosted?.(bankAccount, {
-        id: `JE-CHK-${Date.now().toString().slice(-5)}`,
+      const entry: RegisterEntryWithPayee = {
+        id: `JE-CHK-${Date.now()}`,
         date,
         description: `${payeeName.trim()}${memo.trim() ? ` — ${memo.trim()}` : ""}`,
-        reference: `CHK #${numLabel}`,
+        payee_name: payeeName.trim(),
+        reference,
         is_reversed: false,
         total_debit: grossDebit.toFixed(2),
         total_credit: grossDebit.toFixed(2),
@@ -336,11 +342,19 @@ export function CheckbookWriteCheckModal({
             account_name: bankName,
             debit: "0.00",
             credit: netTotal.toFixed(2),
-            memo: `Check #${numLabel}`,
+            memo: number ? `Check #${number}` : "Check",
           },
         ],
-      });
-      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
+      };
+      try {
+        onPreviewPosted?.(bankAccount, entry);
+      } catch (err) {
+        pushToast({ tone: "warn", title: err instanceof Error ? err.message : "Check the payment categories." });
+        return;
+      }
+      pushToast(samplePeriod
+        ? { tone: "ok", title: `Recorded ${formatMoney(netTotal)} in the sample checkbook` }
+        : { tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
       onClose();
       return;
     }
@@ -399,6 +413,7 @@ export function CheckbookWriteCheckModal({
       open={open}
       onClose={onClose}
       title="Write check"
+      subtitle={samplePeriod ? "Sample checkbook" : undefined}
       variant="modal"
       width="lg"
       testId="checkbook-write-check-drawer"
@@ -407,17 +422,21 @@ export function CheckbookWriteCheckModal({
           <button type="button" className="btn books-drawer-note" onClick={onClose} disabled={submitting}>
             Cancel
           </button>
-          <select
-            className="select books-footer-select"
-            aria-label="Check paper"
-            value={checkStock}
-            onChange={(e) => setCheckStock(e.target.value === "preprinted" ? "preprinted" : "blank")}
-            data-testid="checkbook-check-stock-select"
-          >
-            <option value="preprinted">Pre-printed checks</option>
-            <option value="blank">Blank check paper</option>
-          </select>
-          <CheckIssueButtons form="checkbook-write-check-form" disabled={submitting || unbalanced} onChoose={submitCheck} />
+          {samplePeriod ? (
+            <button type="submit" form="checkbook-write-check-form" className="btn btn-primary" disabled={unbalanced}>
+              Record check in sample
+            </button>
+          ) : (
+            <>
+              <select className="select books-footer-select" aria-label="Check paper" value={checkStock}
+                onChange={(e) => setCheckStock(e.target.value === "preprinted" ? "preprinted" : "blank")}
+                data-testid="checkbook-check-stock-select">
+                <option value="preprinted">Pre-printed checks</option>
+                <option value="blank">Blank check paper</option>
+              </select>
+              <CheckIssueButtons form="checkbook-write-check-form" disabled={submitting || unbalanced} onChoose={submitCheck} />
+            </>
+          )}
         </>
       }
     >
@@ -463,7 +482,7 @@ export function CheckbookWriteCheckModal({
           </div>
         </div>
 
-        <ContactPickerField
+        {!samplePeriod && <ContactPickerField
           kind="vendors"
           label="Or pick a saved vendor"
           selectedId={payeeVendorId}
@@ -474,7 +493,7 @@ export function CheckbookWriteCheckModal({
             setPayeeName(vendor.name);
             setPayeeVendor1099(Boolean(vendor.track1099));
           }}
-        />
+        />}
 
         {lines.map((line, idx) => (
           <div key={line.id} className={lines.length > 1 ? "books-split-line" : undefined}>
@@ -568,7 +587,7 @@ export function CheckbookWriteCheckModal({
             <Plus size={12} />
             <span>{lines.length > 1 ? "Add a category" : "Split across categories"}</span>
           </button>
-          {!showTags && (
+          {!showTags && !samplePeriod && (
             <button type="button" className="btn-link" onClick={() => setShowTags(true)}>
               {isAgFarm ? "Tag an enterprise or field" : "Tag an enterprise"}
             </button>
@@ -581,7 +600,7 @@ export function CheckbookWriteCheckModal({
             <input
               id="cb-chk-memo"
               className="input"
-              placeholder="Printed on the memo line"
+              placeholder={samplePeriod ? "Optional" : "Printed on the memo line"}
               value={memo}
               onChange={(e) => setMemo(e.target.value)}
             />
@@ -593,6 +612,8 @@ export function CheckbookWriteCheckModal({
               type="date"
               className="input"
               value={date}
+              min={samplePeriod?.from}
+              max={samplePeriod?.to}
               onChange={(e) => setDate(e.target.value)}
               required
             />
@@ -602,7 +623,7 @@ export function CheckbookWriteCheckModal({
             <input
               id="cb-chk-num"
               className="input num"
-              placeholder="Next number"
+              placeholder={samplePeriod ? "Optional" : "Next number"}
               value={checkNumber}
               onChange={(e) => setCheckNumber(e.target.value)}
             />

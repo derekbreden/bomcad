@@ -1222,9 +1222,8 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
           onVisit={id => { setFieldVisitId(id); setSubtab("visits"); }} />
       )}
 
-      {/* Transactional Drawers */}
-      <CreateInvoiceModal
-        open={createInvoiceOpen}
+      {createInvoiceOpen && <CreateInvoiceModal
+        open
         onClose={() => {
           setCreateInvoiceOpen(false);
           setInvoicePrefill(null);
@@ -1234,7 +1233,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
         onCreatedPreview={(inv) =>
           setPreviewInvoices((prev) => [{ ...inv, status: "Open" }, ...prev])
         }
-      />
+      />}
 
       <CreateEstimateModal
         open={createEstimateOpen}

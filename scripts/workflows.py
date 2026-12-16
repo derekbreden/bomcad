@@ -253,11 +253,11 @@ WORKFLOWS = {
     ),
     "farm-bookkeeping": Workflow(
         "books", "Farm bookkeeping and Schedule F", "From the farm checkbook to Schedule F",
-        "Track farm income and expenses on your Mac or Windows PC. Try a farm checkbook and see where fuel, supplies and interest land on Schedule F.",
+        "Track farm income and expenses on your Mac or Windows PC. Record a check in the browser sample and see where it lands on Schedule F.",
         "pcmars quickbooks farm accounting tax return diesel feed fuel interest agriculture loans crop livestock schedule f accountant cpa",
         (
-            ("books-checkbook", "Start with a payment you recognize", "Open Farm Checking. Find check 1419 for supplies or the $1,596 diesel payment. Select the row to see which expense account it went to."),
-            ("books-reports", "Find that expense at tax time", "Open Schedule F under Reports. Gasoline, Diesel & Oil goes on line 19 and Supplies on line 28. Select either expense to get back to its transactions."),
+            ("books-checkbook", "Record a check from your desk", "Open Farm Checking and choose Write check. Try $125 for a feed bill under Feed Purchased. The sample keeps the entry while you try it."),
+            ("books-reports", "Find the check on Schedule F", "Open Schedule F under Reports. Feed is on line 16. Select the amount to find the check behind it."),
             ("books-loan", "Read both sides of the split", "Of the $1,322.55 that left checking, $968.38 went to principal and $354.17 to interest. Both entries belong to the same payment."),
             ("books-interest", "Check the interest on the report", "Open the interest account on line 21b. The entry shows the full payment and the two amounts it covered. Print or export the report for your accountant."),
         ),
@@ -312,13 +312,12 @@ WORKFLOWS = {
         start="field",
     ),
     "service-invoices": Workflow(
-        "books", "Service invoices", "Which visits still need a bill?",
-        "Sparkline Exterior has four completed visits worth $720. Check a bill, record a payment and see what’s still due.",
-        "jobber lawn care route recurring batch billing service jobs invoice field service payment visits",
+        "books", "Service invoices and unpaid balances", "See which invoices still need paying",
+        "Keep a list of invoices after a job and see what’s still due. Try a service invoice in the browser or keep your own on your Mac or Windows PC.",
+        "jobber lawn care electrician contractor unpaid invoice outstanding balance billing service jobs field service payment visits",
         (
-            ("example-sparkline", "Bill the work that’s done", "Open the $85 visit at Priya Patel’s house. Check the service address and the due date before posting. The other three visits stay ready to bill."),
-            ("jobs", "Check what’s still out", "Willow Court’s $185 visit is on hold. Open the ticket to read the customer’s reply. Choose Resolve ticket and return to the job."),
-            ("work-invoice", "Review the next draft", "When the crew finishes at Willow Court, choose Complete visit, then Review draft. Check the address and $185 total before printing the draft."),
+            ("open-service-invoice", "Find the balance for one job", "Open Priya Patel’s visit in the sample and post its $85 invoice. Under Posted invoices you can find it by customer and see the balance and due date."),
+            ("example-sparkline", "Bill several visits together", "In the installed app, Friday billing gathers the visits that are ready to bill. Select the work you want to invoice and check the addresses and prices before posting."),
         ),
         start="billing",
     ),

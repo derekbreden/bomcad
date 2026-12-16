@@ -2613,7 +2613,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       <CreateInvoiceModal open={true} onClose={() => {}} />,
     );
     await waitFor(() => {
-      expect((screen.getByLabelText(/Default Revenue GL/i) as HTMLInputElement).value).toBe("4120");
+      expect((screen.getByLabelText(/^Revenue account$/i) as HTMLInputElement).value).toBe("4120");
     });
     expect(screen.queryByTestId("invoice-ship-to-tax-section")).not.toBeInTheDocument();
     fireEvent.change(screen.getByLabelText(/Customer Name/i), { target: { value: "Valley Grain Elevator" } });
@@ -4001,7 +4001,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     expect(splitAcct.value).toBe("6280 — Farm Supplies");
   });
 
-  it("a farm's Money In opens on its farm registers, with invoice actions on the invoices tab", async () => {
+  it("opens farm registers first and starts each new invoice on the invoices tab with a blank customer", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResp({ ok: true, data: [] }));
 
     const moneyInView = renderLiveView(
@@ -4021,7 +4021,13 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     }
     expect(screen.getByTestId("farm-crop-share-register")).toBeVisible();
     fireEvent.click(screen.getByTestId("tab-money-in-invoices"));
-    expect(await screen.findByTestId("new-invoice-btn")).toBeVisible();
+    fireEvent.click(await screen.findByTestId("new-invoice-btn"));
+    let form = within(await screen.findByTestId("create-invoice-drawer"));
+    fireEvent.change(form.getByLabelText("Customer Name"), { target: { value: "Valley Grain Elevator" } });
+    fireEvent.click(form.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByTestId("new-invoice-btn"));
+    form = within(await screen.findByTestId("create-invoice-drawer"));
+    expect(form.getByLabelText("Customer Name")).toHaveValue("");
     moneyInView.unmount();
   });
 

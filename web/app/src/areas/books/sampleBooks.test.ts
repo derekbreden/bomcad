@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { JournalEntryView } from "../../types/domain";
 import seed from "./cedarRidge.json";
-import { addOrchardDeposit } from "./sampleBooks";
+import { postOrchardEntry } from "./sampleBooks";
 
 const deposit: JournalEntryView = {
   id: "DEP-127", date: "2026-12-10", description: "Oak Valley Grain", reference: "DEP-127",
@@ -15,7 +15,7 @@ const deposit: JournalEntryView = {
 
 describe("Cedar Ridge checkbook", () => {
   it("carries a dated deposit and its fee into later balances and both annual reports", () => {
-    const updated = addOrchardDeposit(seed, deposit);
+    const updated = postOrchardEntry(seed, deposit);
     expect(updated.register[0].running_balance).toBe("59174.80");
     expect(updated.register[2]).toMatchObject({ id: deposit.id, running_balance: "59047.35" });
     expect(updated.register[3]).toEqual(seed.register[2]);
@@ -29,9 +29,26 @@ describe("Cedar Ridge checkbook", () => {
     }
   });
 
-  it("keeps incomplete or out-of-year deposits out of the sample", () => {
-    expect(() => addOrchardDeposit(seed, { ...deposit, date: "2027-01-01" })).toThrow(/sample year/);
-    expect(() => addOrchardDeposit(seed, { ...deposit, account_delta: "10.00" })).toThrow(/must match/);
-    expect(() => addOrchardDeposit(seed, { ...deposit, lines: deposit.lines.slice(0,2) })).toThrow(/must match/);
+  it("subtracts a feed check from the balance and includes it on line 16", () => {
+    const payment: JournalEntryView = {
+      id: "CHK-1420", date: "2026-12-15", description: "Feed purchase", reference: "CHK #1420",
+      total_debit: "125.00", total_credit: "125.00", account_delta: "-125.00", is_reversed: false,
+      lines: [
+        { account: "1100", account_name: "Farm Checking", debit: "0.00", credit: "125.00", memo: "Check #1420" },
+        { account: "6160", account_name: "Feed Purchased", debit: "125.00", credit: "0.00", memo: "Feed purchase" },
+      ],
+    };
+    const updated = postOrchardEntry(seed, payment);
+    expect(updated.register[0]).toMatchObject({ id: payment.id, running_balance: "58629.05" });
+    expect(updated.report.cash.total_farm_expenses_line_33).toBe("6335.57");
+    for (const report of Object.values(updated.report)) {
+      expect(report.part_ii_expenses.find((row) => row.line === "16")?.amount).toBe("125.00");
+    }
+  });
+
+  it("keeps incomplete or out-of-year entries out of the sample", () => {
+    expect(() => postOrchardEntry(seed, { ...deposit, date: "2027-01-01" })).toThrow(/sample year/);
+    expect(() => postOrchardEntry(seed, { ...deposit, account_delta: "10.00" })).toThrow(/must match/);
+    expect(() => postOrchardEntry(seed, { ...deposit, lines: deposit.lines.slice(0,2) })).toThrow(/must match/);
   });
 });
