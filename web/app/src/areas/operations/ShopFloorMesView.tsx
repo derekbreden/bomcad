@@ -25,6 +25,8 @@ import {
   XCircle,
 } from "lucide-react";
 import { bomcadApi, BomcadApiError, formatApiError } from "../../api/client";
+import { invalidateProduction } from "../../api/invalidateWorkOrders";
+import { remainingUnits } from "./productionReceipt";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu, type RowActionItem } from "../../components/RowActionMenu";
@@ -39,6 +41,7 @@ import {
 } from "../../lib/format";
 import { formatStatusLabel } from "../../lib/enumLabels";
 import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
+import { usePageAddress } from "../../lib/usePageAddress";
 import { hasNativeBarcodeScanner, scanBarcodeNative } from "../../lib/nativeBridge";
 import { isHanaSandboxTenant } from "../../data/hanaSandboxData";
 import { getProfileConfig } from "../../lib/profiles";
@@ -86,12 +89,18 @@ interface MesJob {
   goodQty: number;
   scrapQty: number;
   targetQty: number;
+  remakeQty?: number;
+  workInProcess?: string;
   actualLabor: string;
   actualMaterial: string;
   actualOverhead: string;
   actualOutside: string;
   actualScrap: string;
   quotedTotal?: string;
+}
+
+function remainingOn(job: MesJob) {
+  return remainingUnits(job.targetQty, job.goodQty, job.scrapQty, job.remakeQty ?? 0);
 }
 
 function jobCosts(job: MesJob, sheet?: Record<string, unknown>) {
@@ -333,9 +342,7 @@ function normalizeJobStatus(woStatus: unknown, execStatus?: unknown): MesJob["st
     case "blocked_by_ncr": return "QA Hold";
     case "running": return "Running";
     case "paused": return "Paused";
-    case "completed": return "Completed";
   }
-  if (s === "in_progress") return "Running";
   return "Idle";
 }
 
@@ -458,8 +465,9 @@ function mapLiveWorkOrdersToJobs(
         operator: String(exec?.operator_id ?? operatorFallback),
         status,
         phase,
-        goodQty: parseDecimal(String(exec?.good_qty ?? d.qty_completed ?? d.completed_qty ?? "0")),
-        scrapQty: parseDecimal(String(exec?.scrap_qty ?? d.qty_scrapped ?? d.scrapped_qty ?? "0")),
+        goodQty: parseDecimal(String(d.qty_completed ?? d.completed_qty ?? exec?.good_qty ?? "0")),
+        scrapQty: parseDecimal(String(d.qty_scrapped ?? d.scrapped_qty ?? exec?.scrap_qty ?? "0")),
+        remakeQty: parseDecimal(String(d.qty_remake ?? "0")),
         targetQty: parseDecimal(
           String(
             d.qty_ordered ??
@@ -469,6 +477,7 @@ function mapLiveWorkOrdersToJobs(
               "1",
           ),
         ),
+        workInProcess: d.wip_balance != null ? String(d.wip_balance) : undefined,
         actualLabor: String(d.actual_labor_cost ?? d.wip_labor_cost ?? "0.00"),
         actualMaterial: String(d.actual_material_cost ?? d.wip_material_cost ?? "0.00"),
         actualOverhead: String(d.actual_overhead_cost ?? d.wip_machine_cost ?? "0.00"),
@@ -523,6 +532,7 @@ export function ShopFloorMesView() {
 
   const [previewJobs, setPreviewJobs] = useState<MesJob[]>(INITIAL_JOBS);
   const [selectedWo, setSelectedWo] = useState<string>("");
+  usePageAddress(activeTenant, selectedWo ? "#operations/mes/" + encodeURIComponent(selectedWo) : undefined);
 
   // View mode and work order table controls
   const [viewMode, setViewMode] = useState<WoViewMode>("table");
@@ -543,10 +553,14 @@ export function ShopFloorMesView() {
     if (modeHint === "table" || modeHint === "cards") {
       setViewMode(modeHint);
     }
-    const focusId =
-      consumeNavHint("bomcad.mes.focusWorkOrderId") ?? consumeNavHint("bomcad.mes.focusWoId");
+    const orderHint = consumeNavHint("bomcad.mes.focusWorkOrderId");
+    const shortHint = consumeNavHint("bomcad.mes.focusWoId");
+    const focusId = orderHint ?? shortHint;
     if (focusId) {
       setSelectedWo(focusId);
+      setSelectedCohvIds(new Set());
+      setCohvFilter("all");
+      setCohvSearch(focusId);
     }
   });
 
@@ -828,14 +842,8 @@ export function ShopFloorMesView() {
     operatorLabel,
   ]);
 
-  useEffect(() => {
-    if (selectedWo && !jobs.some((j) => j.workOrderId === selectedWo)) {
-      setSelectedWo("");
-    }
-  }, [jobs, selectedWo]);
-
   const selectedJob = useMemo(
-    () => jobs.find((j) => j.workOrderId === selectedWo) ?? jobs[0] ?? null,
+    () => selectedWo ? jobs.find((j) => j.workOrderId === selectedWo) ?? null : jobs[0] ?? null,
     [jobs, selectedWo],
   );
 
@@ -1030,7 +1038,10 @@ export function ShopFloorMesView() {
       return { label: formatStatusLabel("planned"), badgeClass: "badge-amber", signalTone: "warn" };
     }
     if (job.status === "Running") {
-      return { label: formatStatusLabel("in_progress"), badgeClass: "badge-green", signalTone: "ok" };
+      return { label: "Running", badgeClass: "badge-green", signalTone: "ok" };
+    }
+    if (job.status === "Idle" && job.rawStatus === "in_progress") {
+      return { label: "In progress", badgeClass: "badge-teal", signalTone: "run" };
     }
     if (job.status === "Paused") {
       return { label: "Paused", badgeClass: "badge-amber", signalTone: "warn" };
@@ -1280,16 +1291,12 @@ export function ShopFloorMesView() {
 
   const invalidateLiveMes = async (woId?: string) => {
     await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "work-orders"] }),
-      queryClient.invalidateQueries({ queryKey: ["master-work-orders", activeTenant] }),
-      queryClient.invalidateQueries({ queryKey: ["ops-work-orders", activeTenant] }),
+      invalidateProduction(queryClient, activeTenant),
       queryClient.invalidateQueries({ queryKey: ["mes-executions", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["mrp-cm25", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["mrp-md04", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["mrp-md07", activeTenant] }),
-      queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["wo-availability", activeTenant] }),
-      queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
       ...(woId
         ? [
             queryClient.invalidateQueries({ queryKey: ["wo-costing", activeTenant, woId] }),
@@ -1795,7 +1802,7 @@ export function ShopFloorMesView() {
   const openCompleteWoModal = (job: MesJob) => {
     const resolved = resolvePlantWarehousesForJob(stockLedgerPositions, job);
     setCompletingWoJob(job);
-    setWoCompleteGoodQty(String(Math.max(1, job.targetQty - job.goodQty)));
+    setWoCompleteGoodQty(String(remainingOn(job)));
     setWoCompleteScrapQty("0");
     setWoCompleteSloc(resolved.defaultLocation || "MAIN");
     setWoCompleteClose(true);
@@ -1805,9 +1812,18 @@ export function ShopFloorMesView() {
     e.preventDefault();
     if (!completingWoJob) return;
     const goodNum = parseDecimal(woCompleteGoodQty);
-    const scrapNum = Math.max(0, parseDecimal(woCompleteScrapQty));
+    const scrapNum = parseDecimal(woCompleteScrapQty);
     if (goodNum <= 0) {
       pushToast({ tone: "error", title: "Good quantity to complete must be positive" });
+      return;
+    }
+    if (scrapNum < 0) {
+      pushToast({ tone: "error", title: "Enter a scrap quantity of zero or more." });
+      return;
+    }
+    const remaining = Number((remainingOn(completingWoJob) - goodNum - scrapNum).toFixed(6));
+    if (remaining < 0) {
+      pushToast({ tone: "error", title: "The finished and scrapped quantities exceed this work order." });
       return;
     }
     setSubmittingWoComplete(true);
@@ -1828,8 +1844,8 @@ export function ShopFloorMesView() {
             j.workOrderId === completingWoJob.workOrderId
               ? {
                   ...j,
-                  rawStatus: "completed",
-                  status: "Completed",
+                  rawStatus: remaining > 0 ? "in_progress" : "completed",
+                  status: remaining > 0 ? j.status : "Completed",
                   goodQty: j.goodQty + goodNum,
                   scrapQty: j.scrapQty + scrapNum,
                 }
@@ -1839,8 +1855,8 @@ export function ShopFloorMesView() {
       }
       pushToast({
         tone: "ok",
-        title: `Completed Work Order ${completingWoJob.workOrderId}`,
-        detail: `Received ${goodNum} EA of ${completingWoJob.partId} into finished goods stock.`,
+        title: `Received ${goodNum} of ${completingWoJob.partId}`,
+        detail: remaining > 0 ? `${remaining} left on ${completingWoJob.workOrderId}.` : `${completingWoJob.workOrderId} complete.`,
       });
       setCompletingWoJob(null);
     } catch (err) {
@@ -2261,7 +2277,13 @@ export function ShopFloorMesView() {
     const closed = isJobClosedOrCancelled(job);
     const planned = isJobPlanned(job);
     const fullyKitted = isJobFullyKitted(job);
-    const remainingQty = Math.max(0, job.targetQty - job.goodQty);
+    const remainingQty = remainingOn(job);
+    const receive: RowActionItem = {
+      label: fullyKitted ? `Receive ${remainingQty}` : "Receive finished goods",
+      testId: `wo-complete-btn-${job.workOrderId}`,
+      onClick: () => openCompleteWoModal(job),
+      disabled: remainingQty <= 0,
+    };
     const isBusy = busyActionWoId === job.workOrderId;
     const isTogglingRush = togglingRushWoId === job.workOrderId;
     const isDownloadingPick = downloadingPickListWoId === job.workOrderId;
@@ -2328,11 +2350,7 @@ export function ShopFloorMesView() {
           onClick: () => openKitWoModal(job),
         };
       } else {
-        secondary = {
-          label: "Record yield",
-          testId: `wo-confirm-btn-${job.workOrderId}`,
-          onClick: () => openConfirmWoModal(job),
-        };
+        secondary = receive;
       }
     } else if (canEditPlanning) {
       primary = {
@@ -2360,12 +2378,13 @@ export function ShopFloorMesView() {
           testId: `wo-kit-btn-${job.workOrderId}`,
           onClick: () => openKitWoModal(job),
         });
-      } else if (!fullyKitted) {
+      } else {
         overflow.push({
           label: "Record yield",
           testId: `wo-confirm-btn-${job.workOrderId}`,
           onClick: () => openConfirmWoModal(job),
         });
+        if (!fullyKitted) overflow.push(receive);
       }
       overflow.push(
         {
@@ -2375,11 +2394,6 @@ export function ShopFloorMesView() {
         {
           label: "Unattended Spindle",
           onClick: () => void sendClockAction(job, "start_unattended_spindle"),
-        },
-        {
-          label: "Complete FG",
-          testId: `wo-complete-btn-${job.workOrderId}`,
-          onClick: () => openCompleteWoModal(job),
         },
         {
           label: "Scrap + Remake",
@@ -2554,7 +2568,7 @@ export function ShopFloorMesView() {
           data-testid="wo-cohv-table"
           style={{ display: "flex", flexDirection: "column", gap: "var(--gap-sm)" }}
         >
-          {(manyJobs || selectedCohvIds.size > 0 || cohvFilter !== "all" || narrowingFilters > 1) && (
+          {(manyJobs || cohvSearch || selectedCohvIds.size > 0 || cohvFilter !== "all" || narrowingFilters > 1) && (
           <div className="filter-bar">
             <div className="chip-group" role="group" aria-label="Filter work orders">
               {woFilterChips
@@ -2575,7 +2589,7 @@ export function ShopFloorMesView() {
               ))}
             </div>
             <div className="ops-filter-fields" style={{ flexWrap: "wrap" }}>
-              {manyJobs && (
+              {(manyJobs || cohvSearch) && (
               <label className="table-search">
                 <Search size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
                 <input
@@ -2706,9 +2720,9 @@ export function ShopFloorMesView() {
                   <col style={{ width: 64 }} />
                   <col style={{ width: 60 }} />
                   <col style={{ width: 92 }} />
-                  <col style={{ width: 140 }} />
+                  <col style={{ width: 110 }} />
                   <col style={{ width: 96 }} />
-                  <col style={{ width: 150 }} />
+                  <col style={{ width: 220 }} />
                 </colgroup>
                 <thead>
                   <tr>
@@ -3116,8 +3130,9 @@ export function ShopFloorMesView() {
                   {formatMoney(costs.overhead + costs.outside)}
                 </div>
                 <div className="num" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                  Unit cost:{" "}
-                  {costs.started && costs.unit != null ? formatMoney(String(costs.unit)) : "—"}
+                  {selectedJob.workInProcess != null && remainingOn(selectedJob) > 0
+                    ? `Work in process · ${formatMoney(selectedJob.workInProcess)}`
+                    : `Unit cost · ${costs.started && costs.unit != null ? formatMoney(String(costs.unit)) : "—"}`}
                   {costs.scrap > 0 && ` · Scrap ${formatMoney(costs.scrap)}`}
                   {costingData?.effective_shop_rate_per_hr
                     ? ` · ${formatMoney(String(costingData.effective_shop_rate_per_hr))}/hr`
@@ -3861,8 +3876,8 @@ export function ShopFloorMesView() {
       <DrawerModal
         open={Boolean(completingWoJob)}
         onClose={() => setCompletingWoJob(null)}
-        title={completingWoJob ? `Complete Work Order · ${completingWoJob.workOrderId}` : "Complete Work Order"}
-        subtitle="Receives finished goods onto the shelf and settles Work in Process (WIP) automatically."
+        title="Receive finished goods"
+        subtitle={completingWoJob ? `${completingWoJob.workOrderId} · ${remainingOn(completingWoJob)} of ${completingWoJob.partId} remaining` : undefined}
         variant="modal"
         width="sm"
         testId="wo-complete-modal"
