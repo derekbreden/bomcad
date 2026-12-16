@@ -8400,6 +8400,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               tenant={activeTenant}
               company={activeCompany}
               live={isLiveServerConnected}
+              service={profileConfig.profile === "local_service"}
               customers={liveCustomers.filter((c) => !c.archived).map((c) => ({ ...c.data, id: c.id }))}
               items={liveItems.filter((item) => !item.archived).map((item) => ({ ...item.data, id: item.id }))}
               onConfigure={() => setSubtab("configurator")}
@@ -8425,7 +8426,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               }}
               tenant={activeTenant}
               company={activeCompany}
-              seller={activeTenantObj?.legal_name || activeCompany}
+              seller={(inBrowserSample && focusedQuote.seller) || activeTenantObj?.legal_name || activeCompany}
               email={customerMap.get(focusedQuote.customerId)?.email ?? ""}
               live={isLiveServerConnected}
               canWrite={mayReply}

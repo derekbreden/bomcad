@@ -4,6 +4,7 @@ import { ArrowRight, FileUp, LockKeyhole, Plus, Trash2 } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { NewCustomer, NewQuoteItem } from "./SalesQuoteRecords";
 import { formatMoney, todayIsoDate } from "../../lib/format";
+import { inBrowserSample } from "../../lib/browserSample";
 import type { ItemRecord, BomRecord, QuoteLineRecord, SalesOrderRecord, SalesPriceLookupResponse } from "../../types/domain";
 import { MachiningFields } from "../engineering/MachiningFields";
 import { machineCost, savedMachine, type MachineTime } from "../engineering/machineTime";
@@ -36,6 +37,7 @@ interface EditorProps {
   reply?: BuyerReply;
   repeat?: SalesOrderRecord;
   live: boolean;
+  service?: boolean;
   canAddItems: boolean;
   customers: SalesCustomer[];
   items: SalesItem[];
@@ -70,7 +72,9 @@ function RepeatEditor(props: EditorProps & {repeat: SalesOrderRecord}) {
   return <QuoteForm {...props} history={history}/>;
 }
 
-function QuoteForm({ tenant, company, source, study: draft, batches, original, request: estimate, repeat, reply, live, canAddItems, customers: savedCustomers, items: savedItems, onCancel, onConfigure, onSaved, history }: EditorProps & {history?: PriorOrder}) {
+function QuoteForm({ tenant, company, source, study: draft, batches, original, request: estimate, repeat, reply, live, service, canAddItems, customers: savedCustomers, items: savedItems, onCancel, onConfigure, onSaved, history }: EditorProps & {history?: PriorOrder}) {
+  const serviceEstimate = service && source === "blank" && !repeat && !reply;
+  const needsSellerName = serviceEstimate && inBrowserSample && !live;
   const queryClient = useQueryClient();
   const samplePrices = live ? undefined : queryClient.getQueryData<SalesPriceLookupResponse[]>(["sales-sample-prices", tenant]);
   const [newItemFor, setNewItemFor] = useState<number | null>(null);
@@ -92,6 +96,7 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
     revision.partName, "Rev " + revision.toRevision, original && original.status !== "draft" && "Update to " + original.id,
   ].filter(Boolean).join(" · ") : "");
   const [chosenTarget, setChosenTarget] = useState<number>();
+  const [sellerName, setSellerName] = useState("");
   const basis = proposed?.configuration_json ?? original?.lines[0]?.configuration_json ?? repeat?.lines[0]?.configuration_json;
   const savedTime = revision && (savedMachine(basis) ?? draft?.machineTime);
   const [time, setTime] = useState<MachineTime | undefined>(savedTime);
@@ -180,7 +185,8 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
   const checking = priced.some((p) => p.lookup.isFetching);
   const priceApproval = priced.some((p) => p.lookup.data?.requires_pricing_approval || p.lookup.data?.below_margin_floor);
   const complete = priced.every((p) => p.valid);
-  const issue = problem || offer?.issue || (!customer ? "Choose a customer." : validUntil < today ? "Choose a current or future date."
+  const issue = problem || offer?.issue || (needsSellerName && !sellerName.trim() ? "Enter your business name for the printed estimate."
+    : !customer ? "Choose a customer." : validUntil < today ? "Choose a current or future date."
     : shipDate && shipDate < today ? "Choose today or a future ship date."
     : study && time && !machine ? "Check the machine time, hourly rate and other fixed costs."
     : (study || budget) && extra && (!/^\d+(\.\d{1,2})?$/.test(extra) || !Number.isFinite(Number(extra))) ? "Enter other costs in dollars and cents."
@@ -239,7 +245,8 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
     try {
       if (original && study) await checkCorrection(tenant, original, study);
       const sample = { ...payload, id: `QT-${String(Date.now()).slice(-6)}`, status:"draft", offer_key:live ? undefined : newSampleKey(),
-        payment_terms_days:customer.payment_terms_days ?? 30, offer_buyer:customer.name };
+        payment_terms_days:customer.payment_terms_days ?? 30, offer_buyer:customer.name,
+        offer_seller: needsSellerName ? sellerName.trim() : undefined };
       const key = ["sales-quotes", tenant, company];
       const revision = reply && !live ? sampleRevision(queryClient.getQueryData<{quotes:Record<string,unknown>[]}>(key)?.quotes ?? [], reply, sample) : undefined;
       const saved = live ? reply ? await bomcadApi.reviseQuote(tenant, reply.quote.id, {
@@ -303,6 +310,13 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
       </div>
     </div>
   );
+  const shipDateField = <label className="sq-field">Requested ship date
+    <input type="date" className="input" value={shipDate} min={today} onChange={(e) => setShipDate(e.target.value)}/>
+  </label>;
+  const quoteNumber = live && !reply && <label className="sq-field">Quote number
+    <input className="input" value={reference} placeholder="Automatic" onChange={(e) => setReference(e.target.value)} />
+  </label>;
+  const CostSummary = serviceEstimate ? "details" : "div";
   return (
     <>
     {newItemFor !== null && <NewQuoteItem live={live} tenant={tenant} company={company}
@@ -331,7 +345,10 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
         {isInquiry && <details className="sq-inquiry" open={!entries.some((l) => l.part)}>
           <summary>Customer message · private</summary><p>{paste}</p>
         </details>}
-        <div className="sq-account sq-dates">
+        {needsSellerName && <label className="sq-field">Your business name
+          <input className="input" value={sellerName} autoComplete="organization" required onChange={(e) => setSellerName(e.target.value)} />
+        </label>}
+        <div className={serviceEstimate ? "sq-account" : "sq-account sq-dates"}>
           <div className="sq-field">
             <div className="sq-line-heading" style={{ margin: 0 }}>
               <label htmlFor="std-quote-customer">Customer</label>
@@ -345,15 +362,13 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
           <label className="sq-field">Valid until
             <input className="input" type="date" value={validUntil} min={today} required onChange={(e) => setValidUntil(e.target.value)} />
           </label>
-          <label className="sq-field">Requested ship date
-            <input type="date" className="input" value={shipDate} min={today} onChange={(e) => setShipDate(e.target.value)}/>
-          </label>
+          {!serviceEstimate && shipDateField}
         </div>
         <div className="sq-account">
-          <label className="sq-field">Subject
+          <label className="sq-field">{serviceEstimate ? "Job" : "Subject"}
             <input className="input" value={title} placeholder={entries[0].description || "Project or customer reference"} onChange={(e) => setTitle(e.target.value)} />
           </label>
-          {live && !reply && <label className="sq-field">Quote number<input className="input" value={reference} placeholder="Automatic" onChange={(e) => setReference(e.target.value)} /></label>}
+          {!serviceEstimate && quoteNumber}
         </div>
         {study && <div className="sq-change">
           <div><strong>{study.partId} · Rev {study.fromRevision} → {study.toRevision}</strong>
@@ -380,21 +395,33 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
           </label>
         )}
         <div className="sq-line-heading">
-          <h2>Items</h2>
-          {live && entries.length === 1 && !entries[0].part && !entries[0].description && !customerId && !title && !notes && (
+          <h2>{serviceEstimate ? "Work and materials" : "Items"}</h2>
+          {!serviceEstimate && live && entries.length === 1 && !entries[0].part && !entries[0].description && !customerId && !title && !notes && (
             <button type="button" className="btn-link" onClick={onConfigure}>Configure a product <ArrowRight size={13}/></button>
           )}
         </div>
         {entries.map((entry, i) => {
           const { item, suggested, chosen, total, valid, lookup } = priced[i];
           const fromDrawing = item?.cad_file || item?.cad_part_id;
-          return <div className="sq-line" role="group" aria-label={`Line ${i + 1}`} key={i}>
-            <label className="sq-field sq-product">Item
-              <select className="input" data-testid={`quote-item-${i}`} disabled={!!revision && i === 0} value={entry.part} onChange={(e) => update(i, { ...makeEntry(items.find((it) => it.id === e.target.value), entry.quantity), cost: undefined, previousLine: undefined, recorded: undefined })}>
-                <option value="">Custom description</option>
-                {items.map((it) => <option key={it.id} value={it.id}>{it.sku || it.id} · {it.name}</option>)}
-              </select>
+          const description = <input aria-label={`Description ${i + 1}`} placeholder="Description shown on the quote" className="input sq-description" value={entry.description}
+            onChange={(e) => update(i, { description: e.target.value })} />;
+          const catalog = <label className="sq-field sq-product">Item
+            <select className="input" data-testid={`quote-item-${i}`} disabled={!!revision && i === 0} value={entry.part} onChange={(e) => update(i, { ...makeEntry(items.find((it) => it.id === e.target.value), entry.quantity), cost: undefined, previousLine: undefined, recorded: undefined })}>
+              <option value="">Custom description</option>
+              {items.map((it) => <option key={it.id} value={it.id}>{it.sku || it.id} · {it.name}</option>)}
+            </select>
+          </label>;
+          const costFields = !item && <>
+            <label className="sq-cost">
+              <LockKeyhole size={12} /> Cost per {entry.unit}
+              <input className="input" inputMode="decimal" placeholder="Unknown" value={entry.cost ?? ""}
+                aria-label={`Private cost per ${entry.unit} for line ${i + 1}`} aria-invalid={priced[i].invalidCost}
+                onChange={e => update(i, {cost: e.target.value})} />
             </label>
+            {(!live || canAddItems) && <button type="button" className="btn-link" onClick={() => setNewItemFor(i)}>+ New catalog item</button>}
+          </>;
+          return <div className={serviceEstimate ? "sq-line sq-service-line" : "sq-line"} role="group" aria-label={`Line ${i + 1}`} key={i}>
+            {serviceEstimate ? <label className="sq-field sq-description">Description{description}</label> : catalog}
             <label className="sq-field">Qty · {normalizeOrderUnit(entry.unit)}
               <input className="input" inputMode="decimal" readOnly={!!draft && i === 0} value={entry.quantity} onChange={(e) => update(i, { quantity: e.target.value })} data-testid={`quote-qty-${i}`}/>
             </label>
@@ -405,8 +432,7 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
             <div className="sq-field sq-money">Amount<strong>{valid ? formatMoney(total) : "—"}</strong></div>
             <button type="button" className="btn sq-remove" disabled={entries.length < 2 || (!!revision && i === 0)} aria-label={`Remove line ${i + 1}`}
               onClick={() => setEntries(entries.filter((_, j) => i !== j))}><Trash2 size={14} /></button>
-            <input aria-label={`Description ${i + 1}`} placeholder="Description shown on the quote" className="input sq-description" value={entry.description}
-              onChange={(e) => update(i, { description: e.target.value })} />
+            {!serviceEstimate && description}
             {repeat && <PriceComparison tracked={!nonStock(item?.kind)} order={repeat} entries={entries} entry={entry}
               current={lookup.isFetching ? NaN : priced[i].unit}
               unitCost={lookup.isFetching ? NaN : i === 0 && study ? (study.materialCost ?? NaN) / study.quantity : priced[i].currentCost}
@@ -418,14 +444,12 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
                 onChange={e => update(i, {unit: e.target.value})}>
                 {VALID_UNITS.map(unit => <option key={unit}>{unit}</option>)}
               </select></label>
-              <label className="sq-cost">
-                <LockKeyhole size={12} /> Cost per {entry.unit}
-                <input className="input" inputMode="decimal" placeholder="Unknown" value={entry.cost ?? ""}
-                  aria-label={`Private cost per ${entry.unit} for line ${i + 1}`} aria-invalid={priced[i].invalidCost}
-                  onChange={e => update(i, {cost: e.target.value})} />
-              </label>
-              {(!live || canAddItems) && <button type="button" className="btn-link" onClick={() => setNewItemFor(i)}>+ New catalog item</button>}
+              {!serviceEstimate && costFields}
             </div>}
+            {serviceEstimate && <details className="sq-inquiry sq-line-options" open={!!item || priced[i].invalidCost}>
+              <summary>Catalog and unit cost</summary>
+              <div className="sq-section">{catalog}{costFields}</div>
+            </details>}
             {item && (!revision || i > 0) && <div className="sq-source">
               {lookup.isError ? <span>Price check unavailable. Confirm the price or <button type="button" className="btn-link" onClick={() => void lookup.refetch()}>try again</button>.</span>
                 : entry.price !== null && suggested && Number(entry.price) !== Number(suggested) ? <button type="button" className="btn-link" onClick={() => update(i, { price: null })}>Use {formatMoney(suggested)} per unit</button>
@@ -434,19 +458,23 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
             </div>}
           </div>;
         })}
-        <div><button type="button" className="btn" onClick={() => setEntries([...entries, makeEntry()])}><Plus size={14} /> Add item</button></div>
+        <div><button type="button" className="btn" onClick={() => setEntries([...entries, makeEntry()])}><Plus size={14} /> {serviceEstimate ? "Add a line" : "Add item"}</button></div>
         </>}
         <label className="sq-field">Notes for the customer
           <textarea className="input" value={notes} placeholder="Terms, scope or delivery conditions" rows={3} onChange={(e) => setNotes(e.target.value)} />
         </label>
+        {serviceEstimate && <details className="sq-inquiry sq-line-options">
+          <summary>Estimate options</summary>
+          <div className="sq-account">{shipDateField}{quoteNumber}</div>
+        </details>}
       </fieldset>
       <aside className="sq-summary">
         <h2>{customer?.name || "Quote total"}</h2>
         {offer ? <OfferCosts offer={offer} extra={fixed} setExtra={setFixed} time={time} onTime={setTime}/> : <>
         <strong className="sq-total">{complete ? formatMoney(subtotal) : "—"}</strong>
         <small>{entries.length} {entries.length === 1 ? "item" : "items"} · before tax</small>
-        <div className="sq-margin">
-          <h3><LockKeyhole size={13} /> Internal estimate</h3>
+        <CostSummary className="sq-margin">
+          {serviceEstimate ? <summary>Costs and margin</summary> : <h3><LockKeyhole size={13} /> Internal estimate</h3>}
           {(study || budget) && <>
             {study && <dl><dt>Materials · Rev {study.toRevision}</dt><dd>{study.materialCost !== null ? formatMoney(study.materialCost) : "Unknown"}</dd></dl>}
             {study && <MachiningFields time={time} onTime={setTime} fixed={fixed} quantity={study.quantity}/>}
@@ -477,11 +505,11 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
             }}/>}
           {priceApproval && <p className="sq-warning">Check pricing approval before offering these terms.</p>}
           {entries.some((e) => !e.part && e.description) && <small>Custom lines need a catalog item to fulfill an order.</small>}
-        </div>
+        </CostSummary>
         </>}
         {error && <p role="alert">{error}</p>}
         <button type="submit" className="btn btn-primary" data-testid="save-standard-quote-btn" disabled={saving || !!issue}>
-          {saving ? "Saving…" : reply ? "Save revised draft" : original ? "Save corrected draft" : live ? "Save and review" : "Review sample quote"} <ArrowRight size={14}/>
+          {saving ? "Saving…" : reply ? "Save revised draft" : original ? "Save corrected draft" : live ? "Save and review" : serviceEstimate ? "Review estimate" : "Review sample quote"} <ArrowRight size={14}/>
         </button>
         {issue && <small className="sq-issue">{issue}</small>}
         <button type="button" className="btn-link" disabled={saving} onClick={onCancel}>Cancel</button>

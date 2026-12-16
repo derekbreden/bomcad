@@ -79,6 +79,8 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
   const [preview, setPreview] = useState(false);
   const stage = quoteStage(quote);
   const estimate = quote.source === "books_estimate";
+  const browserEstimate = !live && !!quote.seller;
+  const customerEstimate = estimate || browserEstimate;
   const active = live && !estimate;
   const shareable = !correction && portable(quote) && (stage === "draft" || stage === "sent");
   const address = (recipient ?? email).trim();
@@ -120,6 +122,10 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
   };
   const label = stage === "sent" ? "Awaiting reply" : salesQuoteLabel(quote);
   const steps = ["draft", "sent", "accepted", "converted"];
+  const printHtml = !live && saved && "html" in saved ? saved.html : undefined;
+  const printCopy = printHtml && <button type="button" className={browserEstimate ? "btn btn-primary" : "btn"} onClick={() => {
+    setError(printDocument(printHtml) ? "" : "Download the printable file to save a copy.");
+  }}><Printer size={14}/> Print or save PDF</button>;
   return (
     <div className="sq-review" data-testid={`quote-review-${quote.id}`}>
       <section className="sq-review-main">
@@ -152,7 +158,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
         ) : (
           <div className="sq-paper">
             <div className="sq-document-id">
-              <strong>{seller}</strong><span>{estimate ? "Estimate" : "Quote"} {quote.id}</span>
+              <strong>{seller}</strong><span>{customerEstimate ? "Estimate" : "Quote"} {quote.id}</span>
             </div>
             <div className="sq-address">
               <div><small>Prepared for</small><h2>{quote.customerName}</h2></div>
@@ -180,14 +186,14 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
         )}
       </section>
       <aside className="sq-summary">
-        {!estimate && steps.includes(stage) && (
+        {!customerEstimate && steps.includes(stage) && (
           <ol className="sq-steps">
             {["Draft", "Sent", "Accepted", "Order"].map((step, index) => (
               <li key={step} className={index <= steps.indexOf(stage) ? "reached" : ""} aria-current={index === steps.indexOf(stage) ? "step" : undefined}>{step}</li>
             ))}
           </ol>
         )}
-        <h2>{correction ? "Original offer" : estimate ? "Customer estimate"
+        <h2>{correction ? "Original offer" : customerEstimate ? "Customer estimate"
           : stage === "draft" ? "Share with customer" : stage === "sent" ? "Customer reply"
             : stage === "accepted" ? study && !approved ? "Awaiting engineering" : "Ready for an order" : stage === "converted" ? "Order created" : label}</h2>
         {portable(quote) && (stage === "accepted" || stage === "converted") && (!quote.qtyOptions.length || accepted) &&
@@ -197,16 +203,17 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
           }}><Download size={14}/> Download confirmation</button>}
         {quote.buyerNote && <p className="buyer-note"><span>Accepted by</span>{quote.buyerNote}{quote.customerPo && " · PO " + quote.customerPo}</p>}
         {quote.customerRequest && <p className="buyer-note"><span>Buyer’s request · private</span>{quote.customerRequest}</p>}
-        {shareable && stage === "sent" && onReply && !confirm && <ImportReply quoteId={quote.id} onOpen={onReply}/>}
+        {!browserEstimate && shareable && stage === "sent" && onReply && !confirm && <ImportReply quoteId={quote.id} onOpen={onReply}/>}
         {active && !correction && stage === "draft" && !confirm && <label className="sq-field">Email address
           <input className="input" type="email" value={recipient ?? email} placeholder="Optional" onChange={(e) => { setRecipient(e.target.value); setChannel("Email"); }}/>
         </label>}
+        {browserEstimate && printCopy}
         {doc.isError ? <p role="alert">Couldn’t load the document. <button className="btn-link" onClick={() => void doc.refetch()}>Try again</button></p>
-          : <button type="button" className={stage === "draft" ? "btn btn-primary" : "btn"} disabled={!saved}
+          : <button type="button" className={stage === "draft" && !browserEstimate ? "btn btn-primary" : "btn"} disabled={!saved}
               onClick={() => { if (saved) triggerBlobDownload(saved.blob, saved.filename); }}>
-            <Download size={14} />{!saved ? "Preparing document…" : live ? "Download PDF" : "Download printable quote"}
+            <Download size={14} />{!saved ? "Preparing document…" : live ? "Download PDF" : browserEstimate ? "Download printable HTML" : "Download printable quote"}
           </button>}
-        {shareable && !confirm && <BuyerCopy quote={quote} seller={seller} sample={!live} onMessage={() => setChannel("Message")}
+        {!browserEstimate && shareable && !confirm && <BuyerCopy quote={quote} seller={seller} sample={!live} onMessage={() => setChannel("Message")}
           onReply={onReply && (content => onReply({content, quoteId:quote.id}))}/>}
         {active && !correction && stage === "draft" && !confirm && (
           <>
@@ -215,14 +222,13 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
             <small role="status">{notice || (shareable ? "Includes the PDF and buyer copy. You send it from your mail app." : "Open the draft in your mail app to send it.")}</small>
           </>
         )}
-        {!live && saved && "html" in saved && <>
-          <button type="button" className="btn" onClick={() => {
-            setError(printDocument(saved.html) ? "" : "Download the printable quote to save a copy.");
-          }}><Printer size={14}/> Print or save PDF</button>
-          <small>{shareable && stage === "draft" ? "Mark the sample sent to try both sides of the reply." : "This quote stays in the sample."}</small>
+        {printHtml && <>
+          {!browserEstimate && printCopy}
+          <small>{browserEstimate ? "Keep a copy before closing the browser. The draft is temporary."
+            : shareable && stage === "draft" ? "Mark the sample sent to try both sides of the reply." : "This quote stays in the sample."}</small>
         </>}
         {error && <p role="alert">{error}</p>}
-        {!estimate && !correction && canWrite && (stage === "draft" || stage === "sent") && (
+        {!customerEstimate && !correction && canWrite && (stage === "draft" || stage === "sent") && (
           <div className="sq-record-action">
             {confirm ? (
               <>

@@ -71,8 +71,13 @@ it("creates a local unsent MIME message with the saved document and keeps the pr
   const doc = await contents(sampleQuoteDocument({ ...quote, notes: "<script>open()</script>" }, "Seller").blob);
   expect(doc).toContain("Northstar");
   expect(doc).toContain("$590.00");
+  expect(doc).toContain("Sample quote Q1");
   expect(doc).toContain("&lt;script&gt;");
   expect(doc).not.toContain("<script>");
+  const estimate = await contents(sampleQuoteDocument({ ...quote, seller: "Red Canoe Electrical" }, "Red Canoe Electrical").blob);
+  expect(estimate).toContain("Red Canoe Electrical");
+  expect(estimate).toContain("Estimate Q1");
+  expect(estimate).not.toContain("Sample quote");
 });
 
 it("shows the buyer the revision and requested date while keeping costs and engineering evidence internal", async () => {
@@ -130,7 +135,7 @@ it("keeps an estimate request before pricing and reopens it with its private not
   expect(screen.getByLabelText("Private notes")).toHaveValue("Measure the panel run first");
   fireEvent.click(screen.getByRole("button", {name: "Cancel"}));
   fireEvent.click(screen.getByRole("button", {name: "Start quote"}));
-  expect(screen.getByLabelText("Subject")).toHaveValue("Garage workshop");
+  expect(screen.getByLabelText("Job")).toHaveValue("Garage workshop");
   expect(screen.getByLabelText("Notes for the customer")).toHaveValue("");
   expect(screen.getByTestId("quote-price-0")).toHaveValue("");
   expect(screen.getByTestId("save-standard-quote-btn")).toBeDisabled();

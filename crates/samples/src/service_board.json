@@ -18,6 +18,14 @@
     "contact": "June Kim",
     "reply": "I unlocked the side gate. The crew can come back now."
   },
+  "estimate": {
+    "id": "QT-101",
+    "title": "Replace the exterior garage outlet",
+    "lines": [
+      { "line_no": 10, "description": "Labor to replace the outlet and test the circuit", "qty": "2", "unit": "hr", "unit_price": "90.00" },
+      { "line_no": 20, "description": "Weather-resistant outlet and cover", "qty": "1", "unit": "ea", "unit_price": "35.00" }
+    ]
+  },
   "issues": [
     { "title": "Check sprinkler heads near the walk", "description": "Mark the two low heads before the mower comes through.", "status": "in_progress" },
     { "title": "Confirm parking at Oakridge", "description": "The crew can use the loading bay until noon.", "status": "resolved" }

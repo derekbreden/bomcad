@@ -153,6 +153,10 @@
 .sq-line .sq-money strong { line-height: 36px; color: var(--ink-primary); font-size: 13px; }
 .sq-line .sq-remove { padding: 0; width: 30px; height: 36px; border-color: transparent; box-shadow: none; }
 .sq-line .sq-description { grid-column: 1 / -1; }
+.sq-service-line { grid-template-columns: minmax(0, .75fr) minmax(0, 1fr) minmax(0, 1fr) 30px; }
+.sq-line-options { grid-column: 1 / -1; }
+.sq-line-options[open] > summary, .sq-margin[open] > summary { margin-bottom: 12px; }
+.sq-margin > summary { cursor: pointer; font-size: 13px; font-weight: 550; }
 .sq-source { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 4px 16px; }
 .sq-unlisted, .sq-cost { align-items: center; }
 .sq-unlisted { row-gap: 10px; }

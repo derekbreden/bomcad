@@ -378,13 +378,13 @@ WORKFLOWS = {
         ),
     ),
     "quoting-software": Workflow(
-        "sales", "Quotes and estimates for Mac and Windows", "Write and track your estimates",
-        "Add up labor and materials and print a customer copy. Save the request before you know the price and find it again by customer.",
-        "make create estimate tracker electrician contractor quote sales proposal price list volume discount quantity break spreadsheet inquiry manufacturing CPQ configure pricing",
+        "sales", "Free printable electrical estimate template", "Write and track your estimates",
+        "Fill in your job and price labor, cable or outlets. Print or save a customer copy without signing up. See a finished estimate for a garage outlet.",
+        "electrical electrician contractor printable estimate template quote labor materials price request follow up",
         (
+            ("service-quote", "Price the job and print a copy", "Fill in an estimate with separate lines for labor and materials. On the customer copy, choose Print or save PDF."),
             ("estimate-request", "Write down the request", "Open Willow Court’s request to replace two sprinkler heads. To try one of your own, choose Save a request. Add the date you promised if you gave the customer one."),
             ("estimate-requests", "Pick it up when you’re ready to price", "Find it under Estimates to price. Start quote carries the customer and job into a draft. Add the price there and review the copy the customer will see."),
-            ("service-quote", "Price the job", "Choose Blank quote when you already have the numbers. Add labor and materials on separate lines. Review the total before you print the customer’s copy."),
         ),
         start="service-estimates",
     ),

@@ -209,3 +209,21 @@ completed priced visit with the PDF. The unpriced visit used a different situati
 **The next distinction.** Saved estimates answers “Where is Morgan’s job?” in one place.
 The named file lets Ray take the editable job with him. A return visit on a phone or from
 another computer can show whether that difference is worth both copies.
+
+### One printable price for a garage workshop
+
+Ray was copying a price from his van slips into a text. Bomcad was absent when he searched
+for a free printable electrician's estimate. The reader with the captured results picked
+a free PDF that mentioned cable, outlets and labor. In a replay with a finished-estimate
+offer inserted, a fresh reader made the same choice.
+
+At the same position, a result promising a form he could fill in and print earned Ray's
+click. He entered parts and labor, saw $505, and left when the customer copy carried the
+sample company's name. A fresh reader using the same starting situation filled in a business
+name and saw it on his own $505 estimate. The isolated reader could see the estimate but
+could not reopen its downloaded file or see the system print dialog.
+
+A separate scripted browser check read the document passed to Print and reopened the HTML
+download. The [printed customer copy](evidence/estimates/printed-garage-estimate.png) shows
+the entered business and customer, labor, materials and a $226 total from that check. Organic
+discovery and unaided take-away of the file remain open.

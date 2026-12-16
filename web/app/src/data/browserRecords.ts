@@ -32,8 +32,15 @@ export function loadBrowserRecords(client: QueryClient) {
     supply(["ops-multi-plant-stock", slug, code], records.stock);
   }
 
-  for (const { slug, code } of [sampleCompanies.smb_general, sampleCompanies.hardware_d2c, sampleCompanies.local_service]) {
-    supply(["sales-quotes", slug, code], {quotes: []});
+  const localService = sampleCompanies.local_service;
+  const serviceCustomer = { id: "CUST-101", name: service.visit.customer, payment_terms_days: 15 };
+  const quoteDate = todayIsoDate();
+  const serviceEstimate = {
+    ...service.estimate, company: localService.code, customer_id: serviceCustomer.id,
+    status: "draft", quote_date: quoteDate, valid_until: dayAfter(quoteDate, 30),
+  };
+  for (const { slug, code } of [sampleCompanies.smb_general, sampleCompanies.hardware_d2c, localService]) {
+    supply(["sales-quotes", slug, code], {quotes: slug === localService.slug ? [serviceEstimate] : []});
     client.setQueryDefaults(["sales-sample-stock", slug], { gcTime: Infinity });
     client.setQueryData(["sales-sample-stock", slug], {});
     supply(["master-sales-orders", slug], {items: []});
@@ -42,13 +49,12 @@ export function loadBrowserRecords(client: QueryClient) {
     });
     client.setQueryDefaults(["sales-order-diagnostics", slug], { gcTime: Infinity });
   }
-  const serviceCustomer = { id: "CUST-101", name: service.visit.customer, payment_terms_days: 15 };
-  supply(["master-customers-cpq", sampleCompanies.local_service.slug], { items: [
+  supply(["master-customers-cpq", localService.slug], { items: [
     { id: serviceCustomer.id, version: 1, data: serviceCustomer },
   ] });
-  supply(estimateRequestsKey(sampleCompanies.local_service.slug, sampleCompanies.local_service.code), [{
+  supply(estimateRequestsKey(localService.slug, localService.code), [{
     id: "ACT-00001", kind: estimateRequestKind, customer_id: serviceCustomer.id, customer_name: serviceCustomer.name,
-    subject: "Replace two sprinkler heads", follow_up_due_date: dayAfter(todayIsoDate(), 2),
+    subject: "Replace two sprinkler heads", follow_up_due_date: dayAfter(quoteDate, 2),
     summary: "Measure the spray radius along the walk before ordering the heads.",
   }]);
   const { slug, code } = sampleCompanies.smb_general;

@@ -8,6 +8,11 @@ from pathlib import Path
 from workflows import STARTS, STUDIOS, WORKFLOWS, company, invitation, trial
 
 
+SERVICE_ESTIMATE = json.loads(
+    (Path(__file__).resolve().parents[1] / "crates/samples/src/service_board.json").read_text()
+)["estimate"]["id"]
+
+
 def icon(key, prefix=""):
     return f'<svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="{prefix}brand/studios.svg#{key}"/></svg>'
 
@@ -156,16 +161,18 @@ def try_it(key, *, bracket=False):
     action = STARTS[key]["action"]
     button = f'<a class="button" href="{link}">{escape(action)} <span aria-hidden="true">→</span></a>'
     if key in ("billing", "service-estimates"):
-        return f'''<div class="actions record-options">
-          <div>
-            <a class="button" href="../{invitation(key)}#get">Download free</a>
-            <p class="free">No account needed.</p>
-          </div>
-          <div>
-            <a class="button quiet" href="{link}">Try a sample</a>
-            <p class="free">Temporary records in your browser.</p>
-          </div>
-        </div>'''
+        download = (f"../{invitation(key)}#get", "Download free", "No account needed.")
+        example = ""
+        if key == "service-estimates":
+            example = f'<a class="text-link" href="{link}/{SERVICE_ESTIMATE}">See a finished estimate <span aria-hidden="true">→</span></a>'
+            paths = [(link + "?tab=new", "Fill in an estimate", "Print a copy. Drafts are temporary in the browser."), download]
+        else:
+            paths = [download, (link, "Try a sample", "Temporary records in your browser.")]
+        options = "".join(f'''<div>
+            <a class="button{'' if index == 0 else ' quiet'}" href="{url}">{label}</a>
+            <p class="free">{note}</p>
+          </div>''' for index, (url, label, note) in enumerate(paths))
+        return f'{example}<div class="actions record-options">{options}</div>'
     if key == "plate":
         return f'''<div class="actions">{button}
           <a class="text-link" href="../mounting-plate/Motor-mount-A.dxf" download>Profile A (.dxf)</a>
