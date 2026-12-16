@@ -1,5 +1,6 @@
 import { inBrowserSample } from "../../lib/browserSample";
 import { sampleWork, useJobs } from "../issues/work";
+import { ApplyCredit, creditAccounts } from "./components/ApplyCredit";
 import { RecordPaymentModal } from "./components/RecordPaymentModal";
 import { ServiceBilling } from "./components/ServiceBilling";
 import { ServiceFieldVisits } from "./components/ServiceFieldVisits";
@@ -340,6 +341,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
   const [depositDrawerOpen, setDepositDrawerOpen] = useState(false);
   const [creditDrawerOpen, setCreditDrawerOpen] = useState(false);
   const [paymentInvoice, setPaymentInvoice] = useState<InvoiceModalInvoiceSummary | null>(null);
+  const [useCreditFor, setUseCreditFor] = useState<string>();
   const [creditInvoice, setCreditInvoice] = useState<InvoiceModalInvoiceSummary | null>(null);
 
   const invoicesQuery = useQuery({
@@ -459,6 +461,10 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     return inBrowserSample || liveAuthenticated ? [] : previewInvoices;
   }, [invoicesQuery.data, liveAuthenticated, previewInvoices]);
 
+  const accounts = useMemo(() => creditAccounts(canIssueCreditNote && liveAuthenticated ? invoices : []),
+    [canIssueCreditNote, liveAuthenticated, invoices]);
+  const source = useCreditFor ? invoices.find(i => i.id === useCreditFor) : undefined;
+  const account = source && accounts.get(source.id);
   const selectInvoice = useCallback((inv: RichInvoiceRow) => {
     setSelectedId(inv.id);
     if (sampleWork) {
@@ -779,6 +785,9 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
               else setDraftVisitId(inv.id);
             }}>{openForPayment ? "Record payment" : "View invoice"}</button>
           );
+          const useCredit = accounts.has(inv.id)
+            ? { label: "Use credit", onClick: () => setUseCreditFor(inv.id) }
+            : undefined;
           if (openForPayment) {
             return (
               <RowActionMenu
@@ -791,6 +800,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                     : undefined,
                   onClick: openPaymentAction,
                 }}
+                secondary={useCredit}
                 overflow={[
                   {
                     label: "Download Invoice PDF",
@@ -814,6 +824,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                 label: "PDF",
                 onClick: () => void handleDownloadInvoicePdf(inv),
               }}
+              secondary={useCredit}
               overflow={
                 inv.status === "Paid"
                   ? [
@@ -830,7 +841,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         },
       },
     ],
-    [activeTenant, isLiveServerConnected, isAgFarm, canPostCashReceipt, canIssueCreditNote, asOf],
+    [activeTenant, isLiveServerConnected, isAgFarm, canPostCashReceipt, canIssueCreditNote, asOf, accounts],
   );
 
   return (
@@ -1069,10 +1080,18 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         onClose={() => setCreateEstimateOpen(false)}
       />
 
+      {source && account && <ApplyCredit account={account} source={source} currency={resolvedCompanyMeta.currency}
+        onPosted={(date, id) => { includePosting(date); setPostedInvoiceId(id); }}
+        onClose={() => setUseCreditFor(undefined)} />}
+
       <RecordPaymentModal
         open={canPostCashReceipt && Boolean(paymentInvoice)}
         onClose={() => setPaymentInvoice(null)}
         invoice={paymentInvoice}
+        useCredit={paymentInvoice && accounts.has(paymentInvoice.id) ? () => {
+          setUseCreditFor(paymentInvoice.id);
+          setPaymentInvoice(null);
+        } : undefined}
         onPosted={includePosting}
         onPaidPreview={(invId, paidAmount) =>
           setPreviewInvoices((prev) =>

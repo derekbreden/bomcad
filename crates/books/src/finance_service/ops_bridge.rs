@@ -77,7 +77,7 @@ pub fn execute_books_op(
         Some(&[Permission::ClosePeriod])
     } else if matches!(
         op_trimmed,
-        "books.invoices.credit" | "books.invoice.credit"
+        "books.invoices.credit" | "books.invoice.credit" | "books.invoices.apply_credit"
     ) {
         Some(&[
             Permission::PostJournal,

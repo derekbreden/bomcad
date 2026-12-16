@@ -3291,6 +3291,7 @@ pub fn record_customer_payment(
 }
 
 mod credits;
+pub(crate) use credits::apply_customer_credit;
 pub use credits::{record_customer_credit, record_customer_credit_v3};
 
 /// Dedicated `$0.00` warranty RMA exchange entry point (`books.rma.warranty_exchange`).

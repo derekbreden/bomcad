@@ -13,6 +13,7 @@ export interface RecordPaymentModalProps {
   onClose: () => void;
   invoice: InvoiceModalInvoiceSummary | null;
   onPosted: (date: string) => void;
+  useCredit?: () => void;
   onPaidPreview?: (invoiceId: string, paidAmount: number) => void;
 }
 
@@ -20,6 +21,7 @@ export function RecordPaymentModal({
   open,
   onClose,
   invoice,
+  useCredit,
   onPaidPreview,
   onPosted,
 }: RecordPaymentModalProps) {
@@ -191,6 +193,9 @@ export function RecordPaymentModal({
     >
       {invoice && (
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          {useCredit && <button type="button" className="btn-link" onClick={useCredit} disabled={submitting}>
+            Use {invoice.customer}’s available credit
+          </button>}
           <form
             id="record-payment-form"
             onSubmit={(e) => void handleRecordPayment(e)}

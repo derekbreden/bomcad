@@ -85,12 +85,12 @@ test("a gift return restores stock at cost and a credited visit shows no payment
     await expect(drawer.locator("#cm-amt")).toHaveValue("85.00");
     await expect(drawer.getByLabel("Return an item to inventory")).not.toBeChecked();
     await drawer.locator("#cm-amt").fill("86");
-    await expect(drawer.getByRole("button", { name: "Apply credit" })).toBeDisabled();
+    await expect(drawer.getByRole("button", { name: "Issue and apply credit" })).toBeDisabled();
     await expect(drawer).toContainText("exceeds the invoice balance");
     await drawer.locator("#cm-amt").fill("85");
     await drawer.locator("#cm-id").fill("CM-38");
     await drawer.locator("#cm-desc").fill("Duplicate charge for fitting");
-    await drawer.getByRole("button", { name: "Apply credit" }).click();
+    await drawer.getByRole("button", { name: "Issue and apply credit" }).click();
     await expect(invoice).toContainText("Credited");
     await expect(invoice.getByRole("button", { name: "Pay", exact: true })).toHaveCount(0);
     await expect(inspector).toContainText("Applied to INV-38");
@@ -106,6 +106,74 @@ test("a gift return restores stock at cost and a credited visit shows no payment
       page.waitForEvent("download"), invoice.getByRole("button", { name: "PDF" }).click(),
     ]);
     await billPdf.saveAs(info.outputPath("credited.pdf"));
+    await auditor.assertClean(page);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("use a gift credit once, hand over the remainder and keep the invoice out of cash receipts", async ({ page }, info) => {
+  const server = await startLiveBomcadServer();
+  try {
+    const auditor = attachLiveAuditor(page);
+    const today = todayIsoDate();
+    await server.createTenant({ slug: "willow", legal_name: "Willow Spoke Bikes", business_profile: "smb_general", company_code: "US01" });
+    const post = (op: string, body: Record<string, unknown>) => server.apiFetch("/tenants/willow/books/op/books.invoices." + op, {
+      method: "POST", body: { date: today, customer_name: "Nell West", confirmed: true, ...body },
+    });
+    await post("credit", { customer_id: "NELL", credit_id: "CM-747", amount: "24.00", description: "Unopened rear light" });
+    for (const [id, customer] of [["INV-215", "NELL"], ["INV-216", "WEST"]]) {
+      await post("create", { invoice_id: id, customer_id: customer,
+        lines: [{ description: "New tube", quantity: "1", unit_price: "10.00", is_service: true }] });
+    }
+    await server.authenticatePage(page, "#willow/books/money-in");
+    const memo = page.getByRole("row", { name: /CM-747/ });
+    const bill = page.getByRole("row", { name: /INV-215/ });
+    const use = { name: "Use credit" };
+    await expect(memo.getByRole("button", use)).toBeVisible();
+    await expect(page.getByRole("row", { name: /INV-216/ }).getByRole("button", use)).toHaveCount(0);
+    await bill.getByRole("button", { name: "Pay", exact: true }).click();
+    await page.getByRole("button", { name: "Use Nell West’s available credit" }).click();
+    const drawer = page.getByTestId("use-credit");
+    await expect(drawer.getByLabel("Credit memo")).toHaveValue("CM-747");
+    await drawer.getByRole("button", { name: "Cancel" }).click();
+    await bill.getByRole("button", use).click();
+    await expect(drawer.getByLabel("Credit to use")).toHaveValue("10.00");
+    await drawer.getByRole("button", { name: "Cancel" }).click();
+    await memo.getByRole("button", use).click();
+    await expect(drawer.getByLabel("Invoice")).toHaveValue("INV-215");
+    await drawer.getByLabel("Credit to use").fill("11");
+    await expect(drawer.getByRole("button", { name: "Apply credit" })).toBeDisabled();
+    await drawer.getByLabel("Credit to use").fill("4.15");
+    await expect(drawer).toContainText("$19.85");
+    await expect(drawer).toContainText("$5.85");
+    await drawer.getByLabel("Credit to use").fill("10");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(drawer).toContainText("$14.00");
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+    await page.screenshot({ path: info.outputPath("use-credit.png") });
+    const [apply] = await Promise.all([
+      page.waitForResponse(r => r.url().endsWith("books.invoices.apply_credit")),
+      drawer.getByRole("button", { name: "Apply $10.00" }).click(),
+    ]);
+    expect(apply.ok(), await apply.text()).toBeTruthy();
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const inspector = page.getByTestId("properties-inspector");
+    await expect(inspector).toContainText("Applied to INV-215");
+    await expect(inspector).toContainText(/Credit available\s*\$14\.00/);
+    await page.screenshot({ path: info.outputPath("remaining.png") });
+    const close = page.getByRole("button", { name: "Close Properties Inspector" });
+    await close.click();
+    await expect(bill).toContainText("Credited");
+    await expect(memo.getByRole("button", use)).toHaveCount(0);
+    const [slip] = await Promise.all([
+      page.waitForEvent("download"), memo.getByRole("button", { name: "PDF" }).click(),
+    ]);
+    await slip.saveAs(info.outputPath("remaining.pdf"));
+    await bill.getByText("Nell West").click();
+    await expect(inspector).toContainText("Credit memo CM-747");
+    await expect(inspector).toContainText(/Payments received\s*\$0\.00/);
+    await expect(inspector).toContainText(/Credits applied\s*\$10\.00/);
     await auditor.assertClean(page);
   } finally {
     await server.stop();

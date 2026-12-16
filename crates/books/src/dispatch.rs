@@ -284,6 +284,7 @@ pub fn dispatch_json_with_workspace(
         "books.invoices.create" => {
             post_ws::<CreateInvoiceV4Request, _>(ws, &params, create_customer_invoice_v4)
         }
+        "books.invoices.apply_credit" => post_ws(ws, &params, crate::builds_sales::apply_customer_credit),
         "books.invoices.credit" => {
             post_ws::<RecordCustomerCreditV3Request, _>(ws, &params, record_customer_credit_v3)
         }

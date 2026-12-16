@@ -1,3 +1,6 @@
+mod apply;
+pub(crate) use apply::apply_customer_credit;
+
 use super::*;
 use crate::accounts::{BooksAccount, account_input, prepare_account};
 use bomcad_erp_core::{Actor, EventId, InMemoryEventStore};
@@ -341,6 +344,27 @@ pub fn record_customer_credit_v3(
         serde_json::to_value(&record)?,
     )
     .with_occurred_at(date_to_utc(req.date));
+    let result = post_credit(ws, &staged, start, saved, new_account.as_ref());
+    match result {
+        Ok(_) => Ok(record.invoice),
+        Err(ErpError::ConcurrencyConflict { .. }) => {
+            prior_issue(ws, credit_id, &record.request_hash)?.ok_or_else(|| {
+                ErpError::Validation(
+                    "The invoice or stock changed. Review the return and try again.".into(),
+                )
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn post_credit(
+    ws: &BooksWorkspace,
+    staged: &InMemoryEventStore,
+    start: u64,
+    saved: EventEnvelope,
+    new_account: Option<&BooksAccount>,
+) -> ErpResult<()> {
     let mut batch = staged.query(&EventFilter {
         since_seq: Some(start),
         ..Default::default()
@@ -352,7 +376,7 @@ pub fn record_customer_credit_v3(
         if expected.contains_key(&key) {
             continue;
         }
-        let version = if key.0 == "books_invoice" {
+        let version = if event.event_type == "books.credit_recorded" {
             0
         } else {
             staged
@@ -371,25 +395,14 @@ pub fn record_customer_credit_v3(
         .into_iter()
         .map(|((k, id), v)| (k, id, v))
         .collect::<Vec<_>>();
-    let result = if let (Some(db), Some(account)) = (ws.tenant_db(), new_account.as_ref()) {
+    if let (Some(db), Some(account)) = (ws.tenant_db(), new_account) {
         db.with_writer_tx(|tx| {
-            let events = TenantDb::append_expected_in_tx(tx, &versions, &batch)?;
+            TenantDb::append_expected_in_tx(tx, &versions, &batch)?;
             MasterStore::upsert_account(tx, &account_input(ws, account))?;
-            Ok(events)
+            Ok(())
         })
     } else {
-        ws.store().append_expected_all(&versions, &batch)
-    };
-    match result {
-        Ok(_) => Ok(record.invoice),
-        Err(ErpError::ConcurrencyConflict { .. }) => {
-            prior_issue(ws, credit_id, &record.request_hash)?.ok_or_else(|| {
-                ErpError::Validation(
-                    "The invoice or stock changed. Review the return and try again.".into(),
-                )
-            })
-        }
-        Err(err) => Err(err),
+        ws.store().append_expected_all(&versions, &batch).map(|_| ())
     }
 }
 

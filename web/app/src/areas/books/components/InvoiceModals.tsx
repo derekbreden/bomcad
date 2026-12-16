@@ -1463,7 +1463,7 @@ function CreditForm({ defaultInvoice, onClose, onPosted }: CreditMemoRmaModalPro
     && (!applying || (target && remaining >= 0))
     && (!restock || (part.trim() && parseDecimal(qty) > 0 && !needShelf && (parseDecimal(unitCost) > 0 || (!unitCost && shipment))))
     && (!exchange || replacement.trim());
-  const button = exchange ? "Record exchange" : refund ? "Record refund" : applying ? "Apply credit" : "Issue credit";
+  const button = exchange ? "Record exchange" : refund ? "Record refund" : applying ? "Issue and apply credit" : "Issue credit";
   const useInvoice = (_id: string, summary?: InvoiceModalInvoiceSummary) => {
     setInvoice(summary);
     if (!summary) return;
@@ -1561,7 +1561,7 @@ function CreditForm({ defaultInvoice, onClose, onPosted }: CreditMemoRmaModalPro
           <select id="cm-action" className="select" value={action}
             onChange={e => setAction(e.target.value as CreditAction)}>
             <option value="account">Leave a credit on the customer’s account</option>
-            <option value="apply">Reduce an unpaid invoice</option>
+            <option value="apply">Issue a new credit against an invoice</option>
             <option value="checking">Record a refund from checking</option>
             <option value="processor">Record a refund through the payment processor</option>
             <option value="exchange">Exchange under warranty at no charge</option>
