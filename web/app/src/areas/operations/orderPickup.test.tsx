@@ -130,7 +130,7 @@ it.each([
     expect(within(drawer).queryByLabelText("Sales tax (%)")).toBeNull();
     expect(drawer).toHaveTextContent("Sales tax $0.00");
   }
-  enter("Payment received", "credit");
+  enter("Payment method", "credit");
   const credit = await screen.findByRole("button", { name: /Nell W.*CM-501/ });
   expect(drawer).not.toHaveTextContent("CM-502");
   fireEvent.click(credit);
@@ -206,7 +206,7 @@ it("recovers a lost confirmation with the same receipt after the order has shipp
     return undefined;
   });
   const drawer = await checkout();
-  enter("Payment received", "card");
+  enter("Payment method", "card");
   fireEvent.click(complete());
   await within(drawer).findByRole("button", { name: /Retry/ });
   cleanup();

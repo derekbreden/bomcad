@@ -5,6 +5,7 @@ import type { LedgerMovementsResponse, SalesOrderDiagnosticsResponse } from "../
 import type { BasketRequest, CounterItemLine, PickupRequest, Receipt, ReceiptLine, SaleRequest } from "../../types/counter";
 import { printLedgerTable } from "../books/components/booksExportUtils";
 import { basketTotals, cashChange, decimal, moneyString, returnAmounts } from "../books/receiptAmounts";
+import { countedUnit, receiptItems } from "../books/receiptItems";
 import { shipSampleOrder } from "./SampleShipment";
 import { recordSampleMovement, sampleIssue } from "./InventorySample";
 import { refreshSampleSupply } from "./SalesSampleOrders";
@@ -71,10 +72,6 @@ function checkDocument(tenant: string, company: string, id: string, date: string
   if (tenant !== shop.slug || company !== shop.code || !/^[a-zA-Z0-9-]{1,48}$/.test(id) || !validDate(date)) {
     throw new Error("Check the shop, document number and date.");
   }
-}
-
-function counted(unit: string) {
-  return ["ea", "pair", "set", "pack", "roll"].includes(unit.toLowerCase());
 }
 
 function stockLine(receipt: Receipt, index: number): CounterItemLine {
@@ -167,7 +164,7 @@ function completeSale(
       items.length !== lines.length || lines.some((line, i) => {
         const item = items[i];
         return item.partId !== line.part_id || !item.name.trim() || !line.storage_location ||
-          (counted(item.unit) && !Number.isInteger(Number(line.quantity))) || (line.serial_no && Number(line.quantity) !== 1);
+          (countedUnit(item.unit) && decimal(line.quantity, 0) === null) || (line.serial_no && Number(line.quantity) !== 1);
       })) throw new Error("Check the item, price and amount received.");
   const invoices = shopInvoices(client, tenant);
   const previous = invoices.find(row => row.invoice_id === receiptId);
@@ -236,7 +233,7 @@ export function returnToShop(client: QueryClient, tenant: string, request: ShopR
     throw new Error("Choose the returned item and where it goes.");
   }
   const item = stockLine(receipt, lineNo - 1);
-  if (part !== item.part_id || (counted(item.unit) && !Number.isInteger(Number(quantity))) ||
+  if (part !== item.part_id || (countedUnit(item.unit) && decimal(quantity, 0) === null) ||
       (item.serial_no && Number(quantity) !== 1)) {
     throw new Error("Check the item and quantity on this receipt.");
   }
@@ -290,8 +287,8 @@ export function printShopReceipt(receipt: Receipt, gift: boolean) {
   const money = (value: string) => formatMoney(value, sale.currency);
   const cash = sale.cash_tendered && cashChange(receipt.amount_paid, sale.cash_tendered, sale.currency);
   const credit = sale.credit;
-  const rows = receipt.lines.map((line, index) => gift ? [line.description, line.quantity] :
-    [line.description, line.quantity, money(line.unit_price), money(stockLine(receipt, index).subtotal)]);
+  const rows = receiptItems(sale, receipt.lines).map((item, index) => gift ? [item.label, item.quantityLabel] :
+    [item.label, item.quantityLabel, money(item.unit_price), money(stockLine(receipt, index).subtotal)]);
   return printLedgerTable({
     title: sampleCompanies.smb_general.name + (gift ? " · Gift receipt" : " · Paid receipt"),
     subtitle: [receipt.invoice_id, formatShortDate(receipt.date, true), "Sample"].join(" · "),

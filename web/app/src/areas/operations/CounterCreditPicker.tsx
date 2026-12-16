@@ -3,9 +3,10 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { inBrowserSample } from "../../lib/browserSample";
 import { shopInvoices } from "./sampleCounter";
 import { bomcadApi } from "../../api/client";
-import { currencyMinorUnits, formatMoney, formatShortDate } from "../../lib/format";
+import { currencyMinorUnits, formatMoney } from "../../lib/format";
 import type { CounterCredit } from "../../types/counter";
-import { creditAmounts, decimal, moneyString } from "../books/receiptAmounts";
+import { type creditAmounts, decimal, moneyString } from "../books/receiptAmounts";
+import { creditReference, receiptCreditRows } from "../books/storeCredit";
 
 interface Memo {
   invoice_id: string;
@@ -78,7 +79,7 @@ export function CounterCreditPicker({ currency, choices, changed, onChoose }: Pi
             onClick={() => onChoose(memo)}>
             <span>{memo.customer_name}</span>
             <strong className="money">{formatMoney(memo.available, currency)}</strong>
-            <span className="cell-muted">{memo.credit_id} · {formatShortDate(memo.date, true)} · {memo.customer_id}</span>
+            <span className="cell-muted">{creditReference(memo.credit_id, memo.date)}</span>
           </button>)}
         </div>
       ) : <div role="status">No available credit matches this name or number.</div>}
@@ -86,29 +87,32 @@ export function CounterCreditPicker({ currency, choices, changed, onChoose }: Pi
   </div>;
 }
 
-export function CounterCreditSummary({ credit, currency, onChange }: {
-  credit: CounterCredit | AvailableCredit;
-  currency: string;
-  onChange?: () => void;
-}) {
-  const amount = "amount" in credit ? credit.amount : undefined;
-  const remaining = amount && creditAmounts(amount, credit.available, currency)?.remaining;
-  return <div className="stock-credit">
+type SummaryProps = { currency: string } & (
+  | { credit: AvailableCredit; preview?: ReturnType<typeof creditAmounts>; onChange: () => void }
+  | { credit: CounterCredit; issued?: string; onChange?: never }
+);
+
+export function CounterCreditSummary(props: SummaryProps) {
+  const { credit, currency, onChange } = props;
+  const issued = props.onChange ? props.credit.date : props.issued;
+  const rows = !props.onChange ? receiptCreditRows(props.credit, currency) : props.preview ? [
+    { label: "Credit to use", value: formatMoney(props.preview.amount, currency) },
+    { label: "Credit after sale", value: formatMoney(props.preview.remaining, currency) },
+  ] : [];
+  return <div className="stock-credit" aria-live="polite">
     <div className="stock-entry-row">
       <div>
         <strong>{credit.customer_name}</strong>
-        <div className="cell-muted">{credit.credit_id} · {credit.customer_id}</div>
+        <div className="cell-muted">{creditReference(credit.credit_id, issued)}</div>
       </div>
       {onChange && <button className="btn btn-ghost" type="button" onClick={onChange}>Change credit</button>}
     </div>
     {onChange && <div className="stock-entry-row">
-      <span>Available credit</span><span className="money">{formatMoney(credit.available, currency)}</span>
+      <span>Credit available</span><span className="money">{formatMoney(credit.available, currency)}</span>
     </div>}
-    {amount && <div className="stock-entry-row">
-      <span>Store credit used</span><strong className="money">{formatMoney(amount, currency)}</strong>
-    </div>}
-    {remaining && <div className="stock-entry-row">
-      <span>Credit left</span><span className="money">{formatMoney(remaining, currency)}</span>
-    </div>}
+    {rows.map(({ label, value }, i) => <div className="stock-entry-row" key={label}>
+      <span>{label}</span>
+      {i === 0 ? <strong className="money">{value}</strong> : <span className="money">{value}</span>}
+    </div>)}
   </div>;
 }

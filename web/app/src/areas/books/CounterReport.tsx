@@ -13,6 +13,7 @@ import { CounterTotals } from "./components/CounterTotals";
 import { printLedgerTable } from "./components/booksExportUtils";
 import { afterReturns, counterDays, type CounterDay } from "./counterDays";
 import { decimal, moneyString } from "./receiptAmounts";
+import { itemQuantity, receiptItems } from "./receiptItems";
 import "./counterReport.css";
 
 export function useCounterReport(enabled: boolean) {
@@ -94,11 +95,9 @@ function SalesDay({ day, invoices, name, busy, refresh }: {
     if (!source) return [];
     const sale = records.get(source);
     const returned = sale?.counterSale?.returns?.find(item => item.credit_id === id);
-    const quantity = returned?.quantity;
-    const line = sale?.lines?.[(returned?.line_no ?? 1) - 1];
-    const item = line?.description || line?.part_id || sale?.counterSale?.part_id;
+    const line = receiptItems(sale?.counterSale, sale?.lines)[(returned?.line_no ?? 1) - 1];
     return [{ id, amount, source, date: formatShortDate(sale?.issueDate, true),
-      item: item && quantity ? quantity + " × " + item : item }];
+      item: line && returned ? itemQuantity(returned.quantity, line.unit) + " × " + line.label : sale?.counterSale?.part_id }];
   });
   const net = afterReturns(day);
   const { gross } = net;
@@ -119,13 +118,15 @@ function SalesDay({ day, invoices, name, busy, refresh }: {
     : id;
   const rows = receipts.map(entry => {
     const invoice = records.get(entry.id)!;
-    const item = invoice.lines?.map(line => line.description).join(", ") || invoice.counterSale?.part_id || entry.id;
-    const detail = invoice.lines?.map(line => line.quantity + " × " + formatMoney(line.unit_price, currency)).join(", ") ?? "";
+    const items = receiptItems(invoice.counterSale, invoice.lines).map(line => ({
+      label: line.label, detail: line.quantityLabel + " × " + formatMoney(line.unit_price, currency),
+    }));
+    if (!items.length) items.push({ label: invoice.counterSale?.part_id ?? entry.id, detail: "" });
     const used = entry.used ?? 0n;
     const payment = entry.amount === used ? "" : entry.kind + (used ? " " + amount(entry.amount - used) : "");
     const applied = used ? "Store credit " + amount(used) : "";
     return {
-      id: entry.id, item, detail, payment, applied, memo: entry.memo,
+      id: entry.id, items, payment, applied, memo: entry.memo,
       tax: formatMoney(invoice.taxAmount, currency), total: amount(entry.amount),
     };
   });
@@ -148,7 +149,7 @@ function SalesDay({ day, invoices, name, busy, refresh }: {
       headers: ["Record", "Item", "Payment", "Tax", "Amount"],
       rightAlignCols: [3, 4],
       rows: [
-        ...rows.map(row => [row.id, [row.item, row.detail].filter(Boolean).join(" · "),
+        ...rows.map(row => [row.id, row.items.map(item => [item.label, item.detail].filter(Boolean).join(" · ")).join(", "),
           [row.payment, row.applied, row.memo].filter(Boolean).join(" · "), row.tax, row.total]),
         ...figures.map(([title, value]) => [title, "", "", "", amount(value)]),
         ["Cash and cards", "", "", "", amount(cash + card)],
@@ -186,7 +187,7 @@ function SalesDay({ day, invoices, name, busy, refresh }: {
         <thead><tr><th>Receipt</th><th>Item</th><th>Payment</th><th>Tax</th><th>Total</th></tr></thead>
         <tbody>{rows.map(row => <tr key={row.id}>
           <td>{link(row.id)}</td>
-          <td>{row.item}<small>{row.detail}</small></td>
+          <td>{row.items.map((item, index) => <div key={index}>{item.label}<small>{item.detail}</small></div>)}</td>
           <td>{row.payment}{row.applied && <div>{row.applied} {row.memo && link(row.memo)}</div>}</td>
           <td><span>Tax </span>{row.tax}</td><td>{row.total}</td>
         </tr>)}</tbody>

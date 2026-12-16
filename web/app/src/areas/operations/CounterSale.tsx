@@ -7,12 +7,14 @@ import { useQueryClient } from "@tanstack/react-query";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { cashChange, creditAmounts, basketTotals } from "../books/receiptAmounts";
+import { creditReference } from "../books/storeCredit";
+import { quantitySummary, receiptItems } from "../books/receiptItems";
 import { formatMoney, formatShortDate, todayIsoDate } from "../../lib/format";
 import { emitNavHints } from "../../lib/navHints";
 import { useAppState } from "../../state/AppStateContext";
 import { downloadInvoicePdf } from "../books/invoicePdf";
-import { CounterBasket, basketRow, saleLines } from "./CounterBasket";
-import type { BasketRequest, CounterSale, PickupRequest, Receipt, SaleRequest } from "../../types/counter";
+import { AddCounterItem, CounterBasket, basketRow, saleLines } from "./CounterBasket";
+import type { CounterSale, PickupRequest, Receipt } from "../../types/counter";
 import { CounterCreditPicker, CounterCreditSummary, useCounterCredits, type AvailableCredit } from "./CounterCreditPicker";
 import type { StockPositionRow } from "./InventoryRemnantsView";
 import "./StockEntry.css";
@@ -49,6 +51,7 @@ type Props = {
   currency: string;
   item: CounterItem;
   hold?: boolean;
+  replacementCredit?: AvailableCredit;
   find?: (search: string, plant: string, exclude: Set<string>) => CounterItem[];
   onOrder: (plant?: string, otherItem?: string) => void;
   onSaved: () => void;
@@ -63,24 +66,26 @@ export function CounterSaleDrawer(props: Props) {
   const pickup = "pickup" in props ? props.pickup : undefined;
   const { company, currency, item: first } = "pickup" in props ? props.pickup : props;
   const [rows, setRows] = useState(() => [basketRow(first, pickup?.quantity)]);
+  const [addingAt, setAddingAt] = useState("");
+  const find = "find" in props ? props.find : undefined;
   const [{ item, quantity, unit_price: price }] = rows;
   const multiple = rows.length > 1;
   const stock = saleLines(rows);
   const { activeTenant, authUser, navigate, reportApiError } = useAppState();
   const client = useQueryClient();
   const pendingKey = pickup?.key ?? counterKey(activeTenant, company, authUser?.email);
-  const [pending, setPending] = useState<SaleRequest | BasketRequest | undefined>(() =>
-    inBrowserSample ? undefined : pendingSale(pendingKey)?.request,
-  );
-  const [sale, setSale] = useState<Receipt>();
+  const [retry, setRetry] = useState(() => inBrowserSample ? undefined : pendingSale(pendingKey));
+  const pending = retry?.request;
+  const [sale, setSale] = useState<Receipt & { creditIssued?: string }>();
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
   const [error, setError] = useState("");
   const [enteredRate, setRate] = useState(pickup?.taxRate ?? "");
   const [holding, setHolding] = useState("hold" in props && !!props.hold);
   const rate = pickup?.taxExempt ? "0" : enteredRate;
-  const [payment, setPayment] = useState<CounterSale["payment"]>("cash");
-  const [selectedCredit, setSelectedCredit] = useState<AvailableCredit>();
+  const replacement = "replacementCredit" in props ? props.replacementCredit : undefined;
+  const [payment, setPayment] = useState<CounterSale["payment"]>(replacement ? "credit" : "cash");
+  const [selectedCredit, setSelectedCredit] = useState<AvailableCredit | undefined>(replacement);
   const [balancePayment, setBalancePayment] = useState<"cash" | "card" | "">("");
   const [tendered, setTendered] = useState("");
   const date = todayIsoDate();
@@ -120,11 +125,12 @@ export function CounterSaleDrawer(props: Props) {
       tax_rate: rate, amount_paid: totals.paid, payment: tender, credit, cash_tendered: cash?.received,
     } : null);
     if (!request) return;
+    const submitted = retry ?? { request, pickup, creditIssued: selected ? selected.date : undefined };
     submitting.current = true;
     setBusy(true);
     setError("");
     try {
-      if (!inBrowserSample) rememberSale(pendingKey, { request, pickup });
+      if (!inBrowserSample) rememberSale(pendingKey, submitted);
       let receipt: Receipt;
       if ("lines" in request) {
         receipt = inBrowserSample
@@ -143,8 +149,8 @@ export function CounterSaleDrawer(props: Props) {
           : await bomcadApi.booksOp<Receipt>(activeTenant, "books.counter.sale", { ...request, confirmed: true });
       }
       if (!inBrowserSample) rememberSale(pendingKey);
-      setPending(undefined);
-      setSale(receipt);
+      setRetry(undefined);
+      setSale({ ...receipt, creditIssued: submitted.creditIssued });
       for (const name of ["books-invoices", "books-undeposited", "statements", "books-overview", "overview"]) {
         void client.invalidateQueries({ queryKey: [name, activeTenant] });
       }
@@ -158,12 +164,12 @@ export function CounterSaleDrawer(props: Props) {
       const failure = formatApiError(err);
       if (failure.status && [400, 401, 403, 404, 409, 422].includes(failure.status)) {
         rememberSale(pendingKey);
-        setPending(undefined);
+        setRetry(undefined);
         if (pickup) void refreshShipment(client, activeTenant);
         if (request.credit) void client.invalidateQueries({ queryKey: ["books-invoices", activeTenant] });
         setError(failure.message);
       } else {
-        setPending(request);
+        setRetry(submitted);
       }
     } finally {
       submitting.current = false;
@@ -194,35 +200,37 @@ export function CounterSaleDrawer(props: Props) {
     onClose();
     navigate("books.money-in");
   };
-  const line = sale?.lines[0];
+  const soldItems = receiptItems(sale?.counter_sale, sale?.lines);
   const paidCash = sale?.counter_sale.cash_tendered && cashChange(sale.amount_paid, sale.counter_sale.cash_tendered, currency);
   const pendingCredit = pending?.credit && creditAmounts(pending.amount_paid, pending.credit.amount, pending.currency);
   const items = <CounterBasket rows={rows} currency={currency} pickup={!!pickup} holding={holding}
     onChange={next => { setRows(next); setError(""); }}
-    find={"find" in props ? props.find : undefined} />;
+    onAdd={find ? setAddingAt : undefined} />;
+  const cancelAdd = () => setAddingAt("");
   return (
-    <DrawerModal open width="sm" onClose={() => { if (!busy) finish(); }}
+    <DrawerModal open width="sm" onClose={addingAt ? cancelAdd : () => { if (!busy) finish(); }}
       title={sale ? "Paid receipt" : pickup ? "Order pickup" : holding && !pending ? "Hold for pickup" : "Counter sale"}
-      subtitle={[pickup?.orderId, sale?.invoice_id, formatShortDate(sale?.date ?? pending?.date ?? date, true)].filter(Boolean).join(" · ")}>
-      {sale && line ? (
+      subtitle={[pickup?.orderId, sale?.invoice_id, formatShortDate(sale?.date ?? pending?.date ?? date, true),
+        soldItems.length > 1 && quantitySummary(soldItems)].filter(Boolean).join(" · ")}>
+      {sale && soldItems.length ? (
         <div className="stock-entry">
           {pickup && <strong>{sale.customer_name}</strong>}
-          {sale.lines.map((sold, i) => {
-            const source = sale.counter_sale.items?.[i] ?? sale.counter_sale;
-            return <div key={i}>
-              <strong>{sold.description}</strong>
-              <div className="cell-muted">{source.part_id} · {source.storage_location}</div>
+          {soldItems.map((sold, i) => (
+            <div key={i}>
+              <strong>{sold.name}</strong>
+              <div className="cell-muted">{sold.code} · {sold.shelf}</div>
               <div className="stock-entry-row">
-                <span>{sold.quantity} × {money(sold.unit_price)}</span>
+                <span>{sold.quantityLabel} × {money(sold.unit_price)}</span>
                 <span className="money">{money(sale.counter_sale.items?.[i]?.subtotal ?? sale.subtotal)}</span>
               </div>
-            </div>;
-          })}
+            </div>
+          ))}
           <div className="stock-entry-row"><span>Sales tax</span><span className="money">{money(sale.tax_amount)}</span></div>
           {(paidCash || sale.counter_sale.credit) && (
             <div className="stock-entry-row"><span>Total paid</span><strong className="money">{money(sale.grand_total)}</strong></div>
           )}
-          {sale.counter_sale.credit && <CounterCreditSummary credit={sale.counter_sale.credit} currency={currency} />}
+          {sale.counter_sale.credit && <CounterCreditSummary credit={sale.counter_sale.credit} currency={currency}
+            issued={sale.creditIssued} />}
           {paidCash && <>
             {sale.counter_sale.credit && (
               <div className="stock-entry-row"><span>Cash applied</span><span className="money">{money(sale.amount_paid)}</span></div>
@@ -250,7 +258,7 @@ export function CounterSaleDrawer(props: Props) {
             <strong key={i}>{part.part_id} · {part.quantity} × {money(part.unit_price)}</strong>
           )}
           {pending.credit && <div className="stock-entry-row">
-            <span>{pending.credit.customer_name} · {pending.credit.credit_id}</span>
+            <span>{pending.credit.customer_name} · {creditReference(pending.credit.credit_id, retry?.creditIssued)}</span>
             <strong>{money(pending.credit.amount)} credit</strong>
           </div>}
           {pendingCredit && !pendingCredit.covered && <div className="stock-entry-row">
@@ -274,6 +282,9 @@ export function CounterSaleDrawer(props: Props) {
             } else onClose();
           }}>{taxChanged ? "Review pickup" : "Back to order"}</button>
         </div>
+      ) : addingAt && find ? (
+        <AddCounterItem rows={rows} currency={currency} plant={addingAt} find={find} onCancel={cancelAdd}
+          onPick={option => { setRows([...rows, basketRow(option)]); setError(""); cancelAdd(); }} />
       ) : holding && "onOrder" in props ? (
         <HoldForPickup company={company} currency={currency} item={item} plant={stock?.plant}
           quantity={quantity} price={price} rate={rate} setRate={setRate} busy={busy} setBusy={setBusy}
@@ -293,7 +304,7 @@ export function CounterSaleDrawer(props: Props) {
                 </div> : <label className="field">Sales tax (%)
                   <input className="input" required inputMode="decimal" value={rate} placeholder="0 for no tax" onChange={e => setRate(e.target.value)} />
                 </label>}
-                <label className="field">Payment received
+                <label className="field">Payment method
                   <select className="select" value={payment} onChange={e => {
                     setPayment(e.target.value as CounterSale["payment"]);
                     chooseCredit();
@@ -310,7 +321,7 @@ export function CounterSaleDrawer(props: Props) {
                 <strong>Total {totals ? money(totals.paid) : "—"}</strong>
               </div>
               {usingCredit && (selected ? (
-                <CounterCreditSummary credit={credit ?? selected} currency={currency} onChange={() => chooseCredit()} />
+                <CounterCreditSummary credit={selected} currency={currency} preview={apply} onChange={() => chooseCredit()} />
               ) : (
                 <CounterCreditPicker currency={currency} choices={choices} changed={!!selectedCredit && !error} onChoose={chooseCredit} />
               ))}
@@ -348,7 +359,7 @@ export function CounterSaleDrawer(props: Props) {
             <button type="button" className="btn" disabled={busy} onClick={() => setHolding(true)}>Hold for pickup</button>
           )}
           <div className="stock-entry-row">
-            {multiple ? <span>{rows.length} items</span> : "onOrder" in props
+            {multiple ? <span aria-live="polite">{quantitySummary(rows.map(row => ({ unit: row.item.unit, quantity: row.quantity })))}</span> : "onOrder" in props
               ? <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => item === first ? props.onOrder(stock?.plant) : props.onOrder(stock?.plant, item.partId)}>Create sales order</button>
               : <button type="button" className="btn btn-ghost" disabled={busy} onClick={onClose}>Back to order</button>}
             {!!item.shelves.length && <button className="btn btn-primary" type="submit" disabled={!valid || busy}>

@@ -64,7 +64,9 @@ it("omits prices, tax, payment and internal cost from the gift receipt", () => {
   printShopReceipt(receipt, false);
   printShopReceipt(receipt, true);
   expect(print.mock.calls[0][0].rows.at(-1)).toEqual(["Paid by card", "", "", "$25.80"]);
-  expect(print.mock.calls[1][0]).toMatchObject({ rows: [[light.name, "1"]], subtitle: expect.stringContaining(receipt.invoice_id) });
+  expect(print.mock.calls[1][0]).toMatchObject({
+    rows: [[light.name + " · FF-R", "1"]], subtitle: expect.stringContaining(receipt.invoice_id),
+  });
   expect(JSON.stringify(print.mock.calls[1][0])).not.toMatch(/\$|tax|card|11\.25|24\.00|25\.80/i);
 });
 
@@ -80,7 +82,7 @@ it("keeps the cash handed over and change off the gift copy and out of sales tot
   expect(print.mock.calls[0][0].rows.slice(-2)).toEqual([
     ["Cash received", "", "", "$50.00"], ["Change", "", "", "$26.00"],
   ]);
-  expect(print.mock.calls[1][0].rows).toEqual([[light.name, "1"]]);
+  expect(print.mock.calls[1][0].rows).toEqual([[light.name + " · FF-R", "1"]]);
 });
 
 it("refuses a mismatched amount or tenant without consuming inventory", () => {
@@ -177,6 +179,32 @@ const returned = {
 const days = (client: QueryClient) => counterDays(extractLiveInvoices(shopInvoices(client, slug))!);
 const shelf = (client: QueryClient) => client.getQueryData<SampleLedger>(["ledger-stock", slug])!;
 
+it("prints a measured cut and its lot on both copies and restores only the length returned", () => {
+  const { client } = store();
+  const print = vi.spyOn(paper, "printLedgerTable").mockReturnValue(true);
+  const cable = { partId: "CAB", name: "Brake cable", unit: "m" };
+  recordSampleMovement(client, {
+    tenant: slug, company: code, location: "Workshop", part: cable.partId, name: cable.name,
+    plant: sale.plant, reason: "Count", price: "4", unit: cable.unit, lot: "B", currency: "USD", difference: "3",
+    newItem: { id: cable.partId, sku: cable.partId, name: cable.name, base_unit: cable.unit, company: code,
+      kind: "purchased", standard_unit_cost_6dp: "4", default_sell_price: "10" },
+  });
+  const cut = { part_id: cable.partId, storage_location: "Workshop", lot_id: "B", quantity: "1.250000", unit_price: "10" };
+  const receipt = sellBasket(client, slug, [light, cable], {
+    ...basket, tax_rate: "0", amount_paid: "36.50", lines: [first, cut],
+  });
+  printShopReceipt(receipt, true);
+  printShopReceipt(receipt, false);
+  expect(print.mock.calls[0][0].rows[1]).toEqual(["Brake cable · CAB · Lot B", "1.25 m"]);
+  expect(print.mock.calls[1][0].rows[1]).toEqual(["Brake cable · CAB · Lot B", "1.25 m", "$10.00", "$12.50"]);
+  returnToShop(client, slug, {
+    ...returned, amount: "2.50", tax_amount: "0", rma_restock: { part_id: cable.partId, quantity: "0.25", destination: "fg" },
+  });
+  expect(shelf(client).positions.find(row => row.part_id === cable.partId)).toMatchObject({
+    on_hand: "2", base_unit: "m", lot_id: "B",
+  });
+});
+
 it("keeps each shelf issue and rounded return on its receipt line, including repeated items", () => {
   const { client, moves } = store();
   const print = vi.spyOn(paper, "printLedgerTable").mockReturnValue(true);
@@ -196,8 +224,10 @@ it("keeps each shelf issue and rounded return on its receipt line, including rep
   ] });
   printShopReceipt(receipt, true);
   printShopReceipt(receipt, false);
-  expect(print.mock.calls[0][0].rows).toEqual([[light.name, "1"], [tube.name, "2"], [light.name, "1"]]);
-  expect(print.mock.calls[1][0].rows).toContainEqual([tube.name, "2", "$12.45", "$24.90"]);
+  expect(print.mock.calls[0][0].rows).toEqual([
+    [light.name + " · Line 1 · FF-R", "1"], [tube.name + " · TUBE-700", "2"], [light.name + " · Line 3 · FF-R", "1"],
+  ]);
+  expect(print.mock.calls[1][0].rows).toContainEqual([tube.name + " · TUBE-700", "2", "$12.45", "$24.90"]);
   expect(() => sellBasket(client, slug, [tube, light, light], { ...basket, lines: [second, first, first] })).toThrow(/different sale/);
   const snapshot = moves();
   for (const bad of [

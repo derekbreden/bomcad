@@ -43,7 +43,7 @@ test("a returned gift buys a tube and pays part of another sale without inflatin
     async function start(part: string) {
       await page.getByTestId("shelf-sell-" + part).click();
       await form.getByLabel("Sales tax (%)").fill("8.25");
-      await form.getByLabel("Payment received").selectOption("credit");
+      await form.getByLabel("Payment method").selectOption("credit");
       await form.getByLabel("Find store credit").fill("Pat");
       await form.getByRole("button", { name: /CM-LIGHT/ }).click();
     }
@@ -64,13 +64,19 @@ test("a returned gift buys a tube and pays part of another sale without inflatin
       return id;
     }
     await start("TUBE");
-    await expect(form).toContainText(/Credit left\s*\$13\.53/);
+    await expect(form).toContainText(/Credit to use\s*\$12\.45/);
+    await expect(form).toContainText(/Credit after sale\s*\$13\.53/);
+    await expect(form).not.toContainText("Store credit used");
     await capture("apply");
     await record("Record credit sale", "paid-with-credit");
     await expect(inspector).toContainText(/Store credit used\s*\$12\.45/);
+    await expect(inspector).toContainText(/Credit left at sale\s*\$13\.53/);
     await expect(inspector).not.toContainText("Paid by card");
     await capture("credit-in-books");
     await page.getByRole("button", { name: "Close Properties Inspector" }).click();
+    const memo = page.getByRole("row", { name: /CM-LIGHT/ });
+    await expect(memo).toContainText(/Credit left\s*\$13\.53/);
+    await expect(memo).toContainText(/Credit used\s*\$12\.45/);
     await page.evaluate(hash => { window.location.hash = hash; }, stock);
     await start("LIGHT");
     await expect(form).toContainText(/Balance due\s*\$12\.45/);
@@ -84,6 +90,8 @@ test("a returned gift buys a tube and pays part of another sale without inflatin
     await expect(inspector).toContainText(/Store credit used\s*\$13\.53/);
     await capture("split-in-books");
     await page.getByRole("button", { name: "Close Properties Inspector" }).click();
+    await expect(memo).toContainText(/Credit left\s*\$0\.00/);
+    await expect(memo).toContainText(/Credit used\s*\$25\.98/);
     await page.getByRole("button", { name: "Counter totals" }).click();
     const totals = page.getByTestId("counter-totals");
     await expect(totals).toContainText(/Cash received\s*\$12\.45/);

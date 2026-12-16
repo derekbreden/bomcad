@@ -17,7 +17,7 @@ test("two planters share one payment and a return restores just the second item"
       });
       await post("/ledger/movements", {
         movement_type: "561", company, plant: "US01-01", part_id: id, storage_location: "Bench 5", unit: "ea",
-        qty: "1", expected_on_hand: "0", expected_reserved: "0", unit_cost: "11",
+        qty: id === "POT-10" ? "2" : "1", expected_on_hand: "0", expected_reserved: "0", unit_cost: "11",
         posting_date: todayIsoDate(), reference: "OPENING", reason: "Counted today",
       });
     }
@@ -30,7 +30,7 @@ test("two planters share one payment and a return restores just the second item"
     await page.getByTestId("shelf-sell-POT-10").click();
     const form = page.getByRole("dialog", { name: "Counter sale" });
     await form.getByLabel("Sales tax (%)").fill("7.5");
-    await form.getByLabel("Payment received").selectOption("card");
+    await form.getByLabel("Payment method").selectOption("card");
     await form.getByRole("button", { name: "Add another item" }).click();
     await form.getByLabel("Add another item").fill("blue 6");
     await form.getByRole("button", { name: /Small blue planter/ }).click();
@@ -57,7 +57,15 @@ test("two planters share one payment and a return restores just the second item"
     await page.reload();
     await expect(record).toContainText("Large blue planter");
     await capture("reopened");
-    await record.getByRole("button", { name: "Return", exact: true }).click();
+    await page.getByRole("button", { name: "Close Properties Inspector" }).click();
+    await page.getByRole("button", { name: "Sell from the shelf" }).click();
+    const suffix = request.receipt_id.slice(-4);
+    await page.getByTestId("shelf-search-input").fill(suffix);
+    await page.getByRole("button", { name: /Find .* in receipts/ }).click();
+    await expect(page.getByPlaceholder("Search by number, customer or item…")).toHaveValue(suffix);
+    const original = page.getByRole("row").filter({ hasText: request.receipt_id });
+    await capture("found");
+    await original.getByRole("button", { name: "Return", exact: true }).click();
     const back = page.getByTestId("return-sale");
     await back.getByLabel("Item to return").selectOption({ index: 1 });
     await back.getByLabel("Name for the credit").fill("Hannah Bell");
@@ -82,12 +90,57 @@ test("two planters share one payment and a return restores just the second item"
     await expect(till).toContainText(/Net sales before tax\s*\$40\.00/);
     await expect(till).toContainText(/Tax after returns\s*\$3\.00/);
     await capture("register");
-    for (const [part, count] of [["POT-6", 1], ["POT-10", 0]] as const) {
+    for (const [part, count] of [["POT-6", 1], ["POT-10", 1]] as const) {
       const { positions } = await server.apiFetch<{ positions: { on_hand: string }[] }>(
         base + "/ledger/stock?company=US01&part_id=" + part,
       );
       expect(positions.reduce((n, p) => n + Number(p.on_hand), 0)).toBe(count);
     }
+    await page.keyboard.press("Escape");
+    const memo = credit.request().postDataJSON().credit_id;
+    const search = page.getByPlaceholder("Search by number, customer or item…");
+    await search.fill(memo);
+    const openCredit = async () => {
+      await page.getByText(memo, { exact: true }).click();
+      await record.getByRole("button", { name: "Choose a replacement" }).click();
+    };
+    await openCredit();
+    const picker = page.getByRole("dialog", { name: "Choose a replacement" });
+    await expect(picker).toContainText("Hannah Bell");
+    await picker.getByRole("button", { name: "Back to shelf" }).click();
+    await page.getByTestId("shelf-sell-POT-10").click();
+    await expect(form.getByLabel("Payment method")).toHaveValue("cash");
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "Receipts & returns" }).click();
+    await openCredit();
+    await picker.getByLabel("Find a replacement").fill("blue");
+    await capture("replacement");
+    await picker.getByRole("button", { name: /Large blue planter/ }).click();
+    await expect(form.getByLabel("Payment method")).toHaveValue("credit");
+    await form.getByLabel("Sales tax (%)").fill("7.5");
+    await expect(form).toContainText("Hannah Bell");
+    await expect(form).toContainText(/Balance due\s*\$15\.05/);
+    await form.getByLabel("Pay balance by").selectOption("cash");
+    await form.getByLabel("Cash received").fill("20");
+    await capture("apply");
+    const [replacement] = await Promise.all([
+      page.waitForResponse(r => r.url().endsWith("books.counter.sale")),
+      form.getByRole("button", { name: "Record cash sale" }).click(),
+    ]);
+    expect(replacement.ok(), await replacement.text()).toBeTruthy();
+    expect(replacement.request().postDataJSON()).toMatchObject({
+      amount_paid: "43.00", payment: "cash", cash_tendered: "20.00", credit: { credit_id: memo, amount: "27.95" },
+    });
+    await expect(paid).toContainText(/Change due\s*\$4\.95/);
+    await capture("change");
+    await paid.getByRole("button", { name: "Done" }).click();
+    await page.getByRole("button", { name: "Receipts & returns" }).click();
+    await expect(page.getByRole("row").filter({ hasText: memo })).toContainText(/Credit left\s*\$0\.00/);
+    await capture("exchanged");
+    await page.getByRole("button", { name: "Counter totals" }).click();
+    await expect(till).toContainText(/Cash received\s*\$15\.05/);
+    await expect(till).toContainText(/Store credit used\s*\$27\.95/);
+    await capture("count");
     await audit.assertClean(page);
   } finally {
     await server.stop();

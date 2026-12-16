@@ -6,8 +6,12 @@ import { downloadInvoicePdf } from "./invoicePdf";
 import type { CounterSale } from "../../types/counter";
 import { ReturnSale, remainingOnReceipt } from "./components/ReturnSale";
 import { CounterTotals } from "./components/CounterTotals";
-import { counterDays } from "./counterDays";
-import { cashChange, creditAmounts } from "./receiptAmounts";
+import { counterDays, counterDocuments } from "./counterDays";
+import { canTakePayment } from "../operations/counterCheckout";
+import "./counterRegister.css";
+import { itemQuantity, quantitySummary, receiptItems } from "./receiptItems";
+import { cashChange } from "./receiptAmounts";
+import { creditReference, receiptCreditRows } from "./storeCredit";
 import { ApplyCredit, creditAccounts } from "./components/ApplyCredit";
 import { RecordPaymentModal } from "./components/RecordPaymentModal";
 import { ServiceBilling } from "./components/ServiceBilling";
@@ -45,7 +49,7 @@ import {
   triggerBlobDownload,
 } from "../../lib/format";
 import { usePageAddress } from "../../lib/usePageAddress";
-import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
+import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
 import { getProfileConfig, type BooksMoneyInTab } from "../../lib/profiles";
 import {
   loadOfflineRouteCache,
@@ -93,6 +97,24 @@ interface RichInvoiceRow extends Omit<DemoInvoice, "status"> {
   customerId?: string;
   taxAmount?: string;
   paymentLinkUrl?: string;
+}
+
+function creditMemoActivity(memo: RichInvoiceRow, currency: string) {
+  let used = 0;
+  let refunded = 0;
+  for (const entry of memo.activity ?? []) {
+    if (entry.kind === "applied_to") used += parseDecimal(entry.amount);
+    if (entry.kind === "refund") refunded += parseDecimal(entry.amount);
+  }
+  if (!used && !refunded) {
+    const amount = parseDecimal(memo.balanceDue) - parseDecimal(memo.total);
+    if (memo.status === "Refunded") refunded = amount;
+    else used = amount;
+  }
+  return [
+    ...(used > 0 ? [{ label: "Credit used", value: formatMoney(used, currency) }] : []),
+    ...(refunded > 0 ? [{ label: "Refunded", value: formatMoney(refunded, currency) }] : []),
+  ];
 }
 
 interface LiveEstimateRow {
@@ -302,6 +324,19 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
   const queryClient = useQueryClient();
   const shop = inBrowserSample && activeTenant === sampleCompanies.smb_general.slug;
 
+  const [receiptSearch, setReceiptSearch] = useState<string>();
+  const counter = shop || receiptSearch !== undefined;
+  const canSell = shop || (liveAuthenticated && canTakePayment(caps));
+  const company = activeTenantObj?.companies?.[0] ?? "US01";
+  const openShelf = useCallback((memo?: string) => {
+    clearInspected();
+    emitNavHints({
+      "bomcad.inventory.tab": "shelf",
+      [`bomcad.inventory.exchange.${activeTenant}.${company}`]: memo || "",
+    });
+    navigate("ops.inventory");
+  }, [activeTenant, company, clearInspected, navigate]);
+
   const moneyInTabs = inBrowserSample ? sampleTabs : getProfileConfig(activeTenantProfile).books.moneyInTabs;
   const isAgFarm = moneyInTabs.includes("farm");
 
@@ -323,6 +358,12 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
   useNavHintListener(() => {
+    const search = consumeNavHint(`bomcad.books.receipts.${activeTenant}`);
+    if (search !== null && canSell) {
+      setReceiptSearch(search);
+      setSubtab("invoices");
+      setAsOf(todayIsoDate());
+    }
     const requested = consumeNavHint("bomcad.books.moneyInTab");
     const tab = moneyInTabs.find((t) => t === requested);
     if (tab) setSubtab(tab);
@@ -347,6 +388,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
   const [creditDrawerOpen, setCreditDrawerOpen] = useState(false);
   const [paymentInvoice, setPaymentInvoice] = useState<InvoiceModalInvoiceSummary | null>(null);
   const [returnId, setReturnId] = useState<string>();
+  const [returned, setReturned] = useState<{ id: string; stock: string }>();
   const [useCreditFor, setUseCreditFor] = useState<string>();
   const [creditInvoice, setCreditInvoice] = useState<InvoiceModalInvoiceSummary | null>(null);
 
@@ -468,6 +510,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
   }, [invoicesQuery.data, liveAuthenticated, previewInvoices]);
 
   const days = useMemo(() => counterDays(invoices), [invoices]);
+  const documents = useMemo(() => counter ? counterDocuments(invoices) : invoices, [counter, invoices]);
   const accounts = useMemo(() => creditAccounts(canIssueCreditNote && liveAuthenticated ? invoices : []),
     [canIssueCreditNote, liveAuthenticated, invoices]);
   const receipt = returnId && invoices.find(i => i.id === returnId);
@@ -501,7 +544,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
 
   const receiptActions = useCallback((inv: RichInvoiceRow) => [
     { label: shop ? "Print receipt" : "Receipt PDF", onClick: () => void handleDownloadInvoicePdf(inv) },
-    { label: shop ? "Gift receipt" : "Gift receipt PDF", onClick: () => void handleDownloadInvoicePdf(inv, true) },
+    { label: shop ? "Print gift receipt" : "Gift receipt PDF", onClick: () => void handleDownloadInvoicePdf(inv, true) },
   ], [handleDownloadInvoicePdf, shop]);
 
   const returnAction = useCallback((inv: RichInvoiceRow) => {
@@ -523,18 +566,23 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
       visit.billed_invoice_id === inv.id && visit.customer_id === inv.customerId) ?? [];
     const memo = parseDecimal(inv.total) < 0;
     const exchange = inv.status === "Exchanged";
+    const replacement = canSell && memo && inv.status === "Credit available" && inv.issueDate <= todayIsoDate() &&
+      parseDecimal(inv.balanceDue) < 0 && invoices.some(row =>
+        row.counterSale?.company === company && row.counterSale.returns?.some(r => r.credit_id === inv.id));
     const activity = inv.activity?.filter(entry => !inv.counterSale || entry.kind !== "payment");
-    const amount = (value: string) => formatMoney(Math.abs(parseDecimal(value)), inv.counterSale?.currency);
+    const currency = inv.counterSale?.currency ?? resolvedCompanyMeta.currency;
+    const amount = (value: string) => formatMoney(Math.abs(parseDecimal(value)), currency);
     const credit = inv.counterSale?.credit;
-    const applied = inv.counterSale && credit && creditAmounts(credit.amount, credit.available, inv.counterSale.currency);
+    const issued = credit && invoices.find(row => row.id === credit.credit_id)?.issueDate;
     const cash = inv.counterSale?.cash_tendered && cashChange(inv.paid ?? "", inv.counterSale.cash_tendered, inv.counterSale.currency);
     const takeReturn = returnAction(inv);
+    const sold = receiptItems(inv.counterSale, inv.lines);
     const kind = exchange ? "Warranty exchange" : memo ? "Credit memo" : inv.counterSale ? "Counter sale" : "Customer invoice";
     inspect({
       id: inv.id,
       kind,
       area: "books",
-      title: inv.counterSale?.items ? countOf(inv.counterSale.items.length, "item") :
+      title: sold.length > 1 ? quantitySummary(sold) :
         inv.counterSale ? inv.lines?.[0]?.description || "Counter sale" : inv.customer,
       status: {
         label: inv.status,
@@ -545,8 +593,10 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
         {
           title: kind + " " + inv.id,
           actions: (liveAuthenticated || shop) && inv.counterSale ? receiptActions(inv) :
-            liveAuthenticated || shop ? [{ label: shop ? "Print credit memo" : "Download PDF",
-              onClick: () => void handleDownloadInvoicePdf(inv) }] : undefined,
+            liveAuthenticated || shop ? [
+              ...(replacement ? [{ label: "Choose a replacement", onClick: () => openShelf(inv.id) }] : []),
+              { label: shop ? "Print credit memo" : "Download PDF", onClick: () => void handleDownloadInvoicePdf(inv) },
+            ] : undefined,
           items: [
             { label: "Issued", value: formatShortDate(inv.issueDate, true) },
             { label: exchange ? "Customer charge" : memo ? "Credit issued" : inv.counterSale ? "Receipt total" : "Invoice total", value: amount(inv.total), mono: true },
@@ -554,9 +604,8 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
               ? [{ label: "Tax included", value: amount(inv.taxAmount), mono: true }] : []),
             ...(inv.counterSale ? [
               ...(credit ? [
-                { label: credit.customer_name, value: credit.credit_id },
-                { label: "Store credit used", value: amount(credit.amount), mono: true },
-                ...(applied ? [{ label: "Credit left at sale", value: amount(applied.remaining), mono: true }] : []),
+                { label: credit.customer_name, value: creditReference(credit.credit_id, issued) },
+                ...receiptCreditRows(credit, currency).map(row => ({ ...row, mono: true })),
               ] : []),
               ...(inv.counterSale.payment === "credit" ? [] : [{
                 label: inv.counterSale.payment === "cash" ? "Cash received" : "Paid by card",
@@ -576,18 +625,21 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
               { label: "Due date", value: formatShortDate(inv.dueDate, true) },
               { label: "Source", value: inv.source },
             ] : []),
+            ...(memo ? creditMemoActivity(inv, currency).map(row => ({ ...row, mono: true })) : []),
             ...(!exchange ? [{ label: memo ? "Credit available" : "Balance due", value: amount(inv.balanceDue), mono: true }] : []),
+            ...(returned?.id === inv.id ? [{ label: "Returned stock", value: returned.stock }] : []),
             ...(inv.paymentLinkUrl ? [{ label: "Payment link", value: inv.paymentLinkUrl }] : []),
           ],
         },
         ...(inv.counterSale?.returns?.length ? [{
           title: "Returns",
-          items: inv.counterSale.returns.map(r => ({
-            label: formatShortDate(r.date, true) + " · " + r.credit_id,
-            value: inv.counterSale?.items
-              ? r.quantity + " × " + inv.lines?.[(r.line_no ?? 1) - 1]?.description
-              : r.quantity + (inv.counterSale?.unit === "ea" ? "" : " " + inv.counterSale?.unit),
-          })),
+          items: inv.counterSale.returns.map(r => {
+            const item = sold[(r.line_no ?? 1) - 1];
+            return {
+              label: formatShortDate(r.date, true) + " · " + r.credit_id,
+              value: item ? itemQuantity(r.quantity, item.unit) + " × " + item.label : r.quantity,
+            };
+          }),
         }] : []),
         ...visits.map(({ visit, name, location }) => ({
           title: "Visit · " + formatShortDate(visit.visit_date, true) + " · Job " + visit.visit_id,
@@ -611,13 +663,13 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
           title: memo || exchange ? "Details" : inv.counterSale ? "Items" : "Invoice items",
           actions: takeReturn ? [takeReturn] : undefined,
           items: inv.lines.map((line, i) => ({
-            label: [inv.counterSale?.items && String(i + 1), !line.is_service && line.part_id, line.description].filter(Boolean).join(" · "),
-            value: line.quantity + " × " + amount(line.unit_price),
+            label: sold[i]?.label ?? [!line.is_service && line.part_id, line.description].filter(Boolean).join(" · "),
+            value: (sold[i]?.quantityLabel ?? line.quantity) + " × " + amount(line.unit_price),
           })),
         }] : []),
       ],
     });
-  }, [activeTenant, clearInspected, inspect, shop, jobs.data, jobs.isLoading, liveAuthenticated, openRecord, handleDownloadInvoicePdf, receiptActions, returnAction]);
+  }, [activeTenant, clearInspected, inspect, shop, jobs.data, jobs.isLoading, liveAuthenticated, openRecord, handleDownloadInvoicePdf, receiptActions, returnAction, invoices, resolvedCompanyMeta.currency, canSell, company, returned, openShelf]);
   useEffect(() => {
     if (!postedInvoiceId || invoicesQuery.isFetching || invoicesQuery.isLoading || jobs.isLoading || (!liveAuthenticated && !inBrowserSample)) return;
     const posted = invoices.find((inv) => inv.id === postedInvoiceId);
@@ -764,17 +816,17 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
       {
         id: "customer",
         accessorFn: inv => [inv.customer, ...inv.lines?.map(line => line.part_id + " " + line.description) ?? []].join(" "),
-        header: shop ? "Item" : "Customer",
+        header: counter ? "Item" : "Customer",
         cell: ({ row: { original: inv } }) => inv.counterSale ? (
           <div>
-            <div>{inv.lines?.[0]?.description}{inv.counterSale.items && " +" + (inv.counterSale.items.length - 1)}</div>
-            <span className="cell-muted">{inv.counterSale.items ? countOf(inv.counterSale.items.length, "item") : inv.counterSale.part_id} · {inv.customer}</span>
+            <div>{inv.lines?.slice(0, 2).map(line => line.description).join(", ")}{(inv.lines?.length ?? 0) > 2 && "…"}</div>
+            <span className="cell-muted">{inv.counterSale.items ? quantitySummary(receiptItems(inv.counterSale, inv.lines)) : inv.counterSale.part_id} · {inv.customer}</span>
           </div>
         ) : <span>{inv.customer}</span>,
       },
       {
         accessorKey: "dueDate",
-        header: shop ? "Date" : "Due",
+        header: counter ? "Date" : "Due",
         cell: ({ row }) => (
           <div className="date-cell">
             {!row.original.counterSale && parseDecimal(row.original.total) > 0 &&
@@ -787,23 +839,31 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
       },
       {
         accessorKey: "balanceDue",
-        header: shop ? "Total" : "Balance",
+        header: counter ? "Total" : "Balance",
         meta: { align: "right" },
         cell: ({ row }) => {
           const bal = parseDecimal(row.original.balanceDue);
           const tot = parseDecimal(row.original.total);
-          if (shop && row.original.counterSale) return (
-            <div className="money">{formatMoney(tot, row.original.counterSale.currency)}</div>
+          const currency = row.original.counterSale?.currency ?? resolvedCompanyMeta.currency;
+          if (tot < 0) return (
+            <div className="money">
+              <div>Credit left <strong>{formatMoney(Math.abs(bal), currency)}</strong></div>
+              {creditMemoActivity(row.original, currency).map(({ label, value }) =>
+                <div key={label} className="cell-muted">{label} {value}</div>)}
+            </div>
+          );
+          if (counter && row.original.counterSale) return (
+            <div className="money">{formatMoney(tot, currency)}</div>
           );
           const showTotal = Math.abs(bal - tot) > 0.005;
           return (
             <div style={{ whiteSpace: "nowrap" }}>
               <div className="money" style={{ fontWeight: 650 }}>
-                {formatMoney(Math.abs(bal), row.original.counterSale?.currency)}
+                {formatMoney(Math.abs(bal), currency)}
               </div>
               {showTotal && (
                 <div className="money" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                  of {formatMoney(Math.abs(tot), row.original.counterSale?.currency)}
+                  of {formatMoney(Math.abs(tot), currency)}
                 </div>
               )}
             </div>
@@ -924,18 +984,21 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
         },
       },
     ],
-    [handleDownloadInvoicePdf, receiptActions, shop, liveAuthenticated, isAgFarm, canPostCashReceipt, canIssueCreditNote, accounts, returnAction],
+    [handleDownloadInvoicePdf, receiptActions, shop, counter, liveAuthenticated, isAgFarm, canPostCashReceipt, canIssueCreditNote, accounts, returnAction, resolvedCompanyMeta.currency],
   );
 
   return (
     <>
       <div className="page-header">
         <div className="page-header-left">
-          <h1 className="page-title">{shop ? "Counter sales" : inBrowserSample ? "Job invoices" : "Money In"}</h1>
+          <h1 className="page-title">{counter ? "Counter sales" : inBrowserSample ? "Job invoices" : "Money In"}</h1>
         </div>
-        {shop ? <button type="button" className="btn" onClick={() => navigate("ops.inventory")}>Sell from the shelf</button>
+        {shop ? <button type="button" className="btn" onClick={() => openShelf()}>Sell from the shelf</button>
         : inBrowserSample ? <button type="button" className="btn" onClick={() => navigate("work.jobs")}>Open jobs</button> :
         <div className="page-actions">
+          {counter && <button type="button" className="btn btn-ghost" onClick={() => setReceiptSearch(undefined)}>All invoices</button>}
+          {canSell && (counter || days.length > 0) &&
+            <button type="button" className="btn" onClick={() => openShelf()}>Sell from the shelf</button>}
           <OpenEscalationsChip
             departments={["finance", "accounting", "billing", "books"]}
             defaultFilterDepartment="finance"
@@ -943,7 +1006,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
         </div>}
       </div>
 
-      {moneyInTabs.length > 1 && <div className="subtabs" role="tablist">
+      {!counter && moneyInTabs.length > 1 && <div className="subtabs" role="tablist">
         {moneyInTabs.map((tab) => (
           <button
             key={tab}
@@ -985,19 +1048,22 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
 
       {subtab === "invoices" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-          {!shop && <ServiceDrafts selected={draftVisitId} onSelect={setDraftVisitId} onPosted={showPosting}
+          {!counter && <ServiceDrafts selected={draftVisitId} onSelect={setDraftVisitId} onPosted={showPosting}
             issued={inBrowserSample ? invoices.find(inv => inv.id === draftVisitId) : undefined} />}
-          {shop && invoices.length === 0 && <p>No sales yet. Pick an item from the shelf to record a walk-in sale.</p>}
-          {(!inBrowserSample || invoices.length > 0) && <div className="card">
+          {counter && invoicesQuery.isLoading && <p role="status">Loading receipts…</p>}
+          {counter && invoicesQuery.isError && <p role="alert">Couldn’t load receipts. <button type="button" className="btn-link"
+            onClick={() => void invoicesQuery.refetch()}>Try again</button></p>}
+          {counter && !invoicesQuery.isFetching && !invoicesQuery.isError && documents.length === 0 && <p>No sales yet. Pick an item from the shelf to record a walk-in sale.</p>}
+          {(counter ? documents.length > 0 : !inBrowserSample || invoices.length > 0) && <div className={counter ? "card counter-register" : "card"}>
             <div className="card-header">
-              <h2 className="card-title">{shop ? "Receipts and credits" : inBrowserSample ? "Posted invoices" : "Invoices and credit memos"}</h2>
+              <h2 className="card-title">{counter ? "Receipts and credits" : inBrowserSample ? "Posted invoices" : "Invoices and credit memos"}</h2>
               <CounterTotals key={activeTenant + asOf} days={days} busy={invoicesQuery.isFetching}
                 failed={invoicesQuery.isError} refresh={() => void invoicesQuery.refetch()}
                 openDocument={id => {
                   const document = invoices.find(row => row.id === id);
                   if (document) selectInvoice(document);
                 }} />
-              {!inBrowserSample && <div className="card-header-side">
+              {!counter && !inBrowserSample && <div className="card-header-side">
                 {liveAuthenticated && <label className="invoice-through">
                   Balances on
                   <input type="date" className="input" value={asOf}
@@ -1044,7 +1110,9 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
               </div>}
             </div>
             <DataTable
-              data={invoices}
+              key={receiptSearch === undefined ? "all" : "counter:" + receiptSearch}
+              initialSearch={receiptSearch}
+              data={documents}
               columns={invoiceColumns}
               getRowId={(r) => r.id}
               selectedId={selectedId}
@@ -1053,7 +1121,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
             />
           </div>}
 
-          {liveEstimates.length > 0 && (
+          {!counter && liveEstimates.length > 0 && (
             <div className="card">
               <div className="card-header">
                 <h2 className="card-title">Customer Estimates ({liveEstimates.length})</h2>
@@ -1172,7 +1240,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
       />
 
       {receipt && <ReturnSale receipt={receipt} onClose={() => setReturnId(undefined)}
-        onPosted={showPosting} />}
+        onPosted={(day, id, stock) => { setReturned({ id, stock }); showPosting(day, id); }} />}
 
       {source && account && <ApplyCredit account={account} source={source} currency={resolvedCompanyMeta.currency}
         onPosted={showPosting}

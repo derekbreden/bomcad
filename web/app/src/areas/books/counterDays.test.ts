@@ -1,11 +1,18 @@
 import { expect, it } from "vitest";
-import { afterReturns, counterDays, countCash } from "./counterDays";
+import { afterReturns, counterDays, counterDocuments, countCash } from "./counterDays";
 
 const sale = { company: "US01", plant: "East", currency: "USD", payment: "cash" } as const;
 const light = {
   id: "RC-1", issueDate: "2026-12-15", total: "25.80", paid: "25.80", taxAmount: "1.800",
   counterSale: sale,
 };
+
+it("keeps receipts and their credits together without unrelated customer invoices or memos", () => {
+  const returned = { ...light, counterSale: { ...sale, returns: [{ credit_id: "CM-1", date: light.issueDate, quantity: "1" }] } };
+  const memo = { ...light, id: "CM-1", total: "-25.80", counterSale: undefined };
+  const records = [memo, { ...memo, id: "CM-2" }, returned, { ...memo, id: "INV", total: "18.00" }];
+  expect(counterDocuments(records)).toEqual([memo, returned]);
+});
 
 it("balances only walk-in cash at that location and shows card receipts and included tax separately", () => {
   const [day] = counterDays([

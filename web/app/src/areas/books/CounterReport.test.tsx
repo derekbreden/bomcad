@@ -6,7 +6,7 @@ import { ReportsCpaView } from "./ReportsCpaView";
 
 const tender = {
   company: "US01", currency: "USD", plant: "Main", part_id: "FF-R", payment: "cash",
-  total_cost: "11.25", storage_location: "Lights",
+  total_cost: "11.25", storage_location: "Lights", unit: "ea",
 };
 const light = {
   invoice_id: "RC-301", date: "2026-03-02", status: "paid", amount_paid: "25.80", grand_total: "25.80",
@@ -68,7 +68,7 @@ it("keeps sales, store credit issued and credit applied on their own days in Boo
   expect(returned).toContain("-$24.00");
   expect(returned).toContain("Tax after returns");
   expect(returned).toContain("-$1.80");
-  expect(returned).toContain("1 × Rear light · Return on RC-301");
+  expect(returned).toContain("1 × Rear light · FF-R · Return on RC-301");
   select(2);
   expect(screen.queryByRole("button", { name: "CM-1" })).toBeNull();
   click("Count cash");
@@ -153,16 +153,19 @@ it("resumes the drawer and terminal drafts after reloading a day and flags chang
 
 it("identifies the returned item on a mixed receipt on screen and on paper", async () => {
   const print = vi.spyOn(exports, "printLedgerTable").mockReturnValue(true);
-  const returned = { line_no: 2, credit_id: "CM-TUBE", quantity: "1", date: light.date };
+  const returned = { line_no: 2, credit_id: "CM-CABLE", quantity: "0.75", date: light.date };
   shop([
     { ...light, grand_total: "38.25", amount_paid: "38.25",
-      counter_sale: { ...tender, part_id: undefined, items: [{ part_id: "FF-R" }, { part_id: "TUBE-700" }], returns: [returned] },
-      lines: [...light.lines, { description: "Presta tube", unit_price: "12.45", quantity: "1" }] },
+      counter_sale: { ...tender, part_id: undefined,
+        items: [{ part_id: "FF-R", unit: "ea" }, { part_id: "CAB", unit: "m", lot_id: "A" }], returns: [returned] },
+      lines: [...light.lines, { description: "Brake cable", unit_price: "16.60", quantity: "0.75" }] },
     { invoice_id: returned.credit_id, date: light.date, grand_total: "-12.45", tax_amount: "0", open_amount: "-12.45" },
   ]);
-  expect(await screen.findByText("1 × Presta tube")).toBeVisible();
+  expect(await screen.findByText("0.75 m × Brake cable · CAB · Lot A")).toBeVisible();
+  expect(screen.getByText("0.75 m × $16.60")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Print day" }));
   const copy = JSON.stringify(print.mock.calls[0][0]);
-  expect(copy).toContain("1 × Presta tube · Return on RC-301");
-  expect(copy).not.toContain("1 × Rear light · Return");
+  expect(copy).toContain("Brake cable · CAB · Lot A · 0.75 m × $16.60");
+  expect(copy).toContain("0.75 m × Brake cable · CAB · Lot A · Return on RC-301");
+  expect(copy).not.toContain("Rear light · FF-R · Return");
 });

@@ -29,6 +29,14 @@ export interface CounterDay {
   unresolved: string[];
 }
 
+export function counterDocuments<T extends Invoice>(invoices: T[]) {
+  const memos = new Set<string>();
+  for (const invoice of invoices) {
+    for (const returned of invoice.counterSale?.returns ?? []) memos.add(returned.credit_id);
+  }
+  return invoices.filter(row => row.counterSale || memos.has(row.id));
+}
+
 export function counterDays(invoices: Invoice[]) {
   const documents = new Map(invoices.map(row => [row.id, row]));
   const days = new Map<string, CounterDay>();

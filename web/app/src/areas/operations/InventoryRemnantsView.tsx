@@ -38,7 +38,9 @@ import { OpeningStock } from "./OpeningStock";
 import { formatQty, shelfBalance, shelfLocations, stockLabel } from "./shelfAvailability";
 import { extractLiveStock, normalizeBucket, shelfQueries } from "./shelfData";
 import { formatItemCategoryLabel, shelfMatch } from "./shelfSearch";
-import { counterKey, pendingSale } from "./counterCheckout";
+import { ChooseReplacement } from "./ChooseReplacement";
+import type { AvailableCredit } from "./CounterCreditPicker";
+import { canTakePayment, counterKey, pendingSale } from "./counterCheckout";
 import { CounterSaleDrawer, counterShelves, type CounterItem } from "./CounterSale";
 import { useTransferRequest } from "./useTransferRequest";
 import { DrawerModal } from "../../components/DrawerModal";
@@ -672,9 +674,10 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   const canCount = liveAuthenticated && canPostStock && !caps.is_agent;
   const canAddItem = inBrowserSample || (canCount && (caps.can_edit_engineering_master || caps.is_admin));
   const canSellHere = inBrowserSample ? activeTenant === sampleCompanies.smb_general.slug
-    : canCount && caps.can_write_sales && caps.can_post_invoice && caps.can_post_journal;
+    : liveAuthenticated && canTakePayment(caps);
   const canHold = inBrowserSample ? canSellHere : liveAuthenticated && caps.can_write_sales && !caps.is_agent;
-  const [selling, setSelling] = useState<(CounterItem & { hold?: boolean }) | null>(null);
+  const [selling, setSelling] = useState<(CounterItem & { hold?: boolean; credit?: AvailableCredit }) | null>(null);
+  const [replacement, setReplacement] = useState<string>();
   const [counting, setCounting] = useState<CountItem | "new" | null>(null);
   const [importingStock, setImportingStock] = useState(false);
   const canApprovePo = !inBrowserSample && (!isLiveServerConnected || caps.can_approve_po || caps.can_manage_procurement);
@@ -890,6 +893,11 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       }
     }
     if (section === "stock") {
+      const memo = consumeNavHint(`bomcad.inventory.exchange.${activeTenant}.${activeCompany}`);
+      if (memo) {
+        setReplacement(memo);
+        hintedTab = "shelf";
+      }
       const item = consumeNavHint(`bomcad.inventory.item.${activeTenant}.${activeCompany}`);
       if (item) {
         setShelfSearch({ partId: item });
@@ -978,6 +986,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     if (mountedTenantKeyRef.current === key) return;
     mountedTenantKeyRef.current = key;
 
+    setReplacement(undefined);
     const consumed = applyInventoryNavHints();
     if (!consumed && Date.now() - lastAppliedNavHintAtRef.current > 2000) {
       setSubtab(section === "purchasing" ? "purchasing" : wantHana ? "hana-mmbe" : "shelf");
@@ -3279,13 +3288,19 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       if (exclude.has(row.partId) || row.available <= 0 || !matches(row) || !itemEntryById.has(row.partId)
           || !["purchased", "manufactured", "raw_bar_stock"].includes(row.itemKind)) continue;
       const shelves = counterShelves(row.positions, row.availability.supply)
-        .filter(source => source.plant === plant && Number(source.available) > 0);
+        .filter(source => (!plant || source.plant === plant) && Number(source.available) > 0);
       if (shelves.length) results.push({
         partId: row.partId, name: row.name, unit: row.unit, price: sellingPrice(row.partId), shelves,
       });
       if (results.length >= 12) break;
     }
     return results;
+  };
+
+  const showReceipts = (search = "") => {
+    clearInspected();
+    emitNavHints({ [`bomcad.books.receipts.${activeTenant}`]: search.trim() });
+    navigate("books.money-in");
   };
 
   const openShelfOrder = (id: string) => {
@@ -3845,7 +3860,15 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
 
       {subtab === "shelf" && (
         <div data-testid="inv-shelf-panel" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
-          {selling && (selling.hold ? canHold : canSellHere) && <CounterSaleDrawer key={activeTenant} item={selling} hold={selling.hold} find={findForSale}
+          {replacement && canSellHere && <ChooseReplacement id={replacement} company={activeCompany} currency={companyCurrency}
+            pending={!!waiting} loading={shelfLoading} failed={itemsQuery.isError || stockQuery.isError}
+            find={search => findForSale(search, "", new Set())}
+            onClose={() => setReplacement(undefined)} onPick={(item, credit) => {
+              setReplacement(undefined);
+              setSelling({ ...item, credit });
+            }} />}
+          {selling && (selling.hold ? canHold : canSellHere) && <CounterSaleDrawer key={activeTenant} item={selling} hold={selling.hold}
+            replacementCredit={selling.credit} find={findForSale}
             company={activeCompany} currency={companyCurrency}
             onClose={() => setSelling(null)}
             onOrder={(plant, part) => startOrder(part || selling.partId, plant || shelfPlantFilter)}
@@ -3918,6 +3941,9 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                   )}
                 </div>
               )}
+              {canSellHere && <button type="button" className="btn btn-sm" onClick={() => showReceipts()}>
+                <ReceiptText size={13} />Receipts &amp; returns
+              </button>}
               <div className="ops-filter-fields">
                 {availableShelfPlants.length > 1 && (
                   <select
@@ -3952,7 +3978,11 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
 
             {filteredShelfRows.length === 0 ? (
               <div className="ops-empty">
-                <p className="ops-empty-text">No parts match.</p>
+                <p className="ops-empty-text">No items match.</p>
+                {canSellHere && typeof shelfSearch === "string" && shelfSearch.trim() &&
+                  <button type="button" className="btn" onClick={() => showReceipts(shelfSearch)}>
+                    Find “{shelfSearch.trim()}” in receipts
+                  </button>}
               </div>
             ) : (
               <div className="table-wrap">

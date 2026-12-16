@@ -1,8 +1,12 @@
 import type { QueryClient } from "@tanstack/react-query";
-import type { SalesOrderDiagnosticsResponse } from "../../types/domain";
+import type { CapabilityMap, SalesOrderDiagnosticsResponse } from "../../types/domain";
 import type { BasketRequest, SaleRequest } from "../../types/counter";
 import type { CounterItem } from "./CounterSale";
 import { decimal } from "../books/receiptAmounts";
+
+export function canTakePayment(caps: CapabilityMap) {
+  return !caps.is_agent && caps.can_post_stock && caps.can_write_sales && caps.can_post_invoice && caps.can_post_journal;
+}
 
 export interface PickupCheckout {
   key: string;
@@ -26,6 +30,7 @@ export function counterKey(tenant: string, company: string, user?: string) {
 interface PendingSale {
   request: SaleRequest | BasketRequest;
   pickup?: PickupCheckout;
+  creditIssued?: string;
 }
 
 export function pendingSale(key: string): PendingSale | undefined {

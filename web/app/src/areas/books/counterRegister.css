@@ -1,0 +1,75 @@
+.counter-register {
+  container: receipts / inline-size;
+}
+
+@container receipts (max-width: 870px) {
+  .counter-register .data-table.stack-on-phone,
+  .counter-register .data-table.stack-on-phone tbody {
+    display: block;
+    min-width: 0;
+    width: 100%;
+  }
+
+  .counter-register .data-table.stack-on-phone thead,
+  .counter-register .data-table.stack-on-phone td[data-label]::before {
+    display: none;
+  }
+
+  .counter-register .data-table.stack-on-phone tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, max-content);
+    grid-template-areas:
+      "item total"
+      "number status"
+      "date status"
+      "actions actions";
+    align-items: start;
+    gap: 3px 10px;
+    height: auto;
+    padding: 12px var(--card-pad);
+    border-bottom: 1px solid var(--line-subtle);
+    border-top: none;
+  }
+
+  .counter-register .data-table.stack-on-phone td[data-column] {
+    display: block;
+    padding: 0;
+    width: auto;
+    min-width: 0;
+    border: 0;
+    text-align: left;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .counter-register .data-table td[data-column="customer"] {
+    grid-area: item;
+    font-weight: 600;
+  }
+
+  .counter-register .data-table td[data-column="id"] {
+    grid-area: number;
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+  }
+
+  .counter-register .data-table td[data-column="id"] .mono {
+    font-weight: 400;
+    white-space: normal;
+  }
+
+  .counter-register .data-table td[data-column="dueDate"] { grid-area: date; }
+  .counter-register .data-table td[data-column="status"] { grid-area: status; justify-self: end; }
+  .counter-register .data-table.stack-on-phone td[data-column="balanceDue"] {
+    grid-area: total;
+    text-align: right;
+    font-weight: 600;
+  }
+  .counter-register .data-table.stack-on-phone td[data-column="actions"] {
+    grid-area: actions;
+    text-align: right;
+    margin-top: 5px;
+  }
+  .counter-register .cell-muted { font-weight: 400; }
+  .counter-register .data-table td[colspan] { grid-column: 1 / -1; }
+}

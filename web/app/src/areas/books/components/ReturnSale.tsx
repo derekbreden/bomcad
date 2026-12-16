@@ -8,6 +8,7 @@ import { currencyMinorUnits, formatMoney, formatShortDate, parseDecimal, todayIs
 import { useAppState } from "../../../state/AppStateContext";
 import type { CounterSale } from "../../../types/counter";
 import { creditNumber, decimal, moneyString, returnAmounts } from "../receiptAmounts";
+import { countedUnit, itemQuantity, receiptItems } from "../receiptItems";
 import { ContactPickerField, contactIdForName } from "./ContactsBookPanel";
 import "./creditForm.css";
 
@@ -27,23 +28,26 @@ function priorReturns(receipt: Receipt, index: number) {
 }
 
 function available(receipt: Receipt, index: number) {
-  const sold = parseDecimal(receipt.lines?.[index]?.quantity);
-  const returned = priorReturns(receipt, index).reduce((sum, r) => sum + parseDecimal(r.quantity), 0);
-  return Number((sold - returned).toFixed(6));
+  const sold = decimal(receipt.lines?.[index]?.quantity ?? "", 6) ?? 0n;
+  return priorReturns(receipt, index).reduce((left, r) => left - (decimal(r.quantity, 6) ?? 0n), sold);
+}
+
+function initialQuantity(left: bigint) {
+  return left >= 1000000n ? "1" : itemQuantity(moneyString(left, 6));
 }
 
 export function remainingOnReceipt(receipt: Receipt) {
-  return receipt.lines?.some((_, i) => available(receipt, i) > 0);
+  return receipt.lines?.some((_, i) => available(receipt, i) > 0n);
 }
 
 interface Props {
   receipt: Receipt;
   onClose: () => void;
-  onPosted: (date: string, id: string) => void;
+  onPosted: (date: string, id: string, stock: string) => void;
 }
 
 export function ReturnSale({ receipt, onClose, onPosted }: Props) {
-  const { activeTenant, pushToast } = useAppState();
+  const { activeTenant } = useAppState();
   const client = useQueryClient();
   const [id] = useState(creditNumber);
   const { credit, pickup } = receipt.counterSale ?? {};
@@ -51,25 +55,30 @@ export function ReturnSale({ receipt, onClose, onPosted }: Props) {
   const [name, setName] = useState((pickup ? receipt.customer : credit?.customer_name) ?? "");
   const [day, setDay] = useState(() => [todayIsoDate(), receipt.issueDate].sort()[1]);
   const [destination, setDestination] = useState("fg");
-  const [index, setIndex] = useState(() => Math.max(0, receipt.lines?.findIndex((_, i) => available(receipt, i) > 0) ?? 0));
-  const remaining = available(receipt, index);
-  const [quantity, setQuantity] = useState(String(Math.min(1, remaining)));
+  const balances = receipt.lines?.map((_, i) => available(receipt, i)) ?? [];
+  const [index, setIndex] = useState(() => Math.max(0, balances.findIndex(left => left > 0n)));
+  const remaining = balances[index] ?? 0n;
+  const [quantity, setQuantity] = useState(() => initialQuantity(remaining));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const line = receipt.lines?.[index];
   const sale = receipt.counterSale;
+  const items = receiptItems(sale, receipt.lines);
+  const line = items[index];
   if (!sale || !line) return null;
   const { currency } = sale;
   const details = sale.items?.[index];
   const stock = sale.items ? details : sale;
   if (!stock) return null;
-  const { unit, storage_location: shelf, serial_no: serial, lot_id: lot } = stock;
+  const { unit, shelf } = line;
+  const whole = !!stock.serial_no || countedUnit(unit);
+  const step = whole ? 1 : 0.000001;
   const digits = currencyMinorUnits(currency);
   const tax = details?.tax_amount ?? receipt.taxAmount ?? "0";
   const subtotal = details && decimal(details.subtotal, digits);
   const included = decimal(tax, digits);
   const paid = details ? (subtotal && included !== null ? moneyString(subtotal + included, digits) : "") : receipt.total;
-  const totals = returnAmounts(line.quantity, priorReturns(receipt, index).map(r => r.quantity), quantity, paid, tax, currency);
+  const totals = whole && decimal(quantity, 0) === null ? undefined :
+    returnAmounts(line.quantity, priorReturns(receipt, index).map(r => r.quantity), quantity, paid, tax, currency);
   const valid = totals && parseDecimal(totals.credit) > 0 && name.trim() && day >= receipt.issueDate;
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -87,9 +96,8 @@ export function ReturnSale({ receipt, onClose, onPosted }: Props) {
       else await bomcadApi.booksOp(activeTenant, "books.invoices.credit", request);
       await Promise.all(["books-invoices", "statements", "overview", "ledger-stock", "ledger-movements",
         "ledger-reconcile", "ops-multi-plant-stock"].map(key => client.invalidateQueries({ queryKey: [key, activeTenant] })));
-      pushToast({ tone: "ok", title: name.trim() + " has " + formatMoney(totals.credit, currency) + " in credit",
-        detail: destination === "fg" ? quantity + " × " + line.description + " back in " + shelf : "Held for inspection at " + shelf });
-      onPosted(day, id);
+      const result = destination === "fg" ? "Restocked at " : "Held for inspection at ";
+      onPosted(day, id, itemQuantity(quantity, unit) + " × " + line.name + " · " + result + shelf);
       onClose();
     } catch (err) {
       setError(formatApiError(err).message);
@@ -109,23 +117,22 @@ export function ReturnSale({ receipt, onClose, onPosted }: Props) {
         <select className="select" disabled={busy} value={index} onChange={event => {
           const next = Number(event.target.value);
           setIndex(next);
-          setQuantity(String(Math.min(1, available(receipt, next))));
+          setQuantity(initialQuantity(balances[next]));
         }}>
-          {receipt.lines?.map((item, i) => <option key={i} value={i} disabled={available(receipt, i) <= 0}>
-            {[i + 1, item.description, sale.items?.[i].storage_location, sale.items?.[i].lot_id,
-              sale.items?.[i].serial_no, available(receipt, i) <= 0 && "Returned"].filter(Boolean).join(" · ")}
+          {items.map((item, i) => <option key={i} value={i} disabled={balances[i] <= 0n}>
+            {item.name} · {balances[i] <= 0n ? "Returned" : item.quantityLabel + " sold"} · {item.code}
           </option>)}
         </select>
       </label>}
-      <div>{!sale.items && <strong>{line.description}</strong>}
-        <div className="cell-muted">{receipt.id} · {formatShortDate(receipt.issueDate, true)}</div>
-        {[stock.part_id, lot && "Lot " + lot, serial && "Serial " + serial].filter(Boolean).join(" · ")}
+      <div>{!sale.items && <strong>{line.name}</strong>}
+        <div>{line.code} · {shelf}</div>
+        <div className="cell-muted">{!sale.items && line.quantityLabel + " sold · "}{receipt.id} · {formatShortDate(receipt.issueDate, true)}</div>
       </div>
       <div className="form-grid">
         <div className="field">
-          <label htmlFor="back-qty">Return quantity · {remaining}{unit === "ea" ? "" : " " + unit} available</label>
-          <input id="back-qty" className="input" type="number" inputMode="decimal" value={quantity} required
-            min={unit === "ea" ? 1 : 0.000001} max={remaining} step={unit === "ea" ? 1 : 0.000001}
+          <label htmlFor="back-qty">Return quantity · {itemQuantity(moneyString(remaining, 6), unit)} available</label>
+          <input id="back-qty" className="input" type="number" inputMode={whole ? "numeric" : "decimal"} value={quantity} required
+            min={step} max={moneyString(remaining, 6)} step={step}
             onChange={e => setQuantity(e.target.value)} />
         </div>
         <div className="field">
@@ -157,7 +164,7 @@ export function ReturnSale({ receipt, onClose, onPosted }: Props) {
         <dt>Item</dt><dd className="money">{formatMoney(totals.subtotal, currency)}</dd>
         <dt>Sales tax</dt><dd className="money">{formatMoney(totals.tax, currency)}</dd>
         <dt>Store credit</dt><dd className="money">{formatMoney(totals.credit, currency)}</dd>
-      </dl> : <p role="alert">{remaining > 0 ? "Check the quantity on this receipt." : "Everything on this receipt has been returned."}</p>}
+      </dl> : <p role="alert">{remaining > 0n ? "Check the quantity on this receipt." : "Everything on this receipt has been returned."}</p>}
       {error && <p role="alert">{error}</p>}
     </form>
   </DrawerModal>;

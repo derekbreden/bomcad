@@ -17,6 +17,7 @@ interface DataTableProps<T extends object> {
   selectedId?: string | null;
   onSelectRow?: (row: T) => void;
   searchPlaceholder?: string;
+  initialSearch?: string;
   toolbarRight?: React.ReactNode;
   emptyMessage?: string;
   compactHeader?: boolean;
@@ -29,12 +30,13 @@ export function DataTable<T extends object>({
   selectedId,
   onSelectRow,
   searchPlaceholder,
+  initialSearch = "",
   toolbarRight,
   emptyMessage = "No matching records.",
   compactHeader = false,
 }: DataTableProps<T>) {
   const [sorting, setSorting] = useState<SortingState>([]);
-  const [globalFilter, setGlobalFilter] = useState("");
+  const [globalFilter, setGlobalFilter] = useState(initialSearch);
 
   const memoColumns = useMemo(() => columns, [columns]);
 
@@ -177,6 +179,7 @@ export function DataTable<T extends object>({
                       return (
                         <td
                           key={cell.id}
+                          data-column={cell.column.id}
                           className={className || undefined}
                           data-label={!isActions && typeof header === "string" && header ? header : undefined}
                         >

@@ -2,7 +2,8 @@ import { useState } from "react";
 import { formatMoney } from "../../lib/format";
 import type { SaleLine } from "../../types/counter";
 import type { CounterItem } from "./CounterSale";
-import { saleTotals } from "../books/receiptAmounts";
+import { decimal, saleTotals } from "../books/receiptAmounts";
+import { countedUnit, itemCode, itemQuantity } from "../books/receiptItems";
 
 export interface BasketRow {
   item: CounterItem;
@@ -15,13 +16,9 @@ export function basketRow(item: CounterItem, quantity = "1"): BasketRow {
   return { item, quantity, unit_price: item.price, location: item.shelves.length === 1 ? "0" : "" };
 }
 
-function counted(item: CounterItem) {
-  return ["ea", "pair", "set", "pack", "roll"].includes(item.unit.toLowerCase());
-}
-
 function issue({ item, location, quantity }: BasketRow) {
   const shelf = location && item.shelves[Number(location)];
-  if (counted(item) && !Number.isInteger(Number(quantity))) return "Enter a whole quantity.";
+  if (quantity && countedUnit(item.unit) && decimal(quantity, 0) === null) return "Enter a whole quantity.";
   if (shelf && Number(quantity) > Number(shelf.available)) {
     return shelf.available + " " + item.unit + " available after orders and reserves.";
   }
@@ -45,21 +42,25 @@ function locationName(shelf: CounterItem["shelves"][number], plants: boolean) {
     shelf.serialNo && "Serial " + shelf.serialNo].filter(Boolean).join(" · ");
 }
 
+function shelfLabel(item: CounterItem, pickup = false) {
+  if (item.shelves.length !== 1) return item.partId;
+  const [shelf] = item.shelves;
+  return [itemCode(item.partId, shelf.lotId, shelf.serialNo), pickup && shelf.plant,
+    shelf.storageLocation].filter(Boolean).join(" · ");
+}
+
 interface Props {
   rows: BasketRow[];
   currency: string;
   pickup: boolean;
   holding: boolean;
-  find?: (search: string, plant: string, exclude: Set<string>) => CounterItem[];
+  onAdd?: (plant: string) => void;
   onChange: (rows: BasketRow[]) => void;
 }
 
-export function CounterBasket({ rows, currency, pickup, holding, find, onChange }: Props) {
-  const [search, setSearch] = useState<string>();
+export function CounterBasket({ rows, currency, pickup, holding, onAdd, onChange }: Props) {
   const first = rows[0];
   const plant = first.location && first.item.shelves[Number(first.location)]?.plant;
-  const options = search !== undefined && find && plant
-    ? find(search, plant, new Set(rows.map(r => r.item.partId))) : undefined;
   return <>
     {rows.map((row, index) => {
       const { item, quantity, unit_price: price, location } = row;
@@ -72,7 +73,7 @@ export function CounterBasket({ rows, currency, pickup, holding, find, onChange 
         <div className="stock-entry-row">
           <div>
             <strong>{item.name}</strong>
-            <div className="cell-muted">{item.partId}{item.shelves.length === 1 && shelf && " · " + locationName(shelf, pickup)}</div>
+            <div className="cell-muted">{shelfLabel(item, pickup)}</div>
           </div>
           {rows.length > 1 && <button type="button" className="btn-link" aria-label={"Remove " + item.name}
             onClick={() => onChange(rows.filter(r => r !== row))}>Remove</button>}
@@ -91,7 +92,7 @@ export function CounterBasket({ rows, currency, pickup, holding, find, onChange 
           <strong className="money">{subtotal ? formatMoney(subtotal, currency) : "—"}</strong>
         </div> : <div className="stock-entry-pair">
           <label className="field">Quantity ({item.unit})
-            <input className="input" required inputMode={counted(item) ? "numeric" : "decimal"} value={quantity}
+            <input className="input" required inputMode={countedUnit(item.unit) ? "numeric" : "decimal"} value={quantity}
               readOnly={!!shelf?.serialNo} onChange={e => change({quantity: e.target.value})} />
           </label>
           <label className="field">Unit price ({currency})
@@ -106,24 +107,46 @@ export function CounterBasket({ rows, currency, pickup, holding, find, onChange 
         )}
       </div>;
     })}
-    {find && !pickup && !holding && plant && (options ?
-      <div className="stock-credit-options">
-        <label className="field">Add another item
-          <input className="input" autoFocus type="search" autoComplete="off" value={search}
-            placeholder="Item or location" onChange={e => setSearch(e.target.value)}
-            onKeyDown={e => { if (e.key === "Enter") e.preventDefault(); }} />
-        </label>
-        {options.length ? <div className="stock-credit-results">
-          {options.map(option => <button className="stock-credit-option" type="button" key={option.partId}
-            onClick={() => { onChange([...rows, basketRow(option)]); setSearch(undefined); }}>
-            <span>{option.name}</span>
-            <strong>{option.price ? formatMoney(option.price, currency) : "Set price"}</strong>
-            <span className="cell-muted">{option.partId} · {option.shelves.map(s => s.storageLocation).join(", ")}</span>
-          </button>)}
-        </div> : <div role="status">No other items available here.</div>}
-        <button type="button" className="btn-link" onClick={() => setSearch(undefined)}>Cancel</button>
-      </div> :
-      <button type="button" className="btn-link basket-add" onClick={() => setSearch("")}>Add another item</button>
+    {onAdd && !pickup && !holding && plant && (
+      <button type="button" className="btn-link basket-add" onClick={() => onAdd(plant)}>Add another item</button>
     )}
   </>;
+}
+
+export function CounterItemChoices({ items, currency, onPick }: {
+  items: CounterItem[]; currency: string; onPick: (item: CounterItem) => void;
+}) {
+  if (!items.length) return <div role="status">No matching items available here.</div>;
+  return <div className="stock-credit-results">
+    {items.map(item => <button className="stock-credit-option" type="button" key={item.partId}
+      onClick={() => onPick(item)}>
+      <span>{item.name}</span>
+      <strong>{item.price ? formatMoney(item.price, currency) + (item.unit === "ea" ? "" : " / " + item.unit) : "Set price"}</strong>
+      <span className="cell-muted">{shelfLabel(item)}
+        {item.shelves.length > 1 && " · " + [...new Set(item.shelves.map(s => s.storageLocation))].join(", ")}</span>
+    </button>)}
+  </div>;
+}
+
+export function AddCounterItem({ rows, currency, plant, find, onPick, onCancel }: {
+  rows: BasketRow[]; currency: string; plant: string;
+  find: (search: string, plant: string, exclude: Set<string>) => CounterItem[];
+  onPick: (item: CounterItem) => void; onCancel: () => void;
+}) {
+  const [search, setSearch] = useState("");
+  const items = find(search, plant, new Set(rows.map(row => row.item.partId)));
+  return <div className="stock-entry">
+    <label className="field">Add another item
+      <input className="input" autoFocus type="search" autoComplete="off" value={search}
+        placeholder="Item or location" onChange={e => setSearch(e.target.value)} />
+    </label>
+    <CounterItemChoices items={items} currency={currency} onPick={onPick} />
+    <button type="button" className="btn" onClick={onCancel}>Cancel</button>
+    <div className="cell-muted">
+      <strong>In basket</strong>
+      {rows.map(({ item, quantity }) => <div key={item.partId}>
+        {quantity ? itemQuantity(quantity, item.unit) : "—"} × {item.name} · {item.partId}
+      </div>)}
+    </div>
+  </div>;
 }

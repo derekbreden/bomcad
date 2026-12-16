@@ -70,7 +70,7 @@ it("checks an interrupted payment with the same receipt after reopening an empty
     });
   const { unmount } = open();
   enter("Quantity (ea)", "2");
-  enter("Payment received", "card");
+  enter("Payment method", "card");
   const submit = screen.getByRole("button", { name: "Record card payment" });
   expect(submit).toBeDisabled();
   enter("Sales tax (%)", "8.25");
@@ -102,7 +102,7 @@ it("keeps the entire receipt for a retry even when reopened from the second item
   const { unmount } = renderLive("cycles", "smb_general",
     <CounterSaleDrawer item={item} company="US01" currency="USD" find={() => [patch]}
       onOrder={vi.fn()} onSaved={vi.fn()} onClose={vi.fn()} />);
-  enter("Payment received", "card");
+  enter("Payment method", "card");
   enter("Sales tax (%)", "0");
   fireEvent.click(screen.getByRole("button", { name: "Add another item" }));
   fireEvent.click(screen.getByRole("button", { name: /Puncture kit/ }));
@@ -165,7 +165,7 @@ const paid = (payment: "cash" | "card" | "credit", cash_tendered?: string) => {
 };
 
 async function pickCredit() {
-  enter("Payment received", "credit");
+  enter("Payment method", "credit");
   fireEvent.click(await screen.findByRole("button", { name: /Nell West.*CM-501/ }));
 }
 
@@ -182,12 +182,14 @@ it("spends the taxed price from the chosen customer's credit and keeps the remai
   open({ ...item, price: "11.50" });
   enter("Sales tax (%)", "8.25");
   expect(post).not.toHaveBeenCalled();
-  enter("Payment received", "credit");
+  enter("Payment method", "credit");
   const search = await screen.findByLabelText("Find store credit");
   expect(post).toHaveBeenCalledWith("cycles", "books.invoices.list", {
     company: "US01", as_of: expect.stringMatching(/^\d{4}-\d\d-\d\d$/),
   });
   expect(screen.getAllByRole("button", { name: /CM-/ })).toHaveLength(2);
+  expect(screen.getByRole("button", { name: /CM-501/ })).toHaveTextContent("CM-501 · Jan 5, 2026");
+  expect(screen.getByRole("dialog")).not.toHaveTextContent(/NW-[12]/);
   fireEvent.change(search, { target: { value: "west nell" } });
   expect(screen.getAllByRole("button", { name: /Nell West/ })).toHaveLength(2);
   enter("Find store credit", "cm-501");
@@ -199,9 +201,11 @@ it("spends the taxed price from the chosen customer's credit and keeps the remai
   expect(screen.queryByLabelText("Cash received")).toBeNull();
   const form = screen.getByRole("dialog");
   expect(form).toHaveTextContent("Sales tax $0.95");
-  expect(form).toHaveTextContent("Available credit$25.98");
-  expect(form).toHaveTextContent("Store credit used$12.45");
-  expect(form).toHaveTextContent("Credit left$13.53");
+  expect(form).toHaveTextContent("CM-501 · Jan 5, 2026");
+  expect(form).toHaveTextContent("Credit available$25.98");
+  expect(form).toHaveTextContent("Credit to use$12.45");
+  expect(form).toHaveTextContent("Credit after sale$13.53");
+  expect(form).not.toHaveTextContent(/NW-1|Store credit used|Credit left/);
   fireEvent.click(submit);
   const receipt = await screen.findByRole("dialog", { name: "Paid receipt" });
   expect(post).toHaveBeenCalledWith("cycles", "books.counter.sale", expect.objectContaining({
@@ -209,8 +213,10 @@ it("spends the taxed price from the chosen customer's credit and keeps the remai
     credit: { ...destination, available: "25.98", amount: "12.45" },
   }));
   expect(receipt).toHaveTextContent("Total paid$12.45");
+  expect(receipt).toHaveTextContent("CM-501 · Jan 5, 2026");
   expect(receipt).toHaveTextContent("Store credit used$12.45");
-  expect(receipt).toHaveTextContent("Credit left$13.53");
+  expect(receipt).toHaveTextContent("Credit left at sale$13.53");
+  expect(receipt).not.toHaveTextContent(/NW-1|Credit to use|Credit after sale/);
   expect(receipt).not.toHaveTextContent("Paid by card");
   expect(receipt).not.toHaveTextContent("Cash received");
 });
@@ -222,7 +228,11 @@ it.each(["cash", "card"] as const)("takes only the remaining amount by %s after 
     .mockResolvedValueOnce(paid(payment, cash ? "20.00" : undefined));
   open();
   await pickCredit();
+  expect(screen.getByRole("dialog")).toHaveTextContent("Credit available$13.53");
+  expect(screen.getByRole("dialog")).not.toHaveTextContent(/Credit to use|Credit after sale|Store credit used/);
   enter("Sales tax (%)", "8.25");
+  expect(screen.getByRole("dialog")).toHaveTextContent("Credit to use$13.53");
+  expect(screen.getByRole("dialog")).toHaveTextContent("Credit after sale$0.00");
   expect(screen.getByRole("dialog")).toHaveTextContent("Balance due$12.45");
   expect(screen.getByLabelText("Pay balance by")).toHaveValue("");
   expect(screen.getByRole("button", { name: "Record credit sale" })).toBeDisabled();
@@ -241,7 +251,7 @@ it.each(["cash", "card"] as const)("takes only the remaining amount by %s after 
     amount_paid: "25.98", payment, cash_tendered: cash ? "20.00" : undefined,
     credit: { ...destination, available: "13.53", amount: "13.53" },
   }));
-  expect(receipt).toHaveTextContent("Credit left$0.00");
+  expect(receipt).toHaveTextContent("Credit left at sale$0.00");
   expect(receipt).toHaveTextContent("Total paid$25.98");
   expect(receipt).toHaveTextContent(cash ? "Cash applied$12.45" : "Paid by card$12.45");
   if (cash) expect(receipt).toHaveTextContent("Change due$7.55");
@@ -277,10 +287,12 @@ it("preserves the memo and payment split on a disconnected receipt retry", async
   expect(await screen.findByRole("alert")).toHaveTextContent("No confirmation");
   unmount();
   open();
-  expect(await screen.findByText(/Nell West · CM-501/)).toBeVisible();
+  expect(await screen.findByText("Nell West · CM-501 · Jan 5, 2026")).toBeVisible();
   expect(screen.getByRole("dialog")).toHaveTextContent("Card$12.45");
   fireEvent.click(screen.getByRole("button", { name: "Retry $25.98 sale" }));
-  expect(await screen.findByRole("dialog", { name: "Paid receipt" })).toHaveTextContent("Paid by card$12.45");
+  const receipt = await screen.findByRole("dialog", { name: "Paid receipt" });
+  expect(receipt).toHaveTextContent("Paid by card$12.45");
+  expect(receipt).toHaveTextContent("CM-501 · Jan 5, 2026");
   expect(post.mock.calls[2]).toEqual(post.mock.calls[1]);
 });
 
