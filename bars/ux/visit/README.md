@@ -9,13 +9,19 @@ Codex session. It runs on demand.
 node bars/ux/visit.mjs --help
 node bars/ux/visit.mjs Jo --preview
 node bars/ux/visit.mjs --again .local/visits/Jo-XXXXXX --preview
-node bars/ux/visit.mjs --again .local/visits/Jo-XXXXXX
+node bars/ux/visit.mjs --again .local/visits/Jo-YYYYYY
 ```
 
-Use the actual directory printed by the first command that runs Jo. Change the product itself
-between visits. A repeat passes along only the original situation, query, idea of success and
-fallback. It keeps the same search conditions and uses a new person in that role. A run by name
-lets the next reader choose a different beginning.
+Use the directory printed by the preceding visit. Change the product itself between visits.
+Only the situation, query, idea of success and fallback go to the next reader in that role.
+They see search results and can leave immediately.
+
+Start work at the earliest unresolved stop. The terminal, the start of `visit.json` and
+the replay identify the decision and the reader's evidence. Each repeat carries that
+priority forward and checks other repeats of the same visit in the output directory.
+Even a perfect result after help is conditional. A skipped step still needs a trial.
+Compare separate visits [as a builder](../README.md#how-it-is-judged). Only fresh readers
+starting by name can show that the same decision now works unaided.
 
 Open the printed HTML file for the replay. The first doubt, first useful action and decision
 jump to the reader's screenshots. Select a picture to see it full size. Repeats show the visits
@@ -44,7 +50,7 @@ side by side and link to the earlier pictures, so keep the evidence directories 
   can reconsider, go back, search again or stop. External destinations and unsupported actions
   can stop the study. Check the pictures and the recorded limitations before attributing any
   failure to the product. A sample, a guided continuation and a verified personal record answer
-  different questions. Keep the first unaided decision visible in every handoff.
+  different questions.
 
 ## Measuring the loop
 

@@ -5,6 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { prepare } from "./build.mjs";
+import { brief, handoff } from "./handoff.mjs";
 
 const here = import.meta.dirname;
 const people = readFileSync(join(here, "../personas.md"), "utf8").split("\n## ").slice(1);
@@ -64,7 +65,7 @@ async function read(work, home, dir, profile, person, entry, intent, started, si
   return (await exit)[0];
 }
 
-export async function visit(person, { out, entry = "match", intent, fixture, mac = true }) {
+export async function visit(person, { out, entry = "match", intent, series, earlier, fixture, mac = true }) {
   const profile = people[names.indexOf(person)];
   if (!fixture && !profile) throw Error("Choose " + names.join(", "));
   const started = Date.now();
@@ -92,7 +93,9 @@ export async function visit(person, { out, entry = "match", intent, fixture, mac
     const state = JSON.parse(readFileSync(path));
     state.build = build;
     state.totalMs = Date.now() - started;
-    writeFileSync(path, JSON.stringify(state, null, 2));
+    const priority = handoff(state, dir, earlier);
+    writeFileSync(path, JSON.stringify({ priority, series, ...state }, null, 2));
+    console.log(brief(priority));
     if (!state.report) throw Error("Incomplete visit. Do not count as a reader verdict.");
     return dir;
   } finally {

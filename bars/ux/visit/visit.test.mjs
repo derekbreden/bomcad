@@ -1,11 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { digest } from "./build.mjs";
 import { results, origin, searchPage } from "./search.mjs";
-import { finding, sameQuestion } from "./report.mjs";
+import { finding, report } from "./report.mjs";
+import { brief, handoff, repeat, sameQuestion } from "./handoff.mjs";
 import { Preview } from "./desktop.mjs";
 
 function folder(t) {
@@ -50,7 +51,7 @@ const visit = {
   build: { launch: "browser" },
 };
 
-test("Only the same unaided question compares", () => {
+test("Only the same starting circumstances compare", () => {
   assert(sameQuestion(visit, structuredClone(visit)));
   for (const key of Object.keys(visit.intent)) {
     assert(!sameQuestion(visit, { ...visit, intent: { ...visit.intent, [key]: "changed" } }));
@@ -66,4 +67,86 @@ test("Exits, samples, assisted work, broken controls and scripts stay distinct",
   assert.equal(finding({ ...visit, problems: ["Control failed"] }), "Study limitation");
   assert.equal(finding({ ...visit, kind: "script" }), "Scripted check");
   assert.equal(finding({ ...visit, report: null }), "Incomplete visit");
+});
+
+function reader(surfaces, outcome) {
+  const frames = surfaces.map((surface, i) => ({ surface, id: i + 1, file: i + 1 + ".png", actions: [], notice: "" }));
+  const mode = surfaces.includes("Preview") ? "Preview" : "Mac";
+  return { ...structuredClone(visit), entry: "match", frames, build: { mode, commit: "", engine: "", site: "", app: "" },
+    report: { outcome, evidence: frames.length, result: "What happened", verdict: "solid" } };
+}
+
+function record(out, v) {
+  const dir = mkdtempSync(join(out, v.person + "-"));
+  for (const f of v.frames) writeFileSync(join(dir, f.file), "");
+  writeFileSync(join(dir, "visit.json"), JSON.stringify(v));
+  return dir;
+}
+
+test("The first launch refusal leads the comparison even after a successful assisted visit", t => {
+  const out = folder(t);
+  const mac = reader(["Search", "Site", "Mac"], "left");
+  mac.report.doubt = "Why must I create an account?";
+  mac.problems.push("Reflection failed");
+  assert.equal(finding(mac), "Left at first launch");
+  const dir = record(out, mac);
+  const preview = reader(["Search", "Site", "Preview", "Preview"], "done");
+  preview.supplied = true;
+  const next = handoff(preview, "preview", handoff(mac, dir).first);
+  assert.match(brief(next), /^Resolve first · First launch\nLeft .*screen 3 · Why must I create an account/);
+  assert.match(brief(next), /Conditional .*signed in automatically/);
+  assert.deepEqual(handoff({ ...preview, priority: next }, "third").first, next.first);
+  const page = readFileSync(report(out, [{ dir }, { dir: record(out, preview) }]), "utf8");
+  assert(page.indexOf("Resolve first · First launch") > 0);
+  assert.match(page, /Why must I create an account\?[^]*Result after sign-in/);
+  assert.match(page, /<article class="conditional">/);
+  assert.match(page, /<summary>Reader’s own words<\/summary>[^]*solid/);
+});
+
+test("An earlier exit takes priority even when the next comparison starts from the original visit", t => {
+  const out = folder(t);
+  const original = reader(["Search", "Site", "Mac"], "stuck");
+  original.intent = { ...visit.intent, hint: "Previous choice" };
+  const dir = record(out, original);
+  const { intent, series, priority } = repeat(original, dir, out);
+  assert.deepEqual(intent, visit.intent);
+  const exit = reader(["Search", "Search"], "study limit");
+  exit.supplied = true;
+  exit.frames[0].note = "I'll take the spreadsheet.";
+  exit.frames[1].left = true;
+  const earlier = handoff(exit, "exit", priority.first);
+  assert.equal(earlier.first.step, "Search");
+  assert.equal(earlier.first.reason, exit.frames[0].note);
+  assert.equal(earlier.first.screen, 1);
+  record(out, { ...exit, series, priority: earlier });
+  assert.deepEqual(repeat(original, dir, out).priority, earlier);
+  assert.equal(repeat(original, dir + "-independent", out).priority.first.step, "First launch");
+  assert.throws(() => repeat({ ...original, kind: "script" }, dir, out), /completed reader/);
+});
+
+test("Recovering alone, a skipped step and broken controls do not establish a product failure", () => {
+  const recovered = reader(["Search", "Site", "Site"], "done");
+  recovered.report.hesitation = 2;
+  assert.equal(handoff(recovered, "reader").first, undefined);
+  assert.equal(handoff(recovered, "reader").conditional, false);
+  const preview = reader(["Search", "Site", "Preview"], "done");
+  preview.build.launch = "browser";
+  const gap = handoff(preview, "browser");
+  assert.equal(gap.first, undefined);
+  assert(gap.conditional);
+  assert.match(brief(gap), /Mac installation and desktop launch are untested/);
+  assert.doesNotMatch(brief(gap), /signed in automatically/);
+  const incomplete = handoff(reader(["Search", "Site"], "study limit"), "control");
+  assert.equal(incomplete.first, undefined);
+  assert.equal(incomplete.next, "Check the test computer");
+  assert(handoff(reader(["Search", "Trial"], "sample only"), "sample").conditional);
+});
+
+test("The decision screen distinguishes getting the file, opening it and using the app", () => {
+  const v = reader(["Search", "Site", "Site", "Mac", "Mac", "Site"], "stuck");
+  for (const frame of v.frames.slice(2)) frame.downloaded = true;
+  for (const [screen, step] of [[3, "Download"], [4, "First launch"], [5, "App"], [6, "Site"]]) {
+    v.report.evidence = screen;
+    assert.equal(handoff(v, "stuck").first.step, step);
+  }
 });

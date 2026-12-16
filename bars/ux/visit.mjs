@@ -3,6 +3,7 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { root, prepare } from "./visit/build.mjs";
 import { check } from "./visit/check.mjs";
+import { brief, repeat } from "./visit/handoff.mjs";
 import { readVisit, report } from "./visit/report.mjs";
 import { names, visit } from "./visit/run.mjs";
 
@@ -16,7 +17,7 @@ node bars/ux/visit.mjs --again VISIT_DIRECTORY [--preview]
 node bars/ux/visit.mjs --check | --build [--preview]
 
 Choose ${names.join(", ")}. Omit --home to use the closest matching page.
---again repeats only the starting circumstances in a new session.
+--again supplies the earlier situation and query. Subsequent choices are conditional.
 --preview opens the downloaded interface in Chrome against a fresh local server.
 --check drives a scripted route. --build keeps a fresh build without a reader.`;
 
@@ -34,15 +35,12 @@ async function main() {
     return;
   }
   const previous = values.again && readVisit(values.again);
-  if (previous && (previous.kind !== "reader" || !previous.report))
-    throw Error("Choose a completed reader visit.");
   const person = previous?.person ?? positionals[0];
   const entry = previous?.entry ?? (values.home ? "home" : "match");
-  const situation = previous?.intent;
-  const intent = situation && { today: situation.today, query: situation.query,
-    enough: situation.enough, fallback: situation.fallback };
-  const dir = await visit(person, { out, mac, entry, intent, fixture: values.check && check });
-  const sources = [{ dir, label: previous ? "Fresh visit" : values.check ? "Script" : person }];
+  const { intent, series, priority } = previous ? repeat(previous, values.again, out) : {};
+  if (priority) console.log(brief(priority));
+  const dir = await visit(person, { out, mac, entry, intent, series, earlier: priority?.first, fixture: values.check && check });
+  const sources = [{ dir, label: previous ? "Repeated start" : values.check ? "Script" : person }];
   if (previous) sources.unshift({ dir: resolve(values.again), label: "Earlier visit" });
   console.log(report(dir, sources));
 }

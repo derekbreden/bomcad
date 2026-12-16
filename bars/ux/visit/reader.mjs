@@ -36,7 +36,7 @@ const finish = tool("finish", "End the visit for good. Reference screen numbers.
   useful: frame("First screen that answers your question or lets you take a useful action."),
   hesitation: frame("First point of confusion or doubt."),
   draw: impression("What drew you in? Quote the screen."),
-  doubt: impression("What first gave you pause? Include your biggest complaint, any trust problem or words for someone else. Quote the screen."),
+  doubt: impression("If you left or got stuck, what stopped you? Quote that screen. Include your first doubt, any trust problem or words for someone else."),
   delight: impression("What delighted you?"),
   verdict: pick("not ready", "frustrating", "usable but rough", "solid", "ecstatic"),
 });

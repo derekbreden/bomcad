@@ -1,8 +1,8 @@
 # Personas
 
-Each reader of the [cold journey](journey.md) becomes one of these people. A reader gets one
-definition exactly as it stands here and nothing more. What a definition leaves open, the reader
-fills in as that person would.
+Each reader of the [cold journey](journey.md) gets one definition exactly as it stands here.
+The reader fills in what it leaves open, including why they'd go looking for a change.
+When comparing designs, use the starting circumstances that reader chose before seeing results.
 
 When a new area brings people none of these would stand in for, the owner defines another the same
 way.

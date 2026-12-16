@@ -6,7 +6,7 @@ The [README](README.md) says what Bomcad is and where each part lives.
 drive across town for it. Suppose the other clerk has already promised it to someone else.
 The count is still right. The answer to the caller changes.
 
-When designing a way to judge progress, work back from the decision someone has to make.
+When designing a way to judge progress, start with the decision someone faces.
 **What could go wrong for them while every check passes?** Find the quickest trial that
 can still expose that failure. What could you see there that would change what you build next?
 
@@ -34,7 +34,9 @@ Bomcad through daily use is chosen for that person and placed by hand.
 
 - Progress is a difference a person can notice. [The same receipt](bars/ux/README.md#how-it-is-judged)
   can come from very different visits.
-- A reader's report shows how far short the product is. Choose the work from the person's need.
+- [Follow the person forward](bars/ux/README.md#where-to-start) from why they went looking.
+  **Fix the earliest place you lost them first.** Keep it first in every handoff until
+  fresh readers get through it unaided. Everything after a shortcut is conditional.
 - Close a finding where the product allowed it, never with words on the screen.
 - A new area's screens are made of the words, headers, drawers and tables a person already knows.
 

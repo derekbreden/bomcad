@@ -10,8 +10,21 @@ list of findings arrives speaking to whoever wrote the list, and every person af
 around it.
 
 [Written fresh](../written-fresh/README.md) looks at the inside. Bomcad can tie every ledger
-to the penny while the person it was built for closes the tab. What happened today that made
-them look for something better? What would they go back to if they closed it?
+to the penny while the person it was built for closes the tab.
+
+## Where to start
+
+You'd call [Jo](personas.md#jo) to ask if a tube is in stock. Jo would check the shelf.
+What would make Jo sit down and look for a better way to run the shop?
+
+Start before the person knows about Bomcad. How do they get by? What's working well enough
+to keep? Of the reasons someone in their shoes would take time to look around, choose the
+most ordinary and likely. Why now? **If you'd never seen the product, its list of features
+or the change under review, would you still have picked this beginning?**
+
+Follow them forward, one choice at a time. What have they seen that makes the next step
+worth taking? A person comparing prices may have their answer in a minute. How they'd
+handle a return a month into using Bomcad is a separate question.
 
 ## What it asks
 
@@ -63,10 +76,10 @@ nobody chose for them.
 - **Grading your own work.** A reviewer told what was fixed checks the fixes. Start each reader
   in a fresh session. Give them only the materials for their read. Readers can use the same model
   family as builders. Keep the builders' context and other readers' reports out of the session.
-- **The tour.** “Find the reservation screen” gives [Jo](personas.md#jo) both the word and
-  the assurance that the screen exists. “Can you put one aside? I'll be there in twenty
-  minutes” leaves room for Jo to reach for masking tape. A piece of tape with a name on
-  it is a serious alternative to Bomcad.
+- **The tour.** Even after the shop adopts Bomcad, “Find the reservation screen” gives Jo
+  both the word and the assurance that the screen exists. “Can you put one aside? I'll be
+  there in twenty minutes” leaves room for Jo to reach for masking tape. A piece of tape
+  with a name on it is a serious alternative to Bomcad.
 - **Correctness feels like progress.** Ledger, permission and planning defects are real and easy to
   count, so work drifts toward hunting them where no person goes. A wrong number a person meets is
   part of this bar. One found only by reading the code belongs to the engine tests. Work a person
@@ -82,9 +95,19 @@ Imagine three ways to get [this same $24 receipt](../../docs/images/app/shop-pai
 | Jo decides the software is for factories and leaves. Later we open the counter for Jo, who loves it. | **We lost Jo on the site.** The sale took our help. Would a shopkeeper recognize their business here? |
 | Jo picks the Mac download. We hand over a running copy. Jo finds the counter. | **Download and installation are untested.** Can a shopkeeper get from that choice to a working app? |
 
+**Fix the earliest unresolved loss first.** Lead every handoff, even a single line, with
+the decision, what the person saw and why they stopped. If another reader leaves earlier,
+start there. Keep the other findings. Move on when fresh readers facing that decision get
+through it on their own. Success on another route leaves the question open.
+
+Mark where the person stopped in red. Mark a step nobody tried as untested and try it
+before trusting anything beyond it. Everything reached through help or a shortcut is
+yellow at best, even if the reader loves it. A person who doubles back and finds their
+own way has done it unaided.
+
 The download link could be broken in all three. When making a trial faster, ask whose
-time you saved. Reusing a build saves us a compile. Handing Jo a running copy takes away
-the chance to find out where getting started goes wrong.
+time you saved. Build a fresh copy quickly enough to try another idea while keeping the
+reader free to abandon the download.
 
 Five checks, and all five are needed.
 
@@ -120,18 +143,17 @@ is a place the product fell short.
 
 Three jobs, each in its own session.
 
-- **Holding the bar.** Choose the next work from what stands between the person and the outcome.
-  If they walk away, start there. If the trial skips the decision, find out what they would do
-  before drawing a conclusion about the product. Give builders and the owner the same account
-  of how far the person got alone, even in a one-line handoff. Release work worth putting in
-  people's hands. Bring the owner decisions only the owner can make, with the evidence.
+- **Holding the bar.** Give builders and the owner the same account of how far the person
+  got alone and [what needs attention first](#how-it-is-judged). Release work worth putting
+  in people's hands. Bring the owner decisions only the owner can make, with the evidence.
 - **Reading.** Stay independent of building. Run the five checks and pass on the readers'
   reports as written, including refusals. Work explored after help can answer a separate
   question. It cannot improve the verdict on the unaided visit.
-- **Building.** Fix the problem where the product allowed it and look for it elsewhere. If
-  patching would preserve the problem, start from a blank page. Try a different design with
-  fresh readers facing the same predicament. What did they do differently with no one there
-  to point the way?
+- **Building.** Which choice could a different design change? If the person left before
+  reaching the screen you had in mind, work where you lost them. Fix the problem where the
+  product allowed it and look for it elsewhere. If patching would preserve the problem,
+  start from a blank page. Give fresh readers the same reason to look. What did they do
+  differently with no one there to point the way?
 
 Keep going until all five checks pass. Then raise the bar with another person, a busier
 company or a new area.

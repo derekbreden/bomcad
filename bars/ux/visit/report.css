@@ -5,6 +5,9 @@
   --quiet: #4f6763;
   --rule: #cddbd4;
   --wash: #e0eee7;
+  --red: #8b291e;
+  --yellow: #633f14;
+  --amber: #ffedca;
   font: 15px/1.5 system-ui, sans-serif;
   color: var(--ink);
   background: #f9f8f3;
@@ -32,7 +35,13 @@ button:hover { background: var(--wash) }
 button[aria-pressed=true] { background: var(--accent); color: white; border-color: var(--accent) }
 button:disabled { opacity: .35; cursor: default }
 summary { cursor: pointer }
-aside { background: #ffedca; color: #633f14; padding: 9px 12px; border-radius: 5px; margin: 14px 0; font-size: 14px }
+aside { background: var(--amber); color: var(--yellow); padding: 9px 12px; border-radius: 5px; margin: 14px 0; font-size: 14px }
+.focus { border-left: 4px solid var(--red); padding: 12px 18px; margin: 16px 0 20px }
+.focus strong { font-size: 19px }
+.focus p { margin: 5px 0; max-width: 100ch; color: var(--ink) }
+.focus small { color: inherit; margin: 0 }
+.stopped h2, .stopped .caption { color: var(--red) }
+.conditional h2, .conditional .caption { color: var(--yellow) }
 figure a { display: block; border-radius: 8px; border: 1px solid var(--rule); overflow: hidden; background: white }
 img { display: block; width: 100%; aspect-ratio: 1.58; object-fit: contain; cursor: zoom-in }
 figcaption { margin: 12px 0; min-height: 7.5em }
@@ -44,9 +53,15 @@ dl { margin: 20px 0 12px; display: flex; flex-wrap: wrap; gap: 12px; justify-con
 dt { font-size: 13px; color: var(--quiet) }
 dd { font-weight: 650; font-size: 19px; font-variant-numeric: tabular-nums }
 .decision { background: var(--wash); padding: 15px; border-radius: 6px; margin: 16px 0 }
+.focus, .stopped .decision { color: var(--red); background: #fbe6df }
+.conditional .decision { color: var(--yellow); background: var(--amber) }
 details, footer { border-top: 1px solid var(--rule); padding: 13px 0 }
 details p { margin: 9px 0 }
 footer { margin-top: 12px; padding: 20px 0; color: var(--quiet); max-width: 100ch }
+@media (min-width: 1051px) {
+  .columns { row-gap: 0 }
+  article { display: grid; grid-row: span 3; grid-template-rows: subgrid }
+}
 @media (max-width: 1050px) {
   main { max-width: 820px; width: 90% }
   .columns, .intent { grid-template-columns: 1fr }

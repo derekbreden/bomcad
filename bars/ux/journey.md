@@ -40,23 +40,24 @@ limits of each test, how to time a rebuild and how to replay the evidence.
 
 ## Trying a design
 
-Start with the reader's own account of what mattered before they saw the product.
-Which decision did the design make hard? Change the product and use the directory
-from that first visit to give a fresh reader the same reason, search, idea of success
-and fallback. The first reader's choices and verdict stay private.
+Work on [the first place the reader stopped](README.md#how-it-is-judged). Change the
+product and use the latest visit directory to give another reader the same reason,
+search, idea of success and fallback. They start at the results and decide where to
+go. Keep the previous reader's actions, verdict and the builders' priority private.
 
 ```sh
 node bars/ux/visit.mjs --again VISIT_DIRECTORY
 ```
 
-Compare what each reader did unaided. Repeating a starting point tests a design under
-those circumstances. To find out what would bring another person here, start a new visit
-with their name alone. Keep the visits that led elsewhere.
+Compare what each reader did. A repeat can expose an earlier failure. It can also show
+that the change is worth testing with an independent reader. To close a finding, start
+with a name alone and see fresh readers reach and clear the same decision without help.
+Keep the visits that led elsewhere.
 
 ## Passing
 
 Use at least one fresh reader for each person. Apply the [UX bar](README.md#how-it-is-judged)
 to the reason each gave before seeing a result. Pass the report as written to the builders
-and the person holding the bar. Include where the reader stopped and what the trial skipped.
+and the person holding the bar. Lead with the earliest unresolved stop across those visits.
 A decision to leave is a completed visit. A failure of the test computer leaves an open
 question about the product.
