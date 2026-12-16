@@ -1,5 +1,5 @@
 import { PostingAccountSelect, usePostingAccounts, depositRoles } from "./PostingAccountSelect";
-import { creditNumber } from "../receiptAmounts";
+import { creditNumber, moneyString } from "../receiptAmounts";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -892,56 +892,119 @@ export function CreateInvoiceModal({
 export interface CreateEstimateModalProps {
   open: boolean;
   onClose: () => void;
+  currency?: string;
 }
 
 type EstimateLine = Pick<DraftInvoiceLine, "id" | "description" | "quantity" | "unit_price">;
 
-export function CreateEstimateModal({ open, onClose }: CreateEstimateModalProps) {
+function hasUnitPrice(text: string) {
+  const amount = text.replace(/[$,\s]/g, "");
+  return amount !== "" && Number.isFinite(Number(amount));
+}
+
+function estimateDecimal(text: string) {
+  const [coefficient, exponent = "0"] = text.split("e");
+  const [whole, fraction = ""] = coefficient.split(".");
+  return { value: BigInt(whole + fraction), places: fraction.length - Number(exponent) };
+}
+
+function estimateMinorUnits(quantity: string, price: string, digits: number) {
+  const units = estimateDecimal(quantity);
+  const rate = estimateDecimal(price);
+  const product = units.value * rate.value;
+  const places = units.places + rate.places - digits;
+  if (places <= 0) return product * 10n ** BigInt(-places);
+
+  // Books rounds each line to the nearest minor unit, with ties to even.
+  const divisor = 10n ** BigInt(places);
+  const amount = product / divisor;
+  const remainder = product % divisor;
+  const twiceRemainder = 2n * (remainder < 0n ? -remainder : remainder);
+  if (twiceRemainder > divisor || (twiceRemainder === divisor && amount % 2n !== 0n)) {
+    return amount + (product < 0n ? -1n : 1n);
+  }
+  return amount;
+}
+
+export function CreateEstimateModal({ open, onClose, currency = "USD" }: CreateEstimateModalProps) {
+  const [draftKey, setDraftKey] = useState(0);
+  return <EstimateDraft key={draftKey} open={open} onClose={onClose} currency={currency}
+    onSaved={() => {
+      setDraftKey((key) => key + 1);
+      onClose();
+    }} />;
+}
+
+function EstimateDraft({ open, onClose, onSaved, currency }: CreateEstimateModalProps & { onSaved: () => void; currency: string }) {
   const { activeTenant, isLiveServerConnected, pushToast, reportApiError } = useAppState();
   const queryClient = useQueryClient();
   const today = useMemo(() => todayIsoDate(), []);
-  const [estimateId, setEstimateId] = useState(() => `EST-${today.replace(/-/g, "")}-01`);
+  const [defaultId] = useState(() => {
+    const suffix = Array.from(crypto.getRandomValues(new Uint32Array(2)),
+      (value) => value.toString(16).toUpperCase().padStart(8, "0")).join("");
+    return `EST-${today.replace(/-/g, "")}-${suffix}`;
+  });
+  const [estimateId, setEstimateId] = useState(defaultId);
   const [date, setDate] = useState(today);
   const [validUntil, setValidUntil] = useState(() => addDaysIso(today, 30));
   const [customerId, setCustomerId] = useState("");
   const [customerName, setCustomerName] = useState("");
   const [mode, setMode] = useState<"standard" | "qty_breaks">("standard");
   const [lines, setLines] = useState<EstimateLine[]>([
-    { id: "1", description: "", quantity: "1", unit_price: "500.00" },
+    { id: "1", description: "", quantity: "1", unit_price: "" },
   ]);
   const [estimatedTax, setEstimatedTax] = useState("0.00");
   const [submitting, setSubmitting] = useState(false);
+  const submitLocked = useRef(false);
   const nextLineId = useRef(2);
   const hasMultipleLines = lines.length > 1;
+  const unpricedLine = lines.find((line) => !hasUnitPrice(line.unit_price));
+  const digits = currencyMinorUnits(currency);
+  const currencyLabel = currency === "USD" ? "$" : currency;
+  const pricedLines = lines.map((line) => ({
+    part_id: "",
+    description: line.description.trim() || "Quoted Scope",
+    quantity: parseDecimal(line.quantity).toString(),
+    unit_price: parseDecimal(line.unit_price).toFixed(digits),
+    is_service: true,
+  }));
+  const tax = mode === "standard" ? estimateMinorUnits("1", parseDecimal(estimatedTax).toString(), digits) : 0n;
+  const total = pricedLines.reduce((sum, line) => sum + estimateMinorUnits(line.quantity, line.unit_price, digits), tax);
+  const closeDraft = () => {
+    if (!submitLocked.current) onClose();
+  };
 
   const addLine = () => {
     const id = String(nextLineId.current++);
-    setLines((current) => [...current, { id, description: "", quantity: "1", unit_price: "0.00" }]);
+    setLines((current) => [...current, { id, description: "", quantity: "1", unit_price: "" }]);
   };
   const updateLine = (id: string, field: Exclude<keyof EstimateLine, "id">, value: string) => {
     setLines((current) => current.map((line) => line.id === id ? { ...line, [field]: value } : line));
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (submitLocked.current) return;
+    if (unpricedLine) {
+      const input = e.currentTarget.querySelector<HTMLInputElement>(`#est-price-${unpricedLine.id}`);
+      input?.setCustomValidity("Enter a unit price.");
+      input?.reportValidity();
+      return;
+    }
+
     const payload = {
-      estimate_id: estimateId.trim() || `EST-${Date.now().toString().slice(-5)}`,
+      estimate_id: estimateId.trim() || defaultId,
       date,
       valid_until: validUntil || undefined,
       customer_id: customerId.trim() || contactIdForName("customers", customerName),
       customer_name: customerName.trim() || "Customer",
       mode,
-      lines: lines.map((line) => ({
-        part_id: "",
-        description: line.description.trim() || "Quoted Scope",
-        quantity: parseDecimal(line.quantity).toString(),
-        unit_price: parseDecimal(line.unit_price).toFixed(2),
-        is_service: true,
-      })),
-      estimated_tax: parseDecimal(estimatedTax).toFixed(2),
+      lines: pricedLines,
+      estimated_tax: moneyString(tax, digits),
     };
 
     if (isLiveServerConnected) {
+      submitLocked.current = true;
       setSubmitting(true);
       try {
         await bomcadApi.booksOp(activeTenant, "books.estimates.create", payload);
@@ -951,30 +1014,34 @@ export function CreateEstimateModal({ open, onClose }: CreateEstimateModalProps)
           title: `Saved Estimate ${payload.estimate_id}`,
           detail: "Non-posting estimate ready to convert into a customer invoice.",
         });
-        onClose();
+        onSaved();
       } catch (err) {
         reportApiError(`Create estimate ${payload.estimate_id}`, err);
       } finally {
+        submitLocked.current = false;
         setSubmitting(false);
       }
       return;
     }
 
     pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
-    onClose();
   };
 
   return (
     <DrawerModal
       open={open}
-      onClose={onClose}
+      onClose={closeDraft}
       title="New estimate"
       subtitle="Nothing posts until the customer accepts and it becomes an invoice."
       width="md"
       testId="create-estimate-drawer"
       footer={
         <>
-          <button type="button" className="btn" onClick={onClose}>
+          <div role="status" style={{ marginRight: "auto" }}>
+            <span className="cell-muted">{mode === "standard" ? "Estimate total" : "Option total"}</span>{" "}
+            <strong className="money">{unpricedLine ? "—" : formatMoney(moneyString(total, digits), currency)}</strong>
+          </div>
+          <button type="button" className="btn" onClick={closeDraft} disabled={submitting}>
             Cancel
           </button>
           <button
@@ -1011,7 +1078,7 @@ export function CreateEstimateModal({ open, onClose }: CreateEstimateModalProps)
               className="select"
               value={mode}
               onChange={(e) =>
-                setMode(e.target.value === "qty_breaks" ? "qty_breaks" : "standard")
+                setMode(e.target.value === "qty_breaks" && !hasMultipleLines ? "qty_breaks" : "standard")
               }
             >
               <option value="standard">Standard Line Items</option>
@@ -1083,9 +1150,13 @@ export function CreateEstimateModal({ open, onClose }: CreateEstimateModalProps)
                     value={line.quantity} onChange={(e) => updateLine(line.id, "quantity", e.target.value)} />
                 </div>
                 <div className="field" style={{ flex: "1 1 105px" }}>
-                  <label htmlFor={`est-price-${line.id}`}>Unit Price ($)</label>
-                  <input id={`est-price-${line.id}`} className="input mono num" inputMode="decimal"
-                    value={line.unit_price} onChange={(e) => updateLine(line.id, "unit_price", e.target.value)} />
+                  <label htmlFor={`est-price-${line.id}`}>Unit Price ({currencyLabel})</label>
+                  <input id={`est-price-${line.id}`} className="input mono num" inputMode="decimal" required
+                    value={line.unit_price} onChange={(e) => {
+                      const input = e.currentTarget;
+                      input.setCustomValidity("");
+                      updateLine(line.id, "unit_price", input.value);
+                    }} />
                 </div>
                 {hasMultipleLines && <button type="button" className="btn btn-icon btn-ghost"
                   aria-label={`Remove estimate line ${index + 1}`} onClick={() => setLines((current) => current.filter((row) => row.id !== line.id))}>
@@ -1095,11 +1166,11 @@ export function CreateEstimateModal({ open, onClose }: CreateEstimateModalProps)
             ))}
           </div>
         </div>
-        <div className="field">
-          <label htmlFor="est-tax">Estimated Tax ($)</label>
+        {mode === "standard" && <div className="field">
+          <label htmlFor="est-tax">Estimated Tax ({currencyLabel})</label>
           <input id="est-tax" className="input mono num" inputMode="decimal"
             value={estimatedTax} onChange={(e) => setEstimatedTax(e.target.value)} />
-        </div>
+        </div>}
       </form>
     </DrawerModal>
   );

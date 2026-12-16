@@ -83,8 +83,18 @@ estimate and invoice. The reader chose Estimate and bill a job at first open and
 landed in New estimate after naming his shop. He saved and reopened a three-line $830
 estimate and saw Convert → Invoice ready for later. He chose to wait until the job was
 done. The prefilled $500 and the missing total before save were his doubts in the form.
+The first price is blank and the form shows the total with tax before saving. In a
+disposable desktop check, the two new jobs showed $665.20 and $110.00 before save and
+reopened under their own customers after relaunch. Closing an unsaved estimate kept the
+typed lines. A separate check retried a failed save with the original estimate number.
+
 A reader starting by name came to bill two finished jobs. He chose InvoiceOffline from
 a different search that did not call for an estimate.
+
+An invoice-only offer on that query led another reader to the service invoice guide. He
+chose Open invoices because the repair was already done. After relaunching the preview he
+reopened his $159 invoice for Blue Acorn Cottage and checked that the labor, outlet and
+open balance were still there.
 
 ## Ruth needs to distinguish two checks for the same amount
 
@@ -92,6 +102,13 @@ Ruth was checking a bank CSV against a client's Excel register. She chose
 [AccountingToolsLab](https://www.accountingtoolslab.com/tools/bank-reconciliation)
 for its unmatched rows and possible duplicate review. The replay ended at that choice.
 The tool's page says it compares the two files on the device.
+
+A reader starting by name had only a PDF from her client. She searched “convert bank
+statement PDF to Excel offline Mac” and chose the [Mac App Store result](https://apps.apple.com/us/app/bank-statement-converter-xlsx/id6754443946)
+that offered on-device export of dates, descriptions and amounts. The visit ended at
+the click. Her fallback was to ask the client for a bank CSV and check the deposits by
+hand. This search is outside the sponsored offers for the register and two-file
+comparison. Both begin with data she does not have.
 
 In the first Bomcad visit, Ruth opened the sample register looking for Bank feed. The
 guide showed desktop controls that the browser sample didn't offer. A controlled repeat

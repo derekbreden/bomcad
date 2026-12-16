@@ -1156,7 +1156,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
                           <td data-label="Customer">{est.customer_name}</td>
                           <td data-label="Date" className="mono date-cell">{est.date}</td>
                           <td data-label="Valid Until" className="mono date-cell">{validUntil}</td>
-                          <td data-label="Total" className="align-right money">{formatMoney(est.total)}</td>
+                          <td data-label="Total" className="align-right money">{formatMoney(est.total, resolvedCompanyMeta.currency)}</td>
                           <td data-label="Status">
                             <span className={`status-signal ${tone}`} data-testid={`estimate-status-${est.estimate_id}`}>
                               <span className="dot" />
@@ -1241,6 +1241,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
       <CreateEstimateModal
         open={createEstimateOpen}
         onClose={() => setCreateEstimateOpen(false)}
+        currency={resolvedCompanyMeta.currency}
       />
 
       {receipt && <ReturnSale receipt={receipt} onClose={() => setReturnId(undefined)}
