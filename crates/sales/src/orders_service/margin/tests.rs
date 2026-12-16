@@ -144,6 +144,7 @@ fn customer_currency_and_document_ownership_limit_what_can_be_linked() {
     let link = json!({"action":"link","document_id":"INV1"});
     let review = shop.save("SO1", link.clone()).unwrap();
     assert!(!review.can_invoice);
+    assert!(review.lines[0].billing.is_none());
     assert!(!review.gaps.is_empty());
     assert!(review.contribution.is_none());
     assert!(shop.save("SO2", link).is_err());
@@ -257,6 +258,19 @@ fn spending_existing_store_credit_pays_the_invoice_without_discounting_the_new_s
         .save("SO1", json!({"action":"link","document_id":"INV1"}))
         .unwrap();
     assert_eq!(view.invoiced, Decimal::from(75));
+    let billing = view.lines[0].billing.as_ref().unwrap();
+    assert_eq!(billing.delivered, Decimal::from(3));
+    assert_eq!(billing.invoice_ids, BTreeSet::from(["INV1".to_owned()]));
+    let invoice = view
+        .entries
+        .iter()
+        .find_map(|entry| entry.receivable.as_ref())
+        .unwrap();
+    assert_eq!(invoice.total, Decimal::new(7875, 2));
+    assert_eq!(invoice.open_amount, Decimal::new(5375, 2));
+    assert_eq!(invoice.due_date.to_string(), "2026-05-03");
+    assert_eq!(invoice.credits[0].reference, "STORE");
+    assert_eq!(invoice.credits[0].amount, Decimal::from(25));
     assert!(view.credits.is_zero() && view.gaps.is_empty());
     assert!(
         !view
@@ -302,6 +316,13 @@ fn customer_payments_and_refunds_follow_their_documents_without_increasing_margi
     }
     let result = shop.get("SO1");
     assert_eq!(result.contribution, Some(Decimal::from(32)));
+    let invoice = result
+        .entries
+        .iter()
+        .find_map(|entry| entry.receivable.as_ref())
+        .unwrap();
+    assert!(invoice.open_amount.is_zero());
+    assert!(invoice.credits.is_empty());
     let receipts: Vec<_> = result
         .entries
         .iter()
@@ -320,4 +341,30 @@ fn customer_payments_and_refunds_follow_their_documents_without_increasing_margi
     let refund = result.entries.iter().find(|e| e.kind == "refund").unwrap();
     assert_eq!(refund.amount, Decimal::new(-1050, 2));
     assert_eq!(refund.reference, "BANK-1");
+}
+
+#[test]
+fn repeated_service_items_do_not_imply_which_visit_was_billed() {
+    let shop = Shop::new();
+    shop.order("SO1", "USD");
+    shop.db
+        .with_writer_tx(|tx| {
+            let mut row = MasterStore::get::<SalesOrderRecord>(tx, "SO1")?.unwrap();
+            let mut second = row.data.lines[0].clone();
+            second.line_no = 2;
+            row.data.lines.push(second);
+            MasterStore::update(tx, &row.data, row.version)?;
+            Ok(())
+        })
+        .unwrap();
+    shop.invoice("INV1", "C1", "3");
+    let view = shop
+        .save("SO1", json!({"action":"link","document_id":"INV1"}))
+        .unwrap();
+    assert!(view.lines.iter().all(|line| line.billing.is_none()));
+    assert!(
+        view.entries
+            .iter()
+            .any(|e| e.reference == "INV1" && e.receivable.is_some())
+    );
 }

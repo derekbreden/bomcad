@@ -89,8 +89,31 @@ pub struct MarginLine {
     pub line_no: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub estimated_unit_cost: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub billing: Option<LineBilling>,
     pub unbilled: Decimal,
     pub uncosted: Decimal,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LineBilling {
+    pub delivered: Decimal,
+    pub invoice_ids: BTreeSet<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AppliedCredit {
+    pub reference: String,
+    pub date: NaiveDate,
+    pub amount: Decimal,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OrderReceivable {
+    pub due_date: NaiveDate,
+    pub total: Decimal,
+    pub open_amount: Decimal,
+    pub credits: Vec<AppliedCredit>,
 }
 
 #[derive(Debug, Serialize)]
@@ -102,6 +125,8 @@ pub struct MarginEntry {
     pub detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entry_id: Option<EventId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receivable: Option<OrderReceivable>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -462,6 +487,7 @@ impl OrderFile {
             view.lines.push(MarginLine {
                 line_no: line.line_no,
                 estimated_unit_cost: estimate,
+                billing: None,
                 unbilled: line.qty_shipped,
                 uncosted: line.qty_shipped,
             });
@@ -532,6 +558,7 @@ impl OrderFile {
                 amount: shipment.total_cogs.amount,
                 detail: items.join(", "),
                 entry_id: None,
+                receivable: None,
             });
         }
         let mut attached = BTreeMap::new();
@@ -583,6 +610,7 @@ impl OrderFile {
                         amount: cost.amount,
                         detail,
                         entry_id: Some(record.id),
+                        receivable: None,
                     });
                 }
                 _ => {}
@@ -680,6 +708,19 @@ impl OrderFile {
             }
             docs.insert(doc.invoice_id.clone(), (credit, doc));
         }
+        // Books records the part ID. A repeated part leaves the visit ambiguous.
+        let mut counts = BTreeMap::new();
+        for line in &order.lines {
+            *counts.entry(&line.item_id).or_insert(0) += 1;
+        }
+        for (line, source) in view.lines.iter_mut().zip(&order.lines) {
+            if counts[&source.item_id] == 1 {
+                line.billing = Some(LineBilling {
+                    delivered: source.qty_shipped,
+                    invoice_ids: BTreeSet::new(),
+                });
+            }
+        }
         let mut automatic = BTreeMap::new();
         let balances = if attached.is_empty() {
             Default::default()
@@ -711,14 +752,22 @@ impl OrderFile {
                 automatic.insert(credit.clone(), target.clone());
             }
         }
+        let mut uncertain = false;
         for id in attached.keys() {
             if !docs.contains_key(id) {
+                uncertain = true;
                 view.gaps
                     .push(format!("Check {id}. Its customer or document has changed."));
             }
         }
         let mut credits = BTreeSet::new();
         let mut invoice_conflict = false;
+        let accounts: BTreeMap<_, _> = balances
+            .items
+            .iter()
+            .filter(|item| item.currency == order.currency)
+            .map(|item| (item.invoice_id.as_str(), item))
+            .collect();
         for (id, (credit, doc)) in docs {
             let parent = automatic.get(&id);
             let linked = attached.get(&id).copied();
@@ -752,6 +801,28 @@ impl OrderFile {
                         }),
                 },
                 entry_id: linked,
+                receivable: accounts
+                    .get(id.as_str())
+                    .filter(|item| {
+                        linked.is_some() && !credit && item.original_amount == doc.grand_total
+                    })
+                    .map(|item| OrderReceivable {
+                        due_date: item.due_date,
+                        total: item.original_amount,
+                        open_amount: item.open_amount,
+                        credits: balances
+                            .activity
+                            .get(&id)
+                            .into_iter()
+                            .flatten()
+                            .filter(|activity| activity.kind == ReceivableAction::Credit)
+                            .map(|activity| AppliedCredit {
+                                reference: activity.reference.clone(),
+                                date: activity.date,
+                                amount: activity.amount,
+                            })
+                            .collect(),
+                    }),
             };
             if linked.is_none() && parent.is_none() {
                 if !used.contains(&id) && !issued_against_invoice.contains(&id) {
@@ -760,12 +831,8 @@ impl OrderFile {
                 continue;
             }
             view.entries.push(entry);
-            if !doc.grand_total.is_zero()
-                && !balances
-                    .items
-                    .iter()
-                    .any(|item| item.invoice_id == id && item.currency == order.currency)
-            {
+            if !doc.grand_total.is_zero() && !accounts.contains_key(id.as_str()) {
+                uncertain = true;
                 view.gaps
                     .push(format!("Check the posting and currency of {id} in Books."));
                 view.can_invoice = false;
@@ -784,6 +851,7 @@ impl OrderFile {
                     amount,
                     detail: id.clone(),
                     entry_id: None,
+                    receivable: None,
                 });
             }
             if credit {
@@ -804,6 +872,11 @@ impl OrderFile {
                             continue;
                         }
                         let matched = qty.min(line.unbilled);
+                        if matched > Decimal::ZERO
+                            && let Some(billing) = &mut line.billing
+                        {
+                            billing.invoice_ids.insert(id.clone());
+                        }
                         line.unbilled -= matched;
                         qty -= matched;
                     }
@@ -811,6 +884,11 @@ impl OrderFile {
                         invoice_conflict = true;
                     }
                 }
+            }
+        }
+        if invoice_conflict || uncertain {
+            for line in &mut view.lines {
+                line.billing = None;
             }
         }
         if invoice_conflict {
@@ -852,6 +930,7 @@ impl OrderFile {
                         amount,
                         detail: e.aggregate_id,
                         entry_id: None,
+                        receivable: None,
                     });
                 }
             }

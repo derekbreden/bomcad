@@ -7,7 +7,8 @@ use bomcad_sales::orders_service::fulfillment::{
     reschedule_order, ship_order,
 };
 use bomcad_sales::orders_service::margin::{
-    MarginChange, MarginEntry, MarginLine, MarginQuery, OrderMargin, change_order_margin, order_margin,
+    AppliedCredit, LineBilling, MarginChange, MarginEntry, MarginLine, MarginQuery, OrderMargin,
+    OrderReceivable, change_order_margin, order_margin,
 };
 use bomcad_sales::orders_service::quotes::{
     AwardSalesQuoteRequest, CreateSalesQuoteRequest, ListSalesQuotesQuery, QuotePdfQuery,
@@ -211,7 +212,26 @@ impl ApiSchema for MarginChange {
     }
 }
 
+impl_object_schema!(LineBilling, "OrderLineBilling", {
+    "delivered": String,
+    "invoice_ids": Vec<String>,
+});
+
+impl_object_schema!(AppliedCredit, "OrderInvoiceCredit", {
+    "reference": String,
+    "date": chrono::NaiveDate,
+    "amount": String,
+});
+
+impl_object_schema!(OrderReceivable, "OrderReceivable", {
+    "total": String,
+    "open_amount": String,
+    "due_date": chrono::NaiveDate,
+    "credits": Vec<AppliedCredit>,
+});
+
 impl_object_schema!(MarginLine, "OrderMarginLine", {
+    "billing": LineBilling => opt,
     "line_no": u32,
     "estimated_unit_cost": String => opt,
     "unbilled": String,
@@ -219,6 +239,7 @@ impl_object_schema!(MarginLine, "OrderMarginLine", {
 });
 
 impl_object_schema!(MarginEntry, "OrderMarginEntry", {
+    "receivable": OrderReceivable => opt,
     "kind": String,
     "reference": String,
     "date": chrono::NaiveDate,
