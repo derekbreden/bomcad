@@ -3298,7 +3298,9 @@ export function PlanningApsView() {
               const allocation = plan && status.tone === "blue"
                 ? receiptUse(r.deltaQty, r.projectedAvail, r.safetyStock)
                 : undefined;
-              const canSelect = plan && canPlan && (r.plannedOrderKind !== "make" || canBuild) && !convertedOrders.has(r.docRef);
+              const blocker = plan && !convertedOrders.has(r.docRef) ? transferBlockers[r.docRef] : undefined;
+              const canSelect = plan && canPlan && (r.plannedOrderKind !== "make" || canBuild)
+                && !convertedOrders.has(r.docRef) && (!blocker || selectedPloIds.has(r.docRef));
               const inbound = inboundTransfersByPart.get(r.partId)?.find((t) => t.to_plant_id === r.plant);
               const other = otherPlantsByPart.get(r.partId)?.find((p) =>
                 p.active_plant_id === r.plant && parseDecimal(p.net_available_qty) > 0);
@@ -3350,7 +3352,11 @@ export function PlanningApsView() {
                   </td>
                   <td data-label="Balance" className="align-right num">
                     <strong className={r.projectedAvail < 0 ? "money-neg" : undefined}>{stockQty(r.projectedAvail)}</strong>
-                    {status.tone !== "green" && (
+                    {blocker ? (
+                      <div className="cell-muted" style={{ color: "var(--err-ink)", overflowWrap: "anywhere" }}>
+                        {blocker}
+                      </div>
+                    ) : status.tone !== "green" && (
                       <div className="cell-muted" style={{ color: status.tone === "red" ? "var(--err-ink)" :
                           status.tone === "orange" ? "var(--warn-ink)" : undefined, overflowWrap: "anywhere" }}>
                         {allocation ?? formatInlineExceptionDates(status.label)}

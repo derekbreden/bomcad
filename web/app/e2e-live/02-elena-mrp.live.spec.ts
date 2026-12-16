@@ -374,6 +374,9 @@ test.describe("Elena at Prairie Valve", () => {
     await pegDrawer.getByRole("button", { name: /Close/i }).first().click();
     await expect(pegDrawer).toBeHidden();
 
+    const short = schedule.getByRole("row").filter({ hasText: "P200 can send 0 of CAST-HOUSING" }).first();
+    await expect(short.getByRole("button", { name: "Check stock" })).toBeVisible();
+    await expect(short.getByRole("checkbox")).toHaveCount(0);
     const ploCheckboxes = schedule.getByRole("checkbox", { name: /^Select / });
     await expect(ploCheckboxes.first()).toBeVisible();
     const ploCountBefore = await ploCheckboxes.count();
