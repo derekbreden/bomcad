@@ -550,6 +550,7 @@ fn unit_to_br_ucom(unit: Unit) -> &'static str {
         Unit::Km => "KM",
         Unit::In => "POL",
         Unit::Ft => "PE",
+        Unit::Yd => "YD",
         Unit::Mg => "MG",
         Unit::G => "GR",
         Unit::Kg => "KG",

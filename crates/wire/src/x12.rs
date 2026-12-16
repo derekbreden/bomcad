@@ -4346,6 +4346,7 @@ pub fn unit_to_x12(unit: Unit) -> &'static str {
         Unit::Km => "DK",
         Unit::In => "IN",
         Unit::Ft => "FT",
+        Unit::Yd => "YD",
         Unit::Mg => "ME",
         Unit::G => "GR",
         Unit::Kg => "KG",

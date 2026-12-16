@@ -328,6 +328,7 @@ pub fn unit_to_gst_uqc(unit: Unit) -> &'static str {
         Unit::Mm | Unit::Cm | Unit::In | Unit::Ft => "MTR",
         Unit::M => "MTR",
         Unit::Km => "KME",
+        Unit::Yd => "YDS",
         Unit::Mg | Unit::G => "GMS",
         Unit::Kg | Unit::Lb | Unit::Oz => "KGS",
         Unit::Ml | Unit::Cm3 | Unit::Mm3 => "MLT",

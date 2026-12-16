@@ -36,6 +36,7 @@ pub enum Unit {
     Km,
     In,
     Ft,
+    Yd,
     // Mass (base: g)
     Mg,
     G,
@@ -70,7 +71,7 @@ impl Unit {
     pub fn dimension(self) -> Dimension {
         match self {
             Self::Ea | Self::Pair | Self::Set | Self::Pack | Self::Roll => Dimension::Count,
-            Self::Mm | Self::Cm | Self::M | Self::Km | Self::In | Self::Ft => Dimension::Length,
+            Self::Mm | Self::Cm | Self::M | Self::Km | Self::In | Self::Ft | Self::Yd => Dimension::Length,
             Self::Mg | Self::G | Self::Kg | Self::Lb | Self::Oz => Dimension::Mass,
             Self::Mm3 | Self::Cm3 | Self::Ml | Self::L | Self::M3 | Self::Gal => Dimension::Volume,
             Self::Mm2 | Self::Cm2 | Self::M2 | Self::Ft2 => Dimension::Area,
@@ -94,6 +95,7 @@ impl Unit {
             Self::Km => Decimal::from(1_000_000),
             Self::In => Decimal::new(254, 1),    // 25.4 mm
             Self::Ft => Decimal::new(3048, 1),   // 304.8 mm
+            Self::Yd => Decimal::new(9144, 1),   // 914.4 mm
             // Mass base = g
             Self::Mg => Decimal::new(1, 3),      // 0.001 g
             Self::G => Decimal::ONE,
@@ -136,6 +138,7 @@ impl Unit {
             Self::Km => "KMT",
             Self::In => "INH",
             Self::Ft => "FOT",
+            Self::Yd => "YRD",
             Self::Mg => "MGM",
             Self::G => "GRM",
             Self::Kg => "KGM",
@@ -175,6 +178,7 @@ impl Unit {
             Self::Km => "km",
             Self::In => "in",
             Self::Ft => "ft",
+            Self::Yd => "yd",
             Self::Mg => "mg",
             Self::G => "g",
             Self::Kg => "kg",
@@ -216,6 +220,7 @@ impl Unit {
             "km" | "kmt" => Ok(Self::Km),
             "in" | "inh" | "inch" | "inches" => Ok(Self::In),
             "ft" | "fot" | "foot" | "feet" => Ok(Self::Ft),
+            "yd" | "yds" | "yrd" | "yard" | "yards" => Ok(Self::Yd),
             "mg" | "mgm" => Ok(Self::Mg),
             "g" | "gm" | "grm" | "gram" | "grams" => Ok(Self::G),
             "kg" | "kgm" | "kilogram" | "kilograms" => Ok(Self::Kg),

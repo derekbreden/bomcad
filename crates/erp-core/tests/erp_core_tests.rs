@@ -63,6 +63,17 @@ fn uom_dimensional_safety_and_un_cefact() {
     let mm = meters.convert_to(Unit::Mm).unwrap();
     assert_eq!(mm.value, Decimal::from(2500));
 
+    for code in ["yd", "yds", "yard", "yards", Unit::Yd.un_cefact_code()] {
+        assert_eq!(Unit::parse(code).unwrap(), Unit::Yd);
+    }
+    let cut = Qty::new(Decimal::new(15, 1), Unit::Yd);
+    assert_eq!(cut.to_string(), "1.5 yd");
+    assert_eq!(cut.convert_to(Unit::In).unwrap().value, Decimal::from(54));
+    assert_eq!(cut.convert_to(Unit::Ft).unwrap().value, Decimal::new(45, 1));
+    let cm = cut.convert_to(Unit::Cm).unwrap();
+    assert_eq!(cm.value, Decimal::new(13716, 2));
+    assert_eq!(cm.convert_to(Unit::Yd).unwrap(), cut);
+
     let kg = Qty::new(Decimal::from(2), Unit::Kg);
     let grams = Qty::new(Decimal::from(500), Unit::G);
     let total = kg.checked_add(grams).unwrap();
