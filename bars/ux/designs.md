@@ -1,5 +1,41 @@
 # First-visit design experiments
 
+## Can Jo tell a caller to make the drive?
+
+Square says there’s one 700 × 32–47 Presta tube at Oak Street. Sam took a pickup call.
+Jo needs to know what she can promise. Two fresh readers faced the same supplied situation
+and the same controlled search. Both picked the result about stock and pickup holds.
+
+| What opened | What Jo could tell the caller |
+| --- | --- |
+| [A single-use promise calculator](evidence/pickups/check-the-holds.png) | It accepted the on-hand count and an unconfirmed hold. Jo could ask the caller to wait, but still had to check the hold shelf or ask Sam. The calculator had her answer only after she brought the missing fact. |
+| [The clerk’s hold beside the count](evidence/pickups/clerk-hold.png) | The exact Presta showed one on hand and zero free. Jo opened it to verify that Sam promised it to Casey until noon. She told the caller to stay put and planned to call if the hold cleared. |
+
+The combined screen used a staged Square count and a simulated clerk’s hold. It let Jo
+decide only once she could see who made the promise and when it would clear. A working
+version still has to show the state both clerks actually share and make an old count
+recognizable. Arithmetic alone left her checking the drawer.
+
+**A different reason to search.** A [fresh Jo](evidence/pickups/looking-for-stock-alerts.png)
+wanted an alert in Square for a tube she was running low on. She tried the hold design and
+asked whether a sale one minute after the snapshot would be reflected. She kept her sheet
+and would still check the drawer. On that exact query, the live search showed [Square’s
+inventory-alert instructions](https://squareup.com/help/us/en/article/8333-create-inventory-alerts)
+as the first web result.
+
+### The useful answer can end at search
+
+One reader saw the [first three captured web results](evidence/pickups/captured-alert-search.png)
+and chose Square’s own instructions. The replay ended at that choice. We gave another
+reader the same situation and put a [proposed answer](evidence/pickups/answer-at-search.png)
+under Square’s result, with the menu and the threshold. She used Square’s wording to check
+why a threshold of two would catch one left. She had what she came for right on the results
+page, planned to stay in Square, and would still check the drawer for callers.
+
+The proposed result was inserted for the study. The reader reached an answer about an
+existing tool. Square was never opened past the search result, so the study observed no
+change to its settings.
+
 ## A written price for a customer tomorrow
 
 Ray already knows that adding Morgan’s garage outlet will cost $320 in labor and $145 in
