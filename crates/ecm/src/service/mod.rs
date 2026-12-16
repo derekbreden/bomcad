@@ -793,6 +793,7 @@ pub(crate) fn apply_eco_bom_changes_to_lines(
                         component_item_id: PartId::new(target_part),
                         qty_per: qty,
                         unit: ch.unit.unwrap_or(Unit::Ea),
+                        fixed_qty: false,
                         component_scrap_pct: Decimal::ZERO,
                         is_phantom: false,
                         operation_seq: None,

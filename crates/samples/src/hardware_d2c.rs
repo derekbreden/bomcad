@@ -313,6 +313,7 @@ pub(crate) fn seed_hardware_d2c_workspace(
         component_item_id: PartId::new(part),
         qty_per: dec(qty),
         unit: Unit::Ea,
+        fixed_qty: false,
         component_scrap_pct: Decimal::ZERO,
         is_phantom: false,
         operation_seq: Some(10),

@@ -156,6 +156,10 @@ pub trait MasterEntity: Serialize + DeserializeOwned + Clone {
         "active"
     }
 
+    fn validate_fields(&self) -> Result<(), ErpError> {
+        Ok(())
+    }
+
     fn search_tokens(&self) -> Vec<String> {
         Vec::new()
     }
@@ -1076,6 +1080,9 @@ pub struct BomLineRecord {
     pub component_item_id: PartId,
     #[serde(with = "rust_decimal::serde::str")]
     pub qty_per: Decimal,
+    /// Exact quantity for a single work order, independent of the order size and BOM base.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fixed_qty: bool,
     pub unit: Unit,
     #[serde(default, with = "rust_decimal::serde::str")]
     pub component_scrap_pct: Decimal,
@@ -1126,8 +1133,55 @@ pub struct BomRecord {
     pub lines: Vec<BomLineRecord>,
 }
 
+impl BomLineRecord {
+    pub fn usage(&self, base_qty: Decimal) -> Decimal {
+        if self.fixed_qty || base_qty <= Decimal::ZERO {
+            self.qty_per
+        } else {
+            self.qty_per / base_qty
+        }
+    }
+
+    pub fn requirement(&self, base_qty: Decimal, batch: Decimal) -> Decimal {
+        if batch <= Decimal::ZERO {
+            return Decimal::ZERO;
+        }
+        if self.fixed_qty {
+            return self.qty_per;
+        }
+        let scrap = self.component_scrap_pct.max(Decimal::ZERO) / Decimal::from(100);
+        self.usage(base_qty) * batch * (Decimal::ONE + scrap)
+    }
+}
+
 impl MasterEntity for BomRecord {
     const KIND: EntityKind = EntityKind::Bom;
+
+    fn validate_fields(&self) -> Result<(), ErpError> {
+        for line in self.lines.iter().filter(|line| line.fixed_qty) {
+            if !line.component_scrap_pct.is_zero() {
+                return Err(ErpError::Validation(format!(
+                    "{} has a fixed batch quantity. Include waste in that quantity and remove the scrap percentage.",
+                    line.component_item_id
+                )));
+            }
+            if line.qty_per <= Decimal::ZERO
+                || line.qty_per.round_dp(4) != line.qty_per
+                || line.is_by_product
+                || line.is_optional
+                || line
+                    .alt_group
+                    .as_ref()
+                    .is_some_and(|v| !v.trim().is_empty())
+            {
+                return Err(ErpError::Validation(format!(
+                    "{} needs a required component with a positive batch quantity of up to four decimal places.",
+                    line.component_item_id
+                )));
+            }
+        }
+        Ok(())
+    }
 
     fn entity_id(&self) -> &str {
         &self.id
@@ -1528,7 +1582,7 @@ impl QuoteStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuoteLineRecord {
     pub line_no: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1573,6 +1627,9 @@ pub struct QuoteQtyBreakOption {
     pub lead_time_days: Option<u32>,
     #[serde(default)]
     pub selected: bool,
+    /// The exact revision and its cost basis when this quantity requires a dedicated build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<QuoteLineRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

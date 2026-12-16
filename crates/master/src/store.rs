@@ -239,7 +239,7 @@ fn validate_entity_fields<T: MasterEntity>(entity: &T) -> ErpResult<()> {
             entity.entity_id()
         )));
     }
-    Ok(())
+    entity.validate_fields()
 }
 
 fn expected_version_i64(kind: EntityKind, id: &str, expected_version: u64) -> ErpResult<i64> {
@@ -1820,6 +1820,7 @@ mod tests {
                 component_item_id: PartId::new("ITEM-6061-BAR"),
                 qty_per: d("4.125"),
                 unit: Unit::In,
+                fixed_qty: false,
                 component_scrap_pct: d("3.0"),
                 is_phantom: false,
                 operation_seq: Some(10),
@@ -1834,6 +1835,15 @@ mod tests {
         };
         let mut bom2 = bom1.clone();
         bom2.revision = Revision::new("B");
+        bom2.lines[0].fixed_qty = true;
+        let err = MasterStore::create(&conn, &bom2).unwrap_err();
+        assert!(err.to_string().contains("Include waste"));
+        bom2.lines[0].component_scrap_pct = Decimal::ZERO;
+        bom2.base_qty = d("10");
+        assert_eq!(
+            bom2.lines[0].requirement(bom2.base_qty, d("200")),
+            d("4.125")
+        );
         roundtrip_entity(&conn, bom1, bom2);
 
         // 9. RoutingRecord
@@ -1955,6 +1965,7 @@ mod tests {
                     total_price: d("390.00"),
                     lead_time_days: Some(5),
                     selected: false,
+                    batch: None,
                 },
                 QuoteQtyBreakOption {
                     option_id: "OPT-25".into(),
@@ -1965,6 +1976,7 @@ mod tests {
                     total_price: d("2100.00"),
                     lead_time_days: Some(10),
                     selected: true,
+                    batch: None,
                 },
             ],
             tax_amount: d("0.00"),

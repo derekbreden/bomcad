@@ -1148,6 +1148,7 @@ mod tests {
             component_item_id: PartId::new(part),
             qty_per: Decimal::from(qty),
             unit: Unit::Ea,
+            fixed_qty: false,
             component_scrap_pct: Decimal::ZERO,
             is_phantom: false,
             operation_seq: Some(10),

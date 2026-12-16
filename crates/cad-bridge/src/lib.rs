@@ -785,6 +785,7 @@ fn sync_cad_project_to_master_inner(
                     component_item_id: PartId::new(line.part.clone()),
                     qty_per,
                     unit,
+                    fixed_qty: false,
                     component_scrap_pct: Decimal::ZERO,
                     is_phantom: false,
                     operation_seq: None,

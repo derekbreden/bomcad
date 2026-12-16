@@ -253,6 +253,7 @@ pub(crate) fn seed_cnc_job_shop_workspace(
             component_item_id: PartId::new("BAR-6061-2IN"),
             qty_per: dec("4.250"),
             unit: Unit::In,
+            fixed_qty: false,
             component_scrap_pct: dec("2.5"),
             is_phantom: false,
             operation_seq: Some(10),

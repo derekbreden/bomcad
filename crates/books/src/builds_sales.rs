@@ -2146,6 +2146,7 @@ fn sync_estimate_to_master(ws: &BooksWorkspace, est: &BooksEstimate) {
             total_price: opt.extended_total,
             lead_time_days: None,
             selected: false,
+            batch: None,
         })
         .collect();
 

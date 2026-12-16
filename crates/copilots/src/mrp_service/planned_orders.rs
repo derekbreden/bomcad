@@ -1,15 +1,15 @@
 //! Planned order lifecycle: convert (WO / PR / PO / Subcontract PO / STO), firm, unfirm, split,
 //! and batch-convert (`MD14` / `CO41`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use bomcad_erp_core::{
     CompanyCode, EventEnvelope, EventStore, PartId, Permission, PlantId, Qty, Revision,
     StorageLocation, Unit, VendorId, WbsId,
 };
 use bomcad_master::{
-    BomRecord, ItemKind, MasterStore, PlannedOrderKind as MasterPlannedOrderKind,
-    PlannedOrderRecord, PlannedOrderStatus, PoLineRecord, PurchaseOrderRecord, PurchaseOrderStatus,
+    BomRecord, MasterStore, PlannedOrderKind as MasterPlannedOrderKind, PlannedOrderRecord,
+    PlannedOrderStatus, PoLineRecord, PurchaseOrderRecord, PurchaseOrderStatus,
     PurchaseRequisitionRecord, PurchaseRequisitionStatus, SpecialProcurement,
     WorkOrderComponentRecord, WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
     check_item_mmsta_block_db, has_master_schema,
@@ -216,122 +216,6 @@ fn map_ops_err(err: OpsServiceError) -> MrpError {
     }
 }
 
-fn explode_wo_component_reservations(
-    hydrated: &HydratedTenantMrp,
-    parent_id: &PartId,
-    plant_id: &PlantId,
-    order_qty: Decimal,
-    start_date: NaiveDate,
-) -> Vec<ComponentReservation> {
-    let mut totals_by_part: BTreeMap<PartId, Decimal> = BTreeMap::new();
-    let mut visited: BTreeSet<PartId> = BTreeSet::new();
-
-    #[allow(clippy::too_many_arguments)]
-    fn recurse(
-        hydrated: &HydratedTenantMrp,
-        parent: &PartId,
-        plant: &PlantId,
-        parent_qty: Decimal,
-        start_date: NaiveDate,
-        visited: &mut BTreeSet<PartId>,
-        totals: &mut BTreeMap<PartId, Decimal>,
-    ) {
-        if !visited.insert(parent.clone()) {
-            return;
-        }
-        let Some(boms) = hydrated.active_boms.get(&(parent.clone(), plant.clone())) else {
-            visited.remove(parent);
-            return;
-        };
-        for bom in boms {
-            if bom.valid_from.is_some_and(|vf| start_date < vf)
-                || bom.valid_to.is_some_and(|vt| start_date > vt)
-            {
-                continue;
-            }
-            let base_qty = if bom.base_qty > Decimal::ZERO {
-                bom.base_qty
-            } else {
-                Decimal::ONE
-            };
-            for line in &bom.lines {
-                if line.is_optional || line.is_by_product || line.qty_per <= Decimal::ZERO {
-                    continue;
-                }
-                if line.effective_from.is_some_and(|ef| start_date < ef)
-                    || line.effective_to.is_some_and(|et| start_date > et)
-                {
-                    continue;
-                }
-                let scrap_factor = Decimal::ONE + bomcad_mrp::scrap_fraction(line.component_scrap_pct);
-                let line_qty = ((line.qty_per / base_qty) * scrap_factor * parent_qty).normalize();
-                if line_qty <= Decimal::ZERO {
-                    continue;
-                }
-                let child_is_phantom = line.is_phantom
-                    || hydrated
-                        .items_by_id
-                        .get(&line.component_item_id)
-                        .is_some_and(|it| {
-                            matches!(it.kind, ItemKind::Phantom)
-                                || it.plant_mrp.get(plant.as_str()).is_some_and(|s| {
-                                    matches!(s.special_procurement, SpecialProcurement::Phantom50)
-                                })
-                        });
-                if child_is_phantom
-                    && hydrated
-                        .active_boms
-                        .contains_key(&(line.component_item_id.clone(), plant.clone()))
-                {
-                    recurse(
-                        hydrated,
-                        &line.component_item_id,
-                        plant,
-                        line_qty,
-                        start_date,
-                        visited,
-                        totals,
-                    );
-                } else {
-                    *totals
-                        .entry(line.component_item_id.clone())
-                        .or_insert(Decimal::ZERO) += line_qty;
-                }
-            }
-        }
-        visited.remove(parent);
-    }
-
-    recurse(
-        hydrated,
-        parent_id,
-        plant_id,
-        order_qty,
-        start_date,
-        &mut visited,
-        &mut totals_by_part,
-    );
-
-    totals_by_part
-        .into_iter()
-        .map(|(comp_id, req_qty)| {
-            let item = hydrated.items_by_id.get(&comp_id);
-            let comp_cost = item
-                .map(|c| c.standard_unit_cost_6dp)
-                .unwrap_or(Decimal::ZERO);
-            let comp_unit = item.map(|c| c.base_unit).unwrap_or(Unit::Ea);
-            ComponentReservation {
-                part_id: comp_id,
-                required_qty: Qty::new(req_qty.normalize(), comp_unit),
-                issued_qty: Decimal::ZERO,
-                unit_standard_cost: comp_cost,
-                storage_location: StorageLocation::new("MAIN"),
-                backflush: false,
-            }
-        })
-        .collect()
-}
-
 fn build_wo_components_from_active_bom(
     hydrated: &HydratedTenantMrp,
     matched_bom: Option<&BomRecord>,
@@ -342,120 +226,44 @@ fn build_wo_components_from_active_bom(
     let Some(root_bom) = matched_bom else {
         return Vec::new();
     };
-    let mut totals_by_part: BTreeMap<PartId, (Decimal, Unit)> = BTreeMap::new();
-    let mut visited: BTreeSet<PartId> = BTreeSet::new();
-
-    #[allow(clippy::too_many_arguments)]
-    fn explode_bom(
-        hydrated: &HydratedTenantMrp,
-        bom: &BomRecord,
-        plant: &PlantId,
-        parent_qty: Decimal,
-        start_date: NaiveDate,
-        visited: &mut BTreeSet<PartId>,
-        totals: &mut BTreeMap<PartId, (Decimal, Unit)>,
-    ) {
-        if !visited.insert(bom.parent_item_id.clone()) {
-            return;
-        }
-        let base_qty = if bom.base_qty > Decimal::ZERO {
-            bom.base_qty
-        } else {
-            Decimal::ONE
-        };
-        for line in &bom.lines {
-            if line.is_optional || line.is_by_product || line.qty_per <= Decimal::ZERO {
-                continue;
-            }
-            if line.effective_from.is_some_and(|ef| start_date < ef)
-                || line.effective_to.is_some_and(|et| start_date > et)
-            {
-                continue;
-            }
-            let scrap_factor = Decimal::ONE + bomcad_mrp::scrap_fraction(line.component_scrap_pct);
-            let line_qty = ((line.qty_per / base_qty) * scrap_factor * parent_qty)
-                .round_dp(6)
-                .normalize();
-            if line_qty <= Decimal::ZERO {
-                continue;
-            }
-            let child_is_phantom = line.is_phantom
-                || hydrated
-                    .items_by_id
-                    .get(&line.component_item_id)
-                    .is_some_and(|it| {
-                        matches!(it.kind, ItemKind::Phantom)
-                            || it.plant_mrp.get(plant.as_str()).is_some_and(|s| {
-                                matches!(s.special_procurement, SpecialProcurement::Phantom50)
-                            })
-                    });
-            if child_is_phantom
-                && let Some(child_bom) = hydrated
-                    .active_boms
-                    .get(&(line.component_item_id.clone(), plant.clone()))
-                    .and_then(|list| {
-                        list.iter()
-                            .find(|b| {
-                                b.valid_from.is_none_or(|vf| start_date >= vf)
-                                    && b.valid_to.is_none_or(|vt| start_date <= vt)
-                            })
-                            .or_else(|| list.first())
-                    })
-            {
-                explode_bom(
-                    hydrated,
-                    child_bom,
-                    plant,
-                    line_qty,
-                    start_date,
-                    visited,
-                    totals,
-                );
-            } else {
-                let entry = totals
-                    .entry(line.component_item_id.clone())
-                    .or_insert((Decimal::ZERO, line.unit));
-                entry.0 = (entry.0 + line_qty).round_dp(6).normalize();
-            }
-        }
-        visited.remove(&bom.parent_item_id);
-    }
-
-    explode_bom(
-        hydrated,
-        root_bom,
-        plant_id,
-        order_qty,
+    let boms: Vec<_> = hydrated.active_boms.values().flatten().cloned().collect();
+    let items: Vec<_> = hydrated.items_by_id.values().cloned().collect();
+    bomcad_ops::service::hydration::collect_effective_bom_leaves(
+        &boms,
+        &items,
+        &hydrated.company,
+        Some(plant_id),
+        &root_bom.parent_item_id,
+        Some(&root_bom.revision),
+        Some(&root_bom.id),
         start_date,
-        &mut visited,
-        &mut totals_by_part,
-    );
-
-    totals_by_part
-        .into_iter()
-        .map(|(part_id, (req_qty, unit))| {
-            let description = hydrated
-                .items_by_id
-                .get(&part_id)
-                .map(|i| {
-                    if !i.name.trim().is_empty() {
-                        i.name.trim().to_string()
-                    } else if !i.description.trim().is_empty() {
-                        i.description.trim().to_string()
-                    } else {
-                        i.id.as_str().to_string()
-                    }
-                })
-                .unwrap_or_else(|| part_id.as_str().to_string());
-            WorkOrderComponentRecord {
-                part_id,
-                description,
-                qty_required: req_qty,
-                qty_issued: Decimal::ZERO,
-                unit,
-            }
-        })
-        .collect()
+        order_qty,
+    )
+    .into_iter()
+    .map(|leaf| {
+        let part_id = leaf.part_id;
+        let description = hydrated
+            .items_by_id
+            .get(&part_id)
+            .map(|i| {
+                if !i.name.trim().is_empty() {
+                    i.name.trim().to_string()
+                } else if !i.description.trim().is_empty() {
+                    i.description.trim().to_string()
+                } else {
+                    i.id.as_str().to_string()
+                }
+            })
+            .unwrap_or_else(|| part_id.as_str().to_string());
+        WorkOrderComponentRecord {
+            part_id,
+            description,
+            qty_required: leaf.qty_required,
+            qty_issued: Decimal::ZERO,
+            unit: leaf.unit,
+        }
+    })
+    .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1087,8 +895,21 @@ pub(crate) fn convert_single_planned_order(
                     });
                 }
 
-                let reservations =
-                    explode_wo_component_reservations(hydrated, &part_id, &plant_id, qty, start_date);
+                let reservations = wo_components
+                    .iter()
+                    .map(|component| ComponentReservation {
+                        part_id: component.part_id.clone(),
+                        required_qty: Qty::new(component.qty_required, component.unit),
+                        issued_qty: Decimal::ZERO,
+                        unit_standard_cost: hydrated
+                            .items_by_id
+                            .get(&component.part_id)
+                            .map(|item| item.standard_unit_cost_6dp)
+                            .unwrap_or(Decimal::ZERO),
+                        storage_location: StorageLocation::new("MAIN"),
+                        backflush: false,
+                    })
+                    .collect();
 
                 let mut wo_rec = WorkOrderRecord {
                     id: String::new(),

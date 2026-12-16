@@ -718,6 +718,7 @@ pub fn collect_effective_bom_leaves(
         parent_op_seq: Option<u32>,
         depth: usize,
         visited: &mut BTreeSet<String>,
+        fixed_lines: &mut BTreeSet<(String, usize)>,
         leaves: &mut Vec<ExplodedBomLeaf>,
         index_by_part: &mut BTreeMap<PartId, usize>,
     ) {
@@ -751,19 +752,14 @@ pub fn collect_effective_bom_leaves(
         };
 
         let effective_plant = plant_id.unwrap_or(&bom.plant_id);
-        let base_qty = if bom.base_qty > Decimal::ZERO {
-            bom.base_qty
-        } else {
-            Decimal::ONE
-        };
-
-        for line in &bom.lines {
-            if !is_bom_line_in_effectivity_window(line, ref_date) {
+        for (index, line) in bom.lines.iter().enumerate() {
+            if !is_bom_line_in_effectivity_window(line, ref_date)
+                || (line.fixed_qty && !fixed_lines.insert((bom.id.clone(), index)))
+            {
                 continue;
             }
-            let scrap_mult =
-                Decimal::ONE + (line.component_scrap_pct.max(Decimal::ZERO) / Decimal::from(100));
-            let line_qty = ((line.qty_per / base_qty) * parent_qty * scrap_mult)
+            let line_qty = line
+                .requirement(bom.base_qty, parent_qty)
                 .round_dp(6)
                 .normalize();
             if line_qty <= Decimal::ZERO {
@@ -796,6 +792,7 @@ pub fn collect_effective_bom_leaves(
                     effective_op_seq,
                     depth + 1,
                     visited,
+                    fixed_lines,
                     leaves,
                     index_by_part,
                 );
@@ -832,6 +829,7 @@ pub fn collect_effective_bom_leaves(
         None,
         0,
         &mut visited,
+        &mut BTreeSet::new(),
         &mut leaves,
         &mut index_by_part,
     );
@@ -1310,6 +1308,7 @@ mod tests {
             component_item_id: PartId::new(part),
             qty_per: Decimal::from(qty),
             unit: Unit::Ea,
+            fixed_qty: false,
             component_scrap_pct: Decimal::ZERO,
             is_phantom: false,
             operation_seq: Some(10),
@@ -1492,6 +1491,12 @@ mod tests {
                 &make_item(&co, "COMP-ACTIVE", ItemKind::Purchased, Some("A")),
             )?;
 
+            MasterStore::create(
+                tx,
+                &make_item(&co, "CLEANER", ItemKind::Purchased, Some("A")),
+            )?;
+            let mut cleaner = make_bom_line("CLEANER", 2);
+            cleaner.fixed_qty = true;
             let mut expired_line = make_bom_line("COMP-EXPIRED", 1);
             expired_line.effective_to = Some(d(2026, 12, 10));
             let mut optional_line = make_bom_line("COMP-OPT", 1);
@@ -1513,6 +1518,7 @@ mod tests {
                     base_qty: Decimal::ONE,
                     lines: vec![
                         make_bom_line("COMP-ACTIVE", 2),
+                        cleaner,
                         expired_line,
                         optional_line,
                         by_product_line,
@@ -1547,7 +1553,9 @@ mod tests {
             d(2026, 12, 14),
         )
         .expect("components");
-        assert_eq!(comps.len(), 1);
+        assert_eq!(comps.len(), 2);
+        assert_eq!(comps[1].part_id, PartId::new("CLEANER"));
+        assert_eq!(comps[1].qty_required, Decimal::from(2));
         assert_eq!(comps[0].part_id, PartId::new("COMP-ACTIVE"));
         assert_eq!(comps[0].qty_required, Decimal::from(6));
 
@@ -1562,9 +1570,59 @@ mod tests {
             d(2026, 12, 14),
         )
         .expect("reservations");
-        assert_eq!(res.len(), 1);
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[1].part_id, PartId::new("CLEANER"));
+        assert_eq!(res[1].required_qty.value, Decimal::from(2));
         assert_eq!(res[0].part_id, PartId::new("COMP-ACTIVE"));
         assert_eq!(res[0].storage_location, StorageLocation::new("WH-MKE"));
+    }
+
+    #[test]
+    fn nested_fixed_supply_is_needed_once_per_work_order_across_shared_phantom_paths() {
+        let co = CompanyCode::new("US01");
+        let plant = PlantId::new("P100");
+        let top = PartId::new("PANEL");
+        let make = |id: &str, part: &str, lines| BomRecord {
+            id: id.into(),
+            company: co.clone(),
+            plant_id: plant.clone(),
+            parent_item_id: PartId::new(part),
+            revision: Revision::new("B"),
+            alt_bom: "01".into(),
+            valid_from: None,
+            valid_to: None,
+            base_qty: Decimal::from(10),
+            lines,
+        };
+        let mut side = make_bom_line("FORMAT", 10);
+        side.is_phantom = true;
+        let mut fixed = make_bom_line("MASK", 2);
+        fixed.fixed_qty = true;
+        let boms = [
+            make("PANEL-B", "PANEL", vec![side.clone(), side]),
+            make(
+                "FORMAT-B",
+                "FORMAT",
+                vec![fixed, make_bom_line("SHEET", 30)],
+            ),
+        ];
+        for qty in [1, 50, 500] {
+            let leaves = collect_effective_bom_leaves(
+                &boms,
+                &[],
+                &co,
+                Some(&plant),
+                &top,
+                None,
+                None,
+                d(2026, 12, 14),
+                Decimal::from(qty),
+            );
+            assert_eq!(leaves.len(), 2);
+            assert_eq!(leaves[0].part_id, PartId::new("MASK"));
+            assert_eq!(leaves[0].qty_required, Decimal::from(2));
+            assert_eq!(leaves[1].qty_required, Decimal::from(qty * 6));
+        }
     }
 
     #[test]

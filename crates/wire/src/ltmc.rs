@@ -289,6 +289,7 @@ fn to_master_bom(b: &LtmcBomRecord) -> BomRecord {
                 component_item_id: l.component_item_id.clone(),
                 qty_per: l.qty_per,
                 unit: l.unit,
+                fixed_qty: false,
                 component_scrap_pct: l.component_scrap_pct,
                 is_phantom: l.is_phantom,
                 operation_seq: l.operation_seq,

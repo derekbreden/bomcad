@@ -1435,6 +1435,7 @@ mod tests {
                 component_item_id: PartId::new("VT-DRUM-600"),
                 qty_per: Decimal::ONE,
                 unit: Unit::Ea,
+                fixed_qty: false,
                 component_scrap_pct: Decimal::ZERO,
                 is_phantom: false,
                 operation_seq: Some(10),

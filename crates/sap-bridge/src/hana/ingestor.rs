@@ -1891,6 +1891,7 @@ pub fn ingest_hana_sandbox_with_config<S: HanaSqlSource + ?Sized>(
                 component_item_id: PartId::new(&child_matnr),
                 qty_per,
                 unit: uom,
+                fixed_qty: false,
                 component_scrap_pct: parse_sap_decimal(col(r, "AUSCH")).unwrap_or(Decimal::ZERO),
                 is_phantom,
                 operation_seq: None,

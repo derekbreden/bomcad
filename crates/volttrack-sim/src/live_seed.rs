@@ -2165,6 +2165,7 @@ fn bom_line(part: &str, qty: &str, unit: Unit, scrap_pct: &str) -> BomLineRecord
         component_item_id: PartId::new(part),
         qty_per: dec(qty),
         unit,
+        fixed_qty: false,
         component_scrap_pct: dec(scrap_pct),
         is_phantom: false,
         operation_seq: Some(10),
