@@ -667,7 +667,8 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   const canAddItem = inBrowserSample || (canCount && (caps.can_edit_engineering_master || caps.is_admin));
   const canSellHere = inBrowserSample ? activeTenant === sampleCompanies.smb_general.slug
     : canCount && caps.can_write_sales && caps.can_post_invoice && caps.can_post_journal;
-  const [selling, setSelling] = useState<CounterItem | null>(null);
+  const canHold = inBrowserSample ? canSellHere : liveAuthenticated && caps.can_write_sales && !caps.is_agent;
+  const [selling, setSelling] = useState<(CounterItem & { hold?: boolean }) | null>(null);
   const [counting, setCounting] = useState<CountItem | "new" | null>(null);
   const [importingStock, setImportingStock] = useState(false);
   const canApprovePo = !inBrowserSample && (!isLiveServerConnected || caps.can_approve_po || caps.can_manage_procurement);
@@ -867,7 +868,10 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     const rawTab = section === "stock" ? consumeNavHint("bomcad.inventory.tab") : null;
     if (rawTab) {
       const normalized = rawTab.trim().toLowerCase();
-      if (normalized === "shelf") {
+      if (normalized === "opening") {
+        hintedTab = "shelf";
+        setImportingStock(true);
+      } else if (normalized === "shelf") {
         hintedTab = "shelf";
       } else if (normalized === "stock" || normalized === "movements") {
         hintedTab = "movements";
@@ -3817,7 +3821,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
 
       {subtab === "shelf" && (
         <div data-testid="inv-shelf-panel" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
-          {selling && canSellHere && <CounterSaleDrawer key={activeTenant} item={selling}
+          {selling && (selling.hold ? canHold : canSellHere) && <CounterSaleDrawer key={activeTenant} item={selling} hold={selling.hold}
             company={activeCompany} currency={companyCurrency}
             onClose={() => setSelling(null)}
             onOrder={plant => startOrder(selling.partId, plant || shelfPlantFilter)}
@@ -3976,8 +3980,12 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                         ? orders[0].order_id : undefined;
                       const stocked = new Set(row.positions.filter((p) => parseDecimal(p.onHand) > 0).map((p) => p.plant));
                       const price = sellingPrice(row.partId);
-                      const counter = canSellHere && itemEntryById.has(row.partId)
+                      const stockedItem = itemEntryById.has(row.partId)
                         && ["purchased", "manufactured", "raw_bar_stock"].includes(row.itemKind);
+                      const counter = canSellHere && stockedItem;
+                      const atCounter = (hold = false) => setSelling({
+                        partId: row.partId, name: row.name, unit: row.unit, price, hold, shelves: counterShelves(row.positions, supply),
+                      });
                       const sell: RowActionItem | undefined = inBrowserSample || (liveAuthenticated && caps.can_write_sales && !caps.is_agent)
                         ? {
                             label: "Sell",
@@ -3985,18 +3993,25 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                             title: counter ? `Sell ${row.name} at the counter` : `Start a sales order for ${row.name}`,
                             onClick: () => {
                               if (!counter) return startOrder(row.partId, shelfPlantFilter || (stocked.size === 1 ? [...stocked][0] : ""));
-                              setSelling({ partId: row.partId, name: row.name, unit: row.unit, price,
-                                shelves: counterShelves(row.positions, supply) });
+                              atCounter();
                             },
                           }
                         : undefined;
                       const pickup = row.available === 0 && orders.length > 0 && row.onHand > 0;
-                      const counterAction: RowActionItem | undefined = pickup ? {
+                      const openOrders: RowActionItem | undefined = orders.length ? {
                         label: singleOrder ? "Open order" : "View orders",
                         testId: `shelf-orders-${row.partId}`,
                         onClick: () => singleOrder ? openShelfOrder(singleOrder) : inspectShelfRow(row),
-                      } : sell;
+                      } : undefined;
+                      const counterAction = pickup ? openOrders : sell;
+                      const hold: RowActionItem | undefined = canHold && stockedItem && row.available > 0 ? {
+                        label: "Hold", title: "Hold for pickup", testId: `shelf-hold-${row.partId}`, onClick: () => atCounter(true),
+                      } : undefined;
+                      const front = hold && (!primary || (activeTenantProfile === "smb_general" && !row.isManufactured))
+                        ? hold : primary;
+                      if (hold && primary) overflow.push(front === hold ? primary : hold);
                       if (pickup && sell) overflow.push(sell);
+                      if (!pickup && openOrders) overflow.push(openOrders);
                       const topTransferRec = mpPart?.transfer_recommendations?.[0] ?? null;
                       if (topTransferRec && canRequest) {
                         overflow.push({
@@ -4196,10 +4211,10 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                             )}
                           </td>
                           <td className="row-actions align-right" style={{ whiteSpace: "nowrap" }} onClick={(e) => e.stopPropagation()}>
-                            {primary && counterAction && <button type="button" className="row-act-btn" style={{ marginInlineEnd: 4 }} title={counterAction.title}
+                            {front && counterAction && <button type="button" className="row-act-btn" style={{ marginInlineEnd: 4 }} title={counterAction.title}
                               data-testid={counterAction.testId} onClick={counterAction.onClick}>{counterAction.label}</button>}
                             <RowActionMenu
-                              primary={primary ?? counterAction}
+                              primary={front ?? counterAction}
                               secondary={secondary}
                               overflow={overflow}
                               menuLabel={`Actions for ${row.partId}`}

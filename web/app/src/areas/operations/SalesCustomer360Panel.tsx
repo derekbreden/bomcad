@@ -6,6 +6,7 @@ import {
   Trash2, TrendingUp, UserPlus, Users,
 } from "lucide-react";
 import { bomcadApi } from "../../api/client";
+import { pickupHold } from "./counterCheckout";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
@@ -969,7 +970,7 @@ export function SalesCustomer360Panel({
                                 <span>Blocked</span>
                               </span>
                             ) : (
-                              <span className="cell-muted">{formatStatusLabel(o.status ?? "confirmed")}</span>
+                              <span className="cell-muted">{!isClosedOrder && pickupHold(o) ? "Held for pickup" : formatStatusLabel(o.status ?? "confirmed")}</span>
                             )}
                             <span className="money">{formatMoney(tot, o.currency)}</span>
                           </span>

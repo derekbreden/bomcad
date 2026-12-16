@@ -12,6 +12,7 @@ export interface PickupCheckout {
   customerId: string;
   customerName: string;
   taxExempt: boolean;
+  taxRate?: string;
   quantity: string;
   company: string;
   currency: string;
@@ -68,10 +69,16 @@ function checkoutFromHold(key: string, diagnostics: SalesOrderDiagnosticsRespons
   return {
     key, orderId: order.id, company: order.company, currency: order.currency,
     customerId: order.customer_id, customerName: customer.name, taxExempt: !!customer.tax_exempt,
-    orderVersion: pickup.order_version,
+    orderVersion: pickup.order_version, taxRate: pickupHold(order)?.taxRate,
     lineNo: line.line_no, quantity: line.qty_ordered,
     item: { partId: line.item_id, name: line.description || line.item_id, unit: line.unit, price: line.unit_price, shelves },
   };
+}
+
+export function pickupHold(order?: { lines: { configuration_json?: Record<string, unknown> | null }[] } | null) {
+  const hold = order?.lines.length === 1 && order.lines[0].configuration_json?.pickup_hold;
+  if (!hold || typeof hold !== "object" || Array.isArray(hold)) return;
+  return { taxRate: "tax_rate" in hold && typeof hold.tax_rate === "string" ? hold.tax_rate : undefined };
 }
 
 export function samePickup(checkout: PickupCheckout, current?: PickupCheckout) {

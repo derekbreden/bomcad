@@ -1782,6 +1782,11 @@ export const bomcadApi = {
       `/tenants/${encodeURIComponent(tenant)}/procure/requisitions/${encodeURIComponent(reqId)}/convert-to-po`,
       { method: "POST", body: payload },
     ),
+  holdSalesOrder: (tenant: string, body: SalesOrderRecord) =>
+    apiRequest<SalesOrderRecord>(
+      `/tenants/${encodeURIComponent(tenant)}/sales/orders/${encodeURIComponent(body.id)}/hold`,
+      { method: "POST", body },
+    ),
   pickupSalesOrder: (tenant: string, id: string, body: PickupRequest) =>
     apiRequest<Receipt>(
       `/tenants/${encodeURIComponent(tenant)}/sales/orders/${encodeURIComponent(id)}/pickup`,

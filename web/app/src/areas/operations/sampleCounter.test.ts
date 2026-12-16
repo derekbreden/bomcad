@@ -3,9 +3,10 @@ import { afterEach, expect, it, vi } from "vitest";
 import { loadBrowserRecords } from "../../data/browserRecords";
 import { todayIsoDate } from "../../lib/format";
 import { sampleCompanies } from "../../lib/studios";
-import type { LedgerMovementsResponse, SalesOrderDiagnosticsResponse } from "../../types/domain";
+import type { LedgerMovementsResponse, SalesOrderDiagnosticsResponse, SalesOrderRecord } from "../../types/domain";
 import { recordSampleMovement } from "./InventorySample";
-import { saveSampleOrder } from "./SalesSampleOrders";
+import { releaseSampleHold, saveSampleOrder } from "./SalesSampleOrders";
+import { orderCheckout } from "./counterCheckout";
 import { sampleMargin, type SampleDelivery } from "./sampleMargin";
 import { pickupAtCounter, printShopReceipt, sellAtCounter, shopReceipts } from "./sampleCounter";
 import type { SaleRequest } from "../../types/counter";
@@ -127,4 +128,28 @@ it("collects a held item once at its agreed price and carries the same receipt i
   const margin = sampleMargin(query().order, deliveries, []);
   expect(margin).toMatchObject({ invoiced: "88", contribution: "43", goods_cost: "45", lines: [{ unbilled: "0" }] });
   expect(margin.entries).toContainEqual(expect.objectContaining({ kind: "invoice", reference: receipt.invoice_id }));
+});
+
+it("releases a trial hold without taking payment, and never revives a cancelled pickup", () => {
+  const { client, moves } = store();
+  const initial = moves();
+  const order: SalesOrderRecord = {
+    id: "SO-HELD", company: code, plant_id: sale.plant, customer_id: "Nell", order_date: sale.date,
+    requested_date: todayIsoDate(4), currency: sale.currency, status: "confirmed", payment_terms_days: 0,
+    lines: [{ line_no: 1, item_id: light.partId, description: light.name, unit: light.unit, qty_ordered: "4",
+      unit_price: "24", configuration_json: { pickup_hold: { tax_rate: "7.5" } } }],
+  };
+  saveSampleOrder(client, slug, order);
+  const query = () => client.getQueryData<SalesOrderDiagnosticsResponse>(
+    ["sales-order-diagnostics", slug, order.id, code])!;
+  expect(orderCheckout(slug, code, undefined, order.id, query(), true).offer?.taxRate).toBe("7.5");
+  expect(() => sellAtCounter(client, slug, light, sale)).toThrow(/order/);
+  releaseSampleHold(client, slug, order);
+  expect(query().order.status).toBe("cancelled");
+  expect(orderCheckout(slug, code, undefined, order.id, query(), true).offer).toBeUndefined();
+  expect(moves()).toEqual(initial);
+  expect(shopReceipts(client, slug)).toHaveLength(0);
+  expect(() => pickupAtCounter(client, slug, order.id, { ...sale, customer_id: "Nell", quantity: "4",
+    amount_paid: "96", order_version: 1, line_no: 1, confirmed: true })).toThrow();
+  expect(sellAtCounter(client, slug, light, sale).invoice_id).toBe(sale.receipt_id);
 });

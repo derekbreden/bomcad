@@ -70,6 +70,21 @@ export function saveSampleOrder(client: QueryClient, tenant: string, order: Sale
   client.setQueryData(key, next);
 }
 
+export function releaseSampleHold(client: QueryClient, tenant: string, order: SalesOrderRecord) {
+  const key = ["master-sales-orders", tenant];
+  const { items } = sampleData<Orders>(client, key);
+  const entry = items.find(row => row.id === order.id && row.data.company === order.company);
+  if (!entry || entry.data.status !== "confirmed" || entry.data.lines.some(line => Number(line.qty_shipped))) {
+    throw new Error("Reopen this order to check whether it was collected.");
+  }
+  const data: SalesOrderRecord = { ...entry.data, status: "cancelled" };
+  const next = { items: items.map(row => row === entry ? { ...row, data, version: row.version + 1 } : row) };
+  refreshSampleSupply(client, tenant, order.company, next);
+  client.setQueryData(key, next);
+  client.setQueryData<SalesOrderDiagnosticsResponse>(["sales-order-diagnostics", tenant, order.id, order.company],
+    old => old && { ...old, order: data, pickup: undefined, can_ship: false, blockers: [], error_count: 0, warning_count: 0 });
+}
+
 const decimal = (value: number) => String(Number(value.toFixed(6)));
 
 function allocate(plant: PlantBalance | undefined, qty: number) {

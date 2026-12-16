@@ -1,6 +1,7 @@
 import { SalesOrderPrint } from "./SalesOrderPrint";
 import { CounterSaleDrawer } from "./CounterSale";
-import { orderCheckout, refreshShipment, type PickupCheckout } from "./counterCheckout";
+import { PickupDetails } from "./PickupDetails";
+import { orderCheckout, pickupHold, refreshShipment, type PickupCheckout } from "./counterCheckout";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -95,7 +96,7 @@ import { requestedShipDate, studyOf } from "./SalesStudy";
 import { follows, useQuoteCorrections } from "./quoteCorrections";
 import { leadDays, OrderDates, ProductionDates } from "./SalesSchedule";
 import { SalesQuoteEditor } from "./SalesQuoteEditor";
-import { recordSampleQuote, sampleQuoteOrder, saveSampleOrder } from "./SalesSampleOrders";
+import { recordSampleQuote, releaseSampleHold, sampleQuoteOrder, saveSampleOrder } from "./SalesSampleOrders";
 import { SampleShipment } from "./SampleShipment";
 import { repeatOrderKey } from "./repeatOffer";
 import { OrderMargin } from "./OrderMargin";
@@ -1808,6 +1809,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   const [cancelTarget, setCancelTarget] = useState<ExtendedSalesOrderRecord | null>(null);
   const [cancelReason, setCancelReason] = useState("");
   const [submittingCancel, setSubmittingCancel] = useState(false);
+  const releasingHold = !!pickupHold(cancelTarget);
   const cancellingWork = !!cancelTarget?.lines.some(serviceVisitId);
   const bookings = useJobs(cancellingWork);
   const affectedVisits = cancellingWork ? bookings.data?.filter(job =>
@@ -2707,7 +2709,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     const ready = !closed && !blocked && !awaiting && (rowReadiness?.can_ship ?? !isLiveServerConnected);
     const sortBucket = blocked ? 0 : needsReview ? 1 : awaiting ? 2 : ready ? 3 : !closed ? 4 : 5;
     const label = blocked && rowReadiness?.top_blocker_code === "SERVICE_VISIT" ? "Visit scheduled" : blocked ? "Blocked" : awaiting ? "Awaiting stock" : needsReview ? "Needs review"
-      : ready ? (hasService(ord) ? "Service order" : "Ready to ship") : humanOrderStatus(ord.status).label;
+      : ready ? (pickupHold(ord) ? "Ready for pickup" : hasService(ord) ? "Service order" : "Ready to ship") : humanOrderStatus(ord.status).label;
     return {
       closed,
       rowReadiness,
@@ -3679,6 +3681,25 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
       return;
     }
 
+    if (releasingHold && (inBrowserSample || liveAuthenticated)) {
+      setSubmittingCancel(true);
+      try {
+        if (inBrowserSample) releaseSampleHold(queryClient, activeTenant, cancelTarget);
+        else {
+          await bomcadApi.cancelSalesOrder(activeTenant, cancelTarget.id, { reason: cancelReason.trim() || "Pickup hold released" });
+          await refreshShipment(queryClient, activeTenant);
+        }
+        pushToast({ tone: "ok", title: "Hold released", detail: cancelTarget.lines[0].description });
+        setCancelTarget(null);
+        setOrderDrawerOpen(false);
+        viewStock(cancelTarget.lines[0].item_id);
+      } catch (err) {
+        reportApiError("Release hold", err);
+      } finally {
+        setSubmittingCancel(false);
+      }
+      return;
+    }
     if (!isLiveServerConnected) {
       setPreviewOrders((prev) =>
         prev.map((o) => (o.id === cancelTarget.id ? { ...o, status: "cancelled" } : o)),
@@ -5344,6 +5365,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     rowBlockerTip: string,
   ) => {
     const ord = entry.data;
+    if (pickupHold(ord)) return [{ label: "View pickup", onClick: () => openOrderDrawer(ord) }];
     return [
       {
         label:
@@ -5556,7 +5578,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                   ["blocked", "Blocked", orderFilterCounts.blocked],
                   ["awaiting", "Awaiting stock", orderFilterCounts.awaiting],
                   ["needs_review", "Needs review", orderFilterCounts.needsReview],
-                  ["ready", salesOrderEntries.some(entry => hasService(entry.data)) ? "Ready for delivery" : "Ready to ship", orderFilterCounts.ready],
+                  ["ready", salesOrderEntries.some(entry => pickupHold(entry.data)) ? "Ready" : salesOrderEntries.some(entry => hasService(entry.data)) ? "Ready for delivery" : "Ready to ship", orderFilterCounts.ready],
                   ["closed", "Shipped", orderFilterCounts.closed],
                 ] as const
               )
@@ -6054,7 +6076,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                                       label: isReadOnlySalesUser ? "Inspect" : "Resolve",
                                       onClick: () => openOrderDrawer(ord),
                                     }
-                                  : cls.ready && !cls.closed && caps.can_post_stock
+                                  : cls.ready && !cls.closed && !pickupHold(ord) && caps.can_post_stock
                                     ? {
                                         label: "Ship",
                                         onClick: () => openShipDrawerFor(ord),
@@ -6109,7 +6131,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                     : cls.blocked ? shortTopBlocker
                       : cls.needsReview ? topBlocker || (cls.dateInvalid ? "Requested ship precedes order date" : "") : "";
                   const canResolve = cls.blocked && !isReadOnlySalesUser;
-                  const canShip = !inBrowserSample && !cls.blocked && cls.ready && !cls.closed && caps.can_post_stock;
+                  const canShip = !inBrowserSample && !pickupHold(ord) && !cls.blocked && cls.ready && !cls.closed && caps.can_post_stock;
 
                   return (
                     <div
@@ -6279,6 +6301,17 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             const money = (amount: string) => formatMoney(amount, activeSelectedOrder.currency);
             const statusMeta = humanOrderStatus(activeSelectedOrder.status);
             const shipClosed = isOrderClosedStatus(activeSelectedOrder.status);
+            if (pickupHold(activeSelectedOrder) && (!shipClosed || pickup?.pending)) {
+              return <PickupDetails tenant={activeTenant} order={activeSelectedOrder} name={custName} customer={custObj}
+                offer={pickup?.offer} pending={!!pickup?.pending} busy={diagnosticsQuery.isFetching}
+                blockers={(activeDiagnostics?.blockers ?? []).filter(b => b.severity === "error").map(b => b.title)}
+                onClose={() => setOrderDrawerOpen(false)} onCollect={setPickupTarget}
+                onShelf={() => viewStock(activeSelectedOrder.lines[0].item_id)}
+                onRelease={inBrowserSample || caps.can_write_sales ? () => {
+                  setCancelTarget(activeSelectedOrder);
+                  setCancelReason("");
+                } : undefined} />;
+            }
             const cancelled = activeSelectedOrder.status === "cancelled";
             const service = hasService(activeSelectedOrder);
             const isPartiallyShippedOrder = isOrderPartiallyShipped(activeSelectedOrder);
@@ -10971,15 +11004,17 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
       <DrawerModal
         open={Boolean(cancelTarget)}
         onClose={() => setCancelTarget(null)}
-        title={`Cancel Sales Order ${cancelTarget?.id ?? ""}`}
-        subtitle={alreadyDone ? "Work is already complete. Record delivery before adjusting the bill." :
+        title={releasingHold ? "Release hold?" : `Cancel Sales Order ${cancelTarget?.id ?? ""}`}
+        subtitle={releasingHold && cancelTarget
+          ? cancelTarget.lines[0].description + " · " + resolveCustomerName(cancelTarget.customer_id, cancelTarget)
+          : alreadyDone ? "Work is already complete. Record delivery before adjusting the bill." :
           cancellingWork ? "This will also cancel the crew appointments below." : "Marks this order as cancelled. Orders with already-shipped quantities cannot be cancelled."}
         width="sm"
         testId="so-cancel-drawer"
         footer={
           <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
             <button type="button" className="btn" onClick={() => setCancelTarget(null)}>
-              Keep Order
+              {releasingHold ? "Keep hold" : "Keep Order"}
             </button>
             <button
               type="submit"
@@ -10989,7 +11024,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               disabled={submittingCancel || alreadyDone || uncheckedVisits}
             >
               <XCircle size={13} />
-              <span>{submittingCancel ? "Cancelling…" : cancellingWork ? "Cancel order and visits" : "Confirm Cancel Order"}</span>
+              <span>{submittingCancel ? "Cancelling…" : releasingHold ? "Release hold" : cancellingWork ? "Cancel order and visits" : "Confirm Cancel Order"}</span>
             </button>
           </div>
         }
@@ -11007,13 +11042,13 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             <div>{visitWhen(visit)} · {visit.crew_id || "Unassigned"}{visit.status === "completed" && " · Complete"}</div>
           </div>)}
           <div className="field">
-            <label htmlFor="so-cancel-reason">Cancellation Reason</label>
+            <label htmlFor="so-cancel-reason">{releasingHold ? "Reason (optional)" : "Cancellation Reason"}</label>
             <input
               id="so-cancel-reason"
               className="input"
               value={cancelReason}
               onChange={(e) => setCancelReason(e.target.value)}
-              placeholder="e.g. Customer cancelled purchase order"
+              placeholder={releasingHold ? "Customer changed their mind" : "e.g. Customer cancelled purchase order"}
             />
           </div>
         </form>

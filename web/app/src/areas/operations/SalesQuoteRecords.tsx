@@ -35,7 +35,8 @@ async function addRecord<T extends { id: string; company: string }>(
   return data;
 }
 
-export function NewCustomer({ live, sender, customers, tenant, company, onClose, onCreated }: {
+export function NewCustomer({ live, sender, customers, tenant, company, onClose, onCreated, pickup }: {
+  pickup?: boolean;
   live: boolean; sender?: { name?: string; email?: string };
   customers: SalesCustomer[]; tenant: string; company: string;
   onClose: () => void; onCreated: (customer: CustomerRecord) => void;
@@ -46,8 +47,9 @@ export function NewCustomer({ live, sender, customers, tenant, company, onClose,
   const [phone, setPhone] = useState("");
   const [address, setAddress] = useState({street: "", city: "", state: "", postal_code: "", country_iso2: "US"});
   const [billHere, setBillHere] = useState(false);
-  const [terms, setTerms] = useState("30");
+  const [terms, setTerms] = useState(pickup ? "0" : "30");
   const [code, setCode] = useState(() => {
+    if (pickup) return "CUST-" + crypto.randomUUID().slice(0, 8).toUpperCase();
     let n = customers.length + 101;
     while (customers.some((c) => c.id === `CUST-${n}`)) n++;
     return `CUST-${n}`;
@@ -83,7 +85,7 @@ export function NewCustomer({ live, sender, customers, tenant, company, onClose,
         <label className="sq-field">Phone
           <input type="tel" className="input" placeholder="Optional" value={phone} onChange={(e) => setPhone(e.target.value)} />
         </label>
-        <div className="sq-account">
+        {!pickup && <><div className="sq-account">
           <label className="sq-field">Customer code
             <input className="input" required value={code} onChange={(e) => setCode(e.target.value)} />
           </label>
@@ -101,7 +103,7 @@ export function NewCustomer({ live, sender, customers, tenant, company, onClose,
               </label>)}
             <label><input type="checkbox" checked={billHere} onChange={e => setBillHere(e.target.checked)}/> Use for billing too</label>
           </div>
-        </details>
+        </details></>}
         {error && <p role="alert">{error}</p>}
         <div className="sq-actions">
           <button type="button" className="btn" disabled={busy} onClick={onClose}>Cancel</button>
