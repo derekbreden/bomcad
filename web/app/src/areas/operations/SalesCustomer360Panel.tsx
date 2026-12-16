@@ -50,12 +50,6 @@ interface CrmForecastDto {
   open_count: number; total_unweighted: string; total_weighted: string; closed_won_total: string;
   by_stage: Array<{ stage: string; count: number; unweighted_total: string; weighted_total: string }>;
 }
-interface CrmActivityDto {
-  id: string; customer_id: string; customer_name?: string; kind: string; subject: string; summary?: string;
-  outcome?: string | null; contact_name?: string | null; contact_email?: string | null; contact_phone?: string | null;
-  mailto_href?: string | null; tel_href?: string | null; occurred_at?: string;
-  follow_up_due_date?: string | null; follow_up_completed?: boolean; is_overdue?: boolean;
-}
 interface CrmShipToDto {
   id: string; label: string; recipient_name?: string | null; phone?: string | null;
   address: PostalAddress; delivery_instructions?: string | null; is_default: boolean;
@@ -230,16 +224,14 @@ export function SalesCustomer360Panel({
 
   const activitiesQuery = useQuery({
     queryKey: ["crm-activities", tenant, selectedCustomerId],
-    queryFn: async () => (await bomcadApi.listCustomerActivities(tenant, selectedCustomerId!)) as unknown as {
-      mailto_href?: string | null; tel_href?: string | null; customer_email?: string | null; customer_phone?: string | null; activities: CrmActivityDto[];
-    },
+    queryFn: () => bomcadApi.listCustomerActivities(tenant, selectedCustomerId!),
     enabled: isLiveServerConnected && Boolean(selectedCustomerId) && innerTab === "activities",
     retry: false,
   });
 
   const followUpsQuery = useQuery({
     queryKey: ["crm-follow-ups", tenant],
-    queryFn: async () => (await bomcadApi.listCrmFollowUps(tenant)) as unknown as { overdue_count: number; follow_ups: CrmActivityDto[] },
+    queryFn: () => bomcadApi.listCrmFollowUps(tenant),
     enabled: isLiveServerConnected && innerTab === "activities",
     retry: false,
   });
@@ -1196,7 +1188,7 @@ export function SalesCustomer360Panel({
                                 <div className="cell-focal">{fu.subject}</div>
                                 <div className="cell-muted" style={{ fontSize: "11px" }}>{fu.customer_name || fu.customer_id}</div>
                               </td>
-                              <td data-label="Due"><span className={`badge ${fu.is_overdue ? "badge-red" : "badge-neutral"} mono`}>{fu.follow_up_due_date}</span></td>
+                              <td data-label="Due">{fu.follow_up_due_date && <span className={`badge ${fu.is_overdue ? "badge-red" : "badge-neutral"} mono`}>{fu.follow_up_due_date}</span>}</td>
                               <td data-label="Contact" style={{ fontSize: "11.5px" }}>
                                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                                   {fu.mailto_href && <a href={fu.mailto_href}>Email</a>}

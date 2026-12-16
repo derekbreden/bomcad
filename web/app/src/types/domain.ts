@@ -648,6 +648,25 @@ export interface CustomerProperty {
   notes?: string;
 }
 
+export interface CrmActivity {
+  id: string;
+  customer_id: string;
+  customer_name?: string;
+  kind: string;
+  subject: string;
+  summary?: string;
+  outcome?: string | null;
+  contact_name?: string | null;
+  contact_email?: string | null;
+  contact_phone?: string | null;
+  mailto_href?: string | null;
+  tel_href?: string | null;
+  occurred_at?: string;
+  follow_up_due_date?: string | null;
+  follow_up_completed?: boolean;
+  is_overdue?: boolean;
+}
+
 export interface CustomerContactRecord {
   id: string;
   name: string;

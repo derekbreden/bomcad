@@ -28,8 +28,9 @@ fn parse_activity_kind(raw: &str) -> ErpResult<&'static str> {
         "email" => Ok("email"),
         "meeting" => Ok("meeting"),
         "note" => Ok("note"),
+        "estimate_request" => Ok("estimate_request"),
         other => Err(ErpError::Validation(format!(
-            "unsupported activity kind '{other}': choose call, email, meeting, or note"
+            "unsupported activity kind '{other}': choose call, email, meeting, note, or estimate_request"
         ))),
     }
 }
@@ -197,7 +198,7 @@ impl CrmEngine {
 
         let open_follow_up_count = list
             .iter()
-            .filter(|a| a.follow_up_due_date.is_some() && !a.follow_up_completed)
+            .filter(|a| is_follow_up(a) && !a.follow_up_completed)
             .count();
         let activities: Vec<Value> = list
             .iter()
@@ -394,7 +395,7 @@ impl CrmEngine {
 
         let mut items: Vec<ActivityState> = load_company_activities(db, &company)?
             .into_values()
-            .filter(|a| a.follow_up_due_date.is_some())
+            .filter(is_follow_up)
             .filter(|a| query.include_completed || !a.follow_up_completed)
             .filter(|a| owner_filter.as_deref().is_none_or(|uid| a.owner_user_id == uid))
             .filter(|a| customer_filter.as_deref().is_none_or(|cid| a.customer_id == cid))
@@ -406,8 +407,9 @@ impl CrmEngine {
             .collect();
 
         items.sort_by(|a, b| {
-            a.follow_up_due_date
-                .cmp(&b.follow_up_due_date)
+            a.follow_up_due_date.is_none()
+                .cmp(&b.follow_up_due_date.is_none())
+                .then(a.follow_up_due_date.cmp(&b.follow_up_due_date))
                 .then(a.created_at.cmp(&b.created_at))
         });
 
@@ -431,6 +433,10 @@ impl CrmEngine {
             "follow_ups": follow_ups,
         }))
     }
+}
+
+fn is_follow_up(activity: &ActivityState) -> bool {
+    activity.follow_up_due_date.is_some() || activity.kind == "estimate_request"
 }
 
 fn replay_activities(events: Vec<EventEnvelope>) -> BTreeMap<String, ActivityState> {

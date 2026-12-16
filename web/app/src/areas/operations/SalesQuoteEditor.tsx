@@ -23,7 +23,7 @@ import { checkCorrection } from "./quoteCorrections";
 import { CorrectionTerms } from "./QuoteCorrection";
 import { normalizeOrderUnit, VALID_UNITS, nonStock } from "./SalesQuoteModel";
 import { makeEntry, readInquiry, readQuoteSheet, type QuoteEntry } from "./SalesQuoteInput";
-import type { QuoteStart, SalesCustomer, SalesItem, UnifiedQuoteRow } from "./SalesQuoteModel";
+import type { QuoteSeed, QuoteStart, SalesCustomer, SalesItem, UnifiedQuoteRow } from "./SalesQuoteModel";
 
 interface EditorProps {
   tenant: string;
@@ -32,6 +32,7 @@ interface EditorProps {
   study?: QuoteStudy;
   batches?: QuoteStudy[];
   original?: UnifiedQuoteRow;
+  request?: QuoteSeed;
   reply?: BuyerReply;
   repeat?: SalesOrderRecord;
   live: boolean;
@@ -69,7 +70,7 @@ function RepeatEditor(props: EditorProps & {repeat: SalesOrderRecord}) {
   return <QuoteForm {...props} history={history}/>;
 }
 
-function QuoteForm({ tenant, company, source, study: draft, batches, original, repeat, reply, live, canAddItems, customers: savedCustomers, items: savedItems, onCancel, onConfigure, onSaved, history }: EditorProps & {history?: PriorOrder}) {
+function QuoteForm({ tenant, company, source, study: draft, batches, original, request: estimate, repeat, reply, live, canAddItems, customers: savedCustomers, items: savedItems, onCancel, onConfigure, onSaved, history }: EditorProps & {history?: PriorOrder}) {
   const queryClient = useQueryClient();
   const samplePrices = live ? undefined : queryClient.getQueryData<SalesPriceLookupResponse[]>(["sales-sample-prices", tenant]);
   const [newItemFor, setNewItemFor] = useState<number | null>(null);
@@ -86,8 +87,8 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
   const prior = reply ? replyStudy(reply.quote, reply.choice) : studyOf(repeat);
   const previous = history?.result;
   const revision = draft ?? prior;
-  const [customerId, setCustomerId] = useState(reply?.quote.customerId ?? original?.customerId ?? repeat?.customer_id ?? (!live && (draft || source === "design") ? customers[0]?.id ?? "" : ""));
-  const [title, setTitle] = useState(() => reply ? reply.quote.title : revision ? [
+  const [customerId, setCustomerId] = useState(estimate?.customerId ?? reply?.quote.customerId ?? original?.customerId ?? repeat?.customer_id ?? (!live && (draft || source === "design") ? customers[0]?.id ?? "" : ""));
+  const [title, setTitle] = useState(() => estimate ? estimate.title : reply ? reply.quote.title : revision ? [
     revision.partName, "Rev " + revision.toRevision, original && original.status !== "draft" && "Update to " + original.id,
   ].filter(Boolean).join(" · ") : "");
   const [chosenTarget, setChosenTarget] = useState<number>();
@@ -103,7 +104,8 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
   const [notes, setNotes] = useState(reply?.quote.notes || original?.notes || "");
   const [entries, setEntries] = useState<QuoteEntry[]>(() => reply ? proposedEntries(reply) : repeat ? repeatEntries(repeat) : [
     draft ? { part: draft.partId, quantity: String(draft.quantity), unit: draft.unit, description: draft.description, price: draft.unitPrice }
-      : !live && source === "design" ? makeEntry(sampleValve ?? items[0], sampleValve ? "30" : "1") : makeEntry(),
+      : !live && source === "design" ? makeEntry(sampleValve ?? items[0], sampleValve ? "30" : "1")
+      : { ...makeEntry(), ...(estimate && { description: estimate.title }) },
     ...original?.lines.slice(1).map(l => ({ part: l.item_id || "", quantity: l.qty, unit: l.unit,
       price: l.unit_price, description: l.description, cost: String(l.configuration_json?.estimated_unit_cost ?? "") })) ?? [],
   ]);

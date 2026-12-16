@@ -85,17 +85,17 @@ export function NewCustomer({ live, sender, customers, tenant, company, onClose,
         <label className="sq-field">Phone
           <input type="tel" className="input" placeholder="Optional" value={phone} onChange={(e) => setPhone(e.target.value)} />
         </label>
-        {!pickup && <><div className="sq-account">
-          <label className="sq-field">Customer code
-            <input className="input" required value={code} onChange={(e) => setCode(e.target.value)} />
-          </label>
-          <label className="sq-field">Payment terms (days)
-            <input className="input" required type="number" min="0" max="365" value={terms} onChange={(e) => setTerms(e.target.value)} />
-          </label>
-        </div>
-        <details>
-          <summary style={{cursor: "pointer"}}>Delivery address</summary>
+        {!pickup && <details onInvalid={(event) => { event.currentTarget.open = true; }}>
+          <summary style={{cursor: "pointer"}}>Billing and delivery details</summary>
           <div className="sq-section" style={{paddingTop: 10}}>
+            <div className="sq-account">
+              <label className="sq-field">Customer code
+                <input className="input" required pattern=".*\S.*" value={code} onChange={(e) => setCode(e.target.value)} />
+              </label>
+              <label className="sq-field">Payment terms (days)
+                <input className="input" required type="number" min="0" max="365" value={terms} onChange={(e) => setTerms(e.target.value)} />
+              </label>
+            </div>
             {([["street", "Street"], ["city", "City"], ["state", "State or province"], ["postal_code", "Postal code"], ["country_iso2", "Country code"]] as const)
               .map(([field, title]) => <label key={field} className="sq-field">{title}
                 <input className="input" value={address[field]} maxLength={field === "country_iso2" ? 2 : undefined}
@@ -103,11 +103,11 @@ export function NewCustomer({ live, sender, customers, tenant, company, onClose,
               </label>)}
             <label><input type="checkbox" checked={billHere} onChange={e => setBillHere(e.target.checked)}/> Use for billing too</label>
           </div>
-        </details></>}
+        </details>}
         {error && <p role="alert">{error}</p>}
         <div className="sq-actions">
           <button type="button" className="btn" disabled={busy} onClick={onClose}>Cancel</button>
-          <button type="submit" className="btn btn-primary" disabled={busy || !name.trim() || !code.trim()}>{busy ? "Saving…" : "Save customer"}</button>
+          <button type="submit" className="btn btn-primary" disabled={busy || !name.trim()}>{busy ? "Saving…" : "Save customer"}</button>
         </div>
       </form>
     </DrawerModal>

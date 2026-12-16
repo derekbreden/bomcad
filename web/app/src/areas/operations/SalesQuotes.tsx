@@ -1,11 +1,12 @@
 import { ImportReply, type ReplyInput } from "./buyer/BuyerCopy";
 import { useState } from "react";
-import { ArrowRight, Box, Calculator, ChevronRight, FilePlus2, FileSpreadsheet, Mail, Search } from "lucide-react";
+import { Box, Calculator, CalendarClock, ChevronRight, FilePlus2, FileSpreadsheet, Mail, Search } from "lucide-react";
 import { formatShortDate } from "../../lib/format";
 import { formatStatusLabel } from "../../lib/enumLabels";
 import type { QuoteStart, UnifiedQuoteRow } from "./SalesQuoteModel";
 import { reviewEntries } from "../issues/engineeringReview";
 import type { Correction } from "./quoteCorrections";
+import { EstimateRequests, type EstimateRequestScope } from "./EstimateRequests";
 
 const starts = [
   { id: "blank", label: "Blank quote", detail: "Add items and prices", icon: FilePlus2, test: "new-quote-btn" },
@@ -53,10 +54,11 @@ function nextAction(quote: UnifiedQuoteRow, correction?: Correction) {
   }
 }
 
-export function SalesQuotes({ quotes, corrections, sampleDesign = "30 valves", canWrite, live, loading, error, start, onOpen, onRetry, onReply }: {
+export function SalesQuotes({ quotes, corrections, sampleDesign = "30 valves", requests, canWrite, live, loading, error, start, onOpen, onRetry, onReply }: {
   quotes: UnifiedQuoteRow[];
   corrections: Map<string, Correction>;
   sampleDesign?: string;
+  requests?: EstimateRequestScope;
   canWrite: boolean;
   live: boolean;
   loading: boolean;
@@ -68,6 +70,7 @@ export function SalesQuotes({ quotes, corrections, sampleDesign = "30 valves", c
 }) {
   const [group, setGroup] = useState("all");
   const [search, setSearch] = useState("");
+  const [savingRequest, setSavingRequest] = useState(false);
   const query = search.trim().toLowerCase();
   function matches(q: UnifiedQuoteRow, id: string) {
     const change = corrections.get(q.id);
@@ -92,7 +95,11 @@ export function SalesQuotes({ quotes, corrections, sampleDesign = "30 valves", c
     <div className="sq-desk" data-testid="sales-quotes-panel">
       {canWrite && (
         <section aria-label="Start a quote" className="sq-starts">
-          {starts.filter((s) => live || s.id !== "tiers").map(({ id, label, detail, icon: Icon, test }) => (
+          {requests && <button type="button" className="sq-start" onClick={() => setSavingRequest(true)}>
+            <CalendarClock size={21} strokeWidth={1.7} />
+            <span><strong>Save a request</strong><small>Price it later</small></span>
+          </button>}
+          {starts.filter((s) => live || (s.id !== "tiers" && (s.id !== "design" || sampleDesign))).map(({ id, label, detail, icon: Icon, test }) => (
             <button key={id} type="button" data-testid={test} className="sq-start" onClick={() => start(id)}>
               <Icon size={21} strokeWidth={1.7} />
               <span><strong>{!live && id === "design" ? sampleDesign : label}</strong><small>{!live && id === "design" ? "From a catalog drawing" : detail}</small></span>
@@ -102,7 +109,7 @@ export function SalesQuotes({ quotes, corrections, sampleDesign = "30 valves", c
       )}
       <section className="sq-register" data-testid="unified-quotes-card">
         <div className="sq-register-top">
-          <div className="sq-filters" role="group" aria-label="Quote status">
+          {quotes.length > 0 && <div className="sq-filters" role="group" aria-label="Quote status">
             {groups.map(({ id, title }) => {
               const count = filtered.filter(q => matches(q, id)).length;
               if (!count && group !== id && id !== "all") return null;
@@ -112,19 +119,21 @@ export function SalesQuotes({ quotes, corrections, sampleDesign = "30 valves", c
                 </button>
               );
             })}
-          </div>
+          </div>}
           {onReply && quotes.some(q => q.offerKey) && <ImportReply onOpen={onReply}/>}
           <label className="sq-search">
             <Search aria-hidden size={14} />
-            <input className="input" type="search" placeholder="Find a quote, customer or part" aria-label="Find a quote" value={search} onChange={(e) => setSearch(e.target.value)} />
+            <input className="input" type="search" placeholder="Find a customer, job or part" aria-label="Find a request or quote" value={search} onChange={(e) => setSearch(e.target.value)} />
           </label>
         </div>
+        {requests && <EstimateRequests key={requests.tenant + "/" + requests.company} scope={requests} canWrite={canWrite}
+          creating={savingRequest} onClose={() => setSavingRequest(false)} search={query} />}
         {loading ? <p className="sq-empty" role="status">Loading quotes…</p>
           : error ? <p className="sq-empty" role="alert">Couldn’t load quotes. <button type="button" className="btn-link" onClick={onRetry}>Try again</button></p>
+          : !quotes.length ? <p className="cell-muted">No quotes yet</p>
           : !rows.length ? <div className="sq-empty">
-            <strong>{quotes.length ? "No matching quotes" : "No quotes yet"}</strong>
-            {quotes.length ? <button type="button" className="btn-link" onClick={() => { setSearch(""); setGroup("all"); }}>Clear filters</button>
-              : canWrite && <button type="button" className="btn-link" onClick={() => start("blank")}>Create your first quote <ArrowRight size={13}/></button>}
+            <strong>No matching quotes</strong>
+            <button type="button" className="btn-link" onClick={() => { setSearch(""); setGroup("all"); }}>Clear filters</button>
           </div>
           : (
             <div className="sq-list">

@@ -140,6 +140,22 @@ describe("first run", () => {
     });
   });
 
+  it("starts a service estimate from the first screen and opens Quotes for the new company", async () => {
+    const requests: CapturedRequest[] = [];
+    serve({ auth_mode: "local_single_owner" }, requests);
+    renderWelcome("onboarding");
+    fireEvent.click(screen.getByRole("button", { name: "Track an estimate" }));
+    expect(screen.getByLabelText("Open in")).toHaveValue("service-estimates");
+    expect(screen.getByLabelText("Business type")).toHaveValue("local_service");
+    fireEvent.change(screen.getByLabelText("Company name"), { target: { value: "Fernridge Electric" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create company" }));
+    await waitFor(() => expect(window.location.hash).toBe("#operations/quotes"));
+    expect(requests.find(r => r.path === "/api/tenants" && r.method === "POST")?.body).toMatchObject({
+      legal_name: "Fernridge Electric",
+      business_profile: "local_service",
+    });
+  });
+
   it("opens the checkbook directly from the sample tasks", async () => {
     const requests: CapturedRequest[] = [];
     serve({ auth_mode: "local_single_owner" }, requests);

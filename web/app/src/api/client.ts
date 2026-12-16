@@ -64,6 +64,7 @@ import type {
   ConfigureVariantResponse,
   ConvertRequisitionToPoRequest,
   ConvertSingleRequisitionToPoRequest,
+  CrmActivity,
   CreateEcoRequest,
   CreateEtoProjectRequest,
   CreateQualityCapaRequest,
@@ -2930,7 +2931,13 @@ export const bomcadApi = {
     ),
 
   listCustomerActivities: (tenant: string, customerId: string) =>
-    apiRequest<Record<string, unknown>>(
+    apiRequest<{
+      mailto_href?: string | null;
+      tel_href?: string | null;
+      customer_email?: string | null;
+      customer_phone?: string | null;
+      activities: CrmActivity[];
+    }>(
       `/tenants/${encodeURIComponent(tenant)}/crm/customers/${encodeURIComponent(customerId)}/activities`,
     ),
 
@@ -2939,20 +2946,20 @@ export const bomcadApi = {
     customerId: string,
     payload: Record<string, unknown>,
   ) =>
-    apiRequest<Record<string, unknown>>(
+    apiRequest<CrmActivity>(
       `/tenants/${encodeURIComponent(tenant)}/crm/customers/${encodeURIComponent(customerId)}/activities`,
       { method: "POST", body: payload },
     ),
 
   patchCrmActivity: (tenant: string, activityId: string, payload: Record<string, unknown>) =>
-    apiRequest<Record<string, unknown>>(
+    apiRequest<CrmActivity>(
       `/tenants/${encodeURIComponent(tenant)}/crm/activities/${encodeURIComponent(activityId)}`,
       { method: "PATCH", body: payload },
     ),
 
-  listCrmFollowUps: (tenant: string) =>
-    apiRequest<Record<string, unknown>>(
-      `/tenants/${encodeURIComponent(tenant)}/crm/follow-ups`,
+  listCrmFollowUps: (tenant: string, company?: string) =>
+    apiRequest<{ overdue_count: number; follow_ups: CrmActivity[] }>(
+      `/tenants/${encodeURIComponent(tenant)}/crm/follow-ups${company ? `?company=${encodeURIComponent(company)}` : ""}`,
     ),
 
   getCustomerOwner: (tenant: string, customerId: string) =>

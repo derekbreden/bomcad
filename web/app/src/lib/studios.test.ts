@@ -109,6 +109,13 @@ describe("Studio navigation", () => {
     }
   });
 
+  it("opens service estimates at the service company and keeps its download invitation", () => {
+    const service = sampleCompany("local_service");
+    const address = new URLSearchParams("studio=sales&start=service-estimates");
+    expect(sampleAt("ops.quotes", linkedSample("ops.quotes", address))).toEqual(service);
+    expect(sampleDownload("ops.quotes", service.slug, "#operations/quotes", address)).toBe("?studio=sales&start=service-estimates");
+  });
+
   it("keeps the same engineering company through review, quotation and order", () => {
     const hardware = sampleAt("eng.materials");
     for (const page of ["work.issues", "ops.quotes", "ops.sales", "ops.inventory"] as const) {

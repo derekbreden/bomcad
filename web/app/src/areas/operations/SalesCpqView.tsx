@@ -93,7 +93,7 @@ import type { BuyerReply } from "./buyer/offer";
 import { ReviewReply } from "./buyer/ReviewReply";
 import { SalesQuotes } from "./SalesQuotes";
 import { useJobs, visitWhen } from "../issues/work";
-import { serviceVisitId, nonStock, normalizeOrderUnit, type QuoteStart, type UnifiedQuoteRow } from "./SalesQuoteModel";
+import { serviceVisitId, nonStock, normalizeOrderUnit, type QuoteSeed, type QuoteStart, type UnifiedQuoteRow } from "./SalesQuoteModel";
 import { NewQuoteItem, salesCustomersKey } from "./SalesQuoteRecords";
 import { quoteStudyKey, type QuoteStudy } from "../engineering/quoteStudy";
 import { usePageAddress } from "../../lib/usePageAddress";
@@ -1938,7 +1938,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
 
   // --------------------------------------------------------------------------
   const [quoteBuilderOpen, setQuoteBuilderOpen] = useState(false);
-  const [editingQuote, setEditingQuote] = useState<QuoteStart | { order: ExtendedSalesOrderRecord } | {reply:BuyerReply} | null>(null);
+  const [editingQuote, setEditingQuote] = useState<QuoteStart | { order: ExtendedSalesOrderRecord } | { reply: BuyerReply } | { request: QuoteSeed } | null>(null);
   const [replyInput, setReplyInput] = useState<ReplyInput>();
   const mayReply = inBrowserSample || (!caps.is_agent && (caps.can_write_sales || caps.is_admin));
   const canStartSale = inBrowserSample || caps.can_write_sales;
@@ -5516,7 +5516,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
           {subtab !== workspace || editingQuote || focusedQuoteId ? (
             <div className="sq-crumb">
               <button type="button" className="btn-link" onClick={() => openSalesPage(workspace)}>
-                {workspace === "quotes" ? `Quotes (${unifiedQuotes.length})` : "Orders"}
+                {workspace === "quotes" ? "Quotes" : "Orders"}
+                {workspace === "quotes" && unifiedQuotes.length > 0 ? ` (${unifiedQuotes.length})` : null}
               </button>
               <span aria-hidden="true"> / </span>
             </div>
@@ -8391,6 +8392,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               source={typeof editingQuote === "string" ? editingQuote : "blank"}
               repeat={typeof editingQuote === "object" && "order" in editingQuote ? editingQuote.order : undefined}
               reply={typeof editingQuote === "object" && "reply" in editingQuote ? editingQuote.reply : undefined}
+              request={typeof editingQuote === "object" && "request" in editingQuote ? editingQuote.request : undefined}
               study={editingQuote === "change" ? quoteStudy?.study : undefined}
               batches={editingQuote === "change" ? quoteStudy?.batches : undefined}
               original={editingQuote === "change" ? quoteStudy?.original : undefined}
@@ -8401,8 +8403,12 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               customers={liveCustomers.filter((c) => !c.archived).map((c) => ({ ...c.data, id: c.id }))}
               items={liveItems.filter((item) => !item.archived).map((item) => ({ ...item.data, id: item.id }))}
               onConfigure={() => setSubtab("configurator")}
-              onCancel={() => typeof editingQuote === "object" ? ("order" in editingQuote ? openOrder(editingQuote.order.id) : openQuote(editingQuote.reply.quote.id)) :
-                editingQuote === "change" && quoteStudy?.original ? openQuote(quoteStudy.original.id) : setEditingQuote(null)}
+              onCancel={() => {
+                if (typeof editingQuote === "object" && "order" in editingQuote) openOrder(editingQuote.order.id);
+                else if (typeof editingQuote === "object" && "reply" in editingQuote) openQuote(editingQuote.reply.quote.id);
+                else if (editingQuote === "change" && quoteStudy?.original) openQuote(quoteStudy.original.id);
+                else setEditingQuote(null);
+              }}
               onSaved={openQuote}
             />
           ) : focusedQuote ? (
@@ -8449,7 +8455,13 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               onReply={mayReply ? setReplyInput : undefined}
               quotes={unifiedQuotes}
               corrections={corrections}
-              sampleDesign={liveItems.some((item) => item.id === "SP-UNIT-01") ? "Water monitor" : "30 valves"}
+              sampleDesign={liveItems.some((item) => item.id === "SP-UNIT-01") ? "Water monitor"
+                : isLiveServerConnected || liveItems.some((item) => item.id === "MHC-VALVE-ASSY") ? "30 valves" : ""}
+              requests={inBrowserSample || (isLiveServerConnected && !caps.is_agent) ? {
+                tenant: activeTenant, company: activeCompany, live: isLiveServerConnected,
+                customers: liveCustomers.filter((entry) => !entry.archived).map((entry) => ({ ...entry.data, id: entry.id })),
+                onQuote: (request) => setEditingQuote({ request }),
+              } : undefined}
               live={isLiveServerConnected}
               canWrite={canStartSale}
               loading={quotesQuery.isLoading}

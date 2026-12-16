@@ -2,6 +2,13 @@ import { stockUnit, unitOptions } from "../../lib/stockUnits";
 import type { CustomerRecord, ItemRecord, QuoteLineRecord } from "../../types/domain";
 
 export type QuoteStart = "change" | "blank" | "sheet" | "inquiry" | "design" | "tiers";
+export type QuoteSeed = { customerId: string; title: string };
+export const estimateRequestKind = "estimate_request";
+
+export function estimateRequestsKey(tenant: string, company: string) {
+  return ["crm-follow-ups", tenant, company, "estimates"];
+}
+
 export type SalesCustomer = Pick<CustomerRecord, "id" | "name" | "email" | "payment_terms_days">;
 export type SalesItem = Partial<Pick<ItemRecord, "kind">> & Pick<ItemRecord, "id" | "sku" | "name" | "base_unit" | "default_sell_price" | "standard_unit_cost_6dp" | "cad_file" | "cad_part_id">;
 

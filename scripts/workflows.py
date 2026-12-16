@@ -378,15 +378,15 @@ WORKFLOWS = {
         ),
     ),
     "quoting-software": Workflow(
-        "sales", "Quotes and estimates for Mac and Windows", "Keep track of the estimates you owe",
-        "Draft a quote, find it again by customer and print a copy. Try it in your browser or keep your own quote list on your Mac or Windows PC.",
+        "sales", "Quotes and estimates for Mac and Windows", "Write and track your estimates",
+        "Add up labor and materials and print a customer copy. Save the request before you know the price and find it again by customer.",
         "make create estimate tracker electrician contractor quote sales proposal price list volume discount quantity break spreadsheet inquiry manufacturing CPQ configure pricing",
         (
-            ("quotes", "Choose a starting point", "Start with a blank quote or use a message you’ve received. To follow this example, choose Customer inquiry, then Use example and Review items."),
-            ("quote-draft", "Price the line", "Northstar Heavy Equipment wants 30 hydraulic control valves. At $487.60 each, the quote comes to $14,628. Check your margin before reviewing the total."),
-            ("quote-review", "Read the customer’s copy", "Download the printable quote. The customer sees quantities and prices. Your margin stays private. In the installed app, save an email draft with the PDF attached."),
+            ("estimate-request", "Write down the request", "Open Willow Court’s request to replace two sprinkler heads. To try one of your own, choose Save a request. Add the date you promised if you gave the customer one."),
+            ("estimate-requests", "Pick it up when you’re ready to price", "Find it under Estimates to price. Start quote carries the customer and job into a draft. Add the price there and review the copy the customer will see."),
+            ("service-quote", "Price the job", "Choose Blank quote when you already have the numbers. Add labor and materials on separate lines. Review the total before you print the customer’s copy."),
         ),
-        start="quotes",
+        start="service-estimates",
     ),
     "capital-requests": Workflow(
         "tickets", "Capital requests", "Would you still approve the lift?",

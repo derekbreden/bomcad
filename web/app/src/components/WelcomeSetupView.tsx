@@ -58,7 +58,7 @@ const SAMPLES: Array<{ profile: SampleProfile; detail: string; icon: React.React
 ];
 
 const starts = studios.flatMap(startsFor);
-const firstTasks = ["quotes", "billing", "books", "inventory", "cad", "tickets", "bom"]
+const firstTasks = ["service-estimates", "billing", "books", "inventory", "cad", "tickets", "bom"]
   .flatMap(id => starts.filter(start => start.id === id));
 
 export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
@@ -87,7 +87,8 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
   const [companyName, setCompanyName] = useState("");
   const [first, setFirst] = useState(() => requestedStart(new URLSearchParams(window.location.search)));
   const [chosenProfile, setProfile] = useState<BusinessProfile>();
-  const profile = chosenProfile ?? (first?.page === "work.jobs" || first?.id === "field" ? "local_service" : "smb_general");
+  const serviceStart = first?.page === "work.jobs" || first?.id === "field" || first?.id === "service-estimates";
+  const profile = chosenProfile ?? (serviceStart ? "local_service" : "smb_general");
   const [openingStudio, setOpeningStudio] = useState<string>();
   const [creating, setCreating] = useState(false);
   const [openingSample, setOpeningSample] = useState<BusinessProfile | null>(null);

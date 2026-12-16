@@ -87,6 +87,61 @@ it("shows the buyer the revision and requested date while keeping costs and engi
   expect(doc).not.toMatch(/Check seal|183\.47|12\.35|195\.82/);
 });
 
+it("keeps an estimate request before pricing and reopens it with its private note", async () => {
+  const saved: Record<string, unknown>[] = [];
+  const quoteWrites: unknown[] = [];
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = new URL(String(input), "http://localhost");
+    const data = JSON.parse(String(init?.body ?? "{}"));
+    const ok = (value: unknown) => jsonResp({ok: true, data: value});
+    if (url.pathname.endsWith("/master/customers")) return ok({items: [{id: "C1", data: northstar}]});
+    if (url.pathname.endsWith("/crm/follow-ups")) {
+      expect(url.searchParams.get("company")).toBe("US01");
+      return ok({follow_ups: saved.filter((row) => !row.follow_up_completed)});
+    }
+    if (url.pathname.endsWith("/crm/customers/C1/activities") && init?.method === "POST") {
+      const row = { ...data, id: "ACT-1", customer_name: northstar.name, customer_id: northstar.id };
+      saved.push(row);
+      return ok(row);
+    }
+    if (url.pathname.endsWith("/crm/activities/ACT-1") && init?.method === "PATCH") {
+      Object.assign(saved[0], data);
+      return ok(saved[0]);
+    }
+    if (url.pathname.endsWith("/sales/quotes") && init?.method === "POST") quoteWrites.push(data);
+    return ok({items: [], members: [], quotes: [], escalations: []});
+  });
+  const openQuotes = () => renderLive("sparkline", "local_service", <SalesCpqView workspace="quotes" />, {
+    capabilities: { can_write_sales: true },
+  });
+  const first = openQuotes();
+  fireEvent.click(await screen.findByRole("button", {name: /Save a request/}));
+  fireEvent.change(await screen.findByLabelText("Customer"), {target: {value: northstar.id}});
+  fireEvent.change(screen.getByLabelText("What are you estimating?"), {target: {value: "Garage workshop"}});
+  fireEvent.change(screen.getByLabelText("Private notes"), {target: {value: "Measure the panel run first"}});
+  fireEvent.click(screen.getByRole("button", {name: "Save request"}));
+  expect(await screen.findByRole("heading", {name: "Estimates to price"})).toBeVisible();
+  expect(saved).toMatchObject([{kind: "estimate_request", follow_up_due_date: null, subject: "Garage workshop"}]);
+  expect(quoteWrites).toEqual([]);
+  first.unmount();
+
+  openQuotes();
+  fireEvent.click(await screen.findByRole("button", {name: "Garage workshop"}));
+  expect(screen.getByLabelText("Private notes")).toHaveValue("Measure the panel run first");
+  fireEvent.click(screen.getByRole("button", {name: "Cancel"}));
+  fireEvent.click(screen.getByRole("button", {name: "Start quote"}));
+  expect(screen.getByLabelText("Subject")).toHaveValue("Garage workshop");
+  expect(screen.getByLabelText("Notes for the customer")).toHaveValue("");
+  expect(screen.getByTestId("quote-price-0")).toHaveValue("");
+  expect(screen.getByTestId("save-standard-quote-btn")).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", {name: "Cancel"}));
+  fireEvent.click(await screen.findByRole("button", {name: "Garage workshop"}));
+  fireEvent.click(screen.getByRole("button", {name: "Mark done"}));
+  await waitFor(() => expect(screen.queryByRole("button", {name: "Garage workshop"})).not.toBeInTheDocument());
+  expect(saved[0].follow_up_completed).toBe(true);
+  expect(quoteWrites).toEqual([]);
+});
+
 it("uses the priced inquiry to create a saved document, then records delivery and acceptance only on confirmation", async () => {
   const saved: Record<string, unknown>[] = [];
   const events: string[] = [];

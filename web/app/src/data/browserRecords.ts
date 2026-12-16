@@ -1,8 +1,12 @@
 import products from "../../../../crates/samples/src/bike_shop.json";
+import service from "../../../../crates/samples/src/service_board.json";
 import { recordSampleMovement } from "../areas/operations/InventorySample";
 import { loadSalesRecords } from "../areas/operations/SalesSample";
+import { estimateRequestKind, estimateRequestsKey } from "../areas/operations/SalesQuoteModel";
+import { dayAfter } from "../areas/issues/visitDates";
 import type { QueryClient } from "@tanstack/react-query";
 import { sampleCompanies } from "../lib/studios";
+import { todayIsoDate } from "../lib/format";
 import sunpulse from "./sunpulse.json";
 import midwest from "./midwest.json";
 
@@ -28,7 +32,7 @@ export function loadBrowserRecords(client: QueryClient) {
     supply(["ops-multi-plant-stock", slug, code], records.stock);
   }
 
-  for (const { slug, code } of [sampleCompanies.smb_general, sampleCompanies.hardware_d2c]) {
+  for (const { slug, code } of [sampleCompanies.smb_general, sampleCompanies.hardware_d2c, sampleCompanies.local_service]) {
     supply(["sales-quotes", slug, code], {quotes: []});
     client.setQueryDefaults(["sales-sample-stock", slug], { gcTime: Infinity });
     client.setQueryData(["sales-sample-stock", slug], {});
@@ -38,6 +42,15 @@ export function loadBrowserRecords(client: QueryClient) {
     });
     client.setQueryDefaults(["sales-order-diagnostics", slug], { gcTime: Infinity });
   }
+  const serviceCustomer = { id: "CUST-101", name: service.visit.customer, payment_terms_days: 15 };
+  supply(["master-customers-cpq", sampleCompanies.local_service.slug], { items: [
+    { id: serviceCustomer.id, version: 1, data: serviceCustomer },
+  ] });
+  supply(estimateRequestsKey(sampleCompanies.local_service.slug, sampleCompanies.local_service.code), [{
+    id: "ACT-00001", kind: estimateRequestKind, customer_id: serviceCustomer.id, customer_name: serviceCustomer.name,
+    subject: "Replace two sprinkler heads", follow_up_due_date: dayAfter(todayIsoDate(), 2),
+    summary: "Measure the spray radius along the walk before ordering the heads.",
+  }]);
   const { slug, code } = sampleCompanies.smb_general;
   const plant = { company: code, plant_id: "US01-01", name: "Bike shop", country_iso2: "US", timezone: "America/Chicago", calendar_code: "STD" };
   const plants = { items: [{ id: plant.plant_id, version: 1, data: plant }] };

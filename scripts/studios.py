@@ -18,7 +18,7 @@ def entrances(prefix=""):
         "cad": [("cad", "3D viewer"), ("change", "Change study")],
         "books": [("books", "Checkbook"), ("reports", "Farm reports")],
         "tickets": [("tickets", "Crew schedule"), ("software", "Software bugs")],
-        "sales": [("quotes", "Quotes"), ("sales", "Orders"), ("counter", "Counter sales")],
+        "sales": [("service-estimates", "Estimates"), ("sales", "Orders"), ("counter", "Counter sales")],
     }
     rows = []
     for key, tasks in groups.items():
@@ -32,7 +32,7 @@ def entrances(prefix=""):
 
 def first_jobs():
     jobs = [
-        ("quotes", "quote-draft", "quoting-software", "Keep track of estimates", "Find a quote by customer and take a copy to the job.", "Try quotes"),
+        ("service-estimates", "estimate-requests", "quoting-software", "Write and track estimates", "Price labor and materials, or save the request until you have the numbers.", "Try estimates"),
         ("books", "books-checkbook", "checkbook", "Keep a checkbook", "See who you paid, what you spent and how it adds up.", "Try the checkbook"),
         ("inventory", "ops-inventory", "parts-inventory", "Look up stock", "Check how many are on the shelf and where to find them.", "Try inventory"),
         ("cad", "cad-step", "step-viewer", "Open a 3D model", "Turn a part over and check its dimensions.", "Try the viewer"),
@@ -196,6 +196,9 @@ CROPS = {
     "quotes": (283, 58, 1300, 520),
     "quote-review": (283, 58, 1300, 690),
     "quote-draft": (283, 58, 1300, 845),
+    "estimate-request": (1160, 0, 440, 465),
+    "estimate-requests": (237, 58, 1343, 404),
+    "service-quote": (237, 58, 1343, 578),
     "ops-purchasing": (283, 58, 1300, 350),
     "shop-shelf": (283, 58, 1300, 670),
     "shop-counter": (930, 0, 670, 850),

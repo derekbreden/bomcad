@@ -122,6 +122,41 @@ fn member(id: &str, name: &str, email: &str, role: Role, active: bool) -> Member
 }
 
 #[test]
+fn an_undated_estimate_request_stays_in_follow_ups_until_completed() {
+    let (db, _dir) = seed_tenant();
+    let actor = Actor {
+        id: "u-shari".into(),
+        display_name: "Shari Chen".into(),
+        roles: vec![Role::SalesRep],
+        allowed_companies: vec![CompanyCode::new("US01")],
+        allowed_plants: vec![],
+    };
+    let ctx = CrmContext { actor: &actor, members: &[] };
+    let query = ListFollowUpsQuery { company: Some("US01".into()), ..Default::default() };
+    let request = CrmEngine::create_customer_activity(
+        &db, &ctx, "CUST-001",
+        serde_json::from_value(json!({
+            "company": "US01", "kind": "estimate_request", "subject": "Garage workshop",
+            "summary": "Measure the distance from the panel."
+        })).unwrap(),
+    ).unwrap();
+    let id = request["id"].as_str().unwrap();
+
+    let list = CrmEngine::list_follow_ups(&db, &ctx, &query).unwrap();
+    assert_eq!(list["follow_ups"][0]["id"], id);
+    assert_eq!(list["follow_ups"][0]["subject"], "Garage workshop");
+    assert_eq!(list["overdue_count"], 0);
+
+    CrmEngine::update_activity(
+        &db, &ctx, id,
+        UpdateActivityRequest {
+            company: Some("US01".into()), follow_up_completed: Some(true), ..Default::default()
+        },
+    ).unwrap();
+    assert_eq!(CrmEngine::list_follow_ups(&db, &ctx, &query).unwrap()["total"], 0);
+}
+
+#[test]
 fn crm_end_to_end_opportunities_activities_accounts_blankets_quotes_and_rmas() {
     let (db, dir) = seed_tenant();
     let members = vec![
