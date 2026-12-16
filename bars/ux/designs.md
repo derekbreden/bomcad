@@ -285,6 +285,12 @@ The Receipts list now filters by the amount shown in the table. In a private che
 at desktop width and 375 pixels. Review reopened the selected original. Clearing the
 filter returned the $147.83 receipt, and filtering used the rows already on screen.
 
+In a separate return visit, Ruth knew the vendor, date and total. She chose Money Out,
+saw two $47.83 rows and opened the Dec 14 Riverbend Hardware scan in Review. She
+stopped with the original visible after two clicks. With all three rows in view, she
+left the Total filter untouched. In a separate scripted Chrome check, the download
+saved `IMG-0084.png` with the exact bytes of the uploaded training scan.
+
 ## Kelly needs to spot gaps before an ECO review
 
 QA asked again which drawing revision went with a special order. Kelly searched for an
@@ -551,6 +557,14 @@ The notes and visits were fictional. The planner used the windows supplied by th
 A scripted check reopened its downloaded draft and verified that Juniper stayed open.
 Applying a plan and preserving visit history in the live calendar remain untested.
 
+### The crew photos for a disputed invoice
+
+A reader starting by name spent ten minutes looking through crew texts for photos of
+a storefront. He searched “Jobber attach before and after photos to invoice window
+cleaning.” Jobber's results showed where to attach the photos to an invoice. He had
+enough at search and planned to use the shop name and date in the crew thread. The
+provider-specific query had no sponsored Bomcad offer.
+
 ## Max needs both edges of a tunnel opening
 
 Max’s long HO passenger car rubs on a curved tunnel portal. His first useful result is
@@ -652,6 +666,12 @@ page, planned to stay in Square, and would still check the drawer for callers.
 The proposed result was inserted for the study. The reader reached an answer about an
 existing tool. Square was never opened past the search result, so the study observed no
 change to its settings.
+
+A reader starting by name searched “Square low stock alerts by size bike shop” after
+promising a tube her helper had already sold. She chose Square's official result and
+kept checking the bin for phone orders. The replay ended at the click with size-specific
+thresholds still open. A separate documentation check found that [Square stores a
+threshold per tracked item variation and location](https://developer.squareup.com/reference/square/objects/ItemVariationLocationOverrides).
 
 A new reader using a phone-sized browser searched for Square’s low-stock alerts for
 bike-shop tube sizes. The captured results led with Square’s instructions. Her job was
