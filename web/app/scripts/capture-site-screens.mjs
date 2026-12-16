@@ -51,7 +51,7 @@ print(sys.argv[2], im.size)
 
 async function startServer(workspace) {
   let web = DIST;
-  if (!only.size || [...only].some((name) => /^(cad-|eng-3d-studio|change|clearance|capital)/.test(name))) {
+  if (!only.size || [...only].some((name) => /^(cad-|cash-|eng-3d-studio|change|clearance|capital)/.test(name))) {
     web = path.join(workspace, "web");
     fs.cpSync(DIST, web, { recursive: true });
     execFileSync("bash", ["scripts/stage-browser-sample.sh", path.join(web, "try"), DIST], { cwd: REPO });
@@ -484,6 +484,22 @@ try {
     });
 
   await pair("books-checkbook", "books/banking", cedarRidge);
+  await sequence(["cash-dates", "cash-late", "cash-parts", "cash-weeks"],
+    "books/banking?tab=cash", null, "books", async (page, record) => {
+      await page.getByText("$58,754.05", { exact: true }).first().waitFor();
+      await record("cash-dates");
+      await page.getByRole("button", { name: /Oak Valley Grain/ }).click();
+      await page.getByRole("button", { name: "Two weeks late" }).click();
+      await page.getByText("$5,895.95", { exact: true }).waitFor();
+      await record("cash-late");
+      await page.getByRole("button", { name: /Combine parts/ }).click();
+      await page.getByLabel("Expected date").fill("2027-01-07");
+      await page.getByRole("button", { name: "Update plan" }).click();
+      await page.getByText("$10,804.05", { exact: true }).waitFor();
+      await record("cash-parts");
+      await page.getByRole("button", { name: "By week", exact: true }).click();
+      await record("cash-weeks");
+    });
   const farmStatement = {
     before: (page) => page.getByTestId("schedule-f-hide-empty-btn").click(),
   };

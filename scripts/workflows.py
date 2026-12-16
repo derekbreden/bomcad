@@ -77,6 +77,7 @@ STUDIOS = {
         "Checkbook software, bank reconciliation and farm bookkeeping",
         (
             ("books-checkbook", "Checkbook", "Open Farm Checking to see the balance after every check, deposit and loan payment."),
+            ("cash-late", "Cash plan", "Try a customer payment arriving two weeks late. Find the first day the farm runs short and see which bills land that week."),
             ("books-deposit", "Deposit", "Enter a $425 grain sale and tag it to corn. One deposit can cover several income accounts."),
             ("books-reconcile", "Reconcile", "In the installed app, enter the ending balance from a statement. Mark each matching item and watch the difference change."),
             ("books-reports", "Schedule F", "Review gross income, expenses and net profit. Open an account to see the entries behind a figure."),
@@ -184,6 +185,18 @@ WORKFLOWS = {
             ("cad-verified", "Approve the correction", "In the sample you’re also the project lead. Choose Approve revision and record your decision. The ticket keeps all three measurements, the verification and the approval."),
         ),
         start="compare",
+    ),
+    "cash-plan": Workflow(
+        "books", "13-week cash plan", "Will there be enough for payroll?",
+        "The farm has $58,754 in checking. A grain buyer needs two more weeks to pay. See what that means for the crew, the seed bill and a parts order.",
+        "cash flow cashflow forecast 13 week planning reserve runway payroll budget delayed invoice checkbook money in out bills receivables payables",
+        (
+            ("cash-dates", "Start with the checkbook", "Oak Valley Grain owes $28,000 on December 21. The farm has three payments to make in six days. Open Cash plan to see each day’s closing balance."),
+            ("cash-late", "Give the buyer two more weeks", "Choose Move beside Oak Valley Grain, then Two weeks late. The farm runs short on December 23. By December 29 the gap has grown to $5,895.95."),
+            ("cash-parts", "Try another delivery date", "What if the supplier agrees to wait? Move Combine parts to January 7 and choose Update plan. The balance stays positive. The original bill is still due December 23."),
+            ("cash-weeks", "Plan the next paydays", "Choose By week to check the low point within each week. Add a payment every week or every two weeks and set a minimum balance. Print the plan to take to a meeting."),
+        ),
+        "cash",
     ),
     "checkbook": Workflow(
         "books", "Checkbook register", "An ordinary day in the checkbook",

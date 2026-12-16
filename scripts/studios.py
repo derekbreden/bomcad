@@ -178,6 +178,10 @@ CROPS = {
     "assembly-run": (283, 58, 1300, 625),
     "assembly-uses": (700, 0, 900, 485),
     "books-deposit": (351, 138, 898, 724),
+    "cash-dates": (285, 164, 1300, 820),
+    "cash-late": (285, 164, 1300, 820),
+    "cash-parts": (285, 164, 1300, 820),
+    "cash-weeks": (285, 164, 1300, 820),
     "books-loan": (1060, 0, 540, 785),
     "books-interest": (900, 0, 700, 455),
     "sales-orders": (845, 0, 755, 672),
@@ -250,6 +254,7 @@ def screenshot(file, alt, *, full=False, eager=False, prefix="../"):
 
 
 SCENE_START = {
+    "cash-late": "cash",
     "shop-counter": "counter",
     "ops-inventory": "inventory", "ops-purchasing": "inventory", "ops-planning": "planning", "ops-supply": "planning",
     "work-issues": "field", "software-board": "software", "capital-decision": "capex", "support": "support",
