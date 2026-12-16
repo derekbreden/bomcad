@@ -150,6 +150,8 @@ body:has(.zoom[open]) { overflow: hidden; }
 .tour-intro h1 { margin-inline: auto; max-width: 27ch; text-wrap: balance; line-height: 1.08; }
 .tour-intro .lead { max-width: 61ch; margin: 1rem auto 1.45rem; text-wrap: balance; }
 .tour-intro .actions { justify-content: center; }
+.record-options { align-items: flex-start; }
+.record-options .free { margin-top: .45rem; }
 .crumbs, .crumbs a { display: flex; align-items: center; justify-content: center; gap: .6rem; color: var(--soft); font-weight: 530; flex-wrap: wrap; }
 .crumbs { margin-bottom: 1.35rem; }
 .crumbs a { gap: .35rem; text-decoration: none; color: var(--ink); }

@@ -16,7 +16,7 @@ def entrances(prefix=""):
     groups = {
         "bom": [("inventory", "Inventory"), ("bom", "Assembly cost")],
         "cad": [("cad", "3D viewer"), ("change", "Change study")],
-        "books": [("books", "Checkbook"), ("reports", "Farm reports")],
+        "books": [("books", "Checkbook"), ("billing", "Unpaid invoices"), ("reports", "Farm reports")],
         "tickets": [("tickets", "Crew schedule"), ("software", "Software bugs")],
         "sales": [("service-estimates", "Estimates"), ("sales", "Orders"), ("counter", "Counter sales")],
     }
@@ -155,6 +155,17 @@ def try_it(key, *, bracket=False):
     link = "../" + trial(key)
     action = STARTS[key]["action"]
     button = f'<a class="button" href="{link}">{escape(action)} <span aria-hidden="true">→</span></a>'
+    if key in ("billing", "service-estimates"):
+        return f'''<div class="actions record-options">
+          <div>
+            <a class="button" href="../{invitation(key)}#get">Download free</a>
+            <p class="free">No account needed.</p>
+          </div>
+          <div>
+            <a class="button quiet" href="{link}">Try a sample</a>
+            <p class="free">Temporary records in your browser.</p>
+          </div>
+        </div>'''
     if key == "plate":
         return f'''<div class="actions">{button}
           <a class="text-link" href="../mounting-plate/Motor-mount-A.dxf" download>Profile A (.dxf)</a>
