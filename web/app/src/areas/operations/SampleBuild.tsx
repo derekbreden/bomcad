@@ -4,8 +4,9 @@ import { Check, Hammer } from "lucide-react";
 import { inBrowserSample } from "../../lib/browserSample";
 import { countOf, formatMoney, formatSignedMoney } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
-import type { SalesOrderRecord } from "../../types/domain";
+import type { SalesOrderRecord, StockMovementDto } from "../../types/domain";
 import { finishBuild, orderBuild, receiveBuildPart, validCost, type BuildPart } from "./orderBuild";
+import { MaterialTrace } from "./MaterialTrace";
 import { ShopLayout } from "./ShopLayout";
 import "./orderBuild.css";
 
@@ -41,7 +42,7 @@ function OrderBuild({ order }: { order: SalesOrderRecord }) {
   const [useReserve, setUseReserve] = useState(new Set<string>());
   const [error, setError] = useState("");
   const stock = useQuery({ queryKey: ["ops-multi-plant-stock", activeTenant, order.company], queryFn: skipToken });
-  const movements = useQuery({ queryKey: ["ledger-movements", activeTenant, ""], queryFn: skipToken });
+  const movements = useQuery<{ movements: StockMovementDto[] }>({ queryKey: ["ledger-movements", activeTenant, ""], queryFn: skipToken });
   if (!stock.data || !movements.data) return null;
   let plan: ReturnType<typeof orderBuild>;
   try {
@@ -62,10 +63,13 @@ function OrderBuild({ order }: { order: SalesOrderRecord }) {
       <span>{line.item_id}</span>
     </div>
     <ShopLayout order={order} study={study}/>
-    {receipt ? <p role="status">
+    {receipt ? <><p role="status">
       {formatMoney(receipt.total_value)} materials · {formatMoney(receipt.unit_cost)} each
       {study.materialCost != null && " · " + formatSignedMoney(Number(receipt.total_value) - study.materialCost) + " vs. estimate"}
-    </p> : <>
+    </p>
+      <MaterialTrace study={study} actual={Number(receipt.total_value)} currency={order.currency}
+        plant={order.plant_id} root={order.id} movements={movements.data.movements} />
+    </> : <>
       <p>{units} · {study.partName}</p>
       <div className="build-lines">
         {parts.map(p => {

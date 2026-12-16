@@ -49,6 +49,8 @@ pub struct ListMovementsQuery {
     #[serde(default)]
     pub part_id: Option<String>,
     #[serde(default)]
+    pub order_id: Option<String>,
+    #[serde(default)]
     pub limit: Option<usize>,
 }
 
@@ -363,6 +365,7 @@ pub fn list_movements(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let limit = query.limit.unwrap_or(100).clamp(1, 1_000);
+    let order_filter = query.order_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
     let mut events = db.query(&EventFilter {
         company: Some(company.clone()),
@@ -410,6 +413,9 @@ pub fn list_movements(
         if let Some(pt) = part_filter
             && payload.part_id.as_str() != pt
         {
+            continue;
+        }
+        if order_filter.is_some() && payload.order_id.as_deref() != order_filter {
             continue;
         }
 

@@ -53,6 +53,7 @@ impl QuerySchema for ListMovementsQuery {
             qp_str(reg, "company"),
             qp_str(reg, "plant"),
             qp_str(reg, "part_id"),
+            qp_str(reg, "order_id"),
             qp_usize(reg, "limit"),
         ]
     }

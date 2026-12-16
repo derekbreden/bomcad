@@ -1,5 +1,5 @@
 import type { BomRecord, ItemRecord } from "../../types/domain";
-import { buildPlan, effectiveOn, materialCost, round3 } from "../engineering/buildPlan";
+import { buildPlan, effectiveOn, materialBasis, materialCost, round3 } from "../engineering/buildPlan";
 import type { QuoteStudy } from "../engineering/quoteStudy";
 import type { MultiPlantPartDto } from "./InventoryRemnantsView";
 
@@ -139,6 +139,7 @@ export function buildMaterials(study: QuoteStudy, plant: string, catalog: ItemRe
     if (!root || !resize) return;
     const revised = resize(quantity);
     return { quantity, components: revised.components, materialCost: materialCost(revised.lines),
+      materialBasis: materialBasis(revised.lines),
       currentMaterialCost: materialCost(buildPlan(root, quantity, data).lines) };
   }
   return { items, balances, plan, reprice, canResize: !!resize };

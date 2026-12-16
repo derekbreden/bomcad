@@ -44,6 +44,18 @@ export async function exerciseProduction(page: Page, server: LiveBomcadServer, o
   await button("Complete 20 units").click();
   await expect(build).toContainText("20 units built");
   await expect(build).toContainText("$1,938.00 materials");
+  const movements = await server.apiFetch<{movements: {order_id: string}[]}>(
+    "/tenants/telemetry/ledger/movements?company=" + order.company + "&order_id=" + encodeURIComponent(lot) + "&limit=2",
+  );
+  expect(movements.movements.map(row => row.order_id)).toEqual([lot, lot]);
+  await button("Trace material costs").click();
+  const costs = build.getByRole("region", {name: "Material costs"});
+  await expect(costs).toContainText("−$150.00");
+  await expect(costs).toContainText("+$33.00");
+  await expect(costs).toContainText("−$117.00");
+  await expect(costs).toContainText("RANCH-LOT-1");
+  await costs.screenshot({ path: info.outputPath("materials.png") });
+  await button("Hide material costs").click();
   const made = await ledger();
   expect(quantity(made, "SP-UNIT-01")).toBe(12);
   expect(quantity(made, "SP-CORE-01")).toBe(0);

@@ -14,6 +14,7 @@ import type {
 import { effectiveOn, round3 } from "../engineering/buildPlan";
 import type { QuoteStudy } from "../engineering/quoteStudy";
 import { validCost } from "./orderBuild";
+import { MaterialTrace } from "./MaterialTrace";
 import { ShopLayout } from "./ShopLayout";
 import "./orderBuild.css";
 
@@ -35,7 +36,7 @@ async function loadJobs(tenant: string, order: SalesOrderRecord) {
     job = next;
   }
   const availability = open(job) ? await bomcadApi.getWorkOrderAvailability(tenant, job.id, order.company) : undefined;
-  return { parent, path, job, availability };
+  return { parent, path, linked, job, availability };
 }
 
 function ReceiveMaterial({ part, item, job, location, post }: {
@@ -154,7 +155,7 @@ function Production({ order, study }: { order: SalesOrderRecord; study: QuoteStu
   if (failure) return <p role="alert">{formatApiError(failure).message}</p>;
   if (work.isPending || items.isPending || boms.isPending || stock.isPending) return <p role="status">Checking production…</p>;
   if (!work.data) return <p>No production order for {order.lines[0].item_id}.</p>;
-  const { parent, job, path, availability } = work.data;
+  const { parent, job, path, linked, availability } = work.data;
   const item = (id: string) => items.data?.items.find(row => row.id === id && row.data.company === company)?.data;
   const positions = stock.data?.positions as { plant: string; storage_location: string }[] | undefined;
   const location = place ?? positions?.find(p => p.plant === plant)?.storage_location ?? "";
@@ -194,8 +195,10 @@ function Production({ order, study }: { order: SalesOrderRecord; study: QuoteStu
     </div>
     {matched && <ShopLayout order={order} study={study} jobId={parent.id}/>}
     {!matched ? <p role="alert">Check the work order against the reviewed revision, batch and parts.</p> :
-      done ? <p role="status">{parent.item_id} · {formatMoney(actual)} materials
-        {study.materialCost !== null && " · " + formatSignedMoney(actual - study.materialCost) + " vs. estimate"}</p> :
+      done ? <><p role="status">{parent.item_id} · {formatMoney(actual)} materials
+        {study.materialCost !== null && " · " + formatSignedMoney(actual - study.materialCost) + " vs. estimate"}</p>
+        <MaterialTrace study={study} actual={actual} currency={order.currency} plant={plant} root={parent.id} jobs={linked} />
+      </> :
       <fieldset className="production-action" disabled={busy || work.isFetching}>
         <p>{received > 0 ? `${received} received · ${units} left` : units} · {job.id === parent.id ? study.partName : item(job.item_id)?.name || job.item_id} · {job.status?.replaceAll("_", " ")}</p>
         <div className="build-lines">

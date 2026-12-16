@@ -63,6 +63,12 @@ export function materialCost(lines: BomExplosionLine[]): number | null {
   return total;
 }
 
+export function materialBasis(lines: BomExplosionLine[]) {
+  return lines.map(({ id, name, unit, rollupQty, unitCost }) => ({
+    id, name, unit, quotedQty: rollupQty, unitCost,
+  }));
+}
+
 type Validity = Pick<BomLineRecord, "valid_from" | "valid_to"> & { effective_from?: string; effective_to?: string };
 
 export function stillValid(line: Validity, date: string) {

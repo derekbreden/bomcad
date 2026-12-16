@@ -2587,6 +2587,7 @@ export type LedgerMovementsQuery = {
   company?: string;
   plant?: string;
   part_id?: string;
+  order_id?: string;
   limit?: number;
 };
 

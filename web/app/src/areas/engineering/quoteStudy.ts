@@ -1,4 +1,5 @@
 import type { StudyEvidence } from "../issues/engineeringReview";
+import type { materialBasis } from "./buildPlan";
 
 /** Prices are per unit. Material costs cover the entire batch, including any fixed quantities. */
 export interface QuoteStudy {
@@ -18,6 +19,7 @@ export interface QuoteStudy {
   description: string;
   currentMaterialCost: number | null;
   materialCost: number | null;
+  materialBasis?: ReturnType<typeof materialBasis>;
   targetMargin: number | null;
   unitPrice: string;
   ticketId?: string;

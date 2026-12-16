@@ -65,3 +65,21 @@
   .build-buy .input { width: 65px; }
   .build-part-info { align-items: flex-start; }
 }
+
+.build-trace { justify-self: start; }
+.material-trace, .material-trace footer { display: grid; gap: 8px; }
+.material-trace h4, .material-trace div {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.material-trace h4, .material-trace footer {
+  border-top: 1px solid var(--line-default);
+  padding-top: 8px;
+}
+.material-trace small { display: block; font-size: var(--fs-xs); color: var(--ink-secondary); }
+.material-trace span:last-child { white-space: nowrap; }

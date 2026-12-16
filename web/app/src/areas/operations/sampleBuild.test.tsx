@@ -44,6 +44,12 @@ function setup(quantity = 20, earlier = 0, cores = 0) {
     tenant: slug, company: code, bomId: "BOM-SP-UNIT-01", plant, partId: "SP-UNIT-01", partName: "Ranch monitor",
     unit: "ea", effectiveDate: "2026-12-15", fromRevision: "A", toRevision: "B", quantity,
     currentMaterialCost: quantity * 56.25, materialCost: quantity * 102.75, targetMargin: 30, unitPrice: "146.79",
+    materialBasis: [
+      { id: "SP-CORE-01", name: "Core", quotedQty: quantity * 2, unitCost: 46.50, unit: "ea" },
+      { id: "SP-CLAMP-01", name: "Clamp", quotedQty: quantity, unitCost: 9.75, unit: "ea" },
+      { id: "SP-ENC-01", name: "Housing", quotedQty: 0, unitCost: 14.25, unit: "ea" },
+      { id: board, name: "Mainboard", quotedQty: 0, unitCost: 28.50, unit: "ea" },
+    ],
     components: [{ part_id: "SP-CORE-01", qty_required: String(quantity * 2), unit: "ea" },
       { part_id: "SP-CLAMP-01", qty_required: String(quantity), unit: "ea" }],
     change: "Double the core", description: "Ranch monitor, two cores",
@@ -127,6 +133,14 @@ it("receives a priced shortage, consumes raw lots, and makes only the revised or
   expect(balance(variant)).toBe(20);
   expect(movements()[0]).toMatchObject({ part_id: variant, total_value: "1938.00", reference: "SO-1001" });
   expect(movements().filter(m => m.part_id === board && m.movement_type === "GoodsIssueToOrder")).toHaveLength(2);
+  fireEvent.click(screen.getByRole("button", { name: "Trace material costs" }));
+  const trace = screen.getByRole("region", { name: "Material costs" });
+  expect(trace).toHaveTextContent("40 ea × $46.50");
+  expect(trace).toHaveTextContent("22 ea × $30.00");
+  expect(trace).toHaveTextContent("18 ea × $28.50");
+  expect(trace).toHaveTextContent("−$150.00");
+  expect(trace).toHaveTextContent("+$33.00");
+  expect(trace).toHaveTextContent("−$117.00");
   expect(client.getQueryData(ledgerKey)).toMatchObject({ total_value: "3399.75" });
   expect(client.getQueryData(readyKey)).toMatchObject({ can_ship: true });
   cleanup();
