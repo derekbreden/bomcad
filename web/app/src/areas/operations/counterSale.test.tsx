@@ -1,8 +1,9 @@
+import { saleTotals, returnAmounts } from "../books/receiptAmounts";
 import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { bomcadApi, BomcadApiError } from "../../api/client";
 import { renderLive } from "../../test/liveView";
-import { CounterSaleDrawer, counterShelves, saleTotals, type CounterItem } from "./CounterSale";
+import { CounterSaleDrawer, counterShelves, type CounterItem } from "./CounterSale";
 import type { StockPositionRow } from "./InventoryRemnantsView";
 
 afterEach(() => {
@@ -98,4 +99,12 @@ it("keeps the form editable after the server rejects a stock change", async () =
   expect(await screen.findByRole("alert")).toHaveTextContent("Only 1 available.");
   enter("Quantity (ea)", "1");
   expect(screen.getByText("Total $24.00")).toBeVisible();
+});
+
+it("keeps every cent of tax across partial gift returns", () => {
+  expect(returnAmounts("3", [], "1", "0.16", "0.01", "USD")?.credit).toBe("0.05");
+  expect(returnAmounts("3", ["1"], "1", "0.16", "0.01", "USD")?.credit).toBe("0.06");
+  expect(returnAmounts("3", ["1", "1"], "1", "0.16", "0.01", "USD")?.credit).toBe("0.05");
+  expect(returnAmounts("3", ["1", "1"], "2", "0.16", "0.01", "USD")).toBeUndefined();
+  expect(returnAmounts("0.75", ["0.5"], "0.25", "1200", "120", "JPY")?.credit).toBe("400");
 });

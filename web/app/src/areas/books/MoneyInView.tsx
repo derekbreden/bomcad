@@ -1,6 +1,7 @@
 import { inBrowserSample } from "../../lib/browserSample";
 import { sampleWork, useJobs } from "../issues/work";
 import { downloadInvoicePdf, type CounterSale } from "./invoicePdf";
+import { ReturnSale, remainingOnReceipt } from "./components/ReturnSale";
 import { ApplyCredit, creditAccounts } from "./components/ApplyCredit";
 import { RecordPaymentModal } from "./components/RecordPaymentModal";
 import { ServiceBilling } from "./components/ServiceBilling";
@@ -125,7 +126,7 @@ const isIsoDateBefore = (dateStr: string | null | undefined, todayIso: string) =
 
 export function getEstimateConvertBlockReason(
   est: EstimateConvertCheckInput,
-  todayIso = new Date().toISOString().slice(0, 10),
+  todayIso = todayIsoDate(),
 ): string | null {
   const statusLower = String(est.lifecycle_status || est.status || "").trim().toLowerCase();
   if (statusLower === "converted" || Boolean(pickText(est.converted_so_id, est.converted_sales_order_id))) {
@@ -143,7 +144,7 @@ function resolveEstimateConversionState(
   est: LiveEstimateRow,
   masterQuoteData: Record<string, unknown> | undefined,
   localConvertedSoId: string | undefined,
-  todayIso = new Date().toISOString().slice(0, 10),
+  todayIso = todayIsoDate(),
 ) {
   const convertedSoId = pickText(
     localConvertedSoId, est.converted_so_id, est.converted_sales_order_id,
@@ -333,6 +334,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
   const [depositDrawerOpen, setDepositDrawerOpen] = useState(false);
   const [creditDrawerOpen, setCreditDrawerOpen] = useState(false);
   const [paymentInvoice, setPaymentInvoice] = useState<InvoiceModalInvoiceSummary | null>(null);
+  const [returnId, setReturnId] = useState<string>();
   const [useCreditFor, setUseCreditFor] = useState<string>();
   const [creditInvoice, setCreditInvoice] = useState<InvoiceModalInvoiceSummary | null>(null);
 
@@ -455,6 +457,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
 
   const accounts = useMemo(() => creditAccounts(canIssueCreditNote && liveAuthenticated ? invoices : []),
     [canIssueCreditNote, liveAuthenticated, invoices]);
+  const receipt = returnId && invoices.find(i => i.id === returnId);
   const source = useCreditFor ? invoices.find(i => i.id === useCreditFor) : undefined;
   const account = source && accounts.get(source.id);
   const selectInvoice = useCallback((inv: RichInvoiceRow) => {
@@ -499,6 +502,13 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
             ...(inv.paymentLinkUrl ? [{ label: "Payment link", value: inv.paymentLinkUrl }] : []),
           ],
         },
+        ...(inv.counterSale?.returns?.length ? [{
+          title: "Returns",
+          items: inv.counterSale.returns.map(r => ({
+            label: formatShortDate(r.date, true) + " · " + r.credit_id,
+            value: r.quantity + (inv.counterSale?.unit === "ea" ? "" : " " + inv.counterSale?.unit),
+          })),
+        }] : []),
         ...(activity?.length ? [{
           title: "Account activity",
           items: activity.map(entry => ({
@@ -819,22 +829,18 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
                 label: inv.counterSale ? "Receipt PDF" : "PDF",
                 onClick: () => void handleDownloadInvoicePdf(inv),
               }}
-              secondary={useCredit}
-              overflow={
-                inv.status === "Paid"
-                  ? [
-                      ...(inv.counterSale ? [{
-                        label: "Gift receipt PDF",
-                        onClick: () => void handleDownloadInvoicePdf(inv, true),
-                      }] : []),
-                      {
-                        label: isAgFarm ? "Credit memo" : "Credit memo or return",
-                        disabled: !canIssueCreditNote,
-                        onClick: openCreditAction,
-                      },
-                    ]
-                  : undefined
-              }
+              secondary={inv.counterSale && canIssueCreditNote && remainingOnReceipt(inv) > 0
+                ? { label: "Return", onClick: () => setReturnId(inv.id) }
+                : useCredit}
+              overflow={inv.counterSale
+                ? [{ label: "Gift receipt PDF", onClick: () => void handleDownloadInvoicePdf(inv, true) }]
+                : inv.status === "Paid"
+                  ? [{
+                      label: isAgFarm ? "Credit memo" : "Credit memo or return",
+                      disabled: !canIssueCreditNote,
+                      onClick: openCreditAction,
+                    }]
+                  : undefined}
             />
           );
         },
@@ -1078,6 +1084,9 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
         open={createEstimateOpen}
         onClose={() => setCreateEstimateOpen(false)}
       />
+
+      {receipt && <ReturnSale receipt={receipt} onClose={() => setReturnId(undefined)}
+        onPosted={(date, id) => { includePosting(date); setPostedInvoiceId(id); }} />}
 
       {source && account && <ApplyCredit account={account} source={source} currency={resolvedCompanyMeta.currency}
         onPosted={(date, id) => { includePosting(date); setPostedInvoiceId(id); }}

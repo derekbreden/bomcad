@@ -1,9 +1,9 @@
-.use-credit {
+.credit-form {
   display: grid;
   gap: 16px;
   overflow-wrap: anywhere;
 }
-.use-credit dl {
+.credit-form dl {
   border-top: 1px solid var(--border-hairline);
   margin: 0;
   padding-top: 14px;
@@ -11,10 +11,10 @@
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 8px 16px;
 }
-.use-credit dd {
+.credit-form dd {
   margin: 0;
   text-align: right;
   font-weight: 600;
 }
-.use-credit :is(.field, select, input) { min-width: 0; max-width: 100%; }
-.use-credit [role=alert] { color: var(--err-ink); }
+.credit-form :is(.field, select, input) { min-width: 0; max-width: 100%; }
+.credit-form [role=alert] { color: var(--err-ink); }

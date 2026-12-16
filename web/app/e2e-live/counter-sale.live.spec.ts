@@ -76,6 +76,40 @@ test("a walk-in takes a paid light, with a gift receipt that Books can reprint",
     expect(positions).toHaveLength(1);
     expect(Number(positions[0].on_hand)).toBe(3);
     expect(Number(positions[0].total_value)).toBe(33.75);
+    await row.getByRole("button", { name: "Return", exact: true }).click();
+    const back = page.getByTestId("return-sale");
+    await expect(back).toContainText(id);
+    await expect(back).toContainText("Firefly USB rear light");
+    await expect(back.getByLabel("Return quantity")).toHaveValue("1");
+    await expect(back.getByRole("button", { name: "Issue credit" })).toBeDisabled();
+    await back.getByLabel("Name for the credit").fill("Nell West");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await fits();
+    await page.screenshot({ path: info.outputPath("gift-return.png") });
+    const [credit] = await Promise.all([
+      page.waitForResponse(r => r.url().endsWith("books.invoices.credit")),
+      back.getByRole("button", { name: "Issue credit" }).click(),
+    ]);
+    expect(credit.ok(), await credit.text()).toBeTruthy();
+    expect(credit.request().postDataJSON().source_receipt_id).toBe(id);
+    const memo = credit.request().postDataJSON().credit_id;
+    await expect(inspector).toContainText("Nell West");
+    await expect(inspector).toContainText("Receipt " + id);
+    await expect(inspector).toContainText(/Credit available\s*\$24\.00/);
+    await page.screenshot({ path: info.outputPath("gift-credit.png") });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.getByRole("button", { name: "Close Properties Inspector" }).click();
+    const restored = await server.apiFetch<{ positions: { on_hand: string; total_value: string }[] }>(
+      base + "/ledger/stock?company=US01&part_id=FF-R",
+    );
+    expect(Number(restored.positions[0].on_hand)).toBe(4);
+    expect(Number(restored.positions[0].total_value)).toBe(45);
+    await page.reload();
+    await expect(row).toBeVisible();
+    await expect(row.getByRole("button", { name: "Return", exact: true })).toHaveCount(0);
+    await row.getByText("Firefly USB rear light").first().click();
+    await expect(inspector).toContainText(memo);
+    await page.screenshot({ path: info.outputPath("return-history.png") });
     await auditor.assertClean(page);
   } finally {
     await server.stop();

@@ -4,7 +4,7 @@ import { bomcadApi, formatApiError } from "../../../api/client";
 import { DrawerModal } from "../../../components/DrawerModal";
 import { currencyMinorUnits, formatMoney, formatShortDate, parseDecimal, todayIsoDate } from "../../../lib/format";
 import { useAppState } from "../../../state/AppStateContext";
-import "./ApplyCredit.css";
+import "./creditForm.css";
 import type { InvoiceModalInvoiceSummary as Document } from "./InvoiceModals";
 
 interface Account {
@@ -92,7 +92,7 @@ export function ApplyCredit({ account, source, currency, onClose, onPosted }: Pr
         {busy ? "Applying…" : valid ? "Apply " + money(value) : "Apply credit"}
       </button>
     </>}>
-    <form id="use-credit-form" className="use-credit" onSubmit={submit} onChange={() => setError("")}>
+    <form id="use-credit-form" className="credit-form" onSubmit={submit} onChange={() => setError("")}>
       <div><strong>{source.customer}</strong>
         <div className="cell-muted">{fromMemo ? "Credit memo" : "Invoice"} {source.id} · {money(Math.abs(parseDecimal(source.balanceDue)))} {fromMemo ? "available" : "due"}</div>
       </div>

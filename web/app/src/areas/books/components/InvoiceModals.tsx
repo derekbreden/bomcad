@@ -1,3 +1,4 @@
+import { creditNumber } from "../receiptAmounts";
 import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -1466,10 +1467,7 @@ export function CreditMemoRmaModal(props: CreditMemoRmaModalProps) {
 function CreditForm({ defaultInvoice, onClose, onPosted }: CreditMemoRmaModalProps) {
   const { activeTenant, activeTenantObj, liveAuthenticated, isLiveServerConnected, pushToast } = useAppState();
   const queryClient = useQueryClient();
-  const [creditId, setCreditId] = useState(() => {
-    const number = crypto.getRandomValues(new Uint32Array(1))[0].toString(16).toUpperCase().padStart(8, "0");
-    return `CM-${number}`;
-  });
+  const [creditId, setCreditId] = useState(creditNumber);
   const [date, setDate] = useState(() => [todayIsoDate(), defaultInvoice?.issueDate ?? ""].sort()[1]);
   const [invoice, setInvoice] = useState(defaultInvoice);
   const [action, setAction] = useState<CreditAction>(parseDecimal(invoice?.balanceDue) > 0 ? "apply" : "account");

@@ -2,6 +2,7 @@ import { bomcadApi } from "../../api/client";
 import { triggerBlobDownload } from "../../lib/format";
 
 export interface CounterSale {
+  returns?: { credit_id: string; date: string; quantity: string }[];
   company: string;
   currency: string;
   part_id: string;

@@ -2,7 +2,8 @@ import { useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
-import { currencyMinorUnits, formatMoney, formatShortDate, todayIsoDate } from "../../lib/format";
+import { saleTotals } from "../books/receiptAmounts";
+import { formatMoney, formatShortDate, todayIsoDate } from "../../lib/format";
 import { emitNavHints } from "../../lib/navHints";
 import { useAppState } from "../../state/AppStateContext";
 import { downloadInvoicePdf, type CounterSale } from "../books/invoicePdf";
@@ -54,36 +55,6 @@ interface SaleRequest {
   tax_rate: string;
   amount_paid: string;
   payment: CounterSale["payment"];
-}
-
-// Match Books: round each line and its tax to the nearest minor unit, with ties to even.
-function rounded(value: bigint, divisor: bigint) {
-  const units = value / divisor;
-  const twiceRemainder = (value % divisor) * 2n;
-  return twiceRemainder > divisor || (twiceRemainder === divisor && units % 2n !== 0n) ? units + 1n : units;
-}
-
-function decimal(value: string, places: number) {
-  if (!/^\d{1,12}(\.\d+)?$/.test(value)) return null;
-  const [whole, fraction = ""] = value.split(".");
-  if (/[1-9]/.test(fraction.slice(places))) return null;
-  return BigInt(whole + fraction.slice(0, places).padEnd(places, "0"));
-}
-
-export function saleTotals(quantity: string, price: string, rate: string, currency: string) {
-  const digits = currencyMinorUnits(currency);
-  const units = decimal(quantity, 6);
-  const minor = decimal(price, digits);
-  const percent = decimal(rate, 4);
-  if (!units || !minor || percent === null || percent > 1000000n) return;
-  const subtotal = rounded(units * minor, 1000000n);
-  const tax = rounded(subtotal * percent, 1000000n);
-  if (!subtotal || subtotal + tax > Number.MAX_SAFE_INTEGER) return;
-  const amount = (value: bigint) => {
-    const text = value.toString().padStart(digits + 1, "0");
-    return digits ? text.slice(0, -digits) + "." + text.slice(-digits) : text;
-  };
-  return { subtotal: amount(subtotal), tax: amount(tax), paid: amount(subtotal + tax) };
 }
 
 function receiptNumber() {

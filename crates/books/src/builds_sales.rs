@@ -970,6 +970,8 @@ pub struct ReturnLocation {
 /// A customer credit, with optional returned stock or a no-charge exchange.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordCustomerCreditV3Request {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_receipt_id: Option<String>,
     pub credit_id: String,
     pub date: NaiveDate,
     pub customer_id: String,
@@ -1018,6 +1020,7 @@ pub struct RecordCustomerCreditV3Request {
 impl From<RecordCustomerCreditV2Request> for RecordCustomerCreditV3Request {
     fn from(r: RecordCustomerCreditV2Request) -> Self {
         Self {
+            source_receipt_id: None,
             credit_id: r.credit_id,
             date: r.date,
             customer_id: r.customer_id,
@@ -3330,7 +3333,7 @@ pub fn record_customer_payment(
 
 mod credits;
 pub(crate) use credits::apply_customer_credit;
-pub use credits::{record_customer_credit, record_customer_credit_v3};
+pub use credits::{ReceiptReturn, record_customer_credit, record_customer_credit_v3};
 
 /// Dedicated `$0.00` warranty RMA exchange entry point (`books.rma.warranty_exchange`).
 pub fn record_warranty_rma_exchange(
@@ -3345,6 +3348,7 @@ pub fn record_warranty_rma_exchange(
     record_customer_credit_v3(
         ws,
         RecordCustomerCreditV3Request {
+            source_receipt_id: None,
             credit_id: req.rma_id,
             date: req.date,
             customer_id: req.customer_id,
@@ -4181,6 +4185,13 @@ pub fn list_customer_invoices(
         ..Default::default()
     })?;
 
+    let mut returns: BTreeMap<String, Vec<ReceiptReturn>> = BTreeMap::new();
+    for event in meta_events.iter().filter(|e| e.event_type == "books.counter_returned") {
+        let item: ReceiptReturn = serde_json::from_value(event.payload.clone())?;
+        if item.date <= as_of {
+            returns.entry(event.aggregate_id.clone()).or_default().push(item);
+        }
+    }
     let mut seen = std::collections::BTreeSet::new();
     let mut invoices = Vec::new();
     let mut total_open = Decimal::ZERO;
@@ -4202,7 +4213,10 @@ pub fn list_customer_invoices(
             continue;
         }
         if ev.event_type != "books.invoice_recorded" { continue; }
-        let m: InvoiceMetaPayload = serde_json::from_value(ev.payload)?;
+        let mut m: InvoiceMetaPayload = serde_json::from_value(ev.payload)?;
+        if let Some(sale) = &mut m.counter_sale {
+            sale.returns = returns.remove(m.invoice_id.as_str()).unwrap_or_default();
+        }
         if m.date > as_of {
             continue;
         }

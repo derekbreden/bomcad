@@ -33,6 +33,8 @@ impl CounterPayment {
 /// The stock and tender behind a paid receipt. Selling prices and tax stay on the invoice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CounterSale {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returns: Vec<ReceiptReturn>,
     pub company: CompanyCode,
     pub currency: Currency,
     pub part_id: String,
@@ -245,6 +247,7 @@ impl CounterSaleRequest {
             LedgerService::prepare_movement_with_ids(db, actor, &policy, request, None, None)?;
         let cost = issued.total_value.amount;
         let sale = CounterSale {
+            returns: Vec::new(),
             company: ws.company().clone(),
             currency: ws.currency(),
             part_id: self.part_id.clone(),

@@ -350,3 +350,150 @@ fn two_tills_cannot_sell_the_last_light_twice() {
     let stock = StockLedger::project(&*shop.db, &co).unwrap();
     assert_eq!(stock.non_zero_positions().count(), 0);
 }
+
+fn return_gift(id: &str) -> Value {
+    json!({
+        "company":"BIKES", "source_receipt_id":"RCPT-LIGHT", "credit_id":id, "date":date(),
+        "customer_id":"NELL", "customer_name":"Nell West", "confirmed":true, "amount":"24",
+        "rma_restock":{"part_id":"FF-R","quantity":"1","destination":"fg"}
+    })
+}
+
+impl Shop {
+    fn gift(&self, body: Value) -> Result<BooksInvoice, FinanceError> {
+        let caller = FinanceCaller {
+            actor: &Actor::system_admin("Jo"),
+            display_name: "Jo",
+            is_agent: false,
+        };
+        let res = execute_books_op(
+            &self.db,
+            self.dir.path(),
+            caller,
+            "books.invoices.credit",
+            body,
+        )?;
+        Ok(from_value(res.data).unwrap())
+    }
+}
+
+#[test]
+fn the_last_light_returns_to_the_original_shelf_at_its_actual_cost() {
+    let shop = Shop::open(1);
+    shop.sell(sale()).unwrap();
+    let start = shop.db.latest_seq().unwrap();
+    for (key, value) in [
+        ("amount", json!("25")),
+        ("source_receipt_id", json!("wrong")),
+        ("date", json!("2026-12-14")),
+        ("tax_amount", json!("1")),
+        ("customer_name", json!("Walk-in")),
+        ("rma_restock", json!({"part_id":"FF-R","quantity":"0.5"})),
+        (
+            "rma_restock",
+            json!({"part_id":"FF-R","quantity":"1","unit_cost":"900"}),
+        ),
+        ("rma_restock", json!({"part_id":"X","quantity":"1"})),
+    ] {
+        let mut bad = return_gift("CM-1");
+        bad[key] = value;
+        assert!(shop.gift(bad).is_err(), "{key}");
+    }
+    assert_eq!(shop.db.latest_seq().unwrap(), start);
+    let credit = shop.gift(return_gift("CM-1")).unwrap();
+    assert_eq!(credit.customer_name, "Nell West");
+    assert_eq!(credit.open_amount, Decimal::from(-24));
+    assert!(credit.lines[0].description.contains("RCPT-LIGHT"));
+    let seq = shop.db.latest_seq().unwrap();
+    assert_eq!(credit, shop.gift(return_gift("CM-1")).unwrap());
+    assert!(shop.gift(return_gift("CM-2")).is_err());
+    assert_eq!(shop.db.latest_seq().unwrap(), seq);
+    let ws = open_books_workspace(&shop.db, shop.dir.path(), &CompanyCode::new("BIKES")).unwrap();
+    let invoices = list_customer_invoices(&ws, date()).unwrap();
+    assert!(invoices.reconciles_to_gl);
+    assert_eq!(invoices.invoices.len(), 2);
+    let receipt = invoices
+        .invoices
+        .iter()
+        .find_map(|i| i.counter_sale.as_ref())
+        .unwrap();
+    assert_eq!(receipt.returns.len(), 1);
+    assert_eq!(receipt.returns[0].credit_id, "CM-1");
+    let stock = list_stock(&ws, date()).unwrap();
+    assert!(stock.reconciles_to_gl);
+    assert_eq!(stock.total_stock_value, Decimal::new(1125, 2));
+    let ledger = StockLedger::project(ws.store(), ws.company()).unwrap();
+    assert!(
+        ledger
+            .positions()
+            .any(|p| p.key.storage_location.as_str() == "Counter 3"
+                && p.key.plant.as_str() == "SHOP"
+                && p.on_hand == Decimal::ONE)
+    );
+    let trial = build_finance_engine(&ws)
+        .unwrap()
+        .trial_balance(ws.store(), ws.company(), date())
+        .unwrap();
+    for (code, cents) in [
+        ("1120", 2400),
+        ("1300", 1125),
+        ("1200", -2400),
+        ("4000", 0),
+        ("5000", 0),
+    ] {
+        assert_eq!(
+            trial.account_debit_minus_credit(code),
+            Decimal::new(cents, 2),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn competing_returns_cannot_credit_the_same_receipt_twice() {
+    let shop = Shop::open(1);
+    shop.sell(sale()).unwrap();
+    let start = Barrier::new(2);
+    let successes = std::thread::scope(|scope| {
+        ["CM-1", "CM-2"]
+            .map(|id| {
+                let shop = &shop;
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    shop.gift(return_gift(id)).is_ok()
+                })
+            })
+            .map(|job| job.join().unwrap())
+    });
+    assert_ne!(successes[0], successes[1]);
+}
+
+#[test]
+fn partial_returns_share_the_original_penny_of_sales_tax() {
+    let shop = Shop::open(3);
+    let mut sold = sale();
+    sold["quantity"] = json!("3");
+    sold["unit_price"] = json!("0.05");
+    sold["tax_rate"] = json!("7");
+    sold["amount_paid"] = json!("0.16");
+    shop.sell(sold).unwrap();
+    for (id, tax) in [("CM-1", "0.00"), ("CM-2", "0.01"), ("CM-3", "0.00")] {
+        let mut request = return_gift(id);
+        request["amount"] = json!("0.05");
+        request["tax_amount"] = json!(tax);
+        shop.gift(request).unwrap();
+    }
+    let ws = open_books_workspace(&shop.db, shop.dir.path(), &CompanyCode::new("BIKES")).unwrap();
+    let report = list_customer_invoices(&ws, date()).unwrap();
+    assert!(report.reconciles_to_gl);
+    assert_eq!(report.total_open_invoices, Decimal::new(-16, 2));
+    assert_eq!(
+        report
+            .invoices
+            .iter()
+            .map(|i| i.tax_amount)
+            .sum::<Decimal>(),
+        Decimal::ZERO
+    );
+}

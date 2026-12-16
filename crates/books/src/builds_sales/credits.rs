@@ -1,4 +1,6 @@
 mod apply;
+mod receipt;
+pub use receipt::ReceiptReturn;
 pub(crate) use apply::apply_customer_credit;
 
 use super::*;
@@ -134,6 +136,12 @@ pub fn record_customer_credit_v3(
 
     let staged = InMemoryEventStore::fork_from(ws.store())?;
     let start = staged.latest_seq()?;
+    let receipt_stock = if let Some(id) = req.source_receipt_id.clone() {
+        Some(receipt::return_to_receipt(ws, &staged, &actor, &mut req, id.trim())?)
+    } else {
+        None
+    };
+    let credit_id = req.credit_id.as_str();
     let original = if let Some(id) = &req.apply_to_invoice_id {
         let invoice = list_customer_invoices(ws, NaiveDate::MAX)?
             .invoices
@@ -236,7 +244,7 @@ pub fn record_customer_credit_v3(
     if let Some(returned) = &req.rma_restock {
         returned_part = returned.part_id.trim().into();
         units = returned.quantity;
-        let name = posting.restock(returned, original.as_ref())?;
+        let name = posting.restock(returned, original.as_ref(), receipt_stock.as_ref())?;
         primary_je_id = format!("RMA-{credit_id}");
         if description.is_empty() {
             description = name;
@@ -593,7 +601,12 @@ impl CreditPosting<'_> {
         Ok(posted.journal.entry.id)
     }
 
-    fn restock(&self, rma: &RmaRestockInput, original: Option<&BooksInvoice>) -> ErpResult<String> {
+    fn restock(
+        &self,
+        rma: &RmaRestockInput,
+        original: Option<&BooksInvoice>,
+        receipt: Option<&receipt::ReturnStock>,
+    ) -> ErpResult<String> {
         let Self {
             ws,
             req,
@@ -663,7 +676,9 @@ impl CreditPosting<'_> {
                 "Choose which stock location receives {part}."
             )));
         }
-        let (plant, location) = if let Some(pos) = shelf {
+        let (plant, location) = if let Some(r) = receipt {
+            (r.sale.plant.clone(), r.sale.storage_location.clone())
+        } else if let Some(pos) = shelf {
             (pos.key.plant.clone(), pos.key.storage_location.clone())
         } else if let Some(loc) = &req.return_location {
             return Err(ErpError::Validation(format!(
@@ -676,9 +691,13 @@ impl CreditPosting<'_> {
                 StorageLocation::new(DEFAULT_STORAGE_LOCATION),
             )
         };
-        let class = shelf.map_or(InventoryClass::FinishedGoods, |p| p.inventory_class);
-        let unit = shelf.map_or(Unit::Ea, |p| p.base_unit);
-        let method = shelf.map_or(ValuationMethod::Fifo, |p| p.valuation_method);
+        let (class, unit, method) = if let Some(r) = receipt {
+            (r.sale.inventory_class, r.sale.unit, r.sale.valuation_method)
+        } else if let Some(s) = shelf {
+            (s.inventory_class, s.base_unit, s.valuation_method)
+        } else {
+            (InventoryClass::FinishedGoods, Unit::Ea, ValuationMethod::Fifo)
+        };
         let stock_key = StockKey::new(
             ws.company().clone(),
             plant.clone(),
@@ -715,7 +734,7 @@ impl CreditPosting<'_> {
             )));
         };
         let unit_cost = UnitCost::new(cost, ccy).amount();
-        let value = round_ccy(rma.quantity * unit_cost, ccy);
+        let value = receipt.map_or_else(|| round_ccy(rma.quantity * unit_cost, ccy), |r| r.value);
         if value <= Decimal::ZERO {
             return Err(ErpError::Validation(format!(
                 "Enter a positive unit cost for {part}."

@@ -1,0 +1,57 @@
+import { currencyMinorUnits } from "../../lib/format";
+
+function moneyString(value: bigint, digits: number) {
+  const text = value.toString().padStart(digits + 1, "0");
+  return digits ? text.slice(0, -digits) + "." + text.slice(-digits) : text;
+}
+
+// Match Books: round each line and its tax to the nearest minor unit, with ties to even.
+function rounded(value: bigint, divisor: bigint) {
+  const units = value / divisor;
+  const twiceRemainder = (value % divisor) * 2n;
+  return twiceRemainder > divisor || (twiceRemainder === divisor && units % 2n !== 0n) ? units + 1n : units;
+}
+
+function decimal(value: string, places: number) {
+  if (!/^\d{1,12}(\.\d+)?$/.test(value)) return null;
+  const [whole, fraction = ""] = value.split(".");
+  if (/[1-9]/.test(fraction.slice(places))) return null;
+  return BigInt(whole + fraction.slice(0, places).padEnd(places, "0"));
+}
+
+export function saleTotals(quantity: string, price: string, rate: string, currency: string) {
+  const digits = currencyMinorUnits(currency);
+  const units = decimal(quantity, 6);
+  const minor = decimal(price, digits);
+  const percent = decimal(rate, 4);
+  if (!units || !minor || percent === null || percent > 1000000n) return;
+  const subtotal = rounded(units * minor, 1000000n);
+  const tax = rounded(subtotal * percent, 1000000n);
+  if (!subtotal || subtotal + tax > Number.MAX_SAFE_INTEGER) return;
+  return { subtotal: moneyString(subtotal, digits), tax: moneyString(tax, digits), paid: moneyString(subtotal + tax, digits) };
+}
+
+export function creditNumber() {
+  const number = crypto.getRandomValues(new Uint32Array(1))[0].toString(16).toUpperCase().padStart(8, "0");
+  return "CM-" + number;
+}
+
+export function returnAmounts(
+  sold: string, previous: string[], quantity: string, paid: string, originalTax: string, currency: string,
+) {
+  const digits = currencyMinorUnits(currency);
+  const units = decimal(sold, 6);
+  const prior = previous.reduce((sum, item) => sum + (decimal(item, 6) ?? 0n), 0n);
+  const count = decimal(quantity, 6);
+  const total = decimal(paid, digits);
+  const tax = decimal(originalTax, digits);
+  if (!units || !count || count + prior > units || !total || tax === null || tax > total) return;
+  const share = (n: bigint) => rounded(n * (prior + count), units) - rounded(n * prior, units);
+  const subtotal = share(total - tax);
+  const included = share(tax);
+  return {
+    subtotal: moneyString(subtotal, digits),
+    tax: moneyString(included, digits),
+    credit: moneyString(subtotal + included, digits),
+  };
+}
