@@ -131,6 +131,11 @@ and left the change for a future call. The staged page took one click out of the
 path. Neither reader searched for the saved draft or made a revision. Both noticed the
 test Mac’s account name when their new company opened.
 
+A reader starting by name searched “simple electrician estimate template free printable”
+after chasing a carbon copy. The Mac revision offer stayed out. He picked a result listing
+the circuit, cable, outlets and a signature box. The visit ended at the click. He would
+photograph his carbon copy and attach it to the customer’s calendar entry.
+
 A reader starting by name searched “simple electrician estimate and invoice template
 Mac free.” He wanted the same parts and hours to carry from the quote to the bill. The
 working-file offer stayed out of those results. He chose Invoice Simple and the replay

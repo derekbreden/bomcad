@@ -106,10 +106,14 @@ This `estimate-offer.json` file scopes a printable estimate offer.
 
 ```json
 {
-  "title": "Fill in a free electrical estimate",
-  "description": "Add your labor and parts in the browser and print a customer copy.",
+  "title": "Free Printable Electrical Estimate",
+  "description": "Fill in labor and materials in your browser. Review a customer copy to print or save as PDF. No signup. Browser drafts are temporary.",
   "url": "https://bomcad.com/quoting-software/",
-  "queryTerms": ["free", "mac", "estimate", "template", ["electrical", "electrician"]]
+  "queryTerms": [
+    ["electrical", "electrician", "electricians"],
+    ["estimate", "estimates", "estimating", "quote", "quotes"],
+    ["print", "printable", "printing", "template", "templates", "fillable", "fill"]
+  ]
 }
 ```
 
@@ -119,7 +123,8 @@ node bars/ux/visit.mjs Ray --live-search BROWSER --sponsored-offer estimate-offe
 
 The study matches whole words in any order and ignores case. Every term in `queryTerms`
 is required, and one word from each group of alternatives is enough. Here both “free
-electrician estimate template Mac” and “simple electrical estimate template Mac free” qualify.
+electrician estimate template printable” and “free electrician estimate template fill in
+and print” qualify.
 Add `"excludeTerms": ["square"]` to a stock-count offer for Bomcad's own records to skip
 that offer when the query includes the word “Square”. Each exclusion is a single word.
 
