@@ -1307,6 +1307,7 @@ pub fn void_check(ws: &BooksWorkspace, req: VoidCheckRequest) -> ErpResult<Check
     rec.void_date = Some(req.void_date);
     rec.void_reason = Some(reason.to_string());
     rec.void_journal_entry_id = Some(void_je_id);
+    let _ = crate::assets_loans::resync_loan_by_journal_entry(ws, &rec.journal_entry_id);
     Ok(rec)
 }
 

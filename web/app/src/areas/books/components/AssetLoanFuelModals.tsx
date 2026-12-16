@@ -50,10 +50,11 @@ interface LiveCoaAccount {
   type: string;
 }
 
-function useLiveActiveAccounts(activeTenant: string, enabled: boolean): LiveCoaAccount[] {
+export function useLiveActiveAccounts(activeTenant: string, enabled: boolean): LiveCoaAccount[] {
+  const { activeCompany } = useAppState();
   const coaQuery = useQuery({
-    queryKey: ["books-accounts", activeTenant],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.accounts.list", {}),
+    queryKey: ["books-accounts", activeTenant, activeCompany],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.accounts.list", { company: activeCompany }),
     enabled,
     retry: false,
   });
@@ -1098,10 +1099,11 @@ function buildLoanProceedsOptions(accounts: LiveCoaAccount[]) {
 export interface RegisterLoanModalProps {
   open: boolean;
   onClose: () => void;
+  onRegistered?: (id: string) => void;
 }
 
-export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
-  const { activeTenant, isLiveServerConnected, liveAuthenticated, pushToast, reportApiError } = useAppState();
+export function RegisterLoanModal({ open, onClose, onRegistered }: RegisterLoanModalProps) {
+  const { activeTenant, activeCompany, isLiveServerConnected, liveAuthenticated, pushToast, reportApiError } = useAppState();
   const queryClient = useQueryClient();
   const liveActiveAccounts = useLiveActiveAccounts(activeTenant, liveAuthenticated && open);
   const liabilityAccountOptions = useMemo(() => buildLoanLiabilityOptions(liveActiveAccounts), [liveActiveAccounts]);
@@ -1138,7 +1140,12 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
 
   useEffect(() => {
     if (!open) return;
-    setLoanId(`LN-${todayIsoDate().replace(/-/g, "")}-${Date.now().toString().slice(-4)}`);
+    setLoanId(`LN-${todayIsoDate().replace(/-/g, "")}-${crypto.randomUUID().slice(0, 8)}`);
+    setLenderName("");
+    setLoanKind("term_loan");
+    setPaymentFrequency("monthly");
+    setOriginationDate(todayIsoDate());
+    setMaturityDate(`${Number(today.slice(0, 4)) + 5}${today.slice(4)}`);
     setOriginalPrincipal("");
     setCreditLimit("");
     setAprPercent("");
@@ -1184,6 +1191,7 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
       return;
     }
     const payload: Record<string, unknown> = {
+      company: activeCompany,
       loan_id: loanId.trim(),
       loan_kind: loanKind,
       lender_name: lenderName.trim(),
@@ -1209,7 +1217,7 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
 
     setSubmitting(true);
     try {
-      await bomcadApi.booksOp(activeTenant, "books.loans.register", payload);
+      const saved = await bomcadApi.booksOp<{ loan_id: string }>(activeTenant, "books.loans.register", payload);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["books-loans", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["books-accounts", activeTenant] }),
@@ -1222,6 +1230,7 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
         detail: `GL ${liabilityAccount} · ${aprPercent}% APR.`,
       });
       onClose();
+      if (!proceedsAccount) onRegistered?.(saved.loan_id);
     } catch (err) {
       reportApiError(`Register the ${lenderName.trim() || "new"} loan`, err);
     } finally {
@@ -1387,342 +1396,6 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
           <input id="ln-notes" className="input" data-testid="register-loan-notes-input" placeholder="e.g. Tractor and sprayer, 60 months" value={notes} onChange={(e) => setNotes(e.target.value)} />
         </div>
       </form>
-    </DrawerModal>
-  );
-}
-
-export interface LoanActivityModalProps {
-  open: boolean;
-  onClose: () => void;
-  loan: {
-    id: string;
-    lender: string;
-    kind: string;
-    principalRemaining: string;
-    monthlyPayment: string;
-  } | null;
-}
-
-export function LoanActivityModal({ open, onClose, loan }: LoanActivityModalProps) {
-  const { activeTenant, isLiveServerConnected, liveAuthenticated, pushToast, reportApiError } =
-    useAppState();
-  const queryClient = useQueryClient();
-  const liveAuthed = liveAuthenticated;
-
-  const [tab, setTab] = useState<"pay" | "draw" | "amortization">("pay");
-  const [date, setDate] = useState(todayIsoDate);
-  const [totalPayment, setTotalPayment] = useState("0.00");
-  const [principalOverride, setPrincipalOverride] = useState("");
-  const [interestOverride, setInterestOverride] = useState("");
-  const [useActual365, setUseActual365] = useState(false);
-  const [drawAmount, setDrawAmount] = useState("");
-  const [bankAccount, setBankAccount] = useState("1100");
-  const [memo, setMemo] = useState("");
-  const [submitting, setSubmitting] = useState(false);
-
-  useEffect(() => {
-    if (!open || !loan) return;
-    setTab("pay");
-    setDate(todayIsoDate());
-    setTotalPayment(parseDecimal(loan.monthlyPayment).toFixed(2));
-    setPrincipalOverride("");
-    setInterestOverride("");
-    setUseActual365(loan.kind.toLowerCase().includes("credit"));
-    setMemo("");
-  }, [open, loan]);
-
-  const amortQuery = useQuery({
-    queryKey: ["books-loan-amortization", activeTenant, loan?.id],
-    queryFn: () =>
-      bomcadApi.booksOp<Record<string, unknown>>(activeTenant, "books.loans.amortization", {
-        loan_id: loan?.id,
-      }),
-    enabled: liveAuthed && open && tab === "amortization" && Boolean(loan?.id),
-    retry: false,
-  });
-
-  const amortRows = useMemo(() => {
-    const raw = amortQuery.data;
-    if (!raw || !Array.isArray(raw.schedule)) return [];
-    return raw.schedule as Array<Record<string, unknown>>;
-  }, [amortQuery.data]);
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!loan || tab === "amortization") return;
-
-    if (!isLiveServerConnected) {
-      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
-      onClose();
-      return;
-    }
-
-    setSubmitting(true);
-    try {
-      if (tab === "pay") {
-        const hasPrincipalOverride = principalOverride.trim().length > 0;
-        const hasInterestOverride = interestOverride.trim().length > 0;
-        const payPayload: Record<string, unknown> = {
-          payment_id: `LPMT-${loan.id}-${Date.now().toString().slice(-5)}`,
-          loan_id: loan.id,
-          date,
-          pay_from_account: bankAccount,
-          use_actual_365_interest: useActual365,
-          memo: memo.trim(),
-          ...(hasPrincipalOverride
-            ? { principal_amount: parseDecimal(principalOverride).toFixed(2) }
-            : {}),
-          ...(hasInterestOverride
-            ? { interest_amount: parseDecimal(interestOverride).toFixed(2) }
-            : {}),
-          ...(!hasPrincipalOverride || !hasInterestOverride
-            ? { total_payment: parseDecimal(totalPayment).toFixed(2) }
-            : {}),
-        };
-        try {
-          await bomcadApi.booksOp(activeTenant, "books.loans.payment", payPayload);
-        } catch (primaryErr) {
-          const is404 =
-            primaryErr instanceof Error &&
-            "status" in primaryErr &&
-            (primaryErr as { status?: number }).status === 404;
-          if (!is404) throw primaryErr;
-          await bomcadApi.booksOp(activeTenant, "books.loans.pay", payPayload);
-        }
-        pushToast({
-          tone: "ok",
-          title: `Posted the ${loan.lender} loan payment`,
-          detail: "Split principal and interest against your bank account.",
-        });
-      } else {
-        await bomcadApi.booksOp(activeTenant, "books.loans.draw", {
-          draw_id: `DRAW-${loan.id}-${Date.now().toString().slice(-5)}`,
-          loan_id: loan.id,
-          date,
-          amount: parseDecimal(drawAmount).toFixed(2),
-          deposit_account: bankAccount,
-          memo: memo.trim(),
-        });
-        pushToast({
-          tone: "ok",
-          title: `Posted the ${loan.lender} line of credit draw (${formatMoney(drawAmount)})`,
-          detail: "Recorded as financing activity (excluded from Cash P&L revenue).",
-        });
-      }
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["books-loans", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["books-loan-payments", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["books-loan-draws", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["books-loan-amortization", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["finance-journal", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["schedule-f", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
-      ]);
-      onClose();
-    } catch (err) {
-      reportApiError(tab === "pay" ? `Pay loan ${loan.id}` : `Draw LOC ${loan.id}`, err);
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  return (
-    <DrawerModal
-      open={open && Boolean(loan)}
-      onClose={onClose}
-      title="Loan & LOC Activity"
-      subtitle={
-        loan
-          ? `${loan.lender} · Principal ${formatMoney(loan.principalRemaining)}`
-          : undefined
-      }
-      width="lg"
-      testId="loan-activity-drawer"
-      footer={
-        tab === "amortization" ? (
-          <button type="button" className="btn btn-primary" onClick={onClose}>
-            Done
-          </button>
-        ) : (
-          <>
-            <button type="button" className="btn" onClick={onClose}>
-              Cancel
-            </button>
-            <button
-              type="submit"
-              form="loan-activity-form"
-              className="btn btn-primary"
-              disabled={submitting}
-            >
-              {submitting
-                ? "Posting…"
-                : tab === "pay"
-                  ? "Post Loan Payment (P + I)"
-                  : `Post LOC Draw (${formatMoney(drawAmount)})`}
-            </button>
-          </>
-        )
-      }
-    >
-      <div className="subtabs" style={{ marginBottom: 12 }}>
-        <button
-          type="button"
-          className={`subtab${tab === "pay" ? " active" : ""}`}
-          onClick={() => setTab("pay")}
-        >
-          Record Payment (P + I)
-        </button>
-        <button
-          type="button"
-          className={`subtab${tab === "draw" ? " active" : ""}`}
-          onClick={() => setTab("draw")}
-        >
-          Record LOC Draw
-        </button>
-        <button
-          type="button"
-          className={`subtab${tab === "amortization" ? " active" : ""}`}
-          onClick={() => setTab("amortization")}
-        >
-          Amortization Schedule
-        </button>
-      </div>
-
-      {tab === "amortization" ? (
-        <div className="table-wrap">
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>#</th>
-                <th>Due Date</th>
-                <th className="align-right">Payment</th>
-                <th className="align-right">Principal</th>
-                <th className="align-right">Interest</th>
-                <th className="align-right">Ending Bal</th>
-              </tr>
-            </thead>
-            <tbody>
-              {amortRows.length === 0 ? (
-                <tr>
-                  <td colSpan={6} style={{ textAlign: "center", color: "var(--text-muted)", padding: 14 }}>
-                    {amortQuery.isLoading
-                      ? "Computing level-payment amortization schedule…"
-                      : "Connect to your workspace to view the full amortization schedule."}
-                  </td>
-                </tr>
-              ) : (
-                amortRows.slice(0, 60).map((row) => (
-                  <tr key={String(row.period_number)}>
-                    <td className="mono">{String(row.period_number)}</td>
-                    <td className="mono">{String(row.due_date ?? "")}</td>
-                    <td className="align-right money">{formatMoney(String(row.scheduled_payment ?? "0"))}</td>
-                    <td className="align-right money">{formatMoney(String(row.principal_amount ?? "0"))}</td>
-                    <td className="align-right money">{formatMoney(String(row.interest_amount ?? "0"))}</td>
-                    <td className="align-right money" style={{ fontWeight: 600 }}>
-                      {formatMoney(String(row.ending_balance ?? "0"))}
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-      ) : (
-        <form
-          id="loan-activity-form"
-          onSubmit={(e) => void handleSubmit(e)}
-          style={{ display: "flex", flexDirection: "column", gap: 10 }}
-        >
-          <div className="form-grid">
-            <div className="field">
-              <label htmlFor="la-date">Transaction Date</label>
-              <input
-                id="la-date"
-                type="date"
-                className="input mono"
-                value={date}
-                onChange={(e) => setDate(e.target.value)}
-                required
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="la-bank">Bank Account GL</label>
-              <input
-                id="la-bank"
-                className="input mono"
-                value={bankAccount}
-                onChange={(e) => setBankAccount(e.target.value)}
-              />
-            </div>
-          </div>
-
-          {tab === "pay" ? (
-            <>
-              <div className="form-grid">
-                <div className="field">
-                  <label htmlFor="la-total-pmt">Total Payment (Auto-Split P + I)</label>
-                  <input
-                    id="la-total-pmt"
-                    className="input mono num"
-                    value={totalPayment}
-                    onChange={(e) => setTotalPayment(e.target.value)}
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="la-princ">Explicit Principal Override (Optional)</label>
-                  <input
-                    id="la-princ"
-                    className="input mono num"
-                    placeholder="Auto"
-                    value={principalOverride}
-                    onChange={(e) => setPrincipalOverride(e.target.value)}
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="la-int">Explicit Interest Override (Optional)</label>
-                  <input
-                    id="la-int"
-                    className="input mono num"
-                    placeholder="Auto"
-                    value={interestOverride}
-                    onChange={(e) => setInterestOverride(e.target.value)}
-                  />
-                </div>
-              </div>
-              <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                <input
-                  type="checkbox"
-                  checked={useActual365}
-                  onChange={(e) => setUseActual365(e.target.checked)}
-                />
-                <span>Use Actual/365 daily accrued interest calculation (Operating LOC)</span>
-              </label>
-            </>
-          ) : (
-            <div className="field">
-              <label htmlFor="la-draw-amt">Draw Amount ($)</label>
-              <input
-                id="la-draw-amt"
-                className="input mono num"
-                value={drawAmount}
-                onChange={(e) => setDrawAmount(e.target.value)}
-                required
-              />
-            </div>
-          )}
-
-          <div className="field">
-            <label htmlFor="la-memo">Memo</label>
-            <input
-              id="la-memo"
-              className="input"
-              value={memo}
-              onChange={(e) => setMemo(e.target.value)}
-            />
-          </div>
-        </form>
-      )}
     </DrawerModal>
   );
 }

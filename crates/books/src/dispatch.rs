@@ -25,7 +25,8 @@ use crate::ag_domain::{
 use crate::assets_loans::{
     DisposeFixedAssetV2Request, RegisterFixedAssetV2Request,
     amortization_schedule, compute_1099_summary, dispose_fixed_asset_v2, fixed_asset_schedule,
-    list_fixed_assets, list_loan_draws, list_loan_payments, list_loans, list_vendor_tax_profiles,
+    link_loan_payments, list_fixed_assets, list_loan_draws, list_loan_payments, list_loans,
+    list_vendor_tax_profiles, loan_summaries,
     post_reviewed_depreciation, preview_depreciation, record_loan_draw, record_loan_payment,
     record_vendor_1099_payment,
     register_fixed_asset_v2, register_loan, upsert_vendor_tax_profile,
@@ -497,7 +498,8 @@ pub fn dispatch_json_with_workspace(
             to_val(fixed_asset_schedule(ws, year)?)
         }
         "books.loans.register" => post_ws(ws, &params, register_loan),
-        "books.loans.list" => to_val(list_loans(ws)?),
+        "books.loans.list" => to_val(loan_summaries(ws)?),
+        "books.loans.link_payments" => post_ws(ws, &params, link_loan_payments),
         "books.loans.draw" => post_ws(ws, &params, record_loan_draw),
         "books.loans.draws" => {
             let loan_id = opt_str(&params, "loan_id");

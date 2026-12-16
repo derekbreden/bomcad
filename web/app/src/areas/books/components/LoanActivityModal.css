@@ -1,0 +1,23 @@
+.loan-activity, .loan-result, .loan-check-body {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  font-size: var(--text-sm);
+}
+.loan-activity .subtabs { flex-wrap: wrap; }
+.loan-activity p { margin: 5px 0 0; line-height: 1.5; }
+.loan-facts, .loan-line { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 14px; }
+.loan-facts { color: var(--ink-secondary); font-size: var(--text-xs); }
+.loan-facts strong { display: block; color: var(--ink-primary); font-size: var(--text-sm); margin-top: 3px; }
+.loan-check, .loan-result {
+  padding: 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+}
+.loan-check { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; }
+.loan-check input { margin: 0; width: 18px; height: 18px; flex: 0 0 18px; }
+.loan-check.chosen { border-color: var(--accent); }
+.loan-check-body { flex: 1; gap: 7px; overflow-wrap: anywhere; }
+.loan-result { background: var(--bg-panel); gap: 6px; }
+.loan-result strong { color: var(--accent); }
+.loan-result .loan-line:last-child { padding-top: 8px; border-top: 1px solid var(--border-hairline); }

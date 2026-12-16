@@ -18,7 +18,6 @@ import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { AgCccLoanRecord } from "../../types/domain";
 import {
   DisposeAssetModal,
-  LoanActivityModal,
   RecordFuelPurchaseModal,
   RegisterFixedAssetModal,
   RegisterLoanModal,
@@ -26,6 +25,7 @@ import {
 } from "./components/AssetLoanFuelModals";
 import { defaultTaxYear, TaxYearSelect } from "./components/CompanyTaxInfoModal";
 import { LoadErrorBanner } from "./components/LoadErrorBanner";
+import { LoanActivityModal, type LoanPayment, type LoanRow, frequencyLabel, paymentReference } from "./components/LoanActivityModal";
 import { PayrollPanel } from "./components/PayrollPanel";
 import { SalesTaxPanel } from "./components/SalesTaxPanel";
 
@@ -109,89 +109,6 @@ interface LoanHistoryDraw {
   memo: string;
 }
 
-interface LoanHistoryPayment {
-  payment_id: string;
-  loan_id: string;
-  date: string;
-  total_payment: string;
-  principal_amount: string;
-  interest_amount: string;
-  remaining_principal_balance: string;
-  memo: string;
-}
-
-function monthsBetweenIsoDates(startIso: string, endIso: string): number {
-  const startMatch = /^(\d{4})-(\d{2})-(\d{2})/.exec(startIso.trim());
-  const endMatch = /^(\d{4})-(\d{2})-(\d{2})/.exec(endIso.trim());
-  if (!startMatch || !endMatch) return 0;
-  const sy = Number(startMatch[1]);
-  const sm = Number(startMatch[2]);
-  const ey = Number(endMatch[1]);
-  const em = Number(endMatch[2]);
-  const diff = (ey - sy) * 12 + (em - sm);
-  return diff > 0 ? diff : 0;
-}
-
-function computeScheduledMonthlyPayment(
-  raw: Record<string, unknown>,
-  kind: DemoLoan["kind"],
-  currentPrincipal: number,
-): string {
-  const explicit = parseDecimal(
-    (raw.monthly_payment ?? raw.scheduled_payment ?? raw.scheduled_monthly_payment) as
-      | string
-      | number
-      | undefined,
-  );
-  if (explicit > 0) {
-    return explicit.toFixed(2);
-  }
-  if (currentPrincipal <= 0) {
-    return "0.00";
-  }
-
-  const aprPct = parseDecimal((raw.apr_percent ?? raw.apr ?? "0") as string | number);
-  const monthlyRate = aprPct / 100 / 12;
-
-  if (kind === "Line of Credit") {
-    const interestOnly = monthlyRate > 0 ? currentPrincipal * monthlyRate : 0;
-    return interestOnly.toFixed(2);
-  }
-
-  const origPrincipal = parseDecimal(raw.original_principal as string | number | undefined);
-  const basePrincipal = origPrincipal > 0 ? origPrincipal : currentPrincipal;
-
-  const rawTermPeriods = Number(raw.term_periods ?? 0);
-  const rawFreq = String(raw.payment_frequency ?? "monthly").toLowerCase();
-  const monthsPerPeriod =
-    rawFreq === "annual" ? 12 : rawFreq === "semi_annual" ? 6 : rawFreq === "quarterly" ? 3 : 1;
-
-  let termMonths =
-    Number.isFinite(rawTermPeriods) && rawTermPeriods > 0
-      ? Math.round(rawTermPeriods * monthsPerPeriod)
-      : 0;
-
-  if (termMonths <= 0) {
-    const origDate = String(raw.origination_date ?? "");
-    const matDate = String(raw.maturity_date ?? "");
-    termMonths = monthsBetweenIsoDates(origDate, matDate);
-  }
-
-  if (termMonths > 0) {
-    if (monthlyRate > 0) {
-      const factor = Math.pow(1 + monthlyRate, termMonths);
-      const pmt = (basePrincipal * (monthlyRate * factor)) / (factor - 1);
-      return Number.isFinite(pmt) ? pmt.toFixed(2) : "0.00";
-    }
-    return (basePrincipal / termMonths).toFixed(2);
-  }
-
-  if (monthlyRate > 0) {
-    return (currentPrincipal * monthlyRate).toFixed(2);
-  }
-  return "0.00";
-}
-
 function extractDisposalSummary(raw: unknown): AssetDisposalSummary | null {
   if (!raw || typeof raw !== "object") return null;
   const d = raw as Record<string, unknown>;
@@ -246,11 +163,6 @@ function extractLiveAssets(raw: unknown): RichFixedAsset[] | null {
   });
 }
 
-interface LoanRow extends DemoLoan {
-  /** What the loan is for, as the person wrote it when registering it. */
-  notes: string;
-}
-
 function extractLiveLoans(raw: unknown): LoanRow[] | null {
   const list = Array.isArray(raw)
     ? raw
@@ -269,8 +181,6 @@ function extractLiveLoans(raw: unknown): LoanRow[] | null {
         l.original_principal ??
         "0.00",
     );
-    const principalNum = parseDecimal(principalRaw);
-    const monthlyPayment = computeScheduledMonthlyPayment(l, kind, principalNum);
     return {
       id: String(l.loan_id ?? l.id ?? `LN-${idx + 1}`),
       lender: String(l.lender_name ?? "Lender"),
@@ -278,8 +188,13 @@ function extractLiveLoans(raw: unknown): LoanRow[] | null {
       kind,
       principalRemaining: principalRaw,
       aprPct: String(l.apr_percent ?? l.apr ?? "0.00"),
-      monthlyPayment,
-      nextDueDate: String(l.next_due_date ?? l.maturity_date ?? ""),
+      scheduledPayment: String(l.scheduled_payment ?? "0"),
+      paymentFrequency: (l.payment_frequency ?? "monthly") as LoanRow["paymentFrequency"],
+      availablePayments: Array.isArray(l.available_payments) ? l.available_payments : [],
+      nextDueDate: String(l.next_due_date ?? ""),
+      maturityDate: String(l.maturity_date ?? ""),
+      originalPrincipal: String(l.original_principal ?? principalRaw),
+      startDate: String(l.origination_date ?? ""),
       notes: typeof l.notes === "string" ? l.notes.trim() : "",
     };
   });
@@ -300,6 +215,7 @@ function titleCase(word: string): string {
 export function AssetsLoansTaxView() {
   const {
     activeTenant,
+    activeCompany,
     tenants,
     hanaMeta,
     showAllWorkspaces,
@@ -331,7 +247,7 @@ export function AssetsLoansTaxView() {
   const [runDeprOpen, setRunDeprOpen] = useState(false);
   const [disposeTarget, setDisposeTarget] = useState<DemoFixedAsset | null>(null);
   const [registerLoanOpen, setRegisterLoanOpen] = useState(false);
-  const [loanActivityTarget, setLoanActivityTarget] = useState<DemoLoan | null>(null);
+  const [loanActivityId, setLoanActivityId] = useState<string | null>(null);
   const [recordFuelOpen, setRecordFuelOpen] = useState(false);
 
   const assetsQuery = useQuery({
@@ -341,8 +257,8 @@ export function AssetsLoansTaxView() {
     retry: false,
   });
   const loansQuery = useQuery({
-    queryKey: ["books-loans", activeTenant],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.loans.list", {}),
+    queryKey: ["books-loans", activeTenant, activeCompany],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.loans.list", { company: activeCompany }),
     enabled: liveAuthenticated,
     retry: false,
   });
@@ -353,14 +269,14 @@ export function AssetsLoansTaxView() {
     retry: false,
   });
   const loanPaymentsQuery = useQuery({
-    queryKey: ["books-loan-payments", activeTenant, expandedLoanId],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.loans.payments", { loan_id: expandedLoanId }),
+    queryKey: ["books-loan-payments", activeTenant, activeCompany, expandedLoanId],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.loans.payments", { company: activeCompany, loan_id: expandedLoanId }),
     enabled: liveAuthenticated && Boolean(expandedLoanId),
     retry: false,
   });
   const loanDrawsQuery = useQuery({
-    queryKey: ["books-loan-draws", activeTenant, expandedLoanId],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.loans.draws", { loan_id: expandedLoanId }),
+    queryKey: ["books-loan-draws", activeTenant, activeCompany, expandedLoanId],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.loans.draws", { company: activeCompany, loan_id: expandedLoanId }),
     enabled: liveAuthenticated && Boolean(expandedLoanId),
     retry: false,
   });
@@ -387,12 +303,13 @@ export function AssetsLoansTaxView() {
   }, [assetsQuery.data, isLiveServerConnected]);
   const loans = useMemo<LoanRow[]>(() => {
     if (isLiveServerConnected) return extractLiveLoans(loansQuery.data) ?? [];
-    return DEMO_LOANS.map((l) => ({ ...l, notes: "" }));
+    return DEMO_LOANS.map((l) => ({ ...l, notes: "", availablePayments: [], originalPrincipal: l.principalRemaining }));
   }, [loansQuery.data, isLiveServerConnected]);
+  const loanActivityTarget = loans.find((loan) => loan.id === loanActivityId);
   const openCccLoans = (asList(cccLoansQuery.data, "loans") as AgCccLoanRecord[]).filter(
     (l) => l.status === "active" || (!l.status && parseDecimal(l.remaining_principal) > 0),
   );
-  const loanPayments = asList(loanPaymentsQuery.data, "payments") as LoanHistoryPayment[];
+  const loanPayments = asList(loanPaymentsQuery.data, "payments") as LoanPayment[];
   const loanDraws = asList(loanDrawsQuery.data, "draws") as LoanHistoryDraw[];
   const fuelPurchases = asList(fuelListQuery.data, "purchases") as Array<Record<string, unknown>>;
   const fuelSummary = fuelSummaryQuery.data ?? {};
@@ -697,6 +614,9 @@ export function AssetsLoansTaxView() {
                 <tbody>
                   {loans.map((l) => {
                     const historyOpen = expandedLoanId === l.id;
+                    const pending = l.availablePayments.length;
+                    const period = l.kind === "Line of Credit" ? `interest ${frequencyLabel(l)}` : frequencyLabel(l);
+                    const openActivity = () => setLoanActivityId(l.id);
                     return (
                       <Fragment key={l.id}>
                         <tr
@@ -714,9 +634,12 @@ export function AssetsLoansTaxView() {
                                   items: [
                                     { label: "Kind", value: l.kind },
                                     { label: "Account", value: l.glAccount, mono: true },
+                                    ...(l.kind === "Term Loan" ? [{ label: "Borrowed", value: formatMoney(l.originalPrincipal), mono: true }] : []),
                                     { label: "Balance", value: formatMoney(l.principalRemaining), mono: true },
-                                    { label: "Monthly payment", value: formatMoney(l.monthlyPayment), mono: true },
-                                    { label: "Next due", value: l.nextDueDate ? formatShortDate(l.nextDueDate, true) : "—" },
+                                    { label: "Scheduled payment", value: `${formatMoney(l.scheduledPayment)} ${period}` },
+                                    ...(l.startDate ? [{ label: "Started", value: formatShortDate(l.startDate, true) }] : []),
+                                    ...(l.maturityDate ? [{ label: "Ends", value: formatShortDate(l.maturityDate, true) }] : []),
+                                    ...(l.nextDueDate ? [{ label: "Next due", value: formatShortDate(l.nextDueDate, true) }] : []),
                                   ],
                                 },
                               ],
@@ -728,12 +651,17 @@ export function AssetsLoansTaxView() {
                               <span className="cell-focal">{l.lender}</span>
                               <span className="books-lead-value money">{formatMoney(l.principalRemaining)}</span>
                             </div>
-                            <div className="cell-muted">{[l.kind, l.notes].filter(Boolean).join(" · ")}</div>
+                            <div className="cell-muted">{[l.kind, l.glAccount, l.notes].filter(Boolean).join(" · ")}</div>
+                            {pending > 0 && caps.can_post_journal && (
+                              <button className="record-link" type="button" onClick={(e) => { e.stopPropagation(); openActivity(); }}>
+                                {pending === 1 ? `Review ${paymentReference(l.availablePayments[0], true)}` : `Review ${pending} checkbook payments`}
+                              </button>
+                            )}
                           </td>
                           <td data-label="Rate" className="align-right num">{l.aprPct}%</td>
                           <td data-label="Payment" className="align-right money">
-                            {formatMoney(l.monthlyPayment)}
-                            <span className="cell-muted"> a month</span>
+                            {formatMoney(l.scheduledPayment)}
+                            <span className="cell-muted"> {period}</span>
                           </td>
                           <td className="align-right money hide-on-phone books-strong">{formatMoney(l.principalRemaining)}</td>
                           <td className="align-right row-actions" onClick={(e) => e.stopPropagation()}>
@@ -742,7 +670,7 @@ export function AssetsLoansTaxView() {
                               primary={{
                                 label: l.kind === "Line of Credit" ? "Pay or draw" : "Record payment",
                                 disabled: !caps.can_post_journal,
-                                onClick: () => setLoanActivityTarget(l),
+                                onClick: openActivity,
                               }}
                               secondary={{
                                 label: historyOpen ? "Hide history" : "History",
@@ -755,13 +683,17 @@ export function AssetsLoansTaxView() {
                         {historyOpen && (
                           <tr className="books-detail-row" data-testid={`loan-history-panel-${l.id}`}>
                             <td colSpan={5}>
-                              <div className="grid-2">
+                              <div className={l.kind === "Line of Credit" ? "grid-2" : undefined}>
                                 <div>
                                   <div className="books-detail-title">Payments</div>
                                   {loanPaymentsQuery.isLoading ? (
                                     <div className="cell-muted">Loading…</div>
+                                  ) : loanPaymentsQuery.isError ? (
+                                    <LoadErrorBanner what="loan payments" error={loanPaymentsQuery.error} onRetry={() => void loanPaymentsQuery.refetch()} />
                                   ) : loanPayments.length === 0 ? (
-                                    <div className="cell-muted">No payments recorded yet.</div>
+                                    <div className="cell-muted">
+                                      {pending > 0 ? "No payments linked yet." : "No payments recorded yet."}
+                                    </div>
                                   ) : (
                                     <table className="data-table stack-on-phone">
                                       <thead>
@@ -776,7 +708,15 @@ export function AssetsLoansTaxView() {
                                       <tbody>
                                         {loanPayments.map((pmt) => (
                                           <tr key={pmt.payment_id}>
-                                            <td className="num lead-on-phone">{formatShortDate(pmt.date, true)}</td>
+                                            <td className="lead-on-phone">
+                                              {formatShortDate(pmt.date, true)}
+                                              {pmt.checkbook && (
+                                                <div className="cell-muted">
+                                                  {paymentReference(pmt)} · {pmt.pay_from_account}
+                                                  {pmt.checkbook.cleared_on && ` · Cleared ${formatShortDate(pmt.checkbook.cleared_on, true)}`}
+                                                </div>
+                                              )}
+                                            </td>
                                             <td data-label="Payment" className="align-right money">{formatMoney(pmt.total_payment)}</td>
                                             <td data-label="Principal" className="align-right money">{formatMoney(pmt.principal_amount)}</td>
                                             <td data-label="Interest" className="align-right money">{formatMoney(pmt.interest_amount)}</td>
@@ -789,10 +729,12 @@ export function AssetsLoansTaxView() {
                                     </table>
                                   )}
                                 </div>
-                                <div>
+                                {l.kind === "Line of Credit" && <div>
                                   <div className="books-detail-title">Draws</div>
                                   {loanDrawsQuery.isLoading ? (
                                     <div className="cell-muted">Loading…</div>
+                                  ) : loanDrawsQuery.isError ? (
+                                    <LoadErrorBanner what="loan draws" error={loanDrawsQuery.error} onRetry={() => void loanDrawsQuery.refetch()} />
                                   ) : loanDraws.length === 0 ? (
                                     <div className="cell-muted">No draws on this line yet.</div>
                                   ) : (
@@ -819,7 +761,7 @@ export function AssetsLoansTaxView() {
                                       </tbody>
                                     </table>
                                   )}
-                                </div>
+                                </div>}
                               </div>
                             </td>
                           </tr>
@@ -949,12 +891,15 @@ export function AssetsLoansTaxView() {
       />
       <RunDepreciationModal open={runDeprOpen} onClose={() => setRunDeprOpen(false)} />
       <DisposeAssetModal open={Boolean(disposeTarget)} onClose={() => setDisposeTarget(null)} asset={disposeTarget} />
-      <RegisterLoanModal open={registerLoanOpen} onClose={() => setRegisterLoanOpen(false)} />
-      <LoanActivityModal
-        open={Boolean(loanActivityTarget)}
-        onClose={() => setLoanActivityTarget(null)}
-        loan={loanActivityTarget}
-      />
+      <RegisterLoanModal open={registerLoanOpen} onClose={() => setRegisterLoanOpen(false)} onRegistered={setExpandedLoanId} />
+      {loanActivityTarget && (
+        <LoanActivityModal
+          key={`${activeTenant}:${activeCompany}:${loanActivityTarget.id}`}
+          onClose={() => setLoanActivityId(null)}
+          onSaved={() => setExpandedLoanId(loanActivityTarget.id)}
+          loan={loanActivityTarget}
+        />
+      )}
       <RecordFuelPurchaseModal
         open={recordFuelOpen}
         onClose={() => setRecordFuelOpen(false)}

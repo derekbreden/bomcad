@@ -675,13 +675,14 @@ export interface DemoLoan {
   kind: "Term Loan" | "Line of Credit";
   principalRemaining: string;
   aprPct: string;
-  monthlyPayment: string;
+  scheduledPayment: string;
+  paymentFrequency: "monthly" | "quarterly" | "semi_annual" | "annual";
   nextDueDate: string;
 }
 
 export const DEMO_LOANS: DemoLoan[] = [
-  { id: "LOAN-2500-01", lender: "Haas Factory Outlet Finance", glAccount: "2500", kind: "Term Loan", principalRemaining: "148200.00", aprPct: "6.25", monthlyPayment: "3214.80", nextDueDate: "2026-06-01" },
-  { id: "LOC-2310-01", lender: "First National Commercial LOC", glAccount: "2310", kind: "Line of Credit", principalRemaining: "25000.00", aprPct: "7.75", monthlyPayment: "161.46", nextDueDate: "2026-06-05" },
+  { id: "LOAN-2500-01", lender: "Haas Factory Outlet Finance", glAccount: "2500", kind: "Term Loan", principalRemaining: "148200.00", aprPct: "6.25", paymentFrequency: "monthly", scheduledPayment: "3214.80", nextDueDate: "2026-06-01" },
+  { id: "LOC-2310-01", lender: "First National Commercial LOC", glAccount: "2310", kind: "Line of Credit", principalRemaining: "25000.00", aprPct: "7.75", paymentFrequency: "monthly", scheduledPayment: "161.46", nextDueDate: "2026-06-05" },
 ];
 
 export const DEMO_MASTER_ROWS: Record<MasterEntitySlug, Array<{ id: string; code: string; name: string; status: string; version: number; meta: string }>> = {

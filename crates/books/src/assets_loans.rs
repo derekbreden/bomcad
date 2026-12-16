@@ -3210,6 +3210,12 @@ impl PaymentFrequency {
     }
 }
 
+mod payments;
+pub use payments::{
+    CheckbookSource, LinkLoanPaymentsRequest, LoanSummary, link_loan_payments,
+    list_loan_draws, list_loan_payments, list_loans, loan_summaries,
+};
+
 /// Request to register a Term Loan (`2500`) or Operating Line of Credit (`2310`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegisterLoanRequest {
@@ -3365,6 +3371,8 @@ pub struct LoanPaymentRecord {
     pub journal_entry_id: String,
     #[serde(with = "rust_decimal::serde::str")]
     pub remaining_principal_balance: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkbook: Option<CheckbookSource>,
     pub memo: String,
 }
 
@@ -3597,31 +3605,37 @@ pub fn register_loan(ws: &BooksWorkspace, req: RegisterLoanRequest) -> ErpResult
     .with_occurred_at(date_to_utc(req.origination_date));
     ws.store().append(&[ev])?;
 
-    let loan_rec = LoanRecord {
-        loan_id: payload.loan_id,
-        loan_kind: payload.loan_kind,
-        lender_name: payload.lender_name,
-        liability_account: payload.liability_account,
-        original_principal: payload.original_principal,
-        credit_limit: payload.credit_limit,
-        apr_percent: payload.apr_percent,
-        origination_date: payload.origination_date,
-        maturity_date: payload.maturity_date,
-        payment_frequency: payload.payment_frequency,
-        term_periods: payload.term_periods,
-        current_principal_balance: payload.original_principal,
-        total_drawn: payload.original_principal,
-        total_principal_paid: Decimal::ZERO,
-        total_interest_paid: Decimal::ZERO,
-        last_activity_date: Some(payload.origination_date),
-        origination_journal_id: payload.origination_journal_id,
-        enterprise_tag: payload.enterprise_tag,
-        is_mortgage: payload.is_mortgage,
-        notes: payload.notes,
-        status: "active".to_string(),
-    };
+    let loan_rec = LoanRecord::from(payload);
     sync_loan_to_master(ws, &loan_rec);
     Ok(loan_rec)
+}
+
+impl From<LoanRegisteredPayload> for LoanRecord {
+    fn from(payload: LoanRegisteredPayload) -> Self {
+        Self {
+            loan_id: payload.loan_id,
+            loan_kind: payload.loan_kind,
+            lender_name: payload.lender_name,
+            liability_account: payload.liability_account,
+            original_principal: payload.original_principal,
+            credit_limit: payload.credit_limit,
+            apr_percent: payload.apr_percent,
+            origination_date: payload.origination_date,
+            maturity_date: payload.maturity_date,
+            payment_frequency: payload.payment_frequency,
+            term_periods: payload.term_periods,
+            current_principal_balance: payload.original_principal,
+            total_drawn: payload.original_principal,
+            total_principal_paid: Decimal::ZERO,
+            total_interest_paid: Decimal::ZERO,
+            last_activity_date: Some(payload.origination_date),
+            origination_journal_id: payload.origination_journal_id,
+            enterprise_tag: payload.enterprise_tag,
+            is_mortgage: payload.is_mortgage,
+            notes: payload.notes,
+            status: "active".to_string(),
+        }
+    }
 }
 
 fn is_mortgage_loan(
@@ -4063,19 +4077,10 @@ pub fn record_loan_payment(
         pay_from_account: pay_acct.code,
         journal_entry_id: posted.entry.id,
         remaining_principal_balance: remaining,
+        checkbook: None,
         memo,
     };
-    let ev = EventEnvelope::new(
-        ws.company().clone(),
-        None,
-        &actor.id,
-        BOOKS_WRITER_ID,
-        "books_loan",
-        &loan.loan_id,
-        "books.loan_payment_recorded",
-        serde_json::to_value(&rec)?,
-    )
-    .with_occurred_at(date_to_utc(req.date));
+    let ev = payments::payment_event(ws, &actor.id, &rec)?;
     ws.store().append(&[ev])?;
     if ws.tenant_db().is_some() {
         if let Ok(updated) = list_loans(ws) {
@@ -4168,70 +4173,13 @@ pub fn resync_all_loans_to_master(ws: &BooksWorkspace) -> ErpResult<()> {
     Ok(())
 }
 
-/// Lists all recorded loan draw events (optionally filtered to a single `loan_id` or `tax_year`).
-pub fn list_loan_draws(
-    ws: &BooksWorkspace,
-    loan_id: Option<&str>,
-    tax_year: Option<i32>,
-) -> ErpResult<Vec<LoanDrawRecord>> {
-    let reversed_je_ids = load_reversed_journal_ids(ws)?;
-    let mut events = ws.store().query(&EventFilter {
-        company: Some(ws.company().clone()),
-        aggregate_type: Some("books_loan".to_string()),
-        event_type: Some("books.loan_drawn".to_string()),
-        ..Default::default()
-    })?;
-    events.sort_by_key(|ev| ev.seq);
-    let mut out = Vec::new();
-    for ev in events {
-        let rec: LoanDrawRecord = serde_json::from_value(ev.payload)?;
-        if reversed_je_ids.contains(&rec.journal_entry_id) {
-            continue;
-        }
-        if loan_id.is_some_and(|id| rec.loan_id != id) {
-            continue;
-        }
-        if tax_year.is_some_and(|yr| rec.date.year() != yr) {
-            continue;
-        }
-        out.push(rec);
-    }
-    Ok(out)
-}
-
-/// Lists all recorded loan payment events (optionally filtered to a single `loan_id` or `tax_year`).
-pub fn list_loan_payments(
-    ws: &BooksWorkspace,
-    loan_id: Option<&str>,
-    tax_year: Option<i32>,
-) -> ErpResult<Vec<LoanPaymentRecord>> {
-    let reversed_je_ids = load_reversed_journal_ids(ws)?;
-    let mut events = ws.store().query(&EventFilter {
-        company: Some(ws.company().clone()),
-        aggregate_type: Some("books_loan".to_string()),
-        event_type: Some("books.loan_payment_recorded".to_string()),
-        ..Default::default()
-    })?;
-    events.sort_by_key(|ev| ev.seq);
-    let mut out = Vec::new();
-    for ev in events {
-        let rec: LoanPaymentRecord = serde_json::from_value(ev.payload)?;
-        if reversed_je_ids.contains(&rec.journal_entry_id) {
-            continue;
-        }
-        if loan_id.is_some_and(|id| rec.loan_id != id) {
-            continue;
-        }
-        if tax_year.is_some_and(|yr| rec.date.year() != yr) {
-            continue;
-        }
-        out.push(rec);
-    }
-    Ok(out)
-}
 /// Computes an exact level-payment amortization schedule for a [`LoanRecord`], settling the
 /// final payment to an exact `$0.00` ending balance with zero penny drift.
 pub fn amortization_schedule(loan: &LoanRecord) -> ErpResult<Vec<AmortizationRow>> {
+    scheduled_rows(loan, u32::MAX)
+}
+
+fn scheduled_rows(loan: &LoanRecord, limit: u32) -> ErpResult<Vec<AmortizationRow>> {
     let principal = if loan.original_principal > Decimal::ZERO {
         loan.original_principal
     } else {
@@ -4273,11 +4221,11 @@ pub fn amortization_schedule(loan: &LoanRecord) -> ErpResult<Vec<AmortizationRow
             .map_err(|e| ErpError::Validation(format!("failed to compute scheduled payment: {e}")))?
     };
 
-    let mut rows = Vec::with_capacity(n as usize);
+    let mut rows = Vec::new();
     let mut balance = round_ccy(principal, Currency::USD);
     let mut cum_interest = Decimal::ZERO;
 
-    for period in 1..=n {
+    for period in 1..=n.min(limit) {
         if balance <= Decimal::ZERO {
             break;
         }
@@ -4306,100 +4254,6 @@ pub fn amortization_schedule(loan: &LoanRecord) -> ErpResult<Vec<AmortizationRow
     }
 
     Ok(rows)
-}
-
-/// Lists all registered loans and Operating LOCs with live drawn/paid balances.
-pub fn list_loans(ws: &BooksWorkspace) -> ErpResult<Vec<LoanRecord>> {
-    let reversed_je_ids = load_reversed_journal_ids(ws)?;
-    let mut events = ws.store().query(&EventFilter {
-        company: Some(ws.company().clone()),
-        aggregate_type: Some("books_loan".to_string()),
-        ..Default::default()
-    })?;
-    events.sort_by_key(|ev| ev.seq);
-
-    let ccy = ws.currency();
-    let mut map: BTreeMap<String, LoanRecord> = BTreeMap::new();
-    for ev in events {
-        match ev.event_type.as_str() {
-            "books.loan_registered" => {
-                let p: LoanRegisteredPayload = serde_json::from_value(ev.payload)?;
-                map.insert(
-                    p.loan_id.clone(),
-                    LoanRecord {
-                        loan_id: p.loan_id,
-                        loan_kind: p.loan_kind,
-                        lender_name: p.lender_name,
-                        liability_account: p.liability_account,
-                        original_principal: p.original_principal,
-                        credit_limit: p.credit_limit,
-                        apr_percent: p.apr_percent,
-                        origination_date: p.origination_date,
-                        maturity_date: p.maturity_date,
-                        payment_frequency: p.payment_frequency,
-                        term_periods: p.term_periods,
-                        current_principal_balance: p.original_principal,
-                        total_drawn: p.original_principal,
-                        total_principal_paid: Decimal::ZERO,
-                        total_interest_paid: Decimal::ZERO,
-                        last_activity_date: Some(p.origination_date),
-                        origination_journal_id: p.origination_journal_id,
-                        enterprise_tag: p.enterprise_tag,
-                        is_mortgage: p.is_mortgage,
-                        notes: p.notes,
-                        status: "active".to_string(),
-                    },
-                );
-            }
-            "books.loan_drawn" => {
-                let d: LoanDrawRecord = serde_json::from_value(ev.payload)?;
-                if reversed_je_ids.contains(&d.journal_entry_id) {
-                    continue;
-                }
-                if let Some(loan) = map.get_mut(&d.loan_id) {
-                    loan.total_drawn = round_ccy(loan.total_drawn + d.amount, ccy);
-                    loan.current_principal_balance =
-                        round_ccy(loan.current_principal_balance + d.amount, ccy);
-                    loan.last_activity_date = Some(
-                        loan.last_activity_date
-                            .map_or(d.date, |prev| prev.max(d.date)),
-                    );
-                }
-            }
-            "books.loan_payment_recorded" => {
-                let p: LoanPaymentRecord = serde_json::from_value(ev.payload)?;
-                if reversed_je_ids.contains(&p.journal_entry_id) {
-                    continue;
-                }
-                if let Some(loan) = map.get_mut(&p.loan_id) {
-                    loan.total_principal_paid =
-                        round_ccy(loan.total_principal_paid + p.principal_amount, ccy);
-                    loan.total_interest_paid =
-                        round_ccy(loan.total_interest_paid + p.interest_amount, ccy);
-                    loan.current_principal_balance =
-                        round_ccy(loan.current_principal_balance - p.principal_amount, ccy)
-                            .max(Decimal::ZERO);
-                    loan.last_activity_date = Some(
-                        loan.last_activity_date
-                            .map_or(p.date, |prev| prev.max(p.date)),
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
-
-    for loan in map.values_mut() {
-        loan.status = if loan.loan_kind == LoanKind::TermLoan
-            && loan.current_principal_balance.is_zero()
-        {
-            "paid_off".to_string()
-        } else {
-            "active".to_string()
-        };
-    }
-
-    Ok(map.into_values().collect())
 }
 
 // ============================================================================
