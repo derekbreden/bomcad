@@ -133,8 +133,8 @@ class Workflow(NamedTuple):
 
 WORKFLOWS = {
     "change-preview": Workflow(
-        "bom", "Design change", "Can we fit a second core and still make money?",
-        "High Plains wants 20 Ranch Water Monitors with twice the telemetry hardware. Try the new layout, quote the batch and see what’s left after the goods ship.",
+        "bom", "Design change", "Check the bracket before building twenty",
+        "Move the mounting bracket on a sample Ranch Water Monitor. Check for overlap with the housing and save the change with the material cost for twenty units.",
         "ECO engineering change order clearance test interference check design CAD assembly BOM cost revision quote estimate build shipment margin profit compare",
         (
             ("change", "Add a second core", "Set the batch to 20. Choose the sealed telemetry core and change its quantity to 2. Materials rise by $930. See which parts are short and which orders need review."),
@@ -145,7 +145,7 @@ WORKFLOWS = {
             ("change-cost", "Where did the $117 saving come from?", "Choose Trace material costs. The quote allowed $1,860 for 40 cores. Their housings and boards cost $150 less at standard rates. Only 22 of the new boards went into this batch, at $1.50 extra each. That used $33 of the saving."),
             ("change-margin", "See what the order earned", "Choose Ship order and confirm the shipment. Open Order margin. Materials cost $1,938, leaving $1,062 of the $3,000 sale before labor and delivery. Record freight to see how much of the $117 saving you keep."),
         ),
-        start="change",
+        start="change", image="change-mount",
     ),
     "build-priorities": Workflow(
         "bom", "Build priorities", "Who gets the last three boards?",

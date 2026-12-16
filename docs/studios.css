@@ -151,6 +151,11 @@ body:has(.zoom[open]) { overflow: hidden; }
 .tour-intro h1 { margin-inline: auto; max-width: 27ch; text-wrap: balance; line-height: 1.08; }
 .tour-intro .lead { max-width: 61ch; margin: 1rem auto 1.45rem; text-wrap: balance; }
 .tour-intro .actions { justify-content: center; }
+.change-mount { width: min(100%, 27rem); margin: 1.5rem auto .5rem; text-align: center; }
+.change-mount img { display: block; width: 100%; max-width: 338px; height: auto; margin: 0 auto; border-radius: .38rem; }
+.change-mount figcaption { margin-top: .65rem; color: var(--ink); }
+.change-walkthrough { margin: 1rem 0 2rem; }
+.change-walkthrough > summary { color: var(--link); cursor: pointer; }
 .record-options { align-items: flex-start; }
 .record-options .free { margin-top: .45rem; }
 .eco-review { max-width: 47rem; margin: 1.75rem auto 0; text-align: left; }

@@ -448,6 +448,16 @@ def tour_page(slug):
 
     if slug == "engineering-change-orders":
         entry = eco_review() + f'<div class="actions">{workspace_entry(start, tour.workspace)}</div>'
+    elif slug == "change-preview":
+        entry = f"""<div class="actions">
+      <a class="button" href="../{trial(start)}">Open the bracket example</a>
+      {workspace_entry(start)}
+      <a class="text-link" href="../{invitation(start)}#get">Set up Bomcad</a>
+    </div>
+    <figure class="illustration change-mount">
+      <img src="../images/app/change-mount-light.webp" width="338" height="184" alt="The mounting bracket beneath the monitor housing, outlined in gold">
+      <figcaption>Mounting bracket · SP-CLAMP-01 Mount</figcaption>
+    </figure>"""
     elif slug == "supplier-bills":
         entry = f'<div class="actions">{workspace_entry(start, tour.workspace)} <a class="text-link" href="../{invitation(start)}#get">Set up Bomcad</a></div>'
     elif slug == "checkbook":
@@ -487,6 +497,10 @@ def tour_page(slug):
       <div class="illustration">{screen}</div>
     </section>""")
     steps = f"\n  {''.join(sections)}" if sections else ""
+    if slug == "change-preview":
+        steps = f"""\n  <details class="change-walkthrough">
+    <summary>Walk through a second-core revision</summary>{steps}
+  </details>"""
     return f"""<main id="content" class="wrap tone-{key}">
   {intro}{steps}
   {pathways(key, slug, start)}
