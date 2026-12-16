@@ -1,5 +1,19 @@
 # First-visit design experiments
 
+## Jerry wants to trace a feed receipt before recommending a switch
+
+Jerry searched for simple farm bookkeeping software for a Mac with Schedule F after two
+callers needed help getting from a shoebox of receipts to year-end totals. Bomcad was absent
+from the captured results. A reader chose FarmBiz for the checkbook and Schedule F report.
+The replay ended at that choice, with Mac support and the receipt still to check.
+
+With the existing farm guide inserted second, a fresh reader chose Bomcad for the browser
+checkbook and a way to trace a check to Schedule F. Jerry recorded a $125 feed check with
+the receipt number, then verified that the same amount appeared on [line 16 of the sample
+report](evidence/farm-search/feed-on-schedule-f.png). He would show this to a caller and
+keep their books in place until he could verify their own records on a Mac. Discovery in
+live search and recovery of personal records remain open.
+
 ## Which earlier fix applies to Shari’s blocked order?
 
 Shari remembers the rep’s symptom and needs the workaround, department and CRM ticket.
