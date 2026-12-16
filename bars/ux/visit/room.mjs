@@ -1,0 +1,245 @@
+import { chromium } from "../../../web/app/node_modules/playwright/index.mjs";
+import { createReadStream, existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { join, resolve, sep } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
+import { once } from "node:events";
+import { Desktop, Preview } from "./desktop.mjs";
+import { search, searchPage, origin, results, download } from "./search.mjs";
+
+const chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+
+function asset(base, url) {
+  const path = resolve(base, "." + decodeURIComponent(url.pathname));
+  if (!existsSync(path)) return;
+  const file = statSync(path).isDirectory() ? join(path, "index.html") : path;
+  if (existsSync(file) && realpathSync(file).startsWith(realpathSync(base) + sep)) return file;
+}
+
+export class Room {
+  constructor(dir, home, entry = "match") {
+    this.dir = dir;
+    this.home = home;
+    this.entry = entry;
+    this.site = join(home, "site");
+    this.build = JSON.parse(readFileSync(join(home, "build.json")));
+    this.desktop = this.build.mode === "Mac" ? new Desktop(home) : new Preview(home);
+    this.state = { frames: [], entry, build: this.build, problems: [] };
+    this.started = performance.now();
+  }
+
+  save() {
+    writeFileSync(join(this.dir, "visit.json"), JSON.stringify(this.state, null, 2));
+  }
+
+  async start(intent) {
+    if (this.state.intent) throw Error("Your original search is already recorded.");
+    this.state.intent = intent;
+    this.save();
+    const mac = this.build.filename;
+    const image = join(this.home, mac);
+    this.server = createServer((req, res) => {
+      if (req.url !== "/" + mac) return res.writeHead(404).end();
+      res.writeHead(200, { "Content-Disposition": "attachment; filename=" + mac,
+        "Content-Type": "application/octet-stream", "Content-Length": statSync(image).size });
+      createReadStream(image).pipe(res);
+    });
+    this.server.listen(0, "127.0.0.1");
+    await once(this.server, "listening");
+    this.context = await chromium.launchPersistentContext(join(this.home, "profile"), {
+      executablePath: chrome, headless: true, viewport: { width: 1366, height: 820 },
+      acceptDownloads: true, serviceWorkers: "block",
+    });
+    this.context.setDefaultTimeout(8000);
+    await this.context.route("**/*", route => this.route(route).catch(error => {
+      this.state.problems.push(error.message);
+      return route.abort().catch(() => {});
+    }));
+    this.context.on("page", page => this.watch(page));
+    this.watch(this.context.pages()[0] ?? await this.context.newPage());
+    return this.turn(["search " + intent.query], "");
+  }
+
+  watch(page) {
+    this.page = page;
+    page.on("download", d => {
+      this.pending = (async () => {
+        if (d.url() !== this.localDownload) {
+          this.notice = "Downloaded " + d.suggestedFilename();
+          return;
+        }
+        const file = join(this.home, "download");
+        await d.saveAs(file);
+        this.downloaded = file;
+        this.notice = "Downloaded " + this.build.filename;
+      })().catch(() => this.fault("Download transfer failed."));
+    });
+    page.on("dialog", async dialog => {
+      this.notice = "Dialog dismissed · " + dialog.message();
+      await dialog.dismiss();
+    });
+  }
+
+  get localDownload() {
+    return "http://127.0.0.1:" + this.server.address().port + "/" + this.build.filename;
+  }
+
+  async route(route) {
+    const req = route.request();
+    const url = new URL(req.url());
+    if (!["GET", "HEAD"].includes(req.method())) return route.abort();
+    if (url.origin + "/" === search) {
+      const q = url.searchParams.get("q") ?? "";
+      const list = results(this.site, q, this.entry);
+      this.state.searches ??= [];
+      this.state.searches.push({ query: q, list });
+      return route.fulfill({ contentType: "text/html", body: searchPage(q, list) });
+    }
+    if (url.origin + "/" === origin) {
+      const path = asset(this.site, url);
+      return path ? route.fulfill({ path }) : route.fulfill({ status: 404, body: "Page not found" });
+    }
+    if (url.href === download) {
+      while (!this.build.readyMs) {
+        this.notice = "Downloading " + this.build.filename;
+        await wait(100);
+        if (this.closed) return;
+        Object.assign(this.build, JSON.parse(readFileSync(join(this.home, "build.json"))));
+      }
+      return route.fulfill({ status: 302, headers: { location: this.localDownload } });
+    }
+    if (url.href === this.localDownload) return route.continue();
+    if (req.isNavigationRequest()) {
+      if (url.hostname === "resources.example") {
+        this.left = true;
+        this.notice = "You chose a different result. Your visit ends here.";
+      } else this.fault("Outside this computer · " + url.hostname);
+      return route.fulfill({ status: 204 });
+    }
+    return route.abort();
+  }
+
+  fault(message) {
+    this.state.problems.push(message);
+    this.notice = message;
+  }
+
+  async act(action) {
+    const [op, ...rest] = action.split(" ");
+    const value = rest.join(" ");
+    if (op === "open" || op === "relaunch") {
+      if (!this.downloaded || (op === "open" && value !== this.build.filename)) throw Error("No such download.");
+      if (!this.installed) {
+        if (op !== "open") throw Error("No application is open.");
+        this.desktop.install(this.downloaded, this.build.image);
+        this.installed = true;
+      }
+      if (op === "relaunch") await this.desktop.close();
+      if (!this.desktop.child) {
+        try {
+          await this.desktop.launch(this.context.browser());
+        } catch (error) {
+          await this.desktop.close();
+          this.inApp = false;
+          throw error;
+        }
+      }
+      this.inApp = true;
+      return;
+    }
+    if (action === "switch") {
+      if (!this.desktop.child) throw Error("Only the browser is open.");
+      this.inApp = !this.inApp;
+      return;
+    }
+    if (action === "wait") return wait(900);
+    if (op === "search") {
+      this.inApp = false;
+      return this.page.goto(search + "?q=" + encodeURIComponent(value), { waitUntil: "domcontentloaded" });
+    }
+    if (!this.inApp && op === "back") {
+      const tabs = this.context.pages();
+      if (tabs.length > 1) {
+        await this.page.close();
+        this.page = this.context.pages().at(-1);
+      } else await this.page.goBack({ waitUntil: "domcontentloaded" });
+      return;
+    }
+    const [a, b, c] = rest.map(Number);
+    let step;
+    if (op === "click" && Number.isFinite(a + b)) step = { click: [a, b] };
+    else if (op === "type") step = { text: value };
+    else if (op === "scroll" && Number.isFinite(a)) step = { scroll: a, at: [b ?? 650, c ?? 450] };
+    else if (op === "choose") step = { choice: value };
+    else if (op === "key" && /^([a-zA-Z0-9]|Enter|Tab|Escape|SelectAll|Backspace|Space|Arrow(Up|Down|Left|Right))$/.test(value))
+      step = { key: value };
+    else throw Error("Unknown input. Use coordinates on this screen.");
+    if (this.inApp && !this.desktop.page) {
+      const message = await this.desktop.send(step);
+      if (message !== "ok") this.notice = message;
+      return;
+    }
+    const p = this.inApp ? this.desktop.page : this.page;
+    if (step.click) {
+      await p.mouse.click(a, b);
+      const choices = await p.evaluate(() => document.activeElement?.tagName === "SELECT"
+        ? [...document.activeElement.options].filter(o => !o.hidden).map(o => o.label) : null).catch(() => null);
+      if (choices) this.notice = JSON.stringify(choices);
+    } else if (step.choice) await p.locator("select:focus").selectOption({ label: value }, { timeout: 900 });
+    else if (step.key) await p.keyboard.press(step.key === "SelectAll" ? "Meta+a" : step.key);
+    else if (step.scroll) {
+      await p.mouse.move(...step.at);
+      await p.mouse.wheel(0, a);
+    } else if (/^\d{4}-\d\d-\d\d$/.test(value) && await p.locator("input[type=date]:focus").count()) {
+      await p.locator("input[type=date]:focus").fill(value);
+    } else if (/^\d+$/.test(value)) await p.keyboard.type(value);
+    else await p.keyboard.insertText(value);
+  }
+
+  async turn(actions, note) {
+    if (!this.state.intent || this.left || this.state.report) throw Error("No active visit.");
+    const start = performance.now();
+    const previous = this.state.frames.at(-1);
+    if (previous) {
+      previous.note = note;
+      this.save();
+    }
+    this.notice = "";
+    const used = [];
+    const initial = this.page.url();
+    for (const action of actions) {
+      await this.act(action);
+      used.push(action.startsWith("type ") ? "type" : action);
+      if (this.left || this.pending || this.page.url() !== initial || /^(open |switch|relaunch|back|search )/.test(action)) break;
+    }
+    const changedPage = this.page.url() !== previous?.url;
+    await wait(this.inApp ? 300 : changedPage && this.page.url().startsWith(origin + "try/") ? 540 : 170);
+    if (this.pending) {
+      await this.pending;
+      this.pending = null;
+    }
+    const url = this.inApp ? "" : this.page.url();
+    const surface = this.inApp ? this.build.mode : url.startsWith(search) ? "Search" :
+      url.startsWith(origin + "try/") ? "Trial" : "Site";
+    const data = this.inApp && !this.desktop.page ? Buffer.from(await this.desktop.send({ look: true }), "base64")
+      : await (this.inApp ? this.desktop.page : this.page).screenshot({ type: "png", timeout: 5000 });
+    if (data.toString("ascii", 1, 4) !== "PNG") throw Error("No screenshot returned.");
+    const id = this.state.frames.length + 1;
+    const frame = { id, surface, url, file: id + ".png", notice: this.notice, left: !!this.left,
+      downloaded: !!this.downloaded, actions: used,
+      elapsedMs: Math.round(performance.now() - this.started), ms: Math.round(performance.now() - start) };
+    writeFileSync(join(this.dir, frame.file), data);
+    this.state.frames.push(frame);
+    this.save();
+    return { frame, data };
+  }
+
+  async close() {
+    this.closed = true;
+    await this.desktop.close();
+    await this.desktop.context?.close();
+    await this.context?.close();
+    this.server?.close();
+    this.server?.closeAllConnections();
+  }
+}

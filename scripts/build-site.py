@@ -507,7 +507,7 @@ def remove_unlisted_reference_pages(out):
     for folder in sorted(out.iterdir()):
         if folder.is_dir() and folder.name not in listed:
             shutil.rmtree(folder)
-            print(f"removed {folder.relative_to(ROOT)}/, which no list names")
+            print(f"removed {folder.relative_to(DOCS)}/, which no list names")
 
 
 def sync_site_chrome():
@@ -598,11 +598,17 @@ def update_credits():
 
 
 def main():
+    global DOCS
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--output", type=Path, help="assemble the site in a new directory, leaving docs untouched")
     only = parser.add_mutually_exclusive_group()
     only.add_argument("--credits-only", action="store_true", help="refresh only the contributors list")
     only.add_argument("--pages-only", action="store_true", help="rebuild home, studios, workflows, reference and shared navigation")
     options = parser.parse_args()
+    if options.output:
+        if options.output.resolve().is_relative_to(DOCS):
+            parser.error("Choose an output folder outside docs")
+        DOCS = shutil.copytree(DOCS, options.output)
     if not options.pages_only:
         update_credits()
         if options.credits_only:
@@ -641,7 +647,7 @@ def copy_viewer():
         shutil.copyfile(VIEWER / name, target)
     shutil.copyfile(SAMPLE_SCENE, out / SAMPLE_SCENE.name)
     size = sum(f.stat().st_size for f in out.rglob("*") if f.is_file())
-    print(f"copied the viewer and {SAMPLE_SCENE.name} to {out.relative_to(ROOT)}/ ({size:,} bytes)")
+    print(f"copied the viewer and {SAMPLE_SCENE.name} to {out}/ ({size:,} bytes)")
 
 
 if __name__ == "__main__":

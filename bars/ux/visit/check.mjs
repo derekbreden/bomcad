@@ -1,0 +1,43 @@
+import assert from "node:assert/strict";
+import { Room } from "./room.mjs";
+import { origin } from "./search.mjs";
+
+export async function check(dir, home) {
+  const room = new Room(dir, home, "home");
+  room.state.kind = "script";
+  const click = async locator => {
+    const box = await locator.boundingBox();
+    assert(box, "Missing link");
+    const point = [box.x + box.width / 2, box.y + box.height / 2].map(Math.round);
+    await room.turn(["click " + point.join(" ")]);
+  };
+  try {
+    await assert.rejects(room.act("open " + room.build.filename), /No such download/);
+    await room.start({ query: "checkbook software mac" });
+    const page = room.page;
+    await click(page.locator(`a[href="${origin}"]`));
+    assert.equal(page.url(), origin);
+    await click(page.locator("main a[data-trial=books]").first());
+    assert(page.url().startsWith(origin + "try/"));
+    await page.locator("#root > *").first().waitFor();
+    await room.turn(["back"]);
+    await click(page.getByText("Download", { exact: true }).first());
+    await click(page.getByText("Download for Mac", { exact: true }).first());
+    if (!room.downloaded) await room.turn(["wait"]);
+    assert(room.downloaded);
+    const launch = await room.turn(["open " + room.build.filename]);
+    const pid = room.desktop.child.pid;
+    const reopened = await room.turn(["relaunch"]);
+    assert.notEqual(room.desktop.child.pid, pid);
+    for (const picture of [launch, reopened]) {
+      assert.equal(picture.frame.surface, room.build.mode);
+      assert(picture.frame.downloaded);
+      assert.equal(picture.data.readUInt32BE(16), 1440);
+    }
+    assert.deepEqual(room.state.problems, []);
+    console.table(room.state.frames.map(({ surface, ms, elapsedMs }) => ({ surface, ms, elapsedMs })));
+    return dir;
+  } finally {
+    await room.close();
+  }
+}
