@@ -198,3 +198,24 @@ it("rebuilds a changed order from the active BOM with distinct review evidence f
   boms.find(b => b.parent_item_id === root)!.revision = "C";
   expect(() => again(12, "invalid")).toThrow(/active bill/);
 });
+
+it("protects the boards needed by an earlier unstarted batch and nets the child work already issued", () => {
+  const { materials, supply } = data();
+  supply(core).open_demand_qty = "24";
+  supply(clamp).open_demand_qty = "12";
+  const forecast = () => deliveryPlan(materials(), [], {...scenario, quantity: 8});
+  const mainboards = () => forecast().lines.find(p => p.item.id === board);
+  expect(forecast()).toMatchObject({possible: 0, withReserve: 0, reserveHelps: true});
+  expect(deliveryPlan(materials(), [], {...scenario, quantity: 8, useReserve: true}).shortages[0].shortage).toBe(22);
+  expect(mainboards()).toMatchObject({required: 16, earlier: 24, earlierBuild: 24, shortage: 37});
+  supply(core).open_wo_qty = "16";
+  supply(board).open_demand_qty = "16";
+  expect(mainboards()).toMatchObject({required: 16, earlier: 24, earlierBuild: 8, shortage: 37});
+  supply(core).open_wo_qty = "24";
+  supply(board).open_demand_qty = "24";
+  expect(mainboards()).toMatchObject({required: 16, earlier: 24, earlierBuild: 0, shortage: 37});
+  supply(core).available = "6";
+  supply(core).open_wo_qty = "0";
+  supply(board).open_demand_qty = "0";
+  expect(mainboards()).toMatchObject({required: 16, earlier: 18, earlierBuild: 18, shortage: 31});
+});

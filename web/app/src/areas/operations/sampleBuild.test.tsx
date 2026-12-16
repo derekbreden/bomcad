@@ -9,7 +9,8 @@ import type { QuoteStudy } from "../engineering/quoteStudy";
 import { recordSampleMovement, sampleIssue } from "./InventorySample";
 import { SampleBuild } from "./SampleBuild";
 import { SampleShipment, shipSampleOrder } from "./SampleShipment";
-import { saveSampleOrder } from "./SalesSampleOrders";
+import { finishBuild, orderBuild } from "./orderBuild";
+import { checkSampleStock, saveSampleOrder } from "./SalesSampleOrders";
 
 vi.mock("../../lib/browserSample", async (original) => ({
   ...await original<typeof import("../../lib/browserSample")>(), inBrowserSample: true,
@@ -190,4 +191,33 @@ it("keeps a stale stock check from issuing any material or creating a finished S
   expect(movements()).toHaveLength(0);
   expect(balance("SP-ENC-01")).toBe(40);
   expect(balance(variant)).toBe(0);
+});
+
+it("allocates subassemblies and board stock by order, releasing claims as each batch is built", () => {
+  const { client, order, balance } = setup(6, 0, 3);
+  const sku = "SP-UNIT-01-B-1002";
+  const next = { ...order, id: "SO-1002", lines: [{ ...order.lines[0], item_id: sku, configured_sku: sku }] };
+  saveSampleOrder(client, slug, next);
+  const boards = (sale: SalesOrderRecord) => orderBuild(client, slug, sale).parts.find(p => p.item.id === board);
+  expect(boards(order)).toMatchObject({required: 9, earlier: 0, shortage: 0});
+  expect(boards(next)).toMatchObject({required: 12, earlier: 9, shortage: 3});
+  expect(() => finishBuild(client, slug, next, new Set([board]))).toThrow(/shortages/);
+  const free = () => checkSampleStock(client, slug, {
+    company: code, part_id: board, requested_plant: plant, qty_requested: 1,
+  }).local_available;
+  expect(free()).toBe("0");
+  finishBuild(client, slug, order, new Set([board]));
+  expect(balance(board)).toBe(9);
+  expect(balance("SP-CORE-01")).toBe(0);
+  expect(boards(next)).toMatchObject({required: 12, earlier: 0, shortage: 3});
+  expect(free()).toBe("0");
+  recordSampleMovement(client, {
+    tenant: slug, company: code, plant, part: board, name: "Mainboard", unit: "ea",
+    location: "WH-MAIN", lot: "LOT-3", receipt: "PO-3", price: "30",
+    difference: "3", currency: "USD", reason: "Cover second build",
+  });
+  finishBuild(client, slug, next, new Set([board]));
+  expect(balance(board)).toBe(0);
+  expect(balance(variant)).toBe(6);
+  expect(balance(sku)).toBe(6);
 });

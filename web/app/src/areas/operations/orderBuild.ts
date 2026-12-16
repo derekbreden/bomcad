@@ -1,11 +1,10 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { inBrowserSample } from "../../lib/browserSample";
-import type { BomRecord, ItemRecord, SalesOrderRecord, StockMovementDto } from "../../types/domain";
+import type { ItemRecord, SalesOrderRecord, StockMovementDto } from "../../types/domain";
 import { round3 } from "../engineering/buildPlan";
-import { buildMaterials } from "./buildMaterials";
+import type { SampleSupply } from "./SalesSampleOrders";
 export type { BuildPart } from "./buildMaterials";
 import type { QuoteStudy } from "../engineering/quoteStudy";
-import type { MultiPlantPartDto } from "./InventoryRemnantsView";
 import { recordSampleMovement, sampleIssue } from "./InventorySample";
 
 interface Master<T> { items: { data: T; archived?: boolean }[] }
@@ -32,8 +31,7 @@ export function orderBuild(client: QueryClient, tenant: string, order: SalesOrde
     throw new Error("Reopen this order to check its current status.");
   }
   const catalog = read<Master<ItemRecord>>(client, ["master", tenant, "items"]);
-  const boms = read<Master<BomRecord>>(client, ["master", tenant, "boms"]);
-  const stock = read<{parts: MultiPlantPartDto[]}>(client, ["ops-multi-plant-stock", tenant, company]);
+  const stock = read<SampleSupply>(client, ["ops-multi-plant-stock", tenant, company]);
   const ledger = read<Ledger>(client, ["ledger-stock", tenant]);
   const history = read<{movements: StockMovementDto[]}>(client, ["ledger-movements", tenant, ""]).movements;
   const location = ledger.positions.find(p => p.plant === plant)?.storage_location;
@@ -44,13 +42,12 @@ export function orderBuild(client: QueryClient, tenant: string, order: SalesOrde
   if (!receipt && saved.status !== "confirmed") {
     throw new Error("Reopen this order to check its current status.");
   }
-  const items = catalog.items.filter(r => !r.archived).map(r => r.data);
   const common = { tenant, company, plant, location, currency: order.currency, receipt: order.id };
   if (!receipt && catalog.items.some(row => row.data.id === line.item_id)) {
     throw new Error("This revision already has a stock record.");
   }
-  const parts = receipt ? [] : buildMaterials(study, plant, items,
-    boms.items.filter(r => !r.archived).map(r => r.data), stock.parts).plan(study.quantity).parts;
+  const parts = receipt ? [] : stock.builds?.[order.id];
+  if (!parts) throw new Error("Reopen this order to check its material requirements.");
   return { common, source, study, line, receipt, parts, lot: order.id + "-" + (history.length + 1) };
 }
 

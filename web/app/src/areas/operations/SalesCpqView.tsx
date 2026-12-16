@@ -6858,7 +6858,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
 
                     {inBrowserSample ? <SampleBuild order={activeSelectedOrder}/> :
                       !shipClosed && !!activeSelectedOrder.lines[0]?.configuration_json?.study &&
-                        <ProductionBuild key={activeSelectedOrder.id} order={activeSelectedOrder}/>}
+                        <ProductionBuild key={"build-" + activeSelectedOrder.id} order={activeSelectedOrder}/>}
                     <OrderMargin key={activeSelectedOrder.id} order={activeSelectedOrder}/>
                     {stagedApprovalBanner &&
                       stagedApprovalBanner.orderId === activeSelectedOrder.id && (() => {

@@ -12,6 +12,7 @@ export interface BuildPart {
   required: number;
   available: number;
   earlier: number;
+  earlierBuild: number;
   reserve: number;
   make: number;
   shortage: number;
@@ -78,7 +79,7 @@ export function buildMaterials(study: QuoteStudy, plant: string, catalog: ItemRe
     }
     for (const component of inputs) visit(component.part_id);
 
-    function add(components: Components, nested: boolean) {
+    function add(components: Components, nested: boolean, earlierBuild = false) {
       for (const { part_id: id, qty_required, unit } of components) {
         const item = items.get(id);
         const qty = Number(qty_required);
@@ -88,11 +89,14 @@ export function buildMaterials(study: QuoteStudy, plant: string, catalog: ItemRe
         const local = balances.get(id);
         const part = parts.get(id) ?? {
           item, nested, required: 0, make: 0, available: Number(local?.available ?? 0),
-          earlier: Number(local?.open_demand_qty ?? 0), inbound: incoming?.get(id) ?? 0,
+          earlier: Number(local?.open_demand_qty ?? 0), earlierBuild: 0, inbound: incoming?.get(id) ?? 0,
           reserve: Number(local?.safety_stock ?? item.plant_mrp?.[plant]?.safety_stock ?? 0), shortage: 0, replenish: 0,
         };
         parts.set(id, part);
-        part.required = round3(part.required + qty);
+        if (earlierBuild) {
+          part.earlierBuild = round3(part.earlierBuild + qty);
+          part.earlier = round3(part.earlier + qty);
+        } else part.required = round3(part.required + qty);
         const needed = round3(part.required + part.earlier - part.available - part.inbound);
         part.shortage = Math.max(0, needed);
         part.replenish = Math.max(0, round3(needed + part.reserve));
@@ -106,9 +110,14 @@ export function buildMaterials(study: QuoteStudy, plant: string, catalog: ItemRe
       part.shortage = part.replenish = 0;
       if (!part.make) continue;
       if (ambiguous.has(id)) throw new Error("Choose the active bill of materials for " + id + ".");
-      const { components } = buildPlan(children.get(id)!, part.make, data);
+      const bom = children.get(id)!;
+      const { components } = buildPlan(bom, part.make, data);
       if (!components.length) throw new Error("Check the materials for " + id + ".");
       add(components, true);
+      // A released child order already claims its inputs. Only expand uncovered earlier demand.
+      const inProduction = Number(balances.get(id)?.open_wo_qty ?? 0);
+      const earlier = round3(part.earlier - Math.max(0, part.available) - Math.max(part.inbound, inProduction));
+      if (earlier > 0) add(buildPlan(bom, earlier, data).components, true, true);
     }
     const durations = new Map<string, number | null>();
     function elapsed(id: string, components: Components) {

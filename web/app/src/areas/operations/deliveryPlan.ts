@@ -173,6 +173,6 @@ export function deliveryPlan(materials: Materials, arrivals: Arrival[], scenario
   ].sort().at(-1)!, days) : undefined;
   const ship = ready && shopDays !== null ? calendar.shift(ready, days) : undefined;
   const reserveHelps = !useReserve && shortages.length > 0 &&
-    ((withReserve ?? 0) > (possible ?? 0) || shortages.some(s => s.draw > 0));
+    ((withReserve ?? 0) > (possible ?? 0) || shortages.some(s => s.reserve > 0));
   return { lines, shortages, possible, ready, ship, purchased, shopDays, cutoff, reserveHelps, withReserve };
 }

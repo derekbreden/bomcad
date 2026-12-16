@@ -36,6 +36,7 @@ function headline(plan: Plan, qty: number, target: string, today: string) {
   const { possible, cutoff, shopDays, ship } = plan;
   if (target && target < today) return "Requested date has passed";
   if (cutoff < today) return "Too little time for assembly";
+  if (possible === 0) return "No complete sets of parts " + (cutoff === today ? "today" : "by " + weekday(cutoff));
   if (target && possible !== undefined && possible < qty && shopDays !== null) {
     return possible + " of " + qty + " possible by " + weekday(target);
   }
@@ -69,7 +70,9 @@ function Part({ line, plant, onCheck, useReserve, cutoff }: {
     <div>
       {onCheck ? <button type="button" className="btn-link" data-testid={"quote-stock-" + item.id}
         onClick={() => onCheck(item.id, required, plant, cutoff)}>{item.id}<ArrowUpRight aria-hidden size={12}/></button> : item.id}
-      {" · " + stockQty(available)} available{earlier > 0 && " · " + stockQty(earlier) + " committed"}
+      {" · " + stockQty(available)} available
+      {earlier > line.earlierBuild && " · " + stockQty(earlier - line.earlierBuild) + " committed"}
+      {line.earlierBuild > 0 && " · " + stockQty(line.earlierBuild) + " needed for earlier builds"}
       {reserve > 0 && " · " + stockQty(reserve) + " safety stock"}
     </div>
     {supply.map((a, index) => <div key={index}>{a.id} · {a.basis} · {stockQty(a.quantity)} due {short(a.date)}
