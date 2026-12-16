@@ -295,6 +295,10 @@ downloads had the same filename. The study list showed the latest copy. The orig
 download was archived separately. The same estimate ID retained the changed draft and
 the note about the fifth outlet. The return started on the normal form in a fresh tab.
 
+Study Downloads lists repeated filenames by save order and time. In a phone-width check
+the two rows opened the $565 and $637.50 drafts with their original names and bytes. The
+phone’s Files app remains to be observed.
+
 A reader who expected to revise his price chose the PDF offer but downloaded the editable
 $1,185 draft and found it again by job name. In a separate visit, the customer needed a
 clean copy, and Ray chose the sponsored offer at position two. He entered $260 in parts
@@ -886,6 +890,13 @@ in the first sponsored slot on that initial query, Jo tried the shelf and change
 temporary Presta tube count from 12 to 11. She hesitated at running a team server on
 the landing. The Docker setup on Get Bomcad ended her visit. She would keep Square,
 the shared sheet and the bin check. She used the sample from one browser.
+
+On the same initial query, an offer for hosted stock on staff phones earned another
+click after Jo looked through the other results. She found the Presta tube, counted
+11 in the browser sample, and went back for the hosted option because she wanted to
+check a second phone. On How hosting works, she understood that each person gets a
+link. Asking by email before the two of them could try led her back to Square, the
+shared sheet and the bin check. The visit ended at the invitation requirement.
 
 ## A written price for a customer tomorrow
 

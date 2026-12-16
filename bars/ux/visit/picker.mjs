@@ -1,6 +1,7 @@
 import { escape } from "./search.mjs";
 
 const downloads = "https://downloads.test/choose/";
+const clock = new Intl.DateTimeFormat("en-US", { timeStyle: "medium" });
 export const editableCopy = /\.bomcad\.json$/i;
 
 export async function canChooseCopy({ chooser, source, url }) {
@@ -15,8 +16,26 @@ export async function canChooseCopy({ chooser, source, url }) {
   }
 }
 
-function downloadsPage(links) {
-  const rows = [...links].map(([url, name]) => `<li><a href="${url}">${escape(name)}</a></li>`).join("");
+export function downloadChoices(files) {
+  const groups = new Map();
+  for (const { name } of files) {
+    if (!groups.has(name)) groups.set(name, { total: 0, shown: 0 });
+    groups.get(name).total++;
+  }
+  return new Map(files.map(file => {
+    const group = groups.get(file.name);
+    group.shown++;
+    const detail = group.total > 1 ? `Saved ${group.shown} of ${group.total} · ${clock.format(file.savedAt)}` : "";
+    const label = detail ? file.name + " · " + detail : file.name;
+    return [label, { ...file, detail }];
+  }));
+}
+
+function downloadsPage(links, files) {
+  const rows = [...links].map(([url, label]) => {
+    const { name, detail } = files.get(label);
+    return `<li><a href="${url}">${escape(name)}${detail ? `<small>${escape(detail)}</small>` : ""}</a></li>`;
+  }).join("");
   return `<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Study Downloads</title>
@@ -31,6 +50,7 @@ function downloadsPage(links) {
   a { color: #153b70; }
   li a, header a { display: block; border: 1px solid #cdd5df; border-radius: 8px; background: white; padding: 12px; }
   li a { overflow-wrap: anywhere; }
+  li small { display: block; margin-top: 4px; }
 </style>
 <main>
   <header><h1>Study Downloads</h1><a href="${downloads}cancel">Cancel</a></header>
@@ -45,7 +65,7 @@ export async function showDownloads(picker) {
     const request = route.request();
     if (request.method() !== "GET" || !request.isNavigationRequest() || request.frame() !== view.mainFrame()) return route.abort();
     const url = request.url();
-    if (url === downloads) return route.fulfill({ contentType: "text/html; charset=utf-8", body: downloadsPage(links), headers: {
+    if (url === downloads) return route.fulfill({ contentType: "text/html; charset=utf-8", body: downloadsPage(links, files), headers: {
       "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
     } });
     if (url !== downloads + "cancel" && !links.has(url)) return route.abort();

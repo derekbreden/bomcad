@@ -85,7 +85,7 @@ test("Trial and preview downloads open the actual HTML in the isolated document 
   writeFileSync(path, "<h1>Customer estimate</h1>");
   let destination;
   const room = Object.assign(Object.create(Room.prototype), {
-    documents: new Map(),
+    documents: [],
     build: { filename: "test.dmg" },
     server: { address: () => ({ port: 31211 }) },
     context: { newPage: () => ({ goto: url => { destination = url; } }) },
@@ -102,7 +102,7 @@ test("Trial and preview downloads open the actual HTML in the isolated document 
   page.emit("download", download("blob:https://bomcad.com/estimate"));
   await room.pending;
   assert.equal(room.notice, "Downloaded Garage estimate.html");
-  room.documents.clear();
+  room.documents.length = 0;
   preview.emit("download", download("blob:" + previewOrigin + "/estimate"));
   await room.pending;
   assert.equal(room.notice, "Downloaded Garage estimate.html");
@@ -120,7 +120,7 @@ test("Trial and preview downloads open the actual HTML in the isolated document 
 });
 
 test("A direct network download cannot stand in for a staged site file", async () => {
-  const room = Object.assign(Object.create(Room.prototype), { documents: new Map() });
+  const room = Object.assign(Object.create(Room.prototype), { documents: [] });
   const site = new URL(origin).origin;
   const canceled = [];
   for (const url of [origin + "engineering-change-orders/review-columns.csv", "http://127.0.0.1:9187/other.csv"]) {
@@ -128,7 +128,7 @@ test("A direct network download cannot stand in for a staged site file", async (
       path: () => assert.fail("Unstaged bytes must not be opened") }, site);
   }
   assert.equal(canceled.length, 2);
-  assert.equal(room.documents.size, 0);
+  assert.equal(room.documents.length, 0);
   assert.match(room.documentLimit, /did not use the staged site/);
 });
 
@@ -136,7 +136,7 @@ test("Only an explicitly opened study download supplies PDF bytes to the viewer"
   let intercept;
   let destination;
   const room = Object.assign(Object.create(Room.prototype), {
-    documents: new Map(),
+    documents: [],
     context: { newPage: () => ({
       route: (_, handle) => { intercept = handle; },
       goto: url => { destination = url; },
@@ -167,9 +167,12 @@ test("Only an explicitly opened study download supplies PDF bytes to the viewer"
   assert.equal(await intercept(request("https://elsewhere.example/", "fetch")), "blocked");
 });
 
-test("A same-site chooser can receive only a selected working copy from this visit", async t => {
-  const path = join(folder(t), "saved-copy");
+test("A same-site chooser keeps distinct working copies with the same name", async t => {
+  const dir = folder(t);
+  const path = join(dir, "saved-copy");
+  const later = join(dir, "later-copy");
   writeFileSync(path, '{"record":"original"}');
+  writeFileSync(later, '{"record":"revised"}');
   const frame = {};
   const source = Object.assign(new EventEmitter(), { url: () => origin + "invoice-maker/", isClosed: () => false, mainFrame: () => frame });
   const supplied = [];
@@ -180,7 +183,7 @@ test("A same-site chooser can receive only a selected working copy from this vis
   let respond;
   let destination;
   const room = Object.assign(Object.create(Room.prototype), {
-    documents: new Map(),
+    documents: [],
     context: { newPage: () => {
       const view = { route: (_, handler) => { respond = handler; }, goto: url => { destination = url; },
         close: async () => {}, mainFrame: () => frame };
@@ -189,8 +192,10 @@ test("A same-site chooser can receive only a selected working copy from this vis
     } },
   });
   const name = "Garage & workshop.bomcad.json";
-  const download = (name, base) => ({ url: () => "blob:" + base + "/estimate", cancel: async () => {},
-    suggestedFilename: () => name, path: async () => path });
+  const download = (name, base, saved = path) => ({ url: () => "blob:" + base + "/estimate", cancel: async () => {},
+    suggestedFilename: () => name, path: async () => saved });
+  const browsePicker = url => respond({ request: () => ({ method: () => "GET", url: () => url,
+    isNavigationRequest: () => true, frame: () => frame }), fulfill: response => response });
   const site = new URL(origin).origin;
   const preview = "http://127.0.0.1:41121";
   await room.keepDownload(download(name, site), site);
@@ -205,9 +210,9 @@ test("A same-site chooser can receive only a selected working copy from this vis
   assert.deepEqual(supplied, []);
   source.emit("filechooser", chooser(frame, ".bomcad.json,.json,application/json"));
   await room.showFilePicker();
-  const page = await respond({ request: () => ({ method: () => "GET", url: () => destination,
-    isNavigationRequest: () => true, frame: () => frame }), fulfill: response => response });
+  const page = await browsePicker(destination);
   assert.match(page.body, /Garage &amp; workshop\.bomcad\.json/);
+  assert.doesNotMatch(page.body, /Saved 1 of 1/);
   assert.doesNotMatch(page.body, /Other origin|Desktop copy|Customer invoice/);
   await room.act("choose Outside.bomcad.json");
   assert.equal(room.filePicker.choice, undefined);
@@ -220,7 +225,28 @@ test("A same-site chooser can receive only a selected working copy from this vis
   await room.showFilePicker();
   await room.act("choose " + name);
   await room.finishFilePicker();
-  assert.deepEqual(supplied, [{ name, mimeType: "application/json", buffer: readFileSync(path) }]);
+  const expected = file => ({ name, mimeType: "application/json", buffer: readFileSync(file) });
+  assert.deepEqual(supplied, [expected(path)]);
+  assert.equal(room.page, source);
+
+  await room.keepDownload(download(name, site, later), site);
+  source.emit("filechooser", chooser(frame, ".bomcad.json"));
+  await room.showFilePicker();
+  const choices = (await browsePicker(destination)).body;
+  const links = [...choices.matchAll(/<a href="([^"]+)">Garage &amp; workshop\.bomcad\.json<small>Saved (\d) of 2 · \d[^<]*<\/small><\/a>/g)];
+  assert.deepEqual(links.map(link => link[2]), ["1", "2"]);
+  await room.act("choose " + name);
+  assert.equal(room.filePicker.choice, undefined);
+  await browsePicker(links[0][1]);
+  await room.finishFilePicker();
+  assert.match(room.notice, /Saved 1 of 2/);
+
+  source.emit("filechooser", chooser(frame, ".bomcad.json"));
+  await room.showFilePicker();
+  await browsePicker(links[1][1]);
+  await room.finishFilePicker();
+  assert.match(room.notice, /Saved 2 of 2/);
+  assert.deepEqual(supplied, [expected(path), expected(path), expected(later)]);
   assert.equal(room.page, source);
 });
 
@@ -497,7 +523,7 @@ test("Exits, samples, assisted work, broken controls and scripts stay distinct",
 });
 
 test("An unsupported saved file can be observed but opening it is a study limitation", async () => {
-  const room = Object.assign(Object.create(Room.prototype), { documents: new Map(), inApp: true });
+  const room = Object.assign(Object.create(Room.prototype), { documents: [], inApp: true });
   const source = "http://127.0.0.1:41121";
   await room.keepDownload({ url: () => "blob:" + source + "/estimate",
     suggestedFilename: () => "Garage estimate.xlsx", path: async () => "downloaded-sheet" }, source);

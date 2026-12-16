@@ -57,9 +57,9 @@ side by side and link to the earlier pictures, so keep the evidence directories 
   `open NAME` displays a saved HTML or PDF from the trial or the Chrome
   preview in a separate study tab. HTML scripts are blocked. The study PDF viewer displays
   pages for reading with no live document controls. When the website asks for a `.bomcad.json`
-  working copy, Study Downloads lists eligible files from that site and visit. Choose a shown
-  filename or cancel. Native file choosers, the phone’s Files app, Finder and system print
-  dialogs each require a separate check.
+  working copy, Study Downloads lists eligible files from that site and visit. When names
+  repeat, tap the copy you want using the save order and time. Native file choosers,
+  the phone’s Files app, Finder and system print dialogs each require a separate check.
   Check the pictures and the recorded limitations before attributing any
   failure to the product. A sample, a guided continuation and a verified personal record answer
   different questions.

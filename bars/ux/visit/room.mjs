@@ -8,7 +8,7 @@ import { once } from "node:events";
 import { Desktop, Preview } from "./desktop.mjs";
 import { saveStaticDownload, watchStaticLinks } from "./downloads.mjs";
 import { isPdfViewer, openPdf, pdfReady } from "./pdf.mjs";
-import { canChooseCopy, editableCopy, showDownloads } from "./picker.mjs";
+import { canChooseCopy, downloadChoices, editableCopy, showDownloads } from "./picker.mjs";
 import { search, searchPage, origin, results, download, hasProposedAd, matchesSponsoredOffer } from "./search.mjs";
 
 const chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
@@ -40,7 +40,7 @@ export class Room {
     this.build = JSON.parse(readFileSync(join(home, "build.json")));
     this.phone = this.build.mode === "Browser";
     if (!this.phone) this.desktop = this.build.mode === "Mac" ? new Desktop(home) : new Preview(home);
-    this.documents = new Map();
+    this.documents = [];
     const paidSearch = sponsoredOffers.length > 0 || searchCaptures.some(hasProposedAd);
     this.state = { frames: [], entry, build: this.build, problems: [], sponsoredOffers, ...(paidSearch ? { paidSearch } : {}) };
     this.started = performance.now();
@@ -148,7 +148,7 @@ export class Room {
     }
     const name = downloaded.suggestedFilename();
     const path = await downloaded.path();
-    this.documents.set(name, { path, sourceOrigin });
+    this.documents.push({ name, path, sourceOrigin, savedAt: Date.now() });
     const supported = readOnlyDocument.test(name) || (sourceOrigin === siteOrigin && editableCopy.test(name));
     this.notice = "Downloaded " + name + (supported ? "" : " · Opening this file is outside the study.");
   }
@@ -160,7 +160,7 @@ export class Room {
       this.notice = this.documentLimit = "This file chooser is outside the study.";
       return;
     }
-    const files = new Map([...this.documents].filter(([name, { path, sourceOrigin }]) =>
+    const files = downloadChoices(this.documents.filter(({ name, path, sourceOrigin }) =>
       sourceOrigin === siteOrigin && editableCopy.test(name) && path && existsSync(path)));
     const view = await this.context.newPage();
     this.filePicker = { ...request, view, files };
@@ -170,17 +170,17 @@ export class Room {
 
   async finishFilePicker() {
     const picker = this.filePicker;
-    const name = picker.choice;
+    const choice = picker.choice;
     picker.choice = undefined;
-    if (name === null) this.notice = "File selection canceled.";
+    if (choice === null) this.notice = "File selection canceled.";
     else if (!await canChooseCopy(picker)) {
       this.notice = this.documentLimit = "The original file chooser is no longer available.";
     } else {
       try {
-        const file = picker.files.get(name);
-        const buffer = await readFile(file.path);
+        const { name, path } = picker.files.get(choice);
+        const buffer = await readFile(path);
         await picker.chooser.setFiles({ name, mimeType: "application/json", buffer });
-        this.notice = "Selected " + name;
+        this.notice = "Selected " + choice;
       } catch {
         this.notice = this.documentLimit = "The selected download could not be supplied to the file chooser.";
         return;
@@ -231,7 +231,7 @@ export class Room {
     }
     if (url.origin + "/" === documents) {
       const name = decodeURIComponent(url.pathname.slice(1));
-      const path = /\.html?$/i.test(name) && this.documents.get(name)?.path;
+      const path = /\.html?$/i.test(name) && this.documents.findLast(file => file.name === name)?.path;
       return path ? route.fulfill({ path, contentType: "text/html; charset=utf-8", headers: {
         "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:",
       } }) : route.fulfill({ status: 404, body: "Download not found" });
@@ -274,7 +274,7 @@ export class Room {
     if (picker && picker.view === this.page) {
       if (op === "choose") {
         if (picker.files.has(value)) picker.choice = value;
-        else this.notice = "Choose a filename shown in Study Downloads.";
+        else this.notice = "Select a file shown in Study Downloads. If the name repeats, tap the copy you want.";
         return;
       }
       if (op === "back" || action === "key Escape") {
@@ -286,8 +286,9 @@ export class Room {
         return;
       }
     }
-    if (op === "open" && this.documents.has(value)) {
-      const { path, sourceOrigin } = this.documents.get(value);
+    const saved = op === "open" && this.documents.findLast(file => file.name === value);
+    if (saved) {
+      const { path, sourceOrigin } = saved;
       if (editableCopy.test(value) && sourceOrigin === siteOrigin) {
         this.documentLimit = this.notice = "Choose " + value + " from the site's file chooser.";
         return;
