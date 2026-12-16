@@ -1,5 +1,23 @@
 # First-visit design experiments
 
+## Austin needs to catch overdue ECO replies
+
+Austin looked for an Excel tracker he could use after checking SAP and flagged mail.
+He already had a shortage workbook. Three fresh persona readers started with the same
+situation and query. Each Bomcad offer was inserted separately at the same spot in a
+replay of selected Google results, including an excerpt of the AI Overview.
+
+| What Austin saw | Where he finished |
+| --- | --- |
+| [Captured search](evidence/eco/captured-search.png) | At search. He adapted the overview’s columns and added a date to chase the reply, distinct from the target implementation date. |
+| [Five follow-up columns in the result](evidence/eco/copy-columns.png) | At search. He took ECO, affected part or BOM, reply owner, status, and next follow-up for his existing workbook. |
+| [An Excel download with a worked example](evidence/eco/workbook-preview.png) | At the preview. Two ECOs on the same pump BOM showed why he needed separate rows with separate owners and dates. He took the layout and planned to filter for overdue replies and replies due today. |
+
+All three planned to use the existing workbook and verify BOM status in SAP. A scripted
+browser check downloaded the workbook and reopened its preview. Separate checks verified
+the saved filter and the date-driven follow-up labels. The study used fictional rows and
+stopped before editing a shortage workbook in Excel or checking a record in SAP.
+
 ## Which export report belongs on Ada’s issue?
 
 When Nia already believed both reports belonged together, she found Linear’s command for
