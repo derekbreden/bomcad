@@ -40,12 +40,6 @@ pub struct ReviseVisits {
     pub sign_off: ActionSignOff,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct SelectedVisit {
-    pub visit_id: String,
-    pub revision: u64,
-}
-
 pub fn revise_visits(ws: &BooksWorkspace, req: ReviseVisits) -> ErpResult<Vec<RouteVisit>> {
     let actor = req
         .sign_off
@@ -62,26 +56,7 @@ pub fn revise_visits(ws: &BooksWorkspace, req: ReviseVisits) -> ErpResult<Vec<Ro
             "Enter a new crew or start time.".into(),
         ));
     }
-    let ids: BTreeSet<_> = req.visits.iter().map(|v| v.visit_id.as_str()).collect();
-    if ids.is_empty() || ids.len() != req.visits.len() || ids.len() > 52 {
-        return Err(ErpError::Validation(
-            "Choose each visit once, from one agreement.".into(),
-        ));
-    }
-    let (visits, versions) = visit_snapshot(ws)?;
-    let (selected, mut others): (Vec<_>, Vec<_>) = visits
-        .into_iter()
-        .partition(|visit| ids.contains(visit.visit_id.as_str()));
-    if selected.len() != ids.len()
-        || req
-            .visits
-            .iter()
-            .any(|v| versions.get(&v.visit_id) != Some(&v.revision))
-    {
-        return Err(ErpError::Validation(
-            "The schedule changed. Refresh and choose the visits again.".into(),
-        ));
-    }
+    let (selected, mut others) = selected_visits(ws, &req.visits)?;
     let now = chrono::Utc::now();
     let mut updates = Vec::new();
     let mut events = Vec::new();
@@ -155,11 +130,6 @@ pub fn revise_visits(ws: &BooksWorkspace, req: ReviseVisits) -> ErpResult<Vec<Ro
         ));
         updates.push(visit);
     }
-    let expected: Vec<_> = req
-        .visits
-        .iter()
-        .map(|v| ("books_route_visit", v.visit_id.as_str(), v.revision))
-        .collect();
-    ws.store().append_expected_all(&expected, &events)?;
+    save_selected_visits(ws, &req.visits, &events)?;
     Ok(updates)
 }

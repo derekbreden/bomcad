@@ -62,3 +62,75 @@ test("dispatch keeps an agreement through a rain day and gives each reader a sep
     await server.stop();
   }
 });
+
+test("a dispatcher can find missing assignments and pick up unfinished work without replacing another crew", async ({ page }, info) => {
+  const server = await startLiveBomcadServer();
+  try {
+    await server.createTenant({ slug:"creek", legal_name:"Creekside Services", business_profile:"local_service" });
+    const today = todayIsoDate();
+    const tuesday = dayAfter(weekOf(today), 8);
+    const post = (action:string, body:unknown) => server.apiFetch<Visit>("/tenants/creek/books/op/books.service.visits." + action, {
+      method:"POST", body,
+    });
+    const book = (customer:string, location:string, day:string, start:string, crew_id?:string) => post("schedule", {
+      source:"job", customer, location, name:"Storefront windows", visit_date:day, start_time:start, price:"85", crew_id,
+    });
+    await book("Hillside Hardware","15 Clark Road",dayAfter(today,-3),"07:30:00","South");
+    await book("Corner Café","12 Orchard Lane",tuesday,"06:30:00","North");
+    const library = await book("Birch Library","304 Woodland Avenue",tuesday,"08:30:00");
+    await book("Stone Street Market","81 Stone Street",dayAfter(tuesday,1),"09:00:00");
+    await server.authenticatePage(page, "#creek/work/jobs?day=" + tuesday);
+    await page.setViewportSize({width:390,height:844});
+    const button = (name:string) => page.getByRole("button",{name,exact:true});
+    const dialog = page.getByRole("dialog");
+    await button("Week list · 3 visits").click();
+    await expect(dialog).toContainText("Stone Street Market");
+    await expect(dialog).toContainText("Unassigned");
+    await page.mouse.move(1,1);
+    await page.screenshot({path:info.outputPath("next-week.png")});
+    await button("Back to calendar").click();
+    await button("2 unassigned").click();
+    await button("Assign crew").first().click();
+    await dialog.getByLabel("Assigned to").fill("East");
+    await post("move",{visits:[{visit_id:library.visit_id,revision:1}],from:tuesday,to:tuesday,
+      assignment:{crew_id:"Our new crew", start_time:"08:30:00"}});
+    await button("Save visit").click();
+    await expect(dialog.getByRole("alert")).toContainText("visit changed");
+    await page.screenshot({path:info.outputPath("stale.png")});
+    await button("Cancel").click();
+    await expect(dialog).not.toContainText("Birch Library");
+    await button("Assign crew").click();
+    await dialog.getByLabel("Assigned to").fill("North");
+    await button("Save visit").click();
+    await expect(dialog).toContainText("Every scheduled visit this week has a crew.");
+    await button("Back to calendar").click();
+    await button("Weekly route").click();
+    await dialog.getByRole("button",{name:/North/}).click();
+    await expect(dialog).toContainText("Stone Street Market");
+    await expect(dialog).not.toContainText("Birch Library");
+    await page.screenshot({path:info.outputPath("assigned.png")});
+    await button("Close").click();
+    await button("1 past due").click();
+    await expect(dialog).toContainText("Hillside Hardware");
+    await button("Move to another day").click();
+    await expect(page.getByLabel("Move to")).toHaveValue(today);
+    await button("Move 1 visit").click();
+    await expect(page.getByLabel("Selected day")).toHaveValue(today);
+    await expect(button("1 past due")).toHaveCount(0);
+    await book("Fresh Market","48 North Lane",dayAfter(tuesday,1),"06:30:00","North");
+    await page.reload();
+    await page.getByLabel("Selected day").fill(tuesday);
+    await page.getByLabel("Filter by crew").selectOption("North");
+    await button("Select scheduled visits").click();
+    await expect(page.getByText("Crew already booked")).toBeVisible();
+    await expect(button("Move 1 visit")).toBeDisabled();
+    await page.locator(".visit-conflict").scrollIntoViewIfNeeded();
+    await page.screenshot({path:info.outputPath("rain.png")});
+    await page.locator(".visit-conflict .btn").first().click();
+    await expect(page.getByLabel("Move to")).toHaveValue(dayAfter(tuesday,2));
+    await button("Move 1 visit").click();
+    await expect(page.getByLabel("Selected day")).toHaveValue(dayAfter(tuesday,2));
+  } finally {
+    await server.stop();
+  }
+});

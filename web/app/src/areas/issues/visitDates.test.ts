@@ -3,7 +3,10 @@ import { todayIsoDate } from "../../lib/format";
 import { agreements, atSite, customerSchedule } from "./agreements";
 import { dayAfter, occurrence, visitDates, visitsThrough } from "./visitDates";
 import { readyToInvoice } from "./work";
+import { moveConflict } from "./visitSlots";
 import { browserWork } from "./sampleWork";
+
+const booked = (visit_id: string) => ({visit_id, revision:1});
 
 it("uses the original day rather than accumulating a February adjustment", () => {
   expect(visitDates("2028-01-31", { cadence: "monthly", count: 3 }))
@@ -21,15 +24,21 @@ it("keeps recurring visits in time order and moves a crew together or leaves its
   const onDay = (day: string) => board.jobs().filter(job => job.visit.visit_date === day).map(job => job.visit.visit_id);
   const ids = [early.visit_id, late.visit_id];
   expect(onDay(input.visit_date)).toEqual(ids);
-  expect(() => board.move(ids, input.visit_date, "2029-03-21")).toThrow(/already has this visit/);
+  expect(() => board.move(ids.map(booked), input.visit_date, "2029-03-21")).toThrow(/already has this visit/);
   const conflict = board.schedule({ ...input, name: "East windows", customer: "Murray", visit_date: "2029-03-17" });
-  expect(() => board.move(ids, input.visit_date, conflict.visit_date))
+  const moving = board.jobs().filter(j => ids.includes(j.visit.visit_id));
+  const alternatives = moveConflict(moving,"2029-03-17",board.jobs());
+  expect(alternatives?.other.customer).toBe("Murray");
+  expect(alternatives?.alternatives).toEqual(["2029-03-18","2029-03-19","2029-03-20"]);
+  expect(moveConflict(moving,"2029-03-21",board.jobs())?.duplicate).toBe(true);
+  expect(moveConflict(moving,"2029-03-15",board.jobs())).toBeUndefined();
+  expect(() => board.move(ids.map(booked), input.visit_date, conflict.visit_date))
     .toThrow(`West is already booked at 9:00 AM on 2029-03-17 for East windows (job ${conflict.visit_id}). Choose another time or crew for Storefront (job ${late.visit_id}).`);
   expect(onDay(input.visit_date)).toEqual(ids);
-  board.move(ids, input.visit_date, "2029-03-15");
+  board.move(ids.map(booked), input.visit_date, "2029-03-15");
   expect(onDay("2029-03-15")).toEqual(ids);
   expect(onDay("2029-04-04")).toHaveLength(1);
-  expect(() => board.move(ids, input.visit_date, "2029-03-16")).toThrow();
+  expect(() => board.move(ids.map(booked), input.visit_date, "2029-03-16")).toThrow();
 });
 
 it("keeps a no-charge walk-through out of the sample invoices", () => {
@@ -84,8 +93,9 @@ it("changes one crew assignment without moving the rest of the booking", () => {
     phone: "402-555-0132", crew_instructions: "Bell tower entrance", notes: "Office copy",
     price: "85", visit_date: day, start_time: "09:00:00", repeat: { cadence: "weekly", count: 3 } });
   const series = () => board.jobs().filter(job => job.visit.route_id === visit.route_id).map(job => job.visit);
-  expect(() => board.move([visit.visit_id], day, "2029-04-09", { crew_id: "East", start_time: "09:00:00" })).toThrow(/already has this visit/);
-  board.move([visit.visit_id], day, day, { crew_id: "East", start_time: "07:45:00", crew_instructions: "Use the loading dock" });
+  expect(() => board.move([booked(visit.visit_id)], day, "2029-04-09", { crew_id: "East", start_time: "09:00:00" })).toThrow(/already has this visit/);
+  board.move([booked(visit.visit_id)], day, day, { crew_id: "East", start_time: "07:45:00", crew_instructions: "Use the loading dock" });
+  expect(() => board.move([booked(visit.visit_id)], day, day, { crew_id: "South" })).toThrow(/visit changed/);
   expect(series().map(v => [v.crew_id, v.appointment?.start_time])).toEqual([
     ["East", "07:45:00"], ["West", "09:00:00"], ["West", "09:00:00"],
   ]);
@@ -117,7 +127,7 @@ it("keeps an early or duplicate booking out of drafts and allows a second stop",
   const visit = board.schedule({ source: "job", customer: "June’s", name: "Exterior", crew_id: "East",
     price: "85", visit_date: dayAfter(today, 7), start_time: "06:30:00" });
   expect(() => board.complete(visit.visit_id)).toThrow(/future/);
-  board.move([visit.visit_id], visit.visit_date, today);
+  board.move([booked(visit.visit_id)], visit.visit_date, today);
   board.complete(visit.visit_id);
   const again = { source: "route", route_id: visit.route_id, visit_date: today, start_time: visit.appointment?.start_time } as const;
   expect(() => board.schedule(again)).toThrow(/already has this visit/);
@@ -144,7 +154,7 @@ it("keeps a moved installation with its sold hours, location and single invoice 
   const visit = board.schedule(input, sale);
   expect(() => board.schedule(input, sale)).toThrow(/booked visit/);
   expect(() => board.invoice(visit.visit_id, day)).toThrow();
-  board.move([visit.visit_id], input.visit_date, day, { crew_id: "West crew", start_time: "09:15:00" });
+  board.move([booked(visit.visit_id)], input.visit_date, day, { crew_id: "West crew", start_time: "09:15:00" });
   board.complete(visit.visit_id);
   const [job] = board.jobs();
   expect(job).toMatchObject({
@@ -167,13 +177,13 @@ it("revises the selected stops atomically and keeps the rest of a season intact"
     .sort((a,b) => a.visit.visit_id.localeCompare(b.visit.visit_id));
   const pick = (stops: ReturnType<typeof season>, ...indexes: number[]) => ({
     agreement_id: first.visit_id, reason: "Customer away", action: "skip" as const,
-    visits: indexes.map(i => ({visit_id: stops[i].visit.visit_id, revision: stops[i].revision!})),
+    visits: indexes.map(i => ({visit_id: stops[i].visit.visit_id, revision: stops[i].revision})),
   });
   const initial = season();
   expect(first.appointment?.agreement).toMatchObject({position: 1, count: 6});
   board.complete(first.visit_id);
   expect(() => board.revise(pick(season(), 0,1))).toThrow(/unworked/);
-  board.move([initial[1].visit.visit_id],"2024-02-29","2024-03-01");
+  board.move([booked(initial[1].visit.visit_id)],"2024-02-29","2024-03-01");
   expect(() => board.revise(pick(initial,1,2))).toThrow(/schedule changed/);
   const moved = season();
   expect(moved[1].visit.appointment?.agreement).toMatchObject({position: 2, original_date: "2024-02-29"});
@@ -210,7 +220,7 @@ it("limits the site history to a property and customer copies to service dates",
     price:"75", visit_date:"2027-05-01", repeat:{cadence:"weekly",count:4} });
   const selected = agreements(board.jobs()).find(s => s.id === original.visit_id)!;
   expect(atSite(original,board.jobs())).toHaveLength(4);
-  board.move([original.visit_id],"2027-05-01","2027-05-02");
+  board.move([booked(original.visit_id)],"2027-05-01","2027-05-02");
   board.revise({ agreement_id:original.visit_id, action:"skip", reason:"Out of town",
     visits:[{visit_id:selected.stops[1].visit.visit_id,revision:1}] });
   const changed = atSite(original,board.jobs());

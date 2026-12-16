@@ -187,7 +187,7 @@ fn only_a_visit_that_has_taken_place_can_reach_friday_billing() {
     bomcad_books::move_visits(
         &ws,
         from_value(json!({
-            "visit_ids":[visit.visit_id], "from":tomorrow, "to":today, "sign_off":owner()
+            "visits":[{"visit_id":visit.visit_id,"revision":1}], "from":tomorrow, "to":today, "sign_off":owner()
         }))
         .unwrap(),
     )
@@ -279,9 +279,10 @@ fn reassigning_one_visit_leaves_the_rest_of_the_series_and_the_agreement_intact(
     schedule_visit(&ws, from_value(plan).unwrap()).unwrap();
     let before = list_jobs(&ws).unwrap();
     let reschedule = |ids: Vec<&str>, day: &str, time: &str, crew: &str| {
+        let visits = ids.iter().map(|id| json!({"visit_id":id,"revision":1})).collect::<Vec<_>>();
         bomcad_books::move_visits(
             &ws,
-            from_value(json!({"visit_ids":ids,"from":"2026-12-23","to": day,
+            from_value(json!({"visits":visits,"from":"2026-12-23","to": day,
             "assignment":{"start_time":time,"crew_id":crew},"sign_off":owner()}))
             .unwrap(),
         )
@@ -289,6 +290,8 @@ fn reassigning_one_visit_leaves_the_rest_of_the_series_and_the_agreement_intact(
     assert!(reschedule(vec!["102", "103"], "2026-12-23", "11:30:00", "East").is_err());
     assert!(reschedule(vec!["102"], "2026-12-16", "09:00:00", "West").is_err());
     reschedule(vec!["102"], "2026-12-23", "11:30:00", "East").unwrap();
+    assert!(reschedule(vec!["102"], "2026-12-23", "13:30:00", "North")
+        .unwrap_err().to_string().contains("visit changed"));
     let after = list_jobs(&ws).unwrap();
     assert_eq!(after.len(), 3);
     for i in [0, 2] {
@@ -340,7 +343,7 @@ fn booking_instructions_stay_separate_from_field_logs_and_follow_only_the_change
     let change =
         |instructions: &str| {
             bomcad_books::move_visits(&ws, from_value(json!({
-            "visit_ids":[first.visit_id], "from": first.visit_date, "to": first.visit_date,
+            "visits":[{"visit_id":first.visit_id,"revision":list_jobs(&ws).unwrap()[0].revision}], "from": first.visit_date, "to": first.visit_date,
             "assignment":{"crew_id":"East","crew_instructions":instructions}, "sign_off":owner()
         })).unwrap()).unwrap();
             list_jobs(&ws).unwrap()

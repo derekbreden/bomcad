@@ -592,9 +592,50 @@ pub struct VisitAssignment {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct SelectedVisit {
+    pub visit_id: String,
+    pub revision: u64,
+}
+
+fn selected_visits(
+    ws: &BooksWorkspace,
+    selection: &[SelectedVisit],
+) -> ErpResult<(Vec<RouteVisit>, Vec<RouteVisit>)> {
+    let ids: BTreeSet<_> = selection.iter().map(|v| v.visit_id.as_str()).collect();
+    if ids.is_empty() || ids.len() != selection.len() {
+        return Err(ErpError::Validation("Select each visit once.".into()));
+    }
+    let (visits, versions) = visit_snapshot(ws)?;
+    let (picked, remaining): (Vec<_>, Vec<_>) = visits
+        .into_iter()
+        .partition(|visit| ids.contains(visit.visit_id.as_str()));
+    if picked.len() != ids.len()
+        || selection.iter().any(|v| versions.get(&v.visit_id) != Some(&v.revision))
+    {
+        return Err(ErpError::Validation(
+            "A visit changed. Review the current date, time and crew before trying again.".into(),
+        ));
+    }
+    Ok((picked, remaining))
+}
+
+fn save_selected_visits(
+    ws: &BooksWorkspace,
+    selection: &[SelectedVisit],
+    events: &[EventEnvelope],
+) -> ErpResult<()> {
+    let expected: Vec<_> = selection
+        .iter()
+        .map(|v| ("books_route_visit", v.visit_id.as_str(), v.revision))
+        .collect();
+    ws.store().append_expected_all(&expected, events)?;
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
 pub struct MoveVisits {
     pub assignment: Option<VisitAssignment>,
-    pub visit_ids: Vec<String>,
+    pub visits: Vec<SelectedVisit>,
     pub from: NaiveDate,
     pub to: NaiveDate,
     #[serde(default)]
@@ -605,32 +646,26 @@ pub fn move_visits(ws: &BooksWorkspace, req: MoveVisits) -> ErpResult<Vec<RouteV
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "move visits")?;
-    let (mut visits, versions) = visit_snapshot(ws)?;
-    let ids = req.visit_ids.into_iter().collect::<BTreeSet<_>>();
-    if req.assignment.is_some() && ids.len() != 1 {
+    let (selected, visits) = selected_visits(ws, &req.visits)?;
+    if req.assignment.is_some() && selected.len() != 1 {
         return Err(ErpError::Validation(
             "Choose one visit to change the time or crew.".into(),
         ));
     }
-    if ids.is_empty() || (req.from == req.to && req.assignment.is_none()) {
+    if req.from == req.to && req.assignment.is_none() {
         return Err(ErpError::Validation(
             "Select visits and a different date.".into(),
         ));
     }
     let mut moved = Vec::new();
     let mut events = Vec::new();
-    for id in &ids {
-        let pos = visits
-            .iter()
-            .position(|v| {
-                &v.visit_id == id && v.visit_date == req.from && v.status == VisitStatus::Scheduled
-            })
-            .ok_or_else(|| {
-                ErpError::Validation(format!(
-                    "Job {id} is no longer on that day's schedule. Refresh the calendar."
-                ))
-            })?;
-        let mut visit = visits.swap_remove(pos);
+    for mut visit in selected {
+        if visit.visit_date != req.from || visit.status != VisitStatus::Scheduled {
+            return Err(ErpError::Validation(format!(
+                "Job {} is no longer on that day's schedule. Refresh the calendar.",
+                visit.visit_id
+            )));
+        }
         visit.visit_date = req.to;
         if let Some(assignment) = &req.assignment {
             let appointment = visit.appointment.as_mut().ok_or_else(|| {
@@ -657,17 +692,13 @@ pub fn move_visits(ws: &BooksWorkspace, req: MoveVisits) -> ErpResult<Vec<RouteV
             &actor.id,
             BOOKS_WRITER_ID,
             "books_route_visit",
-            id,
+            &visit.visit_id,
             event,
             payload,
         ));
         moved.push(visit);
     }
-    let expected: Vec<_> = ids
-        .iter()
-        .map(|id| ("books_route_visit", id.as_str(), versions[id]))
-        .collect();
-    ws.store().append_expected_all(&expected, &events)?;
+    save_selected_visits(ws, &req.visits, &events)?;
     Ok(moved)
 }
 

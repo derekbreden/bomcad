@@ -3,7 +3,7 @@ import { ArrowLeft, ChevronRight, Search } from "lucide-react";
 import { DrawerModal } from "../../components/DrawerModal";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { countOf, formatMoney, formatShortDate, todayIsoDate } from "../../lib/format";
-import { agreementLabel, agreements, atSite, cadenceName, selectable, weekOf, type Revision } from "./agreements";
+import { agreementLabel, agreements, atSite, cadenceName, selectable, selectedVisit, weekOf, type Revision } from "./agreements";
 import { dayAfter, occurrence, visitTime } from "./visitDates";
 import { jobStatus, sampleWork, trialWork, visitWhen, type Job, type useWork } from "./work";
 import { CustomerSchedule } from "./CustomerSchedule";
@@ -141,7 +141,6 @@ function ChangeVisits({ season, work, close }: { season: Season; work: Work; clo
       setBusy(false);
     }
   };
-  const ref = (j: Job) => ({visit_id: j.visit.visit_id, revision: j.revision!});
   return <DrawerModal open title="Change recurring visits" subtitle={season.stops[0].customer} onClose={() => !busy && close("")}
     footer={<>
       <button className="btn btn-ghost" disabled={busy} onClick={() => close("")}>Cancel</button>
@@ -167,13 +166,13 @@ function ChangeVisits({ season, work, close }: { season: Season; work: Work; clo
         <div className="work-row"><strong>{countOf(choices.length,"visit")}</strong>
           {visits.length ? <button className="btn-link" disabled={busy} onClick={() => setVisits([])}>Clear selection</button>
             : action === "assign" && regular.length > 1 &&
-              <button className="btn-link" disabled={busy} onClick={() => setVisits(regular.map(ref))}>Select unchanged future visits ({regular.length})</button>}
+              <button className="btn-link" disabled={busy} onClick={() => setVisits(regular.map(selectedVisit))}>Select unchanged future visits ({regular.length})</button>}
         </div>
         {choices.map(j => {
           const v = j.visit;
           return <label className="season-pick" key={v.visit_id}>
             <input type="checkbox" disabled={busy} checked={selected(j)} aria-label={when(v.visit_date) + " · Job " + v.visit_id}
-              onChange={e => setVisits(e.target.checked ? [...visits,ref(j)] : visits.filter(i => i.visit_id !== v.visit_id))} />
+              onChange={e => setVisits(e.target.checked ? [...visits,selectedVisit(j)] : visits.filter(i => i.visit_id !== v.visit_id))} />
             <span><strong>{when(v.visit_date)} · {visitTime(v) || "Time open"}</strong>
               <small>{v.crew_id ?? "Unassigned"} · {agreementLabel(v)}</small>
               {v.appointment?.agreement?.changes.at(-1) && <small>{v.appointment.agreement.changes.at(-1)?.reason}</small>}</span>

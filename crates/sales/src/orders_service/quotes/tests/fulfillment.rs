@@ -131,7 +131,7 @@ fn installation(cancel: bool) {
     bomcad_books::move_visits(
         &ws,
         serde_json::from_value(json!({
-            "visit_ids":[visit.visit_id], "from":"2026-06-02", "to":"2026-06-03",
+            "visits":[{"visit_id":visit.visit_id,"revision":1}], "from":"2026-06-02", "to":"2026-06-03",
             "assignment":{"start_time":"09:00:00", "crew_id":"East"}, "sign_off":signed
         }))
         .unwrap(),

@@ -147,7 +147,7 @@ test.describe("Greenline Turf & Seasonal Care", () => {
           post("service.visits.move"), main.getByRole("button", { name: "Move 1 visit" }).click(),
         ]);
         expect(moved.status()).toBe(200);
-        expect(moved.request().postDataJSON().visit_ids).not.toContain(visit.visit_id);
+        expect(moved.request().postDataJSON().visits).not.toContainEqual(expect.objectContaining({visit_id:visit.visit_id}));
         await expect(firstDay).toHaveValue(target);
         await expect(stop).toContainText(property.customer);
         await captureVisualProof(page, "04-greenline-lawn", "rain-date");

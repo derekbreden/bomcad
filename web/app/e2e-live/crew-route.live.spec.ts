@@ -92,7 +92,7 @@ test("dispatch sends only the chosen crew’s remaining visits after a rain move
     await button("Close").click();
     await expect(paper).not.toContainText(sensitive);
 
-    await post(service + "visits.move", { visit_ids: [early.visit_id], from: day, to: day,
+    await post(service + "visits.move", { visits: [{visit_id:early.visit_id,revision:2}], from: day, to: day,
       assignment: { crew_id: "South", start_time: "06:30:00" } });
     await button("Crew route").click();
     await expect(preview).toContainText("1 stop · 1 on hold");

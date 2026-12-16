@@ -16,9 +16,14 @@ export interface Agreement extends VisitSeries {
   }[];
 }
 
+export type SelectedVisit = { visit_id: string; revision: number };
+export function selectedVisit(job:Job): SelectedVisit {
+  return { visit_id:job.visit.visit_id, revision:job.revision };
+}
+
 export interface Revision {
   agreement_id: string;
-  visits: {visit_id: string; revision: number}[];
+  visits: SelectedVisit[];
   action: Agreement["changes"][number]["action"];
   reason: string;
   crew_id?: string;

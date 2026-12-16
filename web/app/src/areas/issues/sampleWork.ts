@@ -1,5 +1,6 @@
-import { dayAfter, visitDates, visitTime } from "./visitDates";
-import { selectable, type Revision } from "./agreements";
+import { occupiedSlot, serviceKey as key } from "./visitSlots";
+import { dayAfter, visitDates } from "./visitDates";
+import { selectable, type Revision, type SelectedVisit } from "./agreements";
 import { sampleIssues } from "./sampleIssues";
 import { todayIsoDate } from "../../lib/format";
 import type { LiveServiceCustomer } from "../books/components/ServiceCrmPanel";
@@ -17,25 +18,16 @@ export function browserWork(profile: Parameters<typeof sampleIssues>[1] = "local
   const today = todayIsoDate();
   const { issues, members, details, addProject, addIssue, addComment } = sampleIssues(today, profile);
   const customers = new Map<string, LiveServiceCustomer>();
-  const key = (text: string) => text.trim().replace(/\s+/g, " ").toLowerCase();
   const checkSlot = (job: Job, date: string, existing = jobs) => {
-    const { crew_id, appointment, route_id } = job.visit;
-    for (const { visit, name } of existing) {
-      if (visit.visit_id === job.visit.visit_id || visit.visit_date !== date ||
-          (visit.status !== "scheduled" && visit.status !== "completed")) continue;
-      const sameJob = visit.route_id === route_id || (visit.customer_id === job.visit.customer_id &&
-        visit.property_id === job.visit.property_id && key(name) === key(job.name));
-      const sameTime = visit.appointment?.start_time === appointment?.start_time;
-      if (sameJob && (!appointment?.start_time || sameTime)) {
-        throw new Error(`Job ${visit.visit_id} already has this visit on ${date}. Choose a different date or start time.`);
-      }
-      if (sameTime && appointment?.start_time && crew_id && crew_id.toLowerCase() === visit.crew_id?.toLowerCase()) {
-        throw new Error(`${crew_id} is already booked at ${visitTime(visit)} on ${date} for ${name} (job ${visit.visit_id}). Choose another time or crew for ${job.name} (job ${job.visit.visit_id}).`);
-      }
-    }
+    const conflict = occupiedSlot(job, date, existing);
+    if (conflict) throw new Error(conflict.message);
   };
-  const move = (ids: string[], from: string, to: string, assignment?: VisitAssignment) => {
+  const move = (visits: SelectedVisit[], from: string, to: string, assignment?: VisitAssignment) => {
+    const ids = visits.map(v => v.visit_id);
     const selected = jobs.filter(job => ids.includes(job.visit.visit_id));
+    if (visits.some(v => selected.find(j => j.visit.visit_id === v.visit_id)?.revision !== v.revision)) {
+      throw new Error("A visit changed. Review the current date, time and crew before trying again.");
+    }
     if ((!assignment && from === to) || !ids.length || selected.length !== ids.length ||
         selected.some(({ visit }) => visit.status !== "scheduled" || visit.visit_date !== from)) {
       throw new Error("Choose scheduled visits and a different date.");
@@ -49,11 +41,11 @@ export function browserWork(profile: Parameters<typeof sampleIssues>[1] = "local
       job.visit.visit_date = to;
       checkSlot(job, to);
       selected[0].visit = job.visit;
-      selected[0].revision = job.revision! + 1;
+      selected[0].revision = job.revision + 1;
       return;
     }
     selected.forEach(job => checkSlot(job, to));
-    selected.forEach(job => { job.visit.visit_date = to; job.revision = job.revision! + 1; });
+    selected.forEach(job => { job.visit.visit_date = to; job.revision = job.revision + 1; });
   };
   const revise = (input: Revision) => {
     const { action, visits, agreement_id } = input;
@@ -152,7 +144,7 @@ export function browserWork(profile: Parameters<typeof sampleIssues>[1] = "local
     if (visit.visit_date > todayIsoDate()) throw new Error("This visit is in the future. If the crew went early, change the visit date first.");
     if (linked(id).some(({ issue }) => issue.status_category !== "done")) throw new Error("Resolve the open tickets before completing this visit.");
     visit.status = "completed";
-    job.revision = job.revision! + 1;
+    job.revision = job.revision + 1;
   };
   if (profile === "local_service") {
     const project = addProject(seed.project);
@@ -199,7 +191,7 @@ export function browserWork(profile: Parameters<typeof sampleIssues>[1] = "local
         due_date: dayAfter(date, job.terms_days), total: job.total, open_amount: job.total, status: "open", payments: [],
       });
       job.visit.billed_invoice_id = invoice_id;
-      job.revision = job.revision! + 1;
+      job.revision = job.revision + 1;
       job.visit.billed_invoice_date = date;
       return { invoices: [{ invoice_id }] };
     },

@@ -50,3 +50,14 @@
   .season-paper .season-copy small { color: #466174; font-size: 10pt; }
   .season-paper .season-copy th { width: 100%; }
 }
+.week-queue-links, .week-queue-actions { display: flex; align-items: center; gap: 6px 18px; flex-wrap: wrap; }
+.week-queue-links:empty, .week-queue-actions:empty { display: none; }
+.week-queue-links .btn-link:not(:first-child) { color: var(--warn-ink); }
+.week-queue section { padding-bottom: 14px; border-bottom: 1px solid var(--line-default); }
+.week-queue h3 { font-size: 15px; margin: 16px 0 0; }
+.week-queue section:first-child h3 { margin-top: 0; }
+.week-queue .work-entry { padding-inline: 0; }
+.week-queue .work-entry small { color: var(--ink-secondary); font-size: var(--fs-sm); }
+.work-row > .visit-conflict { flex-basis: 100%; gap: 8px; justify-items: start; }
+.visit-conflict .visit-controls { flex-wrap: wrap; }
+.visit-conflict .btn-link { white-space: normal; text-align: left; }

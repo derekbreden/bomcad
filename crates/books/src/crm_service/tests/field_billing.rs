@@ -232,7 +232,7 @@ fn seasonal_changes_protect_worked_visits_and_weather_exceptions() {
     assert!(request(&series(), "skip", &[1, 1]).is_err());
     let second = &opening[1].visit;
     move_visits(&ws, from_value(json!({
-        "from":second.visit_date, "to":"2024-03-01", "visit_ids":[second.visit_id],"sign_off":owner()
+        "from":second.visit_date, "to":"2024-03-01", "visits":[{"visit_id":second.visit_id,"revision":opening[1].revision}],"sign_off":owner()
     })).unwrap()).unwrap();
     assert!(request(&opening, "skip", &[1, 2]).is_err());
     let moved = series();

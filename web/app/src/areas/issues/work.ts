@@ -93,7 +93,7 @@ export interface Visit {
 }
 
 export interface Job {
-  revision?: number;
+  revision: number;
   visit: Visit;
   name: string;
   customer: string;
