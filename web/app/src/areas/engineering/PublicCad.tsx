@@ -3,16 +3,21 @@ import { FolderOpen } from "lucide-react";
 import { workbenchAsset } from "../../lib/workbenchAsset";
 import { LocalModel } from "./ModelPreview";
 import { PlateStudio } from "./plate/PlateStudio";
+import motorBracketCover from "./motor-bracket-cover.png";
 import "./publicCad.css";
 
 function StepViewer() {
   const picker = useRef<HTMLInputElement>(null);
+  const modelName = useRef<HTMLHeadingElement>(null);
   const sampleRequest = useRef<AbortController>(null);
   const [file, setFile] = useState<File>();
   const [error, setError] = useState("");
   const [dragging, setDragging] = useState(false);
   const [loading, setLoading] = useState(false);
   useEffect(() => () => sampleRequest.current?.abort(), []);
+  useEffect(() => {
+    modelName.current?.focus({ preventScroll: true });
+  }, [file]);
 
   function selectFile(files: FileList) {
     sampleRequest.current?.abort();
@@ -60,16 +65,21 @@ function StepViewer() {
       setDragging(false);
       if (event.dataTransfer.files.length) selectFile(event.dataTransfer.files);
     }}>
-    <div className="public-step-opening">
-      {file ? <h2>{file.name}</h2> : <p>Drop a STEP file here. Your file stays on this device.</p>}
-      <div className="public-step-actions">
-        <button className={file ? "btn" : "btn btn-primary"} type="button" onClick={() => picker.current?.click()}>
-          <FolderOpen size={16} /> {file ? "Open another STEP file" : "Open STEP file"}
+    {!file && <section className="public-step-practice" aria-labelledby="step-practice-heading">
+      <img src={motorBracketCover} width={343} height={445} alt="Motor bracket with its cover highlighted in orange" />
+      <div>
+        <h2 id="step-practice-heading">Practice model</h2>
+        <p>Motor bracket with a cover.</p>
+        <button className="btn btn-primary" type="button" disabled={loading} onClick={() => void openSample()}>
+          {loading ? "Opening practice model…" : "Open practice model"}
         </button>
-        {!file && <button className="btn btn-ghost" type="button" disabled={loading} onClick={() => void openSample()}>
-          {loading ? "Opening bracket…" : "Try a motor bracket"}
-        </button>}
       </div>
+    </section>}
+    <div className="public-step-opening">
+      {file ? <h2 ref={modelName} tabIndex={-1}>{file.name}</h2> : <p>Drop a STEP file here. Your file stays on this device.</p>}
+      <button className="btn" type="button" onClick={() => picker.current?.click()}>
+        <FolderOpen size={16} /> {file ? "Open another STEP file" : "Open STEP file"}
+      </button>
     </div>
     <input ref={picker} type="file" hidden aria-label="STEP file" accept=".step,.stp" onChange={event => {
       const files = event.currentTarget.files;
