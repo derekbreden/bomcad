@@ -17,3 +17,4 @@ serde_json.workspace = true
 bomcad-io = { path = "../io", default-features = false }
 bomcad-scene.workspace = true
 bomcad-query.workspace = true
+bomcad-compare.workspace = true

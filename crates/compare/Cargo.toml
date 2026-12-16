@@ -15,5 +15,10 @@ serde_json.workspace = true
 sha2.workspace = true
 parry3d-f64.workspace = true
 bomcad-scene.workspace = true
-bomcad-io.workspace = true
 bomcad-manifold.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+bomcad-io.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+bomcad-io = { path = "../io", default-features = false }
