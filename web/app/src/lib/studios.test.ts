@@ -104,6 +104,8 @@ describe("Studio navigation", () => {
       const sample = initialSample(new URLSearchParams(window.location.search));
       expect(sample.slug).toBe(sampleAt("work.jobs").slug);
       expect(sample.slug).not.toBe(sampleAt("books.banking").slug);
+      expect(sampleStart("books.money-in")?.id).toBe("billing");
+      expect(sampleStart("books.money-in", "#books/money-in?tab=invoices&new=estimate")?.id).toBe("estimate-billing");
     } finally {
       window.history.replaceState(null, "", before);
     }

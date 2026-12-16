@@ -406,7 +406,10 @@ export function resolveRouteTarget(
   }
   if (sales === "books.money-in" && tab && ["visits", "customers", "invoices", "farm", "batch", "crm"].includes(tab)) {
     return { destination: "books.money-in", area: "books", tenant, rawPath: cleaned,
-      navHints: { "bomcad.books.moneyInTab": tab } };
+      navHints: {
+        "bomcad.books.moneyInTab": tab,
+        ...(tab === "invoices" && queryParams.get("new") === "estimate" && { "bomcad.books.newEstimate": "1" }),
+      } };
   }
   if (sales === "books.money-out" && tab && ["bills", "checks", "vendors", "landed", "1099"].includes(tab)) {
     return { destination: "books.money-out", area: "books", tenant, rawPath: cleaned,

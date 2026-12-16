@@ -65,8 +65,26 @@ ended at the click. A disposable desktop check mapped two Sales quote lines to c
 items and carried them through an order and delivery to the invoice. The customer,
 descriptions, quantities and rates carried over. The tax amount had to be entered at
 billing. In a matched search, a reader saw an ad describing that path and chose Invoice
-Simple again after reading about the additional steps. A Books estimate can carry its
-estimated tax to the invoice directly, and its new-estimate form takes one scope line.
+Simple again after reading about the additional steps.
+Invoice Simple's [web help](https://help.invoicesimple.com/en/articles/6160289-how-do-i-convert-an-estimate-into-an-invoice)
+offers Make an Invoice on a saved estimate. The replays ended at the search choice.
+
+A matched reader chose the offer to enter the price once and reuse it at billing. The
+unpaid-balances guide sent him to the site’s workflow search for an electrical example.
+He downloaded from that guide and chose Track an estimate. He recovered his $770 Sales
+quote after relaunching and kept his pad for billing when the next screen asked about the
+catalog and shipping. A separate disposable check saved a two-line estimate in Books,
+reopened it after restarting, and converted it to a $665.20 invoice with the same
+customer, labor, materials and $32.70 tax. Another check completed that route with a
+customer entered by name on the estimate.
+
+With the same offer and results, a staged guide showed the same garage prices on an
+estimate and invoice. The reader chose Estimate and bill a job at first open and
+landed in New estimate after naming his shop. He saved and reopened a three-line $830
+estimate and saw Convert → Invoice ready for later. He chose to wait until the job was
+done. The prefilled $500 and the missing total before save were his doubts in the form.
+A reader starting by name came to bill two finished jobs. He chose InvoiceOffline from
+a different search that did not call for an estimate.
 
 ## Ruth needs to distinguish two checks for the same amount
 

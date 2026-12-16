@@ -358,6 +358,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
   const includePosting = (date: string) => setAsOf(current => current < date ? date : current);
   const showPosting = (date: string, id: string) => { includePosting(date); setPostedInvoiceId(id); };
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [createEstimateOpen, setCreateEstimateOpen] = useState(false);
 
   useNavHintListener(() => {
     const search = consumeNavHint(`bomcad.books.receipts.${activeTenant}`);
@@ -369,6 +370,9 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
     const requested = consumeNavHint("bomcad.books.moneyInTab");
     const tab = moneyInTabs.find((t) => t === requested);
     if (tab) setSubtab(tab);
+    if (consumeNavHint("bomcad.books.newEstimate") === "1" && !inBrowserSample && canWriteEstimates) {
+      setCreateEstimateOpen(true);
+    }
     const field = consumeNavHint("bomcad.books.fieldVisitId");
     if (field && moneyInTabs.includes("visits")) { setFieldVisitId(field); setSubtab("visits"); }
     const visit = consumeNavHint("bomcad.books.focusVisitId");
@@ -385,7 +389,6 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
   // Transactional drawers
   const [createInvoiceOpen, setCreateInvoiceOpen] = useState(false);
   const [invoicePrefill, setInvoicePrefill] = useState<InvoicePrefillFromEstimate | null>(null);
-  const [createEstimateOpen, setCreateEstimateOpen] = useState(false);
   const [depositDrawerOpen, setDepositDrawerOpen] = useState(false);
   const [creditDrawerOpen, setCreditDrawerOpen] = useState(false);
   const [paymentInvoice, setPaymentInvoice] = useState<InvoiceModalInvoiceSummary | null>(null);

@@ -84,6 +84,16 @@ describe("page addresses", () => {
     });
   });
 
+  it("requests a new Books estimate only for its explicit invoice-tab route", () => {
+    expect(resolveRouteTarget("books/money-in?tab=invoices&new=estimate")).toMatchObject({
+      destination: "books.money-in",
+      navHints: { "bomcad.books.moneyInTab": "invoices", "bomcad.books.newEstimate": "1" },
+    });
+    expect(resolveRouteTarget("books/money-in?tab=invoices").navHints).toEqual({
+      "bomcad.books.moneyInTab": "invoices",
+    });
+  });
+
   it("opens a revision comparison without a file or vault identifier in the address", () => {
     expect(resolveRouteTarget("#engineering/parts?tab=plate")).toMatchObject({
       destination: "eng.parts", navHints: { "bomcad.parts.plate": "1" },

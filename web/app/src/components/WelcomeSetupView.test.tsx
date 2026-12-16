@@ -50,6 +50,8 @@ function renderWelcome(mode: "auth" | "onboarding", firstPerson = false) {
 }
 
 afterEach(() => {
+  sessionStorage.removeItem("bomcad.books.moneyInTab");
+  sessionStorage.removeItem("bomcad.books.newEstimate");
   vi.restoreAllMocks();
 });
 
@@ -154,6 +156,28 @@ describe("first run", () => {
       legal_name: "Fernridge Electric",
       business_profile: "local_service",
     });
+  });
+
+  it.each([
+    { action: "Estimate and bill a job", start: "estimate-billing", profile: "local_service", newEstimate: "1" },
+    { action: "Open invoices", start: "billing", profile: "smb_general", newEstimate: null },
+  ])("uses the Books start chosen with $action", async ({ action, start, profile, newEstimate }) => {
+    window.history.replaceState({}, "", "/");
+    const requests: CapturedRequest[] = [];
+    serve({ auth_mode: "local_single_owner" }, requests);
+    renderWelcome("onboarding");
+    fireEvent.click(screen.getByRole("button", { name: action }));
+    expect(screen.getByLabelText("Open in")).toHaveValue(start);
+    expect(screen.getByLabelText("Business type")).toHaveValue(profile);
+    fireEvent.change(screen.getByLabelText("Company name"), { target: { value: "Fernridge Electric" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create company" }));
+    await waitFor(() => expect(window.location.hash).toBe("#books/money-in"));
+    expect(requests.find(r => r.path === "/api/tenants" && r.method === "POST")?.body).toMatchObject({
+      legal_name: "Fernridge Electric",
+      business_profile: profile,
+    });
+    expect(sessionStorage.getItem("bomcad.books.moneyInTab")).toBe("invoices");
+    expect(sessionStorage.getItem("bomcad.books.newEstimate")).toBe(newEstimate);
   });
 
   it("opens the checkbook directly from the sample tasks", async () => {
