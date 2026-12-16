@@ -1,6 +1,6 @@
 import { occupiedSlot, serviceKey as key } from "./visitSlots";
 import { dayAfter, visitDates } from "./visitDates";
-import { selectable, type Revision, type SelectedVisit } from "./agreements";
+import { selectable, unworked, type Revision, type SelectedVisit } from "./agreements";
 import { sampleIssues } from "./sampleIssues";
 import { todayIsoDate } from "../../lib/format";
 import type { LiveServiceCustomer } from "../books/components/ServiceCrmPanel";
@@ -16,9 +16,19 @@ export function browserWork(profile: Parameters<typeof sampleIssues>[1] = "local
     payments: { date: string; amount: string }[];
   }>();
   const today = todayIsoDate();
-  const { issues, members, details, addProject, addIssue, addComment } = sampleIssues(today, profile);
+  const { issues, members, details, addProject, addIssue, addComment, recordReturn } = sampleIssues(today, profile);
   const customers = new Map<string, LiveServiceCustomer>();
   const checkSlot = (job: Job, date: string, existing = jobs) => {
+    const ref = job.visit.appointment?.return_visit;
+    if (ref) {
+      const prior = existing.find(j => j.visit.visit_id === ref.original)?.visit;
+      const earlier = prior?.appointment?.start_time;
+      const current = job.visit.appointment?.start_time;
+      if (!prior || prior.status !== "completed" || date < prior.visit_date ||
+          date === prior.visit_date && current && earlier && current <= earlier) {
+        throw new Error("Schedule the return after the original visit.");
+      }
+    }
     const conflict = occupiedSlot(job, date, existing);
     if (conflict) throw new Error(conflict.message);
   };
@@ -77,8 +87,14 @@ export function browserWork(profile: Parameters<typeof sampleIssues>[1] = "local
     changes.forEach(({ current, updated }) => Object.assign(current, updated));
   };
   const schedule = (input: ScheduleInput, sale?: VisitOrder) => {
-    const previous = jobs.find((job) => job.visit.route_id === input.route_id);
-    if (previous?.visit.appointment?.sales_line || input.sales_line && (
+    const returning = input.source === "return_visit";
+    const previous = jobs.find(({visit:v}) => returning ? v.visit_id === input.original : v.route_id === input.route_id);
+    if (returning && (previous?.visit.status !== "completed" || previous.visit.appointment?.return_visit ||
+        input.repeat || input.project_key || input.sales_line || !input.ticket_key || !input.ticket_version)) {
+      throw new Error("Choose the original completed job and its support ticket.");
+    }
+    const callback = returning ? {original:input.original!, ticket_key:input.ticket_key!} : undefined;
+    if (!returning && previous?.visit.appointment?.sales_line || input.sales_line && (
         !sale || input.repeat || jobs.some(({visit}) => {
           const booked = visit.appointment?.sales_line;
           return booked?.order_id === input.sales_line?.order_id && booked?.line_no === input.sales_line?.line_no;
@@ -101,16 +117,16 @@ export function browserWork(profile: Parameters<typeof sampleIssues>[1] = "local
     }
     const propertyId = saved?.property_id ?? "SITE-" + id;
     if (!saved) customer.properties.push({ property_id: propertyId, label });
-    const name = previous?.name ?? input.name!;
-    const price = previous?.subtotal ?? Number(input.price).toFixed(2);
+    const name = returning ? "Return visit · " + previous!.name : previous?.name ?? input.name!;
+    const price = returning ? "0.00" : previous?.subtotal ?? Number(input.price).toFixed(2);
     if (!name || !customer.name || (!previous && !input.price?.trim()) || !Number.isFinite(Number(price)) || Number(price) < 0) throw new Error("Enter the job, customer and agreed price.");
-    const location = saved?.label ?? label;
+    const location = returning ? previous!.location : saved?.label ?? label;
     const job: Job = {
       revision: 1,
       visit: {
-        visit_id: id, route_id: input.route_id ?? "JOB-" + id, customer_id: customerId, property_id: propertyId,
+        visit_id: id, route_id: returning ? previous!.visit.route_id : input.route_id ?? "JOB-" + id, customer_id: customerId, property_id: propertyId,
         visit_date: input.visit_date, status: "scheduled", notes: input.notes, crew_id: input.crew_id, duration_minutes: 0,
-        appointment: { sales_line: input.sales_line, project_key: input.project_key, start_time: input.start_time, crew_instructions: input.crew_instructions },
+        appointment: { return_visit:callback, sales_line: input.sales_line, project_key: input.project_key, start_time: input.start_time, crew_instructions: input.crew_instructions },
       },
       name, customer: customer.name, location: location === customer.name ? "" : location,
       currency: sale?.currency ?? "USD", terms_days: customer.payment_terms_days ?? 15,
@@ -119,6 +135,7 @@ export function browserWork(profile: Parameters<typeof sampleIssues>[1] = "local
     };
     const dates = visitDates(input.visit_date, input.repeat);
     dates.forEach(date => checkSlot(job, date));
+    if (callback) recordReturn(callback.ticket_key,callback.original,id,{status:"scheduled",version:input.ticket_version!});
     customers.set(customerId, customer);
     const booked = dates.map((visit_date, index) => {
       const item = structuredClone(job);
@@ -143,8 +160,20 @@ export function browserWork(profile: Parameters<typeof sampleIssues>[1] = "local
     if (visit.status !== "scheduled") throw new Error("Only scheduled visits can be completed.");
     if (visit.visit_date > todayIsoDate()) throw new Error("This visit is in the future. If the crew went early, change the visit date first.");
     if (linked(id).some(({ issue }) => issue.status_category !== "done")) throw new Error("Resolve the open tickets before completing this visit.");
+    const callback = visit.appointment?.return_visit;
+    if (callback) recordReturn(callback.ticket_key,callback.original,id,{status:"completed"});
     visit.status = "completed";
     job.revision = job.revision + 1;
+  };
+  const cancelReturn = (selection: SelectedVisit, reason: string) => {
+    const job = jobs.find(j => j.visit.visit_id === selection.visit_id);
+    const callback = job?.visit.appointment?.return_visit;
+    if (!job || selection.revision !== job.revision || job.visit.status !== "scheduled" || !callback || !unworked(job.visit)) {
+      throw new Error("Choose a scheduled return before the crew starts work.");
+    }
+    recordReturn(callback.ticket_key, callback.original, selection.visit_id, {status:"cancelled",reason});
+    job.visit.status = "cancelled";
+    job.revision++;
   };
   if (profile === "local_service") {
     const project = addProject(seed.project);
@@ -177,7 +206,7 @@ export function browserWork(profile: Parameters<typeof sampleIssues>[1] = "local
   }
 
   return {
-    issues, members, schedule, move, complete, revise,
+    issues, members, schedule, move, complete, revise, cancelReturn,
     invoices: () => structuredClone([...bills.values()].reverse()),
     invoice(id: string, date: string) {
       const job = jobs.find(({ visit }) => visit.visit_id === id);

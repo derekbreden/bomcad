@@ -21,19 +21,22 @@ const options = {
 };
 type Includes = Partial<Record<keyof typeof options, boolean>>;
 
-function routeStop(job: Job, customer?: LiveServiceCustomer) {
+export function routeStop(job: Job, customer?: LiveServiceCustomer) {
   const { visit } = job;
   const site = customer?.properties.find(p => p.property_id === visit.property_id);
-  const held = jobStatus(job) === "On hold";
+  const current = site && serviceLocation(site, job.customer);
+  const returning = !!visit.appointment?.return_visit;
+  const changed = returning && !!customer && (!site || current !== job.location);
+  const held = jobStatus(job) === "On hold" || changed;
   return {
     day: dateLabel.format(new Date(visit.visit_date + "T00:00:00Z")),
     agreement: agreementLabel(visit),
     time: visitTime(visit) || "Time open",
     customer: job.customer,
     job: job.name,
-    location: (site ? serviceLocation(site, job.customer) : job.location) || "Location not set",
+    location: (returning ? job.location : current ?? job.location) || "Location not set",
     held,
-    warning: site?.dog_warning ? "Dog on the property" : "",
+    warning: changed ? "Confirm the original address with dispatch" : site?.dog_warning ? "Dog on the property" : "",
     instructions: held ? "" : [site?.notes, visit.appointment?.crew_instructions].filter(Boolean).join("\n"),
     code: !held && site?.gate_code ? "Gate code " + site.gate_code : "",
     phone: !held && site ? customer?.phone ?? "" : "",

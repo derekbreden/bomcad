@@ -403,6 +403,7 @@ pub fn dispatch_json_with_workspace(
         }
         "books.service.visits.attach_photo" => post_ws(ws, &params, attach_visit_photo),
         "books.service.jobs.list" => to_val(crate::crm_service::list_jobs(ws)?),
+        "books.service.visits.cancel_return" => post_ws(ws, &params, crate::crm_service::cancel_return),
         "books.service.visits.revise" => post_ws(ws, &params, crate::crm_service::revise_visits),
         "books.service.visits.move" => post_ws(ws, &params, crate::crm_service::move_visits),
         "books.service.visits.schedule" => post_ws(ws, &params, crate::crm_service::schedule_visit),

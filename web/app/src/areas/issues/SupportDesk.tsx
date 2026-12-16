@@ -3,6 +3,7 @@ import { RefreshCw } from "lucide-react";
 import type { IssueRecord } from "../../api/issuesClient";
 import { formatLocalTimestamp } from "../../lib/format";
 import { resolveIssueMemberName } from "./issueLabels";
+import { useJobs, visitWhen } from "./work";
 import { byUrgency, elapsed, followUp } from "./support";
 import "./support.css";
 
@@ -58,13 +59,23 @@ export function SupportDesk({ tickets, members, onOpen, onCreate, refreshing, er
   const [filter, setFilter] = useState("open");
   const [search, setSearch] = useState("");
   const rows = useMemo(() => tickets.map(i => followUp(i, now)).sort(byUrgency), [tickets, now]);
+  const hasVisits = rows.some(row => row.visit && !row.closed);
+  const jobs = useJobs(hasVisits);
+  const returns = useMemo(() => new Map((jobs.data ?? []).flatMap(({visit}) => {
+    const link = visit.appointment?.return_visit;
+    return link ? [[visit.visit_id, {ticket:link.ticket_key, when:visitWhen(visit), crew:visit.crew_id}] as const] : [];
+  })), [jobs.data]);
+  const stopFor = (row: Row) => {
+    const stop = row.visit?.visit_id && returns.get(row.visit.visit_id);
+    return stop && stop.ticket === row.issue.key ? stop : undefined;
+  };
   const needle = search.trim().toLocaleLowerCase();
   const owner = (row: Row) => resolveIssueMemberName(row.issue.assignee_id, members);
   const visible = rows.filter(row => {
     if (row.closed !== (filter === "closed")) return false;
-    if (filter === "promises" && !row.promise || filter === "unassigned" && row.issue.assignee_id ||
+    if (filter === "returns" && !row.visit || filter === "promises" && !row.promise || filter === "unassigned" && row.issue.assignee_id ||
         filter === "waiting" && !row.waiting || filter === "late" && !row.late) return false;
-    return !needle || [row.issue.key, row.issue.title, owner(row), row.promise?.by, row.promise?.next_step, row.label,
+    return !needle || [row.issue.key, stopFor(row)?.crew, stopFor(row)?.when, row.visit?.visit_id, row.issue.title, owner(row), row.promise?.by, row.promise?.next_step, row.label,
       row.message && "Request #" + row.message.request].some(s => s?.toLocaleLowerCase().includes(needle));
   });
   if (error) return <p role="alert">Couldn’t check for replies. <button className="btn-link" onClick={refresh}>Retry</button></p>;
@@ -74,6 +85,7 @@ export function SupportDesk({ tickets, members, onOpen, onCreate, refreshing, er
       <select aria-label="Follow-up list" className="select" value={filter} onChange={e => setFilter(e.target.value)}>
         <option value="open">Open tickets</option>
         <option value="promises">Promises</option>
+        {(hasVisits || filter === "returns") && <option value="returns">Return visits</option>}
         <option value="late">Overdue</option>
         <option value="unassigned">Unassigned</option>
         <option value="waiting">Waiting</option>
@@ -81,12 +93,13 @@ export function SupportDesk({ tickets, members, onOpen, onCreate, refreshing, er
       </select>
       <input aria-label="Find a follow-up" className="input" type="search" placeholder="Ticket, request or owner" value={search}
         onChange={e => setSearch(e.target.value)} />
-      <button type="button" className="btn btn-icon" aria-label="Refresh follow-ups" disabled={refreshing} onClick={refresh}>
+      <button type="button" className="btn btn-icon" aria-label="Refresh follow-ups" disabled={refreshing} onClick={() => { refresh(); if (hasVisits) void jobs.refetch(); }}>
         <RefreshCw size={14} />
       </button>
     </div>
     {visible.map((row, index) => {
       const { issue, group, promise, message } = row;
+      const stop = stopFor(row);
       return <div key={issue.key}>
         {group !== visible[index - 1]?.group && <h3>{headings[group]}</h3>}
         <button type="button" className="support-row" onClick={() => onOpen(issue.key)}>
@@ -97,6 +110,7 @@ export function SupportDesk({ tickets, members, onOpen, onCreate, refreshing, er
           <span className="support-action">
             <strong>{row.label}</strong>
             <WaitingTime row={row} now={now} />
+            {stop && row.visit?.status === "scheduled" && <small>{stop.when} · {stop.crew || "Unassigned"}</small>}
             {!!issue.blocked_by?.length && <small className="work-hold">Blocked by {issue.blocked_by.join(", ")}</small>}
           </span>
           {promise && <span className="support-promise">

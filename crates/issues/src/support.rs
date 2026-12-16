@@ -1,16 +1,16 @@
 use std::collections::BTreeMap;
 
-use bomcad_erp_core::{Actor, ErpError, ErpResult};
+use bomcad_erp_core::{Actor, CompanyCode, ErpError, ErpResult};
 use bomcad_platform_db::TenantDb;
 use chrono::{DateTime, Utc};
-use rusqlite::params;
+use rusqlite::{Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::engine::{IssueEngine, ensure_company_scope, is_agent_actor, validate_non_empty};
-use crate::model::{Issue, IssueDetail, StatusCategory, WorkflowPreset};
+use crate::model::{Issue, IssueDetail, LinkTarget, LinkedEntityKind, StatusCategory, WorkflowPreset};
 use crate::schema::ensure_issues_schema;
-use crate::store::{emit_issue_event, format_utc, load_issue, load_project, record_activity};
+use crate::store::{emit_issue_event, format_utc, load_issue, load_links_for_issue, load_project, record_activity};
 
 const LOG: &str = "support_log";
 
@@ -94,7 +94,7 @@ fn promised(issue: &Issue) -> bool {
             history
                 .iter()
                 .rev()
-                .find(|step| step["kind"] != "stage" || step["action"] == "Confirm resolution")
+                .find(|step| step["kind"] != "visit" && (step["kind"] != "stage" || step["action"] == "Confirm resolution"))
         })
         .is_some_and(|step| step["next_at"].is_string())
 }
@@ -148,15 +148,117 @@ impl IssueEngine {
             append(&mut issue, actor, now, json!({
                 "kind": request.action, "note":note, "next_at":request.next_at, "next_step":next,
             }))?;
-            tx.execute(
-                "UPDATE issues_items SET version=version+1, updated_at=?1, custom_fields_json=?2 WHERE issue_key=?3",
-                params![format_utc(now),serde_json::to_string(&issue.custom_fields)?,issue.key],
-            )?;
-            record_activity(tx, &issue.key, actor, "contact", Some(label), None, request.next_at.map(format_utc), now)?;
-            emit_issue_event(tx, &issue.company, actor, "issue", &issue.key, "issue.contact_recorded",
-                json!({"issue_key":issue.key,"action":request.action,"version":issue.version+1}))?;
+            save(tx, &issue, actor, now, label, request.next_at, json!(request.action))?;
             Ok(issue.key)
         })?;
         Self::get_issue(db, actor, &key)
+    }
+}
+
+fn save(
+    tx: &Transaction<'_>,
+    issue: &Issue,
+    actor: &Actor,
+    now: DateTime<Utc>,
+    label: &str,
+    next: Option<DateTime<Utc>>,
+    action: Value,
+) -> ErpResult<()> {
+    tx.execute(
+        "UPDATE issues_items SET version=version+1, updated_at=?1, custom_fields_json=?2 WHERE issue_key=?3",
+        params![format_utc(now),serde_json::to_string(&issue.custom_fields)?,issue.key],
+    )?;
+    record_activity(tx, &issue.key, actor, "contact", Some(label), None, next.map(format_utc), now)?;
+    emit_issue_event(tx, &issue.company, actor, "issue", &issue.key, "issue.contact_recorded",
+        json!({"issue_key":issue.key,"action":action,"version":issue.version+1}))?;
+    Ok(())
+}
+
+fn visits(issue: &Issue) -> impl DoubleEndedIterator<Item = &Value> {
+    issue.custom_fields.get(LOG).and_then(Value::as_array).into_iter().flatten()
+        .filter(|entry| entry["kind"] == "visit")
+}
+
+fn pending_visit(issue: &Issue) -> Option<&Value> {
+    visits(issue).next_back().filter(|entry| entry["status"] == "scheduled")
+}
+
+pub(crate) fn action_applies(issue: &Issue, action: &str) -> bool {
+    if action == "Record release" && visits(issue).next().is_some() {
+        return false;
+    }
+    pending_visit(issue).is_none() || matches!(action, "Investigate" | "Wait for customer")
+}
+
+pub(crate) fn reject_return_blocker(issue: &Issue, target: &LinkTarget) -> ErpResult<()> {
+    if let LinkTarget::DomainEntity { entity_kind: LinkedEntityKind::ServiceVisit, entity_id, .. } = target
+        && visits(issue).any(|entry| entry["visit_id"] == entity_id.trim())
+    {
+        return Err(invalid("This ticket already tracks the return. It cannot block the crew."));
+    }
+    Ok(())
+}
+
+pub(crate) fn protect_original(issue: &Issue, kind: &str, id: &str) -> ErpResult<()> {
+    if kind == "service_visit" && visits(issue).any(|v| v["original"] == id) {
+        return Err(invalid("Keep the original job with its return visit."));
+    }
+    Ok(())
+}
+
+pub enum ReturnAction {
+    Schedule(u64),
+    Complete,
+    Cancel(String),
+}
+
+impl IssueEngine {
+    pub fn record_return(
+        tx: &Transaction<'_>,
+        actor: &Actor,
+        company: &CompanyCode,
+        ticket: &str,
+        original: &str,
+        visit_id: &str,
+        action: ReturnAction,
+    ) -> ErpResult<()> {
+        ensure_company_scope(actor, company, "service_return")?;
+        let mut issue = load_issue(tx, ticket)?;
+        if issue.company != *company || is_agent_actor(actor) {
+            return Err(invalid("Choose a support ticket in this company."));
+        }
+        let pending = pending_visit(&issue);
+        let (status, label, reason) = match action {
+            ReturnAction::Schedule(version) => {
+                let project = load_project(tx, &issue.project_key)?;
+                if project.archived || !project.workflow.follows(WorkflowPreset::Support)
+                    || !matches!(issue.status.as_str(), "new" | "in_progress" | "waiting_on_customer")
+                    || !load_links_for_issue(tx, &issue.key, actor)?.iter().any(|link| matches!(
+                        &link.target, LinkTarget::DomainEntity {
+                            entity_kind: LinkedEntityKind::ServiceVisit, entity_id, ..
+                        } if entity_id == original))
+                {
+                    return Err(invalid("Choose an open support ticket linked to this job."));
+                }
+                if pending.is_some() {
+                    return Err(invalid("A return is already scheduled. Open that visit to move it."));
+                }
+                if version != issue.version {
+                    return Err(invalid("This ticket changed. Review it before scheduling a return."));
+                }
+                ("scheduled", "Scheduled return visit", None)
+            }
+            _ if !pending.is_some_and(|v| v["visit_id"] == visit_id && v["original"] == original) =>
+                return Err(invalid("Open the scheduled return on this ticket.")),
+            ReturnAction::Complete => ("completed", "Completed return visit", None),
+            ReturnAction::Cancel(reason) => ("cancelled", "Cancelled return visit",
+                Some(validate_non_empty(&reason, "Reason", 400)?)),
+        };
+        let now = Utc::now();
+        append(&mut issue, actor, now, json!({
+            "kind":"visit", "action":label, "status":status, "visit_id":visit_id,
+            "original":original, "note":reason,
+        }))?;
+        save(tx, &issue, actor, now, label, None, json!(status))
     }
 }

@@ -1,3 +1,5 @@
+mod callbacks;
+pub use callbacks::*;
 mod season;
 pub use season::*;
 
@@ -85,6 +87,8 @@ pub fn cancel_order_appointments(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Appointment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_visit: Option<ReturnVisit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agreement: Option<VisitAgreement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sales_line: Option<SalesVisitLine>,
@@ -152,6 +156,11 @@ pub struct ScheduleVisit {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum JobSource {
+    ReturnVisit {
+        original: String,
+        ticket_key: String,
+        ticket_version: u64,
+    },
     Route {
         route_id: String,
     },
@@ -337,7 +346,20 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
     let crew = clean(req.crew_id);
     let mut changed_account = None;
     let mut events = Vec::new();
+    let mut callback = None;
+    let mut service_location = None;
     let route = match req.source {
+        JobSource::ReturnVisit { original, ticket_key, ticket_version } => {
+            let previous = visits.iter().find(|v| {
+                v.visit_id == original && v.status == VisitStatus::Completed && v.return_visit().is_none()
+            }).ok_or_else(|| ErpError::Validation("Choose the original completed job.".into()))?;
+            if req.repeat.is_some() || project_key.is_some() {
+                return Err(ErpError::Validation("Schedule one return from its support ticket.".into()));
+            }
+            service_location.clone_from(&previous.service_location);
+            callback = Some((ReturnVisit { original, ticket_key }, ticket_version));
+            return_route(ws, previous)?
+        }
         JobSource::Route { route_id } => {
             let route = list_recurring_routes(ws)?
                 .into_iter()
@@ -454,6 +476,7 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
     };
     let visit = RouteVisit {
         appointment: Some(Appointment {
+            return_visit: callback.as_ref().map(|(reference, _)| reference.clone()),
             agreement: req.repeat.map(|repeat| VisitAgreement {
                 id: visit_id.clone(),
                 position: 1,
@@ -474,7 +497,7 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
         customer_id: route.customer_id,
         property_id: route.property_id,
         visit_date: req.visit_date,
-        service_location: None,
+        service_location,
         status: VisitStatus::Scheduled,
         crew_id: crew.or(route.assigned_crew_id),
         crew_headcount: 1,
@@ -499,6 +522,7 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
             .checked_add(index as u64)
             .ok_or_else(|| ErpError::Validation("No job numbers available.".into()))?
             .to_string();
+        item.check_return_date(&visits)?;
         check_slot(&visits, &item)?;
         events.push(EventEnvelope::new(
             ws.company().clone(),
@@ -525,7 +549,17 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
     let account = changed_account
         .as_ref()
         .map(|(customer, _, version)| (customer, Some(*version)));
-    save_service(ws, account, order.as_ref(), &expected, &events)?;
+    if let Some((reference, version)) = callback {
+        ws.tenant_db().ok_or_else(|| ErpError::Validation("Choose a ticket in your team workspace.".into()))?
+            .with_writer_tx(|tx| {
+                IssueEngine::record_return(tx, &actor, ws.company(), &reference.ticket_key,
+                    &reference.original, &visit.visit_id, bomcad_issues::ReturnAction::Schedule(version))?;
+                TenantDb::append_expected_in_tx(tx, &expected, &events)?;
+                Ok(())
+            })?;
+    } else {
+        save_service(ws, account, order.as_ref(), &expected, &events)?;
+    }
     Ok(visit)
 }
 
@@ -679,6 +713,7 @@ pub fn move_visits(ws: &BooksWorkspace, req: MoveVisits) -> ErpResult<Vec<RouteV
             }
             visit.crew_id = clean(assignment.crew_id.clone());
         }
+        visit.check_return_date(&visits)?;
         check_slot(&visits, &visit)?;
         check_slot(&moved, &visit)?;
         let (event, payload) = if req.assignment.is_some() {
@@ -730,11 +765,9 @@ pub fn complete_visit(ws: &BooksWorkspace, req: CompleteVisit) -> ErpResult<Rout
         ));
     }
     check_completion_date(visit.visit_date)?;
-    visit.service_location = Some(service_location(
-        ws,
-        &visit.customer_id,
-        &visit.property_id,
-    )?);
+    if visit.service_location.is_none() {
+        visit.service_location = Some(service_location(ws, &visit.customer_id, &visit.property_id)?);
+    }
     let expected = [(
         "books_route_visit",
         visit.visit_id.as_str(),
@@ -763,6 +796,10 @@ pub fn complete_visit(ws: &BooksWorkspace, req: CompleteVisit) -> ErpResult<Rout
                     "Resolve {} ({}) before completing this visit.",
                     blocker.key, blocker.title
                 )));
+            }
+            if let Some(reference) = visit.return_visit() {
+                IssueEngine::record_return(tx, &actor, ws.company(), &reference.ticket_key,
+                    &reference.original, &visit.visit_id, bomcad_issues::ReturnAction::Complete)?;
             }
             TenantDb::append_expected_in_tx(tx, &expected, &[event])?;
             Ok(())

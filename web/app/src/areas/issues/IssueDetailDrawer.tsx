@@ -5,7 +5,9 @@ import { issueLink } from "./ticketAddress";
 import { emptyReference, linkedTicket, TicketPicker } from "./TicketPicker";
 import { BudgetCheck } from "./PurchaseFields";
 import { ComparePurchase, decisionOwner, EditPurchase, PurchaseDecision } from "./PurchaseDecision";
+import { ServiceCallback } from "./ServiceCallback";
 import { SupportTicket } from "./SupportTicket";
+import { lastReturn } from "./support";
 import { usePurchaseBudgets } from "./PurchaseBudgets";
 import { budgetFor, budgetId, cents, cost, currentApproval, purchase, signedSteps, total, type Offer } from "./purchase";
 import { EngineeringDecision } from "./EngineeringDecision";
@@ -194,6 +196,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
   const duplicate = software && detail?.links.some(l => l.target.kind === "issue" && l.target.relation === "duplicates");
   const original = software && detail?.links.some(l => l.target.kind === "issue" && l.target.relation === "duplicated_by");
   const tracked = software && issue?.labels.some(l => l.toLowerCase() === "support");
+  const completedReturn = support && issue && lastReturn(issue)?.status === "completed";
   const visibleTransitions = useMemo(() => (detail ? detail.allowed_transitions.filter((tr) => !(caps.is_agent && tr.human_only)) : []), [detail, caps.is_agent]);
   const projectSprints = useMemo(() => (issue ? sprints.filter((s) => s.project_key === issue.project_key && (s.state !== "completed" || s.id === issue.sprint_id)) : sprints), [sprints, issue]);
 
@@ -454,7 +457,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
         const quickResolve = concise && tr.name === "Resolve ticket" && tr.to === "resolved" && resolutions.length === 1 &&
           tr.require_resolution && !tr.require_comment && !tr.lead_only && !tr.human_only;
         const active = transitionPrompt?.transition.name === tr.name;
-        const recommended = !transitionPrompt && (support ? tr.name === "Verify delivery" || tr.name === "Confirm resolution" : offer ? ["Submit request", "Verify budget"].includes(tr.name) :
+        const recommended = !transitionPrompt && (support ? tr.name === "Verify delivery" || tr.name === "Confirm resolution" || (completedReturn && tr.name === "Record answer") : offer ? ["Submit request", "Verify budget"].includes(tr.name) :
           fit ? tr.name === "Record verification" || tr.name === "Approve revision" :
           study && (fitProblem(study) ? tr.name === "Return for revision" : tr.name === "Record verification" || tr.name === "Approve revision"));
         return (
@@ -572,7 +575,11 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
             {linkButton}
           </div>}
           {support ? <SupportTicket key={tenant + "/" + issue.key} detail={detail} controls={actions}
-            owner={<div className="support-owner">{assignee}{linkButton}</div>} blockers={requirements}
+            owner={<div className="support-owner">{assignee}{linkButton}</div>} blockers={<>
+              {requirements}
+              {linkedJobs.map(job => job && job.visit.status === "completed" && !job.visit.appointment?.return_visit &&
+                <ServiceCallback key={job.visit.visit_id} job={job} issue={issue} canEdit={canWrite && !project.archived && !busyAction} />)}
+            </>}
             canRecord={canWrite && !caps.is_agent && !project.archived} busy={!!busyAction}
             clearPrompt={() => { setTransitionPrompt(null); setCommenting(false); }}
             save={async request => {
@@ -607,6 +614,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
           ))}
           {visitLinks.map((link, i) => {
             const job = linkedJobs[i];
+            if (support && job?.visit.status === "completed" && !job.visit.appointment?.return_visit) return null;
             return <div className="work-row work-line" key={link.entity_id}>
               <div>
                 <small>{!done && job?.visit.status === "scheduled" ? "Blocks job" : "Job"} {link.entity_id}</small>

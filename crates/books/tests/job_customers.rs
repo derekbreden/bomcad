@@ -367,3 +367,94 @@ fn booking_instructions_stay_separate_from_field_logs_and_follow_only_the_change
     );
     assert_eq!(jobs[1].visit.notes.as_deref(), Some("Ask the office"));
 }
+
+#[test]
+fn a_return_to_the_original_site_keeps_the_callback_open_and_charges_only_the_first_visit() {
+    use bomcad_books::{cancel_return, move_visits};
+    use bomcad_issues::IssueEngine as Tickets;
+
+    let (_dir, ws) = shop();
+    let db = ws.tenant_db().unwrap();
+    let actor = owner().require_confirmed(ws.company(), "schedule return").unwrap();
+    let today = chrono::Local::now().date_naive();
+    let mut booking = appointment();
+    booking["visit_date"] = json!(today - chrono::Duration::days(2));
+    let original = schedule_visit(&ws, from_value(booking).unwrap()).unwrap();
+    let finish = |id: &str| complete_visit(&ws,
+        from_value(json!({"visit_id":id, "sign_off":owner()})).unwrap());
+    finish(&original.visit_id).unwrap();
+    Tickets::create_project(db, &actor, from_value(json!({
+        "key":"HELP", "name":"Customer care", "company":"WIRE", "workflow_preset":"support"
+    })).unwrap()).unwrap();
+    let ticket = Tickets::create_issue(db, &actor, from_value(json!({
+        "project_key":"HELP", "title":"Light still flickers",
+        "initial_links":[{"kind":"domain_entity","entity_kind":"service_visit","entity_id":original.visit_id}]
+    })).unwrap()).unwrap();
+    let key = &ticket.issue.key;
+    let read = || Tickets::get_issue(db, &actor, key).unwrap().issue;
+    let schedule = |version:u64, original:&str| schedule_visit(&ws, from_value(json!({
+        "source":"return_visit","ticket_key":key,"ticket_version":version,"original":original,
+        "visit_date":today,"start_time":"10:00:00","crew_id":"West","sign_off":owner()
+    })).unwrap());
+    let promise = |version| Tickets::record_contact(db, &actor, key, from_value(json!({
+        "expected_version":version, "action":"plan", "next_at":"2027-01-02T19:00:00Z",
+        "next_step":"Call Jo after the crew leaves."
+    })).unwrap());
+    promise(ticket.issue.version).unwrap();
+    assert!(schedule(ticket.issue.version, &original.visit_id).is_err());
+    assert!(schedule(read().version, "999").is_err());
+    assert_eq!(list_jobs(&ws).unwrap().len(), 1);
+    let pending = schedule(read().version, &original.visit_id).unwrap();
+    assert!(schedule(read().version, &original.visit_id).is_err());
+    assert!(Tickets::remove_link(db, &actor, key, &ticket.links[0].id).is_err());
+    assert!(Tickets::add_link(db, &actor, key, from_value(json!({
+        "target":{"kind":"domain_entity","entity_kind":"service_visit","entity_id":pending.visit_id}
+    })).unwrap()).is_err());
+    let duplicate = schedule_visit(&ws, from_value(json!({
+        "source":"return_visit","ticket_key":key,"ticket_version":read().version,"original":original.visit_id,
+        "visit_date":today + chrono::Duration::days(1),"sign_off":owner()
+    })).unwrap());
+    assert!(duplicate.unwrap_err().to_string().contains("already scheduled"));
+    let charge = bomcad_books::record_route_visit(&ws, from_value(json!({
+        "field_entry_id":"extra", "visit_id":pending.visit_id, "visit_date":pending.visit_date,
+        "route_id":pending.route_id, "status":"scheduled", "sign_off":owner(),
+        "add_on_lines":[{"description":"New bulb","quantity":"1","unit_price":"10"}]
+    })).unwrap());
+    assert!(charge.unwrap_err().to_string().contains("Keep this return free"));
+    let answer = || Tickets::transition_issue(db, &actor, key, from_value(json!({
+        "action":"Record answer", "expected_version":read().version, "comment":"Replaced the dimmer."
+    })).unwrap());
+    assert!(answer().is_err());
+    let cancel = |revision| cancel_return(&ws, from_value(json!({
+        "visit":{"visit_id":pending.visit_id,"revision":revision},
+        "reason":"Customer needs a later appointment.", "sign_off":owner()
+    })).unwrap());
+    move_visits(&ws, from_value(json!({
+        "visits":[{"visit_id":pending.visit_id,"revision":1}], "from":today,"to":today,
+        "assignment":{"crew_id":"East","start_time":"11:00:00"}, "sign_off":owner()
+    })).unwrap()).unwrap();
+    assert!(cancel(1).is_err());
+    cancel(2).unwrap();
+    assert!(finish(&pending.visit_id).is_err());
+    let corrected = schedule(read().version, &original.visit_id).unwrap();
+    assert_eq!(corrected.customer_id, original.customer_id);
+    assert_eq!(corrected.property_id, original.property_id);
+    finish(&corrected.visit_id).unwrap();
+    let after = read();
+    assert_eq!(after.status, "new");
+    let log = after.custom_fields["support_log"].as_array().unwrap();
+    assert_eq!(log[2]["status"], "cancelled");
+    assert_eq!(log[4]["status"], "completed");
+    assert!(promise(after.version).is_err());
+    answer().unwrap();
+    assert!(schedule(read().version, &original.visit_id).is_err());
+    let batch = batch_invoice_completed_visits(&ws, from_value(json!({
+        "batch_id":"RETURN", "invoice_date":today, "sign_off":owner()
+    })).unwrap()).unwrap();
+    assert_eq!(batch.invoice_count, 1);
+    let jobs = list_jobs(&ws).unwrap();
+    let returned = jobs.iter().find(|j| j.visit.visit_id == corrected.visit_id).unwrap();
+    assert!(returned.total.is_zero());
+    assert!(returned.visit.billed_invoice_id.is_none());
+    assert!(jobs.iter().find(|j| j.visit.visit_id == original.visit_id).unwrap().visit.billed_invoice_id.is_some());
+}

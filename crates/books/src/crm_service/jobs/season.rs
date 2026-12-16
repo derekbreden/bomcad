@@ -61,6 +61,7 @@ pub fn revise_visits(ws: &BooksWorkspace, req: ReviseVisits) -> ErpResult<Vec<Ro
     let mut updates = Vec::new();
     let mut events = Vec::new();
     for mut visit in selected {
+        let unworked = visit.unworked();
         let appointment = visit
             .appointment
             .as_mut()
@@ -81,14 +82,7 @@ pub fn revise_visits(ws: &BooksWorkspace, req: ReviseVisits) -> ErpResult<Vec<Ro
         } else {
             visit.status == VisitStatus::Scheduled
         };
-        if !eligible
-            || visit.billed_invoice_id.is_some()
-            || visit.duration_minutes != 0
-            || !visit.photos.is_empty()
-            || !visit.add_on_lines.is_empty()
-            || !visit.chemical_applications.is_empty()
-            || !visit.mileage.is_zero()
-        {
+        if !eligible || !unworked {
             return Err(ErpError::Validation(format!(
                 "Check job {}. Only unworked visits can be changed.",
                 visit.visit_id

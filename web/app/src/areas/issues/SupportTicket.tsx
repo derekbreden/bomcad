@@ -4,7 +4,7 @@ import { formatLocalTimestamp } from "../../lib/format";
 import { followUp, supportLog, type Contact, type ContactKind } from "./support";
 import { contactTime, PromiseTime, useClock, WaitingTime } from "./SupportDesk";
 
-function localInput(instant: Date) {
+export function localInput(instant: Date) {
   return new Date(instant.getTime() - instant.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
 }
 
@@ -141,7 +141,7 @@ export function SupportTicket({ detail, owner, blockers, controls, busy, canReco
     </>}
     {!!(history.length || comments.length) && <details className="support-history">
       <summary>Contact history and notes</summary>
-      {[...[...history].reverse().map(h => ({ at: h.at, by: h.by, label: h.kind === "stage" ? h.action : saved[h.kind],
+      {[...[...history].reverse().map(h => ({ at: h.at, by: h.by, label: h.kind === "stage" || h.kind === "visit" ? h.action : saved[h.kind],
         body: proof(h), next: h.next_at && h.next_step + " · " + formatLocalTimestamp(h.next_at) })),
         ...comments.filter(c => !linked.has(c.id)).map(c => ({ at: c.created_at, by: c.author_name, label: c.internal_only ? "Internal note" : "Comment",
           body: c.body, next: undefined }))].sort((a,b) => Date.parse(b.at) - Date.parse(a.at)).map((entry,i) =>

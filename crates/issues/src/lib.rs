@@ -27,7 +27,7 @@ mod review;
 pub mod schema;
 mod store;
 mod support;
-pub use support::{ContactAction, RecordContactRequest};
+pub use support::{ContactAction, RecordContactRequest, ReturnAction};
 pub mod workflow;
 
 pub use engine::IssueEngine;

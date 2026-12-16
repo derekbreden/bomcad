@@ -1,6 +1,7 @@
 import { RecurringVisits, AgreementHistory, SiteHistory } from "./RecurringVisits";
 import { agreementLabel } from "./agreements";
 import { VisitCalendar, EditVisit } from "./VisitCalendar";
+import { JobFollowUp } from "./ServiceCallback";
 import { VisitProof } from "./VisitProof";
 import { VisitBilling } from "./VisitBilling";
 import { useState } from "react";
@@ -152,6 +153,7 @@ function JobDetail({ job, work, onComplete, onSchedule, openAgreement, openJob }
   const blocker = issues.find((i) => i.open);
   const complete = visit.status === "completed";
   const sale = visit.appointment?.sales_line;
+  const callback = visit.appointment?.return_visit;
   const scheduled = visit.status === "scheduled";
   const submit = async (operation: () => Promise<void>) => {
     setError(""); setSaving(true);
@@ -195,7 +197,14 @@ function JobDetail({ job, work, onComplete, onSchedule, openAgreement, openJob }
         {visit.appointment?.agreement && <button className="btn-link" onClick={() => openAgreement(visit.appointment!.agreement!.id)}>
           {agreementLabel(visit)} <ChevronRight size={14} /></button>}
         <SiteHistory work={work} job={job} openJob={openJob} />
+        {complete && !callback && work.canEditIssues && <JobFollowUp work={work} job={job} />}
       </div>
+      {callback && <div className="work-row work-line">
+        <div><strong>{complete ? "Return completed" : scheduled ? "Return visit" : "Return cancelled"}</strong>
+          <p>Original job {callback.original} · No charge</p></div>
+        <button className={complete ? "btn btn-primary" : "btn-link"} onClick={() => openRecord("issue",callback.ticket_key)}>
+          {complete ? "Follow up" : "Open ticket"} · {callback.ticket_key}</button>
+      </div>}
       <AgreementHistory job={job} />
       {editing && <EditVisit work={work} job={job} onClose={() => setEditing(false)} />}
       {(job.location || visit.appointment?.crew_instructions || visit.notes) && <div className="work-note work-form">
@@ -242,7 +251,7 @@ function JobDetail({ job, work, onComplete, onSchedule, openAgreement, openJob }
         </button>
       </div>}
       {sale && <VisitBilling line={sale} job={job}/>}
-      {work.canSchedule && !scheduled && !sale && <button className="btn-link" style={{justifySelf: "start"}} onClick={onSchedule}><Plus size={14} />Schedule another visit</button>}
+      {work.canSchedule && !scheduled && !sale && !callback && <button className="btn-link" style={{justifySelf: "start"}} onClick={onSchedule}><Plus size={14} />Schedule another visit</button>}
       {project && <button className="work-related" onClick={() => openProject(project.key)}>
         <span><small>Project</small>{project.name}</span><ChevronRight size={16} />
       </button>}

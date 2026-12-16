@@ -35,3 +35,6 @@
 .work-form label.support-next { display: inline-flex; flex-direction: row; align-items: center; }
 .support-history summary { font-size: var(--fs-sm); color: var(--accent-ink); cursor: pointer; padding-block: 4px; }
 .support-history .support-message { padding-block: 10px; border-top: 1px solid var(--line-default); }
+
+.support-job .drawer-actions-row { gap: 6px 14px; }
+.support-job .btn-link { min-height: 30px; }

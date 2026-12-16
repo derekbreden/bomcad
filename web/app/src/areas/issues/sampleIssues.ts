@@ -5,7 +5,7 @@ import type {
 import { sampleCompanies, type SampleProfile } from "../../lib/studios";
 import type { QuoteStudy } from "../engineering/quoteStudy";
 import type { TenantMemberDto } from "../../types/domain";
-import { recordContact, supportLog, type ContactKind } from "./support";
+import { lastReturn, recordContact, supportLog, type ContactKind } from "./support";
 import { sampleBudgets } from "./sampleBudgets";
 import { sampleRelease } from "./sampleRelease";
 import { listSampleIssues } from "./sampleIssueList";
@@ -117,6 +117,10 @@ export function sampleIssues(today: string, profile: SampleProfile = "local_serv
   let linkId = 0;
   const addLink = (detail: IssueDetail, target: IssueLinkTarget) => {
     const issue_key = detail.issue.key;
+    if (target.kind === "domain_entity" && target.entity_kind === "service_visit" &&
+      supportLog(detail.issue).some(c => c.kind === "visit" && c.visit_id === target.entity_id)) {
+      throw new Error("This ticket already tracks the return. It cannot block the crew.");
+    }
     const link = { id: String(++linkId), issue_key, target, created_by: "You", created_at: now() };
     if (target.kind === "issue") {
       if (target.target_key === issue_key) throw new Error("Choose a different ticket.");
@@ -402,6 +406,10 @@ export function sampleIssues(today: string, profile: SampleProfile = "local_serv
       const detail = find(key);
       const target = detail.links.find(link => link.id === id)?.target;
       if (!target) return { deleted: false };
+      if (target.kind === "domain_entity" && target.entity_kind === "service_visit" &&
+          supportLog(detail.issue).some(c => c.kind === "visit" && c.original === target.entity_id)) {
+        throw new Error("Keep the original job with its return visit.");
+      }
       if (target.kind === "domain_entity" && target.entity_kind === "part" && reviewedStudy(detail.issue)?.partId === target.entity_id) {
         throw new Error("The assembly link belongs to this change study.");
       }
@@ -458,5 +466,36 @@ export function sampleIssues(today: string, profile: SampleProfile = "local_serv
     user_id: name, display_name: name, email: "", is_active: true, roles: [],
     created_at: now(), allowed_companies: [company], allowed_plants: [],
   }));
-  return { issues, members, details, addProject, addIssue, addComment };
+  function recordReturn(ticket: string, original: string, visit_id: string, change:
+    {status:"scheduled"; version:number} | {status:"completed"} | {status:"cancelled"; reason:string}) {
+    const detail = find(ticket);
+    const { issue } = detail;
+    const last = lastReturn(issue);
+    const pending = last?.status === "scheduled";
+    if (change.status === "scheduled") {
+      const project = projectFor(issue.project_key);
+      if (project.archived || !followsPreset(project.workflow, "support") ||
+          !["new","in_progress","waiting_on_customer"].includes(issue.status) || !detail.links.some(({target}) =>
+            target.kind === "domain_entity" && target.entity_kind === "service_visit" && target.entity_id === original)) {
+        throw new Error("Choose an open support ticket linked to this job.");
+      }
+      if (pending) throw new Error("A return is already scheduled. Open that visit to move it.");
+      checkVersion(issue, change.version);
+    } else if (!pending || last.original !== original || last.visit_id !== visit_id) {
+      throw new Error("Open the scheduled return on this ticket.");
+    }
+    const note = change.status === "cancelled" ? change.reason.trim() : undefined;
+    if (note != null && (!note || new TextEncoder().encode(note).length > 400)) {
+      throw new Error("Give a short reason for cancelling.");
+    }
+    const action = {scheduled:"Scheduled",completed:"Completed",cancelled:"Cancelled"}[change.status] + " return visit";
+    issue.updated_at = now();
+    issue.version++;
+    issue.custom_fields.support_log = [...supportLog(issue), {
+      kind:"visit", action, status:change.status, visit_id, original, by:"You", actorId:"You", at:issue.updated_at, note,
+    }];
+    activity(detail, "contact", action);
+    refreshActions();
+  }
+  return { issues, members, details, addProject, addIssue, addComment, recordReturn };
 }

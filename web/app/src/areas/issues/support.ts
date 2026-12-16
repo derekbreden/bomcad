@@ -3,7 +3,10 @@ import type { IssueRecord, RecordContactRequest } from "../../api/issuesClient";
 export type ContactKind = RecordContactRequest["action"];
 
 export type Contact = {
-  kind: ContactKind | "stage";
+  kind: ContactKind | "stage" | "visit";
+  status?: "scheduled" | "completed" | "cancelled";
+  original?: string;
+  visit_id?: string;
   action?: string;
   commentId?: string | null;
   by: string;
@@ -39,8 +42,18 @@ function inbox(issue: IssueRecord) {
     Number.isFinite(data.opened) ? data : undefined;
 }
 
+export function lastReturn(issue: IssueRecord) {
+  return [...supportLog(issue)].reverse().find(c => c.kind === "visit");
+}
+
+export function supportAction(issue: IssueRecord, name: string) {
+  const last = lastReturn(issue);
+  if (last && name === "Record release") return false;
+  return last?.status !== "scheduled" || ["Investigate", "Wait for customer"].includes(name);
+}
+
 export function nextContact(issue: IssueRecord) {
-  const last = [...supportLog(issue)].reverse().find(s => s.kind !== "stage" || s.action === "Confirm resolution");
+  const last = [...supportLog(issue)].reverse().find(s => s.kind !== "visit" && (s.kind !== "stage" || s.action === "Confirm resolution"));
   return last?.next_at && last.next_step ? last : undefined;
 }
 
@@ -75,12 +88,26 @@ function nextAction(issue: IssueRecord, message: InboxState | undefined, stage?:
   if (message?.follow_up) return point("Reply to the customer", "New inbox reply", message.follow_up * 1000);
   if (issue.status === "closed") return point("Confirmed", "Customer confirmed", message?.confirmed ? message.confirmed * 1000 : started);
   if (message && !message.replied) return point("Send the first reply", "Inbox request", message.opened * 1000);
-  if (issue.status === "waiting_on_customer") return point("Waiting for customer", "Waiting for details", started, true);
+  const visit = lastReturn(issue);
+  if (visit?.status === "scheduled") return point("Check the return visit", "Crew visit booked", Date.parse(visit.at));
+  if (issue.status === "waiting_on_customer") {
+    if (visit?.status === "completed" && Date.parse(visit.at) >= started) {
+      return point("Resume investigation", "Crew finished", Date.parse(visit.at));
+    }
+    return point("Waiting for customer", "Waiting for details", started, true);
+  }
   if (message && issue.status !== "in_progress" && message.asked) return waiting(message.asked * 1000);
   if (message?.invited && !message.release && stage?.action !== "Reopen") {
     if (message.asked) return waiting(message.asked * 1000);
     if (message.first_day) return point("Check the first job", "Signed in " + message.first_day, message.invited * 1000);
     return point("Check sign-in", "Invitation created", message.invited * 1000);
+  }
+  if (visit?.status === "completed" && ["new", "in_progress"].includes(issue.status) &&
+    !(stage?.action === "Reopen" && Date.parse(stage.at) >= Date.parse(visit.at))) {
+    return point("Record the answer", "Crew finished", Date.parse(visit.at));
+  }
+  if (visit?.status === "cancelled" && issue.status !== "follow_up") {
+    return point("Review the next step", "Return cancelled", Date.parse(visit.at));
   }
   if (issue.status === "new") return point(touch ? "Investigate" : "Send the first reply", touch ? "Last contact" : "New request",
     touch ? Date.parse(touch.at) : started);
@@ -109,7 +136,7 @@ export function followUp(issue: IssueRecord, now: number) {
   const closed = issue.status_category === "done";
   const group = closed ? 5 : late ? 0 : message?.follow_up || action.label === "Send the first reply" ? 1 :
     action.waiting ? 4 : due != null || ["follow_up", "released"].includes(issue.status) ? 2 : 3;
-  return { ...action, issue, group, promise, due, late, closed, message, stage };
+  return { ...action, issue, group, promise, due, late, closed, message, stage, visit:lastReturn(issue) };
 }
 
 export function byUrgency(a: ReturnType<typeof followUp>, b: ReturnType<typeof followUp>) {

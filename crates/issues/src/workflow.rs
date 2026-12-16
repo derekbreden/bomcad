@@ -215,6 +215,7 @@ pub fn allowed_transitions(
         .filter(|tr| {
             tr.starts_from(&issue.status)
                 && crate::review::action_applies(issue, &tr.name)
+                && crate::support::action_applies(issue, &tr.name)
                 && tr.permits(project, actor)
                 && !tr.blocked(project, issue)
         })
@@ -234,6 +235,11 @@ pub fn validate_transition<'a>(
     actor: &Actor,
     request: &TransitionIssueRequest,
 ) -> ErpResult<ValidatedTransition<'a>> {
+    if !crate::support::action_applies(issue, &request.action) {
+        return Err(ErpError::Validation(
+            "Finish or cancel the return visit, then record the answer for the customer.".into(),
+        ));
+    }
     let mut matches = project
         .workflow
         .transitions

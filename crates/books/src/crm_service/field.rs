@@ -137,6 +137,9 @@ pub fn record_route_visit(
                 "The visit status changed. Open it again before saving crew details.".into(),
             ));
         }
+        if !norm_addons.is_empty() && visit.return_visit().is_some() {
+            return Err(ErpError::Validation("Keep this return free. Book new work separately.".into()));
+        }
         if !norm_addons.is_empty() && let Some(line) = visit.sales_line() {
             return Err(ErpError::Validation(format!(
                 "Record changes to the agreed price on order {}.", line.order_id

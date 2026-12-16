@@ -49,7 +49,10 @@ export interface VisitOrder {
 
 export type ScheduleInput = {
   sales_line?: SalesVisitLine;
-  source: "job" | "route";
+  source: "job" | "route" | "return_visit";
+  ticket_key?: string;
+  ticket_version?: number;
+  original?: string;
   route_id?: string;
   name?: string;
   price?: string;
@@ -73,12 +76,13 @@ function customerLabel(customer: LiveServiceCustomer) {
   return customer.email || customer.phone || customer.billing_address?.street || customer.properties[0]?.label;
 }
 
-export function ScheduleVisit({ work, previous, sale, onClose, onSaved, date, crew, initialCadence, initialCustomerId, initialPropertyId }: {
-  date?: string; crew?: string;
+export function ScheduleVisit({ work, previous, callback, sale, onClose, onSaved, date, crew, initialCadence, initialCustomerId, initialPropertyId }: {
+  date?: string; crew?: string; callback?: { key:string; version:number };
   initialCadence?: VisitSeries["cadence"]; initialCustomerId?: string; initialPropertyId?: string;
   work: Work; previous?: Job; sale?: VisitOrder; onClose: () => void; onSaved: (id: string, visit: Visit) => void;
 }) {
   const { tenant, refresh } = work;
+  const [ticket] = useState(callback);
   const [first, setFirst] = useState(() => date ?? (previous ? "" : todayIsoDate()));
   const [cadence, setCadence] = useState<VisitSeries["cadence"] | "">(initialCadence ?? "");
   const [total, setTotal] = useState(String(initialCadence && previous?.visit.appointment?.agreement?.count || 4));
@@ -120,7 +124,9 @@ export function ScheduleVisit({ work, previous, sale, onClose, onSaved, date, cr
     const text = (name: string) => String(form.get(name) ?? "").trim();
     const time = text("time");
     const args: ScheduleInput = {
-      ...(sale ? {
+      ...(ticket && previous ? {
+        source:"return_visit", original:previous.visit.visit_id, ticket_key:ticket.key, ticket_version:ticket.version,
+      } : sale ? {
         source: "job", customer_id: sale.customerId, name: sale.description, price: sold,
         location: text("location"), sales_line: sale.line,
       } : setRate ? {
@@ -133,7 +139,7 @@ export function ScheduleVisit({ work, previous, sale, onClose, onSaved, date, cr
           { customer: newName.trim(), phone: text("phone") || undefined, payment_terms_days: Number(terms) }),
       }),
       visit_date: first, repeat, start_time: time ? time + ":00" : undefined,
-      project_key: project || undefined, crew_id: text("crew") || undefined, notes: text("notes") || undefined,
+      project_key: ticket ? undefined : project || undefined, crew_id: text("crew") || undefined, notes: text("notes") || undefined,
       crew_instructions: text("instructions") || undefined,
     };
     setBusy(true); setError("");
@@ -143,17 +149,23 @@ export function ScheduleVisit({ work, previous, sale, onClose, onSaved, date, cr
       onSaved(visit.visit_id, visit);
     } catch (err) {
       setError(formatApiError(err).message);
+      if (ticket) await refresh();
       setBusy(false);
     }
   };
   return (
-    <DrawerModal open onClose={() => !busy && onClose()} title={sale ? "Schedule work" : renewing ? "Renew agreement" : previous ? "Schedule another visit" : initialCadence ? "Schedule visits" : "New job"}
+    <DrawerModal open onClose={() => !busy && onClose()} title={ticket ? "Schedule return" : sale ? "Schedule work" : renewing ? "Renew agreement" : previous ? "Schedule another visit" : initialCadence ? "Schedule visits" : "New job"}
       subtitle={sale ? sale.customer + " · " + sale.line.order_id : previous && `${previous.name} · ${previous.customer}`} variant="drawer" width="md" testId="schedule-visit"
       footer={<>
         <button className="btn btn-ghost" disabled={busy} onClick={onClose}>Cancel</button>
         <button className="btn btn-primary" form={formId} disabled={busy || !customerReady || !ready || !first}>{busy ? "Scheduling…" : repeat && ready ? `Schedule ${count} visits` : "Schedule visit"}</button>
       </>}>
       <form id={formId} className="work-form" onChange={() => setError("")} onSubmit={(e) => void submit(e)}>
+        {ticket && previous && <div className="work-note">
+          <strong>No charge · {ticket.key}</strong>
+          <p>{previous.location || previous.customer} · Job {previous.visit.visit_id}</p>
+          <small>The ticket stays open for customer confirmation.</small>
+        </div>}
         {sale && <div className="work-form">
           <div className="work-note">
             <strong>{sale.description}</strong>
@@ -234,10 +246,10 @@ export function ScheduleVisit({ work, previous, sale, onClose, onSaved, date, cr
           </label>}
         </>}
         <div className="form-grid">
-          <label className="field">Visit date<input className="input" name="date" type="date" value={first} onChange={event => setFirst(event.target.value)} required /></label>
-          <label className="field">Start time (optional)<input className="input" name="time" type="time" defaultValue={previous?.visit.appointment?.start_time?.slice(0,5)} /></label>
+          <label className="field">Visit date<input className="input" name="date" type="date" min={ticket ? previous?.visit.visit_date : undefined} value={first} onChange={event => setFirst(event.target.value)} required /></label>
+          <label className="field">Start time (optional)<input className="input" name="time" type="time" defaultValue={ticket ? "" : previous?.visit.appointment?.start_time?.slice(0,5)} /></label>
         </div>
-        {!sale && <div className="form-grid">
+        {!sale && !ticket && <div className="form-grid">
           <label className="field">Repeat<select className="select" value={cadence}
             onChange={event => setCadence(event.target.value as typeof cadence)}>
             <option value="">Just once</option>
@@ -264,7 +276,7 @@ export function ScheduleVisit({ work, previous, sale, onClose, onSaved, date, cr
           <summary>Private visit notes</summary>
           <textarea className="textarea" aria-label="Private visit notes" name="notes" rows={2} />
         </details>
-        <ProjectField work={work} value={project} onChange={setProject} />
+        {!ticket && <ProjectField work={work} value={project} onChange={setProject} />}
         {error && <p role="alert">{error}</p>}
       </form>
     </DrawerModal>

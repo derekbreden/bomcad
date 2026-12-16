@@ -1,8 +1,9 @@
+import { supportAction } from "./support";
 import { reviewAction } from "./engineeringReview";
 import type { IssueProject, IssueRecord, WorkflowTransition } from "../../api/issuesClient";
 
 export function startsHere(step: WorkflowTransition, issue: IssueRecord) {
-  return reviewAction(issue, step.name) && step.to !== issue.status && (!step.from.length || step.from.includes(issue.status));
+  return reviewAction(issue, step.name) && supportAction(issue, step.name) && step.to !== issue.status && (!step.from.length || step.from.includes(issue.status));
 }
 
 export function needsBlockerCleared(step: WorkflowTransition, issue: IssueRecord, project: IssueProject) {

@@ -253,7 +253,7 @@ function VisitForm({ date, job, route, offlineSync }: {
       <label className="field">Minutes<input type="number" min={0} className="input num" id="visit-mins" value={minutes} onChange={event => setMinutes(event.target.value)} /></label>
       <label className="field">Mileage<input className="input num" inputMode="decimal" pattern="[0-9]*[.]?[0-9]+" value={miles} onChange={event => setMiles(event.target.value)} /></label>
     </div>
-    {!visit?.billed_invoice_id && !visit?.appointment?.sales_line && <div className="work-form">
+    {!visit?.billed_invoice_id && !visit?.appointment?.sales_line && !visit?.appointment?.return_visit && <div className="work-form">
       <div className="work-row">
         <strong>{extras.length ? countOf(extras.length, "extra charge") : "Extra work"}</strong>
         <button className="btn" type="button" onClick={() => setExtras(old => [...old, { description: "", quantity: "1", unit_price: "", taxable: true }])}><Plus size={13} />Add Charge</button>

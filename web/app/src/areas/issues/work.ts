@@ -89,7 +89,7 @@ export interface Visit {
   photos?: { photo_id: string; attachment_id: string; kind: string }[];
   billed_invoice_id?: string;
   billed_invoice_date?: string;
-  appointment?: { agreement?: Agreement; lines?: {taxable: boolean}[]; sales_line?: SalesVisitLine; project_key?: string; start_time?: string; crew_instructions?: string };
+  appointment?: { return_visit?: { original: string; ticket_key: string }; agreement?: Agreement; lines?: {taxable: boolean}[]; sales_line?: SalesVisitLine; project_key?: string; start_time?: string; crew_instructions?: string };
 }
 
 export interface Job {
@@ -130,7 +130,7 @@ export function jobStatus({ visit, issues }: Job) {
 export function jobSearchText({ visit, name, customer, location, issues }: Job) {
   return [
     visit.visit_id, name, customer, location, visit.crew_id, visit.visit_date, visitWhen(visit),
-    visit.appointment?.sales_line?.order_id, visit.appointment?.crew_instructions, visit.notes, visit.billed_invoice_id,
+    visit.appointment?.sales_line?.order_id, visit.appointment?.return_visit?.ticket_key, visit.appointment?.crew_instructions, visit.notes, visit.billed_invoice_id,
     ...issues.flatMap((ticket) => [ticket.key, ticket.title, ticket.description, ticket.note]),
   ].join(" ").toLowerCase();
 }
@@ -176,7 +176,7 @@ export function useWork() {
   });
   const refresh = async () => {
     await Promise.all([
-      ...["service-jobs", "issues", "books-visits", "books-routes", "books-service-customers", "master-customers-cpq"]
+      ...["service-jobs", "issues", "issues-detail", "books-visits", "books-routes", "books-service-customers", "master-customers-cpq"]
         .map(name => queryClient.invalidateQueries({ queryKey: [name, activeTenant] })),
       queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "customers"] }),
       ...(liveAuthenticated ? ["master-sales-orders", "sales-order-diagnostics", "sales-orders-readiness"].map(name =>

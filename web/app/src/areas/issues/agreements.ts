@@ -64,10 +64,14 @@ export function atSite(visit: Visit, jobs: Job[]) {
   return jobs.filter(j => j.visit.customer_id === visit.customer_id && j.visit.property_id === visit.property_id).sort(visitOrder);
 }
 
+export function unworked(v: Visit) {
+  return !(v.billed_invoice_id || v.duration_minutes || v.photos?.length || v.add_on_lines?.length ||
+    v.chemical_applications?.length || Number(v.mileage));
+}
+
 export function selectable(job: Job, action: Revision["action"]) {
   const v = job.visit;
-  if (!v.appointment?.agreement || v.appointment.sales_line || v.billed_invoice_id || v.duration_minutes ||
-      v.photos?.length || v.add_on_lines?.length || v.chemical_applications?.length || Number(v.mileage)) return false;
+  if (!v.appointment?.agreement || v.appointment.sales_line || !unworked(v)) return false;
   return action === "restore" ? v.status === "skipped" && v.appointment.agreement.changes.at(-1)?.action === "skip" : v.status === "scheduled";
 }
 

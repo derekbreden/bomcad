@@ -109,6 +109,7 @@ impl IssueEngine {
             ensure_issues_schema(tx)?;
             let issue = load_issue(tx, issue_key)?;
             ensure_company_scope(actor, &issue.company, "link_issue")?;
+            crate::support::reject_return_blocker(&issue, &req.target)?;
 
             let link = insert_link_in_tx(tx, &issue.key, &req.target, actor, now)?;
             emit_issue_event(
@@ -152,6 +153,7 @@ impl IssueEngine {
                 )));
             };
             crate::review::protect_assembly_link(&issue, &target_kind, &target_key)?;
+            crate::support::protect_original(&issue, &target_kind, &target_key)?;
             if target_kind == "issue" {
                 let other_key = if src_key == issue.key {
                     target_key.as_str()
