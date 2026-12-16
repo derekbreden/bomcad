@@ -31,6 +31,7 @@ def first_jobs():
     jobs = [
         ("tickets", "work-calendar", "job-scheduling", "Rain on Tuesday morning?", "Move a visit to Thursday. Check the crew’s new schedule and leave next week’s visits in place."),
         ("quotes", "quote-review", "quoting-software", "What will the customer see?", "Price 30 valves for Northstar. Compare your margin with the copy you’ll hand the customer."),
+        ("plate", "cad-plate", "mounting-plate", "Does the new plate fit the original pins?", "Move a mounting hole, check its clearance and take a STEP solid and dimensioned drawing to the shop."),
         ("compare", "cad-compare", "compare-revisions", "Will the carriage still fit?", "Overlay two revisions of a motor bracket. Find the part that moved and see what happened to its 1 mm gap."),
         ("reports", "books-reports", "farm-bookkeeping", "Where did that number come from?", "Follow a line of farm income back to the transactions in the orchard’s books."),
         ("software", "software-board", "software-issues", "Two reports. One bug?", "Follow a photo upload problem through Friday’s release. See who owns the fix and whose work is waiting."),
@@ -159,6 +160,11 @@ def try_it(key, *, bracket=False):
     link = "../" + trial(key)
     action = STARTS[key]["action"]
     button = f'<a class="button" href="{link}">{escape(action)} <span aria-hidden="true">→</span></a>'
+    if key == "plate":
+        return f'''<div class="actions">{button}
+          <a class="text-link" href="../mounting-plate/Motor-mount-A.dxf" download>Profile A (.dxf)</a>
+          <a class="text-link" href="../mounting-plate/Motor-mount-B.plate.json" download>Design B (.json)</a></div>
+          <p class="free">No sign-up or installation · Files stay on this device</p>'''
     if bracket or key == "compare":
         files = bracket_link() if bracket else bracket_link("A") + bracket_link("B")
         return f'<div class="actions">{button}{files}</div><p class="free">No sign-up or installation</p>'
@@ -218,6 +224,11 @@ CROPS = {
     "cad-bom": (565, 163, 1035, 510),
     "cad-housing": (567, 162, 1033, 795),
     "cad-step": (250, 120, 1100, 760),
+    "cad-plate": (100, 60, 1400, 880),
+    "cad-plate-pin": (100, 60, 1400, 880),
+    "cad-plate-revise": (100, 60, 1400, 880),
+    "cad-plate-solid": (100, 60, 1400, 880),
+    "cad-plate-sheet": (375, 60, 850, 880),
     "cad-compare": (100, 66, 1400, 868),
     "cad-overlap": (100, 297, 1400, 581),
     "cad-thickness": (100, 297, 1400, 581),
@@ -260,7 +271,7 @@ SCENE_START = {
     "work-issues": "field", "software-board": "software", "capital-decision": "capex", "support": "support",
     "books-reports": "reports", "example-sparkline": "billing", "jobs": "tickets", "jobs-ready": "tickets",
     "quotes": "quotes", "quote-draft": "quotes", "quote-review": "quotes", "sales-configurator": "quotes",
-    "cad-compare": "compare", "cad-bom": "bom", "change": "change", "clearance": "change",
+    "cad-plate": "plate", "cad-compare": "compare", "cad-bom": "bom", "change": "change", "clearance": "change",
 }
 
 

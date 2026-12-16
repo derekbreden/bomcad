@@ -1,0 +1,77 @@
+{
+  "units": "mm",
+  "name": "Motor mount",
+  "revision": "B",
+  "material": "6061-T6",
+  "width": 160,
+  "height": 100,
+  "thickness": 8,
+  "minWall": 5,
+  "holes": [
+    {
+      "id": "H1",
+      "x": 16,
+      "y": 16,
+      "diameter": 6.6
+    },
+    {
+      "id": "H2",
+      "x": 144,
+      "y": 16,
+      "diameter": 6.6
+    },
+    {
+      "id": "H3",
+      "x": 144,
+      "y": 84,
+      "diameter": 6.6
+    },
+    {
+      "id": "H4",
+      "x": 16,
+      "y": 84,
+      "diameter": 6.6
+    },
+    {
+      "id": "H5",
+      "x": 80,
+      "y": 50,
+      "diameter": 36
+    },
+    {
+      "id": "H6",
+      "x": 42,
+      "y": 40,
+      "diameter": 9
+    }
+  ],
+  "fixture": {
+    "pins": [
+      {
+        "id": "P1",
+        "x": 16,
+        "y": 16,
+        "diameter": 6
+      },
+      {
+        "id": "P2",
+        "x": 144,
+        "y": 16,
+        "diameter": 6
+      },
+      {
+        "id": "P3",
+        "x": 144,
+        "y": 84,
+        "diameter": 6
+      },
+      {
+        "id": "P4",
+        "x": 16,
+        "y": 84,
+        "diameter": 6
+      }
+    ],
+    "minClearance": 0.15
+  }
+}

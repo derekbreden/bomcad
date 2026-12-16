@@ -59,10 +59,11 @@ STUDIOS = {
     ),
     "cad": Studio(
         "CAD",
-        "Open a STEP file, measure a part or compare two revisions. See what moved and whether the parts still fit. Your files stay on this device.",
-        "3D CAD viewer for comparing revisions, measuring parts and checking fit",
+        "Design a mounting plate or open an existing 3D model. Move holes, compare revisions and check fit. Try it in your browser with files on this device.",
+        "CAD for mounting plates, 3D models, revision comparisons and fit checks",
         (
             ("eng-3d-studio", "Model", "Turn the Ranch Water Monitor over to see the clamp below the sealed core. Its outer mounting holes are 80 mm apart."),
+            ("cad-plate", "Design a plate", "Move a hole on the drawing or type its new center. Check the mating pins before handing the shop a STEP solid, a DXF profile and the hole coordinates."),
             ("cad-step", "Your STEP file", "Choose Open model in the browser. The file stays on your device. Try the practice bracket if you don’t have a file handy."),
             ("cad-compare", "Compare revisions", "Choose Compare motor bracket. The carriage moved 14 mm along X and 1.5 mm down. Isolate it with the base plate to see why the new position won’t fit."),
             ("cad-housing", "Part", "Pick the housing in the parts list. Switch to millimeters and check the 110 × 76 mm footprint."),
@@ -171,6 +172,19 @@ WORKFLOWS = {
             ("cad-step", "Check the whole assembly", "Choose Open model and select a .step or .stp file. The practice bracket has ten solids. Together they measure 120.0 × 80.0 × 59.8 mm."),
             ("cad-step-cover", "Pick the orange cover", "Select the cover to measure it on its own. It’s 50 × 70 mm and 3 mm thick. Switch to inches to check it against a supplier’s drawing. Choose Show all to return to the assembly."),
         ),
+    ),
+    "mounting-plate": Workflow(
+        "cad", "Mounting plates", "Will the new mounting plate fit?",
+        "Design a rectangular plate in your browser. Start with a DXF or use the motor mount below. Check the hole pattern and download the solid, cut profile and shop drawing for free.",
+        "mounting plate CAD design maker generator DXF STEP plate hole pattern spacing edge distance bolt pins machine shop dimensions coordinate drilling",
+        (
+            ("cad-plate", "Start with the bolt pattern", "The 160 × 100 mm plate has four 6.6 mm holes over 6 mm pins. Choose Mating pins to see their positions. For your own DXF, use Open drawing and choose a rectangle with circles. Enter the thickness and check the material."),
+            ("cad-plate-pin", "Try moving H1", "Set X to 16.2. The bolt still enters, but the radial gap falls to 0.1 mm. The drawing calls for 0.15 mm, so the plate needs another adjustment. Set X back to 16."),
+            ("cad-plate-revise", "Add a cable hole", "Choose Add hole, click the plate and set H6 to X 42, Y 40, diameter 9. Change Rev to B. Or open the revision B design file above. A teammate or agent can edit that same file, and you can check the changes before using it."),
+            ("cad-plate-solid", "Hand over the solid", "Choose 3D solid to turn the part over. STEP carries the plate and cylindrical through holes. DXF carries the flat cut profile in millimetres. Save design keeps the editable dimensions, pins and clearance rules."),
+            ("cad-plate-sheet", "Give the shop the coordinates", "Set the quantity to 12 and choose Shop drawing. Each center is measured from the lower left. Print the sheet or save it as a PDF. For production, choose Use with BOM, select the matching stock and submit your revision for review."),
+        ),
+        start="plate",
     ),
     "compare-revisions": Workflow(
         "cad", "Compare CAD revisions", "Will the new position still fit?",

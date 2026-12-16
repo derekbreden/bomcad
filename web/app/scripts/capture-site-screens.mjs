@@ -440,6 +440,35 @@ try {
     settle: 600,
   });
 
+  await sequence(["cad-plate", "cad-plate-pin", "cad-plate-revise", "cad-plate-solid", "cad-plate-sheet"],
+    "engineering/parts?tab=plate", null, "cad", async (page, record, viewport) => {
+      const studio = page.getByRole("dialog", { name: "Mounting plate" });
+      const button = name => studio.getByRole("button", { name, exact: true });
+      const field = name => studio.getByLabel(name, { exact: true });
+      await studio.getByText("Walls and pin clearances meet the drawing").waitFor();
+      const top = () => studio.locator(".modal-body").evaluate(node => { node.scrollTop = 0; });
+      await record("cad-plate");
+      await field("H1 X").fill("16.2");
+      await studio.getByText(/Short by 0.05 mm/).waitFor();
+      await studio.locator(".plate-left [role=alert]").evaluate(node => node.scrollIntoView({ block: "end" }));
+      await record("cad-plate-pin");
+      await field("H1 X").fill("16");
+      await button("Open drawing").click();
+      await field("Open DXF or plate design").setInputFiles(path.join(REPO, "docs", "mounting-plate", "Motor-mount-B.plate.json"));
+      await studio.getByText(/Added H6/).waitFor();
+      await record("cad-plate-revise");
+      await button("Use drawing").click();
+      await field("Plate quantity").fill("12");
+      await button("3D solid").click();
+      await studio.locator("bomcad-viewer").waitFor();
+      await page.waitForTimeout(viewport === PHONE ? 1300 : 900);
+      await top();
+      await record("cad-plate-solid");
+      await button("Shop drawing").click();
+      await page.locator(".plate-sheet").waitFor();
+      await record("cad-plate-sheet");
+    });
+
   await sequence(["cad-compare", "cad-overlap", "cad-thickness", "cad-fit-ticket", "cad-correction", "cad-verified"],
     "engineering/parts?tab=compare", null, "cad", async (page, record, viewport) => {
       const dialog = page.getByRole("dialog", { name: "Compare revisions" });
