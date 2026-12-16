@@ -1,12 +1,34 @@
 import { describe, expect, it } from "vitest";
 import { DESTINATIONS } from "../types/domain";
-import { addressOf, resolveRouteTarget } from "./routing";
+import { addressOf, parseBomcadDeepLink, resolveRouteTarget } from "./routing";
 
 describe("page addresses", () => {
   it("leads every page's address back to that page", () => {
     for (const dest of DESTINATIONS) {
       expect(resolveRouteTarget(addressOf(dest.id)).destination, addressOf(dest.id)).toBe(dest.id);
     }
+  });
+
+  it("keeps the company when its name also opens a page", () => {
+    for (const company of ["field", "sales", "quality", "books", "operations"]) {
+      for (const page of DESTINATIONS) {
+        expect(resolveRouteTarget("#" + company + page.route)).toMatchObject({
+          tenant: company, destination: page.id,
+        });
+      }
+    }
+    expect(parseBomcadDeepLink("bomcad://field/books/invoices/INV-237")).toMatchObject({
+      tenant: "field", destination: "books.money-in", navHints: { "bomcad.books.focusInvoiceId": "INV-237" },
+    });
+    expect(parseBomcadDeepLink("bomcad://books/operations/sales/customers/C-24")).toMatchObject({
+      tenant: "books", destination: "ops.sales", navHints: { "bomcad.sales.focusCustomerId": "C-24" },
+    });
+    expect(resolveRouteTarget("#operations/quality/ncrs/100")).toMatchObject({
+      destination: "ops.quality", tenant: undefined, navHints: { "bomcad.quality.focusNcrId": "100" },
+    });
+    expect(resolveRouteTarget("#field/INV-237")).toMatchObject({
+      destination: "books.money-in", tenant: undefined, recordId: "INV-237",
+    });
   });
 
   it("opens the chosen tab and date inside the named company", () => {

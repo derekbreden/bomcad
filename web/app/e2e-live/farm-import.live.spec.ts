@@ -5,7 +5,10 @@ test("review farm transactions, follow the check into the register and recognize
   const server = await startLiveBomcadServer({ webDir: process.env.BOMCAD_TEST_WEB, ownerDisplayName: "Jerry Brown" });
   try {
     await server.createTenant({
-      slug: "bent-creek", legal_name: "Bent Creek Farm", company_code: "US01", business_profile: "ag_farm",
+      slug: "west", legal_name: "West Farm", company_code: "US01", business_profile: "ag_farm",
+    });
+    await server.createTenant({
+      slug: "field", legal_name: "Bent Creek Farm", company_code: "US01", business_profile: "ag_farm",
     });
     const auditor = attachLiveAuditor(page);
     const file = {
@@ -21,7 +24,9 @@ test("review farm transactions, follow the check into the register and recognize
       await page.getByTestId("books-overview-qb-import-btn").click();
       await page.getByTestId("books-pcmars-file-input").setInputFiles(file);
     };
-    await server.authenticatePage(page, "#bent-creek/books/overview");
+    await server.authenticatePage(page, "#field/books/overview");
+    await expect(page.getByRole("combobox", { name: "Company scope selector" })).toHaveValue("field");
+    await expect(page.getByRole("heading", { name: "Books overview" })).toBeVisible();
     await chooseFile();
     const summary = page.getByTestId("books-qb-dry-run-summary");
     const rows = summary.getByRole("table", { name: "PcMars transactions" }).locator("tbody tr");

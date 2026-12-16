@@ -301,7 +301,6 @@ function hintsForRouteAlias(aliasKey: string, recordId?: string): Record<string,
   return Object.keys(base).length > 0 ? { ...base } : undefined;
 }
 
-const KNOWN_TOP_AREAS = new Set(["engineering", "operations", "work", "books"]);
 const KNOWN_TENANT_FOLLOWERS = new Set(["engineering", "operations", "work", "books", "ecm", "quality"]);
 
 export function normalizeArea(raw?: string | null): BomcadArea | undefined {
@@ -351,17 +350,16 @@ export function resolveRouteTarget(
   let tenant: string | undefined = queryTenant;
   let cursor = 0;
 
-  if ((parts[0]?.toLowerCase() === "tenants" || parts[0]?.toLowerCase() === "t") && parts.length >= 2) {
+  const [first, second, third] = parts.slice(0, 3).map((part) => part.toLowerCase());
+  if ((first === "tenants" || first === "t") && second) {
     tenant = decodeURIComponent(parts[1]);
     cursor = 2;
-  } else if (
-    parts.length >= 2 &&
-    !KNOWN_TOP_AREAS.has(parts[0].toLowerCase()) &&
-    !ROUTE_ALIAS_MAP[parts[0].toLowerCase()] &&
-    KNOWN_TENANT_FOLLOWERS.has(parts[1].toLowerCase())
-  ) {
-    tenant = decodeURIComponent(parts[0]);
-    cursor = 1;
+  } else if (KNOWN_TENANT_FOLLOWERS.has(second) && !ROUTE_ALIAS_MAP[first + "/" + second]) {
+    // A full page after a company name takes precedence over a shortcut such as "field".
+    if (!ROUTE_ALIAS_MAP[first] || (third && ROUTE_ALIAS_MAP[second + "/" + third])) {
+      tenant = decodeURIComponent(parts[0]);
+      cursor = 1;
+    }
   }
 
   const rest = parts.slice(cursor);
