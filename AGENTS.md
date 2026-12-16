@@ -2,6 +2,14 @@
 
 The [README](README.md) says what Bomcad is and where each part lives.
 
+[Jo](bars/ux/personas.md#jo) has one bike tube left. A caller wants to know whether to
+drive across town for it. Suppose the other clerk has already promised it to someone else.
+The count is still right. The answer to the caller changes.
+
+When designing a way to judge progress, work back from the decision someone has to make.
+**What could go wrong for them while every check passes?** Find the quickest trial that
+can still expose that failure. What could you see there that would change what you build next?
+
 ## Written fresh
 
 Bomcad keeps taking on new areas. The stack is held to
@@ -20,12 +28,13 @@ before you change code, tests or documents here.
 
 ## UX
 
-Everything a person meets, from the first page of bomcad.com to their daily work in Bomcad, is held
-to [the UX bar](bars/ux/README.md): chosen for them and placed by hand. Read that page before you
-change anything a person sees, reads, downloads or prints.
+Read [the UX bar](bars/ux/README.md) before changing anything a person sees, reads,
+downloads or prints, and when deciding how to judge it. Everything from discovering
+Bomcad through daily use is chosen for that person and placed by hand.
 
-- Work a person would not notice is not progress on it.
-- A reader's report shows how far short the product is. It is never the list of what to do.
+- Progress is a difference a person can notice. [The same receipt](bars/ux/README.md#how-it-is-judged)
+  can come from very different visits.
+- A reader's report shows how far short the product is. Choose the work from the person's need.
 - Close a finding where the product allowed it, never with words on the screen.
 - A new area's screens are made of the words, headers, drawers and tables a person already knows.
 

@@ -1,6 +1,6 @@
 # UX
 
-Everything a person meets, from the first page of bomcad.com to their daily work in Bomcad, was
+Everything a person meets, from their first glimpse of Bomcad to their daily work in it, was
 chosen for them and placed by hand.
 
 That is the bar. It is there so Bomcad can keep taking on new areas. A person meets the product
@@ -9,19 +9,17 @@ every day. A new area held to this bar arrives as more of that product. A new ar
 list of findings arrives speaking to whoever wrote the list, and every person after has to read
 around it.
 
-It looks at the outside: what a person sees, reads, clicks, downloads and prints, starting before
-they have the app. [Written fresh](../written-fresh/README.md) looks at the inside. Bomcad can tie
-every ledger to the penny and pass every permission probe while the person it was built for closes
-the tab on the first page. This bar is the one that asks whether they stayed.
+[Written fresh](../written-fresh/README.md) looks at the inside. Bomcad can tie every ledger
+to the penny while the person it was built for closes the tab. What happened today that made
+them look for something better? What would they go back to if they closed it?
 
 ## What it asks
 
-1. **It starts where they start.** A person decides on bomcad.com whether Bomcad is for them, before
-   they have it. Whoever arrives, from books, sales, planning or CAD, recognizes their own work at
-   once and finds the real screen that does it. The site says plainly what starting costs them:
-   what to download, whether it is signed, what a team needs. The way in keeps every promise the
-   site made. Download, first launch, the empty company and the first record are each reached
-   without a guide, and each is where the site said.
+1. **It starts where they start.** Someone searching in their own words can recognize their
+   problem in what they find. They can tell whether Bomcad fits, what starting costs them,
+   what to download, whether it is signed and what their team needs. Each step keeps the
+   promise that earned it. From download through first launch and an empty company, they
+   can reach their first useful record without a guide.
 2. **The front line first.** What most people do most days comes first, on the site and in the app:
    a sales order before a view only the head of a large company wants, the checkbook before the
    year-end pack. Jerry sees where he enters his own records and where he reviews them, however they
@@ -65,8 +63,10 @@ nobody chose for them.
 - **Grading your own work.** A reviewer told what was fixed checks the fixes. Start each reader
   in a fresh session. Give them only the materials for their read. Readers can use the same model
   family as builders. Keep the builders' context and other readers' reports out of the session.
-- **The tour.** A reader shown screens someone else picked judges the picking. Agent-speak and dead
-  ends live on the screens nobody thought to capture.
+- **The tour.** “Find the reservation screen” gives [Jo](personas.md#jo) both the word and
+  the assurance that the screen exists. “Can you put one aside? I'll be there in twenty
+  minutes” leaves room for Jo to reach for masking tape. A piece of tape with a name on
+  it is a serious alternative to Bomcad.
 - **Correctness feels like progress.** Ledger, permission and planning defects are real and easy to
   count, so work drifts toward hunting them where no person goes. A wrong number a person meets is
   part of this bar. One found only by reading the code belongs to the engine tests. Work a person
@@ -74,13 +74,26 @@ nobody chose for them.
 
 ## How it is judged
 
-Five checks, and all five are needed. A count says where to look; a reader says whether it is right.
+Imagine three ways to get [this same $24 receipt](../../docs/images/app/shop-paid-light.webp).
 
-**The cold journey** is the main one: [journey.md](journey.md). Readers who know nothing about
-Bomcad each become one person from [personas.md](personas.md) and land on bomcad.com. Each decides
-whether to try it in a browser, download the app or leave. It passes when every reader chooses to
-stay, does their own work without a guide, finds nothing written for someone else and
-calls it ecstatic, and new readers given nothing from the last report agree.
+| What happened | What the next person needs to hear |
+| --- | --- |
+| Jo tries Sales, doubles back, searches for “counter” and rings up the light in the browser sample. | **Jo recovered unaided.** Search rescued a confusing first choice. |
+| Jo decides the software is for factories and leaves. Later we open the counter for Jo, who loves it. | **We lost Jo on the site.** The sale took our help. Would a shopkeeper recognize their business here? |
+| Jo picks the Mac download. We hand over a running copy. Jo finds the counter. | **Download and installation are untested.** Can a shopkeeper get from that choice to a working app? |
+
+The download link could be broken in all three. When making a trial faster, ask whose
+time you saved. Reusing a build saves us a compile. Handing Jo a running copy takes away
+the chance to find out where getting started goes wrong.
+
+Five checks, and all five are needed.
+
+**The [cold journey](journey.md)** is the main one. Each reader starts as one
+[person](personas.md) with a reason to look today and no knowledge of Bomcad. Let them
+decide what to try, what to distrust, when they have enough and when to leave. A reader who
+leaves has finished the job. To pass, every reader must freely choose Bomcad, meet that need
+without a guide, find nothing written for someone else and call it ecstatic. Fresh readers
+given nothing from the previous visit must agree.
 
 **The copy read.** Hand a reader every word a person can meet, on the site and in the app, its
 toasts and errors, and its printed and exported documents, and nothing else. Ask them to quote every
@@ -107,21 +120,21 @@ is a place the product fell short.
 
 Three jobs, each in its own session.
 
-- **Holding the bar.** One session keeps every other pointed at this page. It reads each report
-  against the bar, not against the last list, and sends back work a person would not notice.
-  Readers get the product and nothing from the builders; builders get the readers' reports as
-  written. It has a new version released whenever builders land something worth putting in
-  people's hands. It brings the owner the calls only the owner can make, such as spending money and
-  what the site promises, with the evidence. When all five checks pass, it raises the bar: another
-  person, a busier company, a new area, the installer itself.
-- **Reading.** One session runs the five checks with new readers every time and passes their
-  reports on as written. It builds nothing.
-- **Building.** Builders take a report as evidence of how far short the product is, not as its
-  scope. They fix where it was allowed, write a part again from a blank page when patching would
-  keep its shape, and look for the same kind of finding everywhere before handing back. Then new
-  readers go again.
+- **Holding the bar.** Choose the next work from what stands between the person and the outcome.
+  If they walk away, start there. If the trial skips the decision, find out what they would do
+  before drawing a conclusion about the product. Give builders and the owner the same account
+  of how far the person got alone, even in a one-line handoff. Release work worth putting in
+  people's hands. Bring the owner decisions only the owner can make, with the evidence.
+- **Reading.** Stay independent of building. Run the five checks and pass on the readers'
+  reports as written, including refusals. Work explored after help can answer a separate
+  question. It cannot improve the verdict on the unaided visit.
+- **Building.** Fix the problem where the product allowed it and look for it elsewhere. If
+  patching would preserve the problem, start from a blank page. Try a different design with
+  fresh readers facing the same predicament. What did they do differently with no one there
+  to point the way?
 
-The loop runs until every reader is ecstatic. Then the bar goes up.
+Keep going until all five checks pass. Then raise the bar with another person, a busier
+company or a new area.
 
 ## Where it applies
 
