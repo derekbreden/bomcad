@@ -1,5 +1,30 @@
 # First-visit design experiments
 
+## Ruth needs to distinguish two checks for the same amount
+
+Ruth was checking a bank CSV against a client's Excel register. The captured results
+omitted Bomcad. She chose [AccountingToolsLab](https://www.accountingtoolslab.com/tools/bank-reconciliation)
+for its unmatched rows and possible duplicate review. The replay ended at that choice.
+The tool's page says it compares the two files on the device.
+
+In the first Bomcad visit, Ruth opened the sample register looking for Bank feed. The
+guide showed desktop controls that the browser sample didn't offer. A controlled repeat
+showed her where the check number distinguished two equal payments. She tried the
+browser again to see what happened after confirming the match and kept Excel for the client.
+
+The [checkbook guide](../../docs/checkbook/index.html) leads with the whole example from
+an installed workspace. It shows [two $127.40 candidates](../../docs/images/app/books-reconcile-light.webp)
+before confirmation and [check 1425 cleared beside 1426](../../docs/images/app/books-matched-check-light.webp)
+after it. The capture confirmed 1425 in the register and verified that 1426 stayed
+uncleared. The guide links to the temporary register from the deposit example.
+
+In the replay with the full example, Ruth read the checkmark on 1425 and stayed in Excel
+for her client's existing register. She chose to look for a two-file comparison and still
+wanted to see the unmatched lines on both sides. Two readers starting by name came with
+PDF statements. Both recognized that a bank CSV was the input the guide expected and
+left at search. Organic discovery, a standalone comparison of two files, and the native
+launch path for this task remain open.
+
 ## Kelly needs to spot gaps before an ECO review
 
 QA asked again which drawing revision went with a special order. Kelly searched for an

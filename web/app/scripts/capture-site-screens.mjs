@@ -133,12 +133,16 @@ try {
     }
   }
 
-  const slugs = {};
-  for (const profile of ["hardware_d2c", "ag_farm", "cnc_job_shop", "local_service", "enterprise_mfg", "smb_general"]) {
-    const res = await first.request.post(`${base}/api/tenants/seed-sample`, { data: { profile } });
+  async function seedSample(profile, slug) {
+    const res = await first.request.post(`${base}/api/tenants/seed-sample`, { data: { profile, slug } });
     if (!res.ok()) throw new Error(`seed ${profile}: ${res.status()} ${await res.text()}`);
     const body = await res.json();
-    slugs[profile] = body.data?.tenant?.slug ?? body.data?.slug ?? body.tenant?.slug ?? body.slug;
+    return body.data?.tenant?.slug ?? body.data?.slug ?? body.tenant?.slug ?? body.slug;
+  }
+
+  const slugs = {};
+  for (const profile of ["hardware_d2c", "ag_farm", "cnc_job_shop", "local_service", "enterprise_mfg", "smb_general"]) {
+    slugs[profile] = await seedSample(profile);
   }
   console.log("companies", slugs);
 
@@ -436,9 +440,50 @@ try {
     },
     settle: 300,
   });
-  await pair("books-reconcile", "books/banking", cedarRidge, {
-    before: (page) => page.getByTestId("tab-paper-reconcile").click(),
-  });
+  if (!only.size || [...only].some(name => /^books-(reconcile|matched-check)(?:-|$)/.test(name))) {
+    const orchardBank = await seedSample("ag_farm", "orchard-bank-example");
+    const bankOp = async (operation, data) => {
+      const response = await first.request.post(`${base}/api/tenants/${orchardBank}/books/op/books.${operation}`, { data });
+      if (!response.ok()) throw new Error(`${operation}: ${response.status()} ${await response.text()}`);
+    };
+    for (const [number, payee] of [["1425", "Pine Mill Feed"], ["1426", "County Feed Co-op"]]) {
+      await bankOp("checks.write", {
+        issue_method: "handwritten", bank_account_code: "1100", check_number: number,
+        payee_name: payee, date: "2026-12-16", lines: [{ account_code: "6160", amount: "127.40" }],
+      });
+    }
+    await bankOp("statements.import", {
+      account_code: "1100", format: "csv", source_label: "December statement.csv",
+      raw_content: "Date,Description,Amount,Check Number\n2026-12-16,Check 1425,-127.40,1425\n",
+    });
+    await sequence(["books-reconcile", "books-matched-check"], "books/banking", orchardBank, null,
+      async (page, record) => {
+        await page.getByTestId("tab-bank-feed-recon").click();
+        const line = page.getByRole("row").filter({ hasText: "Check 1425" });
+        await line.getByRole("button", { name: "Match", exact: true }).click();
+        const choices = page.getByRole("radiogroup", { name: "Entries with the same amount" });
+        await choices.getByText(/same check number and amount/i).waitFor();
+        const other = choices.getByRole("radio", { name: /1426.*County Feed Co-op/ });
+        await other.waitFor();
+        if (await choices.getByRole("radio", { checked: true }).count()) {
+          throw new Error("The example needs both choices available for review.");
+        }
+        await record("books-reconcile");
+        await choices.getByRole("radio", { name: /1425.*Pine Mill Feed/ }).check();
+        await page.getByTestId("banking-match-confirm-btn").click();
+        await line.getByRole("button", { name: "Unmatch", exact: true }).waitFor();
+        await page.getByTestId("tab-checkbook-register").click();
+        const cleared = page.locator(".register-entry").filter({ hasText: /Pine Mill Feed/ });
+        const outstanding = page.locator(".register-entry").filter({ hasText: /County Feed Co-op/ });
+        await cleared.locator(".ledger-cleared").waitFor();
+        await outstanding.waitFor();
+        if (await outstanding.locator(".ledger-cleared").count()) throw new Error("Check 1426 should still be uncleared.");
+        await record("books-matched-check");
+        await page.getByTestId("tab-bank-feed-recon").click();
+        await line.getByRole("button", { name: "Unmatch", exact: true }).click();
+        await line.getByRole("button", { name: "Match", exact: true }).waitFor();
+      });
+  }
   await pair("books-loan", "books/banking", cedarRidge, {
     before: (page) => page.locator(".register-entry").filter({ hasText: "Combine & Machinery Term Loan" }).first().click(),
     settle: 400,

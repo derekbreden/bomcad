@@ -3,15 +3,15 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Checkbook register · Bomcad Books</title>
-<meta name="description" content="Enter a deposit against an income account, check the running balance and reconcile the bank statement.">
+<title>Checkbook register and bank CSV matching · Bomcad Books</title>
+<meta name="description" content="Compare a bank CSV on your computer with the entries you already keep in Bomcad. Review suggested matches and see which lines still need attention.">
 <link rel="icon" href="../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../brand/favicon-180.png">
 <link rel="stylesheet" href="../site.css">
 <link rel="canonical" href="https://bomcad.com/checkbook/">
-<meta property="og:title" content="Checkbook register · Bomcad Books">
-<meta property="og:description" content="Enter a deposit against an income account, check the running balance and reconcile the bank statement.">
-<meta property="og:image" content="https://bomcad.com/images/app/books-checkbook-light.webp">
+<meta property="og:title" content="Checkbook register and bank CSV matching · Bomcad Books">
+<meta property="og:description" content="Compare a bank CSV on your computer with the entries you already keep in Bomcad. Review suggested matches and see which lines still need attention.">
+<meta property="og:image" content="https://bomcad.com/images/app/books-reconcile-light.webp">
 <link rel="stylesheet" href="../studios.css">
 <script type="module" src="../studios.js"></script>
 </head>
@@ -26,32 +26,54 @@
 </header>
 <main id="content" class="wrap tone-books">
   <header class="tour-intro">
-    <p class="crumbs"><a href="../books/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="../brand/studios.svg#books"/></svg>Bomcad Books</a><span>/</span>Checkbook register</p>
-    <h1>An ordinary day in the checkbook</h1>
-    <p class="lead">Enter a deposit against an income account, check the running balance and reconcile the bank statement.</p>
-    <a class="button" href="../try/?studio=books#books/banking">Open the checkbook <span aria-hidden="true">→</span></a><p class="free">Temporary sample · No sign-up</p>
+    <p class="crumbs"><a href="../books/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="../brand/studios.svg#books"/></svg>Bomcad Books</a><span>/</span>Checkbook register and bank CSV matching</p>
+    <h1>Check your register against the bank</h1>
+    <p class="lead">Compare a bank CSV on your computer with the entries you already keep in Bomcad. Review suggested matches and see which lines still need attention.</p>
+    <div class="actions record-options"><div>
+            <a class="button" href="../?studio=books#get">Get the desktop app</a>
+            <p class="free">Your register stays on your computer.</p>
+          </div><div>
+            <a class="button quiet" href="#bank-matching">See the worked example</a>
+            <p class="free">Two equal checks and one bank debit.</p>
+          </div></div>
   </header>
-  <section class="step">
+  <section class="step" id="bank-matching">
       <div class="lesson">
         <p class="eyebrow">Cedar Ridge Orchard <span>/</span> 1 of 3</p>
-        <h2>Find the last transaction</h2>
-        <p>Open Farm Checking. Each row shows what changed and the balance that followed. Select a payment to see how it was split between accounts.</p>
+        <h2>Two checks for the same amount</h2>
+        <p>The statement shows check 1425. Both entries are for $127.40. Use the check number to choose the entry before confirming. In the desktop app, open Bank feed and choose Upload OFX / CSV to review your own statement.</p>
       </div>
-      <div class="illustration"><a class="screen" href="../images/app/books-checkbook-light.webp" aria-label="Enlarge Find the last transaction"
-    style="--x:285;--y:58;--w:1300;--h:855;--trim:54">
+      <div class="illustration"><a class="screen" href="../images/app/books-reconcile-light.webp" aria-label="Enlarge Two checks for the same amount"
+    style="--x:415;--y:298;--w:770;--h:405;--trim:180">
     <picture>
-      <source media="(max-width:40rem) and (prefers-color-scheme:dark)" srcset="../images/app/books-checkbook-mobile-dark.webp">
-      <source media="(max-width:40rem)" srcset="../images/app/books-checkbook-mobile-light.webp">
-      <source media="(prefers-color-scheme:dark)" srcset="../images/app/books-checkbook-dark.webp">
-      <img src="../images/app/books-checkbook-light.webp" width="1600" height="1000" fetchpriority="high" alt="Find the last transaction">
+      <source media="(max-width:40rem) and (prefers-color-scheme:dark)" srcset="../images/app/books-reconcile-mobile-dark.webp">
+      <source media="(max-width:40rem)" srcset="../images/app/books-reconcile-mobile-light.webp">
+      <source media="(prefers-color-scheme:dark)" srcset="../images/app/books-reconcile-dark.webp">
+      <img src="../images/app/books-reconcile-light.webp" width="1600" height="1000" fetchpriority="high" alt="Two checks for the same amount">
     </picture>
     <span class="expand" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg></span>
   </a></div>
     </section><section class="step">
       <div class="lesson">
         <p class="eyebrow">Cedar Ridge Orchard <span>/</span> 2 of 3</p>
+        <h2>Which check still needs to clear?</h2>
+        <p>After you confirm the match, the register marks check 1425 cleared. Check 1426 stays uncleared until its own bank line arrives.</p>
+      </div>
+      <div class="illustration"><a class="screen" href="../images/app/books-matched-check-light.webp" aria-label="Enlarge Which check still needs to clear?"
+    style="--x:285;--y:185;--w:1290;--h:333;--trim:200">
+    <picture>
+      <source media="(max-width:40rem) and (prefers-color-scheme:dark)" srcset="../images/app/books-matched-check-mobile-dark.webp">
+      <source media="(max-width:40rem)" srcset="../images/app/books-matched-check-mobile-light.webp">
+      <source media="(prefers-color-scheme:dark)" srcset="../images/app/books-matched-check-dark.webp">
+      <img src="../images/app/books-matched-check-light.webp" width="1600" height="1000" loading="lazy" alt="Which check still needs to clear?">
+    </picture>
+    <span class="expand" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg></span>
+  </a></div>
+    </section><section class="step">
+      <div class="lesson">
+        <p class="eyebrow">Cedar Ridge Orchard <span>/</span> 3 of 3</p>
         <h2>Record a $425 deposit</h2>
-        <p>Choose Deposit and enter Oak Valley Grain as the payer. Use Grain &amp; Crop Sales, enter $425 and tag the sale to corn. Record the deposit and check that the balance reaches $59,179.05.</p>
+        <p>Choose Deposit and enter Oak Valley Grain as the payer. Use Grain &amp; Crop Sales, enter $425 and tag the sale to corn. Record the deposit and check that the balance reaches $59,179.05. <a class="text-link" href="../try/?studio=books#books/banking">Try a deposit in the sample register →</a></p>
       </div>
       <div class="illustration"><a class="screen" href="../images/app/books-deposit-light.webp" aria-label="Enlarge Record a $425 deposit"
     style="--x:351;--y:138;--w:898;--h:724;--trim:0">
@@ -60,22 +82,6 @@
       <source media="(max-width:40rem)" srcset="../images/app/books-deposit-mobile-light.webp">
       <source media="(prefers-color-scheme:dark)" srcset="../images/app/books-deposit-dark.webp">
       <img src="../images/app/books-deposit-light.webp" width="1600" height="1000" loading="lazy" alt="Record a $425 deposit">
-    </picture>
-    <span class="expand" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg></span>
-  </a></div>
-    </section><section class="step">
-      <div class="lesson">
-        <p class="eyebrow">Cedar Ridge Orchard <span>/</span> 3 of 3</p>
-        <h2>Work down the statement</h2>
-        <p>In the installed app, open Reconcile. Enter the statement date and ending balance, then check off the transactions on the statement. Review any difference before finishing.</p>
-      </div>
-      <div class="illustration"><a class="screen" href="../images/app/books-reconcile-light.webp" aria-label="Enlarge Work down the statement"
-    style="--x:285;--y:58;--w:1300;--h:855;--trim:0">
-    <picture>
-      <source media="(max-width:40rem) and (prefers-color-scheme:dark)" srcset="../images/app/books-reconcile-mobile-dark.webp">
-      <source media="(max-width:40rem)" srcset="../images/app/books-reconcile-mobile-light.webp">
-      <source media="(prefers-color-scheme:dark)" srcset="../images/app/books-reconcile-dark.webp">
-      <img src="../images/app/books-reconcile-light.webp" width="1600" height="1000" loading="lazy" alt="Work down the statement">
     </picture>
     <span class="expand" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg></span>
   </a></div>

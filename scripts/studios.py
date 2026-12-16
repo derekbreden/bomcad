@@ -158,6 +158,14 @@ def bracket_link(revision=""):
     return f'<a class="text-link" href="../try/step/{file}" download="{file}">{label}</a>'
 
 
+def record_options(paths):
+    options = "".join(f'''<div>
+            <a class="button{'' if index == 0 else ' quiet'}" href="{url}">{label}</a>
+            <p class="free">{note}</p>
+          </div>''' for index, (url, label, note) in enumerate(paths))
+    return f'<div class="actions record-options">{options}</div>'
+
+
 def try_it(key, *, bracket=False):
     link = "../" + trial(key)
     action = STARTS[key]["action"]
@@ -170,11 +178,7 @@ def try_it(key, *, bracket=False):
             paths = [(link + "?tab=new", "Fill in an estimate", "Print a copy. Drafts are temporary in the browser."), download]
         else:
             paths = [download, (link, "Try a sample", "Temporary records in your browser.")]
-        options = "".join(f'''<div>
-            <a class="button{'' if index == 0 else ' quiet'}" href="{url}">{label}</a>
-            <p class="free">{note}</p>
-          </div>''' for index, (url, label, note) in enumerate(paths))
-        return f'{example}<div class="actions record-options">{options}</div>'
+        return example + record_options(paths)
     if key == "plate":
         return f'''<div class="actions">{button}
           <a class="text-link" href="../mounting-plate/Motor-mount-A.dxf" download>Profile A (.dxf)</a>
@@ -204,6 +208,8 @@ CROPS = {
     "builds-whole": (511, 0, 1089, 838),
     "builds-delivery": (511, 0, 1089, 838),
     "books-deposit": (351, 138, 898, 724),
+    "books-reconcile": (415, 298, 770, 405),
+    "books-matched-check": (285, 185, 1290, 333),
     "cash-dates": (285, 164, 1300, 820),
     "cash-late": (285, 164, 1300, 820),
     "cash-parts": (285, 164, 1300, 820),
@@ -283,7 +289,8 @@ CROPS = {
 def screenshot(file, alt, *, full=False, eager=False, prefix="../"):
     left, top, width, height = (0, 0, 1600, 1000) if full else CROPS.get(file, (285, 58, 1300, 855))
     trim = {
-        "software-board": 202, "books-checkbook": 54, "jobs": 54, "cad-step": 105, "cad-step-cover": 86,
+        "software-board": 202, "books-checkbook": 54, "books-reconcile": 180, "books-matched-check": 200,
+        "jobs": 54, "cad-step": 105, "cad-step-cover": 86,
         "cad-compare": 116, "cad-adapter-stock": 170, "cad-overlap": 156, "cad-thickness": 172,
         "cad-correction": 158, "cad-verified": 93,
     }.get(file, 0)
@@ -331,8 +338,14 @@ def examples(key):
         selected = 'aria-selected="true"' if not i else 'aria-selected="false" tabindex="-1"'
         tabs.append(f'<button type="button" role="tab" id="{tab}" aria-controls="{file}" {selected}>{escape(label)}</button>')
         start = SCENE_START.get(file, key)
+        get = f"../{invitation(start)}#get"
+        action = STARTS[start]["action"]
+        action_override = ""
+        if file == "books-reconcile":
+            action = "Get the desktop app"
+            action_override = f' data-action-href="{get}" data-action-note="Your register stays on your computer."'
         panels.append(f"""<figure id="{file}" role="tabpanel" aria-labelledby="{tab}"
-          data-trial="../{trial(start)}" data-get="../{invitation(start)}#get" data-action="{STARTS[start]['action']}"{(" hidden" if i else "")}>
+          data-trial="../{trial(start)}" data-get="{get}" data-action="{action}"{action_override}{(" hidden" if i else "")}>
           <figcaption>{escape(detail)}{sample_link(file, key)}</figcaption>
           {screenshot(file, f'{company(start)} · {label}', full=True, eager=not i)}
         </figure>""")
@@ -398,7 +411,15 @@ def tour_page(slug):
     key = tour.studio
     studio = STUDIOS[key]
     start = tour.start or key
-    entry = eco_review() if slug == "engineering-change-orders" else try_it(start, bracket=slug == "step-viewer")
+    if slug == "engineering-change-orders":
+        entry = eco_review()
+    elif slug == "checkbook":
+        entry = record_options([
+            (f"../{invitation(start)}#get", "Get the desktop app", "Your register stays on your computer."),
+            ("#bank-matching", "See the worked example", "Two equal checks and one bank debit."),
+        ])
+    else:
+        entry = try_it(start, bracket=slug == "step-viewer")
     intro = f"""<header class="tour-intro">
     <p class="crumbs"><a href="../{key}/">{icon(key, "../")}Bomcad {studio.name}</a><span>/</span>{escape(tour.title)}</p>
     <h1>{escape(tour.heading)}</h1>
@@ -408,11 +429,15 @@ def tour_page(slug):
     sections = []
     for i, (file, title, text) in enumerate(tour.steps):
         screen = model("../") if slug == "assembly-costing" and i == 0 else screenshot(file, title, eager=not i)
-        sections.append(f"""<section class="step">
+        section_id = ' id="bank-matching"' if file == "books-reconcile" else ""
+        link = sample_link(file, start) if i else ""
+        if slug == "checkbook" and file == "books-deposit":
+            link = f' <a class="text-link" href="../{trial(start)}">Try a deposit in the sample register →</a>'
+        sections.append(f"""<section class="step"{section_id}>
       <div class="lesson">
         <p class="eyebrow">{company(start)} <span>/</span> {i+1} of {len(tour.steps)}</p>
         <h2>{escape(title)}</h2>
-        <p>{escape(text)}{sample_link(file, start) if i else ""}</p>
+        <p>{escape(text)}{link}</p>
       </div>
       <div class="illustration">{screen}</div>
     </section>""")

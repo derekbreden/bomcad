@@ -80,7 +80,7 @@ STUDIOS = {
             ("books-checkbook", "Checkbook", "Open Farm Checking to see the balance after every check, deposit and loan payment."),
             ("cash-late", "Cash plan", "Try a customer payment arriving two weeks late. Find the first day the farm runs short and see which bills land that week."),
             ("books-deposit", "Deposit", "Enter a $425 grain sale and tag it to corn. One deposit can cover several income accounts."),
-            ("books-reconcile", "Reconcile", "In the installed app, enter the ending balance from a statement. Mark each matching item and watch the difference change."),
+            ("books-reconcile", "Match a bank line", "In the desktop app, open Bank feed. If two checks share an amount, use the check numbers to choose which one cleared."),
             ("books-reports", "Schedule F", "Review gross income, expenses and net profit. Open an account to see the entries behind a figure."),
             ("example-sparkline", "Service invoices", "Sparkline’s crew finished four visits worth $720. Open a draft to check the address, work and payment terms."),
         ),
@@ -242,13 +242,13 @@ WORKFLOWS = {
         "cash",
     ),
     "checkbook": Workflow(
-        "books", "Checkbook register", "An ordinary day in the checkbook",
-        "Enter a deposit against an income account, check the running balance and reconcile the bank statement.",
+        "books", "Checkbook register and bank CSV matching", "Check your register against the bank",
+        "Compare a bank CSV on your computer with the entries you already keep in Bomcad. Review suggested matches and see which lines still need attention.",
         "write checks cheque bookkeeping cash transaction journal reconcile reconciliation bank statement checkbook quickbooks deposit",
         (
-            ("books-checkbook", "Find the last transaction", "Open Farm Checking. Each row shows what changed and the balance that followed. Select a payment to see how it was split between accounts."),
+            ("books-reconcile", "Two checks for the same amount", "The statement shows check 1425. Both entries are for $127.40. Use the check number to choose the entry before confirming. In the desktop app, open Bank feed and choose Upload OFX / CSV to review your own statement."),
+            ("books-matched-check", "Which check still needs to clear?", "After you confirm the match, the register marks check 1425 cleared. Check 1426 stays uncleared until its own bank line arrives."),
             ("books-deposit", "Record a $425 deposit", "Choose Deposit and enter Oak Valley Grain as the payer. Use Grain & Crop Sales, enter $425 and tag the sale to corn. Record the deposit and check that the balance reaches $59,179.05."),
-            ("books-reconcile", "Work down the statement", "In the installed app, open Reconcile. Enter the statement date and ending balance, then check off the transactions on the statement. Review any difference before finishing."),
         ),
     ),
     "farm-bookkeeping": Workflow(
