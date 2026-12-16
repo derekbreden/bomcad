@@ -46,7 +46,11 @@ it("links the sample parts to the actual model and measures the mainboard inside
   const digest = new Uint8Array(await webcrypto.subtle.digest("SHA-256", monitor));
   expect(file.sha256).toBe(Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join(""));
   expect(file.size_bytes).toBe(monitor.byteLength);
-  for (const { code, data } of sunpulse.items.items) {
+  const monitorParts = sunpulse.items.items.filter(({ data }) => data.cad_file === file.file_id);
+  expect(new Set(monitorParts.map(({ code }) => code))).toEqual(new Set([
+    "SP-UNIT-01", "SP-CORE-01", "SP-CLAMP-01", "SP-PCBA-01", "SP-ENC-01",
+  ]));
+  for (const { code, data } of monitorParts) {
     expect(data.cad_digest).toBe(file.sha256);
     expect(data.cad_part_id).toBe(code);
   }
