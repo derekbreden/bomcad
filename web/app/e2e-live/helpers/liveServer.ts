@@ -78,7 +78,7 @@ export interface LiveBomcadServer {
    * Injects the real HttpOnly session cookie into the Playwright browser context, navigates to
    * `server.url`, and waits for the live authenticated workspace shell to mount.
    */
-  authenticatePage(page: Page, initialHash?: string): Promise<void>;
+  authenticatePage(page: Page, initialHash?: string, landing?: "company" | "welcome"): Promise<void>;
   /** Gracefully stops `bomcad serve` and deletes the temporary workspace directory. */
   stop(): Promise<void>;
 }
@@ -366,7 +366,7 @@ export async function startLiveBomcadServer(
       });
     };
 
-    const authenticatePage = async (page: Page, initialHash?: string) => {
+    const authenticatePage = async (page: Page, initialHash?: string, landing: "company" | "welcome" = "company") => {
       await page.context().addCookies([
         {
           name: sessionCookieName,
@@ -380,7 +380,8 @@ export async function startLiveBomcadServer(
         ? `${url}/${initialHash.startsWith("#") ? initialHash : `#${initialHash}`}`
         : url;
       await page.goto(target, { waitUntil: "domcontentloaded" });
-      await expect(page.getByRole("combobox", { name: "Company scope selector" })).toBeVisible();
+      await expect(landing === "welcome" ? page.getByTestId("welcome-onboarding-view") :
+        page.getByRole("combobox", { name: "Company scope selector" })).toBeVisible();
     };
 
     return {

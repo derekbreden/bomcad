@@ -264,6 +264,18 @@ WORKFLOWS = {
         ),
         start="counter",
     ),
+    "opening-stock": Workflow(
+        "bom", "Import opening stock", "Can I start with my inventory spreadsheet?",
+        "Turn your stock list into a shelf you can sell from. Try two items from a bike shop or paste your own rows. The browser sample clears on reload.",
+        "import inventory spreadsheet parts stock opening balance CSV Excel paste SKU starting quantity unit cost retail prices bins shop register",
+        (
+            ("opening-sheet", "Start with two rows", "Choose Review example to try four lights and two tubes. For your own list, paste cells with headings or choose a CSV or TSV file. Use one row per new item."),
+            ("opening-review", "Check what the shop owns", "Four lights at $13.50 and two tubes at $4.25 put $62.50 on the shelf. In your company, that goes to inventory and opening equity. Use Match columns if a heading needs a different meaning."),
+            ("opening-stock", "Find item 0012", "Choose Add 2 items. Search for 0012, including both zeroes. The four amber lights are on the wall, priced at $24 each."),
+            ("opening-checkout", "Ring up a light", "Choose Sell. The counter picks up the $24 selling price. The $13.50 cost stays with the stock. In your own company, import your sheet again to keep the items."),
+        ),
+        start="opening",
+    ),
     "parts-inventory": Workflow(
         "bom", "Parts inventory", "Which shelf has the parts?",
         "Compare stock across two plants and decide whether an existing order or a transfer will cover the gap.",

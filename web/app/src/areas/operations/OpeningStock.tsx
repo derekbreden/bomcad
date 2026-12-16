@@ -4,6 +4,7 @@ import { ArrowLeft, FileSpreadsheet, Upload } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { inBrowserSample } from "../../lib/browserSample";
+import { sampleCompanies } from "../../lib/studios";
 import { countOf, formatMoney, todayIsoDate, triggerBlobDownload } from "../../lib/format";
 import { recordSampleMovement } from "./InventorySample";
 import { columns, fields, readSheet, reviewSheet, sheetError, template, type Sheet } from "./stockSheet";
@@ -22,6 +23,7 @@ interface Props {
 }
 
 const pageSize = 25;
+const example = template + "0012,Amber rear light,4,13.50,Wall,ea,24\r\nAV-26,26 inch tube,2,4.25,Front,ea,11.50";
 
 export function OpeningStock({ tenant, company, currency, plants, plantNames, initialPlant, ids, onClose, onSaved }: Props) {
   const client = useQueryClient();
@@ -181,7 +183,16 @@ export function OpeningStock({ tenant, company, currency, plants, plantNames, in
           </div>}
         </>}
       </> : <>
-        <p>Start with the items you already own. Include a part number, item name, quantity and unit cost for each new item.</p>
+        {inBrowserSample && tenant === sampleCompanies.smb_general.slug && !ids.has("0012") && !ids.has("av-26") && !text.trim() && (
+          <div className="opening-value">
+            <div><strong>Try two items</strong><span>Four lights and two tubes</span></div>
+            <button className="btn" disabled={busy} onClick={() => {
+              setText(example);
+              preview(example);
+            }}>Review example</button>
+          </div>
+        )}
+        <p>{inBrowserSample ? "Your sheet stays in this tab. Reloading clears the sample." : "Start with the items you already own."} Include a part number, item name, quantity and unit cost for each new item.</p>
         <div className="opening-actions">
           <button className="btn" disabled={busy} onClick={() => input.current?.click()}><Upload size={14} />Choose CSV or TSV</button>
           <input type="file" ref={input} hidden accept=".csv,.tsv,text/csv,text/tab-separated-values" onChange={e => {
@@ -195,7 +206,7 @@ export function OpeningStock({ tenant, company, currency, plants, plantNames, in
         </div>
         <label className="field">Or paste cells with column headings
           <textarea rows={9} className="input" value={text} disabled={busy} spellCheck={false}
-            placeholder={"SKU\tItem\tQty\tCost\tShelf\nB-12\tBlue bell\t3\t4.75\tFront"}
+            placeholder={"SKU,Item,Qty,Cost,Shelf\nB-12,Bell,3,4.75,Front"}
             onChange={e => { setText(e.target.value); setError(""); }} />
         </label>
       </>}

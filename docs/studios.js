@@ -51,7 +51,9 @@ if (entrance && task?.studio === chosen) {
   const heading = document.getElementById("get-title");
   heading.prepend(entrance.querySelector("svg").cloneNode(true));
   heading.append(" · " + task.name);
-  heading.nextElementSibling.textContent = "To start with your own records, choose “Your company” and set “Open in” to “" + task.label + "”. You can also choose “" + task.label + "” on the first screen to try " + task.company + ".";
+  heading.nextElementSibling.textContent = choice === "opening"
+    ? "Choose “Your company” and set “Open in” to “Inventory”. Select “Import opening stock” and use your original sheet. Your trial stays in this browser."
+    : "To start with your own records, choose “Your company” and set “Open in” to “" + task.label + "”. You can also choose “" + task.label + "” on the first screen to try " + task.company + ".";
   const back = document.querySelector(".back-to-sample");
   const query = new URLSearchParams({ studio: chosen, start: choice });
   back.href = "try/?" + query + "#" + task.route;

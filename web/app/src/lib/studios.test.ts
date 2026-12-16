@@ -30,6 +30,17 @@ describe("Studio navigation", () => {
     expect(resolveRouteTarget(route)).toMatchObject({ destination, navHints: { [key]: id } });
   });
 
+  it("takes a new shop straight to the opening stock sheet and carries it into setup", () => {
+    const address = new URLSearchParams("studio=bom&start=opening");
+    const hash = "#" + requestedStart(address)?.route;
+    const shop = sampleCompany("smb_general");
+    expect(resolveRouteTarget(hash)).toMatchObject({
+      destination: "ops.inventory", navHints: { "bomcad.inventory.tab": "opening" },
+    });
+    expect(sampleAt("ops.inventory", linkedSample("ops.inventory", address))).toEqual(shop);
+    expect(sampleDownload("ops.inventory", shop.slug, hash, address)).toBe("?studio=bom&start=opening");
+  });
+
   it("opens the specific lift request from the capital purchases invitation", () => {
     const start = requestedStart(new URLSearchParams("studio=tickets&start=capex"));
     expect(resolveRouteTarget("#" + start?.route)).toMatchObject({

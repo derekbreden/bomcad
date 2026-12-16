@@ -85,16 +85,21 @@ test("a pasted stock sheet opens the new store with reviewed costs and counter p
   const server = await startLiveBomcadServer();
   try {
     const auditor = attachLiveAuditor(page);
-    const tenant = "chainline", company = "US01", date = todayIsoDate();
-    await server.createTenant({ slug: tenant, company_code: company, business_profile: "smb_general", legal_name: "Chainline Bicycles" });
-    await server.authenticatePage(page, "#" + tenant + "/operations/inventory");
+    const tenant = "chainline-bicycles", company = "US01", date = todayIsoDate();
+    await server.authenticatePage(page, "", "welcome");
     const button = (name: string) => page.getByRole("button", { name, exact: true });
     const form = page.getByTestId("opening-stock");
     const requests: unknown[] = [];
     page.on("request", req => {
       if (req.url().endsWith("/ledger/opening-stock")) requests.push(req.postDataJSON());
     });
-    await button("Import opening stock").click();
+    await page.getByTestId("onboarding-choice-own").click();
+    await page.getByLabel("Company name").fill("Chainline Bicycles");
+    await page.getByLabel("Open in", { exact: true }).selectOption({ label: "Opening stock" });
+    await page.screenshot({ path: info.outputPath("setup.png") });
+    await button("Create company").click();
+    await expect(form).toBeVisible();
+    await expect(form.getByRole("button", { name: "Review example" })).toHaveCount(0);
     const data = "SKU,Description,On hand,Cost,Shop sticker\r\n0012,\"Light, rear\",4,13.50,24\r\nAV-26,Tube,2,4.25,11.50";
     await form.locator("input[type=file]").setInputFiles({
       name: "bike-stock.csv", mimeType: "text/csv", buffer: Buffer.from(data + "\r\n0012,Bell,1,8,12"),
