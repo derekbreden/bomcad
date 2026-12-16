@@ -237,7 +237,9 @@ sample company's name. A fresh reader using the same starting situation filled i
 name and saw it on his own $505 estimate. The isolated reader could see the estimate but
 could not reopen its downloaded file or see the system print dialog.
 
-A separate scripted browser check read the document passed to Print and reopened the HTML
-download. The [printed customer copy](evidence/estimates/printed-garage-estimate.png) shows
-the entered business and customer, labor, materials and a $226 total from that check. Organic
-discovery and unaided take-away of the file remain open.
+With the browser able to open the downloaded file, a fresh reader repeated the same search,
+entered $240 in labor and $85 in parts, and reopened the
+[actual customer copy](evidence/estimates/reopened-garage-estimate.png).
+He checked the business name, job, line items and $325 total in the file and chose to keep it.
+A separate scripted check [rendered the document passed to Print](evidence/estimates/printed-garage-estimate.png).
+Organic discovery and use of the system print dialog remain open.

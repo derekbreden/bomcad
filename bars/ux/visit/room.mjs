@@ -8,6 +8,7 @@ import { Desktop, Preview } from "./desktop.mjs";
 import { search, searchPage, origin, results, download } from "./search.mjs";
 
 const chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const documents = "https://downloads.test/";
 
 function asset(base, url) {
   const path = resolve(base, "." + decodeURIComponent(url.pathname));
@@ -25,6 +26,7 @@ export class Room {
     this.searchCapture = searchCapture;
     this.build = JSON.parse(readFileSync(join(home, "build.json")));
     this.desktop = this.build.mode === "Mac" ? new Desktop(home) : new Preview(home);
+    this.documents = new Map();
     this.state = { frames: [], entry, build: this.build, problems: [] };
     this.started = performance.now();
   }
@@ -64,21 +66,27 @@ export class Room {
   watch(page) {
     this.page = page;
     page.on("download", d => {
-      this.pending = (async () => {
-        if (d.url() !== this.localDownload) {
-          this.notice = "Downloaded " + d.suggestedFilename();
-          return;
-        }
-        const file = join(this.home, "download");
-        await d.saveAs(file);
-        this.downloaded = file;
-        this.notice = "Downloaded " + this.build.filename;
-      })().catch(() => this.fault("Download transfer failed."));
+      this.pending = this.keepDownload(d).catch(() => this.fault("Download transfer failed."));
     });
     page.on("dialog", async dialog => {
       this.notice = "Dialog dismissed · " + dialog.message();
       await dialog.dismiss();
     });
+  }
+
+  async keepDownload(downloaded) {
+    if (downloaded.url() === this.localDownload) {
+      const file = join(this.home, "download");
+      await downloaded.saveAs(file);
+      this.downloaded = file;
+      this.notice = "Downloaded " + this.build.filename;
+      return;
+    }
+    const name = downloaded.suggestedFilename();
+    if (new URL(downloaded.url()).origin + "/" === origin && /\.html?$/i.test(name)) {
+      this.documents.set(name, await downloaded.path());
+    }
+    this.notice = "Downloaded " + name;
   }
 
   get localDownload() {
@@ -100,6 +108,12 @@ export class Room {
     if (url.origin + "/" === origin) {
       const path = asset(this.site, url);
       return path ? route.fulfill({ path }) : route.fulfill({ status: 404, body: "Page not found" });
+    }
+    if (url.origin + "/" === documents) {
+      const path = this.documents.get(decodeURIComponent(url.pathname.slice(1)));
+      return path ? route.fulfill({ path, contentType: "text/html; charset=utf-8", headers: {
+        "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:",
+      } }) : route.fulfill({ status: 404, body: "Download not found" });
     }
     if (url.href === download) {
       while (!this.build.readyMs) {
@@ -129,6 +143,13 @@ export class Room {
   async act(action) {
     const [op, ...rest] = action.split(" ");
     const value = rest.join(" ");
+    if (op === "open" && this.documents.has(value)) {
+      this.inApp = false;
+      this.page = await this.context.newPage();
+      await this.page.goto(documents + encodeURIComponent(value), { waitUntil: "domcontentloaded" });
+      this.notice = "Opened " + value;
+      return;
+    }
     if (op === "open" || op === "relaunch") {
       if (!this.downloaded || (op === "open" && value !== this.build.filename)) throw Error("No such download.");
       if (!this.installed) {
@@ -222,7 +243,7 @@ export class Room {
     }
     const url = this.inApp ? "" : this.page.url();
     const surface = this.inApp ? this.build.mode : url.startsWith(search) ? "Search" :
-      url.startsWith(origin + "try/") ? "Trial" : "Site";
+      url.startsWith(origin + "try/") ? "Trial" : url.startsWith(documents) ? "Document" : "Site";
     const data = this.inApp && !this.desktop.page ? Buffer.from(await this.desktop.send({ look: true }), "base64")
       : await (this.inApp ? this.desktop.page : this.page).screenshot({ type: "png", timeout: 5000 });
     if (data.toString("ascii", 1, 4) !== "PNG") throw Error("No screenshot returned.");

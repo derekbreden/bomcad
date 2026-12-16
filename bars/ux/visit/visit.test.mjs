@@ -45,6 +45,34 @@ test("An old or changed download cannot start an app", t => {
   assert.throws(() => new Preview(dir).install(file, expected), /differs/);
 });
 
+test("Opening an HTML download uses the saved document without treating it as an installer", async t => {
+  const path = join(folder(t), "estimate");
+  writeFileSync(path, "<h1>Customer estimate</h1>");
+  let destination;
+  const room = Object.assign(Object.create(Room.prototype), {
+    documents: new Map(),
+    build: { filename: "test.dmg" },
+    server: { address: () => ({ port: 31211 }) },
+    context: { newPage: () => ({ goto: url => { destination = url; } }) },
+  });
+  const download = url => ({ url: () => url, suggestedFilename: () => "Garage estimate.html", path: async () => path });
+  await room.keepDownload(download("blob:https://elsewhere.example/estimate"));
+  await assert.rejects(room.act("open Garage estimate.html"), /No such download/);
+  await room.keepDownload(download("blob:https://bomcad.com/estimate"));
+  assert.equal(room.notice, "Downloaded Garage estimate.html");
+  assert.equal(room.downloaded, undefined);
+  await room.act("open Garage estimate.html");
+  assert.equal(destination, "https://downloads.test/Garage%20estimate.html");
+
+  let response;
+  await room.route({
+    request: () => ({ method: () => "GET", url: () => destination }),
+    fulfill: fulfilled => { response = fulfilled; },
+  });
+  assert.equal(response.path, path);
+  assert.match(response.headers["Content-Security-Policy"], /default-src 'none'/);
+});
+
 test("A captured search keeps the observed order and a choice to leave", async t => {
   const path = join(folder(t), "capture.json");
   const original = {
@@ -100,6 +128,7 @@ test("Only the same starting circumstances compare", () => {
 test("Exits, samples, assisted work, broken controls and scripts stay distinct", () => {
   assert.equal(finding({ ...visit, frames: [{ left: true }] }), "Chose another result");
   assert.equal(finding({ ...visit, frames: [{ surface: "Trial" }] }), "Result in the sample");
+  assert.equal(finding({ ...visit, frames: [{ surface: "Document" }] }), "Result in the downloaded document");
   assert.equal(finding({ ...visit, frames: [{ surface: "Preview" }] }), "Result in the preview");
   assert.equal(finding({ ...visit, problems: ["Control failed"] }), "Study limitation");
   assert.equal(finding({ ...visit, kind: "script" }), "Scripted check");

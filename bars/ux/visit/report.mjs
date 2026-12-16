@@ -21,6 +21,7 @@ export function finding(visit) {
   const surface = frames[report.evidence - 1].surface;
   if (report.outcome === "done") {
     if (surface === "Trial") return "Result in the sample";
+    if (surface === "Document") return "Result in the downloaded document";
     if (surface === "Preview") return visit.build.launch === "browser" ? "Result in the preview" : "Result after sign-in";
     return "Reported a result · " + surface;
   }

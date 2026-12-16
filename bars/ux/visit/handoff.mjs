@@ -51,6 +51,7 @@ export function stopAt(visit) {
   const frame = decisionFrame(visit);
   if (frame.surface === "Mac" || frame.surface === "Preview")
     return frames.find(f => f.surface === frame.surface) === frame ? "First launch" : "App";
+  if (frame.surface === "Document") return "Trial";
   return frame.surface === "Site" && frame === frames.find(f => f.downloaded) ? "Download" : frame.surface;
 }
 
