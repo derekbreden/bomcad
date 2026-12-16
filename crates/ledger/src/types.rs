@@ -740,6 +740,8 @@ pub enum MovementType {
     SalesDelivery,
     /// SAP 551: Scrap write-off (`5120` Scrap/Cycle-Count Variance).
     Scrap,
+    /// Stock already owned when opening the books, offset to opening equity.
+    OpeningStock,
     /// SAP 701 (+ gain) / 702 (- loss): Physical inventory cycle-count adjustment (`5120`).
     CycleCountAdjustment,
     /// SAP 322: Transfer from unrestricted / Q-stock into Quarantine (`1340`).
@@ -778,6 +780,7 @@ impl MovementType {
             Self::StoReceive => "101-STO",
             Self::SalesDelivery => "601",
             Self::Scrap => "551",
+            Self::OpeningStock => "561",
             Self::CycleCountAdjustment => "701/702",
             Self::MoveToQuarantine => "322",
             Self::ReleaseFromQuarantine => "321",
@@ -815,6 +818,7 @@ impl MovementType {
             Self::StoShip => "stock.sto_shipped",
             Self::StoReceive => "stock.sto_received",
             Self::Scrap => "stock.scrapped",
+            Self::OpeningStock => "stock.opened",
             Self::CycleCountAdjustment => "stock.cycle_counted",
             Self::MoveToQuarantine => "stock.quarantined",
             Self::ReleaseFromQuarantine => "stock.released",

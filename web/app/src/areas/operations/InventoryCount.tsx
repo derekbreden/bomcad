@@ -66,6 +66,7 @@ export function InventoryCount({ tenant, company, currency, item, ids, plants, p
   const [kind, setKind] = useState<ItemKind>("purchased");
   const [count, setCount] = useState("");
   const [sellPrice, setSellPrice] = useState("");
+  const [owned, setOwned] = useState(!item);
   const [plant, setPlant] = useState(initialPlant);
   const [positions, setPositions] = useState(item?.positions ?? []);
   const [selection, setSelection] = useState(() => {
@@ -89,9 +90,10 @@ export function InventoryCount({ tenant, company, currency, item, ids, plants, p
   const difference = countDifference(count.trim(), onHand);
   const gain = Number(difference) > 0;
   const price = cost ?? (item && Number(item.unitCost) > 0 ? item.unitCost : "");
-  const opening = !item && !created;
-  const needsValue = opening || (gain && !(Number(selected?.unitCost) > 0));
-  const duplicate = opening && ids.has(part.toLowerCase());
+  const creating = !item && !created;
+  const opening = owned && selection === "new";
+  const needsValue = !item || (gain && !(Number(selected?.unitCost) > 0));
+  const duplicate = creating && ids.has(part.toLowerCase());
   const sameLocation = (p: StockPositionRow) => p.storageLocation.toLowerCase() === location.toLowerCase()
     && p.lotId.toLowerCase() === lotId.toLowerCase() && !p.serialNo;
   const conflict = selection === "new" && locations.some(sameLocation);
@@ -99,7 +101,7 @@ export function InventoryCount({ tenant, company, currency, item, ids, plants, p
   const excluded = positions.filter((p) => p.plant === plant && p.bucket !== "Unrestricted" && Number(p.onHand) > 0);
   const valid = !duplicate && !conflict && !tooFew && name.trim() && part && plant && location && selection && difference
     && (!needsValue || /^\d+(\.\d{1,6})?$/.test(price.trim()))
-    && (!opening || gain) && (!serialNo || count === "0" || count === "1");
+    && ((!!item && !opening) || gain) && (!serialNo || count === "0" || count === "1");
 
   const resetCount = (key: string) => {
     setSelection(key);
@@ -128,17 +130,17 @@ export function InventoryCount({ tenant, company, currency, item, ids, plants, p
     setBusy(true);
     setError("");
     let catalogSaved = created;
-    const newItem = opening ? {
+    const newItem = creating ? {
       id: part, company, sku: part, name: name.trim(), base_unit: unit, kind,
       standard_unit_cost_6dp: price.trim(), default_sell_price: sellPrice ? Number(sellPrice).toFixed(2) : "0.00",
     } : undefined;
-    const reason = `Counted ${count.trim()} ${unit} at ${location} · previous balance ${onHand}`;
+    const reason = opening ? `Opening stock at ${location}` : `Counted ${count.trim()} ${unit} at ${location} · previous balance ${onHand}`;
     try {
       if (inBrowserSample) {
         if (difference !== "0") recordSampleMovement(client, {
           tenant, company, currency, name: name.trim(), part, plant, location, lot: lotId, unit,
           price: needsValue ? price.trim() : selected?.unitCost ?? price.trim(),
-          difference, reason, newItem,
+          difference, reason, newItem, opening,
         });
       } else {
         if (await balanceChanged()) return;
@@ -151,11 +153,11 @@ export function InventoryCount({ tenant, company, currency, item, ids, plants, p
         }
         if (difference !== "0") {
           await bomcadApi.postStockMovement(tenant, {
-            movement_type: gain ? "701" : "702", company, plant, part_id: part, storage_location: location,
+            movement_type: opening ? "561" : gain ? "701" : "702", company, plant, part_id: part, storage_location: location,
             lot_id: lotId || undefined, serial_no: serialNo || undefined, unit, qty: difference,
             expected_on_hand: onHand, expected_reserved: selected?.reserved ?? "0",
             unit_cost: needsValue && gain ? price.trim() : undefined, posting_date: todayIsoDate(),
-            reference: "COUNT", reason,
+            reference: opening ? "OPENING" : "COUNT", reason,
           });
         }
       }
@@ -232,6 +234,12 @@ export function InventoryCount({ tenant, company, currency, item, ids, plants, p
         {count && !difference && <p role="alert">Enter a nonnegative count in numbers.</p>}
         {tooFew && <p role="alert">{selected.reserved} {unit} reserved. Review reservations before reducing this balance.</p>}
         {serialNo && count && count !== "0" && count !== "1" && <p role="alert">Count one or zero for this serial number.</p>}
+        {selection === "new" && <label className="field">Why are you adding this stock?
+          <select className="select" value={opening ? "owned" : "found"} onChange={e => setOwned(e.target.value === "owned")}>
+            <option value="owned">Already on hand when I started my books</option>
+            <option value="found">Extra stock found during a count</option>
+          </select>
+        </label>}
         {needsValue && <div className="stock-entry-pair">
           <label className="field">Unit cost ({currency})
             <input className="input" inputMode="decimal" value={price} required disabled={created} placeholder="Unit cost"
@@ -249,9 +257,9 @@ export function InventoryCount({ tenant, company, currency, item, ids, plants, p
           </label>}
         </div>}
       </fieldset>
-      {opening && difference === "0" && <p role="alert">Enter the opening quantity you have on the shelf.</p>}
-      {difference && selection && !conflict && (!opening || gain) && <div className="stock-entry-summary" aria-live="polite">
-        <span>{opening ? "Opening value" : "Change on shelf"}</span>
+      {(opening || !item) && difference === "0" && <p role="alert">Enter the quantity you have on the shelf.</p>}
+      {difference && selection && !conflict && ((!opening && item) || gain) && <div className="stock-entry-summary" aria-live="polite">
+        <span>{opening ? "Opening inventory and equity" : "Change on shelf"}</span>
         <strong>{!opening ? difference === "0" ? "No change" : `${gain ? "+" : ""}${difference} ${unit}`
           : price && Number.isFinite(Number(price)) ? formatMoney(Number(difference) * Number(price), currency) : "—"}</strong>
       </div>}
@@ -259,7 +267,7 @@ export function InventoryCount({ tenant, company, currency, item, ids, plants, p
       <div className="stock-entry-actions">
         {onClose && <button type="button" className="btn" disabled={busy} onClick={close}>{created ? "Close" : "Cancel"}</button>}
         <button className="btn btn-primary" type="submit" disabled={busy || !valid} data-testid="save-inventory-count">
-          {busy ? "Checking stock…" : opening ? "Add item and count" : difference === "0" ? "Check balance" : "Save count"}
+          {busy ? "Checking stock…" : creating ? "Add item and count" : difference === "0" ? "Check balance" : "Save count"}
         </button>
       </div>
     </form>

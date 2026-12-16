@@ -1266,6 +1266,7 @@ fn infer_sap_code_from_event_type(event_type: &str) -> &'static str {
         "stock.sto_shipped" => "641",
         "stock.sto_received" => "101",
         "stock.scrapped" => "551",
+        "stock.opened" => "561",
         "stock.cycle_counted" => "701",
         "stock.reversed" => "102",
         _ => "501",

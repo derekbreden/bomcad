@@ -52,6 +52,7 @@ interface Movement {
   difference: string;
   reason: string;
   newItem?: ItemRecord;
+  opening?: boolean;
   receipt?: string;
 }
 
@@ -105,12 +106,13 @@ export function recordSampleMovement(client: QueryClient, count: Movement) {
     part_id: part, name, by_plant: byPlant,
     total_unrestricted: byPlant.reduce((sum, p) => sum + Number(p.unrestricted), 0).toString(),
   };
+  const reference = receipt || (count.opening ? "OPENING" : "COUNT");
   const movement: StockMovementDto = {
-    id: `${receipt ? "RCV" : "COUNT"}-${history.length + 1}`, seq: history.length + 1, date: todayIsoDate(), recorded_at: new Date().toISOString(),
-    movement_type: receipt ? "GoodsReceipt" : "CycleCountAdjustment",
-    sap_code: receipt ? "101" : Number(difference) > 0 ? "701" : "702", part_id: part,
+    id: `${receipt ? "RCV" : reference}-${history.length + 1}`, seq: history.length + 1, date: todayIsoDate(), recorded_at: new Date().toISOString(),
+    movement_type: receipt ? "GoodsReceipt" : count.opening ? "OpeningStock" : "CycleCountAdjustment",
+    sap_code: receipt ? "101" : count.opening ? "561" : Number(difference) > 0 ? "701" : "702", part_id: part,
     plant, sloc: location, lot_id: lot || null, qty: difference, unit, unit_cost: price, total_value: Math.abs(change).toFixed(2),
-    currency: count.currency, reference: receipt || "COUNT", reason: count.reason, actor: "Sample", reversed: false,
+    currency: count.currency, reference, reason: count.reason, actor: "Sample", reversed: false,
   };
   if (newItem) {
     const items = [...catalog.items, { id: part, data: newItem, version: 1, archived: false }];

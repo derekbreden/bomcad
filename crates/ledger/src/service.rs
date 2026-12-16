@@ -541,6 +541,7 @@ impl LedgerService {
         let enforce_std_match = matches!(
             movement.movement_type,
             MovementType::GoodsReceiptPo
+                | MovementType::OpeningStock
                 | MovementType::GoodsReceiptFromOrder
                 | MovementType::ByProductReceipt531
         ) || (movement.movement_type == MovementType::CycleCountAdjustment
@@ -667,7 +668,7 @@ impl LedgerService {
                 occurred_at,
                 journal_event_id,
             )?,
-            MovementType::CycleCountAdjustment => Self::build_cycle_count(
+            MovementType::OpeningStock | MovementType::CycleCountAdjustment => Self::build_stock_count(
                 ledger,
                 &part_cfg,
                 &movement,
@@ -3596,7 +3597,7 @@ impl LedgerService {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_cycle_count(
+    fn build_stock_count(
         ledger: &StockLedger,
         part_cfg: &PartValuationConfig,
         m: &MovementRequest,
@@ -3636,7 +3637,19 @@ impl LedgerService {
         let dp = func_ccy.minor_units();
 
         if base_qty.value > Decimal::ZERO {
-            // SAP 701: Inventory gain
+            let opening = m.movement_type == MovementType::OpeningStock;
+            if opening {
+                if m.bucket != StockBucket::Unrestricted || m.unit_cost.is_none() {
+                    return Err(ErpError::Validation(
+                        "Opening stock requires a unit cost and an unrestricted shelf.".into(),
+                    ));
+                }
+                if ledger.position(&key).is_some() {
+                    return Err(ErpError::Validation(
+                        "This shelf already has a stock history for that item. Record a count instead.".into(),
+                    ));
+                }
+            }
             ensure_serial_not_on_hand(ledger, &key)?;
             let gain_class = ledger
                 .position(&key)
@@ -3708,30 +3721,38 @@ impl LedgerService {
                 valuation_method: part_cfg.valuation_method,
             };
 
+            let (label, code, offset) = if opening {
+                ("Opening stock", "561", accounts::COMMON_STOCK)
+            } else {
+                ("Cycle count gain", "701", accounts::SCRAP_CYCLE_VARIANCE)
+            };
             let dr = JournalLine::debit(
                 inv_acct,
                 gain_val,
                 func_ccy,
-                format!("Cycle count gain 701 {}", m.reference),
+                format!("{label} {code} {}", m.reference),
             )
             .with_wbs(eff_wbs.clone())
             .with_part(Some(m.part_id.clone()), m.lot_id.clone());
             let mut cr = JournalLine::credit(
-                accounts::SCRAP_CYCLE_VARIANCE,
+                offset,
                 gain_val,
                 func_ccy,
-                format!("Cycle count variance 701 {}", m.reference),
+                format!("{label} {code} {}", m.reference),
             )
             .with_wbs(eff_wbs.clone())
             .with_part(Some(m.part_id.clone()), m.lot_id.clone());
             cr.cost_center = m.cost_center.clone();
 
-            let (var_acct, var_amt, var_out) =
-                variance_fields(accounts::SCRAP_CYCLE_VARIANCE, -gain_val, func_ccy);
+            let (var_acct, var_amt, var_out) = if opening {
+                (None, None, None)
+            } else {
+                variance_fields(offset, -gain_val, func_ccy)
+            };
 
             let payload = StockEventPayload {
-                movement_type: MovementType::CycleCountAdjustment,
-                sap_code: "701".to_string(),
+                movement_type: m.movement_type,
+                sap_code: code.to_string(),
                 part_id: m.part_id.clone(),
                 posting_date: m.posting_date,
                 reference: m.reference.clone(),

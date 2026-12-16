@@ -350,6 +350,7 @@
         { "aggregate_type": "stock", "event_type": "stock.sto_shipped", "sap_code": "641", "summary": "Stock Transport Order goods issue into InTransit bucket 1390." },
         { "aggregate_type": "stock", "event_type": "stock.sto_received", "sap_code": "101-STO", "summary": "Stock Transport Order goods receipt out of InTransit bucket 1390." },
         { "aggregate_type": "stock", "event_type": "stock.scrapped", "sap_code": "551", "summary": "Scrap write-off posting exact FIFO/Std cost to 5120 Scrap Variance." },
+        { "aggregate_type": "stock", "event_type": "stock.opened", "sap_code": "561", "summary": "Existing shelf stock entered at cost against opening equity." },
         { "aggregate_type": "stock", "event_type": "stock.cycle_counted", "sap_code": "701/702", "summary": "Physical inventory cycle-count adjustment posted to 5120." },
         { "aggregate_type": "stock", "event_type": "stock.quarantined", "sap_code": "322", "summary": "Stock moved into Quarantine bucket 1340 pending QA/MRB." },
         { "aggregate_type": "stock", "event_type": "stock.released", "sap_code": "321", "summary": "Stock released from Quarantine 1340 into Unrestricted, Q-Stock, or Blocked." },

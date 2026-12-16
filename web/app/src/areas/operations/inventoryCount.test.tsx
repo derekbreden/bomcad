@@ -60,9 +60,22 @@ it("shows the first item immediately and retries a failed opening count without 
   await waitFor(() => expect(movements).toHaveLength(1));
   expect(items).toMatchObject([{ id: "M8-HEX-BOLTS", data: { name: "M8 hex bolts", standard_unit_cost_6dp: "0.25", default_sell_price: "0.59" } }]);
   expect(movements[0]).toMatchObject({
-    movement_type: "701", part_id: "M8-HEX-BOLTS", qty: "45", storage_location: "Blue crate", unit_cost: "0.25",
+    movement_type: "561", reference: "OPENING", part_id: "M8-HEX-BOLTS", qty: "45", storage_location: "Blue crate", unit_cost: "0.25",
     expected_on_hand: "0", expected_reserved: "0",
   });
+});
+
+it("uses the count variance for extra items found after opening the books", async () => {
+  const { movements } = shelf([]);
+  await screen.findByText("Count your first item");
+  enter("Item name", "Extra washers");
+  enter("Location", "Blue crate");
+  enter("Quantity counted", "5");
+  enter("Unit cost (USD)", "0.20");
+  fireEvent.change(screen.getByLabelText("Why are you adding this stock?"), { target: { value: "found" } });
+  save();
+  await waitFor(() => expect(movements).toHaveLength(1));
+  expect(movements[0]).toMatchObject({ movement_type: "701", reference: "COUNT", qty: "5" });
 });
 
 it("finds a shelf by location and subtracts from physical stock for that plant and lot alone", async () => {

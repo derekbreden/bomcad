@@ -154,6 +154,7 @@ pub fn parse_movement_type(raw: &str) -> LedgerServiceResult<MovementType> {
         "101-sto" | "101_sto" | "sto_receive" => Ok(MovementType::StoReceive),
         "601" | "sales_delivery" => Ok(MovementType::SalesDelivery),
         "551" | "scrap" => Ok(MovementType::Scrap),
+        "561" | "opening_stock" => Ok(MovementType::OpeningStock),
         "701" | "702" | "cycle_count_adjustment" => Ok(MovementType::CycleCountAdjustment),
         "322" | "move_to_quarantine" => Ok(MovementType::MoveToQuarantine),
         "321" | "release_from_quarantine" => Ok(MovementType::ReleaseFromQuarantine),
@@ -574,7 +575,8 @@ pub fn post_movement(
 
     let mvt_type = parse_movement_type(&req.movement_type)?;
     if (req.expected_on_hand.is_some() || req.expected_reserved.is_some())
-        && (mvt_type != MovementType::CycleCountAdjustment || req.expected_on_hand.is_none())
+        && (!matches!(mvt_type, MovementType::CycleCountAdjustment | MovementType::OpeningStock)
+            || req.expected_on_hand.is_none())
     {
         return Err(LedgerServiceError::Validation(
             "A balance check requires a stock count and the previous quantity on hand.".into(),
