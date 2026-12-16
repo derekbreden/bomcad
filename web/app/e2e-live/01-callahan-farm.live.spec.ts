@@ -299,6 +299,12 @@ test.describe("Callahan Creek Grain & Cattle LLC", () => {
     const check = page.getByRole("row").filter({ has: page.getByRole("cell", { name: "1055", exact: true }) });
     await expect(check).toContainText("Frontier Co-op");
     await expect(check).toContainText("$18,700.00");
+    await expect(check).toContainText("Queued to print");
+    const printReview = page.getByTestId("check-print-confirm");
+    await expect(printReview).toContainText("#1055");
+    await printReview.getByRole("button", { name: "Confirm printed" }).click();
+    await expect(printReview).toBeHidden();
+    await expect(check).toContainText("Printed");
 
     const booksShot = await captureVisualProof(page, "01-callahan-farm", "books");
     expect(fs.statSync(booksShot).size).toBeGreaterThan(5_000);
