@@ -1,5 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { hasProposedAd } from "./search.mjs";
 
 const steps = ["Search", "Site", "Trial", "Download", "First launch", "App"];
 
@@ -8,13 +9,23 @@ export function decisionFrame({ frames, report }) {
   return report && frames[report.evidence - 1];
 }
 
-export function lost({ frames, report }) {
-  return frames.at(-1)?.left || ["left", "stuck"].includes(report?.outcome);
+export function lost(visit) {
+  const { frames, report, searches } = visit;
+  if (frames.at(-1)?.left) return true;
+  if (!["left", "stuck"].includes(report?.outcome)) return false;
+  const frame = decisionFrame(visit);
+  if (frame?.surface !== "Search" || !frame.url) return true;
+  const query = new URL(frame.url).searchParams.get("q")?.trim();
+  return !searches?.some(item => item.query === query && item.unavailable);
 }
 
 function earliest(...stops) {
   return stops.filter(Boolean).sort((a, b) => steps.indexOf(a.step) - steps.indexOf(b.step))[0];
 }
+
+const usedAd = visit => visit.searches?.some(hasProposedAd) ?? false;
+const fromChannel = (stop, paid) => Boolean(stop?.paid) === paid ? stop : undefined;
+export const outsidePaidPlacement = visit => Boolean(visit.paidSearch) && !usedAd(visit);
 
 const circumstances = ["today", "query", "enough", "fallback"];
 
@@ -23,11 +34,11 @@ export function sameQuestion(a, b) {
     circumstances.every(key => a.intent[key] === b.intent[key]);
 }
 
-export function repeat(previous, dir, out) {
+export function repeat(previous, dir, out, paid = false) {
   if (previous.kind !== "reader" || !previous.report) throw Error("Choose a completed reader visit.");
   const intent = Object.fromEntries(circumstances.map(key => [key, previous.intent[key]]));
   const series = previous.series ?? basename(dir);
-  let priority = handoff(previous, dir);
+  let priority = usedAd(previous) === paid ? handoff(previous, dir) : undefined;
   for (const entry of existsSync(out) ? readdirSync(out, { withFileTypes: true }) : []) {
     if (!entry.isDirectory() || !entry.name.startsWith(previous.person + "-")) continue;
     const path = join(out, entry.name, "visit.json");
@@ -39,8 +50,9 @@ export function repeat(previous, dir, out) {
       if (error instanceof SyntaxError || error.code === "ENOENT") continue;
       throw error;
     }
-    if (other?.series !== series || !other.priority?.first || !sameQuestion(previous, other)) continue;
-    if (earliest(priority.first, other.priority.first) === other.priority.first) priority = other.priority;
+    const stop = fromChannel(other?.priority?.first, paid);
+    if (other?.series !== series || !stop || !sameQuestion(previous, other)) continue;
+    if (earliest(priority?.first, stop) === stop) priority = other.priority;
   }
   return { intent, series, priority };
 }
@@ -55,14 +67,14 @@ export function stopAt(visit) {
   return frame.surface === "Site" && frame === frames.find(f => f.downloaded) ? "Download" : frame.surface;
 }
 
-function stopped(visit, dir) {
+function stopped(visit, dir, paid) {
   if (!lost(visit)) return;
   const { frames, report } = visit;
   const choseOther = frames.at(-1)?.left;
   const frame = decisionFrame(visit);
   const decision = choseOther ? "Chose another result" : report.outcome === "left" ? "Left" : "Stuck";
   const reason = (choseOther && frame.note) || report?.doubt || report?.result || frame.notice;
-  return { step: stopAt(visit), visit: basename(dir), screen: frame.id, decision, reason };
+  return { step: stopAt(visit), visit: basename(dir), screen: frame.id, decision, reason, ...(paid ? { paid } : {}) };
 }
 
 function limits({ frames, entry, supplied, build, report, problems }) {
@@ -84,12 +96,14 @@ function limits({ frames, entry, supplied, build, report, problems }) {
 
 export function handoff(visit, dir, earlier) {
   if (visit.kind === "script") return { next: "Scripted check", gaps: [] };
-  const current = stopped(visit, dir);
+  const gaps = limits(visit);
+  if (outsidePaidPlacement(visit)) return { next: "Query outside the tested placement", conditional: true, gaps };
+  const paid = usedAd(visit);
+  const current = stopped(visit, dir, paid);
   const searchUrl = current?.step === "Search" && decisionFrame(visit)?.url;
   const captured = searchUrl && visit.searches?.some(search =>
-    search.capturedAt && !search.proposedPosition && search.query === new URL(searchUrl).searchParams.get("q"));
-  const first = earliest(captured && current, earlier, visit.priority?.first, current);
-  const gaps = limits(visit);
+    search.capturedAt && !search.proposedPosition && search.query === new URL(searchUrl).searchParams.get("q")?.trim());
+  const first = earliest(captured && current, fromChannel(earlier, paid), fromChannel(visit.priority?.first, paid), current);
   if (first && first.visit !== basename(dir)) gaps.push("The earlier stop still needs an unaided check.");
   const next = first ? "Resolve first · " + first.step
     : !visit.report ? "Incomplete visit"

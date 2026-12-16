@@ -30,10 +30,10 @@ node bars/ux/visit.mjs Ray
 ```
 
 The reader sees a controlled search with local results from the current checkout.
-The result itself may answer their question. When working on discovery, run the
-reader’s exact search in a live browser and record what actually appears. If Bomcad
-is missing, keep that finding open while trying the introduction in a controlled
-visit.
+The result itself may answer their question. For acquisition, capture the reader’s exact
+live search and offer a clearly labeled [sponsored result](visit/README.md#replaying-a-live-search)
+among the real alternatives. Compare offers in the same placement. Follow the click to
+see whether the page and the first use deliver what the ad promised.
 
 For a quick design trial, add `--preview`. A reader who chooses to download gets
 the current interface in Chrome with a fresh local server. Use the default Mac

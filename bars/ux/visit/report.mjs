@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, relative } from "node:path";
-import { escape as html } from "./search.mjs";
-import { decisionFrame, handoff, keepFirst, lost, sameQuestion, stopAt } from "./handoff.mjs";
+import { escape as html, hasProposedAd } from "./search.mjs";
+import { decisionFrame, handoff, keepFirst, lost, outsidePaidPlacement, sameQuestion, stopAt } from "./handoff.mjs";
 
 export function readVisit(dir) {
   const visit = JSON.parse(readFileSync(join(dir, "visit.json")));
@@ -15,6 +15,7 @@ export function readVisit(dir) {
 export function finding(visit) {
   const { frames, report, kind, problems } = visit;
   if (kind === "script") return "Scripted check";
+  if (outsidePaidPlacement(visit)) return "Query outside the tested placement";
   if (frames.at(-1)?.left) return "Chose another result";
   if (!report) return "Incomplete visit";
   if (report.outcome === "study limit" || (problems.length && !lost(visit))) return "Study limitation";
@@ -37,9 +38,11 @@ const badge = (label, value) => `<div><dt>${label}</dt><dd>${html(value)}</dd></
 function column(v, title, path, priority) {
   const { frames, report: r, build } = v;
   const searches = [...new Map(v.searches?.map(s => [s.query, s])).values()];
-  const searchLabels = searches.some(s => s.capturedAt) ? searches.map(({ query, proposedPosition, capturedAt }) => {
-    const label = proposedPosition ? `Search replay · Proposed result at position ${proposedPosition}`
-      : capturedAt ? "Captured search" : "Study results";
+  const searchLabels = searches.some(s => s.capturedAt || s.unavailable) ? searches.map(search => {
+    const { query, proposedPosition, capturedAt, unavailable } = search;
+    const label = hasProposedAd(search) ? `Sponsored replay · Proposed result at position ${proposedPosition}`
+      : proposedPosition ? `Search replay · Proposed result at position ${proposedPosition}`
+      : capturedAt ? "Captured search" : unavailable ? "Live results unavailable" : "Study results";
     const parts = [label];
     if (searches.length > 1 || query !== v.intent?.query) parts.push(query);
     if (capturedAt) parts.push(capturedAt.replace("T", " ").slice(0, 16) + " UTC");

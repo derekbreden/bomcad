@@ -57,6 +57,13 @@ side by side and link to the earlier pictures, so keep the evidence directories 
 
 ## Replaying a live search
 
+Use `--live-search BROWSER` to capture during a visit. Select your Mac’s Chrome from
+`browse status` and pass its browser ID. The capture opens each new query in its own
+background tab, records the web results and closes the tab. The reader sees the results
+in the usual study browser, including any searches they choose to try next.
+`visit.json` keeps each query, capture time and result list. If the browser stops returning
+results, the report records the interruption.
+
 Capture the visible results in a browser for the reader’s exact query. Keep the query,
 capture time in ISO format and ordered results in a JSON file. Each result has a
 `title`, a `url` and, when the result shows one, a `description`. The top-level keys
@@ -76,6 +83,11 @@ To try an offer among those same results, insert it in a copy of the capture and
 `proposedPosition` to its one-based position in the list. Keep the original capture for
 the live result order. The reader sees the offer as a result. The replay identifies its
 position as part of the study.
+
+For paid search, set `sponsored: true` on the offer so the reader sees the Sponsored label.
+Compare offers at the same position, with the captured alternatives still in order. Follow
+the offer through the page it opens and judge the result it promised. A reader who searches
+outside the tested placement gives evidence about the queries to target.
 
 ## Measuring the loop
 

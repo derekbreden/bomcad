@@ -5,7 +5,7 @@ import { join, resolve, sep } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { once } from "node:events";
 import { Desktop, Preview } from "./desktop.mjs";
-import { search, searchPage, origin, results, download } from "./search.mjs";
+import { search, searchPage, origin, results, download, hasProposedAd } from "./search.mjs";
 
 const chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const documents = "https://downloads.test/";
@@ -18,16 +18,18 @@ function asset(base, url) {
 }
 
 export class Room {
-  constructor(dir, home, entry = "match", searchCaptures = []) {
+  constructor(dir, home, entry = "match", searchCaptures = [], liveSearch) {
     this.dir = dir;
     this.home = home;
     this.entry = entry;
     this.site = join(home, "site");
     this.searchCaptures = searchCaptures;
+    this.liveSearch = liveSearch;
     this.build = JSON.parse(readFileSync(join(home, "build.json")));
     this.desktop = this.build.mode === "Mac" ? new Desktop(home) : new Preview(home);
     this.documents = new Map();
-    this.state = { frames: [], entry, build: this.build, problems: [] };
+    const paidSearch = searchCaptures.some(hasProposedAd);
+    this.state = { frames: [], entry, build: this.build, problems: [], ...(paidSearch ? { paidSearch } : {}) };
     this.started = performance.now();
   }
 
@@ -98,11 +100,24 @@ export class Room {
     const url = new URL(req.url());
     if (!["GET", "HEAD"].includes(req.method())) return route.abort();
     if (url.origin + "/" === search) {
-      const q = url.searchParams.get("q") ?? "";
-      const capture = this.searchCaptures.find(item => item.query === q.trim());
-      const list = capture?.list ?? results(this.site, q, this.entry);
+      if (url.pathname !== "/") return route.abort();
+      const q = url.searchParams.get("q")?.trim() ?? "";
+      let capture = this.searchCaptures.find(item => item.query === q);
+      if (!capture && q && this.liveSearch && req.isNavigationRequest()) {
+        if (!this.captureUnavailable) {
+          try {
+            capture = await this.liveSearch(q);
+            this.searchCaptures.push(capture);
+          } catch {
+            this.captureUnavailable = true;
+          }
+        }
+        if (!capture) this.fault("Live search results were unavailable.");
+      }
+      const unavailable = this.captureUnavailable && !capture;
+      const list = unavailable ? [] : capture?.list ?? results(this.site, q, this.entry);
       this.state.searches ??= [];
-      this.state.searches.push({ query: q, list, capturedAt: capture?.capturedAt, proposedPosition: capture?.proposedPosition });
+      this.state.searches.push({ query: q, list, unavailable, capturedAt: capture?.capturedAt, proposedPosition: capture?.proposedPosition });
       return route.fulfill({ contentType: "text/html", body: searchPage(q, list) });
     }
     if (url.origin + "/" === origin) {
@@ -178,7 +193,9 @@ export class Room {
     if (action === "wait") return wait(900);
     if (op === "search") {
       this.inApp = false;
-      return this.page.goto(search + "?q=" + encodeURIComponent(value), { waitUntil: "domcontentloaded" });
+      return this.page.goto(search + "?q=" + encodeURIComponent(value), {
+        waitUntil: "domcontentloaded", timeout: this.liveSearch ? 30000 : undefined,
+      });
     }
     if (!this.inApp && op === "back") {
       const tabs = this.context.pages();

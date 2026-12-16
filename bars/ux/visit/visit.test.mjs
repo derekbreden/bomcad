@@ -116,10 +116,49 @@ test("Captured searches preserve a refinement and the choice to leave", async t 
   const proposed = await route(search + "?q=" + encodeURIComponent(original.query));
   assert.equal(proposed.body, page.body);
   assert.equal(room.state.searches.at(-1).proposedPosition, 2);
+  const sponsored = { ...original, proposedPosition: 2, list: [original.list[0], { ...original.list[1], sponsored: true }] };
+  writeFileSync(path, JSON.stringify(sponsored));
+  room.searchCaptures = [readSearchCapture(path)];
+  const paid = await route(search + "?q=" + encodeURIComponent(original.query));
+  assert.match(paid.body, /Curve calculator[^]*>Sponsored<[^]*Bomcad model viewer/);
+  assert.equal(room.state.searches.at(-1).list[1].sponsored, true);
   writeFileSync(path, JSON.stringify({ ...original, proposedPosition: 3 }));
   assert.throws(() => readSearchCapture(path), /position in the result list/);
   writeFileSync(path, JSON.stringify({ ...original, list: [{ title: "Local file", url: "file:///tmp/example" }] }));
   assert.throws(() => readSearchCapture(path), /public web URLs/);
+});
+
+test("Live search keeps a captured query and records an unavailable refinement as a study limitation", async () => {
+  const asked = [];
+  const first = "Find the right check";
+  const room = Object.assign(Object.create(Room.prototype), {
+    searchCaptures: [], state: { problems: [] },
+    liveSearch: async query => {
+      asked.push(query);
+      if (query !== first) throw Error("Browser unavailable.");
+      return { query, capturedAt: "2026-12-16T09:27:18.000Z",
+        list: [{ title: "Check register worksheet", description: "", url: "https://bank.example/register" }] };
+    },
+  });
+  const searchUrl = query => search + "?q=" + encodeURIComponent(query);
+  const route = async query => {
+    let response;
+    await room.route({
+      request: () => ({ method: () => "GET", url: () => searchUrl(query), isNavigationRequest: () => true }),
+      fulfill: fulfilled => { response = fulfilled; },
+    });
+    return response.body;
+  };
+  assert.match(await route(first), /Check register worksheet/);
+  assert.match(await route(first), /Check register worksheet/);
+  assert.match(await route("More detail"), /No results on this page/);
+  assert.match(await route("Try one more"), /No results on this page/);
+  assert.deepEqual(asked, [first, "More detail"]);
+  const visit = reader(["Search", "Search"], "left");
+  visit.frames.at(-1).url = searchUrl("Try one more");
+  Object.assign(visit, room.state);
+  assert.equal(finding(visit), "Study limitation");
+  assert.equal(handoff(visit, "missing").first, undefined);
 });
 
 const visit = {
@@ -217,13 +256,35 @@ test("An observed search choice supplies the reason when search is still first",
   const out = folder(t);
   const captured = record(out, replay);
   replay.searches[0].proposedPosition = 2;
-  replay.searches.push({ query: "Part names", capturedAt: "2026-12-16T09:28:18Z" }, { query: "Fasteners" });
-  assert.equal(handoff(replay, "proposed", next.first).first.visit, "captured");
+  replay.searches.push({ query: "Part names", capturedAt: "2026-12-16T09:28:18Z" }, { query: "Fasteners" },
+    { query: "Replacement part", capturedAt: "2026-12-16T09:29:18Z", proposedPosition: 1, list: [{ sponsored: true }] });
+  assert.equal(handoff(replay, "proposed", next.first).first.visit, "proposed");
   const html = readFileSync(report(out, [{ dir: captured }, { dir: record(out, replay) }]), "utf8");
   assert.match(html, /Captured search · 2026/);
   assert.match(html, /Search replay · Proposed result at position 2 · Parts/);
   assert.match(html, /Captured search · Part names/);
   assert.match(html, /Study results · Fasteners/);
+  assert.match(html, /Sponsored replay · Proposed result at position 1 · Replacement part/);
+});
+
+test("A captured choice without an ad does not block a paid acquisition visit", t => {
+  const out = folder(t);
+  const unpaid = reader(["Search", "Search"], "study limit");
+  unpaid.frames[0].url = search + "?q=Parts";
+  unpaid.frames[1].left = true;
+  unpaid.searches = [{ query: "Parts", capturedAt: "2026-12-16T09:27:18Z" }];
+  const original = record(out, unpaid);
+  assert.equal(repeat(unpaid, original, out, true).priority, undefined);
+  const differentQuery = { ...unpaid, paidSearch: true };
+  assert.equal(finding(differentQuery), "Query outside the tested placement");
+  assert.equal(handoff(differentQuery, "outside", handoff(unpaid, original).first).first, undefined);
+  const ad = reader(["Search", "Site"], "done");
+  ad.searches = [{ ...unpaid.searches[0], proposedPosition: 1, list: [{ sponsored: true }] }];
+  assert.equal(handoff(ad, "paid", handoff(unpaid, original).first).first, undefined);
+  const leftAfterAd = { ...ad, report: { outcome: "left", evidence: 2 } };
+  const paidStop = handoff(leftAfterAd, "left", handoff(unpaid, original).first).first;
+  assert.equal(paidStop.step, "Site");
+  assert.equal(handoff(ad, "next", paidStop).first, paidStop);
 });
 
 test("Recovering alone, a skipped step and broken controls do not establish a product failure", () => {

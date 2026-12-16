@@ -1,5 +1,30 @@
 # First-visit design experiments
 
+Acquisition studies begin with a sponsored offer on the reader’s own query. The
+captured results give that offer real alternatives to compete with.
+
+## Paid search for two jobs from Ray’s van
+
+On Friday, Ray wanted to find a kitchen repair that still needed paying. He searched for
+“simple invoice maker Mac track unpaid invoices no subscription.” Two sponsored offers
+occupied the same first position above the captured results. One offered a free Mac
+invoice maker. The other named the Open balance Ray wanted to see. Both readers chose
+the ad, entered a fictional $185 job and found it unpaid after reopening the Mac app.
+The [invoice guide](../../docs/service-invoices/index.html) gives the desktop price beside
+the download. A repeat with the Open balance offer recognized the price at that link and
+reopened a $185 past-due invoice. The account name came from the test Mac.
+
+For a garage workshop quote, Ray searched “free printable electrical estimate template
+Mac.” The same sponsored offer promised labor and materials, a printable customer copy and
+no account. The [quoting guide](../../docs/quoting-software/index.html) showed the way to a
+form and a file he could keep. That reader reopened a customer-named copy for $1,349.
+The reader who landed directly on the form hesitated at the temporary sample, chose the
+download and reopened a $1,397 draft in the preview. That visit ended before verifying a
+printable file. The printable-estimate test uses the guide as its destination.
+A repeat for “free electrician estimate template Mac” reopened the $447 customer copy.
+A reader starting by name searched “simple electrician estimate template Mac free,”
+outside the exact placements supplied in that visit.
+
 ## Ruth needs to distinguish two checks for the same amount
 
 Ruth was checking a bank CSV against a client's Excel register. The captured results
@@ -22,8 +47,8 @@ In the replay with the full example, Ruth read the checkmark on 1425 and stayed 
 for her client's existing register. She chose to look for a two-file comparison and still
 wanted to see the unmatched lines on both sides. Two readers starting by name came with
 PDF statements. Both recognized that a bank CSV was the input the guide expected and
-left at search. Organic discovery, a standalone comparison of two files, and the native
-launch path for this task remain open.
+left at search. A standalone comparison of two files and the native launch path for this
+task remain open.
 
 ## Kelly needs to spot gaps before an ECO review
 
@@ -36,7 +61,7 @@ When the proposed result named all four columns, Kelly stopped at search and too
 headings back to Jira. A reader who started with only the persona and chose a different
 query opened the [review example](evidence/eco-search/review-columns.png). She planned
 to flag blanks in Jira and verify release in PDM before answering QA. A scripted check
-downloaded the CSV and matched its headings to the page. Organic discovery remains open.
+downloaded the CSV and matched its headings to the page.
 
 ## Jerry wants to trace a feed receipt before recommending a switch
 
@@ -49,8 +74,7 @@ With the existing farm guide inserted second, a fresh reader chose Bomcad for th
 checkbook and a way to trace a check to Schedule F. Jerry recorded a $125 feed check with
 the receipt number, then verified that the same amount appeared on [line 16 of the sample
 report](evidence/farm-search/feed-on-schedule-f.png). He would show this to a caller and
-keep their books in place until he could verify their own records on a Mac. Discovery in
-live search and recovery of personal records remain open.
+keep their books in place until he could verify their own records on a Mac.
 
 A reader starting by name added “no subscription” to his query. In the recorded results,
 Bomcad was absent. He chose Michigan State Extension to check costs and Mac compatibility.
@@ -62,8 +86,7 @@ He still wanted to verify permanent records on a Mac.
 
 The [farm guide](../../docs/farm-bookkeeping/index.html) gives the price before offering the
 sample. A fresh reader with only the persona traced his $187.43 feed check to line 16 and
-recommended the sample for the caller. Organic discovery and personal records on a Mac
-remain open.
+recommended the sample for the caller. Personal records on a Mac remain untested.
 
 ## Which earlier fix applies to Shari’s blocked order?
 
@@ -194,7 +217,7 @@ list.
 A scripted check downloaded and reopened the [paper portal](evidence/tunnel/paper-portal.png)
 and verified its 50 mm scale line. The readers finished with useful dimensions and chose
 their own physical check. The calculations cover a rectangular car on a steady curve.
-Natural ranking and the fit on a physical track remain open.
+Fit on a physical track remains untested.
 
 ## Can Jo tell a caller to make the drive?
 
@@ -296,4 +319,4 @@ A reader starting by name reopened his $505 copy and wanted to find it by custom
 the follow-up, Ray picked the filename that started with the customer and reopened
 the $745 copy. The browser drafts were temporary in both visits.
 A separate scripted check [rendered the document passed to Print](evidence/estimates/printed-garage-estimate.png).
-Organic discovery and use of the system print dialog remain open.
+The system print dialog remains untested.

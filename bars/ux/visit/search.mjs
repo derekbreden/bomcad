@@ -1,12 +1,22 @@
+import { execFile } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { promisify } from "node:util";
 
 export const search = "https://search.test/";
 export const origin = "https://bomcad.com/";
 export const download = "https://github.com/derekbreden/bomcad/releases/latest/download/Bomcad-mac.dmg";
+const run = promisify(execFile);
 
 export function readSearchCapture(path) {
-  const { query, capturedAt, list, proposedPosition } = JSON.parse(readFileSync(path, "utf8"));
+  return searchCapture(JSON.parse(readFileSync(path, "utf8")));
+}
+
+export function hasProposedAd({ list, proposedPosition }) {
+  return proposedPosition > 0 && list?.[proposedPosition - 1]?.sponsored === true;
+}
+
+function searchCapture({ query, capturedAt, list, proposedPosition }) {
   if (typeof query !== "string" || !query.trim() ||
       typeof capturedAt !== "string" || !Number.isFinite(Date.parse(capturedAt)) || !Array.isArray(list)) {
     throw Error("A search capture needs the query, capture time and ordered results.");
@@ -17,10 +27,11 @@ export function readSearchCapture(path) {
   }
   const site = new URL(origin);
   const entries = list.map(result => {
-    const { title, description = "", url: address } = result ?? {};
+    const { title, description = "", url: address, sponsored = false } = result ?? {};
     if (typeof title !== "string" || !title.trim() || typeof description !== "string" || typeof address !== "string") {
       throw Error("Each captured result needs a title, URL and optional description.");
     }
+    if (typeof sponsored !== "boolean") throw Error("Use a boolean to mark a sponsored result.");
     const url = new URL(address);
     if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
       throw Error("Captured results need public web URLs.");
@@ -30,9 +41,43 @@ export function readSearchCapture(path) {
       url.hostname = site.hostname;
       url.port = "";
     }
-    return { title, description, url: url.href };
+    return { title, description, url: url.href, ...(sponsored ? { sponsored } : {}) };
   });
   return { query: query.trim(), capturedAt: new Date(capturedAt).toISOString(), list: entries, proposedPosition };
+}
+
+function visibleResults() {
+  const entries = new Map();
+  for (const heading of document.querySelectorAll("#search h3")) {
+    const link = heading.closest("a[href]");
+    const title = heading.innerText.trim();
+    if (!link || !title || !link.href.startsWith("http") || entries.has(link.href)) continue;
+    const result = heading.closest(".tF2Cxc, .MjjYud");
+    const description = result?.querySelector(".VwiC3b, [data-sncf]")?.innerText.trim() ?? "";
+    entries.set(link.href, { title, description, url: link.href });
+  }
+  return { list: [...entries.values()].slice(0, 10) };
+}
+
+export async function captureSearch(query, browser) {
+  const target = new URL("https://www.google.com/search");
+  target.searchParams.set("q", query);
+  let tab;
+  try {
+    const parameters = { url: target.href, browser, readOnly: true, allowedOrigins: [target.origin], timeout: 8000 };
+    const opened = JSON.parse((await run("browse", ["navigate", "--json", JSON.stringify(parameters)], { timeout: 12000 })).stdout);
+    tab = opened.tab;
+    const destination = new URL(opened.url);
+    if (!tab || opened.challenge || destination.origin !== target.origin || destination.searchParams.get("q") !== query) {
+      throw Error("The browser did not show the requested search.");
+    }
+    const args = ["eval", String(tab), `(${visibleResults})()`, "--timeout", "4000"];
+    const { list } = JSON.parse((await run("browse", args, { timeout: 6000 })).stdout);
+    if (!list?.length) throw Error("No web results were visible.");
+    return searchCapture({ query, list, capturedAt: new Date().toISOString() });
+  } finally {
+    if (tab) await run("browse", ["tabs", "close", "--tab", String(tab)], { timeout: 4000 }).catch(() => {});
+  }
 }
 
 // Synthetic alternatives are exits. There is no second product under evaluation.
@@ -94,9 +139,9 @@ export function searchPage(query, list) {
 header{border-bottom:1px solid #e3e6e9;padding:26px 0}form,main{width:min(670px,90%);margin-left:clamp(5%,12vw,180px)}
 form{display:flex;border:1px solid #ccd0d7;border-radius:26px;padding:12px 20px;box-shadow:0 2px 5px #17395712}
 input{width:100%;font:inherit;border:none}button{background:none;border:0;color:#1853ac;font:inherit;cursor:pointer}
-article{margin:34px 0}small{display:block;color:#576369}a{display:block;font-size:21px;color:#194bb2;text-decoration:none;margin:4px 0}
+article{margin:34px 0}.sponsored{display:block;font-size:14px;margin-bottom:4px}small{display:block;color:#576369}a{display:block;font-size:21px;color:#194bb2;text-decoration:none;margin:4px 0}
 a:hover{text-decoration:underline}@media(max-width:860px){form,main{margin:auto}}
 </style><header><form><input name="q" type="search" value="${escape(query)}" aria-label="Search"><button>Search</button></form></header>
-<main>${list.map(r => `<article><small>${escape(new URL(r.url).hostname)}</small>
+<main>${list.map(r => `<article>${r.sponsored ? '<strong class="sponsored">Sponsored</strong>' : ""}<small>${escape(new URL(r.url).hostname)}</small>
 <a href="${escape(r.url)}">${escape(r.title)}</a>${escape(r.description)}</article>`).join("") || "<p>No results on this page.</p>"}</main></html>`;
 }
