@@ -180,8 +180,12 @@ def try_it(key):
     action = STARTS[key]["action"]
     button = f'<a class="button" href="{link}">{escape(action)} <span aria-hidden="true">→</span></a>'
     if key == "billing":
-        download = (f"../{invitation(key)}#get", "Get the desktop app", "Free to use on your computer. No account needed.")
-        return f'<div class="actions">{workspace_entry(key)}</div>' + record_options([download, (link, "Try a sample", "Temporary records in your browser.")])
+        sample = record_options([(link, "Try a completed visit", "Temporary records in your browser.")])
+        return sample + f'''
+    <div class="actions">
+      {workspace_entry(key)}
+      <a class="text-link" href="../{invitation(key)}#get">Get the desktop app</a>
+    </div>'''
     if key == "inventory":
         return f'''<div class="actions">
       <a class="button" href="{link}">Try the stock sample <span aria-hidden="true">→</span></a>
