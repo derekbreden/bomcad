@@ -3,7 +3,7 @@ use bomcad_erp_core::{
 };
 use bomcad_ledger::{
     StockLedger,
-    inventory_service::LedgerCaller,
+    inventory_service::{LedgerCaller, stock::post_movement},
     service::opening::{OpeningStockRequest, OpeningStockRow, post_opening_stock},
 };
 use bomcad_master::{CompanyRecord, EntityKind, ItemKind, ItemRecord, MasterStore, PlantRecord};
@@ -193,6 +193,7 @@ fn a_bad_line_reports_its_item_and_leaves_no_partial_catalog_stock_or_journal() 
         row("bad", "2", "-0.01"),
         row("bad", "1", "92233720368547758.07"),
         row("bad", "0.0000001", "1"),
+        row("bad", "3.75", "1"),
         row("bad", "2", "0.0000001"),
         row("tube", "2", "4"),
         OpeningStockRow {
@@ -220,6 +221,75 @@ fn a_bad_line_reports_its_item_and_leaves_no_partial_catalog_stock_or_journal() 
         assert_eq!(db.latest_seq().unwrap(), 0);
         no_postings(&db);
     }
+}
+
+#[test]
+fn opening_and_shelf_counts_use_whole_items_and_measured_lengths() {
+    let db = shop(Currency::USD);
+    let owner = Actor::system_admin("Noor");
+    let count = |part: &str, unit: &str, kind: &str, qty: &str, prior: &str| {
+        let movement = serde_json::from_value(json!({
+            "company":"SHOP", "plant":"SHOP-1", "storage_location":"Shelf 2",
+            "part_id":part, "unit":unit, "qty":qty, "unit_cost":"4.00",
+            "movement_type":kind, "expected_on_hand":prior, "posting_date":"2026-12-01"
+        }))
+        .unwrap();
+        post_movement(&db, caller(&owner), movement)
+    };
+    for unit in ["ea", "roll", "pair", "pack", "set"] {
+        let mut fabric = row("FABRIC", "3.75", "4.00");
+        fabric.unit = unit.into();
+        let err = post_opening_stock(&db, caller(&owner), sheet(vec![fabric])).unwrap_err();
+        assert!(err.to_string().contains("whole quantity"), "{err}");
+        assert!(item(&db, "FABRIC").is_none());
+    }
+    assert!(count("BUTTON", "ea", "561", "3.75", "0").is_err());
+    assert!(count("BUTTON", "ea", "701", "3.75", "0").is_err());
+    assert_eq!(db.latest_seq().unwrap(), 0);
+    count("BUTTON", "ea", "561", "4.00", "0").unwrap();
+    let before = db.latest_seq().unwrap();
+    assert!(count("BUTTON", "ea", "702", "-0.25", "4").is_err());
+    assert_eq!(db.latest_seq().unwrap(), before);
+
+    let mut rows = Vec::new();
+    for unit in ["yd", "m", "cm", "in", "ft", "mm"] {
+        let mut fabric = row(&format!("CLOTH-{unit}"), "3.75", "4.00");
+        fabric.unit = unit.into();
+        rows.push(fabric);
+    }
+    let opening = post_opening_stock(&db, caller(&owner), sheet(rows)).unwrap();
+    assert_eq!(opening.total_value, "90.00");
+    assert!(count("CLOTH-yd", "yd", "701", "0.0000001", "3.75").is_err());
+    count("CLOTH-yd", "yd", "702", "-0.125", "3.75").unwrap();
+    let ledger = StockLedger::project(&db, &"SHOP".into()).unwrap();
+    let shelf = ledger
+        .positions()
+        .find(|p| p.base_unit == Unit::Yd)
+        .unwrap();
+    assert_eq!(shelf.on_hand, Decimal::new(3625, 3));
+    assert_eq!(shelf.total_value(), Decimal::new(1450, 2));
+    assert!(ledger.reconcile().is_reconciled);
+}
+
+#[test]
+fn a_count_can_correct_a_fractional_piece_to_a_whole_balance() {
+    let db = shop(Currency::USD);
+    let owner = Actor::system_admin("Noor");
+    let post = |kind: &str, qty: &str, prior: Option<&str>| {
+        let movement = serde_json::from_value(json!({
+            "company":"SHOP", "plant":"SHOP-1", "storage_location":"Shelf 2",
+            "part_id":"TRIM", "unit":"ea", "qty":qty, "unit_cost":"4.00",
+            "movement_type":kind, "expected_on_hand":prior, "posting_date":"2026-12-01"
+        }))
+        .unwrap();
+        post_movement(&db, caller(&owner), movement)
+    };
+    post("101", "3.75", None).unwrap();
+    assert!(post("701", "1", Some("3.75")).is_err());
+    post("701", "0.25", Some("3.75")).unwrap();
+    let ledger = StockLedger::project(&db, &"SHOP".into()).unwrap();
+    assert_eq!(ledger.positions().next().unwrap().on_hand, Decimal::from(4));
+    assert!(ledger.reconcile().is_reconciled);
 }
 
 #[test]

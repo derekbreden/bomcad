@@ -4,7 +4,7 @@ use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use rust_decimal::{Decimal, RoundingStrategy};
 
 use bomcad_erp_core::{
-    AccountCode, Actor, Authorizer, CompanyCode, CostCenter, Currency, ErpError, ErpResult,
+    AccountCode, Actor, Authorizer, CompanyCode, CostCenter, Currency, Dimension, ErpError, ErpResult,
     EventEnvelope, EventFilter, EventId, EventStore, FiscalPeriod, JournalEntry, JournalLine,
     LotId, Money, PartId, PeriodStatus, Permission, PlantId, Qty, SerialNo, WbsId, accounts,
 };
@@ -38,6 +38,20 @@ struct DepletionOutcome {
 }
 
 const UOM_DUST_TOLERANCE: Decimal = Decimal::from_parts(1, 0, 0, false, 12); // 1e-12 base units
+
+fn validate_shelf_count(count: Qty) -> ErpResult<()> {
+    if count.unit.dimension() == Dimension::Count && !count.value.fract().is_zero() {
+        return Err(ErpError::Validation(
+            "Enter a whole quantity for this item.".into(),
+        ));
+    }
+    if count.value.normalize().scale() > 6 {
+        return Err(ErpError::Validation(
+            "Enter the stock count with at most six decimal places.".into(),
+        ));
+    }
+    Ok(())
+}
 
 fn check_single_period_writable(
     store: &dyn EventStore,
@@ -379,12 +393,26 @@ impl LedgerService {
             movement.lot_id.clone(),
             movement.serial_no.clone(),
         );
-        let (on_hand, reserved) = ledger
-            .position(&key)
+        let position = ledger.position(&key);
+        let (on_hand, reserved) = position
             .map(|p| (p.on_hand, p.reserved))
             .unwrap_or_default();
         if on_hand != expected_on_hand || expected_reserved.is_some_and(|r| r != reserved) {
             return Ok(None);
+        }
+        if movement.movement_type == MovementType::CycleCountAdjustment {
+            let config = policy.part_config(&movement.company, &movement.part_id);
+            if let Some(shelf) = position
+                && shelf.base_unit != config.base_unit
+                && !shelf.on_hand.is_zero()
+            {
+                return Err(ErpError::Validation(format!(
+                    "Check the unit for {part}. The shelf uses {} and the catalog uses {}.",
+                    shelf.base_unit, config.base_unit
+                )));
+            }
+            let change = config.to_base_qty(movement.qty)?;
+            validate_shelf_count(Qty::new(on_hand, change.unit).checked_add(change)?)?;
         }
         let prepared = Self::prepare_movement_on_ledger(
             store,
@@ -3649,6 +3677,7 @@ impl LedgerService {
         if base_qty.value > Decimal::ZERO {
             let opening = m.movement_type == MovementType::OpeningStock;
             if opening {
+                validate_shelf_count(base_qty)?;
                 if m.bucket != StockBucket::Unrestricted || m.unit_cost.is_none() {
                     return Err(ErpError::Validation(
                         "Opening stock requires a unit cost and an unrestricted shelf.".into(),
