@@ -1,6 +1,6 @@
 import { PostingAccountSelect, usePostingAccounts, depositRoles } from "./PostingAccountSelect";
 import { creditNumber } from "../receiptAmounts";
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Plus,
@@ -894,6 +894,8 @@ export interface CreateEstimateModalProps {
   onClose: () => void;
 }
 
+type EstimateLine = Pick<DraftInvoiceLine, "id" | "description" | "quantity" | "unit_price">;
+
 export function CreateEstimateModal({ open, onClose }: CreateEstimateModalProps) {
   const { activeTenant, isLiveServerConnected, pushToast, reportApiError } = useAppState();
   const queryClient = useQueryClient();
@@ -904,11 +906,21 @@ export function CreateEstimateModal({ open, onClose }: CreateEstimateModalProps)
   const [customerId, setCustomerId] = useState("");
   const [customerName, setCustomerName] = useState("");
   const [mode, setMode] = useState<"standard" | "qty_breaks">("standard");
-  const [description, setDescription] = useState("");
-  const [qty, setQty] = useState("1");
-  const [unitPrice, setUnitPrice] = useState("500.00");
+  const [lines, setLines] = useState<EstimateLine[]>([
+    { id: "1", description: "", quantity: "1", unit_price: "500.00" },
+  ]);
   const [estimatedTax, setEstimatedTax] = useState("0.00");
   const [submitting, setSubmitting] = useState(false);
+  const nextLineId = useRef(2);
+  const hasMultipleLines = lines.length > 1;
+
+  const addLine = () => {
+    const id = String(nextLineId.current++);
+    setLines((current) => [...current, { id, description: "", quantity: "1", unit_price: "0.00" }]);
+  };
+  const updateLine = (id: string, field: Exclude<keyof EstimateLine, "id">, value: string) => {
+    setLines((current) => current.map((line) => line.id === id ? { ...line, [field]: value } : line));
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -919,15 +931,13 @@ export function CreateEstimateModal({ open, onClose }: CreateEstimateModalProps)
       customer_id: customerId.trim() || contactIdForName("customers", customerName),
       customer_name: customerName.trim() || "Customer",
       mode,
-      lines: [
-        {
-          part_id: "",
-          description: description.trim() || "Quoted Scope",
-          quantity: parseDecimal(qty).toString(),
-          unit_price: parseDecimal(unitPrice).toFixed(2),
-          is_service: true,
-        },
-      ],
+      lines: lines.map((line) => ({
+        part_id: "",
+        description: line.description.trim() || "Quoted Scope",
+        quantity: parseDecimal(line.quantity).toString(),
+        unit_price: parseDecimal(line.unit_price).toFixed(2),
+        is_service: true,
+      })),
       estimated_tax: parseDecimal(estimatedTax).toFixed(2),
     };
 
@@ -1005,8 +1015,9 @@ export function CreateEstimateModal({ open, onClose }: CreateEstimateModalProps)
               }
             >
               <option value="standard">Standard Line Items</option>
-              <option value="qty_breaks">Mutually Exclusive Qty Breaks</option>
+              <option value="qty_breaks" disabled={hasMultipleLines}>Mutually Exclusive Qty Breaks</option>
             </select>
+            {hasMultipleLines && <small className="cell-muted">Remove extra lines to use quantity breaks.</small>}
           </div>
           <div className="field">
             <label htmlFor="est-date">Date</label>
@@ -1050,45 +1061,44 @@ export function CreateEstimateModal({ open, onClose }: CreateEstimateModalProps)
             required
           />
         </div>
-        <div className="field">
-          <label htmlFor="est-desc">Scope Description</label>
-          <input
-            id="est-desc"
-            className="input"
-            placeholder="e.g. Spring Mulch & Bed Edging Package"
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-            required
-          />
+        <div className="card" style={{ margin: 0 }}>
+          <div className="card-header">
+            <span className="card-title">Estimate line items</span>
+            {mode === "standard" && <button type="button" className="btn" onClick={addLine}>
+              <Plus size={12} /> Add line
+            </button>}
+          </div>
+          <div className="card-body" style={{ display: "grid", gap: 10 }}>
+            {lines.map((line, index) => (
+              <div key={line.id} role="group" aria-label={`Estimate line ${index + 1}`}
+                style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "end" }}>
+                <div className="field" style={{ flex: "2 1 190px" }}>
+                  <label htmlFor={`est-desc-${line.id}`}>Description</label>
+                  <input id={`est-desc-${line.id}`} className="input" required
+                    value={line.description} onChange={(e) => updateLine(line.id, "description", e.target.value)} />
+                </div>
+                <div className="field" style={{ flex: "1 1 70px" }}>
+                  <label htmlFor={`est-qty-${line.id}`}>Quantity</label>
+                  <input id={`est-qty-${line.id}`} className="input mono num" inputMode="decimal"
+                    value={line.quantity} onChange={(e) => updateLine(line.id, "quantity", e.target.value)} />
+                </div>
+                <div className="field" style={{ flex: "1 1 105px" }}>
+                  <label htmlFor={`est-price-${line.id}`}>Unit Price ($)</label>
+                  <input id={`est-price-${line.id}`} className="input mono num" inputMode="decimal"
+                    value={line.unit_price} onChange={(e) => updateLine(line.id, "unit_price", e.target.value)} />
+                </div>
+                {hasMultipleLines && <button type="button" className="btn btn-icon btn-ghost"
+                  aria-label={`Remove estimate line ${index + 1}`} onClick={() => setLines((current) => current.filter((row) => row.id !== line.id))}>
+                  <Trash2 size={13} />
+                </button>}
+              </div>
+            ))}
+          </div>
         </div>
-        <div className="form-grid">
-          <div className="field">
-            <label htmlFor="est-qty">Quantity</label>
-            <input
-              id="est-qty"
-              className="input mono num"
-              value={qty}
-              onChange={(e) => setQty(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="est-price">Unit Price ($)</label>
-            <input
-              id="est-price"
-              className="input mono num"
-              value={unitPrice}
-              onChange={(e) => setUnitPrice(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="est-tax">Estimated Tax ($)</label>
-            <input
-              id="est-tax"
-              className="input mono num"
-              value={estimatedTax}
-              onChange={(e) => setEstimatedTax(e.target.value)}
-            />
-          </div>
+        <div className="field">
+          <label htmlFor="est-tax">Estimated Tax ($)</label>
+          <input id="est-tax" className="input mono num" inputMode="decimal"
+            value={estimatedTax} onChange={(e) => setEstimatedTax(e.target.value)} />
         </div>
       </form>
     </DrawerModal>

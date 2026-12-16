@@ -23,7 +23,7 @@ import {
 } from "./components/booksExportUtils";
 import { ChartOfAccountsPanel } from "./components/ChartOfAccountsPanel";
 import { PaperReconcilePanel } from "./components/PaperReconcilePanel";
-import { CreateInvoiceModal, CustomerDepositModal } from "./components/InvoiceModals";
+import { CreateEstimateModal, CreateInvoiceModal, CustomerDepositModal } from "./components/InvoiceModals";
 import { DisposeAssetModal, RegisterFixedAssetModal, RegisterLoanModal, RunDepreciationModal } from "./components/AssetLoanFuelModals";
 import { CheckbookWriteCheckModal } from "./components/CheckbookActionModals";
 import { NewVendorBillModal } from "./components/VendorBillCheckModals";
@@ -147,6 +147,56 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     sessionStorage.clear();
     URL.createObjectURL = origCreateObjectUrl;
     URL.revokeObjectURL = origRevokeObjectUrl;
+  });
+
+  it("saves separate estimate lines and allows quantity breaks only with one line", async () => {
+    const posted: unknown[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (String(input).endsWith("/books/op/books.estimates.create")) {
+        posted.push(JSON.parse(String(init?.body)));
+      }
+      return jsonResp({ ok: true, data: [] });
+    });
+    const onClose = vi.fn();
+    renderLiveView("willow-electric", "local_service", <CreateEstimateModal open onClose={onClose} />);
+    const drawer = within(await screen.findByTestId("create-estimate-drawer"));
+    const priceMode = drawer.getByLabelText("Pricing Mode");
+    const quantityBreaks = drawer.getByRole("option", { name: "Mutually Exclusive Qty Breaks" });
+    expect(quantityBreaks).toBeEnabled();
+    fireEvent.change(priceMode, { target: { value: "qty_breaks" } });
+    expect(drawer.queryByRole("button", { name: "Add line" })).toBeNull();
+    fireEvent.change(priceMode, { target: { value: "standard" } });
+
+    fireEvent.change(drawer.getByLabelText("Customer Name"), { target: { value: "Flint Hollow Workshop" } });
+    fireEvent.click(drawer.getByRole("button", { name: "Add line" }));
+    expect(quantityBreaks).toBeDisabled();
+    const labor = within(drawer.getByRole("group", { name: "Estimate line 1" }));
+    const materials = within(drawer.getByRole("group", { name: "Estimate line 2" }));
+    fireEvent.change(labor.getByLabelText("Description"), { target: { value: "Garage installation labor" } });
+    fireEvent.change(labor.getByLabelText("Quantity"), { target: { value: "3" } });
+    fireEvent.change(labor.getByLabelText("Unit Price ($)"), { target: { value: "95" } });
+    fireEvent.change(materials.getByLabelText("Description"), { target: { value: "Garage lighting materials" } });
+    fireEvent.change(materials.getByLabelText("Quantity"), { target: { value: "2" } });
+    fireEvent.change(materials.getByLabelText("Unit Price ($)"), { target: { value: "150" } });
+    fireEvent.change(drawer.getByLabelText("Estimated Tax ($)"), { target: { value: "32.70" } });
+    fireEvent.click(drawer.getByRole("button", { name: "Save Estimate" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(posted).toMatchObject([{
+      mode: "standard",
+      customer_name: "Flint Hollow Workshop",
+      estimated_tax: "32.70",
+      lines: [
+        { description: "Garage installation labor", quantity: "3", unit_price: "95.00" },
+        { description: "Garage lighting materials", quantity: "2", unit_price: "150.00" },
+      ],
+    }]);
+
+    fireEvent.click(drawer.getByRole("button", { name: "Remove estimate line 2" }));
+    expect(quantityBreaks).toBeEnabled();
+    fireEvent.change(priceMode, { target: { value: "qty_breaks" } });
+    expect(priceMode).toHaveValue("qty_breaks");
+    expect(labor.getByLabelText("Description")).toHaveValue("Garage installation labor");
+    expect(drawer.queryByRole("button", { name: "Add line" })).toBeNull();
   });
 
   it("previews each asset with the chosen date and posts only the reviewed amounts", async () => {
