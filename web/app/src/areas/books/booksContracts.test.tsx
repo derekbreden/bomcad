@@ -184,6 +184,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
 
     fireEvent.click(drawer.getByRole("button", { name: "Add line" }));
     expect(quantityBreaks).toBeDisabled();
+    expect(total).toHaveTextContent("Priced lines subtotal $332.60");
     fireEvent.click(drawer.getByRole("button", { name: "Remove estimate line 2" }));
     expect(quantityBreaks).toBeEnabled();
     fireEvent.click(drawer.getByRole("button", { name: "Add line" }));
@@ -194,8 +195,10 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     expect(materials.getByLabelText("Unit Price ($)")).toHaveValue("");
     fireEvent.submit(save.form!);
     expect(posted).toEqual([]);
-    expect(total).toHaveTextContent("Estimate total —");
+    expect(total).toHaveTextContent("Priced lines subtotal $332.60");
 
+    fireEvent.change(materials.getByLabelText("Unit Price ($)"), { target: { value: "0" } });
+    expect(total).toHaveTextContent("Estimate total $365.30");
     fireEvent.change(materials.getByLabelText("Unit Price ($)"), { target: { value: "149.97" } });
     expect(total).toHaveTextContent("Estimate total $440.28");
     fireEvent.click(save);

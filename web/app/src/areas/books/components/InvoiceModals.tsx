@@ -961,7 +961,7 @@ function EstimateDraft({ open, onClose, onSaved, currency }: CreateEstimateModal
   const unpricedLine = lines.find((line) => !hasUnitPrice(line.unit_price));
   const digits = currencyMinorUnits(currency);
   const currencyLabel = currency === "USD" ? "$" : currency;
-  const pricedLines = lines.map((line) => ({
+  const pricedLines = lines.filter((line) => hasUnitPrice(line.unit_price)).map((line) => ({
     part_id: "",
     description: line.description.trim() || "Quoted Scope",
     quantity: parseDecimal(line.quantity).toString(),
@@ -969,7 +969,10 @@ function EstimateDraft({ open, onClose, onSaved, currency }: CreateEstimateModal
     is_service: true,
   }));
   const tax = mode === "standard" ? estimateMinorUnits("1", parseDecimal(estimatedTax).toString(), digits) : 0n;
-  const total = pricedLines.reduce((sum, line) => sum + estimateMinorUnits(line.quantity, line.unit_price, digits), tax);
+  const subtotal = pricedLines.reduce((sum, line) => sum + estimateMinorUnits(line.quantity, line.unit_price, digits), 0n);
+  const totalLabel = mode === "qty_breaks" ? "Option total"
+    : unpricedLine && pricedLines.length > 0 ? "Priced lines subtotal" : "Estimate total";
+  const displayedTotal = unpricedLine ? subtotal : subtotal + tax;
   const closeDraft = () => {
     if (!submitLocked.current) onClose();
   };
@@ -1038,8 +1041,8 @@ function EstimateDraft({ open, onClose, onSaved, currency }: CreateEstimateModal
       footer={
         <>
           <div role="status" style={{ marginRight: "auto" }}>
-            <span className="cell-muted">{mode === "standard" ? "Estimate total" : "Option total"}</span>{" "}
-            <strong className="money">{unpricedLine ? "—" : formatMoney(moneyString(total, digits), currency)}</strong>
+            <span className="cell-muted">{totalLabel}</span>{" "}
+            <strong className="money">{pricedLines.length > 0 ? formatMoney(moneyString(displayedTotal, digits), currency) : "—"}</strong>
           </div>
           <button type="button" className="btn" onClick={closeDraft} disabled={submitting}>
             Cancel

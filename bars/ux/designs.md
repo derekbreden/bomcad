@@ -14,6 +14,14 @@ The [invoice guide](../../docs/service-invoices/index.html) gives the desktop pr
 the download. A repeat with the Open balance offer recognized the price at that link and
 reopened a $185 past-due invoice. The account name came from the test Mac.
 
+A reader starting by name had two carbon copies in his van. He searched “simple invoice
+tracker for Mac paid and unpaid no subscription” and chose an App Store listing that
+mentioned paid and outstanding invoices. The listing still won when a “Free Mac Invoice
+Maker” ad appeared first. At the same position “See Who Still Owes You” earned the click.
+That reader went through the service invoice guide and the desktop preview to Open
+invoices, then reopened invoice 1842 for Finch Hollow Cottage with $185 still Open. He
+kept the pad for the van and would use this list to track unpaid jobs.
+
 For a garage workshop quote, Ray searched “free printable electrical estimate template
 Mac.” The same sponsored offer promised labor and materials, a printable customer copy and
 no account. The [quoting guide](../../docs/quoting-software/index.html) showed the way to a
@@ -87,6 +95,14 @@ The first price is blank and the form shows the total with tax before saving. In
 disposable desktop check, the two new jobs showed $665.20 and $110.00 before save and
 reopened under their own customers after relaunch. Closing an unsaved estimate kept the
 typed lines. A separate check retried a failed save with the original estimate number.
+
+In a matched private Mac build, a reader followed the landing's first-open cue, checked
+the $710 total before saving and reopened his Birch Kite Workshop estimate. He would make
+the invoice after the work. An unpriced second line briefly hid the $450 labor amount he
+expected to see. The harness mounted and copied the Mac image for this visit.
+The form keeps a subtotal for priced lines while another price is blank. In a disposable
+check, it showed $450.00 with the second price blank and saved $742.70 after both prices
+and $32.70 tax were entered.
 
 A reader starting by name came to bill two finished jobs. He chose InvoiceOffline from
 a different search that did not call for an estimate.
@@ -344,6 +360,29 @@ A scripted check downloaded and reopened the [paper portal](evidence/tunnel/pape
 and verified its 50 mm scale line. The readers finished with useful dimensions and chose
 their own physical check. The calculations cover a rectangular car on a steady curve.
 Fit on a physical track remains untested.
+
+## Max needs to remember which print cleared the curve
+
+Max had three numbered drawbar files and a bench pad. A name-only visit first searched
+for a 3D print project log, then refined to “offline 3D print log Mac app project notes
+no account.” He chose LayerLog after seeing Mac and no account in the result. The replay
+ended at the click. A text file beside his 3MFs was his fallback.
+
+In a matched sponsored replay with the original alternatives, a reader chose a local
+prototype that brought slicer settings and bench notes together. He chose three fictional
+3MFs, marked an r2 test Passed, and downloaded and reopened the HTML log. The record
+showed `drawbar-r2.3mf`, PETG, 0.16 mm layers, four perimeters and his note about clearing
+the 18-inch curve by 2 mm. He chose the portable copy because he wanted the record
+outside his browser. A separate browser check reselected the model and recovered the
+original bytes. The reader stopped at the log. Moving it beside his models and reopening
+the model in PrusaSlicer remain open.
+
+Another reader starting by name had a replacement coupler that still bound. He wanted
+caliper measurements, a photo and the result of each swing test next to its numbered
+file. He already had print settings in PrusaSlicer. He refined to “maker project notebook
+Mac offline project notes measurements revisions” and chose Project Notebook + for specs
+and photos. The settings-led offer stayed out of both searches. His fallback was a text
+file beside each model with the pivot-hole measurement, fit result and next change.
 
 ## Can Jo tell a caller to make the drive?
 
