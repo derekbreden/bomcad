@@ -76,9 +76,14 @@ function escapePattern(value: string) {
 }
 
 export function readInquiry(source: string, items: SalesItem[], customers: SalesCustomer[]) {
-  const email = source.match(/[^\s<>@]+@[^\s<>@]+\.[\w-]+/)?.[0]?.toLowerCase();
-  const customer = customers.find((c) => email && c.email?.toLowerCase() === email)
-    ?? customers.find((c) => c.name && source.toLowerCase().includes(c.name.toLowerCase()));
+  const from = source.match(/^from:[ \t]*(.+)$/im)?.[1]?.trim();
+  const email = from?.match(/[^\s<>@,;]+@[^\s<>@,;]+\.[\w-]+/)?.[0];
+  const signed = source.match(/(?:^|[.!?]\s+)(?:thanks|thank you|regards|best|sincerely)[,!]?\s+([\p{L}][\p{L}’'-]*(?:[ \t]+[\p{L}][\p{L}’'-]*){1,4})(?=[\s(.,]|$)/imu)?.[1];
+  const name = from?.replace(email ?? "", "").replace(/["<>]/g, "").trim() || signed;
+  const matches = customers.filter(c => email
+    ? email.toLowerCase() === c.email?.trim().toLowerCase()
+    : from && name?.toLowerCase() === c.name.trim().toLowerCase());
+  const customer = matches.length === 1 ? matches[0] : undefined;
   const title = source.match(/^subject:[ \t]*(.+)$/im)?.[1]?.trim();
   const codes = new Map<string, SalesItem>();
   for (const item of items) {
@@ -99,5 +104,5 @@ export function readInquiry(source: string, items: SalesItem[], customers: Sales
       }
     }
   }
-  return { customer, title, lines };
+  return { customer, sender: { name, email }, title, lines };
 }

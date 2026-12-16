@@ -246,6 +246,6 @@
 .sq-summary .sq-reprice { margin-top: 12px; text-align: left; white-space: normal; line-height: 1.4; }
 
 @media print {
-  .sq-summary, .sq-change { display: none; }
+  .sq-summary, .sq-change, .sq-inquiry, .sq-import { display: none !important; }
 }
 .sq-shipment { width: 100%; display: grid; gap: 9px; font-size: 13px; white-space: normal; }

@@ -1,18 +1,45 @@
 import { useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import type { CustomerRecord } from "../../types/domain";
 import type { SalesCustomer, SalesItem } from "./SalesQuoteModel";
-import { normalizeOrderUnit } from "./SalesQuoteModel";
+import { normalizeOrderUnit, VALID_UNITS } from "./SalesQuoteModel";
 
-export function NewCustomer({ customers, tenant, company, onClose, onCreated }: {
+async function addRecord<T extends { id: string }>(
+  client: QueryClient, live: boolean, tenant: string, kind: "items" | "customers", record: T,
+) {
+  const master = ["master", tenant, kind];
+  const sales = [kind === "items" ? "master-items-sales" : "master-customers-cpq", tenant];
+  const key = !live && kind === "items" ? master : sales;
+  type List = { items: { id: string; data: T; version: number; archived: boolean }[]; total?: number };
+  const existing = client.getQueryData<List>(key);
+  if (existing?.items.some(row => row.id.toLowerCase() === record.id.toLowerCase())) {
+    throw new Error(kind === "items" ? "That part number is already in the catalog." : "That customer code is already in use.");
+  }
+  const saved = live ? await bomcadApi.createMaster(tenant, kind, record) : undefined;
+  const data = { ...record, id: saved?.id || record.id };
+  if (live) await Promise.all([sales, master].map(queryKey => client.invalidateQueries({ queryKey })));
+  client.setQueryData<List>(key, current => {
+    if (current?.items.some(row => row.id === data.id)) return current;
+    const rows = current?.items ?? [];
+    return {
+      ...current, items: [...rows, { id: data.id, data, version: saved?.version ?? 1, archived: false }],
+      total: Math.max(current?.total ?? 0, rows.length + 1),
+    };
+  });
+  return data;
+}
+
+export function NewCustomer({ live, sender, customers, tenant, company, onClose, onCreated }: {
+  live: boolean; sender?: { name?: string; email?: string };
   customers: SalesCustomer[]; tenant: string; company: string;
   onClose: () => void; onCreated: (customer: CustomerRecord) => void;
 }) {
   const client = useQueryClient();
-  const [name, setName] = useState("");
-  const [email, setEmail] = useState("");
+  const [name, setName] = useState(sender?.name ?? "");
+  const [email, setEmail] = useState(sender?.email ?? "");
+  const [phone, setPhone] = useState("");
   const [terms, setTerms] = useState("30");
   const [code, setCode] = useState(() => {
     let n = customers.length + 101;
@@ -27,14 +54,9 @@ export function NewCustomer({ customers, tenant, company, onClose, onCreated }: 
     try {
       const customer = {
         id: code.trim(), name: name.trim(), email: email.trim() || undefined,
-        company, code: code.trim(), payment_terms_days: Number(terms), customer_tier: "Standard",
+        phone: phone.trim() || undefined, company, code: code.trim(), payment_terms_days: Number(terms), customer_tier: "Standard",
       };
-      const saved = await bomcadApi.createMaster(tenant, "customers", customer);
-      await Promise.all([
-        client.invalidateQueries({ queryKey: ["master-customers-cpq", tenant] }),
-        client.invalidateQueries({ queryKey: ["master", tenant, "customers"] }),
-      ]);
-      onCreated({ ...customer, id: saved.id || customer.id });
+      onCreated(await addRecord(client, live, tenant, "customers", customer));
     } catch (err) {
       setError(formatApiError(err).message);
       setBusy(false);
@@ -48,6 +70,9 @@ export function NewCustomer({ customers, tenant, company, onClose, onCreated }: 
         </label>
         <label className="sq-field">Email
           <input type="email" className="input" placeholder="Optional" value={email} onChange={(e) => setEmail(e.target.value)} />
+        </label>
+        <label className="sq-field">Phone
+          <input type="tel" className="input" placeholder="Optional" value={phone} onChange={(e) => setPhone(e.target.value)} />
         </label>
         <div className="sq-account">
           <label className="sq-field">Customer code
@@ -67,7 +92,8 @@ export function NewCustomer({ customers, tenant, company, onClose, onCreated }: 
   );
 }
 
-export function NewQuoteItem({ tenant, company, name, price, unit, onClose, onCreated }: {
+export function NewQuoteItem({ live, tenant, company, name, price, unit, lockUnit, onClose, onCreated }: {
+  live: boolean; lockUnit?: boolean;
   tenant: string; company: string; name: string; price?: string; unit?: string;
   onClose: () => void; onCreated: (item: SalesItem) => void;
 }) {
@@ -79,7 +105,7 @@ export function NewQuoteItem({ tenant, company, name, price, unit, onClose, onCr
   const [sell, setSell] = useState(price ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const baseUnit = normalizeOrderUnit(unit);
+  const [baseUnit, setBaseUnit] = useState(() => normalizeOrderUnit(unit));
   const save = async () => {
     if (!label.trim() || !sku.trim() || !kind || busy) return;
     setBusy(true);
@@ -88,12 +114,7 @@ export function NewQuoteItem({ tenant, company, name, price, unit, onClose, onCr
         company, id: sku.trim(), sku: sku.trim(), name: label.trim(), kind, base_unit: baseUnit,
         standard_unit_cost_6dp: cost, default_sell_price: sell,
       };
-      const saved = await bomcadApi.createMaster(tenant, "items", item);
-      await Promise.all([
-        client.invalidateQueries({ queryKey: ["master-items-sales", tenant] }),
-        client.invalidateQueries({ queryKey: ["master", tenant, "items"] }),
-      ]);
-      onCreated({ ...item, id: saved.id || item.id });
+      onCreated(await addRecord(client, live, tenant, "items", item));
     } catch (err) {
       setError(formatApiError(err).message);
       setBusy(false);
@@ -119,6 +140,11 @@ export function NewQuoteItem({ tenant, company, name, price, unit, onClose, onCr
             </select>
           </label>
         </div>
+        {!lockUnit && <label className="sq-field">Unit
+          <select className="input" value={baseUnit} onChange={(e) => setBaseUnit(e.target.value)}>
+            {VALID_UNITS.map(unit => <option key={unit}>{unit}</option>)}
+          </select>
+        </label>}
         <div className="sq-account">
           <label className="sq-field">Internal cost per {baseUnit}
             <input className="input" required inputMode="decimal" pattern="[0-9]+([.][0-9]{1,6})?" value={cost} onChange={(e) => setCost(e.target.value)} />

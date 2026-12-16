@@ -983,7 +983,7 @@ export function SalesOrderModal({
           <div className="field">
             <div className="so-customer">
               <label htmlFor="so-modal-customer">Customer</label>
-              {isLiveServerConnected && !hasConfiguredLines && caps.can_write_sales &&
+              {!hasConfiguredLines && (inBrowserSample || (isLiveServerConnected && caps.can_write_sales)) &&
                 <button type="button" className="btn-link" onClick={() => setAddCustomer(true)}>New customer</button>}
             </div>
             {customers.length > 0 ? (
@@ -1897,7 +1897,7 @@ export function SalesOrderModal({
           );
         })() : null}
       </form>
-      {addCustomer && <NewCustomer tenant={tenant} company={company} customers={customers.map((c) => c.data)}
+      {addCustomer && <NewCustomer live={isLiveServerConnected} tenant={tenant} company={company} customers={customers.map((c) => c.data)}
         onClose={() => setAddCustomer(false)} onCreated={(customer) => {
           applyCustomerDefaults(customer);
           for (const line of lines) {

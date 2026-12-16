@@ -91,6 +91,45 @@ it("carries a shelf count, selling price and plant into an order and keeps the u
   expect(fetch).not.toHaveBeenCalled();
 });
 
+it("names the actual customer on a trial quote without copying a private inquiry", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected network call"));
+  const client = new QueryClient();
+  loadBrowserRecords(client);
+  visit(client, "quotes");
+  const press = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+  click("quote-from-inquiry");
+  fireEvent.change(screen.getByTestId("quote-paste"), {
+    target: { value: "Ray, can you price four outlets? Thanks, June Moreno (817 Orchard St, Cedarville)." },
+  });
+  press("Review items");
+  expect(screen.getByTestId("std-quote-customer-select")).toHaveValue("");
+  fill("Description 1", "Garage installation");
+  fireEvent.change(screen.getByTestId("quote-price-0"), {target: {value: "760"}});
+  press("+ New customer");
+  expect(screen.getByLabelText("Customer name")).toHaveValue("June Moreno");
+  fill("Email", "june@example.com");
+  fill("Payment terms (days)", "0");
+  press("Save customer");
+  await waitFor(() => expect(screen.getByTestId("std-quote-customer-select")).toHaveDisplayValue("June Moreno"));
+  press("+ New catalog item");
+  fill("Part number", "INSTALL");
+  fill("Item type", "service");
+  fill("Internal cost per ea", "445");
+  press("Save item");
+  await waitFor(() => expect(screen.getByTestId("quote-item-0")).toHaveValue("INSTALL"));
+  click("save-standard-quote-btn");
+  const review = await screen.findByTestId(/^quote-review-QT-/);
+  expect(review).toHaveTextContent("June Moreno");
+  expect(review).toHaveTextContent("$760.00");
+  const customer = client.getQueryData<{items: {data: {name: string; id: string}}[]}>(["master-customers-cpq", slug])!
+    .items.find(c => c.data.name === "June Moreno")!.data;
+  expect(customer).toMatchObject({email: "june@example.com", payment_terms_days: 0});
+  const draft = client.getQueryData<{quotes: unknown[]}>(["sales-quotes", slug, code])!.quotes[0];
+  expect(draft).toMatchObject({customer_id: customer.id, lines: [{item_id: "INSTALL"}]});
+  expect(JSON.stringify({customer, draft})).not.toMatch(/Orchard|Cedarville|four outlets/);
+  expect(fetch).not.toHaveBeenCalled();
+});
+
 it("checks a new quote behind existing demand, records acceptance, converts once and keeps the quoted PO and amounts", async () => {
   const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected network call"));
   const client = new QueryClient();

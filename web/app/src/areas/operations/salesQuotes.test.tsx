@@ -53,6 +53,14 @@ it("recognizes exact customer and part references without turning shipping dates
   expect(readInquiry("Ship 2027-01-04 VA-10", [valve], []).lines[0].quantity).toBe("");
 });
 
+it("uses the sender, never an account mentioned inside a private inquiry", () => {
+  const fromJune = "From: June Moreno <june@example.com>\nPlease match Northstar's last price. CC orders@customer.example";
+  expect(readInquiry(fromJune, [], [northstar])).toMatchObject({
+    customer: undefined, sender: { name: "June Moreno", email: "june@example.com" },
+  });
+  expect(readInquiry("From: orders@customer.example", [], [northstar, { ...northstar, id: "C2" }]).customer).toBeUndefined();
+});
+
 it("creates a local unsent MIME message with the saved document and keeps the printable sample inert", async () => {
   const pdf = { arrayBuffer: async () => new Uint8Array([0, 255, 37, 80, 68, 70]).buffer } as Blob;
   const mail = await contents(await quoteDraft(quote, northstar.email, "Seller", pdf));
