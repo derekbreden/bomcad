@@ -12,7 +12,10 @@ use bomcad_books::{
 use bomcad_erp_core::{Actor, CompanyCode, EventStore, PlantId, Qty, Role};
 use bomcad_ledger::{
     LedgerService, MovementRequest, StockEventPayload, StockLedger,
-    inventory_service::build_tenant_ledger_policy,
+    inventory_service::{
+        LedgerCaller, build_tenant_ledger_policy,
+        stock::{ListMovementsQuery, list_movements},
+    },
 };
 use bomcad_master::{BusinessProfile, CompanyRecord, ItemRecord, MasterStore, SalesOrderRecord};
 use bomcad_platform_db::TenantDb;
@@ -20,6 +23,9 @@ use chrono::NaiveDate;
 use flate2::read::ZlibDecoder;
 use rust_decimal::Decimal;
 use serde_json::{Value, from_value, json};
+
+#[path = "counter_sales/basket.rs"]
+mod basket;
 
 struct Shop {
     dir: tempfile::TempDir,
@@ -44,26 +50,35 @@ impl Shop {
         open_books_workspace(&self.db, self.dir.path(), &CompanyCode::new("BIKES")).unwrap()
     }
 
-    fn open(qty: i64) -> Self {
+    fn empty(name: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(TenantDb::open(dir.path().join("workspace.sqlite")).unwrap());
         db.with_writer_tx(|tx| {
             MasterStore::init_schema(tx)?;
             let company: CompanyRecord = from_value(json!({
-                "company_code":"BIKES", "legal_name":"Willow Spoke Bikes",
+                "company_code":"BIKES", "legal_name":name,
                 "business_profile": BusinessProfile::SmbGeneral, "base_currency":"USD"
             }))?;
             MasterStore::create(tx, &company)?;
-            let light: ItemRecord = from_value(json!({
-                "id":"FF-R", "company":"BIKES", "sku":"FF-R", "name":"Firefly USB rear light",
-                "kind":"purchased", "base_unit":"ea", "standard_unit_cost_6dp":"10.00",
-                "default_sell_price":"24.00"
-            }))?;
-            MasterStore::create(tx, &light)?;
             Ok(())
         })
         .unwrap();
-        let shop = Self { dir, db };
+        Self { dir, db }
+    }
+
+    fn open(qty: i64) -> Self {
+        let shop = Self::empty("Willow Spoke Bikes");
+        shop.db
+            .with_writer_tx(|tx| {
+                let light: ItemRecord = from_value(json!({
+                    "id":"FF-R", "company":"BIKES", "sku":"FF-R", "name":"Firefly USB rear light",
+                    "kind":"purchased", "base_unit":"ea", "standard_unit_cost_6dp":"10.00",
+                    "default_sell_price":"24.00"
+                }))?;
+                MasterStore::create(tx, &light)?;
+                Ok(())
+            })
+            .unwrap();
         shop.stock(MovementRequest::goods_receipt_po(
             "BIKES",
             "SHOP",
@@ -184,7 +199,14 @@ fn receipt_text(ws: &BooksWorkspace, id: &str, gift: bool) -> String {
             .read_to_end(&mut decoded)
             .is_ok()
         {
-            text.push_str(&String::from_utf8_lossy(&decoded));
+            for line in String::from_utf8_lossy(&decoded).lines() {
+                if let Some((_, value)) = line.split_once(" Tm (")
+                    && let Some((label, _)) = value.rsplit_once(") Tj")
+                {
+                    text.push_str(label);
+                    text.push('\n');
+                }
+            }
         }
     }
     text
@@ -228,6 +250,50 @@ fn change_returns_to_the_customer_and_only_the_sale_amount_reaches_cash() {
 }
 
 #[test]
+fn counter_history_links_the_exact_issue_even_when_a_delivery_uses_the_same_reference() {
+    let shop = Shop::open(4);
+    let shipment = || {
+        shop.stock(MovementRequest::sales_delivery(
+            "BIKES",
+            "SHOP",
+            "Counter 3",
+            "FF-R",
+            Qty::each(1),
+            date(),
+            "RCPT-LIGHT",
+        ));
+    };
+    shipment();
+    let receipt = shop.sell(sale()).unwrap();
+    shipment();
+    let history = list_movements(
+        &shop.db,
+        LedgerCaller {
+            actor: &Actor::system_admin("Jo"),
+            is_agent: false,
+        },
+        &ListMovementsQuery {
+            company: Some("BIKES".into()),
+            limit: Some(3),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let rows = history["movements"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows.iter()
+            .all(|row| row["reference"] == receipt.invoice_id)
+    );
+    assert!(rows[0]["counter_receipt"].is_null());
+    assert_eq!(
+        rows[1]["counter_receipt"],
+        json!({"id": receipt.invoice_id, "date": date(), "order_id": null})
+    );
+    assert!(rows[2]["counter_receipt"].is_null());
+}
+
+#[test]
 fn cash_sale_uses_fifo_cost_and_reopens_as_a_paid_receipt_without_a_delivery() {
     let shop = Shop::open(4);
     let invoice = shop.sell(sale()).unwrap();
@@ -244,6 +310,9 @@ fn cash_sale_uses_fifo_cost_and_reopens_as_a_paid_receipt_without_a_delivery() {
     assert_eq!(recorded.payment, CounterPayment::Cash);
     assert_eq!(recorded.company, CompanyCode::new("BIKES"));
     assert_eq!(recorded.currency.as_str(), "USD");
+    let [recorded] = recorded.items() else {
+        panic!("expected one item")
+    };
     assert_eq!(recorded.unit_cost, Decimal::new(1125, 2));
     assert_eq!(recorded.storage_location.as_str(), "Counter 3");
     let issue = shop.db.get(recorded.stock_event_id).unwrap().unwrap();
@@ -304,7 +373,7 @@ fn an_already_paid_card_goes_to_processor_clearing_with_tax_separate() {
     let invoice = shop.sell(card.clone()).unwrap();
     assert_eq!(invoice.tax_amount, Decimal::new(342, 2));
     assert_eq!(
-        invoice.counter_sale.as_ref().unwrap().total_cost,
+        invoice.counter_sale.as_ref().unwrap().total_cost(),
         Decimal::new(2250, 2)
     );
     let ws = open_books_workspace(&shop.db, shop.dir.path(), &CompanyCode::new("BIKES")).unwrap();
@@ -690,8 +759,8 @@ fn a_second_walk_in_does_not_inherit_the_first_buyers_credit_account() {
     let second = shop.sell(next).unwrap();
     assert_ne!(first.customer_id, second.customer_id);
     assert_ne!(
-        first.counter_sale.unwrap().stock_event_id,
-        second.counter_sale.unwrap().stock_event_id
+        first.counter_sale.unwrap().items()[0].stock_event_id,
+        second.counter_sale.unwrap().items()[0].stock_event_id
     );
 }
 

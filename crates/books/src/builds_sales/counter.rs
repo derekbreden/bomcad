@@ -2,9 +2,8 @@ use super::*;
 use bomcad_erp_core::{
     Actor, Authorizer, CompanyCode, Currency, Dimension, EventId, InMemoryEventStore, Permission,
 };
-use bomcad_ledger::PreparedMovement;
 use bomcad_master::{ItemKind, ItemRecord, SalesOrderRecord, check_item_mmsta_block};
-use bomcad_ops::service::transfers::plant_stock_report;
+use bomcad_ops::service::transfers::{PlantStockReport, plant_stock_report};
 use bomcad_platform_db::TenantDb;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,17 +68,10 @@ pub struct CounterPickup {
     pub shipment_id: String,
 }
 
-/// The stock and tender behind a paid receipt. Selling prices and tax stay on the invoice.
+/// The exact shelf, cost and rounded amounts for one invoice line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CounterSale {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pickup: Option<CounterPickup>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub returns: Vec<ReceiptReturn>,
-    pub company: CompanyCode,
-    pub currency: Currency,
+pub struct CounterItem {
     pub part_id: String,
-    pub plant: PlantId,
     pub storage_location: StorageLocation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lot_id: Option<LotId>,
@@ -93,6 +85,43 @@ pub struct CounterSale {
     pub unit_cost: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub total_cost: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub subtotal: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub tax_amount: Decimal,
+}
+
+impl CounterItem {
+    pub(crate) fn identifiers(&self) -> impl Iterator<Item = String> {
+        self.lot_id
+            .iter()
+            .map(|lot| format!("Lot {lot}"))
+            .chain(self.serial_no.iter().map(|serial| format!("Serial {serial}")))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum CounterStock {
+    Basket {
+        items: Vec<CounterItem>,
+        #[serde(with = "rust_decimal::serde::str")]
+        total_cost: Decimal,
+    },
+    Single(Box<CounterItem>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CounterSale {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pickup: Option<CounterPickup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returns: Vec<ReceiptReturn>,
+    pub company: CompanyCode,
+    pub currency: Currency,
+    pub plant: PlantId,
+    #[serde(flatten)]
+    stock: CounterStock,
     pub payment: CounterPayment,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credit: Option<CounterCredit>,
@@ -106,13 +135,34 @@ pub struct CounterSale {
     pub tax_rate: Decimal,
 }
 
+impl CounterSale {
+    pub fn items(&self) -> &[CounterItem] {
+        match &self.stock {
+            CounterStock::Single(item) => std::slice::from_ref(item),
+            CounterStock::Basket { items, .. } => items,
+        }
+    }
+
+    pub fn total_cost(&self) -> Decimal {
+        match &self.stock {
+            CounterStock::Single(item) => item.total_cost,
+            CounterStock::Basket { total_cost, .. } => *total_cost,
+        }
+    }
+
+    pub(super) fn project(&mut self, subtotal: Decimal, tax: Decimal, returns: Vec<ReceiptReturn>) {
+        if let CounterStock::Single(item) = &mut self.stock {
+            item.subtotal = subtotal;
+            item.tax_amount = tax;
+        }
+        self.returns = returns;
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
-pub struct CounterSaleRequest {
-    pub company: CompanyCode,
-    pub receipt_id: String,
-    pub date: NaiveDate,
+#[serde(deny_unknown_fields)]
+pub struct CounterLine {
     pub part_id: String,
-    pub plant: PlantId,
     pub storage_location: StorageLocation,
     pub lot_id: Option<LotId>,
     pub serial_no: Option<SerialNo>,
@@ -120,6 +170,36 @@ pub struct CounterSaleRequest {
     pub quantity: Decimal,
     #[serde(deserialize_with = "de_decimal_flex")]
     pub unit_price: Decimal,
+}
+
+fn counter_lines<'de, D: serde::Deserializer<'de>>(data: D) -> Result<Vec<CounterLine>, D::Error> {
+    use serde::de::Error;
+    use serde_json::{Map, Value, from_value};
+
+    let mut fields = Map::deserialize(data)?;
+    let lines = fields.remove("lines");
+    fields.retain(|k, _| {
+        matches!(
+            k.as_str(),
+            "part_id" | "storage_location" | "lot_id" | "serial_no" | "quantity" | "unit_price"
+        )
+    });
+    match lines {
+        Some(items) if fields.is_empty() => from_value(items),
+        Some(_) => return Err(D::Error::custom("Include each item only once in the sale.")),
+        None => from_value(Value::Object(fields)).map(|line| vec![line]),
+    }
+    .map_err(D::Error::custom)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CounterSaleRequest {
+    pub company: CompanyCode,
+    pub receipt_id: String,
+    pub date: NaiveDate,
+    pub plant: PlantId,
+    #[serde(flatten, deserialize_with = "counter_lines")]
+    pub lines: Vec<CounterLine>,
     pub currency: Currency,
     #[serde(deserialize_with = "de_decimal_flex")]
     pub tax_rate: Decimal,
@@ -180,7 +260,7 @@ impl CounterSaleRequest {
         Ok((tax, subtotal.checked_add(tax).ok_or_else(overflow)?))
     }
 
-    fn validate(&self, ws: &BooksWorkspace) -> ErpResult<Decimal> {
+    fn validate(&self, ws: &BooksWorkspace) -> ErpResult<Vec<LineAmounts>> {
         if !self.confirmed {
             return Err(ErpError::Validation(
                 "Confirm the payment before recording this sale.".into(),
@@ -209,12 +289,28 @@ impl CounterSaleRequest {
                 actual: self.currency,
             });
         }
-        if self.serial_no.is_some() && self.quantity != Decimal::ONE {
-            return Err(ErpError::Validation(
-                "Sell one at a time for a serial number.".into(),
-            ));
+        if self.lines.is_empty() {
+            return Err(ErpError::Validation("Add an item to the sale.".into()));
         }
-        let (tax, total) = Self::amounts(self.quantity, self.unit_price, self.tax_rate, ccy)?;
+        let mut total = Decimal::ZERO;
+        let mut amounts = Vec::with_capacity(self.lines.len());
+        for line in &self.lines {
+            if line.serial_no.is_some() && line.quantity != Decimal::ONE {
+                return Err(ErpError::Validation(
+                    "Sell one at a time for a serial number.".into(),
+                ));
+            }
+            let (tax, paid) = Self::amounts(line.quantity, line.unit_price, self.tax_rate, ccy)?;
+            total = total.checked_add(paid).ok_or_else(|| {
+                ErpError::Validation(
+                    "Check the quantities and prices. The sale total is too large.".into(),
+                )
+            })?;
+            amounts.push(LineAmounts {
+                subtotal: paid - tax,
+                tax,
+            });
+        }
         if total != self.amount_paid {
             return Err(ErpError::Validation(
                 "Check the price, sales tax and amount paid. The totals differ.".into(),
@@ -246,141 +342,117 @@ impl CounterSaleRequest {
                 )));
             }
         }
-        Ok(tax)
+        Ok(amounts)
     }
 
     fn matches(&self, prior: &BooksInvoice) -> bool {
-        let (Some(sale), [line]) = (&prior.counter_sale, prior.lines.as_slice()) else {
+        let Some(sale) = &prior.counter_sale else {
             return false;
         };
         prior.date == self.date
             && prior.grand_total == self.amount_paid
-            && line.quantity == self.quantity
-            && line.unit_price == self.unit_price
             && sale.tax_rate == self.tax_rate
             && sale.payment == self.payment
             && sale.credit == self.credit
             && sale.cash_tendered == self.cash_tendered
-            && sale.part_id == self.part_id
             && sale.plant == self.plant
-            && sale.storage_location == self.storage_location
-            && sale.lot_id == self.lot_id
-            && sale.serial_no == self.serial_no
+            && self.lines.len() == prior.lines.len()
+            && self.lines.len() == sale.items().len()
+            && self
+                .lines
+                .iter()
+                .zip(&prior.lines)
+                .zip(sale.items())
+                .all(|((line, price), item)| {
+                    price.quantity == line.quantity
+                        && price.unit_price == line.unit_price
+                        && item.part_id == line.part_id
+                        && item.storage_location == line.storage_location
+                        && item.lot_id == line.lot_id
+                        && item.serial_no == line.serial_no
+                })
     }
 
-    fn stock_key(&self) -> StockKey {
+    fn stock_key(&self, line: &CounterLine) -> StockKey {
         StockKey::new(
             self.company.clone(),
             self.plant.clone(),
-            self.storage_location.clone(),
-            PartId::new(&self.part_id),
+            line.storage_location.clone(),
+            PartId::new(&line.part_id),
             StockBucket::Unrestricted,
-            self.lot_id.clone(),
-            self.serial_no.clone(),
+            line.lot_id.clone(),
+            line.serial_no.clone(),
         )
     }
 
-    fn prepare_stock(
+    fn issue_stock(
         &self,
-        ws: &BooksWorkspace,
+        staged: &InMemoryEventStore,
         actor: &Actor,
-        db: &TenantDb,
+        report: &PlantStockReport,
+        line: &CounterLine,
         item: &ItemRecord,
-    ) -> ErpResult<PreparedMovement> {
-        let key = self.stock_key();
-        let ledger = StockLedger::project(db, ws.company())?;
+    ) -> ErpResult<EventId> {
+        let key = self.stock_key(line);
+        let ledger = StockLedger::project(staged, &self.company)?;
         let position = ledger.position(&key).ok_or_else(|| {
             ErpError::Validation(format!(
                 "{} is not on this shelf. Check the location and lot.",
                 item.name
             ))
         })?;
-        if position.base_unit != item.base_unit || position.currency != ws.currency() {
+        if position.base_unit != item.base_unit || position.currency != self.currency {
             return Err(ErpError::Validation(
                 "Check the stock unit and currency against the catalog.".into(),
             ));
         }
-        if position.base_unit.dimension() == Dimension::Count && !self.quantity.fract().is_zero() {
-            return Err(ErpError::Validation(
-                "Enter a whole quantity for this item.".into(),
-            ));
+        if position.base_unit.dimension() == Dimension::Count && !line.quantity.fract().is_zero() {
+            return Err(ErpError::Validation(format!(
+                "Enter a whole quantity for {}.",
+                item.name
+            )));
         }
-        let plant_stock = plant_stock_report(db, actor, ws.company(), Some(self.part_id.clone()))
-            .map_err(|e| ErpError::Storage(e.to_string()))?
-            .stock(&self.part_id, self.plant.as_str());
+        let plant_stock = report.stock(&line.part_id, self.plant.as_str());
         let days = item.min_remaining_shelf_life_days.unwrap_or_default();
         let usable =
             ledger.available_for_part_on_date(&item.id, Some(&self.plant), self.date, days);
         let available = ledger
             .usable_on_date_with_mhdrz(&key, self.date, days)
             .min(plant_stock.available_for_sale(usable));
-        if self.quantity > available {
+        if line.quantity > available {
             return Err(ErpError::Validation(format!(
                 "{} has {} {} available for sale at {} after orders and reserves.",
                 item.name,
                 available.normalize(),
                 item.base_unit,
-                self.storage_location
+                line.storage_location
             )));
         }
-        let policy = LedgerPolicy::new(ws.currency())
+        let policy = LedgerPolicy::new(self.currency)
             .with_writer(BOOKS_WRITER_ID)
             .with_company_part(
-                ws.company().clone(),
+                self.company.clone(),
                 PartValuationConfig::new(
                     item.id.clone(),
                     item.base_unit,
                     position.valuation_method,
                     position.inventory_class,
-                    ws.currency(),
+                    self.currency,
                 ),
             );
         let mut request = MovementRequest::sales_delivery(
-            ws.company().clone(),
+            self.company.clone(),
             self.plant.clone(),
-            self.storage_location.clone(),
+            line.storage_location.clone(),
             item.id.clone(),
-            Qty::new(self.quantity, item.base_unit),
+            Qty::new(line.quantity, item.base_unit),
             self.date,
             &self.receipt_id,
         )
         .with_reason("Counter sale");
-        request.lot_id = self.lot_id.clone();
-        request.serial_no = self.serial_no.clone();
-        LedgerService::prepare_movement_with_ids(db, actor, &policy, request, None, None)
-    }
-
-    fn invoice(
-        &self,
-        item: ItemRecord,
-        tax: Decimal,
-        customer_id: String,
-        customer_name: String,
-    ) -> CreateInvoiceRequest {
-        CreateInvoiceRequest {
-            invoice_id: self.receipt_id.clone(),
-            date: self.date,
-            due_date: Some(self.date),
-            customer_id,
-            customer_name,
-            shipment_id: None,
-            estimate_id: None,
-            revenue_account: item.revenue_account.map(|a| a.0),
-            lines: vec![InvoiceLineInput {
-                part_id: self.part_id.clone(),
-                description: item.name,
-                is_service: false,
-                quantity: self.quantity,
-                unit_price: self.unit_price,
-            }],
-            tax_amount: Some(tax),
-            tax_note: if self.tax_rate.is_zero() {
-                "No sales tax charged".into()
-            } else {
-                format!("Sales tax at {}%", self.tax_rate.normalize())
-            },
-            sign_off: ActionSignOff::default(),
-        }
+        request.lot_id = line.lot_id.clone();
+        request.serial_no = line.serial_no.clone();
+        Ok(LedgerService::post_movement(staged, actor, &policy, request)?.stock_event_id)
     }
 }
 
@@ -433,12 +505,17 @@ pub fn counter_stock_item(
     })
 }
 
-/// Both walk-ins and pickups settle a single goods issue from the same stock snapshot.
+struct LineAmounts {
+    subtotal: Decimal,
+    tax: Decimal,
+}
+
+/// Both walk-ins and pickups settle every goods issue on one paid invoice.
 pub struct CounterCheckout<'a> {
     ws: &'a BooksWorkspace,
     actor: &'a Actor,
     req: &'a CounterSaleRequest,
-    tax: Decimal,
+    amounts: Vec<LineAmounts>,
     prior: Vec<BooksInvoice>,
     pickup: Option<(CounterPickup, &'a SalesOrderRecord)>,
 }
@@ -451,13 +528,13 @@ impl<'a> CounterCheckout<'a> {
         pickup: Option<(CounterPickup, &'a SalesOrderRecord)>,
     ) -> ErpResult<Self> {
         check_counter_permissions(actor, ws.company(), &req.plant)?;
-        let tax = req.validate(ws)?;
+        let amounts = req.validate(ws)?;
         let prior = list_customer_invoices(ws, NaiveDate::MAX)?.invoices;
         Ok(Self {
             ws,
             actor,
             req,
-            tax,
+            amounts,
             prior,
             pickup,
         })
@@ -486,11 +563,79 @@ impl<'a> CounterCheckout<'a> {
         Ok(None)
     }
 
+    fn invoice_lines(
+        &self,
+        staged: &InMemoryEventStore,
+        issued: Vec<(EventId, ItemRecord)>,
+    ) -> ErpResult<(CounterStock, Vec<InvoiceLineV2>)> {
+        let mismatch =
+            || ErpError::Validation("The items handed over differ from the receipt.".into());
+        let req = self.req;
+        if issued.len() != req.lines.len() || (self.pickup.is_some() && issued.len() != 1) {
+            return Err(mismatch());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut lines = Vec::with_capacity(issued.len());
+        let mut items = Vec::with_capacity(issued.len());
+        for ((line, amounts), (stock_event_id, item)) in
+            req.lines.iter().zip(&self.amounts).zip(issued)
+        {
+            let event = staged.get(stock_event_id)?.ok_or_else(mismatch)?;
+            let issue: StockEventPayload = serde_json::from_value(event.payload)?;
+            if !seen.insert(stock_event_id)
+                || event.company != req.company
+                || item.id.as_str() != line.part_id
+                || issue.movement_type != MovementType::SalesDelivery
+                || issue.source_key.as_ref() != Some(&req.stock_key(line))
+                || issue.base_qty != line.quantity
+                || issue.base_unit != item.base_unit
+                || issue.currency != req.currency
+                || issue.posting_date != req.date
+            {
+                return Err(mismatch());
+            }
+            let cost = issue.total_value;
+            items.push(CounterItem {
+                part_id: line.part_id.clone(),
+                storage_location: line.storage_location.clone(),
+                lot_id: line.lot_id.clone(),
+                serial_no: line.serial_no.clone(),
+                stock_event_id,
+                unit: item.base_unit,
+                inventory_class: issue.inventory_class,
+                valuation_method: issue.valuation_method,
+                unit_cost: UnitCost::from_total_and_qty(cost, line.quantity, req.currency)?
+                    .amount(),
+                total_cost: cost,
+                subtotal: amounts.subtotal,
+                tax_amount: amounts.tax,
+            });
+            let mut invoice_line: InvoiceLineV2 = InvoiceLineInput {
+                part_id: line.part_id.clone(),
+                description: item.name,
+                is_service: false,
+                quantity: line.quantity,
+                unit_price: line.unit_price,
+            }
+            .into();
+            invoice_line.revenue_account = item.revenue_account.map(|code| code.0);
+            lines.push(invoice_line);
+        }
+        let stock = if items.len() == 1 {
+            CounterStock::Single(Box::new(items.remove(0)))
+        } else {
+            CounterStock::Basket {
+                total_cost: items.iter().map(|item| item.total_cost).sum(),
+                items,
+            }
+        };
+        Ok((stock, lines))
+    }
+
     pub fn settle(
         &self,
         staged: &InMemoryEventStore,
-        stock_event_id: EventId,
-        item: ItemRecord,
+        issued: Vec<(EventId, ItemRecord)>,
         customer: Option<&str>,
     ) -> ErpResult<BooksInvoice> {
         let (ws, actor, req) = (self.ws, self.actor, self.req);
@@ -526,51 +671,45 @@ impl<'a> CounterCheckout<'a> {
                 ));
             }
         };
-        let mismatch =
-            || ErpError::Validation("The items handed over differ from the receipt.".into());
-        let event = staged.get(stock_event_id)?.ok_or_else(mismatch)?;
-        let issue: StockEventPayload = serde_json::from_value(event.payload)?;
-        if event.company != req.company
-            || issue.movement_type != MovementType::SalesDelivery
-            || issue.source_key.as_ref() != Some(&req.stock_key())
-            || issue.base_qty != req.quantity
-            || issue.base_unit != item.base_unit
-            || issue.currency != req.currency
-            || issue.posting_date != req.date
-        {
-            return Err(mismatch());
-        }
-        let cost = issue.total_value;
+        let (stock, lines) = self.invoice_lines(staged, issued)?;
         let sale = CounterSale {
             pickup: self.pickup.as_ref().map(|(link, _)| link.clone()),
             returns: Vec::new(),
             company: ws.company().clone(),
             currency: ws.currency(),
-            part_id: req.part_id.clone(),
             plant: req.plant.clone(),
-            storage_location: req.storage_location.clone(),
-            lot_id: req.lot_id.clone(),
-            serial_no: req.serial_no.clone(),
-            stock_event_id,
-            unit: item.base_unit,
-            inventory_class: issue.inventory_class,
-            valuation_method: issue.valuation_method,
-            unit_cost: UnitCost::from_total_and_qty(cost, req.quantity, ws.currency())?.amount(),
-            total_cost: cost,
+            stock,
             payment: req.payment,
             credit: req.credit.clone(),
             cash_tendered: req.cash_tendered,
             tax_rate: req.tax_rate,
         };
-        let mut request: CreateInvoiceV4Request = req
-            .invoice(item, self.tax, customer_id, customer_name)
-            .into();
-        request.customer_po = customer_po;
+        let request = CreateInvoiceV2Request {
+            invoice_id: req.receipt_id.clone(),
+            date: req.date,
+            due_date: Some(req.date),
+            customer_id,
+            customer_name,
+            customer_po,
+            shipment_id: None,
+            estimate_id: None,
+            selected_option_index: None,
+            dimensions: None,
+            revenue_account: None,
+            lines,
+            tax_amount: Some(self.amounts.iter().map(|line| line.tax).sum()),
+            tax_note: if req.tax_rate.is_zero() {
+                "No sales tax charged".into()
+            } else {
+                format!("Sales tax at {}%", req.tax_rate.normalize())
+            },
+            sign_off: ActionSignOff::default(),
+        };
         let PreparedInvoice {
             mut invoice,
             events,
             ..
-        } = prepare_invoice(ws, actor, request, Some(sale), &self.prior)?;
+        } = prepare_invoice(ws, actor, request.into(), Some(sale), &self.prior)?;
         staged.append_expected_all(
             &[
                 ("books_invoice", &req.receipt_id, 0),
@@ -633,12 +772,18 @@ pub(crate) fn record_counter_sale(
             if let Some(prior) = checkout.existing()? {
                 return Ok((prior, Vec::new()));
             }
-            let item = counter_stock_item(db, ws.company(), &req.plant, &req.part_id, req.date)?;
-            let issue = req.prepare_stock(ws, actor, db, &item)?;
             let staged = InMemoryEventStore::fork_from(db.as_ref())?;
             let start = staged.latest_seq()?;
-            staged.append(&issue.events)?;
-            let invoice = checkout.settle(&staged, issue.stock_event_id, item, None)?;
+            let report = plant_stock_report(db, actor, ws.company(), None)
+                .map_err(|e| ErpError::Storage(e.to_string()))?;
+            let mut issued = Vec::with_capacity(req.lines.len());
+            for line in &req.lines {
+                let item =
+                    counter_stock_item(db, ws.company(), &req.plant, &line.part_id, req.date)?;
+                let event = req.issue_stock(&staged, actor, &report, line, &item)?;
+                issued.push((event, item));
+            }
+            let invoice = checkout.settle(&staged, issued, None)?;
             let batch = staged.query(&EventFilter {
                 since_seq: Some(start),
                 ..Default::default()

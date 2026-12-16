@@ -208,9 +208,9 @@ pub(crate) fn render_invoice_pdf(
 }
 
 fn render_receipt(ws: &BooksWorkspace, invoice: &BooksInvoice, gift: bool) -> ErpResult<Vec<u8>> {
-    let (Some(sale), [line]) = (&invoice.counter_sale, invoice.lines.as_slice()) else {
-        return Err(ErpError::Validation("Check the stock item on this receipt.".into()));
-    };
+    let sale = invoice.counter_sale.as_ref()
+        .filter(|sale| !invoice.lines.is_empty() && sale.items().len() == invoice.lines.len())
+        .ok_or_else(|| ErpError::Validation("Check the items on this receipt.".into()))?;
     let branding = company_branding_from_workspace(ws);
     let kind = if gift { "Gift receipt" } else { "Receipt" };
     let number = &invoice.invoice_id;
@@ -230,22 +230,10 @@ fn render_receipt(ws: &BooksWorkspace, invoice: &BooksInvoice, gift: bool) -> Er
     )
     .map_err(|e| ErpError::Storage(e.to_string()))?;
 
-    let mut description = line.description.clone();
-    if let Some(lot) = &sale.lot_id {
-        description.push_str(&format!("\nLot {lot}"));
-    }
-    if let Some(serial) = &sale.serial_no {
-        description.push_str(&format!("\nSerial {serial}"));
-    }
     let mut columns = vec![
         TableColumn::new("Item", 104.0, Align::Left),
         TableColumn::new("Description", if gift { 336.0 } else { 192.0 }, Align::Left),
         TableColumn::new("Quantity", 88.0, Align::Right),
-    ];
-    let mut cells = vec![
-        CellContent::Monospace(line.part_id.clone()),
-        CellContent::Text(description),
-        CellContent::Monospace(format!("{} {}", line.quantity.normalize(), sale.unit)),
     ];
     let ccy = ws.currency();
     if !gift {
@@ -253,12 +241,28 @@ fn render_receipt(ws: &BooksWorkspace, invoice: &BooksInvoice, gift: bool) -> Er
             TableColumn::new("Unit price", 72.0, Align::Right),
             TableColumn::new("Amount", 72.0, Align::Right),
         ]);
-        cells.extend([
-            CellContent::Monospace(format_unit_price(line.unit_price, ccy)),
-            CellContent::Monospace(format_amount(invoice.subtotal, ccy)),
-        ]);
     }
-    doc.draw_table(&columns, &[TableRow::new(cells)]);
+    let mut rows = Vec::with_capacity(invoice.lines.len());
+    for (line, item) in invoice.lines.iter().zip(sale.items()) {
+        let mut description = line.description.clone();
+        for identifier in item.identifiers() {
+            description.push('\n');
+            description.push_str(&identifier);
+        }
+        let mut cells = vec![
+            CellContent::Monospace(line.part_id.clone()),
+            CellContent::Text(description),
+            CellContent::Monospace(format!("{} {}", line.quantity.normalize(), item.unit)),
+        ];
+        if !gift {
+            cells.extend([
+                CellContent::Monospace(format_unit_price(line.unit_price, ccy)),
+                CellContent::Monospace(format_amount(item.subtotal, ccy)),
+            ]);
+        }
+        rows.push(TableRow::new(cells));
+    }
+    doc.draw_table(&columns, &rows);
     if !gift {
         let money = |value| format!("{} {ccy}", format_amount(value, ccy));
         let tax = format!("Sales tax ({}%)", sale.tax_rate.normalize());

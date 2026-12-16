@@ -80,6 +80,9 @@ pub fn record_customer_credit_v3(
     req.apply_to_invoice_id = nonempty(&req.apply_to_invoice_id).map(str::to_owned);
     req.refund_from_account = nonempty(&req.refund_from_account).map(str::to_owned);
     req.replacement_part_id = nonempty(&req.replacement_part_id).map(str::to_owned);
+    if req.source_receipt_line.is_some() && req.source_receipt_id.is_none() {
+        return Err(ErpError::Validation("Choose the paid receipt for this return.".into()));
+    }
     let credit_id = req.credit_id.as_str();
     let ccy = ws.currency();
     let sub = round_ccy(req.amount, ccy);
@@ -678,7 +681,7 @@ impl CreditPosting<'_> {
             )));
         }
         let (plant, location) = if let Some(r) = receipt {
-            (r.sale.plant.clone(), r.sale.storage_location.clone())
+            (r.plant.clone(), r.item.storage_location.clone())
         } else if let Some(pos) = shelf {
             (pos.key.plant.clone(), pos.key.storage_location.clone())
         } else if let Some(loc) = &req.return_location {
@@ -693,7 +696,7 @@ impl CreditPosting<'_> {
             )
         };
         let (class, unit, method) = if let Some(r) = receipt {
-            (r.sale.inventory_class, r.sale.unit, r.sale.valuation_method)
+            (r.item.inventory_class, r.item.unit, r.item.valuation_method)
         } else if let Some(s) = shelf {
             (s.inventory_class, s.base_unit, s.valuation_method)
         } else {

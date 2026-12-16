@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 mod counter;
 pub use counter::{
-    CounterCheckout, CounterCredit, CounterPayment, CounterPickup, CounterSale, CounterSaleRequest,
+    CounterCheckout, CounterCredit, CounterItem, CounterLine, CounterPayment, CounterPickup,
+    CounterSale, CounterSaleRequest,
     check_counter_permissions, counter_stock_item,
 };
 pub(crate) use counter::record_counter_sale;
@@ -975,6 +976,8 @@ pub struct ReturnLocation {
 pub struct RecordCustomerCreditV3Request {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_receipt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_receipt_line: Option<usize>,
     pub credit_id: String,
     pub date: NaiveDate,
     pub customer_id: String,
@@ -1024,6 +1027,7 @@ impl From<RecordCustomerCreditV2Request> for RecordCustomerCreditV3Request {
     fn from(r: RecordCustomerCreditV2Request) -> Self {
         Self {
             source_receipt_id: None,
+            source_receipt_line: None,
             credit_id: r.credit_id,
             date: r.date,
             customer_id: r.customer_id,
@@ -2897,10 +2901,13 @@ fn prepare_invoice(
     }
 
     if let Some(sale) = &counter_sale {
-        let line = &mut tax_lines[0];
-        line.unit = sale.unit;
-        line.tax_rate = sale.tax_rate / Decimal::from(100);
-        line.tax_amount = tax_amount;
+        for (index, (line, item)) in tax_lines.iter_mut().zip(sale.items()).enumerate() {
+            line.unit = item.unit;
+            line.tax_rate = sale.tax_rate / Decimal::from(100);
+            line.tax_amount = item.tax_amount;
+            req.lines[index].revenue_account = Some(dist_lines[index].account.as_str().to_owned());
+            dist_lines[index].lot_id = item.lot_id.clone();
+        }
         if let Some(pickup) = &sale.pickup {
             dist_lines[0].memo.push_str(&format!(" · Pickup {}", pickup.order_id));
         }
@@ -3375,6 +3382,7 @@ pub fn record_warranty_rma_exchange(
         ws,
         RecordCustomerCreditV3Request {
             source_receipt_id: None,
+            source_receipt_line: None,
             credit_id: req.rma_id,
             date: req.date,
             customer_id: req.customer_id,
@@ -4268,7 +4276,11 @@ pub fn list_customer_invoices(
         if ev.event_type != "books.invoice_recorded" { continue; }
         let mut m: InvoiceMetaPayload = serde_json::from_value(ev.payload)?;
         if let Some(sale) = &mut m.counter_sale {
-            sale.returns = returns.remove(m.invoice_id.as_str()).unwrap_or_default();
+            sale.project(
+                m.subtotal,
+                m.tax_amount,
+                returns.remove(m.invoice_id.as_str()).unwrap_or_default(),
+            );
         }
         if m.date > as_of {
             continue;

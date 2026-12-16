@@ -3,14 +3,21 @@ use bomcad_erp_core::Dimension;
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 pub struct ReceiptReturn {
+    #[serde(default = "first_line")]
+    pub line_no: usize,
     pub credit_id: String,
     pub date: NaiveDate,
     #[serde(with = "rust_decimal::serde::str")]
     pub quantity: Decimal,
 }
 
+fn first_line() -> usize {
+    1
+}
+
 pub(super) struct ReturnStock {
-    pub sale: CounterSale,
+    pub plant: PlantId,
+    pub item: CounterItem,
     pub value: Decimal,
 }
 
@@ -27,9 +34,20 @@ pub(super) fn return_to_receipt(
         .into_iter()
         .find(|i| i.invoice_id == id && i.status == "paid")
         .ok_or_else(invalid)?;
-    let (Some(sale), [line]) = (invoice.counter_sale, invoice.lines.as_slice()) else {
-        return Err(invalid());
+    let sale = invoice.counter_sale.ok_or_else(invalid)?;
+    let choose = || ErpError::Validation("Choose the item being returned on this receipt.".into());
+    let line_no = match (req.source_receipt_line, invoice.lines.len()) {
+        (None, 1) => 1,
+        (Some(number), _) if number > 0 => number,
+        _ => return Err(choose()),
     };
+    let index = line_no - 1;
+    let line = invoice.lines.get(index).ok_or_else(choose)?;
+    let item = sale
+        .items()
+        .get(index)
+        .filter(|i| i.part_id == line.part_id)
+        .ok_or_else(choose)?;
     if req.date < invoice.date {
         return Err(ErpError::Validation(format!(
             "Choose {} or a later date.",
@@ -64,7 +82,7 @@ pub(super) fn return_to_receipt(
         .rma_restock
         .as_mut()
         .ok_or_else(|| ErpError::Validation("Choose the returned item.".into()))?;
-    if rma.part_id != sale.part_id
+    if rma.part_id != item.part_id
         || !matches!(rma.destination.as_str(), "fg" | "quarantine")
         || rma.shipment_id.is_some()
         || rma.unit_cost.is_some()
@@ -77,23 +95,28 @@ pub(super) fn return_to_receipt(
             "Use the item and original location on the receipt.".into(),
         ));
     }
-    let returned: Decimal = sale.returns.iter().map(|r| r.quantity).sum();
+    let returned: Decimal = sale
+        .returns
+        .iter()
+        .filter(|r| r.line_no == line_no)
+        .map(|r| r.quantity)
+        .sum();
     let remaining = line.quantity - returned;
     if remaining.is_zero() {
         return Err(ErpError::Validation(format!(
-            "Everything on receipt {id} has already been returned."
+            "This item has already been returned in full on receipt {id}."
         )));
     }
     let qty = rma.quantity;
     if qty <= Decimal::ZERO
         || qty > remaining
         || qty.normalize().scale() > 6
-        || (sale.unit.dimension() == Dimension::Count && !qty.fract().is_zero())
+        || (item.unit.dimension() == Dimension::Count && !qty.fract().is_zero())
     {
         return Err(ErpError::Validation(format!(
             "Check the quantity. Up to {} {} can be returned on {id}.",
             remaining.normalize(),
-            sale.unit
+            item.unit
         )));
     }
     // Round cumulative shares so the last return recovers the exact remaining cents.
@@ -109,24 +132,35 @@ pub(super) fn return_to_receipt(
         };
         Ok(through(returned + qty)? - through(returned)?)
     };
-    if req.amount != share(invoice.subtotal)?
-        || req.tax_amount.unwrap_or_default() != share(invoice.tax_amount)?
+    if req.amount != share(item.subtotal)?
+        || req.tax_amount.unwrap_or_default() != share(item.tax_amount)?
     {
         return Err(ErpError::Validation(
             "Check the price, tax and remaining quantity on this receipt.".into(),
         ));
     }
-    let value = share(sale.total_cost)?;
-    req.revenue_account = Some(invoice.revenue_account.as_str().to_owned());
+    let value = share(item.total_cost)?;
+    req.revenue_account = Some(
+        invoice
+            .line_details
+            .get(index)
+            .and_then(|line| line.revenue_account.clone())
+            .unwrap_or_else(|| invoice.revenue_account.as_str().to_owned()),
+    );
     req.description = format!("{} · Receipt {id}", line.description);
-    rma.serial_no = sale.serial_no.as_ref().map(ToString::to_string);
-    rma.lot_id = sale.lot_id.as_ref().map(ToString::to_string);
+    for identifier in item.identifiers() {
+        req.description.push_str(" · ");
+        req.description.push_str(&identifier);
+    }
+    rma.serial_no = item.serial_no.as_ref().map(ToString::to_string);
+    rma.lot_id = item.lot_id.as_ref().map(ToString::to_string);
     rma.unit_cost = Some(UnitCost::from_total_and_qty(value, qty, ws.currency())?.amount());
     req.return_location = Some(ReturnLocation {
         plant: sale.plant.clone(),
-        storage_location: sale.storage_location.clone(),
+        storage_location: item.storage_location.clone(),
     });
     let returned = ReceiptReturn {
+        line_no,
         credit_id: req.credit_id.clone(),
         date: req.date,
         quantity: qty,
@@ -143,5 +177,9 @@ pub(super) fn return_to_receipt(
     )
     .with_occurred_at(date_to_utc(req.date));
     store.append(&[event])?;
-    Ok(ReturnStock { sale, value })
+    Ok(ReturnStock {
+        item: item.clone(),
+        plant: sale.plant,
+        value,
+    })
 }

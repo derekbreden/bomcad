@@ -298,6 +298,9 @@ pub fn pick_up_order(
     req: PickupRequest,
 ) -> Result<SalesOrdersOutcome> {
     let sale = &req.sale;
+    let [selection] = sale.lines.as_slice() else {
+        return Err(changed());
+    };
     let company = &sale.company;
     let original = load_sales_order_for_company(db, company, id)?;
     authorize(caller, &original.data, &sale.plant)?;
@@ -330,17 +333,17 @@ pub fn pick_up_order(
         if offer.line_no != req.line_no
             || sale.plant != offer.plant
             || sale.currency != order.currency
-            || sale.part_id != line.item_id.as_str()
-            || sale.quantity != line.qty_ordered
-            || sale.unit_price != line.unit_price
+            || selection.part_id != line.item_id.as_str()
+            || selection.quantity != line.qty_ordered
+            || selection.unit_price != line.unit_price
             || diag.customer.tax_exempt && !sale.tax_rate.is_zero()
         {
             return Err(changed());
         }
         if !offer.shelves.iter().any(|s| {
-            s.storage_location == sale.storage_location
-                && s.lot_id == sale.lot_id
-                && s.serial_no == sale.serial_no
+            s.storage_location == selection.storage_location
+                && s.lot_id == selection.lot_id
+                && s.serial_no == selection.serial_no
         }) {
             return Err(no_stock());
         }
@@ -368,9 +371,9 @@ pub fn pick_up_order(
                 lines: vec![ShipmentLineInput {
                     so_line_no: line.line_no,
                     quantity: line.qty_ordered,
-                    storage_location: sale.storage_location.clone(),
-                    lot_id: sale.lot_id.clone(),
-                    serial_nos: sale.serial_no.iter().cloned().collect(),
+                    storage_location: selection.storage_location.clone(),
+                    lot_id: selection.lot_id.clone(),
+                    serial_nos: selection.serial_no.iter().cloned().collect(),
                     source_bucket: None,
                     consume_reservation: false,
                 }],
@@ -383,7 +386,8 @@ pub fn pick_up_order(
         let [stock_id] = shipment.lines[0].stock_event_ids.as_slice() else {
             return Err(no_stock());
         };
-        let invoice = checkout.settle(staged, *stock_id, item, Some(&diag.customer.name))?;
+        let invoice =
+            checkout.settle(staged, vec![(*stock_id, item)], Some(&diag.customer.name))?;
         record_order_invoice(
             &mut so,
             &invoice.invoice_id,
