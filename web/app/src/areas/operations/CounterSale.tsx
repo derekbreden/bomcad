@@ -1,6 +1,6 @@
 import { inBrowserSample } from "../../lib/browserSample";
 import { pickupAtCounter, printShopReceipt, sellAtCounter } from "./sampleCounter";
-import { pendingSale, rememberSale, refreshShipment, type PickupCheckout } from "./counterCheckout";
+import { pendingSale, rememberSale, refreshShipment, samePickup, type PickupCheckout } from "./counterCheckout";
 import { useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { bomcadApi, formatApiError } from "../../api/client";
@@ -55,7 +55,8 @@ type Props = {
   onSaved: () => void;
 } | {
   pickup: PickupCheckout;
-  stale: boolean;
+  current?: PickupCheckout;
+  onReview: (current: PickupCheckout) => void;
 });
 
 export function CounterSaleDrawer(props: Props) {
@@ -75,7 +76,8 @@ export function CounterSaleDrawer(props: Props) {
   const [enteredQuantity, setQuantity] = useState("1");
   const quantity = pickup?.quantity ?? enteredQuantity;
   const [price, setPrice] = useState(item.price);
-  const [rate, setRate] = useState("");
+  const [enteredRate, setRate] = useState("");
+  const rate = pickup?.taxExempt ? "0" : enteredRate;
   const [payment, setPayment] = useState<CounterSale["payment"]>("cash");
   const [selectedCredit, setSelectedCredit] = useState<AvailableCredit>();
   const [balancePayment, setBalancePayment] = useState<"cash" | "card" | "">("");
@@ -111,11 +113,13 @@ export function CounterSaleDrawer(props: Props) {
   const whole = counts && !Number.isInteger(Number(quantity));
   const short = shelf && Number(quantity) > Number(shelf.available);
   const cash = due && tender === "cash" ? cashChange(due, tendered.trim() || due, currency) : undefined;
-  const stale = "stale" in props && props.stale;
+  const current = "pickup" in props ? props.current : undefined;
+  const taxChanged = pickup && current && pickup.key === current.key && current.taxExempt !== pickup.taxExempt;
+  const stale = taxChanged || (pickup && !samePickup(pickup, current));
   const valid = !stale && !!totals && !!shelf && !short && !whole && cash !== null &&
     (!usingCredit || (!!credit && !choices.isFetching && (!split || !!balancePayment)));
   const save = async () => {
-    if (submitting.current || sale) return;
+    if (submitting.current || sale || taxChanged) return;
     const request = pending ?? (valid ? {
       receipt_id: receiptNumber(), date, currency, company, part_id: item.partId,
       plant: shelf.plant, storage_location: shelf.storageLocation,
@@ -229,7 +233,7 @@ export function CounterSaleDrawer(props: Props) {
             <button type="button" className="btn" onClick={onClose}>Done</button>
           </div>
         </div>
-      ) : pending ? (
+      ) : pending && !taxChanged ? (
         <div className="stock-entry">
           {pickup && <strong>{pickup.customerName}</strong>}
           <strong>{item.name} · {pending.quantity} × {money(pending.unit_price)}</strong>
@@ -249,8 +253,14 @@ export function CounterSaleDrawer(props: Props) {
       ) : stale ? (
         <div className="stock-entry">
           <strong>{pickup?.customerName} · {item.name}</strong>
-          <p role="alert">{error || "The order or held stock changed. Check the order before taking payment."}</p>
-          <button type="button" className="btn btn-primary" onClick={onClose} disabled={busy}>Back to order</button>
+          <p role="alert">{taxChanged ? "The customer’s tax status changed."
+            : error || "The order or held stock changed. Check the order before taking payment."}</p>
+          <button type="button" className="btn btn-primary" disabled={busy} onClick={() => {
+            if (taxChanged && current && "pickup" in props) {
+              if (pending) rememberSale(pendingKey);
+              props.onReview(current);
+            } else onClose();
+          }}>{taxChanged ? "Review pickup" : "Back to order"}</button>
         </div>
       ) : (
         <form className="stock-entry" onSubmit={e => { e.preventDefault(); void save(); }}>
@@ -284,9 +294,11 @@ export function CounterSaleDrawer(props: Props) {
                 <p role="alert">{shelf.available} {item.unit} available after orders and reserves.</p>
               ) : !pickup && shelf && <div className="cell-muted">{shelf.available} {item.unit} available for sale</div>}
               <div className="stock-entry-pair">
-                <label className="field">Sales tax (%)
+                {pickup?.taxExempt ? <div className="field">Sales tax
+                  <strong>Tax exempt · 0%</strong>
+                </div> : <label className="field">Sales tax (%)
                   <input className="input" required inputMode="decimal" value={rate} placeholder="0 for no tax" onChange={e => setRate(e.target.value)} />
-                </label>
+                </label>}
                 <label className="field">Payment received
                   <select className="select" value={payment} onChange={e => {
                     setPayment(e.target.value as CounterSale["payment"]);

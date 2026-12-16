@@ -98,11 +98,15 @@ it("never sends the cash register screen to the gift printer if the receipt cann
 it("collects a held item once at its agreed price and carries the same receipt into the order margin", () => {
   const { client, moves } = store();
   const id = "SO-NELL";
+  client.setQueryData(["master-customers-cpq", slug], {
+    items: [{ data: { id: "Nell", name: "Nell", tax_exempt: true, exemption_cert_no: "EX-5" } }],
+  });
   saveSampleOrder(client, slug, {
     id, company: code, plant_id: sale.plant, customer_id: "Nell", order_date: sale.date, currency: "USD", status: "confirmed",
     lines: [{ line_no: 10, item_id: light.partId, description: light.name, unit: light.unit, qty_ordered: "4", unit_price: "22" }],
   });
   const query = () => client.getQueryData<SalesOrderDiagnosticsResponse>(["sales-order-diagnostics", slug, id, code])!;
+  expect(query().customer.tax_exempt).toBe(true);
   expect(query().pickup).toMatchObject({ order_version: 1, shelves: [{ storage_location: "Lights", available: "4" }] });
   const request = { ...sale, customer_id: "Nell", quantity: "4", unit_price: "22", amount_paid: "88.00",
     confirmed: true as const, order_version: 1, line_no: 10 };
@@ -110,6 +114,7 @@ it("collects a held item once at its agreed price and carries the same receipt i
   expect(() => pickupAtCounter(client, slug, id, { ...request, customer_id: "Tess" })).toThrow(/customer/);
   expect(() => pickupAtCounter(client, slug, id, { ...request, unit_price: "24", amount_paid: "96.00" })).toThrow(/price/);
   expect(() => pickupAtCounter(client, slug, id, { ...request, order_version: 2 })).toThrow();
+  expect(() => pickupAtCounter(client, slug, id, { ...request, tax_rate: "5", amount_paid: "92.40" })).toThrow(/tax exempt/);
   expect(shopReceipts(client, slug)).toHaveLength(0);
   const receipt = pickupAtCounter(client, slug, id, request);
   expect(receipt).toMatchObject({ customer_name: "Nell", amount_paid: "88.00", counter_sale: { pickup: { order_id: id } } });

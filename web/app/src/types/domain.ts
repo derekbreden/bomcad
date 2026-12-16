@@ -2466,6 +2466,7 @@ export interface ConfigureVariantResponse {
 export interface SalesOrderCustomerSummary {
   id: string;
   name: string;
+  tax_exempt?: boolean;
   credit_limit?: string;
   credit_hold: boolean;
   payer_id?: string;

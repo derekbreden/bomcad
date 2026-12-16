@@ -24,6 +24,9 @@ export function shipSampleOrder(client: QueryClient, tenant: string, company: st
   if (pickup) {
     const offer = info.pickup;
     const [line] = order.lines;
+    if (info.customer.tax_exempt && Number(pickup.tax_rate)) {
+      throw new Error("This customer is tax exempt. Reopen pickup to check the total.");
+    }
     if (!offer || !pickup.confirmed || pickup.order_version !== entry.version ||
         pickup.line_no !== offer.line_no || pickup.customer_id !== order.customer_id || pickup.plant !== offer.plant ||
         pickup.part_id !== line.item_id || Number(pickup.quantity) !== Number(line.qty_ordered) ||

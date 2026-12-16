@@ -11,6 +11,7 @@ export interface PickupCheckout {
   lineNo: number;
   customerId: string;
   customerName: string;
+  taxExempt: boolean;
   quantity: string;
   company: string;
   currency: string;
@@ -66,7 +67,8 @@ function checkoutFromHold(key: string, diagnostics: SalesOrderDiagnosticsRespons
   if (!shelves.length) return;
   return {
     key, orderId: order.id, company: order.company, currency: order.currency,
-    customerId: order.customer_id, customerName: customer.name, orderVersion: pickup.order_version,
+    customerId: order.customer_id, customerName: customer.name, taxExempt: !!customer.tax_exempt,
+    orderVersion: pickup.order_version,
     lineNo: line.line_no, quantity: line.qty_ordered,
     item: { partId: line.item_id, name: line.description || line.item_id, unit: line.unit, price: line.unit_price, shelves },
   };

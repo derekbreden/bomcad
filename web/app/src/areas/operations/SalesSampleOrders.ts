@@ -171,7 +171,7 @@ export function refreshSampleSupply(client: QueryClient, tenant: string, company
     });
     const diagnostics: SalesOrderDiagnosticsResponse = {
       company, order, line_availability: lines, blockers, error_count: blockers.length, warning_count: 0, can_ship: order.status !== "shipped" && !blockers.length,
-      customer: { id: order.customer_id, name: customer?.name ?? order.customer_id, credit_hold: false,
+      customer: { id: order.customer_id, name: customer?.name ?? order.customer_id, credit_hold: false, tax_exempt: customer?.tax_exempt,
         open_ar_estimate: "0", this_order_open_value: value(order).toFixed(2),
         other_open_so_backlog: (exposure - value(order)).toFixed(2), order_total: value(order, false).toFixed(2),
         total_exposure: exposure.toFixed(2) },

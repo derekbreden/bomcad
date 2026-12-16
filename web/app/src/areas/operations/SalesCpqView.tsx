@@ -1,6 +1,6 @@
 import { SalesOrderPrint } from "./SalesOrderPrint";
 import { CounterSaleDrawer } from "./CounterSale";
-import { orderCheckout, refreshShipment, samePickup, type PickupCheckout } from "./counterCheckout";
+import { orderCheckout, refreshShipment, type PickupCheckout } from "./counterCheckout";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -2526,7 +2526,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     staleTime: 0,
     queryFn: () =>
       bomcadApi.getSalesOrderDiagnostics(activeTenant, selectedSoId!, activeCompany),
-    enabled: liveAuthenticated && subtab === "orders" && Boolean(selectedSoId && selectedSoEntry),
+    enabled: liveAuthenticated && subtab === "orders" && orderDrawerOpen && Boolean(selectedSoId && selectedSoEntry),
     retry: false,
   });
 
@@ -6694,7 +6694,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                     <div className="drawer-actions-row">
                       {pickup?.offer && (
                         <button type="button" className="btn btn-primary" data-testid="sales-order-pickup"
-                          disabled={!pickup.pending && diagnosticsQuery.isFetching}
+                          disabled={diagnosticsQuery.isFetching}
                           onClick={() => setPickupTarget(pickup.offer ?? null)}>
                           <ShoppingCart size={13} />
                           <span>{pickup.pending ? "Check pickup payment" : "Collect payment at pickup"}</span>
@@ -11167,9 +11167,10 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
 
       {pickupTarget && (
         <CounterSaleDrawer
-          key={pickupTarget.key}
+          key={JSON.stringify([pickupTarget.key, pickupTarget.taxExempt])}
           pickup={pickupTarget}
-          stale={!samePickup(pickupTarget, pickup?.current)}
+          current={pickup?.current}
+          onReview={setPickupTarget}
           onClose={() => setPickupTarget(null)}
         />
       )}
