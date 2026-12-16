@@ -17,6 +17,7 @@ export function initialSizes(size: number) {
 export type BatchOption = {
   quantity: number;
   materials: number | null;
+  build: NonNullable<ReturnType<ReturnType<typeof buildMaterials>["reprice"]>>;
   missing: string[];
   parts?: Map<string, BuildPart>;
 };
@@ -65,7 +66,7 @@ export function batchPlan(study: BatchRequirements, sources: BatchSources) {
       if (!quantity) return;
       const cost = materials.reprice(quantity)!;
       const missing = cost.materialBasis.filter(p => p.quotedQty > 0 && p.unitCost === null).map(p => p.id);
-      return { quantity, materials: cost.materialCost, missing };
+      return { quantity, materials: cost.materialCost, missing, build: cost };
     });
     const max = Math.max(...sizes.map(q => q ?? 0));
     if (!max) return { options };

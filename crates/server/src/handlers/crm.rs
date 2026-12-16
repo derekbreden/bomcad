@@ -664,6 +664,8 @@ impl_object_schema!(ReviseQuoteRequest, "ReviseQuoteRequest", {
 impl_object_schema!(QuoteActionRequest, "QuoteActionRequest", {
     "company": Option<String> => opt,
     "recipient_email": Option<String> => opt,
+    "customer_po": Option<String> => opt,
+    "selected_qty": Option<Decimal> => opt,
     "notes": Option<String> => opt,
     "reason": Option<String> => opt,
 });

@@ -12,6 +12,7 @@ import { previousResult, quoteAmount, recordedCost } from "./repeatPricing";
 import { repeatEntries, repeatProblem, repeatReference, repeatStudy } from "./repeatOffer";
 import { useCatalog, usePlantStock } from "./useMaterialRecords";
 import type { MultiPlantPartDto } from "./InventoryRemnantsView";
+import { OfferChoices, OfferCosts, OptionDelivery, useBatchOffer } from "./BatchOffer";
 import { DeliveryCheck } from "./DeliveryCheck";
 import { requestedShipDate, revisionLine, studyOf } from "./SalesStudy";
 import { checkCorrection } from "./quoteCorrections";
@@ -25,6 +26,7 @@ interface EditorProps {
   company: string;
   source: QuoteStart;
   study?: QuoteStudy;
+  batches?: QuoteStudy[];
   original?: UnifiedQuoteRow;
   repeat?: SalesOrderRecord;
   live: boolean;
@@ -62,7 +64,7 @@ function RepeatEditor(props: EditorProps & {repeat: SalesOrderRecord}) {
   return <QuoteForm {...props} history={history}/>;
 }
 
-function QuoteForm({ tenant, company, source, study: draft, original, repeat, live, canAddItems, customers: savedCustomers, items: savedItems, onCancel, onConfigure, onSaved, history }: EditorProps & {history?: PriorOrder}) {
+function QuoteForm({ tenant, company, source, study: draft, batches, original, repeat, live, canAddItems, customers: savedCustomers, items: savedItems, onCancel, onConfigure, onSaved, history }: EditorProps & {history?: PriorOrder}) {
   const queryClient = useQueryClient();
   const samplePrices = live ? undefined : queryClient.getQueryData<SalesPriceLookupResponse[]>(["sales-sample-prices", tenant]);
   const [newItemFor, setNewItemFor] = useState<number | null>(null);
@@ -86,6 +88,7 @@ function QuoteForm({ tenant, company, source, study: draft, original, repeat, li
   const [extra, setExtra] = useState(() => original
     ? String(original.lines[0]?.configuration_json?.additional_batch_cost ?? "")
     : repeat ? "" : draft?.additionalBatchCost ?? "");
+  const offer = useBatchOffer(batches, extra);
   const [shipDate, setShipDate] = useState(original && requestedShipDate(original) || "");
   const [reference, setReference] = useState("");
   const [validUntil, setValidUntil] = useState(() => original?.validUntil || validForMonth());
@@ -163,7 +166,7 @@ function QuoteForm({ tenant, company, source, study: draft, original, repeat, li
   const checking = priced.some((p) => p.lookup.isFetching);
   const priceApproval = priced.some((p) => p.lookup.data?.requires_pricing_approval || p.lookup.data?.below_margin_floor);
   const complete = priced.every((p) => p.valid);
-  const issue = problem || (!customer ? "Choose a customer." : validUntil < today ? "Choose a current or future date."
+  const issue = problem || offer?.issue || (!customer ? "Choose a customer." : validUntil < today ? "Choose a current or future date."
     : shipDate && shipDate < today ? "Choose today or a future ship date."
     : (study || budget) && extra && (!/^\d+(\.\d{1,2})?$/.test(extra) || !Number.isFinite(Number(extra))) ? "Enter other costs in dollars and cents."
     : priced.some(p => p.stale) ? "The delivery changed. Switch to the current cost before saving."
@@ -194,7 +197,7 @@ function QuoteForm({ tenant, company, source, study: draft, original, repeat, li
   const save = async () => {
     if (saving || issue || !customer) return;
     setError("");
-    const lines: QuoteLineRecord[] = entries.map((entry, i) => ({
+    const lines: QuoteLineRecord[] = offer ? [] : entries.map((entry, i) => ({
       line_no: (i + 1) * 10, description: entry.description.trim(), item_id: entry.part || undefined,
       qty: entry.quantity, unit: normalizeOrderUnit(entry.unit), unit_price: priced[i].unit.toFixed(2),
       line_total: priced[i].total.toFixed(2), taxable: true,
@@ -213,7 +216,9 @@ function QuoteForm({ tenant, company, source, study: draft, original, repeat, li
     const subject = title.trim() || lines[0].description + (lines.length > 1 ? ` + ${lines.length - 1} more` : "");
     const payload = {
       company, id: reference.trim() || undefined, customer_id: customer.id, title: subject,
-      quote_date: today, valid_until: validUntil, mode: "standard_lines", lines, notes: notes.trim() || undefined,
+      quote_date: today, valid_until: validUntil, lines,
+      mode: offer ? "mutually_exclusive_qty_breaks" : "standard_lines",
+      qty_options: offer?.options(entries[0].description.trim(), shipDate), notes: notes.trim() || undefined,
     };
     setSaving(true);
     try {
@@ -329,9 +334,16 @@ function QuoteForm({ tenant, company, source, study: draft, original, repeat, li
         </div>
         {study && <div className="sq-change">
           <div><strong>{study.partId} · Rev {study.fromRevision} → {study.toRevision}</strong>
-            <small>New build · {study.quantity} {study.unit}</small>
+            <small>{offer ? "Alternative batches" : "New build · " + study.quantity + " " + study.unit}</small>
           </div>
         </div>}
+        {offer ? <>
+          <label className="sq-field">Customer description
+            <textarea className="input" rows={2} value={entries[0].description} onChange={e => update(0, {description:e.target.value})}/>
+          </label>
+          <OfferChoices offer={offer}/>
+          <OptionDelivery studies={offer.selected.map(choice => choice.study)} tenant={tenant} company={company} live={live} requested={shipDate}/>
+        </> : <>
         {study && <DeliveryCheck key={study.quantity} study={study} tenant={tenant} company={company} live={live} requested={shipDate}/>}
         {source === "design" && drawings.length > 0 && (
           <label className="sq-field">Catalog drawings
@@ -400,12 +412,14 @@ function QuoteForm({ tenant, company, source, study: draft, original, repeat, li
           </div>;
         })}
         <div><button type="button" className="btn" onClick={() => setEntries([...entries, makeEntry()])}><Plus size={14} /> Add item</button></div>
+        </>}
         <label className="sq-field">Notes for the customer
           <textarea className="input" value={notes} placeholder="Terms, scope or delivery conditions" rows={3} onChange={(e) => setNotes(e.target.value)} />
         </label>
       </fieldset>
       <aside className="sq-summary">
         <h2>{customer?.name || "Quote total"}</h2>
+        {offer ? <OfferCosts offer={offer} extra={extra} setExtra={setExtra}/> : <>
         <strong className="sq-total">{complete ? formatMoney(subtotal) : "—"}</strong>
         <small>{entries.length} {entries.length === 1 ? "item" : "items"} · before tax</small>
         <div className="sq-margin">
@@ -439,6 +453,7 @@ function QuoteForm({ tenant, company, source, study: draft, original, repeat, li
           {priceApproval && <p className="sq-warning">Check pricing approval before offering these terms.</p>}
           {entries.some((e) => !e.part && e.description) && <small>Custom lines need a catalog item to fulfill an order.</small>}
         </div>
+        </>}
         {error && <p role="alert">{error}</p>}
         <button type="submit" className="btn btn-primary" data-testid="save-standard-quote-btn" disabled={saving || !!issue}>
           {saving ? "Saving…" : original ? "Save corrected draft" : live ? "Save and review" : "Review sample quote"} <ArrowRight size={14}/>

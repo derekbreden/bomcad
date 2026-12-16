@@ -203,7 +203,8 @@ interface StandardQuoteDraftLine {
 
 function quoteItems(quote: UnifiedQuoteRow) {
   if (quote.qtyOptions.length > 0) {
-    return quote.qtyOptions.map((tier) => ({
+    const chosen = quote.qtyOptions.filter(option => option.selected);
+    return (chosen.length ? chosen : quote.qtyOptions).map((tier) => ({
       label: `${tier.qty} × ${formatMoney(tier.unitPrice)}${parseDecimal(tier.setupFee) ? ` + ${formatMoney(tier.setupFee)} setup` : ""}`,
       value: formatMoney(tier.totalPrice),
     }));
@@ -400,7 +401,8 @@ interface QuoteRevisionEntry {
   quote_date: string;
   valid_until?: string | null;
   lifecycle_status: string;
-  grand_total: string;
+  grand_total: string | null;
+  option_count?: number;
   parent_quote_id?: string | null;
   superseded_by_quote_id?: string | null;
   sent_at?: string | null;
@@ -1929,7 +1931,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   const [quoteBuilderOpen, setQuoteBuilderOpen] = useState(false);
   const [editingQuote, setEditingQuote] = useState<QuoteStart | { order: ExtendedSalesOrderRecord } | null>(null);
   const canStartSale = inBrowserSample || caps.can_write_sales;
-  const [quoteStudy, setQuoteStudy] = useState<{ study: QuoteStudy; original?: UnifiedQuoteRow }>();
+  const [quoteStudy, setQuoteStudy] = useState<{ study: QuoteStudy; batches?: QuoteStudy[]; original?: UnifiedQuoteRow }>();
 
   // CNC quantity-break quoting state.
   const [quoteNumber, setQuoteNumber] = useState("");
@@ -2083,9 +2085,11 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         }
       } else if (start === "change") {
         const key = quoteStudyKey(activeTenant, activeCompany);
-        const study = queryClient.getQueryData<QuoteStudy>(key);
+        const incoming = queryClient.getQueryData<QuoteStudy | { batches: QuoteStudy[] }>(key);
+        const batches = incoming && "batches" in incoming ? incoming.batches : undefined;
+        const study = incoming && "batches" in incoming ? incoming.batches[0] : incoming;
         if (study && study.tenant === activeTenant && study.company === activeCompany && canStartSale) {
-          setQuoteStudy({ study });
+          setQuoteStudy({ study, batches });
           setFocusedQuoteId(null);
           setSubtab("quotes");
           setEditingQuote("change");
@@ -4282,11 +4286,17 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     action: "send" | "accept" | "expire",
     recipientEmail?: string,
     notes?: string,
+    selectedQty?: string,
   ) => {
     if (inBrowserSample) {
       const next = { send: "sent", accept: "approved", expire: "expired" };
-      recordSampleQuote(queryClient, activeTenant, activeCompany, quoteId, next[action], undefined, action === "accept" ? notes : undefined);
-      return true;
+      try {
+        recordSampleQuote(queryClient, activeTenant, activeCompany, quoteId, next[action], undefined, action === "accept" ? notes : undefined, selectedQty);
+        return true;
+      } catch (err) {
+        reportApiError("Check this quote", err);
+        return false;
+      }
     }
     setQuoteLifecycleBusyId(quoteId);
     try {
@@ -4298,7 +4308,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         });
         pushToast({ tone: "ok", title: `Marked quote ${quoteId} as sent` });
       } else if (action === "accept") {
-        await bomcadApi.acceptQuote(activeTenant, quoteId, { company: activeCompany, customer_po: notes });
+        await bomcadApi.acceptQuote(activeTenant, quoteId, { company: activeCompany, customer_po: notes, selected_qty: selectedQty });
         pushToast({ tone: "ok", title: `Quote ${quoteId} accepted` });
       } else {
         await bomcadApi.expireQuote(activeTenant, quoteId, { company: activeCompany, notes });
@@ -4577,6 +4587,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         setupFee: String(o.setup_fee ?? "0.00"),
         totalPrice: String(o.total_price ?? "0.00"),
         label: o.label ? String(o.label) : undefined,
+        selected: o.selected === true,
+        batch: o.batch as UnifiedQuoteRow["qtyOptions"][number]["batch"],
         leadDays: o.lead_time_days == null ? undefined : Number(o.lead_time_days),
       }));
       const lines = rawLines.map((l, idx) => ({
@@ -4609,7 +4621,9 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
 
       let totalDisplay = "—";
       if (isQtyBreak && qtyOptions.length > 0) {
-        totalDisplay = `${qtyOptions.length} qty option${qtyOptions.length === 1 ? "" : "s"}`;
+        const accepted = qtyOptions.find(o => o.selected);
+        totalDisplay = accepted ? accepted.qty + " · " + formatMoney(accepted.totalPrice) :
+          qtyOptions.length + (qtyOptions.length === 1 ? " quantity" : " quantities");
       } else if (lines.length > 0) {
         const sum = lines.reduce(
           (acc, l) => acc + parseDecimal(l.qty) * parseDecimal(l.unit_price),
@@ -4714,7 +4728,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     setAwardDate(studyOf(q) ? requestedShipDate(q) : checkedDate || requestedShipDate(q));
     setAwardStart(todayIsoDate());
     setAwardDepositPct("0");
-    setAwardSelectedQty(q.qtyOptions[0]?.qty ?? q.lines[0]?.qty ?? "1");
+    setAwardSelectedQty(q.qtyOptions.find(o => o.selected)?.qty ?? q.qtyOptions[0]?.qty ?? q.lines[0]?.qty ?? "1");
     setAwardCreateWo(!!studyOf(q));
   };
 
@@ -8292,6 +8306,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               source={typeof editingQuote === "string" ? editingQuote : "blank"}
               repeat={typeof editingQuote === "object" ? editingQuote.order : undefined}
               study={editingQuote === "change" ? quoteStudy?.study : undefined}
+              batches={editingQuote === "change" ? quoteStudy?.batches : undefined}
               original={editingQuote === "change" ? quoteStudy?.original : undefined}
               canAddItems={canEditCatalog}
               tenant={activeTenant}
@@ -8327,7 +8342,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               canCreateItem={inBrowserSample || canEditCatalog}
               kinds={kinds}
               busy={quoteLifecycleBusyId === focusedQuote.id}
-              onRecord={(action, email, notes) => handleQuoteLifecycleAction(focusedQuote.id, action, email, notes)}
+              onRecord={(action, email, notes, qty) => handleQuoteLifecycleAction(focusedQuote.id, action, email, notes, qty)}
               onRevise={() => openQuoteReviseModal(focusedQuote)}
               onHistory={() => setQuoteRevisionsModalId(focusedQuote.id)}
               plants={livePlants.filter((p) => !p.archived).map(({id, data}) => ({ id: data.plant_id || id, name: data.name || id }))}
@@ -11113,7 +11128,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                 onClick={() => setAddAwardPart(line.line_no)}>+ New catalog item</button>}
             </div>
           ))}
-          {awardQuoteTarget && awardQuoteTarget.qtyOptions.length > 0 && (
+          {awardQuoteTarget && awardQuoteTarget.qtyOptions.length > 0 && !awardQuoteTarget.qtyOptions.some(o => o.selected) && (
             <div className="field" style={{ gridColumn: "1 / -1" }}>
               <label htmlFor="award-qty">Selected Break Quantity</label>
               <select
@@ -12166,7 +12181,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                       <td data-label="Rev" className="mono">R{rev.revision_number}</td>
                       <td data-label="Date" className="mono date-cell">{rev.quote_date}</td>
                       <td data-label="Valid Until" className="mono date-cell">{rev.valid_until || "—"}</td>
-                      <td data-label="Total" className="r num money">{formatMoney(rev.grand_total)}</td>
+                      <td data-label="Total" className="r num money">{rev.grand_total == null ? rev.option_count + " quantities" : formatMoney(rev.grand_total)}</td>
                       <td data-label="Status">
                         <span className={`status-signal ${revSignalTone}`}>
                           <span className="dot" />

@@ -106,10 +106,55 @@ pub struct QuoteActionRequest {
     pub recipient_email: Option<String>,
     #[serde(default)]
     pub customer_po: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
+    pub selected_qty: Option<Decimal>,
     #[serde(default)]
     pub notes: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
+}
+
+fn accept_quantity(quote: &mut QuoteEstimateRecord, quantity: Option<Decimal>) -> ErpResult<()> {
+    let builds = quote
+        .qty_options
+        .iter()
+        .any(|option| option.batch.is_some());
+    if !builds && quantity.is_none() {
+        return Ok(());
+    }
+    let matches = quote
+        .qty_options
+        .iter()
+        .filter(|o| Some(o.qty) == quantity)
+        .count();
+    if matches != 1 || quantity.is_none_or(|q| q <= Decimal::ZERO) {
+        return Err(ErpError::Validation(
+            "Choose the quantity the customer accepted from this quote.".into(),
+        ));
+    }
+    if builds && (!quote.lines.is_empty() || quote.qty_options.iter().any(|o| o.batch.is_none())) {
+        return Err(ErpError::Validation(
+            "Check the build alternatives on this quote.".into(),
+        ));
+    }
+    for option in &mut quote.qty_options {
+        option.selected = Some(option.qty) == quantity;
+        if option.selected
+            && let Some(batch) = &option.batch
+        {
+            if batch.qty != option.qty
+                || batch.unit_price != option.unit_price
+                || batch.line_total != option.total_price
+                || !option.setup_fee.is_zero()
+            {
+                return Err(ErpError::Validation(
+                    "The quoted price and build no longer agree.".into(),
+                ));
+            }
+            quote.lines.push(batch.clone());
+        }
+    }
+    Ok(())
 }
 
 impl CrmEngine {
@@ -161,7 +206,7 @@ impl CrmEngine {
                 let meta = lifecycle_map.get(&q.id);
                 let lc_status = effective_quote_lifecycle_status(q, meta);
                 let subtotal = quote_subtotal(q);
-                let grand_total = round_2dp(subtotal + q.tax_amount);
+                let grand_total = subtotal.map(|amount| round_2dp(amount + q.tax_amount));
                 json!({
                     "quote_id": q.id,
                     "revision_number": rev_no,
@@ -171,9 +216,10 @@ impl CrmEngine {
                     "valid_until": q.valid_until,
                     "master_status": q.status.as_str(),
                     "lifecycle_status": lc_status,
-                    "subtotal": fmt_2dp(subtotal),
+                    "subtotal": subtotal.map(fmt_2dp),
+                    "option_count": q.qty_options.len(),
                     "tax_amount": fmt_2dp(q.tax_amount),
-                    "grand_total": fmt_2dp(grand_total),
+                    "grand_total": grand_total.map(fmt_2dp),
                     "parent_quote_id": meta.and_then(|m| m.parent_quote_id.as_deref()),
                     "superseded_by_quote_id": meta.and_then(|m| m.superseded_by_quote_id.as_deref()),
                     "sent_at": meta.and_then(|m| m.sent_at),
@@ -262,6 +308,21 @@ impl CrmEngine {
         new_quote.approved_at = None;
         new_quote.converted_so_id = None;
         new_quote.converted_invoice_ids.clear();
+        if new_quote
+            .qty_options
+            .iter()
+            .any(|option| option.batch.is_some())
+        {
+            if req.lines.is_some() || req.tax_amount.is_some_and(|amount| !amount.is_zero()) {
+                return Err(ErpError::Validation(
+                    "Reopen the build comparison to change quantities or prices.".into(),
+                ));
+            }
+            new_quote.lines.clear();
+        }
+        for option in &mut new_quote.qty_options {
+            option.selected = false;
+        }
 
         if let Some(title) = trim_opt(req.title.as_deref()) {
             new_quote.title = title;
@@ -387,7 +448,8 @@ impl CrmEngine {
 
         let mut updated = stored.data.clone();
         updated.status = QuoteStatus::Sent;
-        let saved = db.with_writer_tx(|tx| Ok(MasterStore::update(tx, &updated, stored.version)?.data))?;
+        let saved =
+            db.with_writer_tx(|tx| Ok(MasterStore::update(tx, &updated, stored.version)?.data))?;
 
         let now = Utc::now();
         let recipient_email = trim_opt(req.recipient_email.as_deref());
@@ -446,9 +508,11 @@ impl CrmEngine {
 
         let now = Utc::now();
         let mut updated = stored.data.clone();
+        accept_quantity(&mut updated, req.selected_qty)?;
         updated.status = QuoteStatus::Approved;
         updated.approved_at = Some(now);
-        let saved = db.with_writer_tx(|tx| Ok(MasterStore::update(tx, &updated, stored.version)?.data))?;
+        let saved =
+            db.with_writer_tx(|tx| Ok(MasterStore::update(tx, &updated, stored.version)?.data))?;
 
         append_quote_lifecycle_event(
             db,
@@ -496,7 +560,8 @@ impl CrmEngine {
 
         let mut updated = stored.data.clone();
         updated.status = QuoteStatus::Declined;
-        let saved = db.with_writer_tx(|tx| Ok(MasterStore::update(tx, &updated, stored.version)?.data))?;
+        let saved =
+            db.with_writer_tx(|tx| Ok(MasterStore::update(tx, &updated, stored.version)?.data))?;
 
         let now = Utc::now();
         append_quote_lifecycle_event(
@@ -589,16 +654,14 @@ fn fallback_lifecycle_status(status: QuoteStatus) -> &'static str {
     }
 }
 
-fn quote_subtotal(q: &QuoteEstimateRecord) -> Decimal {
+fn quote_subtotal(q: &QuoteEstimateRecord) -> Option<Decimal> {
     match q.mode {
         QuoteMode::MutuallyExclusiveQtyBreaks if !q.qty_options.is_empty() => q
             .qty_options
             .iter()
             .find(|o| o.selected)
-            .or_else(|| q.qty_options.first())
-            .map(|o| round_2dp(o.total_price))
-            .unwrap_or(Decimal::ZERO),
-        _ => round_2dp(q.lines.iter().map(|l| l.line_total).sum()),
+            .map(|o| round_2dp(o.total_price)),
+        _ => Some(round_2dp(q.lines.iter().map(|l| l.line_total).sum())),
     }
 }
 
@@ -739,6 +802,58 @@ mod tests {
             Ok(())
         })
         .expect("seed quote");
+    }
+
+    #[test]
+    fn customer_must_choose_one_offered_batch_and_cannot_switch_after_acceptance() {
+        let db = TenantDb::open_in_memory().unwrap();
+        let actor = Actor::system_admin("sales");
+        let ctx = CrmContext {
+            actor: &actor,
+            members: &[],
+        };
+        let id = "QT-OPTIONS";
+        seed_quote(&db, id, QuoteStatus::Sent, None);
+        db.with_writer_tx(|tx| {
+            let stored = MasterStore::get::<QuoteEstimateRecord>(tx, id)?.unwrap();
+            let mut quote = stored.data;
+            let mut batch = quote.lines.remove(0);
+            quote.mode = QuoteMode::MutuallyExclusiveQtyBreaks;
+            for qty in [12, 20, 50] {
+                batch.qty = Decimal::from(qty);
+                batch.line_total = batch.unit_price * batch.qty;
+                quote.qty_options.push(serde_json::from_value(json!({
+                    "option_id":qty.to_string(),"label":"Machined housing","qty":qty.to_string(),
+                    "unit_price":"150.00","total_price":batch.line_total.to_string(),"batch":batch
+                }))?);
+            }
+            MasterStore::update(tx, &quote, stored.version)?;
+            Ok(())
+        })
+        .unwrap();
+        let accept = |qty: Option<i32>| {
+            CrmEngine::accept_quote(
+                &db,
+                &ctx,
+                id,
+                QuoteActionRequest {
+                    selected_qty: qty.map(Decimal::from),
+                    ..Default::default()
+                },
+            )
+        };
+        let history = CrmEngine::get_quote_revisions(&db, &ctx, id, None).unwrap();
+        assert!(history["revisions"][0]["grand_total"].is_null());
+        assert_eq!(history["revisions"][0]["option_count"], 3);
+        assert!(accept(None).is_err());
+        assert!(accept(Some(19)).is_err());
+        let accepted = accept(Some(20)).unwrap();
+        let saved: QuoteEstimateRecord = serde_json::from_value(accepted["quote"].clone()).unwrap();
+        assert_eq!(saved.lines.len(), 1);
+        assert_eq!(saved.lines[0].qty, Decimal::from(20));
+        assert_eq!(quote_subtotal(&saved), Some(Decimal::from(3000)));
+        assert_eq!(saved.qty_options.iter().filter(|o| o.selected).count(), 1);
+        assert!(accept(Some(12)).is_err());
     }
 
     #[test]
@@ -906,10 +1021,14 @@ mod tests {
         // Superseded revision stays superseded even when its valid_until is in the past.
         let chain_after = CrmEngine::get_quote_revisions(&db, &ctx, "QT-ACC-EXP-R2", Some("US01"))
             .expect("load revisions after revise");
-        assert_eq!(chain_after["revisions"][0]["lifecycle_status"], "superseded");
+        assert_eq!(
+            chain_after["revisions"][0]["lifecycle_status"],
+            "superseded"
+        );
         assert_eq!(chain_after["revisions"][1]["lifecycle_status"], "draft");
-        let sup_err = CrmEngine::revise_quote(&db, &ctx, "QT-ACC-EXP", ReviseQuoteRequest::default())
-            .expect_err("superseded revision rejects revise");
+        let sup_err =
+            CrmEngine::revise_quote(&db, &ctx, "QT-ACC-EXP", ReviseQuoteRequest::default())
+                .expect_err("superseded revision rejects revise");
         assert!(
             matches!(sup_err, ErpError::Validation(ref m) if m.contains("superseded")),
             "unexpected superseded error: {sup_err:?}"

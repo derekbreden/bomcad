@@ -1,14 +1,16 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowRight, Check, Download, FileText, History, Mail, Share2 } from "lucide-react";
+import { ArrowRight, Check, Download, FileText, History, Mail, Printer, Share2 } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { formatMoney, formatShortDate, triggerBlobDownload } from "../../lib/format";
+import { printDocument } from "../../lib/printDocument";
 import { nonStock, type UnifiedQuoteRow } from "./SalesQuoteModel";
 import { SourceOrder } from "./PreviousOrder";
 import { DeliveryCheck } from "./DeliveryCheck";
 import { requiredParts, requestedShipDate, studyOf } from "./SalesStudy";
 import { StudyReview, useStudyDecision } from "../issues/StudyReview";
 import { quoteStage, salesQuoteLabel } from "./SalesQuotes";
+import { OptionDelivery, QuotedChoices } from "./BatchOffer";
 import { quoteDraft, sampleQuoteDocument } from "./SalesQuoteDocument";
 import type { QuoteStudy } from "../engineering/quoteStudy";
 import { approvedChange } from "../issues/engineeringReview";
@@ -33,7 +35,7 @@ interface ReviewProps {
   canCreateItem: boolean;
   kinds?: ReadonlyMap<string, string>;
   busy: boolean;
-  onRecord: (action: RecordAction, email?: string, notes?: string) => Promise<boolean>;
+  onRecord: (action: RecordAction, email?: string, notes?: string, quantity?: string) => Promise<boolean>;
   onOrder: (plant: string, reference: string, date?: string) => void;
   plants: {id: string; name: string}[];
   onCheck: (part: string, quantity: number, plant: string, byDate?: string,
@@ -46,6 +48,12 @@ interface ReviewProps {
 export function SalesQuoteReview({ tenant, company, seller, quote, original, correction, onOpenQuote, onCorrect, email, live, canWrite, canRevise, canOrder, canCreateItem, kinds, busy, onRecord, onOrder, plants, onCheck, onOpenOrder, onRevise, onHistory }: ReviewProps) {
   const [recipient, setRecipient] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<RecordAction | null>(null);
+  const [quantity, setQuantity] = useState("");
+  const batches = quote.qtyOptions.flatMap(o => {
+    const study = o.batch?.configuration_json?.study as QuoteStudy | undefined;
+    return study ? [study] : [];
+  });
+  const accepted = quote.qtyOptions.find(o => o.selected);
   const [notes, setNotes] = useState("");
   const [reference, setReference] = useState("");
   const [selectedPlant, setSelectedPlant] = useState("");
@@ -122,6 +130,8 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
         {correction && <QuoteCorrection quote={quote} change={correction} onOpen={onOpenQuote} onCorrect={canWrite ? onCorrect : undefined}/>}
         {study && original && !correction && <CorrectionTerms original={original} quote={quote} revised={study} price={formatMoney(quote.lines[0].unit_price)}
           total={quote.totalDisplay} shipDate={shipDate || ""} validUntil={quote.validUntil || ""}/>}
+        {!accepted && batches.length > 0 && stage !== "closed" && stage !== "converted" &&
+          <OptionDelivery key={quantity} studies={quantity ? batches.filter(b => String(b.quantity) === quantity) : batches} tenant={tenant} company={company} live={live} requested={shipDate}/>}
         {study && !correction && stage !== "closed" && stage !== "converted" && !estimate &&
           <DeliveryCheck key={quote.id} study={study} tenant={tenant} company={company} live={live}
             plant={plant || study.plant} requested={shipDate} onCheck={onCheck}/>}
@@ -142,12 +152,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
             </div>
             {(quote.lines.length !== 1 || quote.title !== quote.lines[0].description) && <h3>{quote.title}</h3>}
             {quote.qtyOptions.length ? (
-              <div className="sq-tiers">
-                {quote.qtyOptions.map((o) => <div key={o.qty}>
-                  <span>{o.qty} × {formatMoney(o.unitPrice)} + {formatMoney(o.setupFee)} setup</span>
-                  <strong>{formatMoney(o.totalPrice)}</strong>
-                </div>)}
-              </div>
+              <QuotedChoices quote={quote}/>
             ) : (
               <div className="sq-contents">
                 {quote.lines.map((line) => <div key={line.line_no}>
@@ -188,23 +193,38 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
             <small role="status">{notice || "Open the draft in your mail app to send it."}</small>
           </>
         )}
-        {!live && <small>Print the downloaded file or save it as a PDF. This quote stays in the sample.</small>}
+        {!live && saved && "html" in saved && <>
+          <button type="button" className="btn" onClick={() => {
+            setError(printDocument(saved.html) ? "" : "Download the printable quote to save a copy.");
+          }}><Printer size={14}/> Print or save PDF</button>
+          <small>This quote stays in the sample.</small>
+        </>}
         {error && <p role="alert">{error}</p>}
         {!estimate && !correction && canWrite && (stage === "draft" || stage === "sent") && (
           <div className="sq-record-action">
             {confirm ? (
               <>
+                {confirm === "accept" && quote.qtyOptions.length > 0 && <fieldset className="offer-pick">
+                  <legend>Which quantity did they accept?</legend>
+                  {quote.qtyOptions.map(o => <label key={o.qty}>
+                    <input type="radio" name="accepted-batch" value={o.qty} checked={quantity === o.qty}
+                      onChange={() => setQuantity(o.qty)}/>
+                    {o.qty} {o.batch?.unit ?? "ea"}<strong>{formatMoney(o.totalPrice)}</strong>
+                  </label>)}
+                </fieldset>}
                 <label className="sq-field">{confirm === "accept" ? "Customer reference or PO" : confirm === "send" ? "Delivery details" : "Reason for closing"}
                   <input className="input" placeholder="Optional" value={notes} onChange={(e) => setNotes(e.target.value)} />
                 </label>
-                <button type="button" className="btn btn-primary" disabled={busy} onClick={async () => {
-                  const recorded = await onRecord(confirm, confirm === "send" ? address : undefined, notes.trim() || undefined);
+                <button type="button" className="btn btn-primary" disabled={busy ||
+                  (confirm === "accept" && quote.qtyOptions.length > 0 && !quantity)} onClick={async () => {
+                  const recorded = await onRecord(confirm, confirm === "send" ? address : undefined, notes.trim() || undefined,
+                    confirm === "accept" ? quantity || undefined : undefined);
                   if (!recorded) return;
                   if (confirm === "accept") setReference(notes.trim());
                   setNotes("");
                   setConfirm(null);
                 }}><Check size={14}/>{confirm === "send" ? "I sent this quote" : confirm === "accept" ? "Customer accepted" : "Expire this quote"}</button>
-                <button className="btn-link" disabled={busy} onClick={() => { setConfirm(null); setNotes(""); }}>Cancel</button>
+                <button className="btn-link" disabled={busy} onClick={() => { setConfirm(null); setNotes(""); setQuantity(""); }}>Cancel</button>
               </>
             ) : stage === "draft" ? (
               <button className="btn" data-testid={`quote-send-${quote.id}`} onClick={() => setConfirm("send")}>Record as sent</button>
@@ -218,6 +238,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
         )}
         {study && !confirm && <div className="sq-study">
           <strong>{study.partId} · Rev {study.toRevision}</strong>
+          {accepted && <small>Accepted · {accepted.qty} {study.unit} at {formatMoney(accepted.unitPrice)} each · {formatMoney(accepted.totalPrice)}</small>}
           <small>Build {study.quantity} {study.unit}{shipDate && " · Requested " + formatShortDate(shipDate, true)}</small>
           <StudyReview study={study} quoteId={quote.id}/>
         </div>}
@@ -244,7 +265,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
             ))}
           </section>
         )}
-        {canOrder && !correction && (!study || (approved && stage === "accepted")) && !confirm && (
+        {canOrder && !correction && (!batches.length || (accepted && study)) && (!study || (approved && stage === "accepted")) && !confirm && (
           study && !canCreateItem ? <p>A teammate who can add catalog items and create orders can start this build.</p> :
           <button className={stage === "accepted" ? "btn btn-primary" : "btn-link"}
             data-testid={`quote-award-${quote.id}`} onClick={() => onOrder(plant, reference || quote.customerPo || "", checkedDate)}>Create order <ArrowRight size={14}/></button>

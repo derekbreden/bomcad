@@ -8,7 +8,7 @@ export function studyOf(quote: UnifiedQuoteRow | SalesOrderRecord | null | undef
 }
 
 export function requestedShipDate(quote: UnifiedQuoteRow) {
-  const date = quote.lines[0]?.configuration_json?.requested_ship_date;
+  const date = (quote.lines[0] ?? quote.qtyOptions[0]?.batch)?.configuration_json?.requested_ship_date;
   return typeof date === "string" && /^\d{4}-\d\d-\d\d$/.test(date) ? date : undefined;
 }
 

@@ -996,6 +996,7 @@ export interface QuoteQtyBreakOption {
   total_price: string;
   lead_time_days?: number;
   selected?: boolean;
+  batch?: QuoteLineRecord;
 }
 
 export interface QuoteEstimateRecord {

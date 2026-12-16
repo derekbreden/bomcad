@@ -38,7 +38,7 @@ type Props = {
 };
 
 export function changeableLines(bom: BomRecord, date: string) {
-  return bom.lines.filter(line => !line.is_by_product && effectiveOn(line, date) && Number(line.qty_per) > 0);
+  return bom.lines.filter(line => !line.is_by_product && !line.is_optional && effectiveOn(line, date) && Number(line.qty_per) > 0);
 }
 
 function replacements(bom: BomRecord, line: BomLineRecord, data: BuildData) {
@@ -160,7 +160,7 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
   const newQty = Number(qty);
   const requested = batchSize(batch) ?? 0;
   const validBatch = requested > 0;
-  const validQty = /^\d*\.?\d{0,6}$/.test(qty) && newQty > 0 && newQty <= 1000000;
+  const validQty = (original.fixed_qty ? /^\d*\.?\d{0,4}$/ : /^\d*\.?\d{0,6}$/).test(qty) && newQty > 0 && newQty <= 1000000;
   const unavailable = !!substitute && target !== substitute;
   const valid = validBatch && validQty && !unavailable;
   const replaced = target !== part;
@@ -175,11 +175,12 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
   const revisedCost = materialCost(projected.lines);
   const delta = currentCost !== null && revisedCost !== null ? formatSignedMoney(revisedCost - currentCost) : "Cost pending";
   const impact = useOrderImpact(bom, part);
+  const basis = original.fixed_qty ? "per batch" : Number(bom.base_qty) === 1 ? "per assembly" : "per " + bom.base_qty + " assemblies";
   const sizing = useMemo(() => ({
     company: bom.company, bomId: bom.id, plant: bom.plant_id, fromRevision: bom.revision, partId: bom.parent_item_id,
     quantity: requested || buildQty, effectiveDate: data.date, components: projected.components,
-    evidence: { currentPart: part, proposedPart: target, currentQty: String(original.qty_per), proposedQty: qty, unit: original.unit },
-  }), [bom, requested, buildQty, data.date, projected, part, target, original, qty]);
+    evidence: { basis, currentPart: part, proposedPart: target, currentQty: String(original.qty_per), proposedQty: qty, unit: original.unit },
+  }), [bom, requested, buildQty, data.date, projected, part, target, original, qty, basis]);
   const plan = useMemo(() => batchPlan(sizing, sources), [sizing, sources]);
   const selection = useMemo(() => valid ? plan.selected() : undefined, [valid, plan]);
   const lines = useMemo(() => changes(current.lines, projected.lines, selection), [current, projected, selection]);
@@ -200,7 +201,6 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
   const pair = model?.sha256 === sunpulse.files.files[0].sha256 && bom.id === "BOM-SP-UNIT-01" &&
     Number(bom.base_qty) === 1 && !original.fixed_qty && part === "SP-CORE-01" && !replaced &&
     Number(original.qty_per) === 1 && newQty === 2 && !unavailable;
-  const basis = original.fixed_qty ? "per batch" : Number(bom.base_qty) === 1 ? "per assembly" : "per " + bom.base_qty + " assemblies";
   const change = changed ? (replaced ? "Replace " + part + " with " + target : "Revise " + part)
     + " · " + original.qty_per + " → " + qty + " " + original.unit + " " + basis : "";
   const heading = bom.parent_item_id + " · Rev " + (bom.revision || "—") + " → " + revision.trim();
@@ -231,7 +231,7 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
     ...(terms.extra ? { additionalBatchCost: terms.extra.toFixed(2) } : {}),
     evidence: {
       revisionOf: restored?.revisionOf, repeatRequest: restored?.repeatRequest,
-      ...sizing.evidence, effectiveDate: data.date, basis, reason: note.trim(), measurement: measurement ?? "", layout,
+      ...sizing.evidence, effectiveDate: data.date, reason: note.trim(), measurement: measurement ?? "", layout,
       shortages, orderImpact: impact.message, workOrders: impact.work, salesOrders: impact.sales,
     },
   };
@@ -248,9 +248,9 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
     setComparing(false);
   }
 
-  function draftQuote() {
+  function draftQuote(batches?: QuoteStudy[]) {
     if (!canQuote || !canTransfer) return;
-    client.setQueryData(quoteStudyKey(activeTenant, bom.company),
+    client.setQueryData(quoteStudyKey(activeTenant, bom.company), batches ? { batches } :
       ticket?.identity === identity ? { ...study, ticketId: ticket.id } : study);
     emitNavHints({ "bomcad.quotes.start": "change" });
     navigate("ops.quotes");
@@ -301,7 +301,7 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
         {canDraft && <button type="button" className={canQuote ? "btn" : "btn btn-primary"} disabled={!ready}
           onClick={draftEco}><GitBranch size={14} /> Draft ECO</button>}
         {canQuote && !feedback && <button type="button" className="btn btn-primary study-quote" disabled={!canTransfer}
-          onClick={draftQuote}>Draft quote <ArrowRight size={14} /></button>}
+          onClick={() => draftQuote()}>Draft quote <ArrowRight size={14} /></button>}
         {feedback && <button type="button" className="btn btn-primary" onClick={() =>
           document.getElementById("study-decision")?.scrollIntoView({block:"end"})}>
           {needsFit ? "Check fit" : "Review changes"} <ArrowRight size={14}/></button>}
@@ -330,13 +330,13 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
             <select className="select" aria-label="Current component" value={source}
               onChange={event => { setSource(Number(event.target.value)); setEnteredQty(undefined); setSubstitute(""); setMeasurement(""); }}>
               {components.map((line, index) => <option key={index} value={index}>
-                {describe(line.component_item_id, data)}
+                {describe(line.component_item_id, data)}{line.fixed_qty ? " · Per batch" : ""}
                 {line.operation_seq ? " · Op " + line.operation_seq : ""}
               </option>)}
             </select>
           </label>
           <label>Quantity {basis}
-            <strong>{original.qty_per} {original.unit}</strong>
+            <strong>{original.qty_per} {original.unit}{original.fixed_qty ? " including waste" : ""}</strong>
           </label>
           <label>Proposed component
             <select className="select" aria-label="Proposed component" value={unavailable ? "" : target}
@@ -356,7 +356,7 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
         </div>
         {!validBatch && <p role="alert">Choose 1 to 100,000 whole assemblies.</p>}
         {unavailable && <p role="alert">{substitute} is no longer an available replacement. Choose another component.</p>}
-        {!validQty && <p role="alert">Enter a positive quantity up to 1,000,000 with at most six decimal places.</p>}
+        {!validQty && <p role="alert">Enter a positive quantity up to 1,000,000 with at most {original.fixed_qty ? "four" : "six"} decimal places.</p>}
         {!revisionOk && <p role="alert">Give the proposed revision a different name.</p>}
         {ambiguous && changed && <p role="alert">This component appears on several lines. Review the affected operations before drafting an ECO.</p>}
         {valid && !(ambiguous && changed) && <div className="study-model-heading">
@@ -368,7 +368,8 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
         </div>}
         {showOptions && sizes &&
           <BatchComparison study={study} plan={plan} entries={sizes} onChange={setSizes}
-            onSelect={n => selectBatch(String(n))} fields={fields} />}
+            onSelect={n => selectBatch(String(n))} fields={fields}
+            offer={canQuote && canTransfer && !feedback ? draftQuote : undefined} />}
         {valid && !showOptions && <section aria-live="polite">
           <div className="study-costs">
             <div>Current materials<strong>{cost(currentCost)}</strong></div>

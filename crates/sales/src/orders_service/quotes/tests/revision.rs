@@ -139,3 +139,49 @@ fn handwritten_quotes_reject_unusable_private_costs() {
         assert!(configuration::price_basis(&db, &"US01".into(), vec![line]).is_err());
     }
 }
+
+#[test]
+fn build_options_isolate_cost_and_enforce_exact_accepted_terms() {
+    let db = seed_quote_fixture("QT-ALTERNATIVES");
+    let today = Utc::now().date_naive();
+    let option = |qty: u32| {
+        let mut line = revised_line();
+        line.qty = Decimal::from(qty);
+        line.line_total = line.qty * line.unit_price;
+        line.configured_routing_json = Some(json!({"plant":"P100"}));
+        let cfg = line.configuration_json.as_mut().unwrap();
+        cfg["study"]["unitPrice"] = json!("400.00");
+        cfg["study"]["quantity"] = json!(qty);
+        cfg["study"]["materialCost"] = json!(100 * qty);
+        cfg["study"]["components"][0]["qty_required"] = json!((qty * 2).to_string());
+        line.configured_bom_json = Some(json!({"lines": cfg["study"]["components"]}));
+        json!({"option_id":qty.to_string(), "label":"Shop-only instruction", "qty":qty.to_string(),
+            "unit_price":"400.00", "total_price":line.line_total.to_string(), "batch":line})
+    };
+    let mut quote: QuoteEstimateRecord = serde_json::from_value(json!({
+        "id":"QT-MANIFOLD","company":"US01","customer_id":"CUST-DEP-1","title":"Manifold",
+        "quote_date":today,"mode":"mutually_exclusive_qty_breaks","qty_options":[option(12),option(20),option(50)]
+    })).unwrap();
+    let mut mixed = quote.clone();
+    mixed.qty_options[1].batch.as_mut().unwrap().description = "Different part".into();
+    assert!(alternatives::prepare(&db, &mut mixed, today).is_err());
+    let mut mismatch = quote.clone();
+    mismatch.qty_options[1].total_price += Decimal::ONE;
+    assert!(alternatives::prepare(&db, &mut mismatch, today).is_err());
+    alternatives::prepare(&db, &mut quote, today).unwrap();
+    assert!(quote.lines.is_empty());
+    let request = default_award_req();
+    let twenty = Decimal::from(20);
+    assert!(alternatives::check_award(&quote, twenty, false, &request).is_err());
+    quote.qty_options[1].selected = true;
+    let accepted = quote.qty_options[1].batch.clone().unwrap();
+    let cfg = accepted.configuration_json.as_ref().unwrap();
+    assert_eq!(cfg["estimated_unit_cost"], "106.061500");
+    assert_eq!(cfg["study"]["components"][0]["qty_required"], "40");
+    assert_ne!(quote.qty_options[1].label, "Shop-only instruction");
+    quote.lines.push(accepted);
+    alternatives::check_award(&quote, twenty, true, &request).unwrap();
+    assert!(alternatives::check_award(&quote, Decimal::from(50), true, &request).is_err());
+    quote.lines[0].unit_price += Decimal::ONE;
+    assert!(alternatives::check_award(&quote, twenty, true, &request).is_err());
+}

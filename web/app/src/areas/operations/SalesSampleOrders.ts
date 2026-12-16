@@ -4,12 +4,12 @@ import type { Job } from "../issues/work";
 import type { QueryClient } from "@tanstack/react-query";
 import { todayIsoDate } from "../../lib/format";
 import type {
-  BomRecord, CustomerRecord, ItemRecord, SalesAtpRequest, SalesAtpResponse, SalesOrderBlocker, SalesOrderDiagnosticsResponse,
+  BomRecord, CustomerRecord, ItemRecord, QuoteQtyBreakOption, SalesAtpRequest, SalesAtpResponse, SalesOrderBlocker, SalesOrderDiagnosticsResponse,
   SalesOrderRecord, SalesOrdersReadinessSummaryResponse,
 } from "../../types/domain";
 import type { MultiPlantPartDto } from "./InventoryRemnantsView";
 import { buildMaterials, type BuildPart, type PlantBalance } from "./buildMaterials";
-import { studyOf } from "./SalesStudy";
+import { requestedShipDate, studyOf } from "./SalesStudy";
 import { nonStock, type UnifiedQuoteRow } from "./SalesQuoteModel";
 
 interface Orders { items: { id: string; data: SalesOrderRecord; archived: boolean; version: number }[] }
@@ -23,11 +23,48 @@ function sampleData<T>(client: QueryClient, key: string[]) {
   return client.getQueryData<T>(key) ?? original<T>(client, key);
 }
 
-export function recordSampleQuote(client: QueryClient, tenant: string, company: string, id: string, status: string, order?: string, customerPo?: string) {
+function acceptChoice(raw: Record<string, unknown>, quantity?: string) {
+  const options = raw.qty_options as QuoteQtyBreakOption[] | undefined;
+  if (!options?.length) return;
+  const matches = options.filter(o => o.qty === quantity);
+  const batch = matches[0]?.batch;
+  if (raw.status !== "sent" || matches.length !== 1 || !batch || batch.qty !== quantity ||
+      batch.unit_price !== matches[0].unit_price || batch.line_total !== matches[0].total_price) {
+    throw new Error("Choose the quantity the customer accepted from this quote.");
+  }
+  return {qty_options:options.map(o => ({...o, selected:o.qty === quantity})), lines:[structuredClone(batch)]};
+}
+
+function checkAccepted(client: QueryClient, tenant: string, company: string, quote: UnifiedQuoteRow, plant: string, requested: string) {
+  if (!quote.qtyOptions.length) return;
+  const stored = client.getQueryData<{quotes:{id:string; status:string; customer_id:string; qty_options?:QuoteQtyBreakOption[]}[]}>(
+    ["sales-quotes", tenant, company])?.quotes.find(q => q.id === quote.id);
+  const original = stored?.qty_options?.find(o => o.selected)?.batch;
+  const selected = quote.qtyOptions.filter(o => o.selected);
+  const choice = selected[0], batch = choice?.batch;
+  const line = quote.lines[0];
+  const study = studyOf(quote);
+  const date = requestedShipDate(quote);
+  if (stored?.status !== "approved" || stored.customer_id !== quote.customerId || !original ||
+      selected.length !== 1 || !batch || quote.lines.length !== 1 || !line || !study ||
+      JSON.stringify(original) !== JSON.stringify(batch) ||
+      (quote.status !== "accepted" && quote.status !== "approved") || quote.convertedSoId ||
+      choice.qty !== batch.qty || line.qty !== batch.qty || line.item_id !== batch.item_id ||
+      line.unit_price !== batch.unit_price || line.description !== batch.description ||
+      batch.line_total !== choice.totalPrice || choice.unitPrice !== line.unit_price ||
+      study.quantity !== Number(choice.qty) || plant !== study.plant || (date && date !== requested) ||
+      JSON.stringify(batch.configuration_json) !== JSON.stringify(line.configuration_json) ||
+      JSON.stringify(batch.configured_bom_json) !== JSON.stringify(line.configured_bom_json)) {
+    throw new Error("Create the order for the exact quantity and terms the customer accepted.");
+  }
+}
+
+export function recordSampleQuote(client: QueryClient, tenant: string, company: string, id: string, status: string, order?: string, customerPo?: string, selectedQty?: string) {
   client.setQueryData<{quotes: Record<string, unknown>[] }>(["sales-quotes", tenant, company], (data) => data && ({
     ...data,
     quotes: data.quotes.map((q) => q.id !== id ? q : {
-      ...q, status, lifecycle_status: status, converted_so_id: order, ...(customerPo && { customer_po: customerPo }),
+      ...q, ...(status === "approved" && acceptChoice(q, selectedQty)),
+      status, lifecycle_status: status, converted_so_id: order, ...(customerPo && { customer_po: customerPo }),
       ...(status === "sent" && { sent_by: "You", sent_by_me: true }),
     }),
   }));
@@ -35,6 +72,7 @@ export function recordSampleQuote(client: QueryClient, tenant: string, company: 
 
 export function sampleQuoteOrder(client: QueryClient, tenant: string, company: string, quote: UnifiedQuoteRow,
   plant: string, customerPo: string, parts: Record<number, string>, requestedDate: string) {
+  checkAccepted(client, tenant, company, quote, plant, requestedDate);
   const customer = sampleData<{items: {data: CustomerRecord}[]}>(client, ["master-customers-cpq", tenant])
     .items.find(({data}) => data.id === quote.customerId)?.data;
   const orders = sampleData<Orders>(client, ["master-sales-orders", tenant]);

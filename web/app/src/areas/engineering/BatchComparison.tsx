@@ -13,13 +13,14 @@ interface Props {
   onChange: (values: string[]) => void;
   onSelect: (quantity: number) => void;
   fields?: PricingFields;
+  offer?: (batches: QuoteStudy[]) => void;
 }
 
 function amount(cost: number | null) {
   return cost === null ? "Pending" : formatMoney(cost);
 }
 
-export function BatchComparison({ study, plan, fields, entries, onChange, onSelect }: Props) {
+export function BatchComparison({ study, plan, fields, entries, onChange, onSelect, offer }: Props) {
   const [all, setAll] = useState(false);
   const { options, problem, capacity, usingReserve, limit } = useMemo(() => plan.compare(entries), [plan, entries]);
   const valid = entries.map(batchSize);
@@ -32,6 +33,16 @@ export function BatchComparison({ study, plan, fields, entries, onChange, onSele
   const visible = all || ids.length <= 5 ? ids : shortage.length ? shortage : ids.slice(0, 3);
   const prices = options.map(option => option && batchPrice(option.materials, option.quantity,
     fields?.allowance ?? "", fields?.pricing.listPrice, fields?.choice));
+  const batches = options.flatMap((option, i): QuoteStudy[] => {
+    const price = prices[i];
+    if (!option || !price?.unitPrice || price.extra === null || !study.evidence) return [];
+    const shortages = option.parts ? [...option.parts.values()].filter(p => p.shortage > 0)
+      .map(p => p.item.id + " · Short " + stockQty(p.shortage)).join(", ") : "Stock unavailable";
+    return [{
+      ...study, ...option.build, unitPrice: price.unitPrice, targetMargin: price.targetMargin,
+      evidence: { ...study.evidence, shortages },
+    }];
+  });
   const large = prices.some(p => p && Math.max(p.cost ?? 0, p.total ?? 0) >= 10_000);
   function row(label: ReactNode, render: (option: BatchOption, index: number) => ReactNode, key?: string) {
     return <tr key={key}><th scope="row">{label}</th>{options.map((option, i) =>
@@ -54,6 +65,11 @@ export function BatchComparison({ study, plan, fields, entries, onChange, onSele
     </div>}
     {valid.includes(undefined) ? <p role="alert">Use 1 to 100,000 whole units in each column.</p> :
       repeated && <p role="alert">Choose different batch sizes for comparison.</p>}
+    {offer && <div className="batch-coverage">
+      <span>One quote · Customer chooses a quantity</span>
+      <button type="button" className="btn btn-primary" disabled={repeated || batches.length !== entries.length}
+        onClick={() => offer(batches)}>Offer these quantities</button>
+    </div>}
     <table className="study-table" aria-label="Batch sizes" data-large={large}>
       <thead><tr>
         <th scope="col">Batch size</th>

@@ -273,7 +273,7 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
     let valid_badge = valid_until.map(|day| format!("VALID UNTIL {day}"));
     let mut badges: Vec<(&str, BadgeStyle)> = Vec::new();
     if matches!(data.pricing, QuotePricing::QtyBreakMatrix { .. }) {
-        badges.push(("QTY-BREAK OPTIONS", BadgeStyle::Teal));
+        badges.push(("QUANTITY OPTIONS", BadgeStyle::Teal));
     }
     if let Some(badge) = closed {
         badges.push(badge);
@@ -478,25 +478,31 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
             doc.draw_callout_box("Part details", &part_notes);
 
             doc.draw_section_heading("Price by quantity");
-            let columns = vec![
-                TableColumn::new("Option", 46.0, Align::Center),
-                TableColumn::new("Order Qty", 56.0, Align::Right),
-                TableColumn::new("Unit Price", 82.0, Align::Right),
-                TableColumn::new("Setup / NRE", 74.0, Align::Right),
-                TableColumn::new("Option Total", 88.0, Align::Right),
-                TableColumn::new("Est. Lead Time", 96.0, Align::Left),
-                TableColumn::new("Notes", 98.0, Align::Left),
+            let setup = tiers.iter().any(|t| !t.setup_nre_fee.is_zero());
+            let lead = tiers.iter().any(|t| t.lead_time.is_some());
+            let notes = tiers.iter().any(|t| t.notes.is_some());
+            let reserved = if setup { 74.0 } else { 0.0 }
+                + if lead { 96.0 } else { 0.0 }
+                + if notes { 98.0 } else { 0.0 };
+            let spare = (268.0 - reserved) / 4.0;
+            let mut columns = vec![
+                TableColumn::new("Option", 46.0 + spare, Align::Center),
+                TableColumn::new("Order Qty", 56.0 + spare, Align::Right),
+                TableColumn::new("Unit Price", 82.0 + spare, Align::Right),
             ];
-
+            if setup {
+                columns.push(TableColumn::new("Setup / NRE", 74.0, Align::Right));
+            }
+            columns.push(TableColumn::new("Option Total", 88.0 + spare, Align::Right));
+            if lead {
+                columns.push(TableColumn::new("Est. Lead Time", 96.0, Align::Left));
+            }
+            if notes {
+                columns.push(TableColumn::new("Notes", 98.0, Align::Left));
+            }
             let mut rows = Vec::with_capacity(tiers.len());
             for (idx, tier) in tiers.iter().enumerate() {
-                let opt_total = tier.option_total(data.currency);
-                let setup_str = if tier.setup_nre_fee.is_zero() {
-                    "Included".to_string()
-                } else {
-                    format_money(Money::new(tier.setup_nre_fee, data.currency))
-                };
-                rows.push(TableRow::new(vec![
+                let mut cells = vec![
                     CellContent::Badge(format!("OPT {}", idx + 1), BadgeStyle::Teal),
                     CellContent::Bold(format_qty(tier.quantity)),
                     CellContent::Monospace(format!(
@@ -504,11 +510,22 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
                         format_unit_price(tier.unit_price, data.currency),
                         data.currency
                     )),
-                    CellContent::Monospace(setup_str),
-                    CellContent::Bold(format_money(Money::new(opt_total, data.currency))),
-                    CellContent::Text(tier.lead_time.clone().unwrap_or_default()),
-                    CellContent::Text(tier.notes.clone().unwrap_or_else(|| "-".into())),
-                ]));
+                ];
+                if setup {
+                    cells.push(CellContent::Monospace(if tier.setup_nre_fee.is_zero() {
+                        "Included".to_string()
+                    } else {
+                        format_money(Money::new(tier.setup_nre_fee, data.currency))
+                    }));
+                }
+                cells.push(CellContent::Bold(format_money(Money::new(tier.option_total(data.currency), data.currency))));
+                if lead {
+                    cells.push(CellContent::Text(tier.lead_time.clone().unwrap_or_default()));
+                }
+                if notes {
+                    cells.push(CellContent::Text(tier.notes.clone().unwrap_or_default()));
+                }
+                rows.push(TableRow::new(cells));
             }
             doc.draw_table(&columns, &rows);
         }

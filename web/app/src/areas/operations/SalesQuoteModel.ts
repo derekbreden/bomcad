@@ -1,4 +1,4 @@
-import type { CustomerRecord, ItemRecord } from "../../types/domain";
+import type { CustomerRecord, ItemRecord, QuoteLineRecord } from "../../types/domain";
 
 export type QuoteStart = "change" | "blank" | "sheet" | "inquiry" | "design" | "tiers";
 export type SalesCustomer = Pick<CustomerRecord, "id" | "name" | "email">;
@@ -18,7 +18,7 @@ export interface UnifiedQuoteRow {
   convertedSoId?: string;
   customerPo?: string;
   sentByMe?: boolean;
-  qtyOptions: Array<{ qty: string; unitPrice: string; setupFee: string; totalPrice: string; label?: string; leadDays?: number }>;
+  qtyOptions: Array<{ qty: string; unitPrice: string; setupFee: string; totalPrice: string; label?: string; leadDays?: number; selected?: boolean; batch?: QuoteLineRecord }>;
   lines: Array<{
     line_no: number;
     item_id?: string;

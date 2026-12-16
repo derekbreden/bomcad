@@ -277,3 +277,28 @@ it("accepts a manual price while every unknown material and unavailable stock co
   expect(received).toMatchObject({ quantity: 50, materialCost: null, unitPrice: "20.75", targetMargin: null });
   expect(writes).toHaveLength(0);
 });
+
+it("sends each compared price and the corresponding bill of materials to one quote", async () => {
+  const writes = setup({ edit: false, sales: true });
+  fireEvent.click(await screen.findByRole("button", {name:"Preview change"}));
+  change("Proposed quantity", "3");
+  change("Target margin (%)", "25");
+  change("Customer description", "Meter with three sealed cores");
+  fireEvent.click(screen.getByRole("button", {name:"Compare batches"}));
+  change("Fixed cost per batch", "30");
+  change("Batch option 1", "12");
+  change("Batch option 2", "20");
+  change("Batch option 3", "12");
+  const transfer = await screen.findByRole("button", {name:"Offer these quantities"});
+  expect(transfer).toBeDisabled();
+  change("Batch option 3", "50");
+  await waitFor(() => expect(transfer).toBeEnabled());
+  fireEvent.click(transfer);
+  const received = JSON.parse((await screen.findByLabelText("Received in Sales")).textContent || "null");
+  expect(received.batches).toMatchObject([
+    {quantity:12, unitPrice:"13.34", materialCost:90, components:[{part_id:"CORE",qty_required:"36"}]},
+    {quantity:20, unitPrice:"12.00", materialCost:150, components:[{part_id:"CORE",qty_required:"60"}]},
+    {quantity:50, unitPrice:"10.80", materialCost:375, components:[{part_id:"CORE",qty_required:"150"}]},
+  ]);
+  expect(writes).toHaveLength(0);
+});

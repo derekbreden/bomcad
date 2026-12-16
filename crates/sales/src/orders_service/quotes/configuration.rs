@@ -12,9 +12,7 @@ pub(super) fn customer_item_code(line: &QuoteLineRecord) -> Option<String> {
 }
 
 pub(super) fn customer_scope(quote: &QuoteEstimateRecord) -> Vec<String> {
-    let requested = quote
-        .lines
-        .first()
+    let requested = super::alternatives::display_line(quote)
         .and_then(|line| line.configuration_json.as_ref())
         .and_then(|cfg| {
             cfg["requested_ship_date"]
@@ -252,10 +250,19 @@ pub(super) fn reviewed_revision<'a>(
             "Record the customer's acceptance of this revision before creating an order.".into(),
         ));
     }
+    if index != 0 || changes.next().is_some() {
+        return Err(SalesOrdersError::Validation(
+            "Review one production batch per order.".into(),
+        ));
+    }
+    checked_batch(line, cfg, study, plant, today).map(Some)
+}
+
+pub(super) fn checked_batch<'a>(
+    line: &QuoteLineRecord, cfg: &Value, study: &'a Value, plant: &PlantId, today: NaiveDate,
+) -> SalesOrdersResult<RevisionOrder<'a>> {
     let name = study["toRevision"].as_str().unwrap_or("").trim();
-    if index != 0
-        || changes.next().is_some()
-        || name.is_empty()
+    if name.is_empty()
         || !line.is_configured_mto
         || line.item_id.as_ref().map(PartId::as_str) != study["partId"].as_str()
         || study["quantity"].as_u64().map(Decimal::from) != Some(line.qty)
@@ -280,11 +287,11 @@ pub(super) fn reviewed_revision<'a>(
             "The requested ship date has passed. Confirm new terms with the customer.".into(),
         ));
     }
-    Ok(Some(RevisionOrder {
+    Ok(RevisionOrder {
         study,
         name,
         requested,
-    }))
+    })
 }
 
 pub(super) fn identify_lines(

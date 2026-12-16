@@ -1,6 +1,7 @@
 //! Quantity-break quote matrix evaluation, persisted sales quotes, quote awarding
 //! (with optional work-order creation and customer deposit), and PDF rendering.
 
+mod alternatives;
 mod configuration;
 mod history;
 
@@ -537,7 +538,7 @@ pub fn create_quote(
 
     let mut lines = configuration::price_basis(db, &company, req.lines)?;
     configuration::repeat_estimate(db, caller, &company, req.customer_id.trim(), &mut lines)?;
-    let quote = QuoteEstimateRecord {
+    let mut quote = QuoteEstimateRecord {
         id: quote_id.clone(),
         company: company.clone(),
         customer_id: CustomerId::new(req.customer_id.trim()),
@@ -556,6 +557,7 @@ pub fn create_quote(
         notes: req.notes,
     };
 
+    alternatives::prepare(db, &mut quote, today)?;
     db.with_writer_tx(|tx| MasterStore::create(tx, &quote))?;
 
     let ev = EventEnvelope::new(
@@ -615,7 +617,7 @@ pub fn award_quote(
 
     let revision =
         configuration::reviewed_revision(&quote.lines, &prior_lifecycle_status, &plant, today)?;
-    if revision.is_some() && (!req.create_work_order || !quote.qty_options.is_empty()) {
+    if revision.is_some() && !req.create_work_order {
         return Err(SalesOrdersError::Validation(
             "Create the work order for the approved batch with the sales order.".into(),
         ));
@@ -627,6 +629,7 @@ pub fn award_quote(
         ));
     }
 
+    alternatives::check_award(&quote, selected_qty, revision.is_some(), &req)?;
     let (requested_date, production_start) = configuration::order_dates(
         &quote, &req, today, lead_days, selected_qty, revision.as_ref(),
     )?;
@@ -719,7 +722,7 @@ pub fn award_quote(
             "Choose a catalog item only for lines without one.".into(),
         ));
     }
-    if !quote.qty_options.is_empty() {
+    if !quote.qty_options.is_empty() && revision.is_none() {
         let opt = quote
             .qty_options
             .iter_mut()
@@ -1288,36 +1291,7 @@ pub fn render_quote_pdf_bytes(
     };
 
     let pricing = if !quote.qty_options.is_empty() {
-        let part_num = quote
-            .lines
-            .first()
-            .and_then(|l| l.item_id.as_ref())
-            .map(|p| p.as_str().to_string());
-        let spec = |key: &str| {
-            quote.lines.first()?.configuration_json.as_ref()?.get(key)?.as_str()
-                .map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
-        };
-        let tiers: Vec<PdfQtyBreakTier> = quote
-            .qty_options
-            .iter()
-            .map(|o| PdfQtyBreakTier {
-                quantity: o.qty,
-                unit_price: production_unit_price(o),
-                setup_nre_fee: o.setup_fee,
-                lead_time: o.lead_time_days.map(|d| format!("{d} days")),
-                notes: Some(o.label.clone()),
-            })
-            .collect();
-        QuotePricing::QtyBreakMatrix {
-            part_number: part_num,
-            part_description: quote.lines.first().map(|l| l.description.clone()).unwrap_or_else(|| quote.title.clone()),
-            revision: spec("revision"),
-            material_spec: spec("material_spec"),
-            finish_spec: spec("finish_spec"),
-            setup_nre_amount: None,
-            setup_nre_note: None,
-            tiers,
-        }
+        alternatives::customer_pricing(&quote)
     } else {
         let lines: Vec<QuoteLineItem> = quote
             .lines
