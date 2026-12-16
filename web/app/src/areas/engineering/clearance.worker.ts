@@ -15,9 +15,7 @@ self.onmessage = async ({ data }: MessageEvent<Request>) => {
   const { id, scene, move, saved } = data;
   try {
     if (scene) {
-      const response = await fetch(new URL("./bomcad.wasm", import.meta.url));
-      if (!response.ok) throw Error("Couldn’t load the measurement engine.");
-      model = await recordModel(scene, await measureWith(await response.arrayBuffer()), data.fileId ?? "", !!data.pair);
+      model = await recordModel(scene, await measureWith(), data.fileId ?? "", !!data.pair);
       if (!saved) {
         self.postMessage({ id, layout: model.layout });
         return;

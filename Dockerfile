@@ -12,12 +12,13 @@ COPY crates/samples/src/*.json ./crates/samples/src/
 COPY crates/issues/workflows.json ./crates/issues/
 COPY crates/erp-core/calendars.json ./crates/erp-core/
 COPY examples/ranch-monitor/cad ./examples/ranch-monitor/cad
+COPY step/browser.js step/convert.cjs step/NOTICE.txt ./step/
 COPY web/app ./web/app
 RUN npm --prefix web/app run build
 
 COPY step/package.json step/package-lock.json ./step/
 RUN npm --prefix step ci --omit=dev
-COPY step/convert.cjs step/import.mjs step/jsc.js step/NOTICE.txt ./step/
+COPY step/import.mjs step/jsc.js ./step/
 RUN mkdir -p /opt/bomcad-step \
     && cp -f \
       step/convert.cjs \

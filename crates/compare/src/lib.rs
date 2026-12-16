@@ -297,7 +297,7 @@ fn run(
 
 /// Compares `before` with `after`, in memory, matching solids strictly by exact name.
 pub fn compare(before: &Scene, after: &Scene, options: &Options) -> Result<Comparison> {
-    let started = Instant::now();
+    let started = (!cfg!(target_arch = "wasm32")).then(Instant::now);
     let mut solids = Vec::new();
     let identical = before.digest == after.digest && !before.digest.is_empty();
     let (summary, computed) = run(before, after, options, identical, &mut |s| {
@@ -312,7 +312,7 @@ pub fn compare(before: &Scene, after: &Scene, options: &Options) -> Result<Compa
         solids,
         meta: json!({ "compare": { "version": VERSION, "before": before.digest, "after": after.digest } }),
     };
-    Ok(Comparison { summary, scene, computed, ms: started.elapsed().as_secs_f64() * 1000.0 })
+    Ok(Comparison { summary, scene, computed, ms: started.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0) })
 }
 
 /// Compares `before` with `after` using default [`Options`], matching solids by exact name first
@@ -329,7 +329,7 @@ pub fn compare_scenes_with_fallback_options(
     after: &Scene,
     options: &Options,
 ) -> Result<Comparison> {
-    let started = Instant::now();
+    let started = (!cfg!(target_arch = "wasm32")).then(Instant::now);
     let identical = before.digest == after.digest && !before.digest.is_empty();
 
     // Pass 1: exact name match
@@ -482,7 +482,7 @@ pub fn compare_scenes_with_fallback_options(
         summary,
         scene,
         computed,
-        ms: started.elapsed().as_secs_f64() * 1000.0,
+        ms: started.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0),
     })
 }
 
@@ -693,7 +693,7 @@ fn translation(a: &Solid, b: &Solid) -> Option<[f64; 3]> {
     }
     let d = |i: usize| -> [f64; 3] { std::array::from_fn(|k| f64::from(b.positions[i][k]) - f64::from(a.positions[i][k])) };
     let first = d(0);
-    let tolerance = 1e-4 * (1.0 + first.iter().map(|v| v.abs()).fold(0.0, f64::max));
+    let tolerance = FLOOR_MM;
     (0..a.positions.len()).all(|i| d(i).iter().zip(&first).all(|(x, y)| (x - y).abs() <= tolerance)).then_some(first)
 }
 
@@ -732,16 +732,8 @@ fn pair(before: &Solid, after: &Solid, options: &Options) -> Result<(SolidChange
             return Ok((moved, vec![was]));
         }
     }
-    let (earlier, later) = std::thread::scope(|s| {
-        let earlier = s.spawn(|| Surface::new(before));
-        (earlier.join(), Surface::new(after))
-    });
-    let earlier = earlier.map_err(|_| anyhow::anyhow!("measuring {} failed", before.name))?;
-    let (forward, back) = std::thread::scope(|s| {
-        let back = s.spawn(|| measure::measure(&earlier, &later));
-        (measure::measure(&later, &earlier), back.join())
-    });
-    let back = back.map_err(|_| anyhow::anyhow!("measuring {} failed", before.name))?;
+    let (earlier, later) = both(|| Surface::new(before), || Surface::new(after))?;
+    let (forward, back) = both(|| measure::measure(&later, &earlier), || measure::measure(&earlier, &later))?;
     let (mesh_a, moved_a) = forward.reach();
     let (mesh_b, moved_b) = back.reach();
     let mut change = SolidChange {
@@ -776,10 +768,7 @@ fn pair(before: &Solid, after: &Solid, options: &Options) -> Result<(SolidChange
     change.large = (before.indices.len() + after.indices.len()) / 3 > MEASURED_TRIANGLES;
     let measurable = measurable && !change.large;
     if let (true, true, Some(a), Some(b)) = (change.closed, measurable, closed(after), closed(before)) {
-        let (added, removed) = std::thread::scope(|s| {
-            let removed = s.spawn(|| b.difference(&a).volume());
-            (a.difference(&b).volume(), removed.join().unwrap_or(0.0))
-        });
+        let (added, removed) = both(|| a.difference(&b).volume(), || b.difference(&a).volume())?;
         change.added_mm3 = to_precision(added.max(0.0), precision);
         change.removed_mm3 = to_precision(removed.max(0.0), precision);
     }
@@ -851,7 +840,8 @@ fn refine(solid: &Solid, from: &Surface, to: &Surface, measured: &Measured, colo
     let edge = |a: u32, b: u32| (a.min(b), a.max(b));
     let edges_of = |c: &[u32; 3]| [edge(c[0], c[1]), edge(c[1], c[2]), edge(c[2], c[0])];
     for level in 0..SPLITS {
-        let wanted: Vec<bool> = parallel(&candidates, |&t| {
+        let wanted: Vec<bool> = parallel(candidates.len(), |index| {
+            let t = candidates[index];
             let (c, source) = &triangles[t];
             let k = c.map(|v| &corners[v as usize]);
             let longest = (0..3).map(|j| measure::len(measure::sub(k[(j + 1) % 3].p, k[j].p))).fold(0.0, f64::max);
@@ -892,7 +882,8 @@ fn refine(solid: &Solid, from: &Surface, to: &Surface, measured: &Measured, colo
         }
         let mut order: Vec<(u32, u32)> = split.iter().copied().collect();
         order.sort_unstable();
-        let made: Vec<Corner> = parallel(&order, |&(a, b)| {
+        let made: Vec<Corner> = parallel(order.len(), |index| {
+            let (a, b) = order[index];
             let source = beside[&(a, b)].iter().map(|&t| triangles[t].1).next().unwrap_or(0);
             corners[a as usize].toward(&corners[b as usize], to, from.chord[source])
         });
@@ -928,12 +919,30 @@ fn refine(solid: &Solid, from: &Surface, to: &Surface, measured: &Measured, colo
     Refined { corners, triangles }
 }
 
-/// `f` of each item, on a few threads, in order.
-fn parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+/// A browser worker runs the comparison on one thread. Native hosts can split a pair.
+fn both<A: Send, B>(first: impl FnOnce() -> A + Send, second: impl FnOnce() -> B) -> Result<(A, B)> {
+    if cfg!(target_arch = "wasm32") {
+        return Ok((first(), second()));
+    }
+    std::thread::scope(|scope| {
+        let left = scope.spawn(first);
+        let right = second();
+        Ok((left.join().map_err(|_| anyhow::anyhow!("measuring the model failed"))?, right))
+    })
+}
+
+/// Collect in index order, independent of how the work is split.
+fn parallel<R: Send>(count: usize, f: impl Fn(usize) -> R + Sync) -> Vec<R> {
+    if cfg!(target_arch = "wasm32") || count < 128 {
+        return (0..count).map(f).collect();
+    }
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 4);
-    let chunk = items.len().div_ceil(threads).max(1);
+    let chunk = count.div_ceil(threads);
     std::thread::scope(|s| {
-        let parts: Vec<_> = items.chunks(chunk).map(|part| s.spawn(|| part.iter().map(&f).collect::<Vec<R>>())).collect();
+        let parts: Vec<_> = (0..count).step_by(chunk).map(|start| {
+            let f = &f;
+            s.spawn(move || (start..(start + chunk).min(count)).map(f).collect::<Vec<R>>())
+        }).collect();
         parts.into_iter().flat_map(|p| p.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
     })
 }

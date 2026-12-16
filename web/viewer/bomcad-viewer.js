@@ -92,6 +92,7 @@ class BomcadViewer extends HTMLElement {
     this.lastPick = null;
     this.selected = -1;
     this.state = { xray: new Set(), hidden: new Set(), lit: new Set() };
+    this.layers = null;
     root.querySelectorAll("[data-mode]").forEach((b) => b.addEventListener("click", () => this.setAttribute("mode", b.dataset.mode)));
     this.$("[data-act=fit]").addEventListener("click", () => this.frame());
   }
@@ -337,6 +338,7 @@ class BomcadViewer extends HTMLElement {
     this.selected = -1;
     this.lastPick = null;
     this.state = { xray: new Set(), hidden: new Set(), lit: new Set() };
+    this.layers = null;
     this.$(".info").textContent = "";
     this.#dirty();
   }
@@ -440,8 +442,11 @@ class BomcadViewer extends HTMLElement {
     const ghost = xray.has(s.index);
     const mat = s.mesh.material;
     s.mesh.visible = !hidden.has(s.index);
+    const layer = this.layers?.get(s.name);
+    if (layer?.color != null) mat.color.setHex(layer.color);
+    else mat.color.copy(s.color);
     mat.transparent = ghost;
-    mat.opacity = ghost ? XRAY_OPACITY : 1;
+    mat.opacity = layer?.opacity ?? (ghost ? XRAY_OPACITY : 1);
     mat.depthWrite = !ghost;
     s.mesh.renderOrder = ghost ? 3 : 0;
     const emphasis = s.index === this.selected || lit.has(s.index);
@@ -449,8 +454,9 @@ class BomcadViewer extends HTMLElement {
     mat.emissive.copy(emphasis ? PICKED : HOVER).multiplyScalar(emphasis ? 0.18 : hovered ? 0.12 : 0);
     mat.needsUpdate = true;
     if (s.lines) {
-      s.lines.material.color.copy(emphasis ? PICKED : s.edgeColor);
-      s.lines.material.opacity = ghost ? 0.14 : emphasis ? 0.9 : 0.6;
+      if (ghost && layer?.color != null) s.lines.material.color.copy(mat.color);
+      else s.lines.material.color.copy(emphasis ? PICKED : s.edgeColor);
+      s.lines.material.opacity = ghost ? Math.min(0.85, mat.opacity * 1.6) : emphasis ? 0.9 : 0.6;
     }
     this.#dirty();
   }
@@ -646,7 +652,7 @@ class BomcadViewer extends HTMLElement {
         if (before) this.#paint(before);
         if (hit) this.#paint(hit.solid);
       }
-      this.#tip(hit ? hit.solid.name : "", x - rect.left, y - rect.top);
+      this.#tip(hit ? this.layers?.get(hit.solid.name)?.label ?? hit.solid.name : "", x - rect.left, y - rect.top);
       return;
     }
     const target = this.#pickTarget(x, y);
@@ -702,10 +708,10 @@ class BomcadViewer extends HTMLElement {
   }
 
   #select(index, { emit = true } = {}) {
-    this.selected = index;
+    this.selected = this.layers ? -1 : index;
     this.state.lit.clear();
-    this.state.xray = new Set(index < 0 ? [] : this.solids.filter((s) => s.index !== index).map((s) => s.index));
-    this.#clearGroup(this.marks);
+    if (!this.layers) this.state.xray = new Set(index < 0 ? [] : this.solids.filter((s) => s.index !== index).map((s) => s.index));
+    if (!this.layers) this.#clearGroup(this.marks);
     this.#paintAll();
     if (emit) {
       const s = this.solids[index];
@@ -1175,6 +1181,30 @@ class BomcadViewer extends HTMLElement {
     const indices = new Set(list.flatMap((n) => this.#solidsNamed(n)).map((s) => s.index));
     const { az, el } = this.#viewAngles();
     this.#view(az, el, indices.size ? this.#boxOf(indices) : list.length ? new THREE.Box3() : this.#allBox());
+  }
+
+  // A layer switch preserves the shared camera, even when a revision moves the whole model.
+  showLayers(layers, points) {
+    this.layers = layers ? new Map(layers.map(layer => [layer.name, layer])) : null;
+    this.#clearGroup(this.marks);
+    if (points?.length === 2) {
+      const ends = points.map(p => v3(p));
+      const ink = 0x142f42;
+      if (ends[0].distanceTo(ends[1]) > 0) {
+        this.marks.add(this.#polyline(ends, 0xffffff, 4), this.#polyline(ends, ink, 2));
+      }
+      this.marks.add(this.#dots(ends, ink));
+    }
+    this.state.hidden.clear();
+    this.state.xray.clear();
+    this.selected = -1;
+    this.#clearHover();
+    for (const s of this.solids) {
+      const layer = this.layers?.get(s.name);
+      if (this.layers && !layer) this.state.hidden.add(s.index);
+      if ((layer?.opacity ?? 1) < 1) this.state.xray.add(s.index);
+    }
+    this.#paintAll();
   }
 
   // Lights the named bodies, keeping the rest as they are.

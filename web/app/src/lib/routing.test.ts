@@ -19,6 +19,12 @@ describe("page addresses", () => {
     });
   });
 
+  it("opens a revision comparison without a file or vault identifier in the address", () => {
+    expect(resolveRouteTarget("#engineering/parts?tab=compare")).toMatchObject({
+      destination: "eng.parts", navHints: { "bomcad.parts.compare": "1" },
+    });
+  });
+
   it("opens the work order named on the production copy", () => {
     expect(resolveRouteTarget("#operations/mes/WO-MH-3001").navHints)
       .toEqual({ "bomcad.mes.focusWorkOrderId": "WO-MH-3001", "bomcad.mes.viewMode": "table" });

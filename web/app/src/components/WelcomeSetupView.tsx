@@ -8,7 +8,7 @@ import { forgetInvitation, invitation } from "../lib/invitation";
 import { supportAddress } from "./WriteToDerek";
 import React, { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, ArrowRight, Box, Building2, Cpu, Factory, KeyRound, Sprout, Truck } from "lucide-react";
+import { ArrowLeft, ArrowRight, Box, Building2, Cpu, Factory, KeyRound, ShoppingBasket, Sprout, Truck } from "lucide-react";
 import { bomcadApi, formatApiError, getStoredBearerToken, setStoredBearerToken } from "../api/client";
 import { BUSINESS_TYPES } from "../lib/businessTypes";
 import { slugifyTenant } from "../lib/format";
@@ -44,6 +44,11 @@ const SAMPLES: Array<{ profile: SampleProfile; detail: string; icon: React.React
     profile: "local_service",
     detail: "A field service company: routes, Friday batch invoicing and visits from a phone.",
     icon: <Truck size={16} style={{ color: "var(--status-orange)" }} />,
+  },
+  {
+    profile: "smb_general",
+    detail: "A bicycle shop with shelf stock, counter sales, paid receipts and returns.",
+    icon: <ShoppingBasket size={16} style={{ color: "var(--accent-ink)" }} />,
   },
   {
     profile: "enterprise_mfg",
@@ -175,8 +180,10 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
         country_iso2: "US",
       });
       const entry = { ...created.health, slug: created.slug, legal_name: name, business_profile: profile } as TenantSummary;
-      if (first?.id === "change") emitNavHints({ "bomcad.materials.tab": "change" });
-      if (first?.page === "work.issues") emitNavHints({ "bomcad.issues.firstProjectStart": first.id });
+      const hints = first?.page === "work.issues"
+        ? { "bomcad.issues.firstProjectStart": first.id }
+        : first && resolveRouteTarget(first.route).navHints;
+      if (hints) emitNavHints(hints);
       await openCompany(entry, first?.page);
     } catch (err) {
       setStartError(formatApiError(err).message || `Bomcad couldn't create ${name}.`);

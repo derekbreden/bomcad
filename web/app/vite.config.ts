@@ -6,6 +6,9 @@ import react from "@vitejs/plugin-react";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const viewerDir = path.resolve(__dirname, "../viewer");
+const stepDir = path.resolve(__dirname, "../../step");
+const workerFiles = new Map([["browser.js", "browser.js"], ["convert.js", "convert.cjs"], ["NOTICE.txt", "NOTICE.txt"]]);
+const readerFiles = new Set(["occt-import-js.js", "occt-import-js.wasm", "license.occt-import-js.txt", "license.occt.txt"]);
 
 const basePath = process.env.BOMCAD_BASE ?? "./";
 const apiTarget = process.env.BOMCAD_API_ORIGIN ?? "http://127.0.0.1:3480";
@@ -35,23 +38,24 @@ function createViewerStaticMiddleware() {
     next: () => void,
   ) => {
     const rawUrl = req.url ?? "";
-    const prefix = rawUrl.startsWith("/try/") ? "/try/viewer/" : "/viewer/";
-    if (!rawUrl.startsWith(prefix)) {
-      next();
-      return;
-    }
-    const pathname = decodeURIComponent(rawUrl.split("?")[0] ?? "");
-    const relPath = pathname.slice(prefix.length);
-    if (!relPath || relPath.includes("\0")) {
-      next();
-      return;
-    }
-    const candidate = path.resolve(viewerDir, relPath);
-    if (candidate !== viewerDir && !candidate.startsWith(`${viewerDir}${path.sep}`)) {
-      res.statusCode = 403;
-      res.end("Forbidden");
-      return;
-    }
+    const pathname = (rawUrl.split("?")[0] ?? "").replace(/^\/try\//, "/");
+    let candidate: string;
+    if (pathname.startsWith("/step/")) {
+      const name = pathname.slice(6);
+      const worker = workerFiles.get(name);
+      if (worker) candidate = path.join(stepDir, worker);
+      else if (readerFiles.has(name)) candidate = path.join(stepDir, "node_modules/occt-import-js/dist", name);
+      else return next();
+    } else if (pathname.startsWith("/viewer/")) {
+      const relPath = decodeURIComponent(pathname.slice(8));
+      if (!relPath || relPath.includes("\0")) return next();
+      candidate = path.resolve(viewerDir, relPath);
+      if (candidate !== viewerDir && !candidate.startsWith(`${viewerDir}${path.sep}`)) {
+        res.statusCode = 403;
+        res.end("Forbidden");
+        return;
+      }
+    } else return next();
     if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) {
       next();
       return;
@@ -105,6 +109,10 @@ function serveBomcadViewerPlugin(): Plugin {
       const targetDir = path.join(outDir, "viewer");
       fs.rmSync(targetDir, { recursive: true, force: true });
       copyViewerDirectory(viewerDir, targetDir, true);
+      fs.mkdirSync(path.join(outDir, "step"), { recursive: true });
+      for (const [target, source] of workerFiles) {
+        fs.copyFileSync(path.join(stepDir, source), path.join(outDir, "step", target));
+      }
     },
   };
 }
@@ -113,7 +121,7 @@ export default defineConfig({
   base: basePath,
   plugins: [react(), serveBomcadViewerPlugin()],
   server: {
-    fs: { allow: [".", "../viewer", "../../docs/brand", "../../examples/ranch-monitor/cad", "../../crates/samples/src/service_board.json", "../../crates/samples/src/software_project.json"] },
+    fs: { allow: [".", "../viewer", "../../docs/brand", "../../examples/ranch-monitor/cad", "../../crates/samples/src/bike_shop.json", "../../crates/samples/src/service_board.json", "../../crates/samples/src/software_project.json"] },
     host: "127.0.0.1",
     port: 5173,
     strictPort: false,

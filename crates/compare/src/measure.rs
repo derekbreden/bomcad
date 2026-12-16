@@ -247,56 +247,35 @@ impl Measured {
     }
 }
 
-/// Measures `from` against `to`, on a few threads.
+/// Measures `from` against `to` at the vertices, edges and triangle centers.
 pub fn measure(from: &Surface, to: &Surface) -> Measured {
     let solid = from.solid;
     let p = |v: u32| solid.positions[v as usize].map(f64::from);
     let there: HashSet<[u32; 3]> = to.solid.positions.iter().map(key).collect();
     let stand = |q: V3, own: f64| to.stand(q, own);
-    let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 4);
-    let mut vertex = vec![Stand::default(); solid.positions.len()];
-    let chunk = vertex.len().div_ceil(threads).max(1);
-    std::thread::scope(|s| {
-        for (n, slots) in vertex.chunks_mut(chunk).enumerate() {
-            let stand = &stand;
-            let there = &there;
-            s.spawn(move || {
-                for (k, slot) in slots.iter_mut().enumerate() {
-                    let v = n * chunk + k;
-                    if !there.contains(&key(&solid.positions[v])) {
-                        *slot = stand(p(v as u32), from.vertex_chord[v]);
-                    }
-                }
-            });
+    let vertex = super::parallel(solid.positions.len(), |v| {
+        if there.contains(&key(&solid.positions[v])) {
+            Stand::default()
+        } else {
+            stand(p(v as u32), from.vertex_chord[v])
         }
     });
-    let triangles = solid.indices.len() / 3;
-    let mut inner = vec![[Stand::default(); 4]; triangles];
-    let chunk = triangles.div_ceil(threads).max(1);
-    std::thread::scope(|s| {
-        for (n, slots) in inner.chunks_mut(chunk).enumerate() {
-            let stand = &stand;
-            s.spawn(move || {
-                for (k, slot) in slots.iter_mut().enumerate() {
-                    let t = n * chunk + k;
-                    let c = [0, 1, 2].map(|j| solid.indices[t * 3 + j]);
-                    let mut corners = c.map(|v| key(&solid.positions[v as usize]));
-                    corners.sort_unstable();
-                    if to.exact.contains(&corners) {
-                        continue;
-                    }
-                    let [a, b, d] = c.map(p);
-                    let mid = |x: V3, y: V3| [(x[0] + y[0]) / 2.0, (x[1] + y[1]) / 2.0, (x[2] + y[2]) / 2.0];
-                    let edge = |j: usize| from.beside[t][j].map_or(from.chord[t], |u| from.chord[t].max(from.chord[u as usize]));
-                    *slot = [
-                        stand(mid(a, b), edge(0)),
-                        stand(mid(b, d), edge(1)),
-                        stand(mid(d, a), edge(2)),
-                        stand([(a[0] + b[0] + d[0]) / 3.0, (a[1] + b[1] + d[1]) / 3.0, (a[2] + b[2] + d[2]) / 3.0], from.chord[t]),
-                    ];
-                }
-            });
+    let inner = super::parallel(solid.indices.len() / 3, |t| {
+        let c = [0, 1, 2].map(|j| solid.indices[t * 3 + j]);
+        let mut corners = c.map(|v| key(&solid.positions[v as usize]));
+        corners.sort_unstable();
+        if to.exact.contains(&corners) {
+            return [Stand::default(); 4];
         }
+        let [a, b, d] = c.map(p);
+        let mid = |x: V3, y: V3| [(x[0] + y[0]) / 2.0, (x[1] + y[1]) / 2.0, (x[2] + y[2]) / 2.0];
+        let edge = |j: usize| from.beside[t][j].map_or(from.chord[t], |u| from.chord[t].max(from.chord[u as usize]));
+        [
+            stand(mid(a, b), edge(0)),
+            stand(mid(b, d), edge(1)),
+            stand(mid(d, a), edge(2)),
+            stand([(a[0] + b[0] + d[0]) / 3.0, (a[1] + b[1] + d[1]) / 3.0, (a[2] + b[2] + d[2]) / 3.0], from.chord[t]),
+        ]
     });
     Measured { vertex, inner }
 }

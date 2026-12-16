@@ -1,0 +1,259 @@
+import { useEffect, useMemo, useState } from "react";
+import { Download, Focus, RotateCcw } from "lucide-react";
+import { BomcadViewer3D } from "../../components/BomcadViewer3D";
+import { triggerBlobDownload } from "../../lib/format";
+import type { ThemeMode } from "../../types/domain";
+import type { Bounds, ModelInfo, Pair } from "./geometryEngine";
+import { fileLabel, type RevisionFile } from "./revisionFiles";
+import { layerBody, revisionLayers, type LayerMode } from "./revisionLayers";
+import {
+  autoPairs, bodyLabel, checkText, gapText, length, neighbors, pairSolid, vector, volume,
+  type Body, type Fit, type Review, type RevisionChange,
+} from "./revisionAnalysis";
+
+interface Props {
+  review: Review;
+  left: RevisionFile;
+  right: RevisionFile;
+  theme: ThemeMode;
+  onMatch: (pairs: Pair[]) => void;
+  onMeasure: (part: string, neighbor: string) => void;
+  fit?: Fit;
+  measuringError: string;
+}
+
+const action: Record<RevisionChange, string> = {
+  moved: "Moved", changed: "Surface change", same: "Same mesh", removed: "Earlier only",
+  added: "Later only", remeshed: "Within mesh tolerance",
+};
+const modes: LayerMode[] = ["Earlier", "Overlay", "Later"];
+
+function center([lo, hi]: Bounds) {
+  return hi.map((n, i) => (n + lo[i]) / 2);
+}
+
+function extent([lo, hi]: Bounds) {
+  return hi.map((n, i) => Number((n - lo[i]).toFixed(3))).join(" × ") + " mm";
+}
+
+function dimensions(info: ModelInfo, index: number) {
+  return "#" + (index + 1) + " · " + bodyLabel(info, index) + " · " + extent(info.solids[index].bounds);
+}
+
+function matching(review: Review) {
+  const { earlier, later, pairs } = review;
+  const automatic = autoPairs(earlier, later);
+  const unmatched = earlier.solids.length + later.solids.length - 2 * pairs.length;
+  if (unmatched) return unmatched + " unpaired · Match solids";
+  if (earlier.solids.length === 1) return "One body per file";
+  if (automatic.length === pairs.length && pairs.every(([a, b]) => earlier.solids[a].name === later.solids[b].name)) {
+    return pairs.length + " paired by name";
+  }
+  return pairs.length + " paired · Review matches";
+}
+
+function PairEditor({ review, onMatch, onClose }: Pick<Props, "review" | "onMatch"> & { onClose: () => void }) {
+  const { earlier, later } = review;
+  const [pairs, setPairs] = useState(review.pairs);
+  const selected = new Map(pairs);
+  const taken = new Set(selected.values());
+  return <section className="revision-match">
+    <p>Match the same physical part across files. Leave new, removed or uncertain parts unpaired.</p>
+    <div className="revision-match-list">
+      {earlier.solids.map((_, i) => <label key={i}>
+        <span>{dimensions(earlier, i)}</span>
+        <select className="select" value={selected.get(i) ?? -1} aria-label={"Later match for " + dimensions(earlier, i)}
+          onChange={event => setPairs(pairSolid(pairs, i, Number(event.target.value)))}>
+          <option value={-1}>Unpaired</option>
+          {later.solids.map((_, j) =>
+            <option key={j} value={j} disabled={taken.has(j) && selected.get(i) !== j}>{dimensions(later, j)}</option>)}
+        </select>
+      </label>)}
+    </div>
+    <div className="revision-line">
+      <button className="btn-link" onClick={() => setPairs(autoPairs(earlier, later))}>Reset matches</button>
+      <button className="btn" onClick={onClose}>Cancel</button>
+      <button className="btn btn-primary" onClick={() => onMatch(pairs)}>Compare these pairs</button>
+    </div>
+  </section>;
+}
+
+function changeText(body: Body) {
+  const amount = body.moved_mm;
+  if ((body.change === "moved" || body.change === "changed") && amount != null)
+    return action[body.change] + (body.change === "changed" ? " ≈ " : " ") + length(amount);
+  return action[body.change];
+}
+
+function material(body: Body) {
+  if (body.change !== "changed") return "";
+  if (body.large) return "Volume not measured at this mesh size.";
+  if (!body.closed) return "Open surface · Volume unavailable.";
+  const amounts = [];
+  if (body.added_mm3) amounts.push(volume(body.added_mm3) + " added");
+  if (body.removed_mm3) amounts.push(volume(body.removed_mm3) + " removed");
+  if (!amounts.length) return "No reliable volume difference.";
+  if ((body.precision_mm3 ?? 0) > .1) amounts.push("Mesh uncertainty ≈ " + volume(body.precision_mm3!));
+  return amounts.join(" · ");
+}
+
+function describe(body: Body, review: Review) {
+  if (body.change === "moved" && body.moved_by) return vector(body.moved_by);
+  if (body.change === "remeshed") return "Different triangles. No change resolved beyond the facet estimate.";
+  if (body.change === "same") return "The vertices and triangles coincide.";
+  if (body.a == null || body.b == null) {
+    const bounds = body.a != null ? review.earlier.solids[body.a].bounds : review.later.solids[body.b!].bounds;
+    return extent(bounds) + ". Check for a renamed or repeated part.";
+  }
+  return extent(review.earlier.solids[body.a].bounds) + " → " + extent(review.later.solids[body.b].bounds);
+}
+
+function evidence(review: Review, left: RevisionFile, right: RevisionFile, check?: Fit) {
+  const file = (model: ModelInfo, source: RevisionFile) => [
+    fileLabel(source), source.unit ? "File units " + source.unit : "Model in mm", extent(model.bounds),
+    "Mesh digest " + model.digest,
+  ].join(" · ");
+  const lines = [
+    "Bomcad · Revision comparison",
+    "Earlier · " + file(review.earlier, left),
+    "Later · " + file(review.later, right),
+    "World coordinates · mm · +Z up · Original origins preserved",
+    "Surface differences are sampled from the meshes, allowing for facet error and " + length(review.floor) + ".",
+    "",
+    ...review.bodies.map(body => [
+      body.label, changeText(body), describe(body, review), material(body),
+      "Earlier #" + (body.a == null ? "—" : body.a + 1) + " → Later #" + (body.b == null ? "—" : body.b + 1),
+    ].filter(Boolean).join(" · ")),
+  ];
+  if (check) {
+    const name = (key: string) => review.bodies.find(b => b.name === key)?.label;
+    lines.push("", "Fit · " + name(check.part) + " / " + name(check.neighbor),
+      gapText(check.earlier) + " → " + gapText(check.later), checkText(check));
+  }
+  triggerBlobDownload(new Blob([lines.join("\n") + "\n"], { type: "text/plain;charset=utf-8" }), "revision-comparison.txt");
+}
+
+function scaleWarning({ earlier, later }: Review) {
+  const span = ({ bounds: [lo, hi] }: ModelInfo) => Math.max(...hi.map((value, i) => value - lo[i]));
+  const ratio = span(later) / span(earlier);
+  const difference = Math.max(ratio, 1 / ratio);
+  if (difference >= 10) return "The longest sides differ by about " + difference.toPrecision(3) + "×. Check export units.";
+  return "";
+}
+
+export function RevisionResults({ review, left, right, theme, onMatch, onMeasure, fit, measuringError }: Props) {
+  const { earlier, later, bodies } = review;
+  const [pairing, setPairing] = useState(false);
+  const [part, setPart] = useState(bodies[0]);
+  const [mode, setMode] = useState<LayerMode>("Overlay");
+  const [isolate, setIsolate] = useState(false);
+  const [picked, setPicked] = useState<string>();
+  const [viewError, setViewError] = useState("");
+  const candidates = useMemo(() => neighbors(review, part), [review, part]);
+  const neighbor = candidates.find(body => body.name === picked) ?? candidates[0];
+  const check = fit?.part === part.name && fit.neighbor === neighbor?.name ? fit : undefined;
+  useEffect(() => {
+    if (neighbor) onMeasure(part.name, neighbor.name);
+  }, [part, neighbor, onMeasure]);
+  const focus = useMemo(() => isolate ? [part.name, ...(neighbor ? [neighbor.name] : [])] : [], [isolate, part, neighbor]);
+  const framing = useMemo(() => review.layers.filter(name => focus.includes(layerBody(name))), [review, focus]);
+  const points = useMemo(() => {
+    if (mode === "Overlay") {
+      if (part.change === "moved" && part.a != null && part.b != null) {
+        return [center(earlier.solids[part.a].bounds), center(later.solids[part.b].bounds)];
+      }
+      return;
+    }
+    const gap = mode === "Earlier" ? check?.earlier : check?.later;
+    if (gap?.point_a && gap?.point_b) return [gap.point_a, gap.point_b];
+  }, [part, mode, earlier, later, check]);
+  const layers = useMemo(() => revisionLayers(review, mode, focus), [review, mode, focus]);
+  const changed = bodies.filter(body => body.change !== "same" && body.change !== "remeshed");
+  const moved = changed.filter(body => body.change === "moved");
+  const oneShift = moved.length === bodies.length && moved.length > 1 && moved.every(body =>
+    body.moved_by?.every((value, i) => Math.abs(value - moved[0].moved_by![i]) <= review.floor));
+  const warning = scaleWarning(review) || (oneShift ? "Every body shares this shift. Check the export origin." : "");
+  const unpaired = earlier.solids.length + later.solids.length !== review.pairs.length * 2;
+  function inspect(body: Body) {
+    setPart(body);
+    setPicked(undefined);
+    if ((mode === "Earlier" && body.a == null) || (mode === "Later" && body.b == null)) setMode("Overlay");
+  }
+  return <>
+    <div className="revision-line">
+      <strong>{changed.length ? changed.length + " to review" : "No change resolved"}</strong>
+      <button type="button" className="btn-link" aria-expanded={pairing} onClick={() => setPairing(!pairing)}>
+        {matching(review)}
+      </button>
+      <button type="button" className="btn-link" onClick={() => evidence(review, left, right, check)}>
+        <Download size={13} /> Save report
+      </button>
+    </div>
+    {warning && <p role="alert">{warning}</p>}
+    {pairing ? <PairEditor review={review} onMatch={onMatch} onClose={() => setPairing(false)} /> :
+    <div className="revision-grid">
+      <section className="revision-viewport">
+        <div className="revision-line">
+          <div role="group" aria-label="Model view">
+            {modes.map(value => <button type="button" className="btn" key={value}
+              aria-pressed={mode === value} onClick={() => setMode(value)}>{value}</button>)}
+          </div>
+          {bodies.length > 1 && <button type="button" className="btn" onClick={() => setIsolate(!isolate)}
+            aria-pressed={isolate}>{isolate ? <RotateCcw size={14} /> : <Focus size={14} />}
+            {isolate ? "Whole model" : neighbor ? "Isolate pair" : "Isolate"}</button>}
+        </div>
+        <div className="revision-stage">
+          <BomcadViewer3D bytes={review.preview} fileName="revisions.mesh" className="local-preview"
+            theme={theme} height="clamp(270px, 46dvh, 560px)" layers={layers} measuredPoints={points} frameParts={framing}
+            onError={setViewError} onSelectSolid={({ solid }) => {
+              const selected = solid ? bodies.find(body => body.name === layerBody(solid)) : undefined;
+              if (selected) inspect(selected);
+            }} />
+          {!layers.length && <p role="status">No matching solid in this file.</p>}
+          {viewError && <p role="alert">{viewError}</p>}
+        </div>
+        <div className="revision-key">
+          <span>Earlier</span><span>Later</span><span>Shared</span>
+          <small>{points ? mode === "Overlay" ? "Center shift" : "Closest points" : "X Y Z in mm"}</small>
+        </div>
+      </section>
+      <section className="revision-sidebar">
+        <div className="revision-list" aria-label="Solids">
+          {bodies.map(body => <button key={body.name} type="button" aria-pressed={part === body}
+            onClick={() => inspect(body)}>
+            <strong>{body.label}</strong><span>{changeText(body)}</span>
+          </button>)}
+        </div>
+        <div className="revision-detail">
+          <strong>{part.label}</strong>
+          <p>{describe(part, review)}</p>
+          {material(part) && <p>{material(part)}</p>}
+        </div>
+        {neighbor && <div className="revision-fit">
+          <label>Check against
+            <select className="select" value={neighbor.name} onChange={e => setPicked(e.target.value)}>
+              {candidates.map(body => <option key={body.name} value={body.name}>{body.label}</option>)}
+            </select>
+          </label>
+          <div aria-live="polite">
+            {measuringError ? <p role="alert">{measuringError}</p> :
+              !check ? <p>Measuring surfaces…</p> : <>
+                <dl><dt>Earlier</dt><dd>{gapText(check.earlier)}</dd>
+                  <dt>Later</dt><dd data-overlap={!!check.later?.intersection_volume_mm3}>{gapText(check.later)}</dd>
+                </dl>
+                <p>{checkText(check)}</p>
+              </>}
+          </div>
+        </div>}
+      </section>
+    </div>}
+    <details className="revision-basis">
+      <summary>Dimensions and measurement limits</summary>
+      <p>Earlier · {extent(earlier.bounds)}<br />Later · {extent(later.bounds)}</p>
+      <p>Each translation follows corresponding vertices. Other surface changes are the largest sampled
+        differences beyond the mesh’s estimated facet error and {length(review.floor)}. Gaps and overlaps
+        use the exported surfaces. Check fine tolerances in the source drawing.</p>
+      {unpaired && <p>Names can change on export. An unpaired body may be a renamed part.</p>}
+    </details>
+  </>;
+}

@@ -9,7 +9,7 @@ export interface DrawerModalProps {
   /** `"drawer"` slides flush on the right edge; `"modal"` centers in viewport. Default `"drawer"`. */
   variant?: "drawer" | "modal";
   /** Horizontal size preset. Default `"md"`. */
-  width?: "sm" | "md" | "lg" | "xl";
+  width?: "sm" | "md" | "lg" | "xl" | "wide";
   footer?: React.ReactNode;
   ariaLabel?: string;
   testId?: string;
@@ -21,6 +21,7 @@ const WIDTH_MAP: Record<NonNullable<DrawerModalProps["width"]>, string> = {
   md: "560px",
   lg: "720px",
   xl: "880px",
+  wide: "1120px",
 };
 
 /**

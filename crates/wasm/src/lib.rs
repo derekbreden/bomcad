@@ -2,7 +2,7 @@
 //!
 //! Memory crosses the boundary as (pointer, length) pairs in the module's linear memory. The
 //! caller writes input into a buffer from `bomcad_alloc`, and frees every buffer it receives
-//! with `bomcad_free(ptr, len)`. Functions that return text return a `u64` packing the
+//! with `bomcad_free(ptr, len)`. Functions that return bytes return a `u64` packing the
 //! pointer in the high 32 bits and the length in the low 32 bits.
 //!
 //! Replies are UTF-8 JSON: `{"ok":true,"result":{...}}` or `{"ok":false,"error":"..."}`. The
@@ -23,6 +23,8 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Once},
 };
+
+mod revisions;
 
 thread_local! {
     static SCENES: RefCell<BTreeMap<u32, Arc<Prepared>>> = const { RefCell::new(BTreeMap::new()) };
@@ -144,8 +146,13 @@ pub fn open(bytes: &[u8]) -> Result<Scene> {
 /// `ptr` must point to `len` readable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bomcad_open(ptr: *const u8, len: usize) -> u32 {
+    register(|| open(unsafe { input(ptr, len)? }))
+}
+
+fn register(decode: impl FnOnce() -> Result<Scene>) -> u32 {
     let result = guarded(|| {
-        let scene = open(unsafe { input(ptr, len)? })?;
+        let scene = decode()?;
+        ensure!(!scene.solids.is_empty(), "there are no solids to inspect");
         let prepared = Arc::new(Prepared::new(Arc::new(scene)));
         let handle = NEXT.with(|n| {
             let mut n = n.borrow_mut();
@@ -196,7 +203,7 @@ pub fn info(handle: u32) -> Result<Value> {
         let prepared = prepared(handle)?;
         let scene = prepared.scene();
         let solids: Vec<Value> =
-            scene.solids.iter().map(|s| json!({"name": s.name, "triangles": s.triangle_count()})).collect();
+            scene.solids.iter().map(|s| json!({"name": s.name, "triangles": s.triangle_count(), "bounds": s.bounds()})).collect();
         Ok(json!({"digest": scene.digest, "format": scene.format.name(), "units": "mm",
             "frame": "world millimetres, +Z up", "solids": solids, "triangles": scene.triangle_count(),
             "bounds": scene.bounds(), "meta": scene.meta}))

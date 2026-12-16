@@ -141,6 +141,13 @@ pub fn attach_static_assets(
         router = router.nest_service("/viewer", ServeDir::new(vdir));
     }
 
+    if (serve_assets || web_dir.is_some())
+        && let Some(dir) = bomcad_cad_bridge::discover_step_web_dir(&web_dir.as_deref().into_iter().collect::<Vec<_>>())
+    {
+        for name in ["occt-import-js.js", "occt-import-js.wasm", "license.occt-import-js.txt", "license.occt.txt"] {
+            router = router.route_service(&format!("/step/{name}"), ServeFile::new(dir.join(name)));
+        }
+    }
     if let Some(dir) = web_dir {
         let index_path = dir.join("index.html");
         let has_index = index_path.is_file();

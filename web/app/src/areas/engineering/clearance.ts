@@ -1,16 +1,5 @@
 import { board, clampCenters, firstCore, housing, moveCore, pairOnClamp, secondCore } from "./monitorLayout";
-
-// scripts/build-clearance-engine.sh builds bomcad.wasm from crates/wasm.
-
-interface Engine extends WebAssembly.Exports {
-  memory: WebAssembly.Memory;
-  bomcad_alloc(length: number): number;
-  bomcad_free(address: number, length: number): void;
-  bomcad_open(address: number, length: number): number;
-  bomcad_close(handle: number): void;
-  bomcad_ask(handle: number, address: number, length: number): bigint;
-  bomcad_last_error(): bigint;
-}
+import { geometryEngine, loadGeometryEngine } from "./geometryEngine";
 
 interface Mesh {
   name: string;
@@ -28,6 +17,8 @@ export interface Gap {
   clearance_mm: number | null;
   intersection_volume_mm3: number | null;
   surface_distance_mm: number;
+  point_a?: number[] | null;
+  point_b?: number[] | null;
 }
 
 export interface Reading {
@@ -42,38 +33,14 @@ export interface Layout {
   move: Move;
 }
 
-export async function measureWith(wasm: ArrayBuffer) {
-  const engine = (await WebAssembly.instantiate(wasm)).instance.exports as Engine;
-  function read(reply: bigint) {
-    if (!reply) throw Error("Insufficient memory for this measurement.");
-    const ptr = Number(reply >> 32n);
-    const size = Number(reply & 0xffffffffn);
-    try {
-      return new TextDecoder().decode(new Uint8Array(engine.memory.buffer, ptr, size));
-    } finally {
-      engine.bomcad_free(ptr, size);
-    }
-  }
-  function send<T>(data: Uint8Array, call: (ptr: number, size: number) => T) {
-    const ptr = engine.bomcad_alloc(data.byteLength);
-    if (!ptr) throw Error("Insufficient memory for this model.");
-    try {
-      new Uint8Array(engine.memory.buffer, ptr, data.byteLength).set(data);
-      return call(ptr, data.byteLength);
-    } finally {
-      engine.bomcad_free(ptr, data.byteLength);
-    }
-  }
+export async function measureWith(wasm?: ArrayBuffer) {
+  const engine = await (wasm ? geometryEngine(wasm) : loadGeometryEngine());
   return (scene: ArrayBuffer, { moving, fixed }: Move): Gap => {
-    const handle = send(new Uint8Array(scene), engine.bomcad_open);
-    if (!handle) throw Error(read(engine.bomcad_last_error()));
+    const handle = engine.open({ bytes: scene, format: "mesh" });
     try {
-      const query = new TextEncoder().encode(JSON.stringify({ op: "gap", a: "#" + moving, b: "#" + fixed }));
-      const answer = JSON.parse(read(send(query, (ptr, size) => engine.bomcad_ask(handle, ptr, size))));
-      if (!answer.ok) throw Error(answer.error);
-      return answer.result.data.gap;
+      return engine.gap(handle, moving, fixed);
     } finally {
-      engine.bomcad_close(handle);
+      engine.close(handle);
     }
   };
 }

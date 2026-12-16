@@ -384,6 +384,10 @@ export function resolveRouteTarget(
     return { destination: "books.money-out", area: "books", tenant, rawPath: cleaned,
       navHints: { "bomcad.books.moneyOutTab": tab } };
   }
+  if (sales === "eng.parts" && tab === "compare") {
+    return { destination: "eng.parts", area: "engineering", tenant, rawPath: cleaned,
+      navHints: { "bomcad.parts.compare": "1" } };
+  }
   if (sales === "eng.materials" && tab === "change") {
     return { destination: "eng.materials", area: "engineering", tenant, rawPath: cleaned,
       navHints: { "bomcad.materials.tab": "change" } };

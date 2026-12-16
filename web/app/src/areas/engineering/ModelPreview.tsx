@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import {
-  BomcadViewer3D, isLocalDirectCadFormat,
+  BomcadViewer3D,
   type BomcadViewerLoadDetail, type BomcadViewerSelectDetail,
 } from "../../components/BomcadViewer3D";
 import { DrawerModal } from "../../components/DrawerModal";
@@ -9,45 +9,30 @@ import { countOf } from "../../lib/format";
 import type { ThemeMode } from "../../types/domain";
 import { boundsDimensionsMm, formatStudioDims } from "./dimensions";
 import { ModelSpacing } from "./ModelSpacing";
+import { readModel, type OpenedModel } from "./modelFile";
+import type { ModelUnit } from "./geometryEngine";
 
-export const previewFormats = ".step,.stp,.iges,.igs,.brep,.mesh,.stl,.glb";
+export { previewFormats } from "./modelFile";
 
-function useModel(file: File) {
-  const [model, setModel] = useState<{ bytes: Uint8Array; name: string }>();
-  const [error, setError] = useState("");
-  useEffect(() => {
-    const invalid = "We couldn’t read a solid from this file. Check that the model opens in your CAD app and export it again.";
-    if (!file.size) {
-      setError("This file is empty. Choose a model with geometry.");
-      return;
-    }
-    if (isLocalDirectCadFormat(file.name)) {
-      let closed = false;
-      file.arrayBuffer().then(buffer => {
-        if (!closed) setModel({ bytes: new Uint8Array(buffer), name: file.name });
-      }).catch(() => setError(invalid));
-      return () => { closed = true; };
-    }
-    if (!/\.(step|stp|iges|igs|brep)$/i.test(file.name)) {
-      setError("Choose a STEP, IGES, BREP, STL, GLB or Bomcad mesh file.");
-      return;
-    }
-    const unavailable = "The model reader couldn’t start. Check your connection and reopen the file.";
-    const worker = new Worker("./step/browser.js");
-    worker.onmessage = ({ data }) => {
-      worker.terminate();
-      if (data.scene) setModel({ bytes: data.scene, name: file.name + ".mesh" });
-      else setError(data.failed === "model" ? invalid : unavailable);
-    };
-    worker.onerror = () => { worker.terminate(); setError(unavailable); };
-    worker.postMessage(file);
-    return () => worker.terminate();
-  }, [file]);
-  return { model, error };
+interface PreviewProps {
+  file: File;
+  theme: ThemeMode;
+  onClose: () => void;
+  onCompare?: (unit?: ModelUnit) => void;
 }
 
-export function ModelPreview({ file, theme, onClose }: { file: File; theme: ThemeMode; onClose: () => void }) {
-  const { model, error } = useModel(file);
+export function ModelPreview({ file, theme, onClose, onCompare }: PreviewProps) {
+  const [model, setModel] = useState<OpenedModel>();
+  const [error, setError] = useState("");
+  useEffect(() => {
+    const controller = new AbortController();
+    readModel(file, controller.signal).then(opened => {
+      if (!controller.signal.aborted) setModel(opened);
+    }).catch(error => {
+      if (!controller.signal.aborted) setError(error instanceof Error ? error.message : "Couldn’t open this file.");
+    });
+    return () => controller.abort();
+  }, [file]);
   const [info, setInfo] = useState<BomcadViewerLoadDetail>();
   const [selection, setSelection] = useState<BomcadViewerSelectDetail>();
   const [unit, setUnit] = useState<"in" | "mm">("mm");
@@ -72,6 +57,7 @@ export function ModelPreview({ file, theme, onClose }: { file: File; theme: Them
             <strong>{selection?.solid || (info.format === "glb" ? countOf(info.solids?.length ?? 0, "mesh", "meshes") : countOf(info.solids?.length ?? 0, "solid"))}</strong>
             {size && <div>{formatStudioDims(size, unit)} {unit}</div>}
           </div>
+          {onCompare && <button className="btn" onClick={() => onCompare(inputUnit)}>Compare revisions</button>}
           {selection?.solid && <button className="btn" onClick={() => setSelection(undefined)}>Show all</button>}
           {inputUnit && <label>File units{" "}
             <select className="select" style={{ width: "auto" }} value={inputUnit}

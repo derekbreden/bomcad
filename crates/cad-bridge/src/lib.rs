@@ -17,6 +17,8 @@
 
 pub mod service;
 
+pub use bomcad_io::discover_step_web_dir;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::str::FromStr;

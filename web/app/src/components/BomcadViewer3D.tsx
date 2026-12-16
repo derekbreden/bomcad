@@ -74,7 +74,15 @@ export interface BomcadViewerPickDetail {
   digest?: string;
 }
 
+export interface ModelLayer {
+  name: string;
+  label: string;
+  color?: number;
+  opacity?: number;
+}
+
 export interface BomcadViewerElement extends HTMLElement {
+  showLayers?: (layers: ModelLayer[] | null, points?: number[][]) => void;
   mode: "select" | "pick";
   readonly digest?: string;
   readonly pick?: BomcadViewerPickDetail | null;
@@ -118,6 +126,9 @@ export interface BomcadViewer3DProps {
   transparent?: boolean;
   /** Incrementing signal that frames the full 3D scene in the camera. */
   frameSignal?: number;
+  layers?: ModelLayer[];
+  measuredPoints?: number[][];
+  frameParts?: string[];
   /** Optional viewport height (default `"420px"`). */
   height?: number | string;
   className?: string;
@@ -333,6 +344,9 @@ export function BomcadViewer3D({
   hideBuiltinToolbar = false,
   transparent = false,
   frameSignal,
+  layers,
+  measuredPoints,
+  frameParts,
   height = 420,
   className,
   fallback,
@@ -595,6 +609,16 @@ export function BomcadViewer3D({
       }
     }
   }, [selectedSolid, xray, loadedSolids, webglReady, scriptReady]);
+
+  useEffect(() => {
+    const el = viewerRef.current;
+    if (!el || !webglReady || !scriptReady || !loadedSolids.length || !layers) return;
+    el.showLayers?.(layers, measuredPoints);
+  }, [layers, measuredPoints, loadedSolids, webglReady, scriptReady]);
+
+  useEffect(() => {
+    if (frameParts && loadedSolids.length) viewerRef.current?.frame?.(frameParts);
+  }, [frameParts, loadedSolids]);
 
   const styleHeight = typeof height === "number" ? `${height}px` : height;
 
