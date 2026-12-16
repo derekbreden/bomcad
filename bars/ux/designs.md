@@ -206,6 +206,11 @@ phone no signup.” He picked the result that offered a PDF he could keep before
 it. The printable-estimate offer did not appear. The visit ended at the click and he
 would use a photo of the carbon invoice for that day.
 
+In a separate phone check, the service-invoices guide opened Job invoices in the trial.
+It offered drafts from completed visits and Open jobs. The New job form asked for one
+agreed visit price. The existing $85 draft printed a sample invoice for Sparkline
+Exterior marked Not for payment. The check stopped before scheduling a job or posting.
+
 ## Ruth needs to distinguish two checks for the same amount
 
 Ruth was checking a bank CSV against a client's Excel register. She chose
@@ -694,9 +699,13 @@ The browser study opened the actual working file and showed an image of the gene
 Both priced readers wanted their name and a date on the customer copy. Each design has one
 completed priced visit with the PDF. The unpriced visit used a different situation.
 
-**The next distinction.** Saved estimates answers “Where is Morgan’s job?” in one place.
-The named file lets Ray take the editable job with him. A return visit on a phone or from
-another computer can show whether that difference is worth both copies.
+In a separate phone-width return visit, Ray found the $815 garage job in Saved estimates
+and entered the changed work and labor. The work field hid its last line during editing.
+He reviewed $910 and left the estimate open for the call. A separate check restarted
+Chrome with the same private profile and reopened one $910 record with the changed notes.
+In this prototype the record lives in that browser. The working-file prototype opened
+with its fields editable in another Chrome context. The stock phone room opened the
+same file for reading, and the native phone Files step remains open.
 
 ### One printable price for a garage workshop
 
