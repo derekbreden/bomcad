@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDown, ArrowRightLeft, ArrowUp, Check, CheckSquare, GripVertical, HelpCircle, Plus, Search, Settings2 } from "lucide-react";
+import { ArrowDown, ArrowRightLeft, ArrowUp, Check, CheckSquare, ChevronDown, GripVertical, HelpCircle, Plus, Search, Settings2 } from "lucide-react";
 import {
   type BoardColumn, type BoardView, type IssueFilterParams, type IssuePriority,
   type IssueProject, type IssueRecord, type IssueSprint, type IssueType, type LinkedEntityKind,
@@ -144,10 +144,10 @@ function Decision({ issue }: { issue: IssueRecord }) {
 }
 
 function BoardTab({
-  project, board, sprints, selectedSprintId, onSelectSprintId, memberNames, canWrite,
+  narrow, totals, project, board, sprints, selectedSprintId, onSelectSprintId, memberNames, canWrite,
   onSelectIssue, onDropIssue, onStartSprint, onOpenCreateSprint, onOpenCompleteSprint, startingSprintId,
 }: {
-  project: IssueProject; board: BoardView | undefined; sprints: IssueSprint[]; selectedSprintId: string;
+  narrow: boolean; totals: ReactNode; project: IssueProject; board: BoardView | undefined; sprints: IssueSprint[]; selectedSprintId: string;
   onSelectSprintId: (id: string) => void; memberNames: Map<string, string>; canWrite: boolean;
   onSelectIssue: (key: string) => void; onDropIssue: (issue: IssueRecord, targetStatus: string) => void;
   onStartSprint: (sprint: IssueSprint) => void; onOpenCreateSprint: () => void;
@@ -159,6 +159,7 @@ function BoardTab({
   const draggingIssueRef = useRef<IssueRecord | null>(null);
   const boardRowRef = useRef<HTMLDivElement | null>(null);
 
+  const [sprintOpen, setSprintOpen] = useState(false);
   const [selectedOwner, setSelectedOwner] = useState<string>();
   const [waitingOnly, setWaitingOnly] = useState(false);
   const allColumns = board?.columns ?? [];
@@ -218,8 +219,14 @@ function BoardTab({
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 12, minWidth: 0 }}>
-      {project.board_kind === "scrum" && (
+    <div style={{ display: "flex", flexDirection: "column", gap: narrow ? 8 : 12, minWidth: 0 }}>
+      {narrow && (project.board_kind === "scrum" && displayedSprint
+        ? <button type="button" className="ticket-sprint-summary" aria-expanded={sprintOpen}
+            onClick={() => setSprintOpen(!sprintOpen)}>
+            <strong>{formatShortSprintName(displayedSprint.name)}</strong>{totals}<ChevronDown size={15} />
+          </button>
+        : totals)}
+      {project.board_kind === "scrum" && (!narrow || !displayedSprint || sprintOpen) && (
         <div style={S.sprintBar}>
           {displayedSprint ? (
             <>
@@ -270,8 +277,8 @@ function BoardTab({
       )}
 
       {(owners.size > 1 || waiting > 0) && (
-        <div role="group" aria-label="Filter board" style={S.row}>
-          {owners.size <= 6 ? (
+        <div role="group" aria-label="Filter board" className="ticket-filters" style={S.row}>
+          {!narrow && owners.size <= 6 ? (
             <>
               <button type="button" className={filtered ? "filter-chip" : "filter-chip active"} aria-pressed={!filtered} onClick={() => { setSelectedOwner(undefined); setWaitingOnly(false); }}>Everyone</button>
               {ownerOptions.map(({ id, name, count }) => (
@@ -281,7 +288,7 @@ function BoardTab({
               ))}
             </>
           ) : (
-            <select className="select inline-select" aria-label="Assignee" value={ownerIndex} onChange={(e) => setSelectedOwner(ownerOptions[Number(e.target.value)]?.id)}>
+            <select className="select inline-select" aria-label="Assignee" value={ownerIndex} onChange={(e) => { setWaitingOnly(false); setSelectedOwner(ownerOptions[Number(e.target.value)]?.id); }}>
               <option value={-1}>Everyone</option>
               {ownerOptions.map(({ id, name, count }, index) => <option key={id} value={index}>{name} ({count})</option>)}
             </select>
@@ -702,6 +709,14 @@ function TicketBoard() {
   const canWrite = inBrowserSample || !caps.is_agent && caps.can_write_draft;
   const queryClient = useQueryClient();
 
+  const [narrow, setNarrow] = useState(() => window.innerWidth <= 730);
+  const [projectTools, setProjectTools] = useState(false);
+  useEffect(() => {
+    const resize = () => setNarrow(window.innerWidth <= 730);
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, []);
+
   const [activeTab, setActiveTab] = useState<IssuesTab>("board");
   const [selectedProjectKey, setSelectedProjectKey] = useState("");
   const [pendingProjectFromHint, setPendingProjectFromHint] = useState<string | null>(null);
@@ -1044,28 +1059,43 @@ function TicketBoard() {
 
   const activeBoardSprint = selectedSprintId ? (sprints.find((s) => s.id === selectedSprintId) ?? activeSprint) : activeSprint;
 
+  const capital = activeProject && followsPreset(activeProject.workflow, "capex");
+  const createLabel = capital ? "New purchase request" : "New ticket";
+  const totals = activeTab === "board" && board && (
+    <span className="num ticket-totals">
+      {!narrow && activeBoardSprint ? formatShortSprintName(activeBoardSprint.name) + " · " : ""}
+      {boardCounts.open} open{boardCounts.done > 0 ? ` · ${boardCounts.done} done` : ""}{board.total_story_points > 0 && ` · ${board.total_story_points} pts`}
+    </span>
+  );
+  const projectActions = <>
+    <button type="button" className="btn" data-testid="issues-new-project-btn"
+      onClick={() => { setProjectTools(false); setCreateProjectOpen(true); }}><Plus size={14} />New project</button>
+    <button type="button" className="btn" data-testid="issues-project-settings-btn"
+      onClick={() => { setProjectTools(false); setProjectSettingsOpen(true); }}><Settings2 size={14} />Project settings</button>
+  </>;
+
   return (
-    <div className="work-issues" style={S.stack}>
-      <div className="view-header">
+    <div className="work-issues" style={narrow ? S.stackSm : S.stack}>
+      <div className="view-header ticket-heading">
         <div className="page-header-left" style={{ alignItems: "center" }}>
           <h1 className="view-title">Ticket board</h1>
           <select className="select inline-select" aria-label="Select ticket project" data-testid="issues-project-select" value={activeProjectKey} onChange={(e) => { setSelectedProjectKey(e.target.value); setSelectedSprintId(""); setFilterStatus(""); setAllProjects(false); }}>
             {projects.map((p) => <option key={p.key} value={p.key}>{p.key} · {p.name}{p.archived ? " (archived)" : ""}</option>)}
           </select>
-          {activeTab === "board" && board && (
-            <span className="num" style={{ fontSize: "var(--fs-sm)", color: "var(--ink-muted)", minWidth: 0 }}>
-              {activeBoardSprint ? `${formatShortSprintName(activeBoardSprint.name)} · ` : ""}
-              {boardCounts.open} open{boardCounts.done > 0 ? ` · ${boardCounts.done} done` : ""}{board.total_story_points > 0 && ` · ${board.total_story_points} pts`}
-            </span>
-          )}
+          {!narrow && totals}
         </div>
         {canWrite && (
           <div className="view-actions">
-            <button type="button" className="btn" data-testid="issues-new-project-btn" onClick={() => setCreateProjectOpen(true)}><Plus size={14} />New project</button>
-            <button type="button" className="btn" data-testid="issues-project-settings-btn" onClick={() => setProjectSettingsOpen(true)}><Settings2 size={14} />Project settings</button>
-            <button type="button" className="btn btn-primary" data-testid="issues-new-issue-btn" onClick={() => { setCreateIssueSprintId(undefined); setCreateIssueOpen(true); }}><Plus size={14} />{activeProject && followsPreset(activeProject.workflow, "capex") ? "New purchase request" : "New ticket"}</button>
+            {!narrow && projectActions}
+            <button type="button" className="btn btn-primary" data-testid="issues-new-issue-btn" aria-label={createLabel}
+              onClick={() => { setProjectTools(false); setCreateIssueSprintId(undefined); setCreateIssueOpen(true); }}>
+              <Plus size={14} />{narrow ? "New" : createLabel}
+            </button>
+            {narrow && <button type="button" className="btn btn-icon" aria-label="Project actions" title="Project actions"
+              aria-expanded={projectTools} onClick={() => setProjectTools(!projectTools)}><Settings2 size={16} /></button>}
           </div>
         )}
+        {narrow && canWrite && projectTools && <div className="view-actions ticket-project-tools">{projectActions}</div>}
       </div>
 
       <div className="subtabs" role="tablist" aria-label="Ticket views">
@@ -1084,7 +1114,7 @@ function TicketBoard() {
 
       {activeTab === "board" && activeProject && (
         <BoardTab
-          key={activeProjectKey + selectedSprintId} project={activeProject} board={board} sprints={sprints} selectedSprintId={selectedSprintId}
+          key={activeProjectKey + selectedSprintId} narrow={narrow} totals={totals} project={activeProject} board={board} sprints={sprints} selectedSprintId={selectedSprintId}
           onSelectSprintId={setSelectedSprintId} memberNames={memberNames} canWrite={canWrite}
           onSelectIssue={setSelectedIssueKey} onDropIssue={handleDropIssue} onStartSprint={handleStartSprint}
           onOpenCreateSprint={() => setCreateSprintOpen(true)} onOpenCompleteSprint={setCompleteSprintTarget}

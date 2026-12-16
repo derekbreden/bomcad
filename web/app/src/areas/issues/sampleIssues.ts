@@ -2,7 +2,7 @@ import type {
   CreateIssueRequest, CreateProjectRequest, CreateSprintRequest, IssueComment, IssueDetail, IssueLinkTarget,
   IssueProject, IssueRecord, IssueRelation, IssueSprint, IssueWorkflow, SprintVelocityEntry, TransitionIssueRequest, issuesApi,
 } from "../../api/issuesClient";
-import { sampleCompanies } from "../../lib/studios";
+import { sampleCompanies, type SampleProfile } from "../../lib/studios";
 import type { QuoteStudy } from "../engineering/quoteStudy";
 import type { TenantMemberDto } from "../../types/domain";
 import { listSampleIssues } from "./sampleIssueList";
@@ -49,7 +49,7 @@ function addComment(detail: IssueDetail, body: string, author: string, internal 
   return comment;
 }
 
-export function sampleIssues(today: string, profile: "hardware_d2c" | "enterprise_mfg" | "local_service" = "local_service") {
+export function sampleIssues(today: string, profile: SampleProfile = "local_service") {
   const company = sampleCompanies[profile].code;
   const projects: IssueProject[] = [];
   const sprints: IssueSprint[] = [];
@@ -357,9 +357,9 @@ export function sampleIssues(today: string, profile: "hardware_d2c" | "enterpris
   };
 
   const names = new Set(["You"]);
-  if (profile !== "local_service") {
+  if (profile === "hardware_d2c" || profile === "enterprise_mfg") {
     addProject({ key: "ENG", name: "Engineering changes", workflow_preset: "engineering_quality" });
-  } else {
+  } else if (profile === "local_service") {
     const project = addProject(seed.project as Omit<CreateProjectRequest, "company">);
     const date = (offset: number) => {
       const day = new Date(today);

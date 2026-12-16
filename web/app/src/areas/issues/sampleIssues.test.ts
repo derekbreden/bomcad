@@ -5,6 +5,13 @@ import { browserWork } from "./sampleWork";
 const tenant = "sparkline-exterior";
 
 describe("Tickets trial", () => {
+  it("lets the bike shop start a visit board without borrowing engineering or fleet tickets", async () => {
+    const { issues, addProject, addIssue } = sampleIssues("2026-12-15", "smb_general");
+    expect(await issues.listProjects("willow-spoke")).toEqual([]);
+    const project = addProject({ key: "SITE", name: "Store pickup", workflow_preset: "service" });
+    expect(addIssue({ project_key: project.key, title: "Check the seat height" }).issue.company).toBe("US01");
+  });
+
   it("finds the original report ahead of references and keeps evidence search current", async () => {
     const { issues } = sampleIssues("2026-12-15");
     const search = (text: string) => issues.listIssues(tenant, { text });

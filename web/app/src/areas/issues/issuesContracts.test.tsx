@@ -513,6 +513,39 @@ describe("Ticket board", () => {
     expect(requests.some((r) => new URLSearchParams(r.search).get("query") === query)).toBe(true);
   });
 
+  it("keeps sprint tools, assignment filters and project commands accessible on a narrow board", async () => {
+    const { issues } = browserWork();
+    mockIssuesFetch(async ({ path }) => {
+      if (path.endsWith("/issues/projects")) return jsonResp((await issues.listProjects(TENANT)).filter(p => p.key === "APP"));
+      if (path.endsWith("/board")) return jsonResp(await issues.getBoard(TENANT, "APP"));
+      if (path.endsWith("/sprints")) return jsonResp(await issues.listSprints(TENANT, "APP"));
+      return jsonResp({});
+    });
+    const width = vi.spyOn(window, "innerWidth", "get").mockReturnValue(320);
+    renderLiveIssues();
+    await screen.findByTestId("issue-card-APP-4");
+    const sprint = screen.getByRole("button", { name: /Friday release/ });
+    expect(sprint).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(sprint);
+    expect(await screen.findByLabelText("Filter board by sprint")).toBeVisible();
+    expect(screen.getByTestId("issues-board-complete-sprint-btn")).toBeVisible();
+    fireEvent.click(sprint);
+    fireEvent.click(screen.getByRole("button", { name: /Blocked 1/ }));
+    expect(screen.queryByTestId("issue-card-APP-2")).toBeNull();
+    const owner = screen.getByLabelText("Assignee");
+    const leo = within(owner).getByRole("option", { name: /Leo Park/ }) as HTMLOptionElement;
+    fireEvent.change(owner, { target: { value: leo.value } });
+    expect(screen.getByTestId("issue-card-APP-2")).toBeVisible();
+    expect(screen.queryByTestId("issue-card-APP-1")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Project actions" }));
+    expect(screen.getByTestId("issues-new-project-btn")).toBeVisible();
+    expect(screen.getByTestId("issues-project-settings-btn")).toBeVisible();
+    width.mockReturnValue(1360);
+    fireEvent(window, new Event("resize"));
+    expect(screen.queryByRole("button", { name: "Project actions" })).toBeNull();
+    expect(screen.getByRole("button", { name: /Leo Park 2/ })).toHaveAttribute("aria-pressed", "true");
+  });
+
   it("opens the blocker instead of moving a waiting card and offers a clean address when copying fails", async () => {
     const { issues } = browserWork();
     const requests = mockIssuesFetch(async ({ path }) => {

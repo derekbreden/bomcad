@@ -57,11 +57,35 @@
   .work-entry { border-top: 1px solid var(--line-default); padding-inline: 0; border-radius: 0; }
   .work-detail { gap: 18px; }
 }
+.textarea.ticket-title-field, .textarea.ticket-description-field {
+  field-sizing: content; width: 100%; min-width: 0; overflow-wrap: anywhere; max-height: min(45vh, 20rem);
+}
+.textarea.ticket-title-field {
+  font-size: 16px; font-weight: 600; padding: 4px 6px; margin-left: -6px; line-height: 1.35; resize: none;
+}
+.textarea.ticket-title-field:not(:focus) { border-color: transparent; background: transparent; box-shadow: none; }
+.textarea.ticket-description-field { min-height: 4.5em; }
+.ticket-totals { font-size: var(--fs-sm); color: var(--ink-muted); min-width: 0; }
 @media (max-width: 730px) {
   .work-issues .work-board { flex-direction: column; }
   .work-issues .work-board > div { flex: none !important; min-width: 0 !important; width: 100%; max-width: 100% !important; box-sizing: border-box; }
-  .work-issues .view-header, .work-issues .page-header-left, .work-issues .view-actions { flex-wrap: wrap; }
-  .work-issues .page-header-left .select { max-width: 100%; }
+  .ticket-heading.view-header { gap: 8px; }
+  .ticket-heading .view-title { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  .ticket-heading .page-header-left { flex: 1 1 0; }
+  .ticket-heading .page-header-left .select { width: 100%; min-width: 0; text-overflow: ellipsis; }
+  .ticket-heading :is(.btn, .select), .ticket-filters :is(.select, .filter-chip) { min-height: 34px; }
+  .ticket-heading .btn-icon { width: 34px; }
+  .ticket-heading .btn-primary { padding-inline: 8px; }
+  .ticket-heading .ticket-project-tools { flex: 1 0 100%; }
+  .ticket-heading .ticket-project-tools .btn { flex: 1 1 auto; }
+  .ticket-filters .select { flex: 1 1 0; min-width: 0; text-overflow: ellipsis; }
+  .ticket-sprint-summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px;
+    min-height: 36px; font: inherit; background: var(--bg-subtle); color: var(--ink-primary); border: 1px solid var(--line-default);
+    border-radius: var(--radius-md); text-align: left; cursor: pointer; }
+  .ticket-sprint-summary strong { margin-right: auto; overflow-wrap: anywhere; }
+  .ticket-sprint-summary .ticket-totals { font-size: var(--fs-xs); }
+  .ticket-sprint-summary svg { flex: none; color: var(--accent-ink); }
+  .ticket-sprint-summary[aria-expanded=true] svg { transform: rotate(180deg); }
 }
 
 .visit-week { display: grid; gap: 14px; grid-template-columns: minmax(0,1fr); }

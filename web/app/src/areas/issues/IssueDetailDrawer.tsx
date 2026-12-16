@@ -564,15 +564,16 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
               <div style={{ ...COL, gap: "6px" }}>
                 {canWrite && !study && !offer ? (
                   <>
-                    <input
-                      className="input"
+                    <textarea
+                      className="textarea ticket-title-field"
                       aria-label="Ticket title"
+                      rows={1}
+                      maxLength={240}
                       value={drafts.title}
-                      onChange={(ev) => setDrafts((d) => ({ ...d, title: ev.target.value }))}
-                      style={{ fontSize: "16px", fontWeight: 600, padding: "4px 6px", marginLeft: "-6px", border: "1px solid transparent", background: "transparent", boxShadow: "none" }}
+                      onChange={ev => setDrafts(d => ({ ...d, title: ev.target.value.replace(/[\r\n]+/g, " ") }))}
                     />
                     <textarea
-                      className="textarea"
+                      className="textarea ticket-description-field"
                       aria-label="Ticket description"
                       rows={3}
                       value={drafts.description}
