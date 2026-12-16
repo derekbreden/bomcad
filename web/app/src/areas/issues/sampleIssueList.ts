@@ -1,9 +1,13 @@
 import type { IssueDetail, IssueFilterParams, IssuePage, IssueRecord, IssueSprint } from "../../api/issuesClient";
+import { purchase, signedSteps } from "./purchase";
 import { PRIORITY_OPTIONS } from "./issueLabels";
 
 function searchSource({ issue, comments, attachments, links }: IssueDetail, text: string) {
   const has = (value: string) => value.toLowerCase().includes(text);
   if (has([issue.key, issue.title, issue.description, ...issue.labels, ...issue.components].join(" "))) return "ticket";
+  const offer = purchase(issue);
+  if (offer && [offer, ...signedSteps(issue).filter(e => e.action === "Submit request").map(e => e.offer)]
+    .some(o => [o.supplier, o.quote, o.account, o.terms].some(has))) return "ticket";
   if (attachments.some((file) => has(file.filename))) return "attachment";
   if (comments.some((comment) => has(comment.body))) return "comment";
   if (links.some(({ target }) => target.kind === "domain_entity" &&

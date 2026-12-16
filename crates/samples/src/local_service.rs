@@ -540,6 +540,7 @@ fn seed_jobs(
             actor,
             &issue.issue.key,
             TransitionIssueRequest {
+                budget_available_cents: None,
                 expected_version: issue.issue.version,
                 resolution: (item.status == "resolved").then_some(Resolution::Done),
                 action: if item.status == "resolved" { "Resolve ticket" } else { "Start work" }.into(),
@@ -608,6 +609,7 @@ mod tests {
                 &actor,
                 key,
                 TransitionIssueRequest {
+                    budget_available_cents: None,
                     expected_version: current.issue.version,
                     action: match status {
                         "in_progress" => "Start work",

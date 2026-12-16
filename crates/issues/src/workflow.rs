@@ -165,6 +165,19 @@ pub fn find_status<'a>(workflow: &'a Workflow, key: &str) -> Option<&'a Workflow
 }
 
 impl Workflow {
+    pub(crate) fn follows(&self, preset: WorkflowPreset) -> bool {
+        let expected = preset_workflow(preset);
+        expected.transitions == self.transitions
+            && self.statuses.len() == expected.statuses.len()
+            && expected.statuses.iter().all(|status| {
+                self.statuses.iter().any(|s| {
+                    s.key == status.key
+                        && s.category == status.category
+                        && s.is_initial == status.is_initial
+                })
+            })
+    }
+
     pub(crate) fn requires_lead(&self) -> bool {
         self.transitions.iter().any(|action| action.lead_only)
     }

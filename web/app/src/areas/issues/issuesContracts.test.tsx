@@ -463,12 +463,12 @@ describe("Ticket board", () => {
     fireEvent.drop(screen.getByTestId("board-column-decided"), { dataTransfer: { getData: () => "CAP-1" } });
     const drawer = within(await screen.findByTestId("issue-detail-drawer"));
     expect(await drawer.findByRole("button", { name: "Approve purchase" })).toBeInTheDocument();
-    expect(drawer.getByText(/fleet budget has/)).toBeInTheDocument();
+    expect(drawer.getByText(/Checked the fleet reserve/)).toBeInTheDocument();
     fireEvent.click(drawer.getByRole("button", { name: "Decline purchase" }));
     expect(drawer.getByTestId("issue-transition-confirm-btn")).toBeDisabled();
     expect(requests.some((r) => r.method === "POST")).toBe(false);
     fireEvent.change(drawer.getByLabelText("Reason for declining"), { target: { value: "Budget exhausted." } });
-    const edited = await issues.updateIssue(TENANT, "CAP-1", { expected_version: 3, description: "A technician can repair this lift." });
+    const edited = await issues.updateIssue(TENANT, "CAP-1", { expected_version: 3, priority: "high" });
     queryClient.setQueryData(["issues-detail", TENANT, "CAP-1"], edited);
     expect(await drawer.findByRole("alert")).toHaveTextContent("This ticket changed");
     expect(drawer.getByTestId("issue-transition-confirm-btn")).toBeDisabled();

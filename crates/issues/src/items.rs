@@ -152,6 +152,7 @@ impl IssueEngine {
             }
 
             crate::review::check_submission(tx, &project, &mut req)?;
+            crate::purchase::check_submission(&project, &req)?;
             let assembly = crate::review::assembly_link(&req);
             let initial = initial_status(&project.workflow)?;
             let parent_key = clean_optional(req.parent_key.as_deref())
@@ -195,7 +196,7 @@ impl IssueEngine {
                 .or_else(|| project.default_assignee_id.clone());
             let description = req.description.trim().to_string();
             let search_text =
-                build_search_text(&issue_key, &title, &description, &labels, &components);
+                build_search_text(&issue_key, &title, &description, &labels, &components, &req.custom_fields);
 
             tx.execute(
                 "INSERT INTO issues_items \
@@ -291,6 +292,7 @@ impl IssueEngine {
             }
 
             crate::review::check_edit(&issue, &req)?;
+            crate::purchase::check_edit(&issue, &req)?;
             let mut changed = false;
             let mut issue_type_changed = false;
 
@@ -564,6 +566,7 @@ impl IssueEngine {
                 &issue.description,
                 &issue.labels,
                 &issue.components,
+                &issue.custom_fields,
             );
             tx.execute(
                 "UPDATE issues_items \
@@ -635,6 +638,7 @@ impl IssueEngine {
             let project = load_project(tx, &issue.project_key)?;
             let validated = validate_transition(&project, &issue, actor, &req)?;
             crate::review::record_review(&mut issue, actor, &req, now)?;
+            crate::purchase::record(&mut issue, actor, &req, now)?;
 
             let next_version = issue.version + 1;
             let resolved_at = if validated.target_status.category == StatusCategory::Done {
@@ -673,7 +677,8 @@ impl IssueEngine {
             )?;
 
             if let Some(body) = clean_optional(req.comment.as_deref()) {
-                insert_comment_in_tx(tx, &issue.key, actor, &body, false, now)?;
+                let internal = issue.custom_fields.contains_key("purchase");
+                insert_comment_in_tx(tx, &issue.key, actor, &body, internal, now)?;
             }
 
             emit_issue_event(

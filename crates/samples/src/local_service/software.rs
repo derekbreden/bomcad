@@ -80,6 +80,7 @@ pub(super) fn seed(
                 reporter,
                 &detail.issue.key,
                 TransitionIssueRequest {
+                    budget_available_cents: None,
                     expected_version: detail.issue.version,
                     action: action.to_owned(),
                     resolution: (action == "Resolve").then_some(Resolution::Fixed),

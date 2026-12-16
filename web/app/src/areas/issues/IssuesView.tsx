@@ -17,10 +17,12 @@ import { countOf, todayIsoDate } from "../../lib/format";
 import { ticketMatch } from "./ticketSearch";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
+import { PurchaseCard } from "./PurchaseDecision";
+import { purchase } from "./purchase";
 import { IssueDetailDrawer } from "./IssueDetailDrawer";
 import { CompleteSprintModal, CreateIssueModal, CreateProjectModal, CreateSprintModal, ProjectSettingsModal } from "./IssueModals";
 import {
-  formatIssueStatusLabel, formatLeadTimeHours, formatShortIssueDate, formatShortSprintName, isIssueOverdue,
+  followsPreset, formatIssueStatusLabel, formatLeadTimeHours, formatShortIssueDate, formatShortSprintName, isIssueOverdue,
   ISSUE_TYPE_LABELS, ISSUE_TYPE_OPTIONS, ISSUE_TYPE_SHORT_LABELS, LINKED_ENTITY_LABELS,
   parseStructuredQueryHints, PRIORITY_LABELS, PRIORITY_OPTIONS, priorityTone, resolveIssueMemberName,
   RESOLUTION_LABELS, STATUS_CATEGORY_LABELS, statusCategoryColor,
@@ -334,6 +336,7 @@ function BoardTab({
                   draggingKey && <div style={S.dropZone} />
                 ) : (
                   col.issues.map((issue) => {
+                    const offer = purchase(issue);
                     const overdue = isIssueOverdue(issue.due_date, issue.status_category);
                     return (
                       <div
@@ -353,11 +356,13 @@ function BoardTab({
                       >
                         <div style={S.cardHead}>
                           <span className="mono" style={{ fontSize: "var(--fs-xs)", fontWeight: 550, color: "var(--ink-muted)", whiteSpace: "nowrap" }}>{issue.key}</span>
-                          <span style={{ fontSize: 11, color: "var(--ink-faint)", whiteSpace: "nowrap" }}>{ISSUE_TYPE_SHORT_LABELS[issue.issue_type]}</span>
+                          <span style={{ fontSize: 11, color: "var(--ink-faint)", whiteSpace: "nowrap" }}>{offer ? "Purchase" : ISSUE_TYPE_SHORT_LABELS[issue.issue_type]}</span>
                           <span style={{ marginLeft: "auto" }}><PriorityLabel priority={issue.priority} /></span>
                         </div>
                         <div style={S.cardTitle}>{issue.title}</div>
-                        <Decision issue={issue} />
+                        {offer && <PurchaseCard issue={issue} offer={offer}
+                          lead={resolveIssueMemberName(project.lead_id, memberNames, "project lead")} />}
+                        {(!offer || !!issue.blocked_by?.length) && <Decision issue={issue} />}
                         {issue.labels.length > 0 && (
                           <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
                             {issue.labels.slice(0, 2).map((lbl) => (
@@ -375,7 +380,7 @@ function BoardTab({
                               <span className="num" style={{ fontSize: 11, color: overdue ? "var(--err-ink)" : "var(--ink-secondary)", fontWeight: overdue ? 600 : 450, whiteSpace: "nowrap", flexShrink: 0 }}>{formatShortIssueDate(issue.due_date)}</span>
                             )}
                           </div>
-                          <Assignee userId={issue.assignee_id} memberNames={memberNames} />
+                          {(!offer || issue.assignee_id) && <Assignee userId={issue.assignee_id} memberNames={memberNames} />}
                         </div>
                       </div>
                     );
@@ -1058,7 +1063,7 @@ function TicketBoard() {
           <div className="view-actions">
             <button type="button" className="btn" data-testid="issues-new-project-btn" onClick={() => setCreateProjectOpen(true)}><Plus size={14} />New project</button>
             <button type="button" className="btn" data-testid="issues-project-settings-btn" onClick={() => setProjectSettingsOpen(true)}><Settings2 size={14} />Project settings</button>
-            <button type="button" className="btn btn-primary" data-testid="issues-new-issue-btn" onClick={() => { setCreateIssueSprintId(undefined); setCreateIssueOpen(true); }}><Plus size={14} />New ticket</button>
+            <button type="button" className="btn btn-primary" data-testid="issues-new-issue-btn" onClick={() => { setCreateIssueSprintId(undefined); setCreateIssueOpen(true); }}><Plus size={14} />{activeProject && followsPreset(activeProject.workflow, "capex") ? "New purchase request" : "New ticket"}</button>
           </div>
         )}
       </div>
@@ -1279,7 +1284,7 @@ function TicketBoard() {
 
       <CreateProjectModal open={Boolean(createProjectOpen)} tenant={activeTenant} company={activeCompany} members={members} onClose={() => setCreateProjectOpen(false)} onCreated={(created) => { setCreateProjectOpen(false); setSelectedProjectKey(created.key); invalidateIssues(); }} />
       {activeProject && <ProjectSettingsModal open={projectSettingsOpen} tenant={activeTenant} project={activeProject} members={members} canWrite={canWrite} onClose={() => setProjectSettingsOpen(false)} onUpdated={() => { setProjectSettingsOpen(false); invalidateIssues(); }} />}
-      <CreateIssueModal open={createIssueOpen} tenant={activeTenant} projects={projects} defaultProjectKey={activeProjectKey} sprints={sprints} defaultSprintId={createIssueSprintId !== undefined ? createIssueSprintId : (activeBoardSprint?.state === "completed" ? null : activeBoardSprint?.id ?? null)} defaultParentKey={null} members={members} onClose={() => setCreateIssueOpen(false)} onCreated={(detail) => { setCreateIssueOpen(false); setSelectedProjectKey(detail.issue.project_key); invalidateIssues(); }} />
+      <CreateIssueModal open={createIssueOpen} tenant={activeTenant} projects={projects} defaultProjectKey={activeProjectKey} sprints={sprints} defaultSprintId={createIssueSprintId !== undefined ? createIssueSprintId : (activeBoardSprint?.state === "completed" ? null : activeBoardSprint?.id ?? null)} defaultParentKey={null} members={members} onClose={() => setCreateIssueOpen(false)} onCreated={(detail) => { setCreateIssueOpen(false); setSelectedProjectKey(detail.issue.project_key); if (purchase(detail.issue)) setSelectedIssueKey(detail.issue.key); invalidateIssues(); }} />
       {activeProjectKey && <CreateSprintModal open={createSprintOpen} tenant={activeTenant} projectKey={activeProjectKey} onClose={() => setCreateSprintOpen(false)} onCreated={() => { setCreateSprintOpen(false); invalidateIssues(); }} />}
       {activeProjectKey && completeSprintTarget && (
         <CompleteSprintModal open={Boolean(completeSprintTarget)} tenant={activeTenant} projectKey={activeProjectKey} sprint={completeSprintTarget} plannedSprints={plannedSprints} openIssueCount={sprintCompletionCounts.open} doneIssueCount={sprintCompletionCounts.done} onClose={() => setCompleteSprintTarget(null)} onCompleted={() => { setCompleteSprintTarget(null); setSelectedSprintId(""); invalidateIssues(); }} />

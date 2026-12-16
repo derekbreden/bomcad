@@ -4,17 +4,31 @@
     "tickets": [
       {
         "title": "Replace the lift on truck 6",
-        "description": "The lift stops halfway up. The shop quoted $4,800 for a replacement, including installation, with an opening on Friday.",
+        "description": "The lift stops halfway up. A rental costs $240 per day. The shop has an opening Friday.",
+        "custom_fields": {
+          "purchase": {
+            "supplier": "Cedar Fleet Equipment", "quote": "CF-1048", "account": "Fleet equipment",
+            "currency": "USD", "price_cents": 420000, "extras_cents": 60000,
+            "terms": "One replacement lift with installation and removal of the failed unit."
+          }
+        },
         "steps": [
-          { "action": "Submit request", "comment": "USD 4,800 to replace the failed lift. Renting a truck costs $240 a day." },
-          { "action": "Verify budget", "comment": "The fleet budget has $5,000 available. The quote leaves $200." }
+          { "action": "Submit request", "by": "Lena Ford", "comment": "Truck 6 is booked for Monday. We can avoid renting a truck if we take the Friday slot." },
+          { "action": "Verify budget", "by": "Sam Bell", "budget_available_cents": 500000, "comment": "Checked the fleet reserve after the van repair posted. The trailer is still pending." }
         ]
       },
       {
         "title": "Buy a second trailer",
         "description": "A second trailer would let both crews take their equipment directly to the first stop.",
+        "custom_fields": {
+          "purchase": {
+            "supplier": "North Ridge Trailers", "quote": "NRT-214", "account": "Fleet equipment",
+            "currency": "USD", "price_cents": 220000, "extras_cents": 10000,
+            "terms": "One enclosed trailer with delivery in three weeks."
+          }
+        },
         "steps": [
-          { "action": "Submit request", "comment": "USD 2,300 for an enclosed trailer. Allow 3 weeks for delivery." }
+          { "action": "Submit request", "by": "Lena Ford", "comment": "The crews are losing an hour each morning moving equipment between sites." }
         ]
       }
     ]

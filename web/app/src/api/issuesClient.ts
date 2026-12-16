@@ -326,6 +326,7 @@ export interface TransitionIssueRequest {
   action: string;
   resolution?: IssueResolution | null;
   comment?: string | null;
+  budget_available_cents?: number | null;
 }
 
 export interface AddCommentRequest {

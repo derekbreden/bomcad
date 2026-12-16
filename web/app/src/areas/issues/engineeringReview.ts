@@ -1,7 +1,7 @@
-import type { IssueRecord, IssueWorkflow, WorkflowTransition } from "../../api/issuesClient";
+import type { IssueRecord, IssueWorkflow } from "../../api/issuesClient";
 import { layoutIdentity, type LayoutRecord } from "../engineering/layoutRecord";
 import type { QuoteStudy } from "../engineering/quoteStudy";
-import presets from "../../../../../crates/issues/workflows.json";
+import { followsPreset } from "./issueLabels";
 
 export interface StudyEvidence {
   repeatRequest?: string;
@@ -59,13 +59,7 @@ export function changeIdentity(study: QuoteStudy) {
 }
 
 export function isReviewWorkflow(workflow: IssueWorkflow) {
-  const expected = presets.engineering_quality;
-  const rule = (t: WorkflowTransition) => [t.name, t.to, t.from, !!t.require_comment, !!t.require_clear,
-    !!t.require_resolution, !!t.human_only, !!t.lead_only, t.outcome];
-  return expected.statuses.length === workflow.statuses.length &&
-    expected.statuses.every(item => workflow.statuses.some(s => s.key === item.key &&
-      s.category === item.category && !!s.is_initial === !!item.is_initial)) &&
-    JSON.stringify(workflow.transitions.map(rule)) === JSON.stringify((expected.transitions as WorkflowTransition[]).map(rule));
+  return followsPreset(workflow, "engineering_quality");
 }
 
 export function affectedOrders(study: QuoteStudy) {

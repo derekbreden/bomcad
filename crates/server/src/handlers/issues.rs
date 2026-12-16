@@ -577,6 +577,7 @@ impl_object_schema!(TransitionIssueRequest, "TransitionIssueRequest", {
     "action": String,
     "resolution": Option<Resolution> => opt,
     "comment": Option<String> => opt,
+    "budget_available_cents": Option<i64> => opt,
 });
 
 impl_object_schema!(AddCommentRequest, "AddCommentRequest", {

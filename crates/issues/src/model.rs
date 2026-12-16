@@ -820,6 +820,8 @@ pub struct TransitionIssueRequest {
     pub resolution: Option<Resolution>,
     #[serde(default)]
     pub comment: Option<String>,
+    #[serde(default)]
+    pub budget_available_cents: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

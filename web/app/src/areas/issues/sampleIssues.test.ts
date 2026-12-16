@@ -126,7 +126,7 @@ describe("Tickets trial", () => {
     expect(accepted.issue).toMatchObject({ status: "decided", resolution: "approved" });
     expect(accepted.comments.at(-1)?.body).toBe(approve.comment);
     const trailer = await issues.getIssue(tenant, "CAP-2");
-    const check = { expected_version: trailer.issue.version, action: "Verify budget", comment: "Up to USD 2,500." };
+    const check = { expected_version: trailer.issue.version, action: "Verify budget", budget_available_cents: 250000, comment: "Up to USD 2,500." };
     const reviewed = await issues.transitionIssue(tenant, "CAP-2", check);
     const declined = await issues.transitionIssue(tenant, "CAP-2", {
       expected_version: reviewed.issue.version, action: "Decline purchase", comment: "Rent in summer.",

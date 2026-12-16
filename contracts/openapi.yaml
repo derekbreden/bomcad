@@ -5277,6 +5277,11 @@ components:
       properties:
         action:
           type: string
+        budget_available_cents:
+          anyOf:
+            - format: int64
+              type: integer
+            - type: "null"
         comment:
           anyOf:
             - type: string

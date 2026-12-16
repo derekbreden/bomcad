@@ -11,6 +11,8 @@ import seed from "../../../../../crates/samples/src/software_project.json";
 import decisions from "../../../../../crates/samples/src/decision_projects.json";
 import presets from "../../../../../crates/issues/workflows.json";
 import { affectedOrders, isReviewWorkflow, reviewEntries, reviewMatches, reviewSnapshot, reviewedStudy } from "./engineeringReview";
+import { checkPurchase, recordPurchase } from "./purchase";
+import { followsPreset } from "./issueLabels";
 import { blockerText, needsBlockerCleared, startsHere } from "./ticketActions";
 
 type BoardActions = Pick<typeof issuesApi,
@@ -143,14 +145,14 @@ export function sampleIssues(today: string, profile: "hardware_d2c" | "enterpris
       if (key === issue.key || find(key).issue.project_key !== issue.project_key) throw new Error("Choose another parent in this project.");
     }
   };
-  const addIssue = (input: CreateIssueRequest, status?: string) => {
+  const addIssue = (input: CreateIssueRequest, status?: string, reporter = "You") => {
     const project = projectFor(input.project_key);
     const key = project.key + "-" + project.next_issue_number;
     const { initial_links = [], ...fields } = structuredClone(input);
     const detail: IssueDetail = {
       issue: {
         description: "", priority: "medium", issue_type: "task", logged_minutes: 0, labels: [], components: [], custom_fields: {},
-        ...fields, key, id: key, title: input.title.trim(), company, reporter_id: "You",
+        ...fields, key, id: key, title: input.title.trim(), company, reporter_id: reporter,
         assignee_id: input.assignee_id ?? project.default_assignee_id,
         status: "", status_category: "todo", blocked_by: [], rank: details.length, version: 1, created_at: now(), updated_at: now(),
       },
@@ -161,6 +163,7 @@ export function sampleIssues(today: string, profile: "hardware_d2c" | "enterpris
       detail.issue.sprint_id = projectSprints(project.key).find((s) => s.id === parent.sprint_id && s.state !== "completed")?.id ?? null;
     }
     validate(detail.issue);
+    checkPurchase(detail.issue, followsPreset(project.workflow, "capex"));
     if ("review_log" in detail.issue.custom_fields) throw new Error("Only a review action can record a decision.");
     const study = detail.issue.custom_fields.change_study as QuoteStudy | undefined;
     if (study) {
@@ -176,7 +179,7 @@ export function sampleIssues(today: string, profile: "hardware_d2c" | "enterpris
       const existing = details.find(item => reviewMatches(item.issue, study));
       if (existing) throw new Error("This change is already on " + existing.issue.key + ".");
     }
-    activity(detail, "created");
+    activity(detail, "created", undefined, null, null, reporter);
     setStatus(detail, status ?? project.workflow.statuses.find((s) => s.is_initial)!.key);
     if (!open(detail.issue)) detail.issue.resolution = status === "resolved" ? "done" : "fixed";
     details.push(detail);
@@ -192,7 +195,7 @@ export function sampleIssues(today: string, profile: "hardware_d2c" | "enterpris
     project.next_issue_number++;
     return detail;
   };
-  const transition = (detail: IssueDetail, request: TransitionIssueRequest) => {
+  const transition = (detail: IssueDetail, request: TransitionIssueRequest, by = "You") => {
     const { issue } = detail;
     checkVersion(issue, request.expected_version);
     const step = detail.allowed_transitions.find((candidate) => candidate.name === request.action);
@@ -204,6 +207,7 @@ export function sampleIssues(today: string, profile: "hardware_d2c" | "enterpris
     if (step.require_comment && !request.comment?.trim()) throw new Error("Add a note for this action.");
     if (request.comment && new TextEncoder().encode(request.comment.trim()).length > 16000) throw new Error("Shorten the note to 16,000 bytes or fewer.");
     const at = now();
+    recordPurchase(issue, request, by, at);
     const study = reviewedStudy(issue);
     if (study) {
       const note = request.comment?.trim() ?? "";
@@ -215,11 +219,11 @@ export function sampleIssues(today: string, profile: "hardware_d2c" | "enterpris
       }
       issue.custom_fields.review_log = [...reviewEntries(issue), { action: step.name, by: "You", actorId: "You", at, note }];
     }
-    activity(detail, "transitioned", step.name, issue.status, step.to);
+    activity(detail, "transitioned", step.name, issue.status, step.to, by);
     setStatus(detail, step.to);
     issue.resolution = open(issue) ? null : step.outcome ?? request.resolution ?? "done";
     issue.version++;
-    if (request.comment?.trim()) addComment(detail, request.comment.trim(), "You", false, at);
+    if (request.comment?.trim()) addComment(detail, request.comment.trim(), by, !!issue.custom_fields.purchase, at);
     refreshActions();
     return read(detail);
   };
@@ -231,6 +235,9 @@ export function sampleIssues(today: string, profile: "hardware_d2c" | "enterpris
       checkVersion(project, expected_version);
       if ((patch.workflow ?? project.workflow).transitions.some((step) => step.lead_only) && patch.lead_id === null) {
         throw new Error("Choose a project lead to sign off decisions.");
+      }
+      if (patch.workflow && projectIssues(key).length && followsPreset(patch.workflow, "capex") !== followsPreset(project.workflow, "capex")) {
+        throw new Error("Keep purchase decisions on the capital purchases board.");
       }
       if (patch.workflow && !isReviewWorkflow(patch.workflow) && projectIssues(key).some(reviewedStudy)) {
         throw new Error("Keep the engineering review actions on this project.");
@@ -318,6 +325,8 @@ export function sampleIssues(today: string, profile: "hardware_d2c" | "enterpris
           (issue.title !== updated.title || issue.description !== updated.description || issue.issue_type !== updated.issue_type))) {
         throw new Error("Return the study for revision to request a new proposal.");
       }
+      checkPurchase(updated, followsPreset(projectFor(issue.project_key).workflow, "capex"), issue);
+      if (patch.custom_fields) updated.custom_fields = structuredClone(patch.custom_fields);
       validate(updated);
       for (const field of Object.keys(patch) as (keyof IssueRecord)[]) {
         if (issue[field] !== updated[field]) activity(detail, "updated", field, issue[field], updated[field]);
@@ -373,8 +382,12 @@ export function sampleIssues(today: string, profile: "hardware_d2c" | "enterpris
     for (const board of decisions) {
       const project = addProject(board.project as Omit<CreateProjectRequest, "company">);
       for (const { steps, ...ticket } of board.tickets) {
-        const detail = addIssue({ ...ticket, project_key: project.key });
-        for (const step of steps) transition(detail, { ...step, expected_version: detail.issue.version });
+        const seedSteps: (Omit<TransitionIssueRequest, "expected_version"> & { by?: string })[] = steps;
+        const detail = addIssue({ ...ticket, project_key: project.key }, undefined, seedSteps[0]?.by);
+        for (const { by, ...step } of seedSteps) {
+          if (by) names.add(by);
+          transition(detail, { ...step, expected_version: detail.issue.version }, by);
+        }
       }
     }
   }

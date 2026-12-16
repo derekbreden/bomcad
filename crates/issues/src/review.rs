@@ -9,7 +9,6 @@ use crate::model::{
 };
 use crate::schema::has_issues_schema;
 use crate::store::{format_utc, load_issue};
-use crate::workflow::preset_workflow;
 
 const STUDY: &str = "change_study";
 const LOG: &str = "review_log";
@@ -18,21 +17,8 @@ fn invalid(message: &str) -> ErpError {
     ErpError::Validation(message.to_string())
 }
 
-fn review_workflow(workflow: &Workflow) -> bool {
-    let expected = preset_workflow(WorkflowPreset::EngineeringQuality);
-    expected.transitions == workflow.transitions
-        && workflow.statuses.len() == expected.statuses.len()
-        && expected.statuses.iter().all(|status| {
-            workflow.statuses.iter().any(|s| {
-                s.key == status.key
-                    && s.category == status.category
-                    && s.is_initial == status.is_initial
-            })
-        })
-}
-
 pub(crate) fn check_workflow(conn: &Connection, key: &str, workflow: &Workflow) -> ErpResult<()> {
-    if !review_workflow(workflow)
+    if !workflow.follows(WorkflowPreset::EngineeringQuality)
         && conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM issues_items WHERE project_key = ?1
                 AND json_type(custom_fields_json, '$.change_study') IS NOT NULL)",
@@ -187,7 +173,7 @@ pub(crate) fn check_submission(
     let Some(study) = request.custom_fields.get_mut(STUDY) else {
         return Ok(());
     };
-    if request.issue_type != IssueType::ChangeRequest || !review_workflow(&project.workflow) {
+    if request.issue_type != IssueType::ChangeRequest || !project.workflow.follows(WorkflowPreset::EngineeringQuality) {
         return Err(invalid(
             "Submit a change request to an engineering changes project.",
         ));

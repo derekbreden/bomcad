@@ -41,7 +41,8 @@ impl IssueEngine {
             return Ok(result);
         }
         let mut stmt = conn.prepare(
-            "SELECT l.entity_id, i.issue_key, i.title, i.description, i.status_category,
+            "SELECT l.entity_id, i.issue_key, i.title,
+                COALESCE(json_extract(i.custom_fields_json, '$.purchase.terms'), i.description), i.status_category,
                 (SELECT c.body FROM issues_comments c
                  WHERE c.issue_key = i.issue_key AND c.internal_only = 0
                  ORDER BY c.created_at DESC LIMIT 1)

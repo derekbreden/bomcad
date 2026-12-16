@@ -1,0 +1,51 @@
+.work-detail.purchase-ticket { gap: 15px; font-size: 13px; }
+.purchase-ticket .drawer-actions-row { flex-wrap: wrap; }
+.purchase-card, .purchase-breakdown, .purchase-fields, .purchase-fields label, .purchase-balance label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+.purchase-card { font-size: 12px; }
+.purchase-card strong { font-size: 15px; }
+.purchase-fields { gap: 14px; }
+.purchase-fields > div, .purchase-figures {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.purchase-fields > .purchase-prices { grid-template-columns: minmax(84px, .7fr) 1fr 1fr; }
+.purchase-fields .work-row, .purchase-figures {
+  padding: 14px;
+  background: var(--bg-subtle);
+  border-radius: var(--radius-md);
+  font-variant-numeric: tabular-nums;
+}
+.purchase-fields .work-row span { font-weight: 500; }
+.purchase-fields label, .purchase-balance label { font-size: 13px; font-weight: 550; }
+.purchase-fields :is(.input, .textarea, .select) { width: 100%; min-width: 0; font-weight: 400; }
+.purchase-figures { align-items: center; }
+.purchase-figures h3 { margin-block: 3px; }
+.purchase-figures > div + div { border-left: 1px solid var(--line-default); padding-left: 14px; }
+.purchase-breakdown strong { font-size: 15px; }
+.purchase-signatures { gap: 8px; }
+.purchase-signatures li p { font-size: 12.5px; }
+.purchase-signatures b { font-weight: 560; }
+.purchase-signatures small { margin-left: 0; }
+.purchase-ticket .purchase-edit { justify-self: start; }
+.purchase-history { border-top: 1px solid var(--line-subtle); padding-top: 10px; }
+.purchase-history summary { color: var(--accent-ink); font-weight: 550; cursor: pointer; }
+.purchase-history > * + * { margin-top: 9px; }
+.purchase-balance { flex-basis: 100%; display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.purchase-balance label { flex: 1 1 auto; }
+@media (max-width: 540px) {
+  .purchase-fields > div, .purchase-fields > .purchase-prices { grid-template-columns: minmax(0, 1fr); }
+  .purchase-figures { padding: 10px; gap: 8px; }
+  .purchase-figures h2 { font-size: 18px; }
+  .purchase-figures > div + div { padding-left: 8px; }
+}
+
+.purchase-card .purchase-next { font-size: 12px; font-weight: 600; }
+.purchase-others { display: grid; gap: 6px; border-left: 2px solid var(--line-default); padding-left: 10px; }
+.purchase-others .work-row { gap: 4px 10px; }
+.purchase-others .btn-link { justify-self: start; white-space: normal; overflow-wrap: anywhere; text-align: left; }

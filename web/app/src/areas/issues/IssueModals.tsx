@@ -1,3 +1,4 @@
+import { PurchaseFields, purchaseDraft, purchaseFields } from "./PurchaseFields";
 import { emptyReference, linkedTicket, TicketPicker, type TicketReference } from "./TicketPicker";
 import { inBrowserSample } from "../../lib/browserSample";
 import { useJobs, visitWhen, workBoard } from "./work";
@@ -8,7 +9,7 @@ import { type BoardKind, type IssueDetail, type IssueLinkTarget, type IssuePrior
 import { DrawerModal } from "../../components/DrawerModal";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { TenantMemberDto } from "../../types/domain";
-import { BOARD_KIND_LABELS, ISSUE_TYPE_LABELS, ISSUE_TYPE_OPTIONS, LINKED_ENTITY_LABELS, LINKED_ENTITY_OPTIONS, PRIORITY_LABELS, PRIORITY_OPTIONS, STATUS_CATEGORY_LABELS, WORKFLOW_PRESET_SPECS, resolveIssueMemberName, statusCategoryColor } from "./issueLabels";
+import { followsPreset, BOARD_KIND_LABELS, ISSUE_TYPE_LABELS, ISSUE_TYPE_OPTIONS, LINKED_ENTITY_LABELS, LINKED_ENTITY_OPTIONS, PRIORITY_LABELS, PRIORITY_OPTIONS, STATUS_CATEGORY_LABELS, WORKFLOW_PRESET_SPECS, resolveIssueMemberName, statusCategoryColor } from "./issueLabels";
 
 const BORDER = "1px solid var(--border-subtle, var(--line-default))";
 const FORM_STACK: React.CSSProperties = { display: "flex", flexDirection: "column", gap: "12px" };
@@ -354,6 +355,9 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
     linkKind: "part" as LinkedEntityKind, linkEntityId: "", linkLabel: "",
   });
   const { busy, error, setError, run } = useModalSubmit("Create ticket");
+  const [offer, setOffer] = useState(purchaseDraft());
+  const capital = projects.some(p => p.key === form.projectKey && followsPreset(p.workflow, "capex"));
+  const purchase = capital ? purchaseFields(offer) : null;
   const [ticket, setTicket] = useState<TicketReference | null>(null);
   const reference = ticket && linkedTicket(ticket);
 
@@ -364,6 +368,7 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
   useEffect(() => {
     if (!open) return;
     setTicket(null);
+    setOffer(purchaseDraft());
     setForm({
       projectKey: defaultProjectKey || projects[0]?.key || "", issueType: defaultParentKey ? "subtask" : "task", title: "", description: "", priority: "medium",
       assigneeId: "", sprintId: defaultSprintId ?? "", parentKey: defaultParentKey ?? "", storyPoints: "", dueDate: "", labelsInput: "",
@@ -373,8 +378,7 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
   }, [open, defaultProjectKey, defaultSprintId, defaultParentKey, defaultLinkKind, defaultLinkId, defaultLinkLabel, projects, setError]);
 
   const activeSprints = useMemo(() => sprints.filter((s) => s.project_key === form.projectKey && s.state !== "completed"), [sprints, form.projectKey]);
-  const canSubmit = !busy && Boolean(form.projectKey) && form.title.trim().length > 0 &&
-    (!ticket || !!reference);
+  const canSubmit = !busy && Boolean(form.projectKey) && (capital ? !!purchase : form.title.trim().length > 0 && (!ticket || !!reference));
 
   const handleProjectChange = (nextKey: string) => {
     setForm((f) => ({
@@ -393,7 +397,9 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
         ? [{ kind: "domain_entity", entity_kind: form.linkKind, entity_id: form.linkEntityId.trim(), label: form.linkLabel.trim() || null }]
         : [];
       if (reference) initialLinks.push(reference);
-      const detail = await workBoard.createIssue(tenant, {
+      const detail = await workBoard.createIssue(tenant, purchase ? {
+        ...purchase, project_key: form.projectKey, initial_links: defaultLink ? initialLinks : [],
+      } : {
         project_key: form.projectKey,
         issue_type: form.issueType,
         title: form.title.trim(),
@@ -414,13 +420,14 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
   };
 
   return (
-    <FormModal open={open} onClose={onClose} title="New ticket" width="lg" testId="create-issue-modal" formId="create-issue-form" busy={busy} error={error} submitLabel="Create ticket" busyLabel="Creating..." submitDisabled={!canSubmit} submitTestId="submit-create-issue-btn" onSubmit={handleSubmit}>
+    <FormModal open={open} onClose={onClose} title={capital ? "New purchase request" : "New ticket"} width="lg" testId="create-issue-modal" formId="create-issue-form" busy={busy} error={error} submitLabel={capital ? "Save draft" : "Create ticket"} busyLabel="Creating..." submitDisabled={!canSubmit} submitTestId="submit-create-issue-btn" onSubmit={handleSubmit}>
       <div className="form-grid">
         <Field label="Project" htmlFor="issue-project-select">
           <select id="issue-project-select" className="select" value={form.projectKey} onChange={(ev) => handleProjectChange(ev.target.value)}>
             {projects.map((p) => <option key={p.key} value={p.key}>{p.key} · {p.name}</option>)}
           </select>
         </Field>
+        {!capital && <>
         <Field label="Ticket type" htmlFor="issue-type-select">
           <select id="issue-type-select" data-testid="issue-type-select" className="select" value={form.issueType} onChange={(ev) => setForm((f) => ({ ...f, issueType: ev.target.value as IssueType }))}>
             {ISSUE_TYPE_OPTIONS.map((t) => <option key={t} value={t}>{ISSUE_TYPE_LABELS[t]}</option>)}
@@ -431,7 +438,9 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
             {PRIORITY_OPTIONS.map((p) => <option key={p} value={p}>{PRIORITY_LABELS[p]}</option>)}
           </select>
         </Field>
+        </>}
       </div>
+      {capital ? <PurchaseFields draft={offer} onChange={setOffer} /> : <>
       <Field label="Title" htmlFor="issue-title-input">
         <input id="issue-title-input" data-testid="issue-title-input" className="input" value={form.title} onChange={(ev) => setForm((f) => ({ ...f, title: ev.target.value }))} placeholder="Summarize the work or defect" maxLength={240} required />
       </Field>
@@ -504,6 +513,7 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
           </>}
         </div>
       </details>
+      </>}
     </FormModal>
   );
 }

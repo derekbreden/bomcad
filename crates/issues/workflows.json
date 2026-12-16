@@ -40,7 +40,8 @@
     "transitions": [
       { "name": "Submit request", "from": ["draft"], "to": "review", "require_comment": true },
       { "name": "Verify budget", "from": ["review"], "to": "decision", "human_only": true, "require_comment": true, "require_clear": true },
-      { "name": "Return for changes", "from": ["review", "decision"], "to": "draft", "require_comment": true },
+      { "name": "Return for changes", "from": ["review", "decision"], "to": "draft", "human_only": true, "require_comment": true },
+      { "name": "Recheck budget", "from": ["decision"], "to": "review", "human_only": true, "lead_only": true, "require_comment": true },
       { "name": "Approve purchase", "from": ["decision"], "to": "decided", "human_only": true, "lead_only": true, "require_comment": true, "outcome": "approved" },
       { "name": "Decline purchase", "from": ["decision"], "to": "decided", "human_only": true, "lead_only": true, "require_comment": true, "outcome": "declined" },
       { "name": "Reopen", "from": ["decided"], "to": "draft", "human_only": true, "lead_only": true, "require_comment": true }

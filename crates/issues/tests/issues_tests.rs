@@ -98,6 +98,7 @@ fn project_workflows_enforce_transitions_comments_resolutions_and_human_only_clo
             &kelly,
             "ENG-1",
             TransitionIssueRequest {
+                budget_available_cents: None,
                 expected_version: 1,
                 action: "Approve revision".into(),
                 resolution: Some(Resolution::Fixed),
@@ -112,6 +113,7 @@ fn project_workflows_enforce_transitions_comments_resolutions_and_human_only_clo
         &bot,
         "ENG-1",
         TransitionIssueRequest {
+            budget_available_cents: None,
             expected_version: 1,
             action: "Investigate".into(),
             resolution: None,
@@ -126,6 +128,7 @@ fn project_workflows_enforce_transitions_comments_resolutions_and_human_only_clo
         &kelly,
         "ENG-1",
         TransitionIssueRequest {
+            budget_available_cents: None,
             expected_version: 2,
             action: "Record verification".into(),
             resolution: None,
@@ -142,6 +145,7 @@ fn project_workflows_enforce_transitions_comments_resolutions_and_human_only_clo
             &bot,
             "ENG-1",
             TransitionIssueRequest {
+                budget_available_cents: None,
                 expected_version: 3,
                 action: "Approve revision".into(),
                 resolution: Some(Resolution::Fixed),
@@ -161,6 +165,7 @@ fn project_workflows_enforce_transitions_comments_resolutions_and_human_only_clo
             &kelly,
             "ENG-1",
             TransitionIssueRequest {
+                budget_available_cents: None,
                 expected_version: 3,
                 action: "Approve revision".into(),
                 resolution: None,
@@ -176,6 +181,7 @@ fn project_workflows_enforce_transitions_comments_resolutions_and_human_only_clo
         &kelly,
         "ENG-1",
         TransitionIssueRequest {
+            budget_available_cents: None,
             expected_version: 3,
             action: "Approve revision".into(),
             resolution: None,
@@ -502,6 +508,7 @@ fn sprint_lifecycle_rollover_hierarchy_cas_links_attachments_and_query_language(
         &admin,
         "OPS-2",
         TransitionIssueRequest {
+            budget_available_cents: None,
             expected_version: 1,
             action: "Start work".into(),
             resolution: None,
@@ -516,6 +523,7 @@ fn sprint_lifecycle_rollover_hierarchy_cas_links_attachments_and_query_language(
     assert_eq!(blocked.total, 1);
     assert_eq!(blocked.items[0].blocked_by, ["OPS-3"]);
     let close = TransitionIssueRequest {
+        budget_available_cents: None,
         expected_version: 2, action: "Complete".into(), resolution: Some(Resolution::Done), comment: None,
     };
     let error = IssueEngine::transition_issue(&db, &admin, "OPS-2", close).unwrap_err();
@@ -526,6 +534,7 @@ fn sprint_lifecycle_rollover_hierarchy_cas_links_attachments_and_query_language(
         &admin,
         "OPS-2",
         TransitionIssueRequest {
+            budget_available_cents: None,
             expected_version: 2,
             action: "Complete".into(),
             resolution: Some(Resolution::Done),

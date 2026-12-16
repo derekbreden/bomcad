@@ -10,6 +10,8 @@ import type {
   SprintState,
   StatusCategory,
   WorkflowPreset,
+  IssueWorkflow,
+  WorkflowTransition,
 } from "../../api/issuesClient";
 
 export const ISSUE_TYPE_LABELS: Record<IssueType, string> = {
@@ -161,11 +163,22 @@ export const WORKFLOW_PRESET_SPECS = projectTypes.map((type) => ({
   requiresLead: presets[type.value].transitions.some((tr) => "lead_only" in tr && tr.lead_only),
 }));
 
+export function followsPreset(workflow: IssueWorkflow, preset: WorkflowPreset) {
+  const expected = presets[preset];
+  const rule = (t: WorkflowTransition) => [t.name, t.to, t.from, !!t.require_comment, !!t.require_clear,
+    !!t.require_resolution, !!t.human_only, !!t.lead_only, t.outcome];
+  return expected.statuses.length === workflow.statuses.length &&
+    expected.statuses.every(item => workflow.statuses.some(s => s.key === item.key &&
+      s.category === item.category && !!s.is_initial === !!item.is_initial)) &&
+    JSON.stringify(workflow.transitions.map(rule)) === JSON.stringify((expected.transitions as WorkflowTransition[]).map(rule));
+}
+
 export function actionEvidence(action: string) {
   switch (action) {
-    case "Submit request": return "Amount, currency and reason for purchase";
-    case "Verify budget": return "Budget and amount available";
-    case "Approve purchase": return "Approved amount, currency and conditions";
+    case "Submit request": return "Why now?";
+    case "Verify budget": return "Where did you check the balance?";
+    case "Approve purchase": return "Reason for approving (internal)";
+    case "Recheck budget": return "What should the budget reviewer check?";
     case "Decline purchase": return "Reason for declining";
     case "Record verification": return "What did you check, and what did you find?";
     case "Approve revision": return "Basis for approving this revision";

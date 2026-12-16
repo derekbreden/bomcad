@@ -215,12 +215,19 @@ impl IssueEngine {
                     let existing_statuses = stmt
                         .query_map(params![&project.key], |r| r.get::<_, String>(0))?
                         .collect::<Result<Vec<_>, _>>()?;
-                    for st in existing_statuses {
-                        if find_status(&wf, &st).is_none() {
+                    for st in &existing_statuses {
+                        if find_status(&wf, st).is_none() {
                             return Err(ErpError::Validation(format!(
                                 "cannot remove workflow status '{st}' while issues still use it"
                             )));
                         }
+                    }
+                    if !existing_statuses.is_empty()
+                        && project.workflow.follows(crate::WorkflowPreset::Capex) != wf.follows(crate::WorkflowPreset::Capex)
+                    {
+                        return Err(ErpError::Validation(
+                            "Keep purchase decisions on the capital purchases board.".into(),
+                        ));
                     }
                     crate::review::check_workflow(tx, &project.key, &wf)?;
                     project.workflow = wf;

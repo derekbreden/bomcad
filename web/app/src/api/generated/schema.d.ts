@@ -7217,6 +7217,7 @@ export type components = {
         };
         TransitionIssueRequest: {
             action: string;
+            budget_available_cents?: number | null;
             comment?: string | null;
             /** Format: uint64 */
             expected_version: number;

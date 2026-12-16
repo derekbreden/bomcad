@@ -3,6 +3,9 @@ import { inBrowserSample } from "../../lib/browserSample";
 import { useJobs, workBoard } from "./work";
 import { issueLink } from "./ticketAddress";
 import { emptyReference, linkedTicket, TicketPicker } from "./TicketPicker";
+import { BudgetCheck } from "./PurchaseFields";
+import { decisionOwner, EditPurchase, PurchaseDecision } from "./PurchaseDecision";
+import { cents, cost, purchase, signedSteps, total } from "./purchase";
 import { EngineeringDecision } from "./EngineeringDecision";
 import { affectedOrders, fitProblem, reviewedStudy, reviewEntries, reviewStatus } from "./engineeringReview";
 import { startsHere } from "./ticketActions";
@@ -102,14 +105,16 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
   const jobs = useJobs(visitLinks.length > 0);
   const [expanded, setExpanded] = useState(false);
   const [commenting, setCommenting] = useState(false);
+  const [editingPurchase, setEditingPurchase] = useState(false);
+  const offer = issue && purchase(issue);
   const study = issue && reviewedStudy(issue);
-  const compact = !!study || visitLinks.length > 0 || project?.workflow.statuses.some(({ key }) =>
+  const compact = !!study || !!offer || visitLinks.length > 0 || project?.workflow.statuses.some(({ key }) =>
     key === "resolved" || key === "follow_up" || key === "decision");
 
   const [drafts, setDrafts] = useState({ title: "", description: "", parent: "", points: "", estimate: "" });
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [copyAddress, setCopyAddress] = useState("");
-  const [transitionPrompt, setTransitionPrompt] = useState<{ version: number; transition: WorkflowTransition; order?: string; resolution: IssueResolution; comment: string } | null>(null);
+  const [transitionPrompt, setTransitionPrompt] = useState<{ version: number; transition: WorkflowTransition; order?: string; balance?: string; resolution: IssueResolution; comment: string } | null>(null);
   const [linkForm, setLinkForm] = useState(INITIAL_LINK_FORM);
   const linkTarget = linkForm.mode === "issue"
     ? linkedTicket(linkForm.ticket)
@@ -125,7 +130,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
   const [comment, setComment] = useState({ body: "", internal: false });
 
   useEffect(() => {
-    setExpanded(false); setCommenting(false);
+    setExpanded(false); setCommenting(false); setEditingPurchase(false);
     setCopyAddress("");
     setTransitionPrompt(null);
     setLinkForm(INITIAL_LINK_FORM);
@@ -187,7 +192,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
   const patchIssue = (patch: Omit<UpdateIssueRequest, "expected_version">, label: string) =>
     !issue || !canWrite ? Promise.resolve() : runAction(label, () => workBoard.updateIssue(tenant, issue.key, { expected_version: issue.version, ...patch }));
 
-  const executeTransition = (tr: WorkflowTransition, resolution?: IssueResolution | null, commentText?: string | null) => {
+  const executeTransition = (tr: WorkflowTransition, resolution?: IssueResolution | null, commentText?: string | null, balance?: number | null) => {
     if (!issue || !canWrite) return;
     void runAction("Update ticket", async () => {
       const updated = await workBoard.transitionIssue(tenant, issue.key, {
@@ -195,6 +200,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
         action: tr.name,
         resolution: resolution ?? null,
         comment: commentText?.trim() || null,
+        ...(balance == null ? {} : { budget_available_cents: balance }),
       });
       setTransitionPrompt(null);
       const outcome = updated.issue.resolution;
@@ -215,7 +221,9 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
 
   const staleDecision = transitionPrompt && transitionPrompt.version !== issue?.version;
   const limited = !!study && transitionPrompt?.transition.outcome === "limited_approval";
-  const canConfirm = transitionPrompt && (!limited || !!transitionPrompt.order) && !busyAction && !staleDecision &&
+  const checkingBudget = offer && transitionPrompt?.transition.name === "Verify budget";
+  const balance = checkingBudget ? cents(transitionPrompt?.balance ?? "") : null;
+  const canConfirm = transitionPrompt && (!checkingBudget || (balance !== null && balance >= total(offer))) && (!limited || !!transitionPrompt.order) && !busyAction && !staleDecision &&
     (!transitionPrompt.transition.require_comment || Boolean(transitionPrompt.comment.trim()));
   const handleConfirmTransition = (ev: React.FormEvent) => {
     ev.preventDefault();
@@ -224,6 +232,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
       transitionPrompt.transition,
       transitionPrompt.transition.require_resolution ? transitionPrompt.resolution : null,
       limited ? transitionPrompt.order + "\n" + transitionPrompt.comment.trim() : transitionPrompt.comment.trim() || null,
+      balance,
     );
   };
 
@@ -368,7 +377,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
     {Array.from(new Set(issue?.blocked_by)).map((key) => /^[A-Z][A-Z0-9]+-\d+$/.test(key)
       ? <button className="btn-link work-hold" key={key} onClick={() => onSelectIssue(key)}>Waiting on {key}</button>
       : <span className="work-hold" key={key}>Waiting on {key}</span>)}
-    {leadDecision && !study && <span className="cell-muted">Decision by {resolveIssueMemberName(project?.lead_id, memberNames, "project lead")}</span>}
+    {leadDecision && !study && <span className="cell-muted">{decisionOwner(resolveIssueMemberName(project?.lead_id, memberNames, "project lead"))}</span>}
   </>;
   const concise = compact && !expanded;
   const resolutions = visibleTransitions.filter((tr) => tr.to === "resolved");
@@ -378,8 +387,8 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
         const quickResolve = concise && tr.name === "Resolve ticket" && tr.to === "resolved" && resolutions.length === 1 &&
           tr.require_resolution && !tr.require_comment && !tr.lead_only && !tr.human_only;
         const active = transitionPrompt?.transition.name === tr.name;
-        const recommended = study && !transitionPrompt && (fitProblem(study) ? tr.name === "Return for revision" :
-          tr.name === "Record verification" || tr.name === "Approve revision");
+        const recommended = !transitionPrompt && (offer ? ["Submit request", "Verify budget"].includes(tr.name) :
+          study && (fitProblem(study) ? tr.name === "Return for revision" : tr.name === "Record verification" || tr.name === "Approve revision"));
         return (
           <button type="button" key={tr.name} className={active || quickResolve || recommended ? "btn btn-primary" : "btn"}
             disabled={Boolean(busyAction)}
@@ -393,11 +402,13 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
     {transitionPrompt && visibleTransitions.some((tr) => tr.name === transitionPrompt.transition.name) && (
       <form onSubmit={handleConfirmTransition} style={{ ...SUBTLE_BOX, display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px" }}>
         <span style={{ fontSize: "13px", fontWeight: 600, color: "var(--text-primary)" }}>
-          {transitionPrompt.transition.name} · {study
+          {transitionPrompt.transition.name} · {offer ? cost(offer) + " · " + offer.quote : study
             ? study.partId + " · Rev " + study.toRevision + " · " + study.quantity + " " + study.unit
             : formatIssueStatusLabel(transitionPrompt.transition.to, statusNames)}
-          {!study && transitionPrompt.transition.outcome && " · " + RESOLUTION_LABELS[transitionPrompt.transition.outcome]}
+          {!study && !offer && transitionPrompt.transition.outcome && " · " + RESOLUTION_LABELS[transitionPrompt.transition.outcome]}
         </span>
+        {checkingBudget && <BudgetCheck offer={offer} value={transitionPrompt.balance ?? ""}
+          onChange={value => setTransitionPrompt(p => p && { ...p, balance: value })} />}
         {limited && study && <label style={{ ...COL, flexBasis: "100%" }}>Exception applies to
           <select className="select" value={transitionPrompt.order ?? ""} required
             onChange={ev => setTransitionPrompt(p => p && { ...p, order: ev.target.value })}>
@@ -413,13 +424,14 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
         {transitionPrompt.transition.require_comment && (
           <label style={{ ...COL, flexBasis: "100%", fontSize: "13px" }}>
             {limited ? "Reason for this exception" : actionEvidence(transitionPrompt.transition.name)}
-            <textarea className="textarea" autoFocus rows={2} value={transitionPrompt.comment} required
+            <textarea className="textarea" autoFocus={!checkingBudget} rows={2} value={transitionPrompt.comment} required
               onChange={(ev) => setTransitionPrompt((p) => (p ? { ...p, comment: ev.target.value } : p))} />
           </label>
         )}
         {staleDecision && <span className="work-hold" role="alert">This ticket changed. Review it and choose an action again.</span>}
         <button type="submit" className="btn btn-primary btn-xs" data-testid="issue-transition-confirm-btn" disabled={!canConfirm}>
-          {study && transitionPrompt.transition.outcome === "approved" ? "Approve Rev " + study.toRevision : "Confirm"}
+          {offer && transitionPrompt.transition.outcome === "approved" ? "Approve " + cost(offer) :
+            study && transitionPrompt.transition.outcome === "approved" ? "Approve Rev " + study.toRevision : "Confirm"}
         </button>
         <button type="button" className="btn btn-ghost btn-xs" onClick={() => setTransitionPrompt(null)}>Cancel</button>
       </form>
@@ -427,12 +439,26 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
   </>;
 
   if (concise && detail && issue) {
+    if (offer && canWrite && editingPurchase && issue.status === "draft") {
+      return <DrawerModal open onClose={onClose} title="Edit purchase request" subtitle={issue.key}
+        variant="drawer" width="lg" testId="issue-detail-drawer">
+        <EditPurchase key={issue.key} issue={issue} busy={!!busyAction} cancel={() => setEditingPurchase(false)}
+          save={(fields, version) => void runAction("Save purchase request", async () => {
+            const updated = await workBoard.updateIssue(tenant, issue.key, {
+              ...fields, expected_version: version, custom_fields: { ...issue.custom_fields, ...fields.custom_fields },
+            });
+            setEditingPurchase(false);
+            return updated;
+          })} />
+      </DrawerModal>;
+    }
+    const signed = study ? reviewEntries(issue) : offer ? signedSteps(issue) : [];
     const done = issue.status_category === "done";
     const linkedJobs = visitLinks.map((link) => jobs.data?.find((job) => job.visit.visit_id === link.entity_id));
     return (
       <DrawerModal open onClose={onClose} title={study ? study.partId + " · Rev " + (study.fromRevision || "—") + " → " + study.toRevision : issue.title} subtitle={`${issue.key} · ${project?.name ?? issue.project_key}`}
-        variant="drawer" width={study ? "lg" : "md"} testId="issue-detail-drawer">
-        <article className={study ? "work-detail study-ticket" : "work-detail"}>
+        variant="drawer" width={study || offer ? "lg" : "md"} testId="issue-detail-drawer">
+        <article className={study ? "work-detail study-ticket" : offer ? "work-detail purchase-ticket" : "work-detail"}>
           {study ? <EngineeringDecision detail={detail} study={study} onSelect={onSelectIssue}
             lead={resolveIssueMemberName(project?.lead_id, memberNames, "Project lead")} /> : <>
           <div className="work-row">
@@ -444,14 +470,17 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
             {requirements}
             {linkButton}
           </div>
-          {issue.description && <p>{issue.description}</p>}
+          {offer ? <PurchaseDecision key={issue.key} issue={issue} offer={offer} tenant={tenant}
+            related={relatedIssues} onSelect={onSelectIssue}
+            refresh={() => void detailQuery.refetch()} edit={canWrite ? () => { setTransitionPrompt(null); setEditingPurchase(true); } : undefined} />
+            : issue.description && <p>{issue.description}</p>}
           </>}
           {study && issue.blocked_by.length > 0 && <div className="work-row">{requirements}</div>}
-          {study && detail.attachments.map(file => <button type="button" key={file.id} className="btn-link"
+          {(study || offer) && detail.attachments.map(file => <button type="button" key={file.id} className="btn-link"
             onClick={() => void handleDownloadAttachment(file.id, file.filename)}>
             <Download size={14} /> {file.filename} · {formatAttachmentBytes(file.size_bytes)}
           </button>)}
-          {detail.comments.filter(c => !study || !reviewEntries(issue).some(e =>
+          {detail.comments.filter(c => !signed.some(e =>
             e.note === c.body && e.actorId === c.author_id && Date.parse(e.at) === Date.parse(c.created_at))).map((c) => (
             <div className="work-note" key={c.id}>
               <small>{c.author_name} · {formatShortIssueDate(c.created_at)}{c.internal_only ? " · Internal" : ""}</small>
@@ -482,7 +511,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
           </form>}
           <div className="work-row">
             <button className="btn-link" onClick={() => setExpanded(true)}>All ticket details <ArrowRight size={14} /></button>
-            {study && canWrite && !inBrowserSample && <>
+            {(study || offer) && canWrite && !inBrowserSample && <>
               <input ref={fileInputRef} type="file" hidden onChange={(ev) => void handleUploadAttachment(ev.target.files?.[0])} />
               <button className="btn-link" disabled={Boolean(busyAction)} onClick={() => fileInputRef.current?.click()}>
                 <Paperclip size={13} /> Attach evidence</button>
@@ -525,15 +554,15 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
               </div>
               {linkButton}
             </div>
-            {study ? <button type="button" className="btn-link" style={{ alignSelf: "start" }}
-              onClick={() => setExpanded(false)}>Review the change <ArrowRight size={14} /></button> : actions}
+            {study || offer ? <button type="button" className="btn-link" style={{ alignSelf: "start" }}
+              onClick={() => setExpanded(false)}>{offer ? "Review the purchase" : "Review the change"} <ArrowRight size={14} /></button> : actions}
           </div>
 
           <div style={{ display: "flex", flexWrap: "wrap", gap: "18px", alignItems: "flex-start" }}>
             <div style={{ flex: "999 1 400px", minWidth: 0, display: "flex", flexDirection: "column", gap: "14px" }}>
               {/* Title and description */}
               <div style={{ ...COL, gap: "6px" }}>
-                {canWrite && !study ? (
+                {canWrite && !study && !offer ? (
                   <>
                     <input
                       className="input"
@@ -857,7 +886,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
               </MetaRow>
 
               <MetaRow label="Type">
-                {canWrite && !study ? (
+                {canWrite && !study && !offer ? (
                   <select className="select" aria-label="Ticket type" value={issue.issue_type} disabled={Boolean(busyAction)} onChange={(ev) => void patchIssue({ issue_type: ev.target.value as IssueType }, "Update type")}>
                     {ISSUE_TYPE_OPTIONS.map((t) => <option key={t} value={t}>{ISSUE_TYPE_LABELS[t]}</option>)}
                   </select>

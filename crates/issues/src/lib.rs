@@ -10,6 +10,7 @@ pub mod engine;
 mod items;
 pub mod model;
 mod projects;
+mod purchase;
 pub mod query;
 mod relations;
 mod review;

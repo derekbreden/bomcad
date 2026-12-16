@@ -39,6 +39,7 @@ pub(crate) fn build_search_text(
     description: &str,
     labels: &[String],
     components: &[String],
+    fields: &BTreeMap<String, JsonValue>,
 ) -> String {
     let mut parts = vec![
         key.to_ascii_lowercase(),
@@ -47,6 +48,18 @@ pub(crate) fn build_search_text(
     ];
     parts.extend(labels.iter().map(|s| s.to_ascii_lowercase()));
     parts.extend(components.iter().map(|s| s.to_ascii_lowercase()));
+    if let Some(offer) = fields.get("purchase") {
+        let prior = fields.get("purchase_log").and_then(JsonValue::as_array)
+            .into_iter().flatten().filter(|event| event["action"] == "Submit request")
+            .map(|event| &event["offer"]);
+        for version in std::iter::once(offer).chain(prior) {
+            for field in ["supplier", "quote", "account", "terms"] {
+                if let Some(value) = version[field].as_str() {
+                    parts.push(value.to_ascii_lowercase());
+                }
+            }
+        }
+    }
     parts.join(" ")
 }
 

@@ -33,12 +33,16 @@ fn project(db: &TenantDb, lead: &Actor, key: &str, preset: &str) {
 }
 
 fn file(db: &TenantDb, author: &Actor, project: &str, title: &str) -> IssueDetail {
-    Tickets::create_issue(
-        db,
-        author,
-        request(json!({"project_key":project, "title":title})),
-    )
-    .unwrap()
+    let mut body = json!({"project_key":project, "title":title});
+    if project == "CAP" {
+        body["description"] = json!("The old lift no longer works.");
+        body["custom_fields"] = json!({"purchase": {
+            "supplier": "Fleet Equipment", "quote": "F1", "account": "Fleet",
+            "currency": "USD", "price_cents": 420000, "extras_cents": 60000,
+            "terms": "One lift installed."
+        }});
+    }
+    Tickets::create_issue(db, author, request(body)).unwrap()
 }
 
 fn take(
@@ -53,6 +57,7 @@ fn take(
         by,
         &ticket.issue.key,
         TransitionIssueRequest {
+            budget_available_cents: (action == "Verify budget").then_some(500_000),
             expected_version: ticket.issue.version,
             action: action.into(),
             resolution: None,
@@ -613,4 +618,132 @@ fn a_failed_clamp_fit_can_be_returned_but_only_the_corrected_pair_can_be_release
     let verified = take(&db, &lead, &fits, "Record verification", "Aligned").unwrap();
     take(&db, &lead, &verified, "Approve revision", "4 mm clear").unwrap();
     approval(&db, &study).unwrap();
+}
+
+#[test]
+fn a_changed_offer_requires_a_new_budget_check_and_keeps_every_signature() {
+    let db = TenantDb::open_in_memory().unwrap();
+    let lead = actor("Pat", Role::Engineer);
+    let buyer = actor("Lena", Role::Engineer);
+    let finance = actor("Sam", Role::Engineer);
+    project(&db, &lead, "CAP", "capex");
+    let original = file(&db, &buyer, "CAP", "Lift");
+    let edit = |ticket: &IssueDetail, mut patch: Value| {
+        patch["expected_version"] = json!(ticket.issue.version);
+        Tickets::update_issue(&db, &buyer, &ticket.issue.key, request(patch))
+    };
+    let review = take(&db, &buyer, &original, "Submit request", "Replace lift").unwrap();
+    for cents in [Value::Null, json!(479_999), json!(-1)] {
+        assert!(
+            Tickets::transition_issue(
+                &db,
+                &finance,
+                &review.issue.key,
+                request(json!({
+                    "action":"Verify budget","expected_version":review.issue.version,
+                    "comment":"Balance", "budget_available_cents": cents
+                }))
+            )
+            .is_err()
+        );
+    }
+    let decision = take(&db, &finance, &review, "Verify budget", "Fleet account").unwrap();
+    let check = take(&db, &lead, &decision, "Recheck budget", "Allow for the van").unwrap();
+    assert!(take(&db, &lead, &check, "Approve purchase", "OK").is_err());
+    let decision = take(
+        &db,
+        &finance,
+        &check,
+        "Verify budget",
+        "Van funded separately",
+    )
+    .unwrap();
+    let approved = take(&db, &lead, &decision, "Approve purchase", "Proceed Friday").unwrap();
+    assert!(edit(&approved, json!({"description":"A second truck"})).is_err());
+    let mut fields = json!(approved.issue.custom_fields);
+    fields["purchase"]["quote"] = json!("F2");
+    fields["purchase"]["extras_cents"] = json!(78000);
+    assert!(edit(&approved, json!({"custom_fields":fields})).is_err());
+    let opened = take(
+        &db,
+        &lead,
+        &approved,
+        "Reopen",
+        "Installation price changed",
+    )
+    .unwrap();
+    assert!(edit(&opened, json!({"custom_fields":fields})).is_err());
+    fields["purchase_log"] = opened.issue.custom_fields["purchase_log"].clone();
+    let mut forged = fields.clone();
+    forged["purchase_log"][4]["by"] = json!("Sam");
+    assert!(edit(&opened, json!({"custom_fields":forged})).is_err());
+    let revised = edit(&opened, json!({"custom_fields":fields})).unwrap();
+    let review = take(&db, &buyer, &revised, "Submit request", "Revised quote").unwrap();
+    assert!(take(&db, &lead, &review, "Approve purchase", "OK").is_err());
+    let decision = take(&db, &finance, &review, "Verify budget", "Fits").unwrap();
+    let approved = take(&db, &lead, &decision, "Approve purchase", "Proceed now").unwrap();
+    assert!(approved.comments.iter().all(|c| c.internal_only));
+    for text in ["F1", "F2", "Fleet Equipment"] {
+        let found = Tickets::list_issues(
+            &db,
+            &lead,
+            &IssueFilter {
+                text: Some(text.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(found.items.first().map(|i| &i.key), Some(&approved.issue.key), "{text}");
+    }
+    let log = &approved.issue.custom_fields["purchase_log"];
+    assert_eq!(log[0]["by"], "Lena");
+    assert_eq!(log[1]["by"], "Sam");
+    assert_eq!(log[3]["balance"], 500000);
+    for (index, revision, quote, note) in
+        [(4, 1, "F1", "Proceed Friday"), (8, 2, "F2", "Proceed now")]
+    {
+        let entry = &log[index];
+        assert_eq!(entry["actorId"], "Pat");
+        assert_eq!(entry["action"], "Approve purchase");
+        assert_eq!(entry["revision"], revision);
+        assert_eq!(entry["note"], note);
+        assert_eq!(entry["offer"]["quote"], quote);
+    }
+}
+
+#[test]
+fn a_purchase_cannot_import_approval_or_shed_the_workflow() {
+    let db = TenantDb::open_in_memory().unwrap();
+    let lead = actor("Pat", Role::Engineer);
+    project(&db, &lead, "CAP", "capex");
+    let ticket = file(&db, &lead, "CAP", "Lift");
+    let fields = json!(ticket.issue.custom_fields);
+    let mut forged = fields.clone();
+    forged["purchase_log"] = json!([{"action":"Approve purchase"}]);
+    let mut overflow = fields.clone();
+    overflow["purchase"]["price_cents"] = json!(i64::MAX);
+    let mut negative = fields;
+    negative["purchase"]["extras_cents"] = json!(-1);
+    for invalid in [json!({}), forged, overflow, negative] {
+        assert!(Tickets::create_issue(&db, &lead, request(json!({
+            "project_key":"CAP", "title":"Lift", "description":"Replace unit", "custom_fields":invalid
+        }))).is_err());
+    }
+    let mut project = Tickets::get_project(&db, &lead, "CAP").unwrap();
+    project
+        .workflow
+        .transitions
+        .iter_mut()
+        .for_each(|step| step.lead_only = false);
+    assert!(
+        Tickets::update_project(
+            &db,
+            &lead,
+            "CAP",
+            request(json!({
+                "expected_version":project.version, "workflow":project.workflow
+            }))
+        )
+        .is_err()
+    );
 }
