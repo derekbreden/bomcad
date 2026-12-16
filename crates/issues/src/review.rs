@@ -11,6 +11,8 @@ use crate::model::{
 use crate::schema::has_issues_schema;
 use crate::store::{format_utc, load_issue};
 
+mod plate;
+
 const STUDY: &str = "change_study";
 const LOG: &str = "review_log";
 const FIT: &str = "fit_review";
@@ -118,7 +120,7 @@ pub fn require_study_approval(
         || ticket.resolution != Some(Resolution::Approved)
         || last_action != Some("Approve revision")
         || !ticket.blocked_by.is_empty()
-        || !fits_clamp(study)
+        || !fits_geometry(study)
     {
         return Err(ErpError::Validation(format!(
             "The project lead must approve this revision on {} before ordering.",
@@ -224,6 +226,9 @@ pub(crate) fn check_submission(
             "Submit the full change study with its reason, components and proposed revision.",
         ));
     }
+    if !plate::valid(study) {
+        return Err(invalid("Check the plate stock quantity, edge distances and fit against the mating pins."));
+    }
     if let Some(fields) = study.as_object_mut() {
         fields.retain(|key, _| {
             matches!(key.as_str(), "partName" | "materialBasis")
@@ -274,7 +279,10 @@ fn order_ids(study: &Value) -> impl Iterator<Item = &str> {
 
 // The two-core fixture has fixed mounting holes. Other assemblies may have
 // intentional interference fits and remain the reviewer's decision.
-fn fits_clamp(study: &Value) -> bool {
+fn fits_geometry(study: &Value) -> bool {
+    if !plate::valid(study) {
+        return false;
+    }
     let layout = &study["evidence"]["layout"];
     layout["pair"] != true
         || (layout["move"]["distance"].as_f64() == Some(0.0)
@@ -296,8 +304,8 @@ pub(crate) fn action_applies(issue: &Issue, action: &str) -> bool {
         return true;
     };
     match action {
-        "Approve one order" => fits_clamp(study) && order_ids(study).next().is_some(),
-        "Record verification" | "Approve revision" => fits_clamp(study),
+        "Approve one order" => fits_geometry(study) && order_ids(study).next().is_some(),
+        "Record verification" | "Approve revision" => fits_geometry(study),
         _ => true,
     }
 }
