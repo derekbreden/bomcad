@@ -135,6 +135,9 @@ try {
     return left >= 0 && right <= window.innerWidth;
   })));
   await invoice.getByRole("button", { name: /Post invoice/ }).click();
+  await invoice.getByText("Balance due", { exact: true }).waitFor();
+  await invoice.locator(".modal-footer").getByRole("button", { name: "Close", exact: true }).click();
+  await invoice.waitFor({ state: "hidden" });
   const record = page.getByRole("button", { name: "Record payment", exact: true });
   await record.waitFor();
   assert.equal(await drafts.count(), 3);
