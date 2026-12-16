@@ -4,13 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Engineering change order tracker for review · Bomcad BOM</title>
-<meta name="description" content="Keep Jira issue, affected part, drawing revision and review owner together. Copy the headings for your Jira export.">
+<meta name="description" content="See who owes the next review and when. Keep the Jira issue, part, drawing revision, reviewer and review due date in one Excel-ready CSV.">
 <link rel="icon" href="../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../brand/favicon-180.png">
 <link rel="stylesheet" href="../site.css">
 <link rel="canonical" href="https://bomcad.com/engineering-change-orders/">
 <meta property="og:title" content="Engineering change order tracker for review · Bomcad BOM">
-<meta property="og:description" content="Keep Jira issue, affected part, drawing revision and review owner together. Copy the headings for your Jira export.">
+<meta property="og:description" content="See who owes the next review and when. Keep the Jira issue, part, drawing revision, reviewer and review due date in one Excel-ready CSV.">
 <meta property="og:image" content="https://bomcad.com/images/app/sales-orders-light.webp">
 <link rel="stylesheet" href="../studios.css">
 <script type="module" src="../studios.js"></script>
@@ -28,14 +28,14 @@
   <header class="tour-intro">
     <p class="crumbs"><a href="../bom/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="../brand/studios.svg#bom"/></svg>Bomcad BOM</a><span>/</span>Engineering change order tracker for review</p>
     <h1>Check open ECOs before review</h1>
-    <p class="lead">Keep Jira issue, affected part, drawing revision and review owner together. Copy the headings for your Jira export.</p>
+    <p class="lead">See who owes the next review and when. Keep the Jira issue, part, drawing revision, reviewer and review due date in one Excel-ready CSV.</p>
     <section class="eco-review">
       <table>
         <caption>Example review from a Jira export</caption>
-        <thead><tr><th scope="col">Jira issue</th><th scope="col">Affected part</th><th scope="col">Drawing revision</th><th scope="col">Review owner</th></tr></thead>
-        <tbody><tr><th scope="row">ENG-146</th><td>Valve housing</td><td>C</td><td>Morgan Chen</td></tr><tr><th scope="row">ENG-147</th><td>Seal plate</td><td class="missing">Missing</td><td>Lina Park</td></tr><tr><th scope="row">ENG-148</th><td class="missing">Missing</td><td>B</td><td class="missing">Missing</td></tr></tbody>
+        <thead><tr><th scope="col">Jira issue</th><th scope="col">Affected part</th><th scope="col">Drawing revision</th><th scope="col">Review owner</th><th scope="col">Review due</th></tr></thead>
+        <tbody><tr><th scope="row">ENG-146</th><td>Valve housing</td><td>C</td><td>Morgan Chen</td><td>Dec 17</td></tr><tr><th scope="row">ENG-147</th><td>Seal plate</td><td class="missing">Missing</td><td>Lina Park</td><td class="missing">Missing</td></tr><tr><th scope="row">ENG-148</th><td class="missing">Missing</td><td>B</td><td class="missing">Missing</td><td>Dec 18</td></tr></tbody>
       </table>
-      <a class="button quiet" href="review-columns.csv" download>Download column headings (.csv)</a>
+      <a class="button quiet" href="review-columns.csv" download>Download blank tracker (.csv)</a>
       <p>Check the part in SAP and the drawing revision in PDM. Flag any gaps on the original Jira issue.</p>
     </section>
   </header>

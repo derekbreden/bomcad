@@ -9,7 +9,7 @@ from pathlib import Path
 from workflows import STARTS, STUDIOS, WORKFLOWS, company, invitation, trial
 
 
-ECO_REVIEW_COLUMNS = ("Jira issue", "Affected part", "Drawing revision", "Review owner")
+ECO_REVIEW_COLUMNS = ("Jira issue", "Affected part", "Drawing revision", "Review owner", "Review due")
 
 
 def icon(key, prefix=""):
@@ -382,9 +382,9 @@ def studio_page(key):
 
 def eco_review():
     examples = (
-        ("ENG-146", "Valve housing", "C", "Morgan Chen"),
-        ("ENG-147", "Seal plate", "", "Lina Park"),
-        ("ENG-148", "", "B", ""),
+        ("ENG-146", "Valve housing", "C", "Morgan Chen", "Dec 17"),
+        ("ENG-147", "Seal plate", "", "Lina Park", ""),
+        ("ENG-148", "", "B", "", "Dec 18"),
     )
     headings = "".join(f'<th scope="col">{escape(label)}</th>' for label in ECO_REVIEW_COLUMNS)
     rows = []
@@ -397,7 +397,7 @@ def eco_review():
         <thead><tr>{headings}</tr></thead>
         <tbody>{''.join(rows)}</tbody>
       </table>
-      <a class="button quiet" href="review-columns.csv" download>Download column headings (.csv)</a>
+      <a class="button quiet" href="review-columns.csv" download>Download blank tracker (.csv)</a>
       <p>Check the part in SAP and the drawing revision in PDM. Flag any gaps on the original Jira issue.</p>
     </section>"""
 

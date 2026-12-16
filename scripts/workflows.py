@@ -170,7 +170,7 @@ WORKFLOWS = {
     ),
     "engineering-change-orders": Workflow(
         "bom", "Engineering change order tracker for review", "Check open ECOs before review",
-        "Keep Jira issue, affected part, drawing revision and review owner together. Copy the headings for your Jira export.",
+        "See who owes the next review and when. Keep the Jira issue, part, drawing revision, reviewer and review due date in one Excel-ready CSV.",
         "eco ecm tracker spreadsheet revision release approval engineering change order drawing parts Jira SAP PDM",
         (
             ("sales-orders", "Check the request", "Northstar wants one protective kit for each of its 30 valves. Open the order at Midwest. Check the quantity and delivery date before proposing a revision."),
