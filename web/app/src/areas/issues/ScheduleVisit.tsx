@@ -7,6 +7,7 @@ import { formatMoney, formatShortDate, todayIsoDate } from "../../lib/format";
 import { SearchSelect } from "../books/components/SearchSelect";
 import type { LiveServiceCustomer } from "../books/components/ServiceCrmPanel";
 import { CreateProjectModal } from "./IssueModals";
+import { CrewField } from "./CrewField";
 import { sampleWork, trialWork, serviceLocation, type SalesVisitLine, useServiceCustomers, type Job, type Visit, type useWork } from "./work";
 
 type Work = ReturnType<typeof useWork>;
@@ -268,9 +269,7 @@ export function ScheduleVisit({ work, previous, callback, sale, onClose, onSaved
           <button className="btn-link" type="button" onClick={() => setEnd(end === undefined ? last ?? "" : undefined)}>
             {end === undefined ? "Set an end date" : "Set a visit count"}</button>
         </div>}
-        <label className="field">Assigned to<input className="input" name="crew" list={formId+"-crews"} placeholder="Person or crew"
-          defaultValue={previous?.visit.crew_id ?? crew} /></label>
-        <datalist id={formId+"-crews"}>{work.crews.map((crew) => <option value={crew} key={crew} />)}</datalist>
+        <CrewField crews={work.crews} initial={previous?.visit.crew_id ?? crew} placeholder="Person or crew" disabled={busy} />
         <label className="field">Crew instructions<textarea className="textarea" name="instructions" rows={2} defaultValue={initialCadence ? previous?.visit.appointment?.crew_instructions : undefined} /></label>
         <details>
           <summary>Private visit notes</summary>

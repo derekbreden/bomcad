@@ -108,6 +108,7 @@ it("starts Sparkline with four completed visits and keeps the next visits separa
   const board = browserWork();
   const queue = () => board.jobs().filter(j => j.visit.status === "completed" && !j.visit.billed_invoice_id);
   expect(queue().map(j => j.total)).toEqual(["340.00", "85.00", "220.00", "75.00"]);
+  expect(queue()[0].visit.crew_id).toBe("South crew");
   const oakridge = board.jobs().filter(j => j.customer === "Oakridge Dental Plaza");
   expect(oakridge.filter(j => j.visit.status === "scheduled")).toHaveLength(12);
   const next = oakridge[0].visit;

@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useState } from "react";
 import { ArrowLeft, ChevronRight, Search } from "lucide-react";
 import { DrawerModal } from "../../components/DrawerModal";
 import { bomcadApi, formatApiError } from "../../api/client";
@@ -7,6 +7,7 @@ import { agreementLabel, agreements, atSite, cadenceName, selectable, selectedVi
 import { dayAfter, occurrence, visitTime } from "./visitDates";
 import { jobStatus, sampleWork, trialWork, visitWhen, type Job, type useWork } from "./work";
 import { CustomerSchedule } from "./CustomerSchedule";
+import { CrewField } from "./CrewField";
 import "./season.css";
 
 type Work = ReturnType<typeof useWork>;
@@ -123,7 +124,6 @@ function ChangeVisits({ season, work, close }: { season: Season; work: Work; clo
     return j.visit.visit_date >= todayIsoDate() && plan.original_date === j.visit.visit_date && !plan.changes.length && j.revision === 1;
   });
   const missingAssignment = action === "assign" && !crew.trim() && !time;
-  const list = useId();
   const save = async () => {
     if (busy) return;
     setBusy(true); setError("");
@@ -153,9 +153,7 @@ function ChangeVisits({ season, work, close }: { season: Season; work: Work; clo
         {Object.entries(actions).map(([key,label]) => <option key={key} value={key}>{label}</option>)}
       </select></label>
       {action === "assign" && <div className="form-grid">
-        <label className="field">New crew<input className="input" value={crew} disabled={busy} list={list}
-          placeholder="Keep each crew" onChange={e => setCrew(e.target.value)} /></label>
-        <datalist id={list}>{work.crews.map(c => <option key={c} value={c} />)}</datalist>
+        <CrewField crews={work.crews} initial={crew} label="New crew" empty="Keep each crew" disabled={busy} onChange={setCrew} />
         <label className="field">New start time<input className="input" type="time" disabled={busy} value={time} onChange={e => setTime(e.target.value)} /></label>
       </div>}
       <label className="field">Reason · private<input className="input" value={reason} maxLength={300} disabled={busy}

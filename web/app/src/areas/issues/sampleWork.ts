@@ -194,9 +194,10 @@ export function browserWork(profile: Parameters<typeof sampleIssues>[1] = "local
       { name: "Biweekly Lawn & Bed Care", customer: "Priya Patel Residence", location: "882 Birchwood Ln",
         price: "85", daysAgo: 2, start_time: "09:30:00" },
       { name: "Weekly HOA Turf & Trim", customer: "Riverview HOA Commons", location: "200 Riverwalk Blvd",
-        price: "340", daysAgo: 1, start_time: "08:00:00" },
+        price: "340", daysAgo: 1, start_time: "08:00:00", crew_id: "South crew" },
     ]) {
-      const stop = schedule({ ...entry, source: "job", crew_id: "North crew", project_key: project.key,
+      const crew = "crew_id" in entry ? entry.crew_id : "North crew";
+      const stop = schedule({ ...entry, source: "job", crew_id: crew, project_key: project.key,
         visit_date: dayAfter(today, -daysAgo) });
       complete(stop.visit_id);
       if (nextWeek) schedule({ source: "route", route_id: stop.route_id, crew_id: "North crew",

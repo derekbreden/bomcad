@@ -8,6 +8,7 @@ import { dayAfter, visitTime } from "./visitDates";
 import { moveConflict } from "./visitSlots";
 import { WeekQueue } from "./WeekQueue";
 import { CrewRoute, useCrewRoutes } from "./CrewRoute";
+import { CrewField } from "./CrewField";
 import { jobStatus, sampleWork, trialWork, visitWhen, type Job, type VisitAssignment, type useWork } from "./work";
 
 const weekday = new Intl.DateTimeFormat("en", { weekday: "short", timeZone: "UTC" });
@@ -57,8 +58,7 @@ export function EditVisit({ work, job, onClose, assigning }: { work: Work; job: 
       onSubmit={e => { e.preventDefault(); void save(new FormData(e.currentTarget)); }}>
       <label className="field">Visit date<input className="input" type="date" name="date" defaultValue={visit.visit_date} required /></label>
       <label className="field">Start time (optional)<input className="input" type="time" name="time" defaultValue={visit.appointment?.start_time?.slice(0,5)} /></label>
-      <label className="field">Assigned to<input className="input" name="crew" required={assigning} pattern={assigning ? ".*\\S.*" : undefined} defaultValue={visit.crew_id} list={form+"-crews"} placeholder="Unassigned" /></label>
-      <datalist id={form+"-crews"}>{work.crews.map(crew => <option value={crew} key={crew} />)}</datalist>
+      <CrewField crews={work.crews} initial={visit.crew_id} required={assigning} disabled={busy} />
       <label className="field">Crew instructions<textarea className="textarea" name="instructions" rows={3} defaultValue={visit.appointment?.crew_instructions} /></label>
       {stale ? <div className="work-note" role="alert">
         <strong className="work-hold">This visit changed. Your edits are unsaved.</strong>
