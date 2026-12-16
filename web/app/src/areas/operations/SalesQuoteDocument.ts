@@ -1,6 +1,8 @@
 import { arrayBufferToBase64, formatMoney, formatShortDate } from "../../lib/format";
 import { escapeHtml as escape } from "../../lib/printDocument";
 import type { UnifiedQuoteRow } from "./SalesQuoteModel";
+import { buyerDocument, plainReply } from "./buyer/document";
+import { portable } from "./buyer/offer";
 import { requestedShipDate, studyOf } from "./SalesStudy";
 
 const fold = (encoded: string) => encoded.match(/.{1,76}/g)?.join("\r\n") ?? "";
@@ -10,8 +12,10 @@ export async function quoteDraft(quote: UnifiedQuoteRow, recipient: string, sell
   const to = recipient.trim();
   if (to && !/^[^\s,;<>@]+@[^\s,;<>@]+$/.test(to)) throw new Error("Enter one email address, or leave it blank.");
   const id = quote.id.replace(/[^A-Za-z0-9_-]/g, "_");
+  const buyer = portable(quote) ? buyerDocument(quote, seller, false) : undefined;
   const summary = [`Please find quote ${quote.id} attached.`,
     quote.validUntil ? `The offer is valid through ${formatShortDate(quote.validUntil, true)}.` : "",
+    ...(buyer ? ["", plainReply(quote)] : []),
     "", "Thank you,", seller,
   ].join("\r\n");
   const boundary = "bomcad_" + id;
@@ -30,6 +34,13 @@ export async function quoteDraft(quote: UnifiedQuoteRow, recipient: string, sell
     `Content-Disposition: attachment; filename="${id}.pdf"`,
     "Content-Transfer-Encoding: base64", "",
     fold(arrayBufferToBase64(await document.arrayBuffer())), "",
+    ...(buyer ? [
+      `--${boundary}`,
+      'Content-Type: text/html; charset="UTF-8"',
+      `Content-Disposition: attachment; filename="${buyer.filename}"`,
+      "Content-Transfer-Encoding: base64", "",
+      fold(encodeText(buyer.html)), "",
+    ] : []),
     `--${boundary}--`, "",
   ];
   return new Blob([lines.join("\r\n")], { type: "message/rfc822" });

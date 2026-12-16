@@ -25,7 +25,7 @@ export function OrderDates({ ship, start, locked, onShip, onStart }: {
       <label htmlFor="award-ship">Requested ship date</label>
       <input id="award-ship" type="date" className="input" required min={today} readOnly={locked}
         value={ship} onChange={event => onShip(event.target.value)} />
-      {locked && <small>Accepted with this revision</small>}
+      {locked && <small>Accepted with this quote</small>}
     </div>
     {start !== undefined && <div className="field">
       <label htmlFor="award-start">Production start</label>

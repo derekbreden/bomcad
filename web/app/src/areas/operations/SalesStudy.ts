@@ -12,6 +12,10 @@ export function requestedShipDate(quote: UnifiedQuoteRow) {
   return typeof date === "string" && /^\d{4}-\d\d-\d\d$/.test(date) ? date : undefined;
 }
 
+export function acceptedShipDate(quote: UnifiedQuoteRow) {
+  return ["approved","accepted"].includes(quote.status) ? requestedShipDate(quote) : undefined;
+}
+
 export function revisionLine(study: QuoteStudy, extra: string, shipDate: string): Partial<QuoteLineRecord> {
   const { additionalBatchCost: _allowance, ...revision } = study;
   const fullCost = study.materialCost === null ? null : study.materialCost + Number(extra);

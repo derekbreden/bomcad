@@ -9,7 +9,9 @@ import { batchPrice, type QuoteStudy } from "../engineering/quoteStudy";
 import { PriceComparison, PreviousOrder, RepeatTarget, type PriorOrder } from "./PreviousOrder";
 import { useOrderReport } from "./BatchHistory";
 import { previousResult, quoteAmount, recordedCost } from "./repeatPricing";
-import { repeatEntries, repeatProblem, repeatReference, repeatStudy } from "./repeatOffer";
+import { OfferRequest } from "./buyer/ReviewReply";
+import { describeReply, newSampleKey, proposedEntries, replyLines, replyStudy, sampleRevision, type BuyerReply } from "./buyer/offer";
+import { repeatEntries, repeatProblem, repeatReference, repeatStudy, repriceStudy } from "./repeatOffer";
 import { useCatalog, usePlantStock } from "./useMaterialRecords";
 import type { MultiPlantPartDto } from "./InventoryRemnantsView";
 import { OfferChoices, OfferCosts, OptionDelivery, useBatchOffer } from "./BatchOffer";
@@ -28,6 +30,7 @@ interface EditorProps {
   study?: QuoteStudy;
   batches?: QuoteStudy[];
   original?: UnifiedQuoteRow;
+  reply?: BuyerReply;
   repeat?: SalesOrderRecord;
   live: boolean;
   canAddItems: boolean;
@@ -64,7 +67,7 @@ function RepeatEditor(props: EditorProps & {repeat: SalesOrderRecord}) {
   return <QuoteForm {...props} history={history}/>;
 }
 
-function QuoteForm({ tenant, company, source, study: draft, batches, original, repeat, live, canAddItems, customers: savedCustomers, items: savedItems, onCancel, onConfigure, onSaved, history }: EditorProps & {history?: PriorOrder}) {
+function QuoteForm({ tenant, company, source, study: draft, batches, original, repeat, reply, live, canAddItems, customers: savedCustomers, items: savedItems, onCancel, onConfigure, onSaved, history }: EditorProps & {history?: PriorOrder}) {
   const queryClient = useQueryClient();
   const samplePrices = live ? undefined : queryClient.getQueryData<SalesPriceLookupResponse[]>(["sales-sample-prices", tenant]);
   const [newItemFor, setNewItemFor] = useState<number | null>(null);
@@ -77,23 +80,24 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
     ? [created, ...savedCustomers] : savedCustomers;
   const drawings = items.filter((item) => item.cad_file || item.cad_part_id);
   const sampleValve = items.find((i) => i.id === "MHC-VALVE-ASSY");
-  const prior = studyOf(repeat);
+  const proposed = reply && replyLines(reply.quote, reply.choice)[0];
+  const prior = reply ? replyStudy(reply.quote, reply.choice) : studyOf(repeat);
   const previous = history?.result;
   const revision = draft ?? prior;
-  const [customerId, setCustomerId] = useState(original?.customerId ?? repeat?.customer_id ?? (!live && (draft || source === "design") ? customers[0]?.id ?? "" : ""));
-  const [title, setTitle] = useState(() => revision ? [
+  const [customerId, setCustomerId] = useState(reply?.quote.customerId ?? original?.customerId ?? repeat?.customer_id ?? (!live && (draft || source === "design") ? customers[0]?.id ?? "" : ""));
+  const [title, setTitle] = useState(() => reply ? reply.quote.title : revision ? [
     revision.partName, "Rev " + revision.toRevision, original && original.status !== "draft" && "Update to " + original.id,
   ].filter(Boolean).join(" · ") : "");
   const [chosenTarget, setChosenTarget] = useState<number>();
-  const [extra, setExtra] = useState(() => original
+  const [extra, setExtra] = useState(() => proposed ? String(proposed.configuration_json?.additional_batch_cost ?? "") : original
     ? String(original.lines[0]?.configuration_json?.additional_batch_cost ?? "")
     : repeat ? "" : draft?.additionalBatchCost ?? "");
   const offer = useBatchOffer(batches, extra);
-  const [shipDate, setShipDate] = useState(original && requestedShipDate(original) || "");
+  const [shipDate, setShipDate] = useState(reply ? reply.ship || requestedShipDate(reply.quote) || "" : original && requestedShipDate(original) || "");
   const [reference, setReference] = useState("");
   const [validUntil, setValidUntil] = useState(() => original?.validUntil || validForMonth());
-  const [notes, setNotes] = useState(original?.notes || "");
-  const [entries, setEntries] = useState<QuoteEntry[]>(() => repeat ? repeatEntries(repeat) : [
+  const [notes, setNotes] = useState(reply?.quote.notes || original?.notes || "");
+  const [entries, setEntries] = useState<QuoteEntry[]>(() => reply ? proposedEntries(reply) : repeat ? repeatEntries(repeat) : [
     draft ? { part: draft.partId, quantity: String(draft.quantity), unit: draft.unit, description: draft.description, price: draft.unitPrice }
       : !live && source === "design" ? makeEntry(sampleValve ?? items[0], sampleValve ? "30" : "1") : makeEntry(),
     ...original?.lines.slice(1).map(l => ({ part: l.item_id || "", quantity: l.qty, unit: l.unit,
@@ -115,11 +119,13 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
   if (original?.lines.slice(1).some(l => l.is_configured_mto || l.configured_sku)) {
     problem = "Review the other configured items separately before replacing this offer.";
   }
-  if (repeat && prior) {
+  if ((repeat || reply) && prior) {
     if (catalog.isFetching || boms.isFetching) problem = "Checking the current assembly…";
     if (catalog.isError || boms.isError || !catalog.data || !boms.data) problem ||= "Check this revision in BOM.";
     else try {
-      study = repeatStudy(tenant, repeat, Number(entries[0].quantity), today, repeatRequest, catalog.data, boms.data);
+      const qty = Number(entries[0].quantity);
+      study = repeat ? repeatStudy(tenant, repeat, qty, today, repeatRequest, catalog.data, boms.data)
+        : repriceStudy(tenant, prior, company, prior.plant || "", "quote " + reply!.quote.id, qty, today, repeatRequest, catalog.data, boms.data);
     } catch (e) { problem = (e as Error).message; }
   }
   const budget = !!repeat && entries[0]?.previousLine != null;
@@ -223,13 +229,18 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
     setSaving(true);
     try {
       if (original && study) await checkCorrection(tenant, original, study);
-      const saved = live ? await bomcadApi.createSalesQuote(tenant, payload) : {
-        quote: { ...payload, id: `QT-${String(Date.now()).slice(-6)}`, status: "draft" },
-      };
+      const sample = { ...payload, id: `QT-${String(Date.now()).slice(-6)}`, status:"draft", offer_key:newSampleKey() };
+      const key = ["sales-quotes", tenant, company];
+      const revision = reply && !live ? sampleRevision(queryClient.getQueryData<{quotes:Record<string,unknown>[]}>(key)?.quotes ?? [], reply, sample) : undefined;
+      const saved = live ? reply ? await bomcadApi.reviseQuote(tenant, reply.quote.id, {
+        company, title:subject, notes:notes.trim(), valid_until:validUntil, proposed_lines:lines,
+        customer_request:describeReply(reply), offer_key:reply.quote.offerKey,
+      }) : await bomcadApi.createSalesQuote(tenant, payload) : {quote:revision?.quote ?? sample};
       const quote = saved.quote as Record<string, unknown> | undefined;
       const id = String(quote?.id ?? ("id" in saved ? saved.id : "") ?? "");
       if (!id) throw new Error("Check the quote list before trying to save again.");
-      if (quote?.id) {
+      if (revision) queryClient.setQueryData(key, {quotes:revision.quotes});
+      else if (quote?.id) {
         queryClient.setQueryData<{quotes: Record<string, unknown>[]}>(
           ["sales-quotes", tenant, company],
           (data) => ({ quotes: [quote, ...(data?.quotes ?? []).filter((q) => q.id !== id)] }),
@@ -238,6 +249,7 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
       if (live) await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["sales-quotes", tenant] }),
         queryClient.invalidateQueries({ queryKey: ["sales-customer-360", tenant] }),
+        ...(reply ? [queryClient.invalidateQueries({ queryKey:["quote-revisions",tenant] })] : []),
       ]);
       onSaved(id);
     } catch (err) {
@@ -302,6 +314,7 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
       }} />}
     <form className="sq-editor" data-testid="standard-quote-builder" onSubmit={(e) => { e.preventDefault(); void save(); }}>
       <fieldset disabled={saving} className="sq-fields">
+        {reply && <OfferRequest reply={reply}/>}
         {repeat && history && <PreviousOrder order={repeat} history={history}/> }
         {original && study && <CorrectionTerms original={original} revised={study} price={priced[0].valid ? formatMoney(priced[0].unit) : "—"}
           total={complete ? formatMoney(subtotal) : "—"} shipDate={shipDate} validUntil={validUntil}/>}
@@ -312,9 +325,9 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
           <div className="sq-field">
             <div className="sq-line-heading" style={{ margin: 0 }}>
               <label htmlFor="std-quote-customer">Customer</label>
-              {!repeat && !original && <button type="button" className="btn-link" onClick={() => setAddCustomer(true)}>+ New customer</button>}
+              {!reply && !repeat && !original && <button type="button" className="btn-link" onClick={() => setAddCustomer(true)}>+ New customer</button>}
             </div>
-            <select id="std-quote-customer" className="input" disabled={!!repeat || !!original} required value={customerId} onChange={(e) => setCustomerId(e.target.value)} data-testid="std-quote-customer-select">
+            <select id="std-quote-customer" className="input" disabled={!!reply || !!repeat || !!original} required value={customerId} onChange={(e) => setCustomerId(e.target.value)} data-testid="std-quote-customer-select">
               <option value="">Choose customer</option>
               {customers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
             </select>
@@ -330,7 +343,7 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
           <label className="sq-field">Subject
             <input className="input" value={title} placeholder={entries[0].description || "Project or customer reference"} onChange={(e) => setTitle(e.target.value)} />
           </label>
-          {live && <label className="sq-field">Quote number<input className="input" value={reference} placeholder="Automatic" onChange={(e) => setReference(e.target.value)} /></label>}
+          {live && !reply && <label className="sq-field">Quote number<input className="input" value={reference} placeholder="Automatic" onChange={(e) => setReference(e.target.value)} /></label>}
         </div>
         {study && <div className="sq-change">
           <div><strong>{study.partId} · Rev {study.fromRevision} → {study.toRevision}</strong>
@@ -456,7 +469,7 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
         </>}
         {error && <p role="alert">{error}</p>}
         <button type="submit" className="btn btn-primary" data-testid="save-standard-quote-btn" disabled={saving || !!issue}>
-          {saving ? "Saving…" : original ? "Save corrected draft" : live ? "Save and review" : "Review sample quote"} <ArrowRight size={14}/>
+          {saving ? "Saving…" : reply ? "Save revised draft" : original ? "Save corrected draft" : live ? "Save and review" : "Review sample quote"} <ArrowRight size={14}/>
         </button>
         {issue && <small className="sq-issue">{issue}</small>}
         <button type="button" className="btn-link" disabled={saving} onClick={onCancel}>Cancel</button>

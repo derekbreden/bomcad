@@ -26,6 +26,7 @@ export interface UnifiedQuoteRow {
     qty: string;
     unit: string;
     unit_price: string;
+    line_total?: string;
     configuration_json?: Record<string, unknown> | null;
     configured_sku?: string | null;
     configured_file_id?: string | null;
@@ -34,6 +35,15 @@ export interface UnifiedQuoteRow {
     configured_routing_json?: Record<string, unknown> | null;
   }>;
   notes?: string;
+  currency?: string;
+  tax?: string;
+  paymentDays?: number;
+  offerKey?: string;
+  seller?: string;
+  customerRequest?: string;
+  buyerNote?: string;
+  previousQuote?: string;
+  nextQuote?: string;
 }
 
 export const VALID_UNITS = [

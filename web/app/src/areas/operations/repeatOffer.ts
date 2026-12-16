@@ -40,16 +40,23 @@ export function repeatStudy(
   tenant: string, order: SalesOrderRecord, quantity: number, effectiveDate: string, repeatRequest: string,
   items: ItemRecord[], boms: BomRecord[],
 ): QuoteStudy {
-  const source = studyOf(order);
+  return repriceStudy(tenant, studyOf(order), order.company, order.plant_id, "order " + order.id,
+    quantity, effectiveDate, repeatRequest, items, boms);
+}
+
+export function repriceStudy(
+  tenant: string, source: QuoteStudy | undefined, company: string, plant: string, from: string,
+  quantity: number, effectiveDate: string, repeatRequest: string, items: ItemRecord[], boms: BomRecord[],
+): QuoteStudy {
   if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > 100000) {
     throw new Error("Use 1 to 100,000 whole units for the new batch.");
   }
-  if (!source?.evidence || source.company !== order.company || source.tenant !== tenant ||
-    (source.plant && source.plant !== order.plant_id)) {
+  if (!source?.evidence || source.company !== company || source.tenant !== tenant ||
+    (source.plant && source.plant !== plant)) {
     throw new Error("Reopen the change in BOM to check this design and plant.");
   }
   const basis = { ...source, effectiveDate };
-  const materials = buildMaterials(basis, order.plant_id, items, boms, []);
+  const materials = buildMaterials(basis, plant, items, boms, []);
   const revised = materials.reprice(quantity);
   if (!revised) {
     throw new Error("The active bill of materials no longer matches this revision. Check the design in BOM before quoting.");
@@ -59,7 +66,7 @@ export function repeatStudy(
     ...study, ...revised, unitPrice: "",
     evidence: {
       ...source.evidence, repeatRequest, effectiveDate, revisionOf: undefined,
-      reason: "New batch of " + source.partId + " revision " + source.toRevision + " from order " + order.id + ".",
+      reason: "New batch of " + source.partId + " revision " + source.toRevision + " from " + from + ".",
       workOrders: [], salesOrders: [], shortages: "", orderImpact: "",
     },
   };

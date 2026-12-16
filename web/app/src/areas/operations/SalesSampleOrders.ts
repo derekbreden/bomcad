@@ -9,7 +9,7 @@ import type {
 } from "../../types/domain";
 import type { MultiPlantPartDto } from "./InventoryRemnantsView";
 import { buildMaterials, type BuildPart, type PlantBalance } from "./buildMaterials";
-import { requestedShipDate, studyOf } from "./SalesStudy";
+import { acceptedShipDate, requestedShipDate, studyOf } from "./SalesStudy";
 import { nonStock, type UnifiedQuoteRow } from "./SalesQuoteModel";
 
 interface Orders { items: { id: string; data: SalesOrderRecord; archived: boolean; version: number }[] }
@@ -36,9 +36,16 @@ function acceptChoice(raw: Record<string, unknown>, quantity?: string) {
 }
 
 function checkAccepted(client: QueryClient, tenant: string, company: string, quote: UnifiedQuoteRow, plant: string, requested: string) {
+  const stored = client.getQueryData<{quotes:{id:string; status:string; customer_id:string; qty_options?:QuoteQtyBreakOption[];
+    superseded_by_quote_id?:string; converted_so_id?:string; offer_key?:string}[]}>(["sales-quotes", tenant, company])?.quotes.find(q => q.id === quote.id);
+  if (stored?.superseded_by_quote_id || stored?.converted_so_id || stored?.status === "expired") {
+    throw Error("This offer has closed. Open the latest quote.");
+  }
+  const fixedDate = acceptedShipDate(quote);
+  if ((quote.offerKey && stored?.offer_key !== quote.offerKey) || (fixedDate && fixedDate !== requested)) {
+    throw Error("Use the exact quantity and terms the customer accepted.");
+  }
   if (!quote.qtyOptions.length) return;
-  const stored = client.getQueryData<{quotes:{id:string; status:string; customer_id:string; qty_options?:QuoteQtyBreakOption[]}[]}>(
-    ["sales-quotes", tenant, company])?.quotes.find(q => q.id === quote.id);
   const original = stored?.qty_options?.find(o => o.selected)?.batch;
   const selected = quote.qtyOptions.filter(o => o.selected);
   const choice = selected[0], batch = choice?.batch;
@@ -59,12 +66,21 @@ function checkAccepted(client: QueryClient, tenant: string, company: string, quo
   }
 }
 
-export function recordSampleQuote(client: QueryClient, tenant: string, company: string, id: string, status: string, order?: string, customerPo?: string, selectedQty?: string) {
+export function recordSampleQuote(client: QueryClient, tenant: string, company: string, id: string, status: string,
+  order?: string, customerPo?: string, selectedQty?: string, expected?: string, buyer?: string) {
+  if (expected) {
+    const current = client.getQueryData<{quotes:Record<string,unknown>[]}>(["sales-quotes", tenant, company])?.quotes.find(q => q.id === id);
+    if (!current || current.offer_key !== expected || (status === "approved" && current.status !== "sent") ||
+        (status === "sent" && current.status !== "draft") || current.superseded_by_quote_id) {
+      throw Error("The quote changed. Open the latest offer before recording this reply.");
+    }
+  }
   client.setQueryData<{quotes: Record<string, unknown>[] }>(["sales-quotes", tenant, company], (data) => data && ({
     ...data,
     quotes: data.quotes.map((q) => q.id !== id ? q : {
       ...q, ...(status === "approved" && acceptChoice(q, selectedQty)),
       status, lifecycle_status: status, converted_so_id: order, ...(customerPo && { customer_po: customerPo }),
+      ...(buyer && { buyer_note:buyer }),
       ...(status === "sent" && { sent_by: "You", sent_by_me: true }),
     }),
   }));

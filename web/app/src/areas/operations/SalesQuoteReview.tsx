@@ -1,3 +1,7 @@
+import { PlateLink } from "../engineering/plate/PlateFiles";
+import { BuyerCopy, ImportReply, type ReplyInput } from "./buyer/BuyerCopy";
+import { buyerDocument } from "./buyer/document";
+import { portable } from "./buyer/offer";
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowRight, Check, Download, FileText, History, Mail, Printer, Share2 } from "lucide-react";
@@ -43,9 +47,10 @@ interface ReviewProps {
   onOpenOrder: (id: string) => void;
   onRevise: () => void;
   onHistory: () => void;
+  onReply?: (input: ReplyInput) => void;
 }
 
-export function SalesQuoteReview({ tenant, company, seller, quote, original, correction, onOpenQuote, onCorrect, email, live, canWrite, canRevise, canOrder, canCreateItem, kinds, busy, onRecord, onOrder, plants, onCheck, onOpenOrder, onRevise, onHistory }: ReviewProps) {
+export function SalesQuoteReview({ tenant, company, seller, quote, original, correction, onOpenQuote, onCorrect, email, live, canWrite, canRevise, canOrder, canCreateItem, kinds, busy, onRecord, onOrder, plants, onCheck, onOpenOrder, onRevise, onHistory, onReply }: ReviewProps) {
   const [recipient, setRecipient] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<RecordAction | null>(null);
   const [quantity, setQuantity] = useState("");
@@ -73,9 +78,10 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
   const stage = quoteStage(quote);
   const estimate = quote.source === "books_estimate";
   const active = live && !estimate;
+  const shareable = !correction && portable(quote) && (stage === "draft" || stage === "sent");
   const address = (recipient ?? email).trim();
   const doc = useQuery({
-    queryKey: ["sales-quote-document", tenant, company, quote.source, quote.id, quote.status],
+    queryKey: ["sales-quote-document", tenant, company, quote.source, quote.id, quote.status, quote.offerKey],
     queryFn: async () => !live ? sampleQuoteDocument(quote, seller) : estimate
       ? bomcadApi.downloadBooksEstimatePdf(tenant, quote.id, { company })
       : bomcadApi.downloadSalesQuotePdf(tenant, quote.id, { company }),
@@ -96,7 +102,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
       setError("");
       const message = await quoteDraft(quote, address, seller, saved.blob);
       triggerBlobDownload(message, `${quote.id}.eml`);
-      setNotice("Email draft saved with PDF attached. Open the file in your mail app.");
+      setNotice(shareable ? "Draft saved with PDF and buyer copy. Open it in your mail app." : "Email draft saved with PDF attached. Open the file in your mail app.");
     } catch (err) { setError(formatApiError(err).message); }
   };
   const share = async () => {
@@ -117,6 +123,8 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
           <span className={`sq-status is-${stage}`} data-testid={`quote-status-${quote.id}`}>{label}</span>
           <SourceOrder quote={quote} onOpen={onOpenOrder}/>
           {active && <button type="button" className="btn-link" onClick={onHistory}><History size={14}/> History</button>}
+          {quote.previousQuote && <button className="btn-link" type="button" onClick={() => onOpenQuote(quote.previousQuote!)}>Previous · {quote.previousQuote}</button>}
+          {quote.nextQuote && <button className="btn-link" type="button" onClick={() => onOpenQuote(quote.nextQuote!)}>Revised offer · {quote.nextQuote}</button>}
           {original && <button type="button" className="btn-link" onClick={() => onOpenQuote(original.id)}>Original quote · {original.id}</button>}
           {active && canRevise && !correction && stage !== "converted" && stage !== "accepted" && quote.status !== "superseded" && (
             <button type="button" className="btn-link" data-testid={`quote-revise-${quote.id}`} onClick={onRevise}>Revise quote</button>
@@ -178,6 +186,14 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
         <h2>{correction ? "Original offer" : estimate ? "Customer estimate"
           : stage === "draft" ? "Share with customer" : stage === "sent" ? "Customer reply"
             : stage === "accepted" ? study && !approved ? "Awaiting engineering" : "Ready for an order" : stage === "converted" ? "Order created" : label}</h2>
+        {portable(quote) && (stage === "accepted" || stage === "converted") && (!quote.qtyOptions.length || accepted) &&
+          <button type="button" className="btn" onClick={() => {
+            const doc = buyerDocument(quote,seller,!live);
+            triggerBlobDownload(doc.blob,doc.filename);
+          }}><Download size={14}/> Download confirmation</button>}
+        {quote.buyerNote && <p className="buyer-note"><span>Accepted by</span>{quote.buyerNote}{quote.customerPo && " · PO " + quote.customerPo}</p>}
+        {quote.customerRequest && <p className="buyer-note"><span>Buyer’s request · private</span>{quote.customerRequest}</p>}
+        {shareable && stage === "sent" && onReply && !confirm && <ImportReply quoteId={quote.id} onOpen={onReply}/>}
         {active && !correction && stage === "draft" && <label className="sq-field">Email address
           <input className="input" type="email" value={recipient ?? email} placeholder="Optional" onChange={(e) => setRecipient(e.target.value)}/>
         </label>}
@@ -186,18 +202,20 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
               onClick={() => { if (saved) triggerBlobDownload(saved.blob, saved.filename); }}>
             <Download size={14} />{!saved ? "Preparing document…" : live ? "Download PDF" : "Download printable quote"}
           </button>}
+        {shareable && !confirm && <BuyerCopy quote={quote} seller={seller} sample={!live}
+          onReply={onReply && (content => onReply({content, quoteId:quote.id}))}/>}
         {active && !correction && stage === "draft" && (
           <>
             <button type="button" className="btn" disabled={!saved} onClick={() => void draft()}><Mail size={14}/> Save email draft with PDF</button>
             {file && navigator.canShare({files: [file]}) && <button type="button" className="btn" onClick={() => void share()}><Share2 size={14}/> Share PDF…</button>}
-            <small role="status">{notice || "Open the draft in your mail app to send it."}</small>
+            <small role="status">{notice || (shareable ? "Includes the PDF and buyer copy. You send it from your mail app." : "Open the draft in your mail app to send it.")}</small>
           </>
         )}
         {!live && saved && "html" in saved && <>
           <button type="button" className="btn" onClick={() => {
             setError(printDocument(saved.html) ? "" : "Download the printable quote to save a copy.");
           }}><Printer size={14}/> Print or save PDF</button>
-          <small>This quote stays in the sample.</small>
+          <small>{shareable && stage === "draft" ? "Mark the sample sent to try both sides of the reply." : "This quote stays in the sample."}</small>
         </>}
         {error && <p role="alert">{error}</p>}
         {!estimate && !correction && canWrite && (stage === "draft" || stage === "sent") && (
@@ -240,6 +258,8 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
           <strong>{study.partId} · Rev {study.toRevision}</strong>
           {accepted && <small>Accepted · {accepted.qty} {study.unit} at {formatMoney(accepted.unitPrice)} each · {formatMoney(accepted.totalPrice)}</small>}
           <small>Build {study.quantity} {study.unit}{shipDate && " · Requested " + formatShortDate(shipDate, true)}</small>
+          {study.evidence?.plate && <PlateLink plate={study.evidence.plate} job={{ qty: study.quantity,
+            label: [quote.id, study.evidence.proposedPart, study.partId, "Rev " + study.toRevision].join(" · ") }}/>}
           <StudyReview study={study} quoteId={quote.id}/>
         </div>}
         {!correction && !confirm && stage !== "closed" && stage !== "converted" && !estimate && (demand.size > 0 || (study && !routing && plants.length > 1)) && (

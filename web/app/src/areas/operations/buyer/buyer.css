@@ -1,0 +1,36 @@
+.buyer-actions { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:7px; }
+.buyer-actions + small { margin-top:-6px; }
+.buyer-preview { display:block; width:100%; height:calc(100dvh - 210px); border:1px solid var(--line-default); }
+.buyer-import.dragging { border-color:var(--accent); background:var(--accent-soft); }
+.buyer-review, .buyer-request { display:grid; gap:13px; min-width:0; overflow-wrap:anywhere; }
+.buyer-review { font-size:14px; align-content:start; min-height:42vh; }
+.buyer-file, .buyer-request { padding:18px; border:1px solid var(--line-default); border-radius:10px; }
+.buyer-file { display:grid; place-items:center; gap:8px; min-height:122px; cursor:pointer; font-weight:600; border-style:dashed; color:var(--accent-ink); background:var(--bg-subtle); }
+.buyer-file:hover { border-color:var(--accent); }
+.buyer-review .input { width:100%; font-family:inherit; resize:vertical; height:auto; line-height:1.45; padding:10px; }
+.buyer-review small, .buyer-request small { font-size:13px; color:var(--ink-secondary); font-weight:400; }
+.buyer-review [role=alert] { color:var(--err-ink); }
+.buyer-review summary { color:var(--ink-secondary); cursor:pointer; }
+.buyer-review pre { font:inherit; white-space:pre-wrap; }
+.buyer-review .btn-link { justify-self:start; }
+.buyer-request { gap:9px; font-size:14px; }
+.buyer-request > span { color:var(--ink-secondary); display:flex; align-items:center; gap:6px; font-size:12px; }
+.buyer-request h3 { font-size:17px; line-height:1.3; margin:0; }
+.buyer-request p { margin:0; }
+.buyer-request table { width:100%; border-collapse:collapse; font-size:13px; font-variant-numeric:tabular-nums; }
+.buyer-request :is(td, th) { text-align:right; padding:7px 0; border-bottom:1px solid var(--line-default); white-space:normal; }
+.buyer-request th { font-weight:450; color:var(--ink-secondary); }
+.buyer-request th:first-child { text-align:left; }
+.buyer-request td:last-child { color:var(--accent-ink); font-weight:600; }
+.buyer-request blockquote { margin:6px 0; padding-left:12px; border-left:3px solid var(--line-control); }
+.buyer-review .buyer-confirm { display:flex; align-items:flex-start; gap:10px; margin-top:8px; cursor:pointer; }
+.buyer-review .buyer-confirm input { accent-color:var(--accent); width:17px; height:17px; flex:none; margin:2px 0; }
+.buyer-footer { display:flex; align-items:center; justify-content:flex-end; gap:10px; flex-wrap:wrap; }
+.buyer-note { font-size:13px; margin:0; line-height:1.5; overflow-wrap:anywhere; }
+.buyer-note > span { display:block; color:var(--ink-secondary); }
+@media(max-width:640px) {
+  .buyer-request { padding:12px; }
+  .buyer-request table { font-size:12px; }
+  .buyer-review .input { font-size:16px; }
+}
+@media print { .buyer-actions, .buyer-import, .buyer-note, .buyer-request, .buyer-review, .buyer-footer { display:none !important; } }

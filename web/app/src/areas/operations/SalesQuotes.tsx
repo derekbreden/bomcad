@@ -1,3 +1,4 @@
+import { ImportReply, type ReplyInput } from "./buyer/BuyerCopy";
 import { useState } from "react";
 import { ArrowRight, Box, Calculator, ChevronRight, FilePlus2, FileSpreadsheet, Mail, Search } from "lucide-react";
 import { formatShortDate } from "../../lib/format";
@@ -52,7 +53,7 @@ function nextAction(quote: UnifiedQuoteRow, correction?: Correction) {
   }
 }
 
-export function SalesQuotes({ quotes, corrections, sampleDesign = "30 valves", canWrite, live, loading, error, start, onOpen, onRetry }: {
+export function SalesQuotes({ quotes, corrections, sampleDesign = "30 valves", canWrite, live, loading, error, start, onOpen, onRetry, onReply }: {
   quotes: UnifiedQuoteRow[];
   corrections: Map<string, Correction>;
   sampleDesign?: string;
@@ -63,6 +64,7 @@ export function SalesQuotes({ quotes, corrections, sampleDesign = "30 valves", c
   start: (source: QuoteStart) => void;
   onOpen: (quote: UnifiedQuoteRow) => void;
   onRetry: () => void;
+  onReply?: (input: ReplyInput) => void;
 }) {
   const [group, setGroup] = useState("all");
   const [search, setSearch] = useState("");
@@ -111,6 +113,7 @@ export function SalesQuotes({ quotes, corrections, sampleDesign = "30 valves", c
               );
             })}
           </div>
+          {onReply && quotes.some(q => q.offerKey) && <ImportReply onOpen={onReply}/>}
           <label className="sq-search">
             <Search aria-hidden size={14} />
             <input className="input" type="search" placeholder="Find a quote, customer or part" aria-label="Find a quote" value={search} onChange={(e) => setSearch(e.target.value)} />

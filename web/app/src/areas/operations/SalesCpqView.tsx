@@ -86,6 +86,9 @@ import { SalesCustomer360Panel } from "./SalesCustomer360Panel";
 import { SalesCustomFamilyDrawer } from "./SalesCustomFamilyDrawer";
 import { exportRowsToCsv } from "../books/components/booksExportUtils";
 import { useSalesCheck } from "./useSalesCheck";
+import type { ReplyInput } from "./buyer/BuyerCopy";
+import type { BuyerReply } from "./buyer/offer";
+import { ReviewReply } from "./buyer/ReviewReply";
 import { SalesQuotes } from "./SalesQuotes";
 import { useJobs, visitWhen } from "../issues/work";
 import { serviceVisitId, nonStock, normalizeOrderUnit, type QuoteStart, type UnifiedQuoteRow } from "./SalesQuoteModel";
@@ -94,7 +97,7 @@ import { quoteStudyKey, type QuoteStudy } from "../engineering/quoteStudy";
 import { usePageAddress } from "../../lib/usePageAddress";
 import { reviewForStudy } from "../issues/StudyReview";
 import { approvedChange } from "../issues/engineeringReview";
-import { requestedShipDate, studyOf } from "./SalesStudy";
+import { acceptedShipDate, requestedShipDate, studyOf } from "./SalesStudy";
 import { follows, useQuoteCorrections } from "./quoteCorrections";
 import { leadDays, OrderDates, ProductionDates } from "./SalesSchedule";
 import { SalesQuoteEditor } from "./SalesQuoteEditor";
@@ -1932,7 +1935,9 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
 
   // --------------------------------------------------------------------------
   const [quoteBuilderOpen, setQuoteBuilderOpen] = useState(false);
-  const [editingQuote, setEditingQuote] = useState<QuoteStart | { order: ExtendedSalesOrderRecord } | null>(null);
+  const [editingQuote, setEditingQuote] = useState<QuoteStart | { order: ExtendedSalesOrderRecord } | {reply:BuyerReply} | null>(null);
+  const [replyInput, setReplyInput] = useState<ReplyInput>();
+  const mayReply = inBrowserSample || (!caps.is_agent && (caps.can_write_sales || caps.is_admin));
   const canStartSale = inBrowserSample || caps.can_write_sales;
   const [quoteStudy, setQuoteStudy] = useState<{ study: QuoteStudy; batches?: QuoteStudy[]; original?: UnifiedQuoteRow }>();
 
@@ -2113,7 +2118,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     if (!orderDrawerOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (
-        e.key === "Escape" &&
+        e.key === "Escape" && !e.defaultPrevented &&
+        !document.querySelector('dialog[open], .modal-card[aria-modal="true"]') &&
         !soModalOpen &&
         !blocksTarget &&
         !rescheduleTarget &&
@@ -4323,11 +4329,13 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     recipientEmail?: string,
     notes?: string,
     selectedQty?: string,
+    offerKey?: string,
+    buyerName?: string,
   ) => {
     if (inBrowserSample) {
       const next = { send: "sent", accept: "approved", expire: "expired" };
       try {
-        recordSampleQuote(queryClient, activeTenant, activeCompany, quoteId, next[action], undefined, action === "accept" ? notes : undefined, selectedQty);
+        recordSampleQuote(queryClient, activeTenant, activeCompany, quoteId, next[action], undefined, action === "accept" ? notes : undefined, selectedQty, offerKey, buyerName);
         return true;
       } catch (err) {
         reportApiError("Check this quote", err);
@@ -4338,13 +4346,13 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     try {
       if (action === "send") {
         await bomcadApi.sendQuote(activeTenant, quoteId, {
-          company: activeCompany,
+          company: activeCompany, offer_key:offerKey,
           recipient_email: recipientEmail || undefined,
           notes,
         });
         pushToast({ tone: "ok", title: `Marked quote ${quoteId} as sent` });
       } else if (action === "accept") {
-        await bomcadApi.acceptQuote(activeTenant, quoteId, { company: activeCompany, customer_po: notes, selected_qty: selectedQty });
+        await bomcadApi.acceptQuote(activeTenant, quoteId, { company: activeCompany, customer_po:notes, selected_qty:selectedQty, offer_key:offerKey, notes:buyerName });
         pushToast({ tone: "ok", title: `Quote ${quoteId} accepted` });
       } else {
         await bomcadApi.expireQuote(activeTenant, quoteId, { company: activeCompany, notes });
@@ -4634,6 +4642,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         qty: String(l.qty ?? "1"),
         unit: normalizeOrderUnit(l.unit ? String(l.unit) : "ea"),
         unit_price: String(l.unit_price ?? "0.00"),
+        line_total: l.line_total != null ? String(l.line_total) : undefined,
         configuration_json:
           l.configuration_json && typeof l.configuration_json === "object"
             ? (l.configuration_json as Record<string, unknown>)
@@ -4682,6 +4691,15 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         totalDisplay,
         customerPo: typeof q.customer_po === "string" ? q.customer_po : undefined,
         sentByMe: q.sent_by_me === true,
+        currency: q.currency ? String(q.currency) : "USD",
+        tax: q.tax_amount ? String(q.tax_amount) : undefined,
+        paymentDays: q.payment_terms_days != null ? Number(q.payment_terms_days) : undefined,
+        offerKey: q.offer_key ? String(q.offer_key) : undefined,
+        seller: q.offer_seller ? String(q.offer_seller) : undefined,
+        buyerNote: q.buyer_note ? String(q.buyer_note) : undefined,
+        customerRequest: q.customer_request ? String(q.customer_request) : undefined,
+        previousQuote: q.previous_quote_id ? String(q.previous_quote_id) : undefined,
+        nextQuote: q.superseded_by_quote_id ? String(q.superseded_by_quote_id) : undefined,
         convertedSoId: q.converted_so_id ? String(q.converted_so_id) : undefined,
         qtyOptions,
         lines,
@@ -4761,7 +4779,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     const plant = q.lines.find((l) => l.is_configured_mto)?.configured_routing_json?.plant;
     setAwardPlant(typeof plant === "string" ? plant : selectedPlant);
     setAwardCustomerPo(reference);
-    setAwardDate(studyOf(q) ? requestedShipDate(q) : checkedDate || requestedShipDate(q));
+    setAwardDate(acceptedShipDate(q) || checkedDate || requestedShipDate(q));
     setAwardStart(todayIsoDate());
     setAwardDepositPct("0");
     setAwardSelectedQty(q.qtyOptions.find(o => o.selected)?.qty ?? q.qtyOptions[0]?.qty ?? q.lines[0]?.qty ?? "1");
@@ -8349,10 +8367,26 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
 
       {subtab === "quotes" && (
         <>
+          {replyInput && mayReply && <ReviewReply input={replyInput} quotes={unifiedQuotes} onClose={() => setReplyInput(undefined)}
+            refresh={isLiveServerConnected ? () => quotesQuery.refetch({throwOnError:true}) : undefined}
+            onAccept={async reply => {
+              const ok = await handleQuoteLifecycleAction(reply.quote.id,"accept",undefined,reply.po,reply.choice,reply.quote.offerKey,reply.name);
+              if (ok) {
+                setReplyInput(undefined);
+                openQuote(reply.quote.id);
+              }
+              return ok;
+            }}
+            onChange={reply => {
+              setReplyInput(undefined);
+              setFocusedQuoteId(null);
+              setEditingQuote({reply});
+            }}/>}
           {editingQuote && canStartSale ? (
             <SalesQuoteEditor
               source={typeof editingQuote === "string" ? editingQuote : "blank"}
-              repeat={typeof editingQuote === "object" ? editingQuote.order : undefined}
+              repeat={typeof editingQuote === "object" && "order" in editingQuote ? editingQuote.order : undefined}
+              reply={typeof editingQuote === "object" && "reply" in editingQuote ? editingQuote.reply : undefined}
               study={editingQuote === "change" ? quoteStudy?.study : undefined}
               batches={editingQuote === "change" ? quoteStudy?.batches : undefined}
               original={editingQuote === "change" ? quoteStudy?.original : undefined}
@@ -8363,7 +8397,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               customers={liveCustomers.filter((c) => !c.archived).map((c) => ({ ...c.data, id: c.id }))}
               items={liveItems.filter((item) => !item.archived).map((item) => ({ ...item.data, id: item.id }))}
               onConfigure={() => setSubtab("configurator")}
-              onCancel={() => typeof editingQuote === "object" ? openOrder(editingQuote.order.id) :
+              onCancel={() => typeof editingQuote === "object" ? ("order" in editingQuote ? openOrder(editingQuote.order.id) : openQuote(editingQuote.reply.quote.id)) :
                 editingQuote === "change" && quoteStudy?.original ? openQuote(quoteStudy.original.id) : setEditingQuote(null)}
               onSaved={openQuote}
             />
@@ -8384,13 +8418,14 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               seller={activeTenantObj?.legal_name || activeCompany}
               email={customerMap.get(focusedQuote.customerId)?.email ?? ""}
               live={isLiveServerConnected}
-              canWrite={inBrowserSample || (!caps.is_agent && (caps.can_write_sales || caps.is_admin))}
+              canWrite={mayReply}
+              onReply={mayReply ? setReplyInput : undefined}
               canRevise={!caps.is_agent && (caps.can_write_sales || caps.can_configure_quote || caps.is_admin)}
               canOrder={canStartSale && (isLiveServerConnected || inBrowserSample) && !getQuoteAwardBlockReason(focusedQuote, todayIsoDate())}
               canCreateItem={inBrowserSample || canEditCatalog}
               kinds={kinds}
               busy={quoteLifecycleBusyId === focusedQuote.id}
-              onRecord={(action, email, notes, qty) => handleQuoteLifecycleAction(focusedQuote.id, action, email, notes, qty)}
+              onRecord={(action, email, notes, qty) => handleQuoteLifecycleAction(focusedQuote.id, action, email, notes, qty, focusedQuote.offerKey)}
               onRevise={() => openQuoteReviseModal(focusedQuote)}
               onHistory={() => setQuoteRevisionsModalId(focusedQuote.id)}
               plants={livePlants.filter((p) => !p.archived).map(({id, data}) => ({ id: data.plant_id || id, name: data.name || id }))}
@@ -8407,6 +8442,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             />
           ) : (
             <SalesQuotes
+              onReply={mayReply ? setReplyInput : undefined}
               quotes={unifiedQuotes}
               corrections={corrections}
               sampleDesign={liveItems.some((item) => item.id === "SP-UNIT-01") ? "Water monitor" : "30 valves"}
@@ -11209,7 +11245,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
           )}
 
           {awardQuoteTarget && <OrderDates ship={awardShip} start={awardCreateWo && !inBrowserSample ? awardStart : undefined}
-            locked={Boolean(studyOf(awardQuoteTarget) && requestedShipDate(awardQuoteTarget))}
+            locked={Boolean(acceptedShipDate(awardQuoteTarget))}
             onShip={setAwardDate} onStart={setAwardStart} />}
           <div className="field" style={{ gridColumn: "1 / -1" }}>
             <label htmlFor="award-po">Customer PO Number</label>
