@@ -76,7 +76,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
   const address = (recipient ?? email).trim();
   const doc = useQuery({
     queryKey: ["sales-quote-document", tenant, company, quote.source, quote.id, quote.status],
-    queryFn: () => !live ? sampleQuoteDocument(quote, seller) : estimate
+    queryFn: async () => !live ? sampleQuoteDocument(quote, seller) : estimate
       ? bomcadApi.downloadBooksEstimatePdf(tenant, quote.id, { company })
       : bomcadApi.downloadSalesQuotePdf(tenant, quote.id, { company }),
     staleTime: Infinity, gcTime: 0, retry: false,
