@@ -13,7 +13,7 @@ use bomcad_docs_pdf::{
 use bomcad_erp_core::calendar::business_date;
 use bomcad_erp_core::{
     Authorizer, CompanyCode, CustomerId, ErpError, ErpResult, EventEnvelope, EventFilter, EventStore,
-    FiscalPeriod, JournalEntry, JournalLine, PartId, Permission, PlantId, Qty, Revision, Unit,
+    FiscalPeriod, InMemoryEventStore, JournalEntry, JournalLine, PartId, Permission, PlantId, Qty, Revision, Unit,
 };
 use bomcad_ledger::inventory_service::{
     FlexDec, append_journal_entries_to_db, company_currency, default_plant_for_company,
@@ -1028,39 +1028,7 @@ pub fn award_quote(
     quote.converted_so_id = Some(so_id.clone());
     quote.approved_at = Some(awarded_at);
 
-    // Commit MasterStore records atomically before emitting any EventStore events.
-    db.with_writer_tx(|tx| {
-        let live = MasterStore::get::<QuoteEstimateRecord>(tx, &quote.id)?
-            .ok_or_else(|| ErpError::NotFound(format!("quote '{}' not found", quote.id)))?;
-        if live.version != stored.version
-            || live.data.status == QuoteStatus::Converted
-            || live.data.converted_so_id.is_some()
-        {
-            return Err(ErpError::ConcurrencyConflict {
-                aggregate: format!("quote:{}", quote.id),
-                expected: stored.version,
-                actual: live.version,
-            });
-        }
-        if let (Some(change), Some(item)) = (&revision, &finished_item) {
-            bomcad_issues::require_study_approval(tx, &company, change.study)?;
-            MasterStore::create(tx, item)?;
-        }
-        MasterStore::create(tx, &so_record)?;
-        MasterStore::update(tx, &quote, stored.version)?;
-        if let Some((_, ref wo_rec)) = prepared_wo_bundle {
-            MasterStore::create(tx, wo_rec)?;
-        }
-        Ok(())
-    })
-    .map_err(|e| match e {
-        ErpError::ConcurrencyConflict { .. } => SalesOrdersError::Conflict(format!(
-            "quote '{}' was concurrently modified or already awarded",
-            quote.id
-        )),
-        other => SalesOrdersError::Erp(other),
-    })?;
-
+    let staged = InMemoryEventStore::new();
     let so_domain_lines: Vec<SalesOrderLine> = so_master_lines
         .iter()
         .map(|l| SalesOrderLine {
@@ -1099,7 +1067,7 @@ pub fn award_quote(
         so_domain_lines,
         None,
         caller.actor,
-        db,
+        &staged,
         "sales",
     )?;
 
@@ -1112,7 +1080,88 @@ pub fn award_quote(
         &so_id,
         awarded_at,
     );
-    db.append(&[crm_converted_ev])?;
+    staged.append(&[crm_converted_ev])?;
+
+    let mut deposit_json = Value::Null;
+    if let Some((pct, dep_amt)) = deposit_plan {
+        let dep_seq = db.next_sequence(&format!("DEP-{}", company.as_str()))?;
+        let dep_id = format!("DEP-{}-{dep_seq:04}", today.format("%Y"));
+        let je = JournalEntry {
+            id: format!("JE-{dep_id}"),
+            company: company.clone(),
+            posting_date: today,
+            document_date: today,
+            period: FiscalPeriod::from_date(today),
+            reference: format!("QUOTE-AWARD:{}:{}", quote.id, so_id),
+            source_event_id: None,
+            reverses_entry_id: None,
+            posted_by: caller.actor.id.clone(),
+            lines: vec![
+                JournalLine::debit(
+                    "1100",
+                    dep_amt,
+                    currency,
+                    format!(
+                        "Customer deposit ({pct}%) on quote {} / SO {}",
+                        quote.id, so_id
+                    ),
+                ),
+                JournalLine::credit(
+                    "2400",
+                    dep_amt,
+                    currency,
+                    format!("Unearned customer deposit ({pct}%) on SO {}", so_id),
+                ),
+            ],
+        };
+        append_journal_entries_to_db(
+            &staged,
+            &caller.actor.id,
+            "sales-award",
+            Some(&plant),
+            std::slice::from_ref(&je),
+        )?;
+        deposit_json = json!({
+            "deposit_id": dep_id,
+            "amount": dep_amt.to_string(),
+            "account": "2400",
+            "journal_entry": je,
+        });
+    }
+
+    let events = staged.query(&EventFilter::default())?;
+    db.with_writer_tx(|tx| {
+        let live = MasterStore::get::<QuoteEstimateRecord>(tx, &quote.id)?
+            .ok_or_else(|| ErpError::NotFound(format!("quote '{}' not found", quote.id)))?;
+        if live.version != stored.version
+            || live.data.status == QuoteStatus::Converted
+            || live.data.converted_so_id.is_some()
+        {
+            return Err(ErpError::ConcurrencyConflict {
+                aggregate: format!("quote:{}", quote.id),
+                expected: stored.version,
+                actual: live.version,
+            });
+        }
+        if let (Some(change), Some(item)) = (&revision, &finished_item) {
+            bomcad_issues::require_study_approval(tx, &company, change.study)?;
+            MasterStore::create(tx, item)?;
+        }
+        MasterStore::create(tx, &so_record)?;
+        MasterStore::update(tx, &quote, stored.version)?;
+        if let Some((_, ref wo_rec)) = prepared_wo_bundle {
+            MasterStore::create(tx, wo_rec)?;
+        }
+        TenantDb::append_expected_in_tx(tx, &[("so", &so_id, 0)], &events)?;
+        Ok(())
+    })
+    .map_err(|e| match e {
+        ErpError::ConcurrencyConflict { .. } => SalesOrdersError::Conflict(format!(
+            "quote '{}' was concurrently modified or already awarded",
+            quote.id
+        )),
+        other => SalesOrdersError::Erp(other),
+    })?;
 
     let mut created_wo_json = Value::Null;
     if let Some((mut plan, wo_rec)) = prepared_wo_bundle {
@@ -1155,53 +1204,6 @@ pub fn award_quote(
             Some(quote.id.clone()),
         );
         created_wo_json = json!(wo_rec);
-    }
-
-    let mut deposit_json = Value::Null;
-    if let Some((pct, dep_amt)) = deposit_plan {
-        let dep_seq = db.next_sequence(&format!("DEP-{}", company.as_str()))?;
-        let dep_id = format!("DEP-{}-{dep_seq:04}", today.format("%Y"));
-        let je = JournalEntry {
-            id: format!("JE-{dep_id}"),
-            company: company.clone(),
-            posting_date: today,
-            document_date: today,
-            period: FiscalPeriod::from_date(today),
-            reference: format!("QUOTE-AWARD:{}:{}", quote.id, so_id),
-            source_event_id: None,
-            reverses_entry_id: None,
-            posted_by: caller.actor.id.clone(),
-            lines: vec![
-                JournalLine::debit(
-                    "1100",
-                    dep_amt,
-                    currency,
-                    format!(
-                        "Customer deposit ({pct}%) on quote {} / SO {}",
-                        quote.id, so_id
-                    ),
-                ),
-                JournalLine::credit(
-                    "2400",
-                    dep_amt,
-                    currency,
-                    format!("Unearned customer deposit ({pct}%) on SO {}", so_id),
-                ),
-            ],
-        };
-        append_journal_entries_to_db(
-            db,
-            &caller.actor.id,
-            "sales-award",
-            Some(&plant),
-            std::slice::from_ref(&je),
-        )?;
-        deposit_json = json!({
-            "deposit_id": dep_id,
-            "amount": dep_amt.to_string(),
-            "account": "2400",
-            "journal_entry": je,
-        });
     }
 
     let event = json!({
@@ -1391,6 +1393,7 @@ pub fn render_quote_pdf_bytes(
 #[cfg(test)]
 mod tests {
     mod dates;
+    mod deposits;
     mod fulfillment;
     mod history;
     mod revision;

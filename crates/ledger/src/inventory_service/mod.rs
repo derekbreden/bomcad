@@ -288,7 +288,7 @@ pub fn build_tenant_ledger_policy(
 }
 
 pub fn append_journal_entries_to_db(
-    db: &TenantDb,
+    db: &dyn EventStore,
     actor_id: &str,
     writer_id: &str,
     plant: Option<&PlantId>,
