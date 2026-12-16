@@ -29,7 +29,7 @@ const start = tool("search", "Begin your search.", study.intent ? {} : {
 const drive = tool("use_screen", "Use the current screen. Record your decision before moving.", {
   note: string("In your own words, what here helped or put you off? What do you expect next?"),
   actions: { type: "array", minItems: 1, maxItems: 16, items: string("One input"),
-    description: "click x y | scroll pixels [x y] | type text (YYYY-MM-DD for dates) | key Enter/Tab/SelectAll/Backspace/Escape/ArrowDown/digit | choose visible label | back | search words | wait | open downloaded-filename | switch | relaunch. Use one move or fill a single visible form." },
+    description: "click x y | scroll pixels [x y] | type text (YYYY-MM-DD for dates) | key Enter/Tab/SelectAll/Backspace/Escape/ArrowDown/digit | choose visible label or filename | back | search words | wait | open downloaded-filename | switch | relaunch. Use one move or fill a single visible form." },
 });
 const finish = tool("finish", "End the visit for good. Reference screen numbers. Use zero for a moment you never reached.", {
   outcome: pick("done", "sample only", "left", "stuck", "study limit"),

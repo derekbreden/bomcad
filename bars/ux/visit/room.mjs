@@ -1,16 +1,19 @@
 import { chromium } from "../../../web/app/node_modules/playwright/index.mjs";
 import { createReadStream, existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { basename, join, resolve, sep } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { once } from "node:events";
 import { Desktop, Preview } from "./desktop.mjs";
 import { isPdfViewer, openPdf, pdfReady } from "./pdf.mjs";
+import { canChooseCopy, editableCopy, showDownloads } from "./picker.mjs";
 import { search, searchPage, origin, results, download, hasProposedAd, matchesSponsoredOffer } from "./search.mjs";
 
 const chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const siteOrigin = new URL(origin).origin;
 const documents = "https://downloads.test/";
+const readOnlyDocument = /\.(?:html?|pdf)$/i;
 const phoneViewport = { width: 375, height: 812 };
 const installerComputers = new Map([
   [download, "a Mac"],
@@ -98,6 +101,12 @@ export class Room {
   watch(page) {
     this.page = page;
     this.watchDownloads(page, siteOrigin);
+    page.on("filechooser", chooser => {
+      const url = page.url();
+      if (page === this.page && !this.inApp && new URL(url).origin === siteOrigin) {
+        this.fileRequest = { chooser, source: page, url };
+      }
+    });
     page.on("dialog", async dialog => {
       this.notice = "Dialog dismissed · " + dialog.message();
       await dialog.dismiss();
@@ -121,9 +130,47 @@ export class Room {
     if (new URL(downloaded.url()).origin !== sourceOrigin) return;
     const name = downloaded.suggestedFilename();
     const path = await downloaded.path();
-    const readable = /\.(?:html?|pdf)$/i.test(name);
-    this.documents.set(name, readable ? path : null);
-    this.notice = "Downloaded " + name + (readable ? "" : " · Opening this file is outside the study.");
+    this.documents.set(name, { path, sourceOrigin });
+    const supported = readOnlyDocument.test(name) || (sourceOrigin === siteOrigin && editableCopy.test(name));
+    this.notice = "Downloaded " + name + (supported ? "" : " · Opening this file is outside the study.");
+  }
+
+  async showFilePicker() {
+    const request = this.fileRequest;
+    this.fileRequest = undefined;
+    if (!await canChooseCopy(request) || request.source !== this.page || this.inApp) {
+      this.notice = this.documentLimit = "This file chooser is outside the study.";
+      return;
+    }
+    const files = new Map([...this.documents].filter(([name, { path, sourceOrigin }]) =>
+      sourceOrigin === siteOrigin && editableCopy.test(name) && path && existsSync(path)));
+    const view = await this.context.newPage();
+    this.filePicker = { ...request, view, files };
+    await showDownloads(this.filePicker);
+    if (!files.size) this.notice = this.documentLimit = "No matching file from this visit is available in Study Downloads.";
+  }
+
+  async finishFilePicker() {
+    const picker = this.filePicker;
+    const name = picker.choice;
+    picker.choice = undefined;
+    if (name === null) this.notice = "File selection canceled.";
+    else if (!await canChooseCopy(picker)) {
+      this.notice = this.documentLimit = "The original file chooser is no longer available.";
+    } else {
+      try {
+        const file = picker.files.get(name);
+        const buffer = await readFile(file.path);
+        await picker.chooser.setFiles({ name, mimeType: "application/json", buffer });
+        this.notice = "Selected " + name;
+      } catch {
+        this.notice = this.documentLimit = "The selected download could not be supplied to the file chooser.";
+        return;
+      }
+    }
+    this.filePicker = undefined;
+    await picker.view.close();
+    this.page = picker.source.isClosed() ? this.context.pages().at(-1) ?? await this.context.newPage() : picker.source;
   }
 
   get localDownload() {
@@ -166,7 +213,7 @@ export class Room {
     }
     if (url.origin + "/" === documents) {
       const name = decodeURIComponent(url.pathname.slice(1));
-      const path = /\.html?$/i.test(name) && this.documents.get(name);
+      const path = /\.html?$/i.test(name) && this.documents.get(name)?.path;
       return path ? route.fulfill({ path, contentType: "text/html; charset=utf-8", headers: {
         "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:",
       } }) : route.fulfill({ status: 404, body: "Download not found" });
@@ -205,9 +252,29 @@ export class Room {
   async act(action) {
     const [op, ...rest] = action.split(" ");
     const value = rest.join(" ");
+    const picker = this.filePicker;
+    if (picker && picker.view === this.page) {
+      if (op === "choose") {
+        if (picker.files.has(value)) picker.choice = value;
+        else this.notice = "Choose a filename shown in Study Downloads.";
+        return;
+      }
+      if (op === "back" || action === "key Escape") {
+        picker.choice = null;
+        return;
+      }
+      if (["open", "search", "switch", "relaunch"].includes(op)) {
+        this.notice = "Cancel the file chooser to return to the browser.";
+        return;
+      }
+    }
     if (op === "open" && this.documents.has(value)) {
-      const path = this.documents.get(value);
-      if (!path) {
+      const { path, sourceOrigin } = this.documents.get(value);
+      if (editableCopy.test(value) && sourceOrigin === siteOrigin) {
+        this.documentLimit = this.notice = "Choose " + value + " from the site's file chooser.";
+        return;
+      }
+      if (!path || !readOnlyDocument.test(value)) {
         this.documentLimit = "Opening " + value + " is outside the study.";
         this.notice = this.documentLimit;
         return;
@@ -233,7 +300,14 @@ export class Room {
       if (op === "relaunch") await this.desktop.close();
       if (!this.desktop.child) {
         try {
-          await this.desktop.launch(this.context.browser(), (page, source) => this.watchDownloads(page, source));
+          await this.desktop.launch(this.context.browser(), (page, source) => {
+            this.watchDownloads(page, source);
+            page.on("filechooser", () => {
+              if (this.inApp && this.desktop.page === page) {
+                this.notice = this.documentLimit = "File selection in the desktop preview is outside the study.";
+              }
+            });
+          });
         } catch (error) {
           await this.desktop.close();
           this.inApp = false;
@@ -315,7 +389,8 @@ export class Room {
     for (const action of actions) {
       await this.act(action);
       used.push(action.startsWith("type ") ? "type" : action);
-      if (this.left || this.pending || this.documentLimit || this.page.url() !== initial || /^(open |switch|relaunch|back|search )/.test(action)) break;
+      if (this.left || this.pending || this.documentLimit || this.fileRequest || this.filePicker?.choice !== undefined ||
+        this.page.url() !== initial || /^(open |switch|relaunch|back|search )/.test(action)) break;
     }
     const changedPage = this.page.url() !== previous?.url;
     await wait(this.inApp ? 300 : changedPage && this.page.url().startsWith(origin + "try/") ? 540 : 170);
@@ -323,18 +398,26 @@ export class Room {
       await this.pending;
       this.pending = null;
     }
+    if (this.filePicker?.choice !== undefined && this.filePicker.view === this.page) {
+      await this.finishFilePicker();
+      await wait(170);
+    }
+    if (this.fileRequest) await this.showFilePicker();
     const url = this.inApp ? "" : this.page.url();
+    const inPicker = this.filePicker?.view === this.page;
+    const source = inPicker ? this.filePicker.url : url;
     const pdf = !this.inApp && isPdfViewer(this.page);
     if (pdf && !await pdfReady(this.page)) {
       this.notice = this.documentLimit = "The saved PDF could not be displayed in the study viewer.";
     }
     const surface = this.inApp ? this.build.mode : url.startsWith(search) ? "Search" :
-      url.startsWith(origin + "try/") ? "Trial" : pdf || url.startsWith(documents) ? "Document" : "Site";
+      source.startsWith(origin + "try/") ? "Trial" : pdf || source.startsWith(documents) ? "Document" : "Site";
     const data = this.inApp && !this.desktop.page ? Buffer.from(await this.desktop.send({ look: true }), "base64")
       : await (this.inApp ? this.desktop.page : this.page).screenshot({ type: "png", timeout: 5000 });
     if (data.toString("ascii", 1, 4) !== "PNG") throw Error("No screenshot returned.");
     const id = this.state.frames.length + 1;
-    const frame = { id, surface, url, file: id + ".png", notice: this.notice, documentLimit: this.documentLimit, installer: this.installer, left: !!this.left,
+    const frame = { id, surface, url, file: id + ".png", notice: this.notice, documentLimit: this.documentLimit,
+      filePicker: inPicker || undefined, installer: this.installer, left: !!this.left,
       downloaded: !!this.downloaded, actions: used,
       elapsedMs: Math.round(performance.now() - this.started), ms: Math.round(performance.now() - start) };
     writeFileSync(join(this.dir, frame.file), data);

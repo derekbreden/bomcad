@@ -154,6 +154,62 @@ test("Only an explicitly opened study download supplies PDF bytes to the viewer"
   assert.equal(await intercept(request("https://elsewhere.example/", "fetch")), "blocked");
 });
 
+test("A same-site chooser can receive only a selected working copy from this visit", async t => {
+  const path = join(folder(t), "saved-copy");
+  writeFileSync(path, '{"record":"original"}');
+  const frame = {};
+  const source = Object.assign(new EventEmitter(), { url: () => origin + "invoice-maker/", isClosed: () => false, mainFrame: () => frame });
+  const supplied = [];
+  const chooser = (owner, accept) => ({
+    element: () => ({ ownerFrame: async () => owner, evaluate: async check => check({ isConnected: true, type: "file", accept }) }),
+    setFiles: async file => { supplied.push(file); },
+  });
+  let respond;
+  let destination;
+  const room = Object.assign(Object.create(Room.prototype), {
+    documents: new Map(),
+    context: { newPage: () => {
+      const view = { route: (_, handler) => { respond = handler; }, goto: url => { destination = url; },
+        close: async () => {}, mainFrame: () => frame };
+      room.page = view;
+      return view;
+    } },
+  });
+  const name = "Garage & workshop.bomcad.json";
+  const download = (name, base) => ({ url: () => "blob:" + base + "/estimate", suggestedFilename: () => name, path: async () => path });
+  const site = new URL(origin).origin;
+  const preview = "http://127.0.0.1:41121";
+  await room.keepDownload(download(name, site), site);
+  await room.keepDownload(download("Other origin.bomcad.json", "https://elsewhere.example"), site);
+  await room.keepDownload(download("Desktop copy.bomcad.json", preview), preview);
+  await room.keepDownload(download("Customer invoice.pdf", site), site);
+
+  room.watch(source);
+  source.emit("filechooser", chooser({}, ".bomcad.json"));
+  await room.showFilePicker();
+  assert.match(room.documentLimit, /outside the study/);
+  assert.deepEqual(supplied, []);
+  source.emit("filechooser", chooser(frame, ".bomcad.json,.json,application/json"));
+  await room.showFilePicker();
+  const page = await respond({ request: () => ({ method: () => "GET", url: () => destination,
+    isNavigationRequest: () => true, frame: () => frame }), fulfill: response => response });
+  assert.match(page.body, /Garage &amp; workshop\.bomcad\.json/);
+  assert.doesNotMatch(page.body, /Other origin|Desktop copy|Customer invoice/);
+  await room.act("choose Outside.bomcad.json");
+  assert.equal(room.filePicker.choice, undefined);
+  await room.act("key Escape");
+  await room.finishFilePicker();
+  assert.equal(room.page, source);
+  assert.deepEqual(supplied, []);
+
+  source.emit("filechooser", chooser(frame, ".bomcad.json"));
+  await room.showFilePicker();
+  await room.act("choose " + name);
+  await room.finishFilePicker();
+  assert.deepEqual(supplied, [{ name, mimeType: "application/json", buffer: readFileSync(path) }]);
+  assert.equal(room.page, source);
+});
+
 test("Captured searches preserve a refinement and the choice to leave", async t => {
   const path = join(folder(t), "capture.json");
   const original = {

@@ -55,8 +55,10 @@ side by side and link to the earlier pictures, so keep the evidence directories 
   can reconsider, go back, search again or stop. External destinations and unsupported actions
   can stop the study. `open NAME` displays a saved HTML or PDF from the trial or the Chrome
   preview in a separate study tab. HTML scripts are blocked. The study PDF viewer displays
-  pages for reading with no live document controls. Reopening a file in the phone’s Files app
-  or Finder and using a system print dialog each require a separate check.
+  pages for reading with no live document controls. When the website asks for a `.bomcad.json`
+  working copy, Study Downloads lists eligible files from that site and visit. Choose a shown
+  filename or cancel. Native file choosers, the phone’s Files app, Finder and system print
+  dialogs each require a separate check.
   Check the pictures and the recorded limitations before attributing any
   failure to the product. A sample, a guided continuation and a verified personal record answer
   different questions.
