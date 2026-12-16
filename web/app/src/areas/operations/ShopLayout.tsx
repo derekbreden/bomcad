@@ -144,7 +144,7 @@ function ReviewedLayout({ build }: { build: BenchOrder }) {
     const { study, jobId, order } = build;
     return <div className="shop-link">
       <PlateLink plate={approval.plate} label="Open approved plate" job={{
-        qty: study.quantity, label: [jobId ?? order.id, study.partId, "Rev " + study.toRevision,
+        qty: study.quantity, label: [jobId ?? order.id, "Assembly " + study.partId + " Rev " + study.toRevision,
           study.evidence?.proposedPart].join(" · "),
         approval: "Approved by " + approval.by + " · " + approval.key,
         verify: () => verifyApproval(build, approval),

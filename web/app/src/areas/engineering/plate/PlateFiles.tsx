@@ -38,7 +38,7 @@ export function PlateSolid({ plate }: { plate: Plate }) {
     }, 150);
     return () => { clearTimeout(timer); controller.abort(); };
   }, [plate]);
-  return model ? <BomcadViewer3D bytes={model.bytes} fileName={model.name} height="clamp(240px, 42vh, 465px)" hideBuiltinToolbar />
+  return model ? <BomcadViewer3D bytes={model.bytes} fileName={model.name} height="clamp(200px, min(42vh, 60vw), 465px)" hideBuiltinToolbar />
     : <p className="plate-loading" role="status">{error || "Opening the STEP solid…"}</p>;
 }
 
@@ -47,7 +47,7 @@ export function WorkSheet({ plate, job }: { plate: Plate; job: Job }) {
   return <article className="plate-sheet">
     <header>
       <div><h2>{plate.name}</h2><span>{job.label || "Mounting plate"} · {plate.material || "Material unspecified"}</span></div>
-      <div><strong>Rev {plate.revision}</strong><span>{countOf(job.qty, "plate")}</span></div>
+      <div><strong>Drawing {plate.revision}</strong><span>{countOf(job.qty, "plate")}</span></div>
     </header>
     <div className="plate-stamp">{job.approval || "Draft · For review"} · All dimensions in mm · Do not scale</div>
     <PlatePlan plate={plate} sheet />
