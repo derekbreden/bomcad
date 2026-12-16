@@ -346,7 +346,7 @@ pub fn evaluate_atp_ctp(network: &GlobalAtpNetwork, query: &AtpQuery) -> ErpResu
     if local_avail >= query.qty {
         let on_time = local_ready <= query.requested_delivery_date;
         let explanation = format!(
-            "Local unrestricted stock at {} ({} available >= {} requested) fulfills order on {}.",
+            "{} has {} available and can supply all {} requested on {}.",
             local_plant.plant, local_avail, query.qty, local_ready
         );
         return Ok(PromiseResult {
@@ -373,7 +373,7 @@ pub fn evaluate_atp_ctp(network: &GlobalAtpNetwork, query: &AtpQuery) -> ErpResu
     }
 
     notes.push(format!(
-        "Local {} unrestricted stock is {} (short {} of {} requested).",
+        "{} has {} available now. {} of {} still needed.",
         local_plant.plant,
         local_avail,
         query.qty - local_avail,
@@ -460,7 +460,7 @@ pub fn evaluate_atp_ctp(network: &GlobalAtpNetwork, query: &AtpQuery) -> ErpResu
                 ),
             });
         } else {
-            notes.push(format!("Sibling plant {} has 0 unrestricted stock.", donor.plant));
+            notes.push(format!("{} has no stock to spare.", donor.plant));
         }
 
         for r in &donor.scheduled_receipts {

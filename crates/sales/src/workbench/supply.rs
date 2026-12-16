@@ -166,7 +166,7 @@ impl Pool {
                 continue;
             }
             let used = remaining.min(incoming.receipt.qty - incoming.taken);
-            incoming.receipt.qty -= used;
+            incoming.taken += used;
             remaining -= used;
         }
         self.unmet += remaining;
@@ -429,7 +429,7 @@ impl Supply {
                     }
                 }
                 view.available.insert(item.clone(), pool.free - pool.taken);
-                for mut incoming in pool.receipts {
+                for incoming in pool.receipts {
                     if incoming
                         .order_id
                         .as_deref()
@@ -437,10 +437,8 @@ impl Supply {
                     {
                         continue;
                     }
-                    incoming.receipt.qty -= incoming.taken - incoming.checked;
-                    if incoming.receipt.qty > Decimal::ZERO {
-                        view.receipts.push(incoming.receipt);
-                    }
+                    let free = incoming.receipt.qty - incoming.taken + incoming.checked;
+                    view.receipts.push(ReceiptAvailability { order: incoming.receipt, free });
                 }
             }
         }
@@ -455,5 +453,10 @@ pub(super) struct PlantSupply {
     pub from_reserve: Decimal,
     pub replenish: Decimal,
     pub available: BTreeMap<PartId, Decimal>,
-    pub receipts: Vec<ScheduledReceipt>,
+    pub receipts: Vec<ReceiptAvailability>,
+}
+
+pub(super) struct ReceiptAvailability {
+    pub order: ScheduledReceipt,
+    pub free: Decimal,
 }

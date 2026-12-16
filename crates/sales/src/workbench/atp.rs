@@ -302,21 +302,28 @@ pub fn evaluate_sales_atp_on(
         let stock = supply.remove(pid).unwrap_or_default();
         let mut snap = PlantInventorySnapshot::new(company.clone(), pid.clone(), cal.clone());
         snap.unrestricted_available = stock.available;
-        let p_receipts = stock.receipts;
-        for receipt in p_receipts.iter().filter(|r| r.part_id == part_id) {
-            all_part_receipts.push(json!({
-                "id": receipt.id,
-                "source": receipt.source,
-                "plant": receipt.plant.as_str(),
-                "due_date": receipt.due_date,
-                "qty": receipt.qty.normalize().to_string(),
-            }));
+        let mut p_receipts = Vec::new();
+        let mut incoming = Decimal::ZERO;
+        let mut uncommitted = Decimal::ZERO;
+        for slot in stock.receipts {
+            let mut receipt = slot.order;
+            if receipt.part_id == part_id {
+                incoming += receipt.qty;
+                uncommitted += slot.free;
+                all_part_receipts.push(json!({
+                    "id": receipt.id,
+                    "source": receipt.source,
+                    "plant": receipt.plant.as_str(),
+                    "due_date": receipt.due_date,
+                    "open_qty": receipt.qty.normalize().to_string(),
+                    "qty": slot.free.normalize().to_string(),
+                }));
+            }
+            if slot.free > Decimal::ZERO {
+                receipt.qty = slot.free;
+                p_receipts.push(receipt);
+            }
         }
-        let part_rcpt_qty: Decimal = p_receipts
-            .iter()
-            .filter(|r| r.part_id == part_id)
-            .map(|r| r.qty)
-            .sum();
         let part_avail = snap.available_qty(&part_id);
         let reserve_used = (req.qty_requested.min(part_avail) - (part_avail - stock.from_reserve))
             .max(Decimal::ZERO);
@@ -337,7 +344,8 @@ pub fn evaluate_sales_atp_on(
             "available": part_avail.normalize().to_string(),
             "on_hand": stock.on_hand.normalize().to_string(),
             "earlier_demand": stock.prior.normalize().to_string(),
-            "scheduled_receipt_qty": part_rcpt_qty.normalize().to_string(),
+            "incoming_qty": incoming.normalize().to_string(),
+            "scheduled_receipt_qty": uncommitted.normalize().to_string(),
         }));
         snap = snap.with_scheduled_receipts(p_receipts);
 

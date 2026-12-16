@@ -358,7 +358,8 @@ it("distinguishes stock for earlier orders from the quantity free for a separate
     return ok({
       ...body, promised_date: null, local_available: "0", qty_requested: "4", promised_qty: "0",
       shortage_qty: "4", can_promise_on_time: false, legs: [],
-      plant_stocks: [{ plant: "P100", on_hand: "14", earlier_demand: "14", available: "0", scheduled_receipt_qty: "0" }],
+      plant_stocks: [{ plant: "P100", on_hand: "14", earlier_demand: "14", available: "0", incoming_qty: "12", scheduled_receipt_qty: "0" }],
+      scheduled_receipts: [{ id: "STO1", source: "stock_transfer_order", plant: "P100", open_qty: "12", qty: "0", due_date: "2027-01-12" }],
     });
   });
   const noop = () => {};
@@ -370,6 +371,11 @@ it("distinguishes stock for earlier orders from the quantity free for a separate
   const result = await screen.findByTestId("atp-verdict-banner");
   expect(result).toHaveTextContent("Short 4 · 0 of 4 covered");
   expect(result).toHaveTextContent("14 on hand at P100 · 14 needed for earlier orders · 0 available now");
+  expect(screen.getByText("0 free")).toBeVisible();
+  const incoming = within(screen.getByTestId("atp-scheduled-receipts-table"));
+  expect(incoming.getByRole("columnheader", { name: "Available on arrival" })).toBeVisible();
+  expect(incoming.getByRole("cell", { name: "12" })).toBeVisible();
+  expect(incoming.getByRole("cell", { name: "0" })).toBeVisible();
 });
 
 it.each([1, 2])("counts each incoming valve once when line %i is due first", async (earlier) => {

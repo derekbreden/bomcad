@@ -75,7 +75,17 @@ test("stock is promised once, from the first possible arrival", async ({ page },
     });
     await expect(transfer()).rejects.toThrow(/P200 can send 0/);
     const ordered = await check();
-    expect(ordered).toMatchObject({ promised_qty: "4", recommended_rescue_sto: null });
+    expect(ordered).toMatchObject({
+      promised_qty: "4", recommended_rescue_sto: null,
+      scheduled_receipts: [expect.objectContaining({ open_qty: "13", qty: "4" })],
+    });
+    await page.getByTestId("atp-evaluate-btn").click();
+    const incoming = page.getByTestId("atp-scheduled-receipts-table");
+    await expect(incoming.getByRole("cell", { name: "13", exact: true })).toBeVisible();
+    await expect(incoming.getByRole("cell", { name: "4", exact: true })).toBeVisible();
+    await expect(page.getByText("4 free", { exact: true })).toBeVisible();
+    await incoming.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: info.outputPath("incoming.png") });
     await post("/ops/transfers/" + order.transfer_id + "/ship", { qty: "13" });
     const shipped = await check();
     expect(shipped).toMatchObject({ promised_qty: "4", recommended_rescue_sto: null });

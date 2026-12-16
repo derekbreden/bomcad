@@ -630,7 +630,10 @@ function SalesAvailability({
                               {asText(ps.available, "0")}
                             </td>
                             <td data-label="Incoming" className="align-right mono num">
-                              {asText(ps.scheduled_receipt_qty, "0")}
+                              {asText(ps.incoming_qty, "0")}
+                              {parseDecimal(asText(ps.incoming_qty, "0")) > parseDecimal(asText(ps.scheduled_receipt_qty, "0")) && (
+                                <div style={{ color: "var(--text-muted)", fontSize: "var(--text-xs)" }}>{asText(ps.scheduled_receipt_qty, "0")} free</div>
+                              )}
                             </td>
                           </tr>
                         );
@@ -681,7 +684,7 @@ function SalesAvailability({
                               <td data-label="Quantity" className="align-right mono num" style={{ fontWeight: 650 }}>
                                 {asText(leg.qty, "0")}
                               </td>
-                              <td data-label="Available" className="mono date-cell">{asText(leg.available_date)}</td>
+                              <td data-label="Available" className="mono date-cell">{formatShortDate(asText(leg.available_date), true)}</td>
                             </tr>
                           );
                         })}
@@ -711,8 +714,9 @@ function SalesAvailability({
                         <th>Receipt / Order</th>
                         <th>Source</th>
                         <th>Plant</th>
-                        <th className="align-right">Open Qty</th>
-                        <th>Expected Date</th>
+                        <th className="align-right">Incoming</th>
+                        <th className="align-right">Available on arrival</th>
+                        <th>Expected</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -729,11 +733,12 @@ function SalesAvailability({
                             </span>
                           </td>
                           <td data-label="Plant" className="mono">{asText(rcpt.plant)}</td>
-                          <td data-label="Open quantity" className="align-right mono num" style={{ fontWeight: 650 }}>
+                          <td data-label="Incoming" className="align-right mono num">{asText(rcpt.open_qty)}</td>
+                          <td data-label="Available on arrival" className="align-right mono num" style={{ fontWeight: 650 }}>
                             {asText(rcpt.qty)}
                           </td>
                           <td data-label="Expected" className="mono date-cell">
-                            {asText(rcpt.due_date ?? rcpt.available_date ?? rcpt.date)}
+                            {formatShortDate(asText(rcpt.due_date), true)}
                           </td>
                         </tr>
                       ))}

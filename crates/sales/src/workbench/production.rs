@@ -593,7 +593,10 @@ mod tests {
         let check = stock(&db, "UNBOOKED", 4, 21);
         assert_eq!(check["scheduled_receipts"].as_array().unwrap().len(), 1);
         assert_eq!(check["scheduled_receipts"][0]["id"], "PO2-L1");
+        assert_eq!(check["scheduled_receipts"][0]["open_qty"], "6");
         assert_eq!(check["scheduled_receipts"][0]["qty"], "2");
+        assert_eq!(check["plant_stocks"][0]["incoming_qty"], "6");
+        assert_eq!(check["plant_stocks"][0]["scheduled_receipt_qty"], "2");
         assert_eq!(check["shortage_qty"], "2");
     }
 
