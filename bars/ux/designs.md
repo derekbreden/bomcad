@@ -29,6 +29,20 @@ invoice for Clover Bend Cottage. The two invoice visits used the desktop preview
 The [Mac invoice guide](../../docs/unpaid-invoices-for-mac/index.html) uses the shorter
 path and keeps the example next to the download and browser sample.
 
+Two further readers saw the same search choices and Mac landing. After selecting Open
+invoices, the first saw Create company and wondered whether he was setting up his books.
+The second entered a company name and chose Continue to invoices. The destination and
+business type were available under Company setup. He said the name was all the setup he
+needed and reopened a $165 Open invoice for Blue Acorn Cottage. Both visits used the
+desktop preview, and both readers paused at the account name from the test Mac.
+
+A reader starting by name had finished a kitchen repair. The customer wanted a typed
+bill, so he searched “free electrician invoice template Mac no sign up.” He chose a
+result offering parts and labor in the browser. On the same capture, the desktop offer
+for a parts-and-labor PDF lost to a browser form. The reader said an install was more
+than he wanted for one bill. A separate desktop check reopened the invoice and verified
+the saved customer PDF. The desktop offer lost before the landing page.
+
 For a garage workshop quote, Ray searched “free printable electrical estimate template
 Mac.” The same sponsored offer promised labor and materials, a printable customer copy and
 no account. The [quoting guide](../../docs/quoting-software/index.html) showed the way to a
@@ -194,6 +208,14 @@ used the source rows to distinguish the quantity change from the shim rows she s
 needed to verify in SAP. Readers starting by name also went looking for an ECO log and a
 corrective action tracker. Their queries fell outside the two-export offer.
 
+A reader looking up an earlier fix searched “manufacturing corrective action tracker
+part number drawing revision Jira.” She chose a checklist article and would link the
+previous fix in Jira, then verify the released revision in PDM. The ECO guide stayed out
+of this search. In a matched visit, a local example earned the click by offering a
+lookup by part and drawing revision. Kelly found different verified fixes for revisions
+B and C, then checked the passing retest in the source row for the revision C issue. She
+stopped at the example when she wanted to use a Jira export of her own.
+
 ## Jerry wants to trace a feed receipt before recommending a switch
 
 Jerry searched for simple farm bookkeeping software for a Mac with Schedule F after two
@@ -279,6 +301,12 @@ fresh readers saw one proposed result in the same position in the search replay.
 The case log was enough for its reader to rule out the incomplete-variant fix. The order
 lookup showed where to verify the deciding fact. The study stopped at that decision,
 using fictional data for the SAP, Configurator and CRM records.
+
+A reader starting by name searched “simple searchable troubleshooting log template
+Excel” after looking up the same workaround twice. She took enough from the results to
+make a row in her own spreadsheet. A matched offer earned a click by naming the failing
+step, department and original ticket. Its worked preview showed identical wording in
+two systems with different fixes. She took the headings back to her own Excel table.
 
 ## Austin needs to catch overdue ECO replies
 

@@ -158,26 +158,96 @@ describe("first run", () => {
     });
   });
 
-  it.each([
-    { action: "Estimate and bill a job", start: "estimate-billing", profile: "local_service", newEstimate: "1" },
-    { action: "Open invoices", start: "billing", profile: "smb_general", newEstimate: null },
-  ])("uses the Books start chosen with $action", async ({ action, start, profile, newEstimate }) => {
+  it("opens the new Books estimate for the company created from Estimate and bill a job", async () => {
     window.history.replaceState({}, "", "/");
     const requests: CapturedRequest[] = [];
     serve({ auth_mode: "local_single_owner" }, requests);
     renderWelcome("onboarding");
-    fireEvent.click(screen.getByRole("button", { name: action }));
-    expect(screen.getByLabelText("Open in")).toHaveValue(start);
-    expect(screen.getByLabelText("Business type")).toHaveValue(profile);
+    fireEvent.click(screen.getByRole("button", { name: "Estimate and bill a job" }));
+    expect(screen.getByLabelText("Open in")).toHaveValue("estimate-billing");
+    expect(screen.getByLabelText("Business type")).toHaveValue("local_service");
     fireEvent.change(screen.getByLabelText("Company name"), { target: { value: "Fernridge Electric" } });
     fireEvent.click(screen.getByRole("button", { name: "Create company" }));
     await waitFor(() => expect(window.location.hash).toBe("#books/money-in"));
     expect(requests.find(r => r.path === "/api/tenants" && r.method === "POST")?.body).toMatchObject({
       legal_name: "Fernridge Electric",
-      business_profile: profile,
+      business_profile: "local_service",
     });
     expect(sessionStorage.getItem("bomcad.books.moneyInTab")).toBe("invoices");
-    expect(sessionStorage.getItem("bomcad.books.newEstimate")).toBe(newEstimate);
+    expect(sessionStorage.getItem("bomcad.books.newEstimate")).toBe("1");
+  });
+
+  it("opens local invoices with the company name and the usual company defaults", async () => {
+    window.history.replaceState({}, "", "/");
+    const requests: CapturedRequest[] = [];
+    serve({ auth_mode: "local_single_owner", loopback_enabled: true }, requests);
+    renderWelcome("onboarding");
+
+    fireEvent.click(screen.getByRole("button", { name: "Open invoices" }));
+    const open = await screen.findByRole("button", { name: "Continue to invoices" });
+    expect(open).toBeDisabled();
+    expect(screen.queryByLabelText("Open in")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Business type")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Company name"), { target: { value: "Fernridge Electric" } });
+    fireEvent.click(open);
+
+    await waitFor(() => expect(window.location.hash).toBe("#books/money-in"));
+    expect(requests.find(r => r.path === "/api/tenants" && r.method === "POST")?.body).toEqual({
+      slug: "fernridge-electric",
+      legal_name: "Fernridge Electric",
+      company_code: "US01",
+      business_profile: "smb_general",
+      currency: "USD",
+      fiscal_year_start_month: 1,
+      country_iso2: "US",
+    });
+    expect(sessionStorage.getItem("bomcad.books.moneyInTab")).toBe("invoices");
+    expect(sessionStorage.getItem("bomcad.books.newEstimate")).toBeNull();
+  });
+
+  it("can open company setup or go Back from local invoices and keep a selected business type", async () => {
+    serve({ auth_mode: "local_single_owner", loopback_enabled: true }, []);
+    renderWelcome("onboarding");
+
+    fireEvent.click(screen.getByRole("button", { name: "Open invoices" }));
+    const companySetup = await screen.findByRole("button", { name: "Company setup" });
+    fireEvent.change(screen.getByLabelText("Company name"), { target: { value: "Fernridge Electric" } });
+    fireEvent.click(companySetup);
+    expect(screen.getByLabelText("Company name")).toHaveValue("Fernridge Electric");
+    expect(screen.getByLabelText("Open in")).toHaveValue("billing");
+    expect(screen.getByLabelText("Open in")).toHaveFocus();
+    expect(screen.getByLabelText("Business type")).toHaveValue("smb_general");
+
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(screen.getByRole("button", { name: "Track an estimate" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Set up a company" }));
+    expect(screen.getByLabelText("Company name")).toHaveFocus();
+    fireEvent.change(screen.getByLabelText("Business type"), { target: { value: "local_service" } });
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open invoices" }));
+    expect(screen.getByLabelText("Open in")).toHaveValue("billing");
+    expect(screen.getByLabelText("Business type")).toHaveValue("local_service");
+    expect(screen.getByRole("button", { name: "Create company" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Continue to invoices" })).not.toBeInTheDocument();
+  });
+
+  it.each([
+    { connection: "with an unknown server mode", status: {}, location: "Each company is kept in its own file on this computer." },
+    { connection: "on a team server", status: { auth_mode: "multi_user" }, location: "Each company is kept on this server." },
+    { connection: "with loopback disabled", status: { auth_mode: "local_single_owner", loopback_enabled: false },
+      location: "Each company is kept on this server." },
+  ])("offers full invoice setup $connection", async ({ status, location }) => {
+    const requests: CapturedRequest[] = [];
+    serve(status, requests);
+    renderWelcome("onboarding");
+
+    await waitFor(() => expect(requests.some(r => r.path === "/api/status")).toBe(true));
+    await screen.findByText(location);
+    fireEvent.click(screen.getByRole("button", { name: "Open invoices" }));
+    expect(screen.getByLabelText("Open in")).toHaveValue("billing");
+    expect(screen.getByLabelText("Business type")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create company" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Company setup" })).not.toBeInTheDocument();
   });
 
   it("opens the checkbook directly from the sample tasks", async () => {
@@ -191,15 +261,20 @@ describe("first run", () => {
     expect(requests.find(r => r.path.endsWith("seed-sample"))?.body).toMatchObject({ sample: "ag_farm" });
   });
 
-  it("keeps the hosted invitation separate from a public trial of the same studio", async () => {
-    window.history.replaceState({}, "", "/?studio=sales&start=quotes");
+  it.each([
+    { studio: "sales", start: "quotes", label: "Quotes" },
+    { studio: "books", start: "billing", label: "Service invoices" },
+  ])("keeps hosted $label setup separate from its public trial", async ({ studio, start, label }) => {
+    window.history.replaceState({}, "", `/?studio=${studio}&start=${start}`);
     const requests: CapturedRequest[] = [];
     serve({ auth_mode: "multi_user", hosted: true }, requests);
     renderWelcome("onboarding");
-    const link = await screen.findByRole("link", { name: /Try Quotes/ });
-    expect(link).toHaveAttribute("href", "https://bomcad.com/try/?studio=sales&start=quotes");
+    const link = await screen.findByRole("link", { name: new RegExp(`^Try ${label}`) });
+    expect(link).toHaveAttribute("href", `https://bomcad.com/try/?studio=${studio}&start=${start}`);
     expect(link).toHaveAttribute("referrerpolicy", "no-referrer");
-    expect(screen.getByLabelText("Open in")).toHaveValue("quotes");
+    expect(screen.getByLabelText("Open in")).toHaveValue(start);
+    expect(screen.getByLabelText("Business type")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create company" })).toBeInTheDocument();
     expect(requests.some(r => r.path.endsWith("seed-sample"))).toBe(false);
     window.history.replaceState({}, "", "/");
   });

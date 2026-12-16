@@ -86,6 +86,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
   const [path, setPath] = useState<StartPath>("choose");
   const [companyName, setCompanyName] = useState("");
   const [first, setFirst] = useState(() => requestedStart(new URLSearchParams(window.location.search)));
+  const [invoiceSetup, setInvoiceSetup] = useState<"short" | "full">();
   const [chosenProfile, setProfile] = useState<BusinessProfile>();
   const serviceStart = first?.page === "work.jobs" || first?.id === "field" ||
     first?.id === "service-estimates" || first?.id === "estimate-billing";
@@ -100,6 +101,8 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
   const authMode = String(serverStatusQuery.data?.auth_mode ?? "").trim().toLowerCase();
   const teamServer =
     (authMode !== "" && authMode !== "local_single_owner") || serverStatusQuery.data?.loopback_enabled === false;
+  const invoiceNameOnly = invoiceSetup === "short" && first?.id === "billing" && chosenProfile === undefined
+    && authMode === "local_single_owner" && !hosted && !teamServer;
 
   useEffect(() => {
     setAuthForm((hosted ? invitation : needsSetup) ? "register" : "login");
@@ -360,6 +363,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
               {firstTasks.map(start => (
                 <button type="button" key={start.id} className="sample-card" onClick={() => {
                   setFirst(start);
+                  setInvoiceSetup(start.id === "billing" ? "short" : undefined);
                   setPath("own");
                 }}>
                   <StudioIcon id={studioFor(start.page)?.id ?? "bom"} size={30} />
@@ -369,7 +373,10 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
               ))}
             </div>
             <div className="welcome-start-links">
-              <button type="button" className="btn-link" data-testid="onboarding-choice-own" onClick={() => setPath("own")}>
+              <button type="button" className="btn-link" data-testid="onboarding-choice-own" onClick={() => {
+                setInvoiceSetup(undefined);
+                setPath("own");
+              }}>
                 <Building2 size={15} /> Set up a company
               </button>
               <button type="button" className="btn-link" data-testid="onboarding-choice-sample" onClick={() => setPath("sample")}>
@@ -403,33 +410,44 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
                 autoFocus
               />
             </div>
-            <div className="field">
-              <label htmlFor="first-studio">Open in</label>
-              <select id="first-studio" className="select" value={first?.id ?? ""}
-                onChange={e => setFirst(starts.find(start => start.id === e.target.value))}>
-                <option value="">Choose for my business</option>
-                {studios.map(studio => (
-                  <optgroup key={studio.id} label={studio.title}>
-                    {startsFor(studio).map(start => <option key={start.id} value={start.id}>{start.label}</option>)}
-                  </optgroup>
-                ))}
-              </select>
-            </div>
-            <div className="field">
-              <label htmlFor="onboarding-business-type">Business type</label>
-              <select id="onboarding-business-type" className="select" value={profile}
-                onChange={e => setProfile(BUSINESS_TYPES.find(type => type.id === e.target.value)?.id)}>
-                {BUSINESS_TYPES.map(type => <option key={type.id} value={type.id}>{type.title}</option>)}
-              </select>
-            </div>
+            {!invoiceNameOnly && (
+              <>
+                <div className="field">
+                  <label htmlFor="first-studio">Open in</label>
+                  <select id="first-studio" className="select" value={first?.id ?? ""} autoFocus={invoiceSetup === "full"}
+                    onChange={e => setFirst(starts.find(start => start.id === e.target.value))}>
+                    <option value="">Choose for my business</option>
+                    {studios.map(studio => (
+                      <optgroup key={studio.id} label={studio.title}>
+                        {startsFor(studio).map(start => <option key={start.id} value={start.id}>{start.label}</option>)}
+                      </optgroup>
+                    ))}
+                  </select>
+                </div>
+                <div className="field">
+                  <label htmlFor="onboarding-business-type">Business type</label>
+                  <select id="onboarding-business-type" className="select" value={profile}
+                    onChange={e => setProfile(BUSINESS_TYPES.find(type => type.id === e.target.value)?.id)}>
+                    {BUSINESS_TYPES.map(type => <option key={type.id} value={type.id}>{type.title}</option>)}
+                  </select>
+                </div>
+              </>
+            )}
             <button
               type="submit"
               className="btn btn-primary welcome-submit"
               disabled={creating || !companyName.trim()}
             >
-              <span>{creating ? "Creating…" : "Create company"}</span>
+              <span>{creating ? "Creating…" : invoiceNameOnly ? "Continue to invoices" : "Create company"}</span>
               <ArrowRight size={14} />
             </button>
+            {invoiceNameOnly && (
+              <div className="welcome-start-links">
+                <button type="button" className="btn-link" onClick={() => setInvoiceSetup("full")}>
+                  Company setup
+                </button>
+              </div>
+            )}
           </form>
         )}
 
