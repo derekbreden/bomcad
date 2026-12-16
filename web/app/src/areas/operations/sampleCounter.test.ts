@@ -58,6 +58,21 @@ it("omits prices, tax, payment and internal cost from the gift receipt", () => {
   expect(JSON.stringify(print.mock.calls[1][0])).not.toMatch(/\$|tax|card|11\.25|24\.00|25\.80/i);
 });
 
+it("keeps the cash handed over and change off the gift copy and out of sales totals", () => {
+  const { client } = store();
+  const print = vi.spyOn(paper, "printLedgerTable").mockReturnValue(true);
+  expect(() => sellAtCounter(client, slug, light, { ...sale, cash_tendered: "23.99" })).toThrow();
+  const receipt = sellAtCounter(client, slug, light, { ...sale, cash_tendered: "50.00" });
+  expect(receipt.amount_paid).toBe("24.00");
+  expect(() => sellAtCounter(client, slug, light, { ...sale, cash_tendered: "40" })).toThrow();
+  printShopReceipt(receipt, false);
+  printShopReceipt(receipt, true);
+  expect(print.mock.calls[0][0].rows.slice(-2)).toEqual([
+    ["Cash received", "", "", "$50.00"], ["Change", "", "", "$26.00"],
+  ]);
+  expect(print.mock.calls[1][0].rows).toEqual([[light.name, "1"]]);
+});
+
 it("refuses a mismatched amount or tenant without consuming inventory", () => {
   const { client, moves } = store();
   const original = moves();

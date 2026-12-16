@@ -15,6 +15,7 @@ export interface CounterSale {
   unit_cost: string;
   total_cost: string;
   payment: "cash" | "card";
+  cash_tendered?: string;
   tax_rate: string;
 }
 

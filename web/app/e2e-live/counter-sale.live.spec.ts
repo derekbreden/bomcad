@@ -28,6 +28,10 @@ test("a walk-in takes a paid light, with a gift receipt that Books can reprint",
     await expect(form.getByLabel("Unit price (USD)")).toHaveValue("24.00");
     await form.getByLabel("Sales tax (%)").fill("0");
     await expect(form).toContainText("Total $24.00");
+    await form.getByLabel("Cash received").fill("23.99");
+    await expect(form.getByRole("button", { name: "Record cash sale" })).toBeDisabled();
+    await form.getByLabel("Cash received").fill("50");
+    await expect(form).toContainText(/Change due\s*\$26\.00/);
     await page.screenshot({ path: info.outputPath("counter.png") });
     await page.setViewportSize({ width: 390, height: 844 });
     const fits = () => expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
@@ -41,7 +45,8 @@ test("a walk-in takes a paid light, with a gift receipt that Books can reprint",
     const id = response.request().postDataJSON().receipt_id;
     const paid = page.getByRole("dialog", { name: "Paid receipt" });
     await expect(paid).toContainText(id);
-    await expect(paid).toContainText(/Cash received\s*\$24\.00/);
+    await expect(paid).toContainText(/Cash received\s*\$50\.00/);
+    await expect(paid).toContainText(/Change due\s*\$26\.00/);
     await fits();
     await page.screenshot({ path: info.outputPath("paid-phone.png") });
     async function print(button: Locator, kind: string, name: string) {
@@ -54,7 +59,8 @@ test("a walk-in takes a paid light, with a gift receipt that Books can reprint",
     await paid.getByRole("button", { name: "Open in Books" }).click();
     const inspector = page.getByTestId("properties-inspector");
     await expect(inspector).toContainText("Firefly USB rear light");
-    await expect(inspector).toContainText(/Cash received\s*\$24\.00/);
+    await expect(inspector).toContainText(/Cash received\s*\$50\.00/);
+    await expect(inspector).toContainText(/Change given\s*\$26\.00/);
     await page.screenshot({ path: info.outputPath("books-phone.png") });
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.reload();
@@ -119,7 +125,7 @@ test("a walk-in takes a paid light, with a gift receipt that Books can reprint",
     await totals.getByLabel("Counted cash").fill("78.75");
     await expect(totals).toContainText("$0.25 short");
     await post("/books/op/books.counter.sale", {
-      ...response.request().postDataJSON(), receipt_id: "RCPT-SECOND", tax_rate: "7.5", amount_paid: "25.80", payment: "card",
+      ...response.request().postDataJSON(), receipt_id: "RCPT-SECOND", tax_rate: "7.5", amount_paid: "25.80", payment: "card", cash_tendered: undefined,
     });
     await totals.getByRole("button", { name: "Refresh receipts" }).click();
     await expect(totals).toContainText(/Total received\s*\$49\.80/);

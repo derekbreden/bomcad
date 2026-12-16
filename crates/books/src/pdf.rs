@@ -263,11 +263,16 @@ fn render_receipt(ws: &BooksWorkspace, invoice: &BooksInvoice, gift: bool) -> Er
         let money = |value| format!("{} {ccy}", format_amount(value, ccy));
         let tax = format!("Sales tax ({}%)", sale.tax_rate.normalize());
         let paid = format!("Paid by {}", sale.payment.label().to_lowercase());
-        doc.draw_totals_box(&[
+        let mut totals = vec![
             ("Subtotal", money(invoice.subtotal), false),
             (&tax, money(invoice.tax_amount), false),
             (&paid, money(invoice.amount_paid), true),
-        ]);
+        ];
+        if let Some(cash) = sale.cash_tendered {
+            totals.push(("Cash received", money(cash), false));
+            totals.push(("Change", money(cash - invoice.amount_paid), true));
+        }
+        doc.draw_totals_box(&totals);
     }
     let contact = build_from_lines(&branding, seller);
     if contact.len() > 1 {

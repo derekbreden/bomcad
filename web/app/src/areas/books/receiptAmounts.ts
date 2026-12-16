@@ -32,6 +32,14 @@ export function saleTotals(quantity: string, price: string, rate: string, curren
   return { subtotal: moneyString(subtotal, digits), tax: moneyString(tax, digits), paid: moneyString(subtotal + tax, digits) };
 }
 
+export function cashChange(paid: string, tendered: string, currency: string) {
+  const digits = currencyMinorUnits(currency);
+  const received = decimal(tendered.trim(), digits);
+  const total = decimal(paid, digits);
+  if (total === null || received === null || received < total) return null;
+  return { received: moneyString(received, digits), change: moneyString(received - total, digits) };
+}
+
 export function creditNumber() {
   const number = crypto.getRandomValues(new Uint32Array(1))[0].toString(16).toUpperCase().padStart(8, "0");
   return "CM-" + number;

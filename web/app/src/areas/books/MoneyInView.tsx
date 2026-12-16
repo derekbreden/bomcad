@@ -6,6 +6,7 @@ import { downloadInvoicePdf, type CounterSale } from "./invoicePdf";
 import { ReturnSale, remainingOnReceipt } from "./components/ReturnSale";
 import { CounterTotals } from "./components/CounterTotals";
 import { counterDays } from "./counterDays";
+import { cashChange } from "./receiptAmounts";
 import { ApplyCredit, creditAccounts } from "./components/ApplyCredit";
 import { RecordPaymentModal } from "./components/RecordPaymentModal";
 import { ServiceBilling } from "./components/ServiceBilling";
@@ -513,6 +514,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
     const exchange = inv.status === "Exchanged";
     const activity = inv.activity?.filter(entry => !inv.counterSale || entry.kind !== "payment");
     const amount = (value: string) => formatMoney(Math.abs(parseDecimal(value)), inv.counterSale?.currency);
+    const cash = inv.counterSale?.cash_tendered && cashChange(inv.total, inv.counterSale.cash_tendered, inv.counterSale.currency);
     const kind = exchange ? "Warranty exchange" : memo ? "Credit memo" : inv.counterSale ? "Counter sale" : "Customer invoice";
     inspect({
       id: inv.id,
@@ -537,7 +539,9 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
             ...(inv.taxAmount && parseDecimal(inv.taxAmount)
               ? [{ label: "Tax included", value: amount(inv.taxAmount), mono: true }] : []),
             ...(inv.counterSale ? [
-              { label: inv.counterSale.payment === "cash" ? "Cash received" : "Paid by card", value: amount(inv.paid ?? "0"), mono: true },
+              { label: inv.counterSale.payment === "cash" ? "Cash received" : "Paid by card",
+                value: amount(cash ? cash.received : inv.paid ?? "0"), mono: true },
+              ...(cash ? [{ label: "Change given", value: amount(cash.change), mono: true }] : []),
               { label: "Sold from", value: inv.counterSale.storage_location },
             ] : !memo && !exchange ? [
               { label: "Payments received", value: amount(inv.paid ?? "0"), mono: true },

@@ -104,6 +104,43 @@ impl Shop {
 }
 
 #[test]
+fn change_returns_to_the_customer_and_only_the_sale_amount_reaches_cash() {
+    let shop = Shop::open(4);
+    let before = shop.db.latest_seq().unwrap();
+    let mut request = sale();
+    for value in ["23.99", "50.001"] {
+        request["cash_tendered"] = json!(value);
+        assert!(shop.sell(request.clone()).is_err());
+    }
+    request["cash_tendered"] = json!("50");
+    request["payment"] = json!("card");
+    assert!(shop.sell(request.clone()).is_err());
+    assert_eq!(shop.db.latest_seq().unwrap(), before);
+    request["payment"] = json!("cash");
+    let invoice = shop.sell(request.clone()).unwrap();
+    let after = shop.db.latest_seq().unwrap();
+    assert_eq!(
+        invoice.counter_sale.as_ref().unwrap().cash_tendered,
+        Some(Decimal::from(50))
+    );
+    assert_eq!(invoice.amount_paid, Decimal::from(24));
+    assert_eq!(shop.sell(request.clone()).unwrap(), invoice);
+    request["cash_tendered"] = json!("40");
+    assert!(shop.sell(request).is_err());
+    assert_eq!(shop.db.latest_seq().unwrap(), after);
+    let ws = open_books_workspace(&shop.db, shop.dir.path(), &CompanyCode::new("BIKES")).unwrap();
+    let trial = build_finance_engine(&ws)
+        .unwrap()
+        .trial_balance(ws.store(), ws.company(), date())
+        .unwrap();
+    assert_eq!(trial.account_debit_minus_credit("1120"), Decimal::from(24));
+    assert_eq!(
+        list_customer_invoices(&ws, date()).unwrap().invoices,
+        vec![invoice]
+    );
+}
+
+#[test]
 fn cash_sale_uses_fifo_cost_and_reopens_as_a_paid_receipt_without_a_delivery() {
     let shop = Shop::open(4);
     let invoice = shop.sell(sale()).unwrap();

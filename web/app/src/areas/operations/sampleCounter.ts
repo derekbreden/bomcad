@@ -4,7 +4,7 @@ import { formatMoney, formatShortDate } from "../../lib/format";
 import type { StockMovementDto } from "../../types/domain";
 import { printLedgerTable } from "../books/components/booksExportUtils";
 import type { CounterSale } from "../books/invoicePdf";
-import { saleTotals } from "../books/receiptAmounts";
+import { cashChange, saleTotals } from "../books/receiptAmounts";
 import { sampleIssue } from "./InventorySample";
 import { refreshSampleSupply } from "./SalesSampleOrders";
 
@@ -33,6 +33,7 @@ export interface SaleRequest {
   tax_rate: string;
   amount_paid: string;
   payment: CounterSale["payment"];
+  cash_tendered?: string;
 }
 
 type ShopReceipt = Receipt & { status: "paid"; customer_name: string; grand_total: string; due_date: string };
@@ -52,13 +53,17 @@ export function sellAtCounter(
       tenant !== shop.slug || sale.company !== shop.code || sale.currency !== "USD") {
     throw new Error("Check the item, price and amount received.");
   }
+  if (sale.cash_tendered !== undefined &&
+      (sale.payment !== "cash" || !cashChange(totals.paid, sale.cash_tendered, sale.currency))) {
+    throw new Error("Check the cash received.");
+  }
   const receipts = shopReceipts(client, tenant);
   const previous = receipts.find(r => r.invoice_id === sale.receipt_id);
   if (previous) {
     const { date, counter_sale: saved, lines: [line] } = previous;
     if (date !== sale.date || line.quantity !== sale.quantity || line.unit_price !== sale.unit_price ||
         saved.part_id !== sale.part_id || saved.payment !== sale.payment || saved.tax_rate !== sale.tax_rate ||
-        saved.plant !== sale.plant || saved.storage_location !== sale.storage_location ||
+        saved.cash_tendered !== sale.cash_tendered || saved.plant !== sale.plant || saved.storage_location !== sale.storage_location ||
         saved.lot_id !== sale.lot_id || saved.serial_no !== sale.serial_no) {
       throw new Error("That receipt number belongs to a different sale.");
     }
@@ -74,6 +79,7 @@ export function sellAtCounter(
     lines: [{ description: item.name, quantity: sale.quantity, unit_price: sale.unit_price }],
     counter_sale: {
       company: sale.company, currency: sale.currency, payment: sale.payment, tax_rate: sale.tax_rate,
+      cash_tendered: sale.cash_tendered,
       plant: sale.plant, storage_location: sale.storage_location, lot_id: sale.lot_id, serial_no: sale.serial_no,
       part_id: item.partId, unit: item.unit, unit_cost: (cost / Number(sale.quantity)).toFixed(6),
       total_cost: cost.toFixed(2), stock_event_id: history!.movements[0].id,
@@ -89,6 +95,7 @@ export function printShopReceipt(receipt: Receipt, gift: boolean) {
   const sale = receipt.counter_sale;
   const item = receipt.lines[0];
   const money = (value: string) => formatMoney(value, sale.currency);
+  const cash = sale.cash_tendered && cashChange(receipt.amount_paid, sale.cash_tendered, sale.currency);
   return printLedgerTable({
     title: sampleCompanies.smb_general.name + (gift ? " · Gift receipt" : " · Paid receipt"),
     subtitle: [receipt.invoice_id, formatShortDate(receipt.date, true), "Sample"].join(" · "),
@@ -96,7 +103,8 @@ export function printShopReceipt(receipt: Receipt, gift: boolean) {
     rows: gift ? [[item.description, item.quantity]] : [
       [item.description, item.quantity, money(item.unit_price), money(receipt.subtotal)],
       ["Sales tax", "", "", money(receipt.tax_amount)],
-      [sale.payment === "cash" ? "Cash received" : "Paid by card", "", "", money(receipt.amount_paid)],
+      [sale.payment === "cash" ? "Paid by cash" : "Paid by card", "", "", money(receipt.amount_paid)],
+      ...(cash ? [["Cash received", "", "", money(cash.received)], ["Change", "", "", money(cash.change)]] : []),
     ],
     rightAlignCols: [1, 2, 3],
   });

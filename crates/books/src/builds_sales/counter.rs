@@ -53,6 +53,12 @@ pub struct CounterSale {
     #[serde(with = "rust_decimal::serde::str")]
     pub total_cost: Decimal,
     pub payment: CounterPayment,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub cash_tendered: Option<Decimal>,
     #[serde(with = "rust_decimal::serde::str")]
     pub tax_rate: Decimal,
 }
@@ -76,6 +82,8 @@ pub(crate) struct CounterSaleRequest {
     #[serde(deserialize_with = "de_decimal_flex")]
     amount_paid: Decimal,
     payment: CounterPayment,
+    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
+    cash_tendered: Option<Decimal>,
     #[serde(default)]
     confirmed: bool,
 }
@@ -145,6 +153,18 @@ impl CounterSaleRequest {
                 "Check the price, sales tax and amount paid. The totals differ.".into(),
             ));
         }
+        if let Some(cash) = self.cash_tendered {
+            if self.payment != CounterPayment::Cash {
+                return Err(ErpError::Validation(
+                    "Remove the cash amount for a card sale.".into(),
+                ));
+            }
+            if cash < self.amount_paid || cash != round_ccy(cash, ccy) {
+                return Err(ErpError::Validation(format!(
+                    "Enter enough cash to cover the total in {ccy}."
+                )));
+            }
+        }
         Ok(tax)
     }
 
@@ -158,6 +178,7 @@ impl CounterSaleRequest {
             && line.unit_price == self.unit_price
             && sale.tax_rate == self.tax_rate
             && sale.payment == self.payment
+            && sale.cash_tendered == self.cash_tendered
             && sale.part_id == self.part_id
             && sale.plant == self.plant
             && sale.storage_location == self.storage_location
@@ -262,6 +283,7 @@ impl CounterSaleRequest {
             unit_cost: UnitCost::from_total_and_qty(cost, self.quantity, ws.currency())?.amount(),
             total_cost: cost,
             payment: self.payment,
+            cash_tendered: self.cash_tendered,
             tax_rate: self.tax_rate,
         };
         Ok((issued, sale))
