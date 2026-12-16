@@ -82,15 +82,13 @@ export function OpeningStock({ tenant, company, currency, plants, plantNames, in
     setBusy(true);
     try {
       if (inBrowserSample) {
-        for (const { item, value } of review.entries) {
-          recordSampleMovement(client, {
-            tenant, company, currency, name: item.name, part: item.part_id, plant,
-            location: item.storage_location, lot: "", unit: item.unit, price: item.unit_cost, difference: item.qty,
-            reason: "Opening stock at " + item.storage_location, opening: true, date, value,
-            newItem: { id: item.part_id, company, sku: item.part_id, name: item.name, base_unit: item.unit,
-              kind: "purchased", standard_unit_cost_6dp: item.unit_cost, default_sell_price: item.sell_price ?? "0" },
-          });
-        }
+        recordSampleMovement(client, review.entries.map(({ item, value }) => ({
+          tenant, company, currency, name: item.name, part: item.part_id, plant,
+          location: item.storage_location, lot: "", unit: item.unit, price: item.unit_cost, difference: item.qty,
+          reason: "Opening stock at " + item.storage_location, opening: true, date, value,
+          newItem: { id: item.part_id, company, sku: item.part_id, name: item.name, base_unit: item.unit,
+            kind: "purchased" as const, standard_unit_cost_6dp: item.unit_cost, default_sell_price: item.sell_price ?? "0" },
+        })));
         onSaved(review.entries.length, review.total, plant);
       } else {
         const result = await bomcadApi.postOpeningStock(tenant, {

@@ -5,6 +5,8 @@ import { loadBrowserRecords } from "../../data/browserRecords";
 import { sampleCompanies } from "../../lib/studios";
 import { AppStateProvider } from "../../state/AppStateContext";
 import { InventoryRemnantsView } from "./InventoryRemnantsView";
+import { recordSampleMovement, type SampleLedger } from "./InventorySample";
+import type { LedgerMovementsResponse } from "../../types/domain";
 
 vi.mock("../../lib/browserSample", async (original) => ({
   ...await original<typeof import("../../lib/browserSample")>(), inBrowserSample: true,
@@ -27,6 +29,40 @@ function startTrial() {
   );
   return client;
 }
+
+it("publishes one complete opening sheet and leaves every shelf untouched on a late conflict", () => {
+  const client = new QueryClient();
+  loadBrowserRecords(client);
+  const { slug: tenant, code: company } = sampleCompanies.smb_general;
+  const catalog = ["master", tenant, "items"];
+  const ledger = ["ledger-stock", tenant];
+  const history = ["ledger-movements", tenant, ""];
+  const initial = client.getQueryData<SampleLedger>(ledger) ?? client.getQueryDefaults(ledger).initialData as SampleLedger;
+  const batch = Array.from({ length: 1500 }, (_, i) => {
+    const part = "Kit-" + i;
+    return {
+      tenant, company, part, name: part, plant: "US01-01", location: "Wall", lot: "", unit: "ea",
+      currency: "USD", price: "5.20", difference: "2", reason: "Opening stock", opening: true, value: "10.40",
+      newItem: { id: part, company, sku: part, name: part, base_unit: "ea", kind: "purchased" as const,
+        standard_unit_cost_6dp: "5.20", default_sell_price: "13.50" },
+    };
+  });
+  const save = vi.spyOn(client, "setQueryData");
+  expect(() => recordSampleMovement(client, [...batch, { ...batch[0], part: "kit-0" }])).toThrow("Row 1501");
+  expect(() => recordSampleMovement(client, [...batch, { ...batch[0], company: "OTHER" }])).toThrow("same company");
+  expect(save).not.toHaveBeenCalled();
+  recordSampleMovement(client, batch);
+  expect(save.mock.calls.filter(([key]) => key[0] === catalog[0])).toHaveLength(1);
+  const after = client.getQueryData<SampleLedger>(ledger)!;
+  expect(after.positions).toHaveLength(initial.positions.length + 1500);
+  expect(Number(after.total_value) - Number(initial.total_value)).toBeCloseTo(15600);
+  const moves = client.getQueryData<LedgerMovementsResponse>(history)!.movements;
+  expect(moves[0].part_id).toBe("Kit-1499");
+  expect(moves[1499].part_id).toBe("Kit-0");
+  expect(new Set(moves.map(m => m.id)).size).toBe(moves.length);
+  expect(() => recordSampleMovement(client, batch)).toThrow("Already in the catalog");
+  expect(client.getQueryData(ledger)).toBe(after);
+});
 
 it("shares a trial count across the shelf, movement history and catalog for this visit only", async () => {
   const requests = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected network call"));

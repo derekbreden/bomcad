@@ -58,35 +58,77 @@ interface Movement {
   receipt?: string;
 }
 
-export function recordSampleMovement(client: QueryClient, count: Movement) {
-  const { tenant, company, part, plant, location, lot, name, unit, price, difference, newItem, receipt } = count;
+export function recordSampleMovement(client: QueryClient, input: Movement | Movement[]) {
+  const counts = Array.isArray(input) ? input : [input];
+  if (!counts.length) return;
+  const { tenant, company } = counts[0];
   const catalogKey = ["master", tenant, "items"];
   const stockKey = ["ops-multi-plant-stock", tenant, company];
   const ledgerKey = ["ledger-stock", tenant];
   const historyKey = ["ledger-movements", tenant, ""];
-  const catalog = read<{ items: { id: string }[] }>(client, catalogKey);
+  const catalog = read<{ items: { id: string; data: ItemRecord }[] }>(client, catalogKey);
   const ledger = read<SampleLedger>(client, ledgerKey);
   const stock = read<SampleStock>(client, stockKey);
   const history = client.getQueryData<{ movements: StockMovementDto[] }>(historyKey)?.movements ?? [];
   if (!catalog || !ledger || !stock) throw new Error("Open Inventory again to load the sample company.");
-  const found = catalog.items.some(row => row.id === part);
-  if (newItem ? found : !found || (!receipt && initialSampleParts(client, tenant).has(part) && !history.some(row => row.part_id === part))) {
-    throw new Error("Choose a part number of your own for the sample count.");
+  const existing = new Set(catalog.items.map(row => row.id));
+  const used = new Set(catalog.items.flatMap(row => [row.id, row.data.sku].map(id => id.toLowerCase())));
+  const original = initialSampleParts(client, tenant);
+  const added = new Set(history.map(row => row.part_id));
+  const changed = new Set<string>();
+  const updates = counts.map((count, i) => {
+    const { part, newItem, receipt } = count;
+    if (count.company !== company || count.tenant !== tenant || (newItem && newItem.company !== company)) {
+      throw new Error("Choose items from the same company.");
+    }
+    if (newItem) {
+      if (used.has(part.toLowerCase()) || used.has(newItem.sku.toLowerCase())) {
+        throw new Error("Row " + (i + 1) + " (" + part + ") · Already in the catalog.");
+      }
+      used.add(part.toLowerCase());
+      used.add(newItem.sku.toLowerCase());
+    } else if (!existing.has(part) || (!receipt && original.has(part) && !added.has(part))) {
+      throw new Error("Choose a part number of your own for the sample count.");
+    }
+    if (changed.has(part)) throw new Error("Use one row per item.");
+    changed.add(part);
+    return stockUpdate(count, ledger, stock, history.length + i + 1);
+  });
+  const replaced = new Set(updates.map(u => u.prior));
+  const positions = [...ledger.positions.filter(p => !replaced.has(p)), ...updates.map(u => u.position)];
+  const parts = [...stock.parts.filter(p => !changed.has(p.part_id)), ...updates.map(u => u.summary)];
+  const movements = [...updates.map(u => u.movement).reverse(), ...history];
+  const delta = updates.reduce((sum, u) => sum + cents(u.change), 0);
+  const items = counts.flatMap(({ newItem }) => newItem ? [{ id: newItem.id, data: newItem, version: 1, archived: false }] : []);
+  if (items.length) {
+    client.setQueryData(catalogKey, { ...catalog, items: [...catalog.items, ...items], total: catalog.items.length + items.length });
   }
+  client.setQueryData(ledgerKey, {
+    ...ledger, positions, unified_positions: positions, position_count: positions.length,
+    total_value: ((cents(Number(ledger.total_value)) + delta) / 100).toFixed(2),
+    unrestricted_value: ((cents(Number(ledger.unrestricted_value)) + delta) / 100).toFixed(2),
+  });
+  client.setQueryData(stockKey, { ...stock, parts });
+  client.setQueryData(historyKey, { company, movements, count: movements.length });
+  refreshSampleSupply(client, tenant, company);
+}
+
+function stockUpdate(count: Movement, ledger: SampleLedger, stock: SampleStock, seq: number) {
+  const { company, part, plant, location, lot, name, unit, price, difference, newItem, receipt } = count;
   const matches = (p: SamplePosition) => p.part_id === part && p.plant === plant
     && p.storage_location === location && (p.lot_id ?? "") === lot;
-  const prior = ledger.positions.find(matches);
+  const prior = newItem ? undefined : ledger.positions.find(matches);
   const quantity = String(Number((Number(prior?.on_hand ?? 0) + Number(difference)).toFixed(6)));
   const total = count.value ?? (receipt ? Number(prior?.total_value ?? 0) + Number(difference) * Number(price)
     : Number(quantity) * Number(price)).toFixed(2);
   const cost = receipt && Number(quantity) > 0 ? (Number(total) / Number(quantity)).toFixed(6) : price;
   const change = Number(total) - Number(prior?.total_value ?? 0);
-  const positions = [...ledger.positions.filter((p) => !matches(p)), {
+  const position = {
     kind: "standard", company, plant, part_id: part, storage_location: location,
     bucket: { kind: "unrestricted" }, lot_id: lot || null, base_unit: unit, serial_no: null,
     on_hand: quantity, reserved: "0", available: quantity, unit_cost: cost, total_value: total,
-  }];
-  const available = stock.parts.find(s => s.part_id === part);
+  };
+  const available = newItem ? undefined : stock.parts.find(s => s.part_id === part);
   const byPlant = stock.plants.map(({ plant_id, name }) => {
     const prev = available?.by_plant.find(p => p.plant_id === plant_id);
     if (prev) {
@@ -95,8 +137,9 @@ export function recordSampleMovement(client: QueryClient, count: Movement) {
       return { ...prev, unrestricted: add(prev.unrestricted), available: add(prev.available),
         net_atp: add(prev.net_atp), transferable_qty: add(prev.transferable_qty) };
     }
-    const onHand = positions.filter((p) => p.part_id === part && p.plant === plant_id)
-      .reduce((sum, p) => sum + Number(p.on_hand), 0).toString();
+    const elsewhere = newItem ? 0 : ledger.positions.reduce((sum, p) =>
+      p !== prior && p.part_id === part && p.plant === plant_id ? sum + Number(p.on_hand) : sum, 0);
+    const onHand = String(roundQty(elsewhere + (plant === plant_id ? Number(quantity) : 0)));
     return {
       plant_id, plant_name: name, unrestricted: onHand, available: onHand, net_atp: onHand,
       transferable_qty: onHand, quarantined: "0", reserved: "0", in_transit_in: "0",
@@ -110,24 +153,13 @@ export function recordSampleMovement(client: QueryClient, count: Movement) {
   };
   const reference = receipt || (count.opening ? "OPENING" : "COUNT");
   const movement: StockMovementDto = {
-    id: `${receipt ? "RCV" : reference}-${history.length + 1}`, seq: history.length + 1, date: count.date ?? todayIsoDate(), recorded_at: new Date().toISOString(),
+    id: `${receipt ? "RCV" : reference}-${seq}`, seq, date: count.date ?? todayIsoDate(), recorded_at: new Date().toISOString(),
     movement_type: receipt ? "GoodsReceipt" : count.opening ? "OpeningStock" : "CycleCountAdjustment",
     sap_code: receipt ? "101" : count.opening ? "561" : Number(difference) > 0 ? "701" : "702", part_id: part,
     plant, sloc: location, lot_id: lot || null, qty: difference, unit, unit_cost: price, total_value: Math.abs(change).toFixed(2),
     currency: count.currency, reference, reason: count.reason, actor: "Sample", reversed: false,
   };
-  if (newItem) {
-    const items = [...catalog.items, { id: part, data: newItem, version: 1, archived: false }];
-    client.setQueryData(catalogKey, { ...catalog, items, total: items.length });
-  }
-  client.setQueryData(ledgerKey, {
-    ...ledger, positions, unified_positions: positions, position_count: positions.length,
-    total_value: (Number(ledger.total_value) + change).toFixed(2),
-    unrestricted_value: (Number(ledger.unrestricted_value) + change).toFixed(2),
-  });
-  client.setQueryData(stockKey, { ...stock, parts: [...stock.parts.filter((p) => p.part_id !== part), summary] });
-  client.setQueryData(historyKey, { company, movements: [movement, ...history], count: history.length + 1 });
-  refreshSampleSupply(client, tenant, company);
+  return { prior, position, summary, movement, change };
 }
 
 interface SampleIssue {
