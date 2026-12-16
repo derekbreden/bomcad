@@ -471,7 +471,9 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
   const handleDownloadInvoicePdf = useCallback(async (inv: RichInvoiceRow, gift = false) => {
     if (shop) {
       const receipt = shopReceipts(queryClient, activeTenant).find(row => row.invoice_id === inv.id);
-      if (receipt) printShopReceipt(receipt, gift);
+      if (!receipt || !printShopReceipt(receipt, gift)) {
+        pushToast({ tone: "warn", title: "Couldn’t open the receipt", detail: "Allow pop-ups and try again." });
+      }
       return;
     }
     if (!isLiveServerConnected) {

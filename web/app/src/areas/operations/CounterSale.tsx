@@ -130,7 +130,10 @@ export function CounterSaleDrawer({ company, currency, item, onClose, onOrder, o
   };
 
   const download = async (receipt: Receipt, gift: boolean) => {
-    if (inBrowserSample) return printShopReceipt(receipt, gift);
+    if (inBrowserSample) {
+      setError(printShopReceipt(receipt, gift) ? "" : "Couldn’t open the receipt. Allow pop-ups and try again.");
+      return;
+    }
     try {
       await downloadInvoicePdf(activeTenant, receipt.invoice_id, receipt.date, gift ? "gift-receipt" : "receipt", company);
     } catch (err) {
@@ -161,6 +164,7 @@ export function CounterSaleDrawer({ company, currency, item, onClose, onOrder, o
             <strong>{sale.counter_sale.payment === "cash" ? "Cash received" : "Paid by card"}</strong>
             <strong className="money">{money(sale.amount_paid)}</strong>
           </div>
+          {error && <p role="alert">{error}</p>}
           <div className="stock-entry-pair">
             <button type="button" className="btn btn-primary" onClick={() => void download(sale, false)}>{inBrowserSample ? "Print receipt" : "Receipt PDF"}</button>
             <button type="button" className="btn" onClick={() => void download(sale, true)}>{inBrowserSample ? "Print gift receipt" : "Gift receipt PDF"}</button>

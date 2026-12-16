@@ -34,6 +34,7 @@ it("keeps one paid receipt, the exact stock issue and the extra stock on its own
   const order = { ...sale, storage_location: "Workshop", lot_id: "B" };
   const receipt = sellAtCounter(client, slug, light, order);
   expect(sellAtCounter(client, slug, light, order)).toEqual(receipt);
+  expect(() => sellAtCounter(client, slug, light, { ...order, payment: "card" })).toThrow(/different sale/);
   expect(shopReceipts(client, slug)).toEqual([receipt]);
   expect(shopReceipts(client, sampleCompanies.enterprise_mfg.slug)).toEqual([]);
   expect(receipt.counter_sale.total_cost).toBe("12.00");
@@ -64,4 +65,14 @@ it("refuses a mismatched amount or tenant without consuming inventory", () => {
   expect(() => sellAtCounter(client, "other", light, sale)).toThrow();
   expect(moves()).toEqual(original);
   expect(shopReceipts(client, slug)).toEqual([]);
+});
+
+it("never sends the cash register screen to the gift printer if the receipt cannot open", () => {
+  const { client } = store();
+  const receipt = sellAtCounter(client, slug, light, sale);
+  const screen = vi.spyOn(window, "print").mockImplementation(() => {});
+  vi.spyOn(HTMLIFrameElement.prototype, "contentWindow", "get").mockReturnValue(null);
+  vi.spyOn(window, "open").mockReturnValue(null);
+  expect(printShopReceipt(receipt, true)).toBe(false);
+  expect(screen).not.toHaveBeenCalled();
 });

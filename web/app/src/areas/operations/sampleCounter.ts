@@ -54,7 +54,16 @@ export function sellAtCounter(
   }
   const receipts = shopReceipts(client, tenant);
   const previous = receipts.find(r => r.invoice_id === sale.receipt_id);
-  if (previous) return previous;
+  if (previous) {
+    const { date, counter_sale: saved, lines: [line] } = previous;
+    if (date !== sale.date || line.quantity !== sale.quantity || line.unit_price !== sale.unit_price ||
+        saved.part_id !== sale.part_id || saved.payment !== sale.payment || saved.tax_rate !== sale.tax_rate ||
+        saved.plant !== sale.plant || saved.storage_location !== sale.storage_location ||
+        saved.lot_id !== sale.lot_id || saved.serial_no !== sale.serial_no) {
+      throw new Error("That receipt number belongs to a different sale.");
+    }
+    return previous;
+  }
   const [cost] = sampleIssue(client, tenant, sale.company, sale.plant, [{
     part: item.partId, unit: item.unit, quantity: Number(sale.quantity), shelf: sale,
   }], sale.receipt_id, "shipment");

@@ -179,6 +179,7 @@ export function splitCheckbookPayeeAndMemo(
 export function formatCheckbookRef(rawRef: string | null | undefined): string {
   if (!rawRef) return "—";
   const ref = rawRef.trim();
+  if (ref.startsWith("PCMARS:")) return ref.slice("PCMARS:".length).trim() || "—";
   if (!ref || ref.includes(":")) return "—";
 
   if (/^#?\d{2,10}$/.test(ref)) {
@@ -298,8 +299,8 @@ export function printLedgerTable(options: {
 </body>
 </html>`;
 
+  const iframe = document.createElement("iframe");
   try {
-    const iframe = document.createElement("iframe");
     iframe.style.position = "fixed";
     iframe.style.width = "0";
     iframe.style.height = "0";
@@ -316,16 +317,13 @@ export function printLedgerTable(options: {
       window.setTimeout(() => iframe.remove(), 1500);
       return true;
     }
-    iframe.remove();
   } catch {
-    // Fallback to popup without `noopener,noreferrer`.
+    // Try the same document in a separate print window.
   }
+  iframe.remove();
 
   const win = window.open("", "_blank", "width=1024,height=760");
-  if (!win) {
-    window.print();
-    return false;
-  }
+  if (!win) return false;
   win.document.open();
   win.document.write(docHtml);
   win.document.close();
