@@ -150,6 +150,23 @@ impl CounterSale {
         }
     }
 
+    pub(crate) fn returned_quantity(&self, line_no: usize) -> Decimal {
+        self.returns
+            .iter()
+            .filter(|r| r.line_no == line_no)
+            .map(|r| r.quantity)
+            .sum()
+    }
+
+    pub(crate) fn repeated_parts(&self) -> std::collections::BTreeSet<&str> {
+        let mut seen = std::collections::BTreeSet::new();
+        self.items()
+            .iter()
+            .map(|item| item.part_id.as_str())
+            .filter(|&part| !seen.insert(part))
+            .collect()
+    }
+
     pub(super) fn project(&mut self, subtotal: Decimal, tax: Decimal, returns: Vec<ReceiptReturn>) {
         if let CounterStock::Single(item) = &mut self.stock {
             item.subtotal = subtotal;

@@ -382,9 +382,8 @@ pub fn list_movements(
     });
 
     let mut movements: Vec<Value> = Vec::new();
-    let mut deliveries = BTreeMap::new();
-    let mut oldest_delivery = None;
-    for ev in events {
+    let mut deliveries = BTreeMap::<EventId, Vec<usize>>::new();
+    for ev in &events {
         if ev.event_type == "stock.batch_dates_recorded" || !ev.event_type.starts_with("stock.") {
             continue;
         }
@@ -433,9 +432,13 @@ pub fn list_movements(
             (None, Some(_)) => payload.base_qty.abs(),
             _ => payload.base_qty,
         };
-        if payload.movement_type == MovementType::SalesDelivery {
-            deliveries.insert(ev.id.to_string(), movements.len());
-            oldest_delivery = ev.seq;
+        let issue = match payload.movement_type {
+            MovementType::SalesDelivery => Some(ev.id),
+            _ if ev.event_type == "stock.rma_restocked" => ev.causation_id,
+            _ => None,
+        };
+        if let Some(id) = issue {
+            deliveries.entry(id).or_default().push(movements.len());
         }
         movements.push(json!({
             "id": ev.id.to_string(),
@@ -465,26 +468,29 @@ pub fn list_movements(
     }
 
     if !deliveries.is_empty() {
-        // Checkout records the invoice after the issue in the same transaction.
-        // A shipment can have the same reference as a receipt.
+        // A return can refer to an issue outside this page of movements.
+        let oldest_delivery = events.iter().rfind(|ev| deliveries.contains_key(&ev.id));
         for invoice in db.query(&EventFilter {
             company: Some(company.clone()),
             event_type: Some("books.invoice_recorded".into()),
-            since_seq: oldest_delivery,
+            since_seq: oldest_delivery.and_then(|ev| ev.seq),
             ..Default::default()
         })? {
             let sale = &invoice.payload["counter_sale"];
             let items = sale["items"].as_array().into_iter().flatten();
             for line in std::iter::once(sale).chain(items) {
-                let Some(&row) = line["stock_event_id"].as_str().and_then(|id| deliveries.get(id))
-                else {
+                let Ok(issue) = EventId::deserialize(&line["stock_event_id"]) else {
                     continue;
                 };
-                movements[row]["counter_receipt"] = json!({
-                    "id": &invoice.aggregate_id,
-                    "date": invoice.payload["date"],
-                    "order_id": sale["pickup"]["order_id"],
-                });
+                if let Some(rows) = deliveries.get(&issue) {
+                    for &row in rows {
+                        movements[row]["counter_receipt"] = json!({
+                            "id": &invoice.aggregate_id,
+                            "date": invoice.payload["date"],
+                            "order_id": sale["pickup"]["order_id"],
+                        });
+                    }
+                }
             }
         }
     }

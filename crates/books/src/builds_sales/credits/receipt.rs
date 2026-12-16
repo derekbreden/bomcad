@@ -18,6 +18,7 @@ fn first_line() -> usize {
 pub(super) struct ReturnStock {
     pub plant: PlantId,
     pub item: CounterItem,
+    pub unit_price: Decimal,
     pub value: Decimal,
 }
 
@@ -95,12 +96,7 @@ pub(super) fn return_to_receipt(
             "Use the item and original location on the receipt.".into(),
         ));
     }
-    let returned: Decimal = sale
-        .returns
-        .iter()
-        .filter(|r| r.line_no == line_no)
-        .map(|r| r.quantity)
-        .sum();
+    let returned = sale.returned_quantity(line_no);
     let remaining = line.quantity - returned;
     if remaining.is_zero() {
         return Err(ErpError::Validation(format!(
@@ -148,6 +144,9 @@ pub(super) fn return_to_receipt(
             .unwrap_or_else(|| invoice.revenue_account.as_str().to_owned()),
     );
     req.description = format!("{} · Receipt {id}", line.description);
+    if sale.repeated_parts().contains(item.part_id.as_str()) {
+        req.description.push_str(&format!(" · Line {line_no}"));
+    }
     for identifier in item.identifiers() {
         req.description.push_str(" · ");
         req.description.push_str(&identifier);
@@ -180,6 +179,7 @@ pub(super) fn return_to_receipt(
     Ok(ReturnStock {
         item: item.clone(),
         plant: sale.plant,
+        unit_price: line.unit_price,
         value,
     })
 }

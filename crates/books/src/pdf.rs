@@ -10,7 +10,7 @@ use bomcad_docs_pdf::{
     QtyBreakTier, QuoteKind, QuoteLineItem, QuotePdfDoc, QuotePricing, TableColumn, TableRow,
     format_amount, format_unit_price, render_quote_pdf,
 };
-use bomcad_erp_core::{CompanyBranding, ErpError, ErpResult, EventFilter, EventStore};
+use bomcad_erp_core::{CompanyBranding, ErpError, ErpResult, EventFilter, EventStore, Qty, Unit};
 use bomcad_finance::ReceivableAction;
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -207,6 +207,16 @@ pub(crate) fn render_invoice_pdf(
     Ok((format!("invoice-{invoice_id}.pdf"), render_invoice(ws, inv)?))
 }
 
+fn receipt_quantity(qty: Qty) -> String {
+    match qty.unit {
+        Unit::Ea => qty.value.normalize().to_string(),
+        Unit::Pair | Unit::Set | Unit::Pack | Unit::Roll if qty.value != Decimal::ONE => {
+            format!("{qty}s")
+        }
+        _ => qty.to_string(),
+    }
+}
+
 fn render_receipt(ws: &BooksWorkspace, invoice: &BooksInvoice, gift: bool) -> ErpResult<Vec<u8>> {
     let sale = invoice.counter_sale.as_ref()
         .filter(|sale| !invoice.lines.is_empty() && sale.items().len() == invoice.lines.len())
@@ -243,16 +253,34 @@ fn render_receipt(ws: &BooksWorkspace, invoice: &BooksInvoice, gift: bool) -> Er
         ]);
     }
     let mut rows = Vec::with_capacity(invoice.lines.len());
-    for (line, item) in invoice.lines.iter().zip(sale.items()) {
+    let repeated = sale.repeated_parts();
+    for (index, (line, item)) in invoice.lines.iter().zip(sale.items()).enumerate() {
+        let line_no = index + 1;
         let mut description = line.description.clone();
+        if repeated.contains(item.part_id.as_str()) {
+            description.push_str(&format!(" · Line {line_no}"));
+        }
         for identifier in item.identifiers() {
             description.push('\n');
             description.push_str(&identifier);
         }
+        let sold = Qty::new(line.quantity, item.unit);
+        let returned = Qty::new(sale.returned_quantity(line_no), item.unit);
+        if !returned.is_zero() {
+            let remaining = sold.checked_sub(returned)?;
+            if remaining.is_zero() {
+                description.push_str("\nReturned in full");
+            } else {
+                description.push_str(&format!(
+                    "\n{} returned · {} remaining",
+                    receipt_quantity(returned), receipt_quantity(remaining)
+                ));
+            }
+        }
         let mut cells = vec![
             CellContent::Monospace(line.part_id.clone()),
             CellContent::Text(description),
-            CellContent::Monospace(format!("{} {}", line.quantity.normalize(), item.unit)),
+            CellContent::Monospace(receipt_quantity(sold)),
         ];
         if !gift {
             cells.extend([
@@ -634,6 +662,7 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
         (!l.is_service && !part.is_empty()).then(|| part.to_string())
     };
     let has_parts = inv.lines.iter().any(|l| part_of(l).is_some());
+    let qty_width = if inv.returned_unit.is_some() { 88.0 } else { 50.0 };
     let mut columns = Vec::new();
     if has_parts {
         columns.push(TableColumn::new("Item", 96.0, Align::Left));
@@ -641,18 +670,23 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
     columns.extend([
         TableColumn::new(
             if linked_shipment.is_some() { "Description / Rev / Lot" } else { "Description" },
-            if has_parts { 224.0 } else { 320.0 },
+            (if has_parts { 274.0 } else { 370.0 }) - qty_width,
             Align::Left,
         ),
-        TableColumn::new("Qty", 50.0, Align::Right),
-        TableColumn::new(if credit { "Unit credit" } else { "Unit Price" }, 80.0, Align::Right),
+        TableColumn::new("Qty", qty_width, Align::Right),
+        TableColumn::new(if credit && inv.returned_unit.is_none() { "Unit credit" } else { "Unit price" }, 80.0, Align::Right),
         TableColumn::new("Amount", 90.0, Align::Right),
     ]);
     let rows: Vec<TableRow> = inv
         .lines
         .iter()
         .map(|l| {
-            let line_total = round_ccy(l.quantity * l.unit_price, ccy);
+            // A split return carries the receipt's price and its exact share of rounded cents.
+            let line_total = if inv.returned_unit.is_some() {
+                inv.subtotal.abs()
+            } else {
+                round_ccy(l.quantity * l.unit_price, ccy)
+            };
 
             let mut desc = l.description.clone();
             let mut tags = Vec::new();
@@ -679,9 +713,13 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
             if has_parts {
                 cells.push(CellContent::Monospace(part_of(l).unwrap_or_default()));
             }
+            let quantity = match inv.returned_unit {
+                Some(unit) => receipt_quantity(Qty::new(l.quantity, unit)),
+                None => l.quantity.normalize().to_string(),
+            };
             cells.extend([
                 CellContent::Text(desc),
-                CellContent::Monospace(l.quantity.normalize().to_string()),
+                CellContent::Monospace(quantity),
                 CellContent::Monospace(format_unit_price(l.unit_price, ccy)),
                 CellContent::Monospace(format_amount(line_total, ccy)),
             ]);
@@ -809,6 +847,16 @@ mod tests {
 
     fn dec(s: &str) -> Decimal {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn receipt_counts_name_the_package_and_measures_keep_their_fraction() {
+        for unit in [Unit::Pack, Unit::Pair, Unit::Roll, Unit::Set] {
+            assert_eq!(receipt_quantity(Qty::new(dec("1.00"), unit)), format!("1 {unit}"));
+            assert_eq!(receipt_quantity(Qty::new(dec("2"), unit)), format!("2 {unit}s"));
+        }
+        assert_eq!(receipt_quantity(Qty::each(2)), "2");
+        assert_eq!(receipt_quantity(Qty::new(dec("12.345678"), Unit::Cm)), "12.345678 cm");
     }
 
     fn extract_pdf_text(pdf: &[u8]) -> String {

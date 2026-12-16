@@ -280,7 +280,7 @@ pub fn record_customer_credit_v3(
         part_id: returned_part,
         description: description.clone(),
         quantity: units,
-        unit_price: sub / units,
+        unit_price: receipt_stock.as_ref().map_or_else(|| sub / units, |r| r.unit_price),
         is_service: req.rma_restock.is_none(),
     }];
     if grand > Decimal::ZERO {
@@ -304,6 +304,7 @@ pub fn record_customer_credit_v3(
     };
     let invoice = BooksInvoice {
         counter_sale: None,
+        returned_unit: receipt_stock.map(|stock| stock.item.unit),
         invoice_id: credit_id.into(),
         date: req.date,
         due_date: req.date,
@@ -711,6 +712,23 @@ impl CreditPosting<'_> {
             lot,
             serial,
         );
+        let item = if let Some(db) = ws.tenant_db() {
+            db.with_reader(|conn| MasterStore::get::<ItemRecord>(conn, part.as_str()))?
+                .filter(|item| &item.data.company == ws.company())
+                .map(|item| item.data)
+        } else {
+            None
+        };
+        if receipt.is_some()
+            && (item.as_ref().is_some_and(|i| i.base_unit != unit)
+                || ledger.positions().any(|p| {
+                    p.key.part_id == part && !p.on_hand.is_zero() && p.base_unit != unit
+                }))
+        {
+            return Err(ErpError::Validation(format!(
+                "Check the stock unit for {part}. The receipt uses {unit}."
+            )));
+        }
         let shipment =
             nonempty(&rma.shipment_id).or_else(|| original.and_then(|i| i.shipment_id.as_deref()));
         let cost = if let Some(cost) = rma.unit_cost {
@@ -739,7 +757,7 @@ impl CreditPosting<'_> {
         };
         let unit_cost = UnitCost::new(cost, ccy).amount();
         let value = receipt.map_or_else(|| round_ccy(rma.quantity * unit_cost, ccy), |r| r.value);
-        if value <= Decimal::ZERO {
+        if value < Decimal::ZERO || (value.is_zero() && receipt.is_none()) {
             return Err(ErpError::Validation(format!(
                 "Enter a positive unit cost for {part}."
             )));
@@ -791,6 +809,7 @@ impl CreditPosting<'_> {
                 serde_json::Value::Null,
             )
             .with_occurred_at(occurred);
+            stock.causation_id = receipt.map(|r| r.item.stock_event_id);
             let journal = JournalEntry {
                 id: format!("{prefix}-{id}"),
                 company: ws.company().clone(),
@@ -852,14 +871,7 @@ impl CreditPosting<'_> {
             })?;
             store.append(&[stock, journal_event])?;
         }
-        let item = if let Some(db) = ws.tenant_db() {
-            db.with_reader(|conn| MasterStore::get::<ItemRecord>(conn, part.as_str()))?
-                .filter(|item| &item.data.company == ws.company())
-                .map(|item| item.data.name)
-        } else {
-            None
-        };
-        Ok(item.unwrap_or_else(|| format!("Returned {part}")))
+        Ok(item.map(|i| i.name).unwrap_or_else(|| format!("Returned {part}")))
     }
 
     fn replace(&self, replacement: &str) -> ErpResult<String> {

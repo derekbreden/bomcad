@@ -26,6 +26,8 @@ use serde_json::{Value, from_value, json};
 
 #[path = "counter_sales/basket.rs"]
 mod basket;
+#[path = "counter_sales/measured.rs"]
+mod measured;
 
 struct Shop {
     dir: tempfile::TempDir,
@@ -175,15 +177,18 @@ fn tube_sale(id: &str, payment: &str, available: &str, amount: &str) -> Value {
 }
 
 fn receipt_text(ws: &BooksWorkspace, id: &str, gift: bool) -> String {
+    document_text(ws, id, if gift { "gift-receipt" } else { "receipt" })
+}
+
+fn document_text(ws: &BooksWorkspace, id: &str, kind: &str) -> String {
     let response = dispatch_json_with_workspace(
         ws,
         "books.invoices.pdf",
         json!({
-            "invoice_id":id, "as_of":date(), "gift":gift,
+            "invoice_id":id, "as_of":date(), "gift":kind == "gift-receipt",
         }),
     )
     .unwrap();
-    let kind = if gift { "gift-receipt" } else { "receipt" };
     assert_eq!(response["filename"], format!("{kind}-{id}.pdf"));
     let pdf = base64::engine::general_purpose::STANDARD
         .decode(response["pdf_base64"].as_str().unwrap())

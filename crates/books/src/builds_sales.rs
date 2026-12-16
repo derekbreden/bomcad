@@ -199,6 +199,7 @@ fn default_one() -> Decimal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BooksStockPositionView {
     pub part_id: PartId,
+    pub base_unit: Unit,
     pub inventory_class: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lot_id: Option<LotId>,
@@ -218,6 +219,8 @@ pub struct BooksStockReport {
     pub positions: Vec<BooksStockPositionView>,
     #[serde(with = "rust_decimal::serde::str")]
     pub total_units: Decimal,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub measured_quantities: BTreeMap<Unit, Decimal>,
     #[serde(with = "rust_decimal::serde::str")]
     pub total_stock_value: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
@@ -430,6 +433,8 @@ impl From<CreateEstimateRequest> for CreateEstimateV2Request {
 pub struct BooksInvoice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counter_sale: Option<CounterSale>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returned_unit: Option<Unit>,
     pub invoice_id: String,
     pub date: NaiveDate,
     pub due_date: NaiveDate,
@@ -1769,18 +1774,22 @@ pub fn list_stock(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<BooksStock
 
     let mut positions = Vec::new();
     let mut total_units = Decimal::ZERO;
+    let mut measured_quantities = BTreeMap::new();
     for pos in ledger.non_zero_positions() {
-        total_units += pos.on_hand;
+        if pos.base_unit.dimension() == bomcad_erp_core::Dimension::Count {
+            total_units += pos.on_hand;
+        } else {
+            *measured_quantities.entry(pos.base_unit).or_default() += pos.on_hand;
+        }
         positions.push(BooksStockPositionView {
             part_id: pos.key.part_id.clone(),
+            base_unit: pos.base_unit,
             inventory_class: format!("{:?}", pos.inventory_class),
             lot_id: pos.key.lot_id.clone(),
             serial_no: pos.key.serial_no.clone(),
             on_hand: pos.on_hand,
             total_value: pos.total_value(),
-            average_unit_cost: pos
-                .average_unit_cost()
-                .map(|c| crate::types::fmt_money_2(c)),
+            average_unit_cost: pos.average_unit_cost().map(|c| c.round_dp(6).to_string()),
         });
     }
 
@@ -1788,6 +1797,7 @@ pub fn list_stock(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<BooksStock
         as_of,
         positions,
         total_units,
+        measured_quantities,
         total_stock_value: ledger.total_stock_value(),
         total_wip_value: ledger.total_wip_value(),
         gl_inventory_balance: recon.gl_inventory_total,
@@ -3063,6 +3073,7 @@ fn prepare_invoice(
 
     let invoice = BooksInvoice {
         counter_sale,
+        returned_unit: None,
         invoice_id: inv_id,
         date: req.date,
         due_date,
@@ -4302,6 +4313,7 @@ pub fn list_customer_invoices(
         }
         invoices.push(BooksInvoice {
             counter_sale: m.counter_sale,
+            returned_unit: None,
             payment_link_url: links
                 .remove(&m.invoice_id)
                 .filter(|(amount, _)| open_amt > Decimal::ZERO && *amount == open_amt)
@@ -4363,6 +4375,7 @@ pub fn list_customer_invoices(
         let activity = ledger.activity.remove(&id).unwrap_or_default();
         invoices.push(BooksInvoice {
             counter_sale: None,
+            returned_unit: None,
             status: document_status(&it, &activity).into(),
             invoice_id: it.invoice_id.clone(),
             date: it.issue_date,
