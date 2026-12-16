@@ -91,7 +91,7 @@ export function NewCapaDrawer({ ncrId, reports, eco, onClose }: {
       onClose={onClose}
       title="Open corrective and preventive action"
       subtitle={`${eco ? eco.eco_id + " · " + eco.part_id + " · " : ""}Opening date · ${formatShortDate(todayIsoDate(), true)}`}
-      width="lg"
+      width="xl"
       testId="quality-capa-drawer"
       footer={
         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
@@ -111,7 +111,12 @@ export function NewCapaDrawer({ ncrId, reports, eco, onClose }: {
         </div>
       }
     >
-      <form id="quality-capa-form" onSubmit={(e) => void handleCreateCapa(e)} className="form-grid">
+      <form
+        id="quality-capa-form"
+        onSubmit={(e) => void handleCreateCapa(e)}
+        className="form-grid"
+        style={{ gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))" }}
+      >
         {error && <div role="alert" className="banner banner-error" style={{ gridColumn: "1 / -1" }}>{error}</div>}
         <div className="field">
           <label htmlFor="capa-ncr">Non-conformance report</label>
