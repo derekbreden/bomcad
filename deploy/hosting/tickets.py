@@ -60,6 +60,8 @@ def update(owner, ticket, before, now):
 
     if added("replied"):
         investigate("First reply recorded in the private inbox.")
+    elif before.get("follow_up") and not now["follow_up"] and not added("confirmed") and not added("asked"):
+        investigate("Reply recorded in the private inbox.")
     if added("invited"):
         note("Private invitation created for the verified owner.")
     if added("first_day"):
@@ -85,6 +87,13 @@ def update(owner, ticket, before, now):
         investigate("New reply waiting in the private inbox.")
 
 
+def inbox_state(request, state):
+    fields = ("opened", "replied", "invited", "first_day", "release", "reached",
+              "asked", "confirmed", "follow_up")
+    return dict(request=request, hosted=bool(state["domain"]),
+                **{key: state[key] for key in fields if state[key] is not None})
+
+
 def sync(db, owner):
     rows = db.execute("""SELECT r.*, o.invited, o.asked, c.first_day, t.checkpoint,
                           (SELECT count(*) FROM mail m WHERE m.request=r.id) AS messages
@@ -93,7 +102,7 @@ def sync(db, owner):
                           LEFT JOIN tickets t ON t.request=r.id ORDER BY r.id""").fetchall()
     pending = []
     for row in rows:
-        state = {key: row[key] for key in ("messages", "replied", "invited", "first_day", "release",
+        state = {key: row[key] for key in ("messages", "opened", "replied", "invited", "first_day", "release",
                                             "domain", "reached", "asked", "confirmed", "follow_up")}
         if json.dumps(state) != row["checkpoint"]:
             pending.append((row, state))
@@ -103,14 +112,20 @@ def sync(db, owner):
     for row, state in pending:
         token = sha256(row["message_id"].encode()).hexdigest()
         ticket = known.get(token)
+        inbox = inbox_state(row["id"], state)
         if not ticket:
             subject = " ".join(row["subject"].split()).encode("utf-8")
             title = subject[:240].decode("utf-8", "ignore") or "Customer question"
             ticket = owner.request(ISSUES, dict(project_key="SUP", title=title,
                 description=f"Private inbox · Request #{row['id']}", labels=["inbox"],
-                custom_fields={"conversation": token}))["issue"]
+                custom_fields={"conversation": token, "private_inbox": inbox}))["issue"]
         previous = json.loads(row["checkpoint"] or "{}") if token in known else {}
         update(owner, ticket, previous, state)
+        if ticket["custom_fields"].get("private_inbox") != inbox:
+            path = ISSUES + "/" + ticket["key"]
+            latest = owner.request(path)["issue"]
+            owner.request(path, dict(expected_version=latest["version"],
+                          custom_fields={**latest["custom_fields"], "private_inbox": inbox}), method="PATCH")
         with db:
             db.execute("INSERT OR REPLACE INTO tickets VALUES (?,?,?)",
                        (row["id"], ticket["key"], json.dumps(state)))

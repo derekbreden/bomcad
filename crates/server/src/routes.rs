@@ -69,6 +69,7 @@ pub fn route_table() -> RouteTable {
         .route("/api/tenants/{tenant}/issues", post(issues::create_issue), gate::tenant_write(), doc("issues", "create_issue", "Create an issue"))
         .route("/api/tenants/{tenant}/issues/{issue_key}", get(issues::get_issue), gate::tenant_read(), doc("issues", "get_issue", "Get full issue detail"))
         .route("/api/tenants/{tenant}/issues/{issue_key}", patch(issues::update_issue), gate::tenant_write(), doc("issues", "update_issue", "Update issue fields with CAS check"))
+        .route("/api/tenants/{tenant}/issues/{issue_key}/contacts", post(issues::record_contact), gate::tenant_human_write(), doc("issues", "record_support_contact", "Record a private support contact or schedule the next one"))
         .route("/api/tenants/{tenant}/issues/{issue_key}/transition", post(issues::transition_issue), gate::tenant_write(), doc("issues", "transition_issue", "Transition an issue through its project workflow"))
         .route("/api/tenants/{tenant}/issues/{issue_key}/comments", post(issues::add_comment), gate::tenant_write(), doc("issues", "add_issue_comment", "Post a comment on an issue"))
         .route("/api/tenants/{tenant}/issues/{issue_key}/links", post(issues::add_link), gate::tenant_write(), doc("issues", "add_issue_link", "Link an issue to another issue or Bomcad entity"))

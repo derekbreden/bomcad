@@ -390,6 +390,8 @@ export function formatActivityAction(
   if (action === "transitioned") {
     return `${field && field !== "status" ? field + " · " : ""}${mapVal(oldValue)} → ${mapVal(newValue)}`;
   }
+  if (action === "contact") return field ? field.toLowerCase() : "recorded contact";
+  if (field === "custom_fields") return "updated ticket details";
   if (action === "commented") return "posted a comment";
   if (action === "linked") return `added link ${newValue ?? ""}`.trim();
   if (action === "unlinked") return `removed link ${oldValue ?? ""}`.trim();

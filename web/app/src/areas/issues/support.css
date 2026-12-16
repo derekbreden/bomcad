@@ -1,0 +1,37 @@
+.support-desk { container-type: inline-size; min-width: 0; }
+.support-tools { display: flex; gap: 8px; align-items: center; margin-bottom: 16px; }
+.support-tools .select { width: 145px; }
+.support-tools .input { max-width: 330px; min-width: 0; }
+.support-desk h3 { font-size: var(--fs-sm); margin: 16px 0 6px; }
+.support-row { appearance: none; color: var(--ink-primary); background: transparent; border: 0; border-top: 1px solid var(--line-default);
+  cursor: pointer; width: 100%; padding: 14px 0; text-align: left; display: grid; gap: 10px 22px;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, .86fr) minmax(0, 1fr); font: inherit; font-size: var(--fs-sm); }
+.support-row:hover, .support-row:focus-visible { background: var(--bg-subtle); }
+.support-row:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.support-row > span, .support-project, .support-message { display: grid; gap: 4px; align-content: start; overflow-wrap: anywhere; min-width: 0; }
+.support-row strong { font-weight: 590; }
+.support-row .support-subject strong { color: var(--accent-ink); font-size: 14px; }
+.support-row small, .support-message small, .support-project small { font-size: var(--fs-xs); color: var(--ink-secondary); }
+.support-row .support-promise { line-height: 1.4; }
+.support-due { font-variant-numeric: tabular-nums; }
+@container (max-width: 710px) {
+  .support-tools .select { width: 122px; flex-shrink: 0; padding-inline: 7px; }
+  .support-tools .input { font-size: 13px; }
+  .support-tools { gap: 5px; margin-bottom: 10px; }
+  .support-desk h3 { margin-top: 12px; }
+  .support-row { grid-template-columns: 1fr; padding-block: 10px; gap: 6px; }
+  .support-row .support-action { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
+  .support-row .support-promise { gap: 1px; border-left: 2px solid var(--line-default); padding-left: 8px; }
+}
+.support-message, .support-contact { font-size: var(--fs-sm); }
+.support-message p { white-space: pre-wrap; margin: 0; }
+.support-owner { display: flex; align-items: center; max-width: 100%; gap: 4px; }
+.support-owner .select { width: 155px; max-width: 55vw; }
+.support-planned { padding: 10px 12px; border-radius: var(--radius-md); background: var(--bg-subtle); }
+.support-record { padding-bottom: 10px; border-bottom: 1px solid var(--line-default); }
+.support-record .btn-link, .support-contact .btn-link { min-height: 32px; padding-inline: 3px; }
+.support-contact { background: var(--bg-subtle); border-radius: var(--radius-md); padding: 12px; }
+.support-contact input { min-width: 0; }
+.work-form label.support-next { display: inline-flex; flex-direction: row; align-items: center; }
+.support-history summary { font-size: var(--fs-sm); color: var(--accent-ink); cursor: pointer; padding-block: 4px; }
+.support-history .support-message { padding-block: 10px; border-top: 1px solid var(--line-default); }

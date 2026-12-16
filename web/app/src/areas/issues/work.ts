@@ -33,6 +33,7 @@ export const workBoard: Board = sampleWork ? {
   getBoard: async (...args) => (await trialWork(args[0])).issues.getBoard(...args),
   createIssue: async (...args) => (await trialWork(args[0])).issues.createIssue(...args),
   getIssue: async (...args) => (await trialWork(args[0])).issues.getIssue(...args),
+  recordContact: async (...args) => (await trialWork(args[0])).issues.recordContact(...args),
   transitionIssue: async (...args) => (await trialWork(args[0])).issues.transitionIssue(...args),
   addComment: async (...args) => (await trialWork(args[0])).issues.addComment(...args),
   updateProject: async (...args) => (await trialWork(args[0])).issues.updateProject(...args),

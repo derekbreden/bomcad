@@ -11,7 +11,7 @@ use crate::engine::{
 };
 use crate::model::{
     CreateIssueRequest, Issue, IssueDetail, IssueFilter, IssuePage, IssueType, SprintState,
-    StatusCategory, TransitionIssueRequest, UpdateIssueRequest,
+    StatusCategory, TransitionIssueRequest, UpdateIssueRequest, WorkflowPreset,
 };
 use crate::query::compile_filter;
 use crate::relations::insert_link_in_tx;
@@ -153,6 +153,7 @@ impl IssueEngine {
 
             crate::review::check_submission(tx, &project, &mut req)?;
             crate::purchase::check_submission(&project, &req)?;
+            crate::support::check_fields(&req.custom_fields, None)?;
             let assembly = crate::review::assembly_link(&req);
             let initial = initial_status(&project.workflow)?;
             let parent_key = clean_optional(req.parent_key.as_deref())
@@ -293,6 +294,9 @@ impl IssueEngine {
 
             crate::review::check_edit(&issue, &req)?;
             crate::purchase::check_edit(&issue, &req)?;
+            if let Some(fields) = &req.custom_fields {
+                crate::support::check_fields(fields, Some(&issue))?;
+            }
             let mut changed = false;
             let mut issue_type_changed = false;
 
@@ -641,6 +645,14 @@ impl IssueEngine {
             crate::purchase::record(tx, &mut issue, actor, &req, now)?;
             let verified = crate::release::record_check(tx, &project, &mut issue, actor, &req, now)?;
 
+            let support = project.workflow.follows(WorkflowPreset::Support);
+            let comment = clean_optional(req.comment.as_deref()).map(|body| {
+                let internal = support || verified || issue.custom_fields.contains_key("purchase");
+                insert_comment_in_tx(tx, &issue.key, actor, &body, internal, now)
+            }).transpose()?;
+            if support {
+                crate::support::stage(&mut issue, actor, now, &req.action, comment.as_ref().map(|c| c.id.as_str()))?;
+            }
             let next_version = issue.version + 1;
             let resolved_at = if validated.target_status.category == StatusCategory::Done {
                 Some(format_utc(now))
@@ -676,11 +688,6 @@ impl IssueEngine {
                 Some(validated.target_status.key.clone()),
                 now,
             )?;
-
-            if let Some(body) = clean_optional(req.comment.as_deref()) {
-                let internal = verified || issue.custom_fields.contains_key("purchase");
-                insert_comment_in_tx(tx, &issue.key, actor, &body, internal, now)?;
-            }
 
             emit_issue_event(
                 tx,

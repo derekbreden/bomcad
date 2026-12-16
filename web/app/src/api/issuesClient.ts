@@ -335,6 +335,8 @@ export interface UpdateIssueRequest {
   custom_fields?: Record<string, unknown>;
 }
 
+export type RecordContactRequest = OpenApiSchemas["RecordContactRequest"];
+
 export interface TransitionIssueRequest {
   expected_version: number;
   action: string;
@@ -516,6 +518,9 @@ export const issuesApi = {
       method: "POST",
       body,
     }),
+
+  recordContact: (tenant: string, issueKey: string, body: RecordContactRequest) =>
+    apiRequest<IssueDetail>(`/tenants/${enc(tenant)}/issues/${enc(issueKey)}/contacts`, { method: "POST", body }),
 
   addComment: (tenant: string, issueKey: string, body: AddCommentRequest) =>
     apiRequest<IssueComment>(`/tenants/${enc(tenant)}/issues/${enc(issueKey)}/comments`, {

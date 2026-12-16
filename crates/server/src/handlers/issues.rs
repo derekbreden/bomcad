@@ -11,7 +11,7 @@ use bomcad_issues::{
     DecideReleaseRequest, ReleaseDecision, ReleaseReview, ReleaseTicket,
     Deployment, RecordDeploymentRequest, RecordReplyRequest, ReleaseDelivery, ReleaseFollowUps,
     ReportFollowUp, ReportReply,
-    AdjustPurchaseBudgetRequest, BudgetEntry, BudgetPurchase, PurchaseBudget,
+    AdjustPurchaseBudgetRequest, BudgetEntry, BudgetPurchase, PurchaseBudget, ContactAction, RecordContactRequest,
     SprintVelocityEntry, StatusCategory, TransitionIssueRequest, UpdateIssueRequest,
     UpdateProjectRequest, Workflow, WorkflowPreset, WorkflowStatus, WorkflowTransition,
 };
@@ -267,6 +267,15 @@ pub async fn transition_issue(
     JsonBody(req): JsonBody<TransitionIssueRequest>,
 ) -> ApiResult<IssueDetail> {
     let detail = IssueEngine::transition_issue(&ctx.db, ctx.actor(), &path.issue_key, req)?;
+    Ok(ApiOk::ok(detail).with_tenant(ctx.tenant()))
+}
+
+pub async fn record_contact(
+    ctx: TenantContext,
+    PathParams(path): PathParams<IssuePath>,
+    JsonBody(req): JsonBody<RecordContactRequest>,
+) -> ApiResult<IssueDetail> {
+    let detail = IssueEngine::record_contact(&ctx.db, ctx.actor(), &path.issue_key, req)?;
     Ok(ApiOk::ok(detail).with_tenant(ctx.tenant()))
 }
 
@@ -816,6 +825,16 @@ impl_object_schema!(TransitionIssueRequest, "TransitionIssueRequest", {
     "comment": Option<String> => opt,
     "budget_available_cents": Option<i64> => opt,
     "fit_verification": Option<FitVerification> => opt,
+});
+
+impl_enum_schema!(ContactAction, "ContactAction", ["plan", "reply", "ask", "withdraw"]);
+
+impl_object_schema!(RecordContactRequest, "RecordContactRequest", {
+    "expected_version": u64,
+    "action": ContactAction,
+    "note": Option<String> => opt,
+    "next_at": Option<DateTime<Utc>> => opt,
+    "next_step": Option<String> => opt,
 });
 
 impl_object_schema!(AddCommentRequest, "AddCommentRequest", {

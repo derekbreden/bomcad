@@ -44,15 +44,45 @@
       {
         "title": "Printed invoice cuts off the service address",
         "description": "Willow Court needs the full building and unit on the invoice. The last line disappears on the printed copy.",
+        "assignee_id": "Lena Ford",
+        "contact": {
+          "action": "plan", "minutes": 60,
+          "next_step": "Call Willow Court and check the printed unit number on the revised invoice."
+        },
         "steps": [
-          { "action": "Investigate", "comment": "Confirmed the address is intact on screen. The print layout fits only two lines." },
-          { "action": "Record release", "comment": "Portal 4.8 now wraps the address on the printed invoice. The Cedar building test shows all three lines." }
+          { "action": "Investigate", "by": "Lena Ford", "comment": "Confirmed the address is intact on screen. The print layout fits only two lines." },
+          { "action": "Record release", "by": "Lena Ford", "comment": "Portal 4.8 now wraps the address on the printed invoice. The Cedar building test shows all three lines." }
         ]
       },
       {
         "title": "Can we move Tuesday’s route when it rains?",
         "description": "Oakridge wants to know who to call and whether the rest of the visits will keep their usual dates.",
         "steps": []
+      },
+      {
+        "title": "Where can I find the crew’s photos?",
+        "description": "The library needs the photos from the last visit before signing off on the work.",
+        "assignee_id": "Sam Bell",
+        "steps": [
+          { "action": "Record answer", "by": "Sam Bell", "comment": "Explained how to open Photos on the completed visit." }
+        ],
+        "contact": {
+          "action": "ask", "minutes": 1440,
+          "note": "Asked the librarian whether both photos are visible.",
+          "next_step": "Check back if the library still needs the photos."
+        }
+      },
+      {
+        "title": "Two appointment reminders for the same visit",
+        "description": "Elm Court gets a second text after the visit is moved. They asked for a call before the next reminder.",
+        "assignee_id": "Sam Bell",
+        "steps": [
+          { "action": "Investigate", "by": "Sam Bell", "comment": "The calendar shows one visit. Comparing the two reminder times." }
+        ],
+        "contact": {
+          "action": "plan", "minutes": -45,
+          "next_step": "Call Elm Court about the duplicate reminder."
+        }
       }
     ]
   }

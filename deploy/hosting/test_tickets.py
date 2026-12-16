@@ -31,8 +31,12 @@ class Support(unittest.TestCase):
                     self.assertEqual(ticket["title"], "修理" * 40)
                     self.assertEqual(ticket["status"], status)
                     detail = owner.request(tickets.ISSUES + "/SUP-1")
-                    for text in ("Private record", OWNER, "order@example.org", "#access="):
+                    inbox = ticket["custom_fields"]["private_inbox"]
+                    self.assertEqual(inbox["request"], number)
+                    self.assertEqual(inbox["opened"], db.execute("SELECT opened FROM request").fetchone()[0])
+                    for text in ("Private record", OWNER, DOMAIN, "order@example.org", "#access="):
                         self.assertNotIn(text, json.dumps(detail))
+                    return inbox
 
                 expect("new")
                 with db:
@@ -41,22 +45,26 @@ class Support(unittest.TestCase):
                 desk.advance(db, number, "reply")
                 expect("in_progress")
                 desk.advance(db, number, "ship", "2.2.0", DOMAIN, release)
-                expect("released")
+                published = expect("released")
+                self.assertEqual(published["release"], "2.2.0")
+                self.assertTrue(published["hosted"])
+                self.assertNotIn("reached", published)
                 with self.assertRaises(ValueError):
                     desk.advance(db, number, "confirm")
                 expect("released")
                 desk.check_company(db, DOMAIN, public_status, private_status)
-                expect("follow_up")
+                self.assertIn("reached", expect("follow_up"))
                 desk.advance(db, number, "ask")
-                expect("follow_up")
+                self.assertIn("asked", expect("follow_up"))
                 desk.advance(db, number, "confirm")
                 expect("closed")
                 self.assertIn("SUP-1", desk.render(db, root, sample=True).read_text())
             desk.receive(db, note("again", True, sender=OWNER))
             with tickets.board(db, root, binary) as owner:
-                expect("in_progress")
+                self.assertIn("follow_up", expect("in_progress"))
                 self.assertIn("Reply waiting", desk.render(db, root, sample=True).read_text())
                 desk.advance(db, number, "reply")
+                self.assertNotIn("follow_up", expect("in_progress"))
                 desk.advance(db, number, "confirm")
                 expect("closed")
             db.close()

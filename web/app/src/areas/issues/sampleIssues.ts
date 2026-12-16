@@ -5,6 +5,7 @@ import type {
 import { sampleCompanies, type SampleProfile } from "../../lib/studios";
 import type { QuoteStudy } from "../engineering/quoteStudy";
 import type { TenantMemberDto } from "../../types/domain";
+import { recordContact, supportLog, type ContactKind } from "./support";
 import { sampleBudgets } from "./sampleBudgets";
 import { sampleRelease } from "./sampleRelease";
 import { listSampleIssues } from "./sampleIssueList";
@@ -20,7 +21,7 @@ import { blockerText, needsBlockerCleared, startsHere } from "./ticketActions";
 
 type BoardActions = Pick<typeof issuesApi,
   "listProjects" | "createProject" | "updateProject" | "getBoard" | "getMetrics" |
-  "listIssues" | "createIssue" | "getIssue" | "updateIssue" | "transitionIssue" | "addComment" |
+  "listIssues" | "createIssue" | "getIssue" | "updateIssue" | "transitionIssue" | "recordContact" | "addComment" |
   "addLink" | "removeLink" | "listSprints" | "createSprint" | "startSprint" | "completeSprint" | "releaseReview" | "decideRelease"
   | "purchaseBudgets" | "adjustPurchaseBudget"
   | "releaseFollowUps" | "recordDeployment" | "recordReleaseReply"
@@ -168,6 +169,7 @@ export function sampleIssues(today: string, profile: SampleProfile = "local_serv
       detail.issue.sprint_id = projectSprints(project.key).find((s) => s.id === parent.sprint_id && s.state !== "completed")?.id ?? null;
     }
     validate(detail.issue);
+    if ("support_log" in detail.issue.custom_fields) throw new Error("Use a support action to record contact.");
     checkPurchase(detail.issue, followsPreset(project.workflow, "capex"));
     const custom = detail.issue.custom_fields;
     if ("review_log" in custom || "fit_verification" in custom) throw new Error("Only a review action can record a decision.");
@@ -248,11 +250,16 @@ export function sampleIssues(today: string, profile: SampleProfile = "local_serv
         action: step.name, by, actorId: by, at, note, ...(proof && { fit_verification: structuredClone(proof) }),
       }];
     }
+    const support = followsPreset(projectFor(issue.project_key).workflow, "support");
     activity(detail, "transitioned", step.name, issue.status, step.to, by);
     setStatus(detail, step.to);
     issue.resolution = open(issue) ? null : step.outcome ?? request.resolution ?? "done";
     issue.version++;
-    if (request.comment?.trim()) addComment(detail, request.comment.trim(), by, !!issue.custom_fields.purchase || verification, at);
+    const comment = request.comment?.trim() ? addComment(detail, request.comment.trim(), by,
+      support || !!issue.custom_fields.purchase || verification, at) : undefined;
+    if (support) issue.custom_fields.support_log = [...supportLog(issue), {
+      kind: "stage", action: step.name, by, actorId: by, at, commentId: comment?.id,
+    }];
     refreshActions();
     return read(detail);
   };
@@ -362,6 +369,9 @@ export function sampleIssues(today: string, profile: SampleProfile = "local_serv
           (issue.title !== updated.title || issue.description !== updated.description || issue.issue_type !== updated.issue_type))) {
         throw new Error("The submitted revision and signed decisions are read-only.");
       }
+      if (["support_log", "conversation"].some(k => JSON.stringify(issue.custom_fields[k]) !== JSON.stringify(updated.custom_fields[k]))) {
+        throw new Error("Keep the original conversation and support history.");
+      }
       checkPurchase(updated, followsPreset(projectFor(issue.project_key).workflow, "capex"), issue);
       if (patch.custom_fields) updated.custom_fields = structuredClone(patch.custom_fields);
       validate(updated);
@@ -370,6 +380,15 @@ export function sampleIssues(today: string, profile: SampleProfile = "local_serv
       }
       if (add_logged_minutes) activity(detail, "updated", "logged_minutes", issue.logged_minutes, updated.logged_minutes);
       detail.issue = updated;
+      return read(detail);
+    },
+    recordContact: async (_, key, request) => {
+      const detail = find(key);
+      const board = projectFor(detail.issue.project_key);
+      if (board.archived || !followsPreset(board.workflow, "support")) throw new Error("Choose an open support ticket.");
+      checkVersion(detail.issue, request.expected_version);
+      recordContact(detail.issue, request, "You", now());
+      activity(detail, "contact", request.action, null, request.next_at);
       return read(detail);
     },
     transitionIssue: async (_, key, request) => transition(find(key), request),
@@ -418,13 +437,20 @@ export function sampleIssues(today: string, profile: SampleProfile = "local_serv
     }
     for (const board of decisions) {
       const project = addProject(board.project as Omit<CreateProjectRequest, "company">);
-      for (const { steps, ...ticket } of board.tickets) {
-        const seedSteps: (Omit<TransitionIssueRequest, "expected_version"> & { by?: string })[] = steps;
+      for (const entry of board.tickets) {
+        const { steps: seedSteps, contact, ...ticket } = entry as Omit<CreateIssueRequest, "project_key"> & {
+          steps: (Omit<TransitionIssueRequest, "expected_version"> & { by?: string })[];
+          contact?: { action: ContactKind; note?: string; minutes: number; next_step: string };
+        };
         const detail = addIssue({ ...ticket, project_key: project.key }, undefined, seedSteps[0]?.by);
         for (const { by, ...step } of seedSteps) {
           if (by) names.add(by);
           transition(detail, { ...step, expected_version: detail.issue.version }, by);
         }
+        if (contact) recordContact(detail.issue, {
+          action: contact.action, note: contact.note, next_step: contact.next_step,
+          next_at: new Date(Date.now() + contact.minutes * 60000).toISOString(), expected_version: detail.issue.version,
+        }, detail.issue.assignee_id ?? "You", now());
       }
     }
   }

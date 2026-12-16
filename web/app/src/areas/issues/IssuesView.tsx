@@ -19,6 +19,7 @@ import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import { outsideSprint } from "./release";
 import { ReleasePanel } from "./ReleaseReview";
+import { SupportDesk } from "./SupportDesk";
 import { PurchaseCard } from "./PurchaseDecision";
 import { budgetFor, purchase } from "./purchase";
 import { PurchaseBudgets, usePurchaseBudgets } from "./PurchaseBudgets";
@@ -31,7 +32,7 @@ import {
   RESOLUTION_LABELS, STATUS_CATEGORY_LABELS, statusCategoryColor,
 } from "./issueLabels";
 
-type IssuesTab = "board" | "budgets" | "release" | "backlog" | "list" | "metrics";
+type IssuesTab = "follow-ups" | "board" | "budgets" | "release" | "backlog" | "list" | "metrics";
 type ListSortKey = "key" | "title" | "priority" | "status" | "due" | "points";
 
 const LIST_LINKED_ENTITY_KINDS: LinkedEntityKind[] = [
@@ -720,7 +721,7 @@ function TicketBoard() {
     return () => window.removeEventListener("resize", resize);
   }, []);
 
-  const [view, setActiveTab] = useState<IssuesTab>("board");
+  const [view, setActiveTab] = useState<IssuesTab>();
   const [selectedProjectKey, setSelectedProjectKey] = useState("");
   const [pendingProjectFromHint, setPendingProjectFromHint] = useState<string | null>(null);
   const [selectedSprintId, setSelectedSprintId] = useState("");
@@ -756,7 +757,7 @@ function TicketBoard() {
     const start = consumeNavHint("bomcad.issues.firstProjectStart");
     if (start) setFirstWorkflow(firstPreset(start));
     const project = consumeNavHint("bomcad.issues.focusProjectKey");
-    if (project) { setPendingProjectFromHint(project); setSelectedIssueKey(null); setSelectedSprintId(""); setActiveTab("board"); }
+    if (project) { setPendingProjectFromHint(project); setSelectedIssueKey(null); setSelectedSprintId(""); setActiveTab(undefined); }
     const search = consumeNavHint("bomcad.issues.search");
     if (search) {
       clearListFilters();
@@ -802,7 +803,9 @@ function TicketBoard() {
   const purchases = !!activeProject && followsPreset(activeProject.workflow, "capex");
   const [selectedBudget, setSelectedBudget] = useState("");
   const budgets = usePurchaseBudgets(activeTenant, queriesEnabled && purchases ? activeProjectKey : undefined);
-  const activeTab = (view === "release" && !software || view === "budgets" && !purchases) ? "board" : view;
+  const support = !!activeProject && followsPreset(activeProject.workflow, "support");
+  const activeTab = (!view || view === "release" && !software || view === "budgets" && !purchases || view === "follow-ups" && !support)
+    ? support ? "follow-ups" : "board" : view;
   usePageAddress(activeTenant, activeProjectKey && !pendingProjectFromHint
     ? issueHash(activeProjectKey, selectedIssueKey) : undefined);
   const members = membersQuery.data?.members ?? [];
@@ -825,6 +828,8 @@ function TicketBoard() {
   const boardQuery = useQuery({
     queryKey: ["issues", activeTenant, "board", activeProjectKey, selectedSprintId],
     queryFn: () => workBoard.getBoard(activeTenant, activeProjectKey, selectedSprintId || undefined),
+    refetchInterval: support && !inBrowserSample && activeTab === "follow-ups" ? 60000 : false,
+    refetchOnWindowFocus: support ? "always" : true,
     enabled: queriesEnabled && Boolean(activeProjectKey), retry: false,
   });
   const followUps = useQuery({
@@ -1099,7 +1104,7 @@ function TicketBoard() {
       <div className="view-header ticket-heading">
         <div className="page-header-left" style={{ alignItems: "center" }}>
           <h1 className="view-title">Ticket board</h1>
-          <select className="select inline-select" aria-label="Select ticket project" data-testid="issues-project-select" value={activeProjectKey} onChange={(e) => { setSelectedProjectKey(e.target.value); setSelectedSprintId(""); if (view === "release" || view === "budgets") setActiveTab("board"); setFilterStatus(""); setAllProjects(false); }}>
+          <select className="select inline-select" aria-label="Select ticket project" data-testid="issues-project-select" value={activeProjectKey} onChange={(e) => { setSelectedProjectKey(e.target.value); setSelectedSprintId(""); setActiveTab(undefined); setFilterStatus(""); setAllProjects(false); }}>
             {projects.map((p) => <option key={p.key} value={p.key}>{p.key} · {p.name}{p.archived ? " (archived)" : ""}</option>)}
           </select>
           {!narrow && totals}
@@ -1125,6 +1130,7 @@ function TicketBoard() {
 
       <div className="subtabs" role="tablist" aria-label="Ticket views">
         {([
+          ...(support ? [{ id: "follow-ups", label: "Follow-ups", testId: "issues-tab-follow-ups" }] : []),
           { id: "board", label: "Board", testId: "issues-tab-board" },
           ...(purchases ? [{ id: "budgets", label: "Budgets", testId: "issues-tab-budgets" }] : []),
           ...(software ? [{ id: "release", label: "Release", count: repliesDue, testId: "issues-tab-release" }] : []),
@@ -1149,6 +1155,10 @@ function TicketBoard() {
         />
       )}
 
+      {activeTab === "follow-ups" && support && <SupportDesk key={activeTenant + "/" + activeProjectKey}
+        tickets={board?.columns.flatMap(c => c.issues) ?? []} members={memberNames} onOpen={setSelectedIssueKey}
+        onCreate={canWrite ? () => setCreateIssueOpen(true) : undefined}
+        error={boardQuery.isError} refreshing={boardQuery.isFetching} refresh={() => void boardQuery.refetch()} />}
       {activeTab === "budgets" && purchases && <PurchaseBudgets key={activeProjectKey}
         tenant={activeTenant} project={activeProjectKey} selected={selectedBudget} choose={setSelectedBudget}
         open={setSelectedIssueKey} canWrite={canWrite} create={() => setCreateIssueOpen(true)} />}
@@ -1159,7 +1169,7 @@ function TicketBoard() {
             members={members} names={memberNames} statusNames={statusNames} canWrite={canWrite}
             openTicket={key => {
               const project = key.split("-")[0];
-              if (project !== activeProjectKey) { setSelectedProjectKey(project); setSelectedSprintId(""); setActiveTab("board"); }
+              if (project !== activeProjectKey) { setSelectedProjectKey(project); setSelectedSprintId(""); setActiveTab(undefined); }
               setSelectedIssueKey(key);
             }}
             selectSprint={setSelectedSprintId} refresh={invalidateIssues}
@@ -1362,7 +1372,7 @@ function TicketBoard() {
 
       <CreateProjectModal open={Boolean(createProjectOpen)} tenant={activeTenant} company={activeCompany} members={members} onClose={() => setCreateProjectOpen(false)} onCreated={(created) => { setCreateProjectOpen(false); setSelectedProjectKey(created.key); invalidateIssues(); }} />
       {activeProject && <ProjectSettingsModal open={projectSettingsOpen} tenant={activeTenant} project={activeProject} members={members} canWrite={canWrite} onClose={() => setProjectSettingsOpen(false)} onUpdated={() => { setProjectSettingsOpen(false); invalidateIssues(); }} />}
-      <CreateIssueModal open={createIssueOpen} tenant={activeTenant} projects={projects} defaultProjectKey={activeProjectKey} sprints={sprints} defaultSprintId={createIssueSprintId !== undefined ? createIssueSprintId : (activeBoardSprint?.state === "completed" ? null : activeBoardSprint?.id ?? null)} defaultParentKey={null} members={members} onClose={() => setCreateIssueOpen(false)} onCreated={(detail) => { setCreateIssueOpen(false); setSelectedProjectKey(detail.issue.project_key); if (purchase(detail.issue)) setSelectedIssueKey(detail.issue.key); invalidateIssues(); }} />
+      <CreateIssueModal open={createIssueOpen} tenant={activeTenant} projects={projects} defaultProjectKey={activeProjectKey} sprints={sprints} defaultSprintId={createIssueSprintId !== undefined ? createIssueSprintId : (activeBoardSprint?.state === "completed" ? null : activeBoardSprint?.id ?? null)} defaultParentKey={null} members={members} onClose={() => setCreateIssueOpen(false)} onCreated={(detail) => { setCreateIssueOpen(false); setSelectedProjectKey(detail.issue.project_key); if (purchase(detail.issue) || support) setSelectedIssueKey(detail.issue.key); invalidateIssues(); }} />
       {activeProjectKey && <CreateSprintModal open={createSprintOpen} tenant={activeTenant} projectKey={activeProjectKey} onClose={() => setCreateSprintOpen(false)} onCreated={() => { setCreateSprintOpen(false); invalidateIssues(); }} />}
       {activeProjectKey && completeSprintTarget && (
         <CompleteSprintModal open={Boolean(completeSprintTarget)} tenant={activeTenant} projectKey={activeProjectKey} sprint={completeSprintTarget} plannedSprints={plannedSprints} openIssueCount={sprintCompletionCounts.open} doneIssueCount={sprintCompletionCounts.done} onClose={() => setCompleteSprintTarget(null)} onCompleted={() => { setCompleteSprintTarget(null); setSelectedSprintId(""); invalidateIssues(); }} />

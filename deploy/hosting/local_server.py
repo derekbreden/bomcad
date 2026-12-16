@@ -19,7 +19,7 @@ class Client:
         self.cookie = ""
         self.owner_url = None
 
-    def request(self, route, body=None, *, reject=False):
+    def request(self, route, body=None, *, reject=False, method=None):
         binary = isinstance(body, bytes)
         headers = {"Content-Type": "application/gzip" if binary else "application/json"}
         if self.cookie:
@@ -27,7 +27,7 @@ class Client:
         if body is not None and not binary:
             body = json.dumps(body).encode()
         try:
-            with urlopen(Request(self.base + route, body, headers), timeout=45) as response:
+            with urlopen(Request(self.base + route, body, headers, method=method), timeout=45) as response:
                 if reject:
                     raise AssertionError(f"{route} should have been refused")
                 cookie = response.headers.get("Set-Cookie")

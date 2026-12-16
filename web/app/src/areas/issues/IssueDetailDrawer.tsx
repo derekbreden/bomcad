@@ -5,6 +5,7 @@ import { issueLink } from "./ticketAddress";
 import { emptyReference, linkedTicket, TicketPicker } from "./TicketPicker";
 import { BudgetCheck } from "./PurchaseFields";
 import { ComparePurchase, decisionOwner, EditPurchase, PurchaseDecision } from "./PurchaseDecision";
+import { SupportTicket } from "./SupportTicket";
 import { usePurchaseBudgets } from "./PurchaseBudgets";
 import { budgetFor, budgetId, cents, cost, currentApproval, purchase, signedSteps, total, type Offer } from "./purchase";
 import { EngineeringDecision } from "./EngineeringDecision";
@@ -98,11 +99,13 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
   const caps = useCapabilities();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const support = !!project && followsPreset(project.workflow, "support");
   const detailQuery = useQuery({
     queryKey: ["issues-detail", tenant, issueKey],
     queryFn: () => workBoard.getIssue(tenant, issueKey!),
     enabled: Boolean(tenant && issueKey),
-    staleTime: 10_000,
+    staleTime: support ? 0 : 10_000,
+    refetchInterval: support && !inBrowserSample ? 60000 : false,
   });
 
   const detail = detailQuery.data;
@@ -153,7 +156,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
     setSubtaskForm({ open: false, title: "" });
     setLogTime({ open: false, minutes: "" });
     setNewLabel("");
-    setComment({ body: "", internal: false });
+    setComment({ body: "", internal: support });
     setActiveTab("comments");
   }, [issueKey, tenant]);
 
@@ -348,7 +351,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
     if (!issue || !canWrite || !comment.body.trim()) return;
     void runAction("Post comment", async () => {
       await workBoard.addComment(tenant, issue.key, { body: comment.body.trim(), internal_only: comment.internal });
-      setComment({ body: "", internal: false });
+      setComment({ body: "", internal: support });
       setCommenting(false);
     });
   };
@@ -425,6 +428,16 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
     <Copy size={12} /> Copy link
   </button>;
 
+  const assignee = issue && (canWrite ? (
+    <select className="select" aria-label="Assignee" value={issue.assignee_id ?? ""} disabled={Boolean(busyAction)} onChange={(ev) => void patchIssue({ assignee_id: ev.target.value || null }, "Update assignee")}>
+      <option value="">Unassigned</option>
+      {issue.assignee_id && !assigneeInList && <option value={issue.assignee_id}>{resolveIssueMemberName(issue.assignee_id, memberNames, "Team member")}</option>}
+      {members.map((m) => <option key={m.user_id} value={m.user_id}>{m.display_name || m.email}</option>)}
+    </select>
+  ) : (
+    <span style={{ fontSize: "12.5px", color: "var(--text-primary)" }}>{resolveIssueMemberName(issue.assignee_id, memberNames, "Unassigned")}</span>
+  ));
+
   const requirements = <>
     {Array.from(new Set(issue?.blocked_by)).map((key) => /^[A-Z][A-Z0-9]+-\d+$/.test(key)
       ? <button className="btn-link work-hold" key={key} onClick={() => onSelectIssue(key)}>Waiting on {key}</button>
@@ -441,7 +454,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
         const quickResolve = concise && tr.name === "Resolve ticket" && tr.to === "resolved" && resolutions.length === 1 &&
           tr.require_resolution && !tr.require_comment && !tr.lead_only && !tr.human_only;
         const active = transitionPrompt?.transition.name === tr.name;
-        const recommended = !transitionPrompt && (offer ? ["Submit request", "Verify budget"].includes(tr.name) :
+        const recommended = !transitionPrompt && (support ? tr.name === "Verify delivery" || tr.name === "Confirm resolution" : offer ? ["Submit request", "Verify budget"].includes(tr.name) :
           fit ? tr.name === "Record verification" || tr.name === "Approve revision" :
           study && (fitProblem(study) ? tr.name === "Return for revision" : tr.name === "Record verification" || tr.name === "Approve revision"));
         return (
@@ -549,7 +562,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
         <article className={study ? "work-detail study-ticket" : offer ? "work-detail purchase-ticket" : "work-detail"}>
           {study ? <EngineeringDecision detail={detail} study={study} onSelect={onSelectIssue}
             lead={resolveIssueMemberName(project?.lead_id, memberNames, "Project lead")} /> : <>
-          <div className="work-row">
+          {!support && <div className="work-row">
             <strong className={done ? "work-state" : "work-hold"}>
               {linkedJobs[0]?.customer && linkedJobs[0].customer + " · "}
               {done && issue.resolution && issue.resolution !== "done"
@@ -557,8 +570,22 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
             </strong>
             {requirements}
             {linkButton}
-          </div>
-          {fit ? <FitDecision issue={issue} review={fit} assignee={resolveIssueMemberName(issue.assignee_id, memberNames)} /> :
+          </div>}
+          {support ? <SupportTicket key={tenant + "/" + issue.key} detail={detail} controls={actions}
+            owner={<div className="support-owner">{assignee}{linkButton}</div>} blockers={requirements}
+            canRecord={canWrite && !caps.is_agent && !project.archived} busy={!!busyAction}
+            clearPrompt={() => { setTransitionPrompt(null); setCommenting(false); }}
+            save={async request => {
+              let saved = false;
+              await runAction("Record follow-up", async () => {
+                const updated = await workBoard.recordContact(tenant, issue.key, request);
+                saved = true;
+                pushToast({ tone: "ok", title: issue.key + " · " + (request.next_at ? "Follow-up scheduled" :
+                  request.action === "withdraw" ? "Follow-up withdrawn" : "Contact recorded") });
+                return updated;
+              });
+              return saved;
+            }} /> : fit ? <FitDecision issue={issue} review={fit} assignee={resolveIssueMemberName(issue.assignee_id, memberNames)} /> :
             offer ? <PurchaseDecision key={issue.key} issue={issue} offer={offer} tenant={tenant}
             budget={budget} onBudget={onBudget && (() => onBudget(budgetId(offer)))} onSelect={onSelectIssue} refresh={() => void detailQuery.refetch()}
             compare={reopen ? proposal => { setTransitionPrompt(null); setComparing(proposal); } : undefined}
@@ -571,7 +598,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
             onClick={() => void handleDownloadAttachment(file.id, file.filename)}>
             <Download size={14} /> {file.filename} · {formatAttachmentBytes(file.size_bytes)}
           </button>)}
-          {detail.comments.filter(c => !signed.some(e =>
+          {!support && detail.comments.filter(c => !signed.some(e =>
             e.note === c.body && e.actorId === c.author_id && Date.parse(e.at) === Date.parse(c.created_at))).map((c) => (
             <div className="work-note" key={c.id}>
               <small>{c.author_name} · {formatShortIssueDate(c.created_at)}{c.internal_only ? " · Internal" : ""}</small>
@@ -590,7 +617,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
               </button>
             </div>;
           })}
-          {actions}
+          {!support && actions}
           {commenting && canWrite && <form className="work-form" onSubmit={handleAddComment}>
             <textarea className="textarea" aria-label="Comment" autoFocus rows={3} value={comment.body}
               onChange={(e) => setComment({ ...comment, body: e.target.value })} />
@@ -991,17 +1018,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
                 )}
               </MetaRow>
 
-              <MetaRow label="Assignee">
-                {canWrite ? (
-                  <select className="select" aria-label="Assignee" value={issue.assignee_id ?? ""} disabled={Boolean(busyAction)} onChange={(ev) => void patchIssue({ assignee_id: ev.target.value || null }, "Update assignee")}>
-                    <option value="">Unassigned</option>
-                    {issue.assignee_id && !assigneeInList && <option value={issue.assignee_id}>{resolveIssueMemberName(issue.assignee_id, memberNames, "Team member")}</option>}
-                    {members.map((m) => <option key={m.user_id} value={m.user_id}>{m.display_name || m.email}</option>)}
-                  </select>
-                ) : (
-                  <span style={{ fontSize: "12.5px", color: "var(--text-primary)" }}>{resolveIssueMemberName(issue.assignee_id, memberNames, "Unassigned")}</span>
-                )}
-              </MetaRow>
+              <MetaRow label="Assignee">{assignee}</MetaRow>
 
               <MetaRow label="Reporter">
                 <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>

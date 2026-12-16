@@ -1326,3 +1326,92 @@ fn concurrent_signatures_commit_once_and_reopening_releases_the_original_terms()
     assert!(Tickets::purchase_budgets(&db, &outsider, losing).is_err());
     assert!(adjust(&outsider, &budget(losing).stamp, 600000).is_err());
 }
+
+#[test]
+fn support_contacts_require_a_person_and_keep_the_promise_through_delivery() {
+    let db = TenantDb::open_in_memory().unwrap();
+    let lead = actor("Pat", Role::Engineer);
+    let agent = actor("Bot", Role::Agent);
+    project(&db, &lead, "SUP", "support");
+    project(&db, &lead, "OTHER", "service");
+    let initial = file(&db, &lead, "SUP", "Missing address");
+    let call = |actor: &Actor, ticket: &IssueDetail, mut fields: Value| {
+        fields["expected_version"] = json!(ticket.issue.version);
+        Tickets::record_contact(&db, actor, &ticket.issue.key, request(fields))
+    };
+    let plan =
+        json!({"action":"plan","next_at":"2026-12-15T16:30:00Z","next_step":"Check the printout"});
+    let answer = json!({"action":"reply","note":"Called to explain the change."});
+    let ask = json!({"action":"ask","note":"Asked whether the address is readable."});
+    let cancel = json!({"action":"withdraw","note":"Confirmed already."});
+    let mut outsider = actor("Other", Role::Admin);
+    outsider
+        .allowed_companies
+        .push(bomcad_erp_core::CompanyCode::new("Z9"));
+    assert!(call(&agent, &initial, plan.clone()).is_err());
+    assert!(call(&outsider, &initial, plan.clone()).is_err());
+    let other = file(&db, &lead, "OTHER", "Install");
+    assert!(call(&lead, &other, plan.clone()).is_err());
+    assert!(call(&lead, &initial, cancel.clone()).is_err());
+    assert!(
+        call(
+            &lead,
+            &initial,
+            json!({"action":"plan","next_step":"Missing date"})
+        )
+        .is_err()
+    );
+    assert!(call(&lead, &initial, json!({"action":"reply","note":"  "})).is_err());
+    assert!(
+        Tickets::create_issue(
+            &db,
+            &lead,
+            request(json!({
+                "project_key":"SUP","title":"Forged","custom_fields":{"support_log":[]}
+            }))
+        )
+        .is_err()
+    );
+    let scheduled = call(&lead, &initial, plan.clone()).unwrap();
+    assert!(call(&lead, &initial, answer.clone()).is_err());
+    assert!(call(&lead, &scheduled, plan.clone()).is_err());
+    assert!(
+        Tickets::update_issue(
+            &db,
+            &lead,
+            &scheduled.issue.key,
+            request(json!({
+                "expected_version":scheduled.issue.version,"custom_fields":{}
+            }))
+        )
+        .is_err()
+    );
+    let work = take(&db, &lead, &scheduled, "Investigate", "Print layout").unwrap();
+    let published = take(&db, &lead, &work, "Record release", "Released 4.8").unwrap();
+    assert!(call(&lead, &published, ask.clone()).is_err());
+    let delivered = take(&db, &lead, &published, "Verify delivery", "Running 4.8").unwrap();
+    assert!(delivered.comments.iter().all(|c| c.internal_only));
+    let checked = call(&lead, &delivered, ask).unwrap();
+    let log = checked.issue.custom_fields["support_log"]
+        .as_array()
+        .unwrap();
+    assert_eq!(log[0]["next_step"], "Check the printout");
+    let note = checked.comments.iter().find(|c| c.body == "Released 4.8").unwrap();
+    assert_eq!(log[2]["commentId"], note.id);
+    assert_eq!(log[4]["kind"], "ask");
+    assert_eq!(log[4]["actorId"], "Pat");
+    assert_eq!(checked.issue.status, "follow_up");
+    assert!(call(&lead, &checked, cancel.clone()).is_err());
+    let next = call(&lead, &checked, plan).unwrap();
+    let closed = take(
+        &db,
+        &lead,
+        &next,
+        "Confirm resolution",
+        "Full address confirmed",
+    )
+    .unwrap();
+    assert!(call(&lead, &closed, answer).is_err());
+    let reopened = take(&db, &lead, &closed, "Reopen", "Further reply").unwrap();
+    assert!(call(&lead, &reopened, cancel).is_err());
+}
