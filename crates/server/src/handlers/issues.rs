@@ -8,6 +8,7 @@ use bomcad_issues::{
     IssueActivity, IssueAttachmentMeta, IssueComment, IssueDetail, IssueEngine, IssueFilter,
     IssueLink, IssuePage, IssueProject, IssueRelation, IssueType, LinkTarget, LinkedEntityKind,
     Priority, ProjectMetrics, Resolution, Sprint, SprintCompletionReport, SprintState,
+    DecideReleaseRequest, ReleaseDecision, ReleaseReview, ReleaseTicket,
     SprintVelocityEntry, StatusCategory, TransitionIssueRequest, UpdateIssueRequest,
     UpdateProjectRequest, Workflow, WorkflowPreset, WorkflowStatus, WorkflowTransition,
 };
@@ -147,6 +148,23 @@ pub async fn start_sprint(
     let sprint =
         IssueEngine::start_sprint(&ctx.db, ctx.actor(), &path.project_key, &path.sprint_id)?;
     Ok(ApiOk::ok(sprint).with_tenant(ctx.tenant()))
+}
+
+pub async fn release_review(
+    ctx: TenantContext,
+    PathParams(path): PathParams<SprintPath>,
+) -> ApiResult<ReleaseReview> {
+    let review = IssueEngine::release_review(&ctx.db, ctx.actor(), &path.project_key, &path.sprint_id)?;
+    Ok(ApiOk::ok(review).with_tenant(ctx.tenant()))
+}
+
+pub async fn decide_release(
+    ctx: TenantContext,
+    PathParams(path): PathParams<SprintPath>,
+    JsonBody(request): JsonBody<DecideReleaseRequest>,
+) -> ApiResult<ReleaseReview> {
+    let review = IssueEngine::decide_release(&ctx.db, ctx.actor(), &path.project_key, &path.sprint_id, request)?;
+    Ok(ApiOk::ok(review).with_tenant(ctx.tenant()))
 }
 
 pub async fn complete_sprint(
@@ -460,6 +478,48 @@ impl_object_schema!(IssuePage, "IssuePage", {
     "total": u64,
     "limit": usize,
     "offset": usize,
+});
+
+impl_object_schema!(DecideReleaseRequest, "DecideReleaseRequest", {
+    "stamp": String,
+    "approved": bool,
+    "reason": String,
+});
+
+impl_object_schema!(ReleaseTicket, "ReleaseTicket", {
+    "key": String,
+    "title": String,
+    "version": u64,
+    "in_scope": bool,
+    "assignee_id": Option<String>,
+    "story_points": Option<u32>,
+    "due_date": Option<NaiveDate>,
+    "status": String,
+    "resolution": Option<Resolution>,
+    "check": bool,
+    "verified_by": Option<String>,
+    "verified_at": Option<DateTime<Utc>>,
+    "requires": Vec<String>,
+    "duplicate_of": Vec<String>,
+    "parent": Option<String>,
+    "hold": Option<String>,
+});
+
+impl_object_schema!(ReleaseDecision, "ReleaseDecision", {
+    "approved": bool,
+    "actor_id": String,
+    "by": String,
+    "at": DateTime<Utc>,
+    "reason": String,
+    "tickets": Vec<ReleaseTicket>,
+});
+
+impl_object_schema!(ReleaseReview, "ReleaseReview", {
+    "stamp": String,
+    "can_decide": bool,
+    "can_go": bool,
+    "tickets": Vec<ReleaseTicket>,
+    "decisions": Vec<ReleaseDecision>,
 });
 
 impl_object_schema!(BoardColumn, "BoardColumn", {

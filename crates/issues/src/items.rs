@@ -639,6 +639,7 @@ impl IssueEngine {
             let validated = validate_transition(&project, &issue, actor, &req)?;
             crate::review::record_review(&mut issue, actor, &req, now)?;
             crate::purchase::record(&mut issue, actor, &req, now)?;
+            let verified = crate::release::record_check(tx, &project, &mut issue, actor, &req, now)?;
 
             let next_version = issue.version + 1;
             let resolved_at = if validated.target_status.category == StatusCategory::Done {
@@ -677,7 +678,7 @@ impl IssueEngine {
             )?;
 
             if let Some(body) = clean_optional(req.comment.as_deref()) {
-                let internal = issue.custom_fields.contains_key("purchase");
+                let internal = verified || issue.custom_fields.contains_key("purchase");
                 insert_comment_in_tx(tx, &issue.key, actor, &body, internal, now)?;
             }
 

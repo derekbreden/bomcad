@@ -14,6 +14,8 @@ mod projects;
 mod purchase;
 pub mod query;
 mod relations;
+mod release;
+pub use release::{DecideReleaseRequest, ReleaseDecision, ReleaseReview, ReleaseTicket};
 mod review;
 pub mod schema;
 mod store;

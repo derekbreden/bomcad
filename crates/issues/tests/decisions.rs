@@ -360,15 +360,14 @@ fn subtask_scheduling_and_name_queries_follow_the_project_board() {
             .sum::<usize>(),
         3
     );
-    Tickets::transition_issue(
-        &db,
-        &user,
-        &parent.key,
-        request(json!({
-            "expected_version":parent.version,"action":"Resolve","resolution":"fixed"
-        })),
-    )
-    .unwrap();
+    for outcome in ["fixed", "done"] {
+        assert!(Tickets::transition_issue(&db, &user, &parent.key, request(json!({
+            "expected_version":parent.version,"action":"Resolve","resolution":outcome
+        }))).is_err());
+    }
+    Tickets::transition_issue(&db, &user, &parent.key, request(json!({
+        "expected_version":parent.version,"action":"Resolve","resolution":"duplicate"
+    }))).unwrap();
     Tickets::complete_sprint(&db, &user, "APP", &friday.id, Default::default()).unwrap();
     assert!(create(child("Late finding")).sprint_id.is_none());
 }
@@ -921,4 +920,79 @@ fn measured_clearance_allows_rounding_at_the_limit_but_never_contact() {
     let contact = measured_pair("b", 0.);
     assert!(verify(submit(&contact, 1e-8).unwrap(), 0.).is_err());
     verify(submit(&contact, 1.).unwrap(), measured).unwrap();
+}
+
+#[test]
+fn release_decisions_follow_verification_scope_and_reopens() {
+    let db = TenantDb::open_in_memory().unwrap();
+    let lead = actor("Imani", Role::Engineer);
+    let dev = actor("Avi", Role::Engineer);
+    Tickets::create_project(&db, &lead, request(json!({
+        "key":"MOB", "company":"US01", "name":"Mobile", "lead_id":lead.id,
+        "workflow_preset":"software", "board_kind":"scrum"
+    }))).unwrap();
+    let sprint = Tickets::create_sprint(&db, &lead, "MOB", request(json!({"name":"Phone release"}))).unwrap();
+    Tickets::start_sprint(&db, &lead, "MOB", &sprint.id).unwrap();
+    let review = || Tickets::release_review(&db, &lead, "MOB", &sprint.id).unwrap();
+    let decide = |actor: &Actor, stamp: &str, approved: bool| {
+        Tickets::decide_release(&db, actor, "MOB", &sprint.id, request(json!({
+            "approved":approved, "stamp":stamp, "reason":"Private decision notes"
+        })))
+    };
+    let close = |id: &str, outcome: &str, note: &str| {
+        let version = Tickets::get_issue(&db, &dev, id).unwrap().issue.version;
+        Tickets::transition_issue(&db, &dev, id, request(json!({
+            "expected_version":version, "action":"Resolve", "resolution":outcome, "comment":note
+        })))
+    };
+    assert!(!review().can_go);
+    let bug = Tickets::create_issue(&db, &dev, request(json!({
+        "project_key":"MOB", "sprint_id":sprint.id, "title":"Retry upload", "issue_type":"bug"
+    }))).unwrap().issue.key;
+    let duplicate = Tickets::create_issue(&db, &dev, request(json!({
+        "project_key":"MOB", "sprint_id":sprint.id, "title":"Second report",
+        "initial_links":[{"kind":"issue", "relation":"duplicates", "target_key":bug}]
+    }))).unwrap().issue.key;
+    let qa = Tickets::create_issue(&db, &lead, request(json!({
+        "project_key":"MOB", "title":"Try on both devices", "labels":["QA"],
+        "initial_links":[{"kind":"issue", "relation":"is_blocked_by", "target_key":bug}]
+    }))).unwrap().issue.key;
+    let pending = review();
+    assert_eq!(pending.tickets.len(), 3);
+    assert!(!pending.can_go);
+    assert_eq!(pending.tickets[1].duplicate_of, [bug.clone()]);
+    assert!(!pending.tickets[2].in_scope);
+    assert!(decide(&dev, &pending.stamp, false).is_err());
+    assert!(decide(&actor("Imani", Role::Agent), &pending.stamp, false).is_err());
+    assert!(decide(&lead, &pending.stamp, true).is_err());
+    let held = decide(&lead, &pending.stamp, false).unwrap();
+    assert!(decide(&lead, &pending.stamp, false).is_err());
+    assert_eq!(held.decisions[0].tickets, pending.tickets);
+    close(&duplicate, "duplicate", "").unwrap();
+    close(&bug, "fixed", "").unwrap();
+    assert!(!review().can_go);
+    assert!(close(&qa, "done", " ").is_err());
+    let checked = close(&qa, "done", "Confidential results").unwrap();
+    assert!(checked.comments[0].internal_only);
+    let ready = review();
+    assert!(ready.can_go);
+    assert_eq!(ready.tickets[2].verified_by.as_deref(), Some("Avi"));
+    assert!(!serde_json::to_string(&ready).unwrap().contains("Confidential results"));
+    assert!(decide(&lead, &held.stamp, true).is_err());
+    let signed = decide(&lead, &ready.stamp, true).unwrap();
+    assert_eq!(signed.decisions[0].by, "Imani");
+    assert_eq!(signed.decisions[1].tickets, pending.tickets);
+    take(&db, &dev, &Tickets::get_issue(&db, &dev, &bug).unwrap(), "Reopen", "").unwrap();
+    assert!(!review().can_go);
+    close(&bug, "fixed", "").unwrap();
+    let stale = review();
+    assert!(!stale.can_go);
+    assert!(stale.tickets[2].verified_by.is_none());
+    assert!(decide(&lead, &stale.stamp, true).is_err());
+    take(&db, &dev, &checked, "Reopen", "").unwrap();
+    close(&qa, "wont_do", "").unwrap();
+    assert!(!review().can_go);
+    let mut other = actor("other", Role::Admin);
+    other.allowed_companies.push(bomcad_erp_core::CompanyCode::new("Z9"));
+    assert!(Tickets::release_review(&db, &other, "MOB", &sprint.id).is_err());
 }
