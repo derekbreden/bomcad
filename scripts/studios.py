@@ -242,6 +242,12 @@ CROPS = {
     "cad-plate-revise": (100, 60, 1400, 880),
     "cad-plate-solid": (100, 60, 1400, 880),
     "cad-plate-sheet": (375, 60, 850, 880),
+    "cad-adapter-stock": (100, 140, 1400, 720),
+    "cad-adapter-time": (700, 95, 900, 675),
+    "cad-adapter-price": (700, 130, 900, 709),
+    "cad-adapter-quote": (291, 331, 874, 660),
+    "cad-adapter-sheet": (350, 62, 900, 877),
+    "cad-adapter-repeat": (280, 55, 1300, 892),
     "cad-compare": (100, 66, 1400, 868),
     "cad-overlap": (100, 297, 1400, 581),
     "cad-thickness": (100, 297, 1400, 581),
@@ -260,7 +266,7 @@ def screenshot(file, alt, *, full=False, eager=False, prefix="../"):
     left, top, width, height = (0, 0, 1600, 1000) if full else CROPS.get(file, (285, 58, 1300, 855))
     trim = {
         "software-board": 202, "books-checkbook": 54, "jobs": 54, "cad-step": 105, "cad-step-cover": 86,
-        "cad-compare": 116, "cad-overlap": 156, "cad-thickness": 172,
+        "cad-compare": 116, "cad-adapter-stock": 170, "cad-overlap": 156, "cad-thickness": 172,
         "cad-correction": 158, "cad-verified": 93,
     }.get(file, 0)
     path = f"{prefix}images/app/{file}"

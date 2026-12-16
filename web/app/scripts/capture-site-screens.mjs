@@ -489,6 +489,81 @@ try {
     settle: 600,
   });
 
+  await sequence(["cad-adapter-stock", "cad-adapter-time", "cad-adapter-price", "cad-adapter-quote", "cad-adapter-sheet", "cad-adapter-repeat"],
+    "engineering/parts?tab=plate", null, "cad", async (page, record, viewport) => {
+      const button = name => page.getByRole("button", { name, exact: true });
+      const field = name => page.getByLabel(name, { exact: true });
+      const center = locator => locator.evaluate(node => node.scrollIntoView({ block: "center", behavior: "instant" }));
+      const studio = page.getByRole("dialog", { name: "Mounting plate" });
+      await button("Bolt pattern").click();
+      await page.getByRole("button", { name: /Try a pump flange/ }).click();
+      await studio.getByText("4 pins aligned").waitFor();
+      await button("Use pattern").click();
+      await field("Drawing").fill("Pump adapter");
+      await field("Rev").fill("B");
+      await field("Plate quantity").fill("12");
+      await button("Use with BOM").click();
+      await studio.getByText(/stock name matches/).waitFor();
+      await center(field("Plate assembly"));
+      await record("cad-adapter-stock");
+      await studio.getByRole("button", { name: "Preview change" }).click();
+      const preview = page.getByRole("dialog", { name: "Preview change" });
+      await preview.getByLabel("Reason for the change").fill("Fit the four pump flange pins at 90°.");
+      await button("Add machine time").click();
+      await field("Setup min").fill("24");
+      await field("Min per unit").fill("2");
+      await field("Rate $/hr").fill("60");
+      await field("Target margin (%)").fill("30");
+      await center(preview.getByRole("group", { name: "Machine time" }));
+      await record("cad-adapter-time");
+      await button("Compare batches").click();
+      const options = page.getByRole("region", { name: "Batch comparison" });
+      for (const [i, quantity] of ["1", "12", "50"].entries()) await options.getByLabel("Batch option " + (i + 1)).fill(quantity);
+      await options.getByText("$891.50", { exact: true }).waitFor();
+      await center(options.getByRole("table"));
+      await record("cad-adapter-price");
+      await button("Offer these quantities").click();
+      await page.getByTestId("std-quote-customer-select").selectOption("C-RANCH");
+      await page.getByTestId("save-standard-quote-btn").click();
+      const paper = page.locator(".sq-paper");
+      await paper.getByText(/240\.00/).first().waitFor();
+      await center(paper);
+      await record("cad-adapter-quote");
+      await button("Record as sent").click();
+      await button("I sent this quote").click();
+      await button("Record acceptance").click();
+      await page.getByRole("radio", { name: /12 ea/ }).check();
+      await page.getByLabel("Customer reference or PO").fill("RANCH-788");
+      await button("Customer accepted").click();
+      await button("Send for verification").click();
+      const confirm = page.getByTestId("issue-transition-confirm-btn");
+      for (const [action, note] of [
+        ["Record verification", "Matched the four pump flange pins and the original motor mount."],
+        ["Approve revision", "Machine the twelve plates from stock."],
+      ]) {
+        await button(action).click();
+        await page.locator("form:has([data-testid=issue-transition-confirm-btn]) textarea").fill(note);
+        await confirm.click();
+        await confirm.waitFor({ state: "hidden" });
+      }
+      await button("Return to quote").click();
+      await button("Create order").click();
+      await page.locator('button[form="award-quote-form"]').click();
+      await button("Open approved plate").click();
+      await page.locator(".plate-sheet").waitFor();
+      await record("cad-adapter-sheet");
+      await page.keyboard.press("Escape");
+      await button("Build 12 units").click();
+      await page.getByRole("region", { name: "Build for this order" }).getByText(/12 units built/).waitFor();
+      await button("Ship order").click();
+      await button("Confirm shipment").click();
+      await page.getByTestId("so-quote-again").click();
+      await page.getByTestId("quote-qty-0").fill("8");
+      await page.locator(".sq-margin").getByText(/40 min for 8/).first().waitFor();
+      await center(viewport === PHONE ? page.getByRole("group", { name: "Machine time" }) : page.locator(".sq-margin"));
+      await record("cad-adapter-repeat");
+    });
+
   await sequence(["cad-plate", "cad-plate-pin", "cad-plate-pattern", "cad-plate-revise", "cad-plate-solid", "cad-plate-sheet"],
     "engineering/parts?tab=plate", null, "cad", async (page, record, viewport) => {
       const studio = page.getByRole("dialog", { name: "Mounting plate" });

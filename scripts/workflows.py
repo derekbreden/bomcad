@@ -113,7 +113,7 @@ STUDIOS = {
             ("quote-review", "Review", "Check the quote as Northstar will see it. Your internal cost and margin stay off the customer’s copy."),
             ("sales-configurator", "Design", "In the installed app, choose the options for a product and review the design before quoting it."),
         ),
-        (("samples/#redstone", "Inside a machine shop"), ("reference/sap-crosswalk/#sales-crm-pricing--3d-configurator", "Pricing and configuration in SAP")),
+        (("machining-quote/", "From a flange drawing to a quote"), ("samples/#redstone", "Inside a machine shop"), ("reference/sap-crosswalk/#sales-crm-pricing--3d-configurator", "Pricing and configuration in SAP")),
     ),
 }
 
@@ -197,6 +197,21 @@ WORKFLOWS = {
             ("cad-plate-revise", "Add a cable hole", "Choose Add hole, click the plate and set H6 to X 42, Y 40, diameter 9. Change Rev to B. Or open the revision B design file above. A teammate or agent can edit that same file, and you can check the changes before using it."),
             ("cad-plate-solid", "Hand over the solid", "Choose 3D solid to turn the part over. STEP carries the plate and cylindrical through holes. DXF carries the flat cut profile in millimetres. Save design keeps the editable dimensions, pins and clearance rules."),
             ("cad-plate-sheet", "Give the shop the coordinates", "Set the quantity to 12 and choose Shop drawing. Each center is measured from the lower left. Print the sheet or save it as a PDF. For production, choose Use with BOM, select the matching stock and submit your revision for review."),
+        ),
+        start="plate",
+    ),
+    "machining-quote": Workflow(
+        "cad", "Machine shop quotes", "How much for one adapter, a dozen or fifty?",
+        "A customer needs a pump to fit an existing motor mount. Match the holes, price three quantities and put the chosen drawing on the shop floor. Try the whole job in your browser.",
+        "machining price estimator machine time shop quote setup run rate cycle time CNC cost per unit BOM order break quantity discount margin tier bulk pump adapter flange bolt pattern",
+        (
+            ("cad-plate-pattern", "Keep the original mounting holes", "Choose Bolt pattern, then Try a pump flange. The flange turns 90° about its center. Its four 5 mm pins need four new holes, each with 0.25 mm of radial clearance. Choose Use pattern to keep all nine holes, including the center bore."),
+            ("cad-adapter-stock", "Find the right blank", "Name the drawing Pump adapter. Set Rev to B and Quantity to 12. Choose Use with BOM. The suggested blank matches the drawing’s 6061-T6 grade and 160 × 100 × 8 mm size. Confirm the stock and choose Preview change."),
+            ("cad-adapter-time", "Count setup once", "Give a reason for the change and choose Add machine time. Enter 24 minutes of setup, two minutes per unit and $60 an hour. Twelve blanks cost $120. Machining adds $48. Set the target margin to 30% to quote $240."),
+            ("cad-adapter-price", "Compare three quantities", "Choose Compare batches and enter 1, 12 and 50. One adapter carries the whole setup and needs a $51.43 price. At fifty, $17.83 each covers the same margin. The shop will need 38 more blanks before it can build fifty."),
+            ("cad-adapter-quote", "Give the customer a choice", "Choose Offer these quantities, select High Plains Ranch Supply and review the quote. The customer sees one price per quantity. Your setup, rate, costs and margin stay private. Mark the sample sent and record acceptance for twelve."),
+            ("cad-adapter-sheet", "Make the approved twelve", "Send for verification. Check the pattern, record verification and approve the revision. Return to the quote and create the order. Choose Open approved plate for the hole coordinates, STEP solid and DXF profile tied to this batch."),
+            ("cad-adapter-repeat", "What if they want eight more?", "Build the twelve, confirm shipment and choose Quote again. Change the quantity to eight. Setup still takes 24 minutes. The run now takes 16, giving a $21.43 unit price. The original dozen used the last blanks, so check replenishment before promising a date."),
         ),
         start="plate",
     ),
