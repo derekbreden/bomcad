@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use bomcad_erp_core::{AccountCode, ErpResult, EventFilter, EventStore, JournalEntry, accounts};
+use bomcad_erp_core::{
+    AccountCode, ErpResult, EventFilter, EventStore, JournalEntry, JournalLine, accounts,
+};
 use bomcad_finance::{ChartOfAccounts, effective_ledger, is_year_end_closing_entry};
 use rust_decimal::Decimal;
 
@@ -69,7 +71,9 @@ pub(super) fn rollforward(
             continue;
         }
 
-        let mut stock = Decimal::ZERO;
+        let mut stock = Postings::default();
+        let mut settlement = Postings::default();
+        let mut customers = Decimal::ZERO;
         let mut direct = Decimal::ZERO;
         let mut subcontract = Decimal::ZERO;
         let mut labor = Decimal::ZERO;
@@ -80,7 +84,7 @@ pub(super) fn rollforward(
             let account = &line.account;
             let role = role(account);
             if role.is_inventory_like() {
-                stock += debit;
+                stock.add(line);
             } else if opening {
                 continue;
             } else if income.account_sections.get(account).is_some_and(|s| s == "cogs") {
@@ -95,32 +99,56 @@ pub(super) fn rollforward(
                 } else {
                     labor -= debit;
                 }
-            } else if role.is_settlement_like()
-                || matches!(role, AccountRole::Payable | AccountRole::ReceiptClearing)
+            } else if role.is_settlement_like() {
+                settlement.add(line);
+            } else if role.is_revenue_like()
+                || matches!(role, AccountRole::Receivable | AccountRole::DeferredRevenue)
+                || account.as_str() == accounts::TAX_PAYABLE
             {
+                customers -= debit;
+            } else if matches!(role, AccountRole::Payable | AccountRole::ReceiptClearing) {
                 suppliers -= debit;
             }
         }
         if opening {
-            costs.opening += stock;
+            costs.opening += stock.debits - stock.credits;
             continue;
         }
 
+        // Separate customer collections and refunds from supplier payments
+        // on the same bank or card account before matching stock receipts.
+        settlement.match_offset(customers);
+        suppliers += settlement.credits - settlement.debits;
+
         // A sale and its return already flow through closing stock. Only the
         // portion of each expense without an opposing stock line is direct.
-        costs.direct += direct + match_stock(&mut stock, -direct);
-        costs.other += subcontract + match_stock(&mut stock, -subcontract);
-        costs.labor += match_stock(&mut stock, labor);
-        costs.other += match_stock(&mut stock, overhead);
-        costs.purchases += match_stock(&mut stock, suppliers);
+        costs.direct += direct + stock.match_offset(-direct);
+        costs.other += subcontract + stock.match_offset(-subcontract);
+        costs.labor += stock.match_offset(labor);
+        costs.other += stock.match_offset(overhead);
+        costs.purchases += stock.match_offset(suppliers);
     }
     Ok(costs)
 }
 
-// Match only within one journal. A credit reverses the corresponding debit,
-// and any unmatched stock movement remains in the comparison with the GL.
-fn match_stock(stock: &mut Decimal, offset: Decimal) -> Decimal {
-    let amount = offset.clamp((*stock).min(Decimal::ZERO), (*stock).max(Decimal::ZERO));
-    *stock -= amount;
-    amount
+#[derive(Default)]
+struct Postings {
+    debits: Decimal,
+    credits: Decimal,
+}
+
+impl Postings {
+    fn add(&mut self, line: &JournalLine) {
+        self.debits += line.functional_debit;
+        self.credits += line.functional_credit;
+    }
+
+    // Match a credit against debits or a debit against credits in this
+    // journal. Each side is consumed at most once, even on a split entry.
+    fn match_offset(&mut self, credit: Decimal) -> Decimal {
+        let matched = credit.clamp(-self.credits, self.debits);
+        self.debits -= matched.max(Decimal::ZERO);
+        self.credits += matched.min(Decimal::ZERO);
+        matched
+    }
 }

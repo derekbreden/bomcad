@@ -169,3 +169,29 @@ fn split_costs_and_manufacturing_leave_a_stock_write_off_visible_once() {
     assert_eq!(rows[RECORDED], "50.00");
     assert_eq!(rows[DIFFERENCE], "10.00");
 }
+
+#[test]
+fn customer_cash_cannot_cover_a_loss_or_erase_an_unrelated_supplier_credit() {
+    let (_dir, ws) = shop();
+    let date = nd(2026, 7, 1);
+    post(&ws, date, "OPEN-SHELF", &[("1300", "100"), ("3000", "-100")]);
+    post(&ws, date, "TILL", &[
+        ("1100", "35"), ("4000", "-32"), ("2200", "-3"),
+        ("5000", "20"), ("1300", "-20"),
+        ("5120", "10"), ("1300", "-10"),
+        ("1100", "12"), ("1300", "-12"),
+    ]);
+    post(&ws, date, "REFUND-AND-RESTOCK", &[
+        ("4000", "18"), ("1100", "-18"),
+        ("1300", "8"), ("5000", "-8"),
+        ("1300", "5"), ("1100", "-5"),
+    ]);
+
+    let rows = quarter(&ws);
+    assert_eq!(rows[PURCHASES], "-7.00");
+    assert_eq!(rows[DIRECT], "0.00");
+    assert_eq!(rows[ENDING], "71.00");
+    assert_eq!(rows[CALCULATED], "22.00");
+    assert_eq!(rows[RECORDED], "12.00");
+    assert_eq!(rows[DIFFERENCE], "10.00");
+}
