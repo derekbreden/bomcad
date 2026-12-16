@@ -1,0 +1,76 @@
+.counter-report {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  container-type: inline-size;
+}
+.counter-report :is(.page-header, .page-actions, .page-header-left, .card-header, .card-header-side) {
+  flex-wrap: wrap;
+  min-width: 0;
+  gap: 8px;
+}
+.counter-report .page-header { margin: 0; }
+.counter-report .page-header-left { display: grid; gap: 4px; }
+.counter-report .page-actions .select { min-width: 0; width: auto; max-width: calc(100% - 48px); }
+.counter-numbers {
+  display: grid;
+  grid-template-columns: 1.2fr repeat(4, 1fr);
+  gap: 16px;
+  margin: 0;
+  padding: 16px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+}
+@container (min-width: 691px) {
+  .counter-numbers:has(> div:nth-child(6)) { grid-template-columns: repeat(6, 1fr); }
+}
+.counter-numbers dt, .counter-lines small, .counter-lines th { color: var(--ink-muted); font-size: 12px; }
+.counter-numbers dd { margin: 4px 0 0; font-size: 20px; font-weight: 600; }
+.counter-numbers div:first-child dd { color: var(--accent-ink); }
+.counter-lines { width: 100%; border-spacing: 0; text-align: left; }
+.counter-lines :is(td, th), .counter-return, .counter-close { padding: 12px 16px; }
+.counter-lines td, .counter-return, .counter-close { border-top: 1px solid var(--border-hairline); }
+.counter-lines small { display: block; margin-top: 3px; }
+.counter-lines :is(td, th):nth-last-child(-n+2) { text-align: right; white-space: nowrap; }
+.counter-lines td:last-child { font-weight: 600; }
+.counter-lines td:nth-child(4) span { display: none; }
+.counter-report .btn-link { color: var(--accent-ink); overflow-wrap: anywhere; white-space: normal; text-align: left; }
+.counter-close, .counter-terminal, .counter-return { display: flex; gap: 8px 18px; align-items: baseline; flex-wrap: wrap; }
+.counter-close { background: var(--bg-subtle); justify-content: space-between; }
+.counter-close strong { margin-left: 4px; }
+.counter-return strong { margin-left: auto; }
+.counter-return small { display: block; margin-top: 4px; color: var(--ink-muted); }
+.counter-terminal { padding: 14px 16px; flex-direction: row; }
+.counter-terminal input { width: 130px; }
+.counter-terminal [role=status] { font-weight: 600; }
+.counter-report [role=alert] { color: var(--err-ink); padding: 12px; }
+@container (max-width: 690px) {
+  .counter-numbers { grid-template-columns: repeat(2, 1fr); gap: 12px; padding: 12px; }
+  .counter-numbers > div:is(:first-child, :nth-child(6)) { grid-column: span 2; display: flex; align-items: baseline; justify-content: space-between; }
+  .counter-numbers dd { font-size: 17px; }
+  .counter-report .card-header { height: auto; padding: 12px; }
+  .counter-lines, .counter-lines tbody { display: block; }
+  .counter-lines thead { display: none; }
+  .counter-lines tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "number total" "item tax" "payment payment";
+    gap: 6px 8px;
+    align-items: baseline;
+    padding: 12px;
+    border-top: 1px solid var(--border-hairline);
+  }
+  .counter-lines td { border: 0; padding: 0; }
+  .counter-lines td:nth-child(1) { grid-area: number; }
+  .counter-lines td:nth-child(2) { grid-area: item; }
+  .counter-lines td:nth-child(3) { grid-area: payment; }
+  .counter-lines td:nth-child(4) { grid-area: tax; font-size: 12px; color: var(--ink-muted); }
+  .counter-lines td:nth-child(4) span { display: inline; }
+  .counter-lines td:last-child { grid-area: total; }
+  .counter-close, .counter-terminal, .counter-return { padding: 12px; }
+  .counter-terminal label { flex-basis: 100%; }
+  .counter-close div { width: 100%; display: flex; justify-content: space-between; }
+}

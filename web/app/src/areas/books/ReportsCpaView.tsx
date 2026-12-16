@@ -33,6 +33,8 @@ import {
   Upload,
 } from "lucide-react";
 import { inBrowserSample } from "../../lib/browserSample";
+import { sampleCompanies } from "../../lib/studios";
+import { CounterReport, useCounterReport } from "./CounterReport";
 import { useOrchard } from "./sampleBooks";
 import { ScheduleFEntries, type AccountTrace } from "./components/ScheduleFEntries";
 import { bomcadApi } from "../../api/client";
@@ -1020,6 +1022,17 @@ function YearEndStep({
 }
 
 export function ReportsCpaView() {
+  const { activeTenant } = useAppState();
+  if (inBrowserSample && activeTenant === sampleCompanies.smb_general.slug) return <ShopReports />;
+  return <CompanyReports />;
+}
+
+function ShopReports() {
+  const report = useCounterReport(true);
+  return <CounterReport report={report} />;
+}
+
+function CompanyReports() {
   const appState = useAppState();
   const {
     activeTenant,
@@ -1074,6 +1087,7 @@ export function ReportsCpaView() {
   const [trace, setTrace] = useState<AccountTrace | null>(null);
   const [taxInfoOpen, setTaxInfoOpen] = useState(false);
   type ReportTabId =
+    | "counter-sales"
     | "pnl"
     | "schedule-f"
     | "balance-sheet"
@@ -1099,6 +1113,7 @@ export function ReportsCpaView() {
       return "cpa-close";
     }
     if (norm === "balance-sheet" || norm === "bs") return "balance-sheet";
+    if (norm === "counter-sales" && liveAuthenticated) return "counter-sales";
     if (norm === "pnl" || norm === "income-statement") return "pnl";
     if (norm === "dimension" || norm === "enterprise") return "dimension";
     if (norm === "cash-flow") return "cash-flow";
@@ -1110,7 +1125,12 @@ export function ReportsCpaView() {
   const [requestedReport, setReportTab] = useState<ReportTabId | null>(() =>
     mapReportTabHint(consumeNavHint("bomcad.books.reportsTab")),
   );
-  const reportTab = inBrowserSample ? "schedule-f" : requestedReport ?? (isBkqTenant && showHanaTab ? "hana-finance" : landingReportTab);
+  const shop = liveAuthenticated && appState.activeTenantProfile === "smb_general";
+  const counter = useCounterReport(requestedReport === "counter-sales" || (shop && !requestedReport));
+  const reportTab = inBrowserSample ? "schedule-f" : requestedReport ??
+    (shop && (counter.isPending || counter.isError || counter.data.days.length) ? "counter-sales" : isBkqTenant && showHanaTab ? "hana-finance" : landingReportTab);
+  const daily = reportTab === "counter-sales";
+  const financials = liveAuthenticated && reportTab !== "hana-finance" && !daily;
   const [glAccountFilter, setGlAccountFilter] = useState("");
   const [dimensionKey, setDimensionKey] = useState("enterprise");
   const currentCalendarYear = new Date().getFullYear();
@@ -1279,7 +1299,7 @@ export function ReportsCpaView() {
   const statementsQuery = useQuery({
     queryKey: ["statements", activeTenant, activeCompany, basis, fromDate, toDate],
     queryFn: () => bomcadApi.getStatements(activeTenant, { company: activeCompany, basis, from: fromDate, to: toDate }),
-    enabled: liveAuthenticated && reportTab !== "hana-finance",
+    enabled: financials,
     retry: false,
   });
 
@@ -1324,14 +1344,14 @@ export function ReportsCpaView() {
         from: fromDate,
         to: toDate,
       }),
-    enabled: liveAuthenticated && reportTab !== "hana-finance",
+    enabled: financials,
     retry: false,
   });
 
   const trialBalanceQuery = useQuery({
     queryKey: ["trial-balance", activeTenant, activeCompany, toDate],
     queryFn: () => bomcadApi.getTrialBalance(activeTenant, { company: activeCompany, as_of: toDate }),
-    enabled: liveAuthenticated && reportTab !== "hana-finance",
+    enabled: financials,
     retry: false,
   });
 
@@ -1429,7 +1449,7 @@ export function ReportsCpaView() {
     retry: false,
   });
 
-  useQueryErrorToast("the financial statements", statementsQuery.error, liveAuthenticated && reportTab !== "hana-finance");
+  useQueryErrorToast("the financial statements", statementsQuery.error, financials);
   useQueryErrorToast("the P&L by dimension", dimensionPnlQuery.error, liveAuthenticated && reportTab === "dimension");
   useQueryErrorToast("the trial balance", trialBalanceQuery.error, liveAuthenticated && reportTab === "trial-balance");
   useQueryErrorToast("the SAP ledgers", hanaLedgersQuery.error, liveAuthenticated && showHanaTab && reportTab === "hana-finance");
@@ -1999,6 +2019,7 @@ export function ReportsCpaView() {
   const reportTabs: Array<{ id: ReportTabId; label: string; testId?: string }> = [
     ...(booksDefaults.scheduleF ? [{ id: "schedule-f" as const, label: "Schedule F", testId: "tab-schedule-f" }] : []),
     { id: "pnl", label: "Profit & Loss", testId: "tab-pnl" },
+    ...(liveAuthenticated && (!isAgFarm || daily) ? [{ id: "counter-sales" as const, label: "Counter sales" }] : []),
     { id: "balance-sheet", label: "Balance Sheet" },
     { id: "cash-flow", label: "Cash Flow" },
     { id: "dimension", label: "By Enterprise" },
@@ -2695,7 +2716,7 @@ export function ReportsCpaView() {
   return (
     <>
       {trace && <ScheduleFEntries trace={trace} dates={dates} sample={sample} basis={basis} onClose={() => setTrace(null)} />}
-      <div className="page-header">
+      {!daily && <div className="page-header">
         <div className="page-header-left">
           <h1 className="page-title">{sample ? "Reports" : "Reports & CPA"}</h1>
         </div>
@@ -2789,9 +2810,9 @@ export function ReportsCpaView() {
             </button>
           )}
         </div>
-      </div>
+      </div>}
 
-      {showCustomDates && reportTab !== "cpa-close" && (
+      {!daily && showCustomDates && reportTab !== "cpa-close" && (
         <div
           style={{
             display: "flex",
@@ -2866,6 +2887,8 @@ export function ReportsCpaView() {
         ))}
       </select>
       </>}
+
+      {daily && <CounterReport key={JSON.stringify([activeTenant, activeCompany])} report={counter} />}
 
       {/* Chart of Accounts */}
       {reportTab === "chart-of-accounts" && (
