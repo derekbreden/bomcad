@@ -36,8 +36,9 @@ side by side and link to the earlier pictures, so keep the evidence directories 
   Mac. It cannot establish that installation or a desktop session works.
 - **Mac** is the default. The same click downloads a freshly assembled disk image. Opening the
   file mounts it, copies the app into a private home and runs the real Tauri shell, its WebKit
-  view and the Rust sidecar. Relaunch keeps that visitor's company. A local input bridge
-  delivers pictures and basic controls while the window stays out of the way. Native pickers,
+  view and the Rust sidecar. Relaunch keeps that visitor's company. The first launch shows
+  the test Mac's account name when available. A local input bridge delivers pictures and
+  basic controls while the window stays out of the way. Native pickers,
   Finder steps, quarantine, signing by a publisher and updates need a separate check with the
   released installer. Windows and phones require their own devices.
 - **Search** uses current page titles and descriptions on a controlled results page. The

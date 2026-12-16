@@ -30,8 +30,10 @@ node bars/ux/visit.mjs Ray
 ```
 
 The reader sees a controlled search with local results from the current checkout.
-The result itself may answer their question. Search ranking in the wild and how
-often someone would go looking remain open questions.
+The result itself may answer their question. When working on discovery, run the
+reader’s exact search in a live browser and record what actually appears. If Bomcad
+is missing, keep that finding open while trying the introduction in a controlled
+visit.
 
 For a quick design trial, add `--preview`. A reader who chooses to download gets
 the current interface in Chrome with a fresh local server. Use the default Mac

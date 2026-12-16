@@ -70,7 +70,7 @@ function limits({ frames, entry, supplied, build, report, problems }) {
   if (entry === "home") list.push("The home page was placed in the results.");
   const launch = frames.find(f => f.surface === "Mac" || f.surface === "Preview");
   if (launch?.surface === "Mac")
-    list.push("The computer mounted and copied the app. Finder and public signing are untested.");
+    list.push("The computer mounted and copied the app. First launch uses the test Mac’s account name. Finder and public signing are untested.");
   if (launch?.surface === "Preview")
     list.push(build.launch === "browser"
       ? "The ZIP opened in Chrome. Mac installation and desktop launch are untested."
