@@ -63,12 +63,14 @@ export function materialCost(lines: BomExplosionLine[]): number | null {
   return total;
 }
 
-export function stillValid(line: BomLineRecord & { effective_to?: string }, date: string) {
+type Validity = Pick<BomLineRecord, "valid_from" | "valid_to"> & { effective_from?: string; effective_to?: string };
+
+export function stillValid(line: Validity, date: string) {
   const to = (line.effective_to ?? line.valid_to ?? "").trim();
   return !to || date <= to;
 }
 
-export function effectiveOn(line: BomLineRecord & { effective_from?: string; effective_to?: string }, date: string) {
+export function effectiveOn(line: Validity, date: string) {
   const from = (line.effective_from ?? line.valid_from ?? "").trim();
   return (!from || from <= date) && stillValid(line, date);
 }

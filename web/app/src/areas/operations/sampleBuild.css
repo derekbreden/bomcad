@@ -1,0 +1,49 @@
+.order-build {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+  padding: 14px;
+  margin: 0 0 14px;
+  border: 1px solid var(--line-default);
+  border-radius: 9px;
+  font-size: var(--fs-sm);
+  container-type: inline-size;
+}
+.build-heading,
+.build-part-info,
+.build-buy,
+.order-build h3,
+.build-reserve {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.build-heading,
+.build-part-info,
+.build-buy { justify-content: space-between; }
+.build-heading,
+.build-buy { flex-wrap: wrap; }
+.order-build h3 { margin: 0; font-size: var(--fs-base); font-weight: 600; }
+.order-build p { margin: 0; }
+.build-heading > span,
+.order-build p,
+.build-part-info div span { color: var(--ink-secondary); overflow-wrap: anywhere; }
+.build-part-info > div { min-width: 0; display: grid; gap: 3px; overflow-wrap: anywhere; }
+.build-part-info > span { flex-shrink: 0; font-weight: 500; }
+.build-part { padding: 10px 0; border-top: 1px solid var(--line-default); }
+.build-child { margin-left: 5px; border-left: 2px solid var(--line-default); padding-left: 9px; }
+.build-part:last-child { border-bottom: 1px solid var(--line-default); }
+.build-receipt { margin-top: 8px; display: grid; gap: 8px; }
+.build-buy label { display: flex; align-items: center; gap: 7px; }
+.build-buy .input { width: 86px; font-variant-numeric: tabular-nums; }
+.build-reserve input { margin: 0; accent-color: var(--accent-ink); }
+.build-short { color: var(--warn-ink); }
+.build-covered { color: var(--accent-ink); }
+.order-build [role="alert"] { color: var(--err-ink); }
+.order-build > .btn { justify-self: end; }
+@container (width < 325px) {
+  .build-buy .btn,
+  .order-build > .btn { width: 100%; }
+  .build-buy .input { width: 65px; }
+  .build-part-info { align-items: flex-start; }
+}

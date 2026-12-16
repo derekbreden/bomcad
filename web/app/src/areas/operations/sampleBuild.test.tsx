@@ -1,0 +1,156 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { loadBrowserRecords } from "../../data/browserRecords";
+import { sampleCompanies } from "../../lib/studios";
+import { AppStateProvider } from "../../state/AppStateContext";
+import type { SalesOrderRecord, StockMovementDto } from "../../types/domain";
+import type { QuoteStudy } from "../engineering/quoteStudy";
+import { recordSampleMovement } from "./InventorySample";
+import { SampleBuild } from "./SampleBuild";
+import { saveSampleOrder } from "./SalesSampleOrders";
+
+vi.mock("../../lib/browserSample", async (original) => ({
+  ...await original<typeof import("../../lib/browserSample")>(), inBrowserSample: true,
+}));
+
+const { slug, code } = sampleCompanies.hardware_d2c;
+const plant = "SP-US01";
+const variant = "SP-UNIT-01-B-1001";
+const board = "SP-PCBA-01";
+const ledgerKey = ["ledger-stock", slug];
+const historyKey = ["ledger-movements", slug, ""];
+const readyKey = ["sales-order-diagnostics", slug, "SO-1001", code];
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  window.history.replaceState(null, "", "/");
+});
+
+function setup(quantity = 20, earlier = 0, cores = 0) {
+  const requests = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected network call"));
+  window.history.replaceState(null, "", "/try/?studio=bom&sample=" + slug);
+  const client = new QueryClient();
+  loadBrowserRecords(client);
+  if (cores) recordSampleMovement(client, {
+    tenant: slug, company: code, plant, part: "SP-CORE-01", name: "Sealed Telemetry Core", unit: "ea",
+    location: "WH-MAIN", lot: "PRE-001", receipt: "PO-1", price: "46.50",
+    difference: String(cores), currency: "USD", reason: "Preassembled cores",
+  });
+  const study: QuoteStudy = {
+    tenant: slug, company: code, bomId: "BOM-SP-UNIT-01", plant, partId: "SP-UNIT-01", partName: "Ranch monitor",
+    unit: "ea", effectiveDate: "2026-12-15", fromRevision: "A", toRevision: "B", quantity,
+    currentMaterialCost: quantity * 56.25, materialCost: quantity * 102.75, targetMargin: 30, unitPrice: "146.79",
+    components: [{ part_id: "SP-CORE-01", qty_required: String(quantity * 2), unit: "ea" },
+      { part_id: "SP-CLAMP-01", qty_required: String(quantity), unit: "ea" }],
+    change: "Double the core", description: "Ranch monitor, two cores",
+  };
+  const order: SalesOrderRecord = {
+    id: "SO-1001", company: code, customer_id: "C-RANCH", plant_id: plant, currency: "USD",
+    order_date: "2026-12-15", status: "confirmed",
+    lines: [{ line_no: 1, item_id: variant, configured_sku: variant, description: study.description,
+      configuration_json: { study, additional_batch_cost: "45.00" }, is_configured_mto: true, unit_price: study.unitPrice,
+      qty_ordered: String(quantity), qty_shipped: "0", unit: study.unit }],
+  };
+  if (earlier) saveSampleOrder(client, slug, { ...order, id: "SO-1000", lines: [{
+    line_no: 1, item_id: board, description: "Repair boards", unit: "ea", qty_ordered: String(earlier), unit_price: "58.00",
+  }] });
+  saveSampleOrder(client, slug, order);
+  const mount = () => render(
+    <QueryClientProvider client={client}>
+      <AppStateProvider><SampleBuild order={order} /></AppStateProvider>
+    </QueryClientProvider>,
+  );
+  mount();
+  const movements = () => client.getQueryData<{movements: StockMovementDto[]}>(historyKey)?.movements ?? [];
+  const balance = (part: string) => client.getQueryData<{positions: {part_id: string; on_hand: string}[]}>(ledgerKey)!
+    .positions.reduce((sum, p) => sum + (p.part_id === part ? Number(p.on_hand) : 0), 0);
+  return { client, mount, movements, balance, requests };
+}
+
+it("receives a priced shortage, consumes raw lots, and makes only the revised order ready to ship", async () => {
+  const { client, movements, balance, mount, requests } = setup();
+  expect(screen.getByText(/22 short/)).toBeVisible();
+  expect(screen.getByRole("checkbox", { name: /Keep 15/ })).toBeChecked();
+  expect(screen.getByRole("button", { name: "Build 20 units" })).toBeDisabled();
+  expect(client.getQueryData(readyKey)).toMatchObject({ can_ship: false });
+  fireEvent.change(screen.getByLabelText(/Unit cost/), { target: { value: "30" } });
+  fireEvent.click(screen.getByRole("button", { name: "Receive 37" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Build 20 units" })).toBeEnabled());
+  expect(balance(board)).toBe(55);
+  expect(client.getQueryData(readyKey)).toMatchObject({ can_ship: false });
+  fireEvent.click(screen.getByRole("button", { name: "Build 20 units" }));
+  expect(await screen.findByText(/20 units built/)).toBeVisible();
+  expect(balance(board)).toBe(15);
+  expect(balance("SP-ENC-01")).toBe(0);
+  expect(balance("SP-CLAMP-01")).toBe(25);
+  expect(balance("SP-UNIT-01")).toBe(12);
+  expect(balance(variant)).toBe(20);
+  expect(movements()[0]).toMatchObject({ part_id: variant, total_value: "1938.00", reference: "SO-1001" });
+  expect(movements().filter(m => m.part_id === board && m.movement_type === "GoodsIssueToOrder")).toHaveLength(2);
+  expect(client.getQueryData(ledgerKey)).toMatchObject({ total_value: "3399.75" });
+  expect(client.getQueryData(readyKey)).toMatchObject({ can_ship: true });
+  cleanup();
+  mount();
+  expect(screen.queryByRole("button", { name: "Build 20 units" })).toBeNull();
+  expect(balance(variant)).toBe(20);
+  expect(requests).not.toHaveBeenCalled();
+});
+
+it("protects an earlier sale even when the operator releases safety stock", async () => {
+  const { balance, client } = setup(20, 4);
+  expect(screen.getByText(/26 short/)).toBeVisible();
+  fireEvent.click(screen.getByRole("checkbox", { name: /Keep 15/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Receive 26" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Build 20 units" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "Build 20 units" }));
+  expect(await screen.findByText(/20 units built/)).toBeVisible();
+  expect(balance(board)).toBe(4);
+  expect(client.getQueryData(["sales-order-diagnostics", slug, "SO-1000", code])).toMatchObject({ can_ship: true });
+});
+
+it("can build a small batch entirely from available material and leaves original finished stock in place", async () => {
+  const { client, movements, balance } = setup(1);
+  expect(screen.queryByRole("button", { name: /Receive/ })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Build 1 unit" }));
+  expect(await screen.findByText(/1 unit built/)).toBeVisible();
+  expect(balance("SP-UNIT-01")).toBe(12);
+  expect(balance(variant)).toBe(1);
+  expect(movements()[0]).toMatchObject({ part_id: variant, total_value: "95.25" });
+  expect(client.getQueryData(ledgerKey)).toMatchObject({ total_value: "2289.75" });
+});
+
+it("uses completed subassemblies first and issues boards only for the missing cores", async () => {
+  const { balance, movements } = setup(2, 0, 3);
+  expect(screen.getByText("Make 1")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Build 2 units" }));
+  expect(await screen.findByText(/2 units built/)).toBeVisible();
+  expect(balance("SP-CORE-01")).toBe(0);
+  expect(balance(board)).toBe(17);
+  expect(balance("SP-ENC-01")).toBe(39);
+  expect(balance(variant)).toBe(2);
+  expect(movements()[0]).toMatchObject({ total_value: "201.75" });
+});
+
+it("rechecks the order and stops if it closed before the build was recorded", async () => {
+  const { client, movements } = setup(1);
+  const key = ["master-sales-orders", slug];
+  const open = client.getQueryData<{items: {data: SalesOrderRecord}[]}>(key)!.items[0].data;
+  client.setQueryData(key, { items: [{ data: { ...open, status: "cancelled" } }] });
+  fireEvent.click(screen.getByRole("button", { name: "Build 1 unit" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Reopen this order");
+  expect(movements()).toHaveLength(0);
+});
+
+it("keeps a stale stock check from issuing any material or creating a finished SKU", async () => {
+  const { client, balance, movements } = setup(1);
+  const ledger = client.getQueryDefaults(ledgerKey).initialData as {positions: {part_id: string; available: string}[]};
+  client.setQueryData(ledgerKey, { ...ledger, positions: ledger.positions.map(p =>
+    p.part_id === board ? { ...p, available: "0" } : p) });
+  fireEvent.click(screen.getByRole("button", { name: "Build 1 unit" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(board);
+  expect(movements()).toHaveLength(0);
+  expect(balance("SP-ENC-01")).toBe(40);
+  expect(balance(variant)).toBe(0);
+});
