@@ -13,6 +13,7 @@ import type {
 import { effectiveOn, round3 } from "../engineering/buildPlan";
 import type { QuoteStudy } from "../engineering/quoteStudy";
 import { validCost } from "./orderBuild";
+import { ShopLayout } from "./ShopLayout";
 import "./orderBuild.css";
 
 type Post = (action: () => Promise<unknown>) => void;
@@ -193,6 +194,7 @@ function Production({ order, study }: { order: SalesOrderRecord; study: QuoteStu
       <span>{path.map((wo, index) => <span key={wo.id}>{index > 0 && " → "}
         <RecordLink kind="work_order" id={wo.id} /></span>)}</span>
     </div>
+    {matched && <ShopLayout order={order} study={study} jobId={parent.id}/>}
     {!matched ? <p role="alert">Check the work order against the reviewed revision, batch and parts.</p> :
       done ? <p role="status">{parent.item_id} · {formatMoney(actual)} materials
         {study.materialCost !== null && " · " + formatSignedMoney(actual - study.materialCost) + " vs. estimate"}</p> :

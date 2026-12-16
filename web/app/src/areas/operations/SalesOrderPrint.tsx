@@ -21,7 +21,9 @@ interface Props {
 export function SalesOrderPrint({company, orders}: Props) {
   const [printing, setPrinting] = useState(false);
   useEffect(() => {
-    const start = () => flushSync(() => setPrinting(true));
+    const start = () => {
+      if (!document.querySelector("dialog.shop-dialog[open]")) flushSync(() => setPrinting(true));
+    };
     const finish = () => setPrinting(false);
     window.addEventListener("beforeprint", start);
     window.addEventListener("afterprint", finish);

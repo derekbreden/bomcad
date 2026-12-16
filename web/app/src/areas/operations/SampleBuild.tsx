@@ -6,6 +6,7 @@ import { countOf, formatMoney, formatSignedMoney } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
 import type { SalesOrderRecord } from "../../types/domain";
 import { finishBuild, orderBuild, receiveBuildPart, validCost, type BuildPart } from "./orderBuild";
+import { ShopLayout } from "./ShopLayout";
 import "./orderBuild.css";
 
 function Receipt({ part, keep, toggle, receive }: {
@@ -60,6 +61,7 @@ function OrderBuild({ order }: { order: SalesOrderRecord }) {
       <h3>{receipt ? <><Check size={16} /> {units} built</> : <><Hammer size={16} /> Build revision {study.toRevision}</>}</h3>
       <span>{line.item_id}</span>
     </div>
+    <ShopLayout order={order} study={study}/>
     {receipt ? <p role="status">
       {formatMoney(receipt.total_value)} materials · {formatMoney(receipt.unit_cost)} each
       {study.materialCost != null && " · " + formatSignedMoney(Number(receipt.total_value) - study.materialCost) + " vs. estimate"}

@@ -1,5 +1,5 @@
 import { act, cleanup, render, within } from "@testing-library/react";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { SalesOrderPrint } from "./SalesOrderPrint";
 
 afterEach(cleanup);
@@ -36,4 +36,12 @@ it("keeps separate totals for different currencies", () => {
   expect(print.getByText("Total · USD").parentElement).toHaveTextContent("$115.00");
   expect(print.getByText("Total · EUR").parentElement).toHaveTextContent("€42.00");
   act(() => { window.dispatchEvent(new Event("afterprint")); });
+});
+
+it("does not gather customer rows while printing the operator’s shop copy", () => {
+  const orders = vi.fn(() => []);
+  render(<><dialog open className="shop-dialog" /><SalesOrderPrint company="Sunpulse" orders={orders}/></>);
+  act(() => { window.dispatchEvent(new Event("beforeprint")); });
+  expect(orders).not.toHaveBeenCalled();
+  expect(document.querySelector(".sales-print")).toBeNull();
 });
