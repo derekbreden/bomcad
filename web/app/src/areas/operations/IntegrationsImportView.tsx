@@ -27,8 +27,9 @@ import {
   type HanaParityChecksumRow,
   type HanaTableCoverageItem,
 } from "../../data/hanaSandboxData";
+import { quickBooksBody, refreshImportedBooks, reviewBooksImport } from "../../lib/booksImport";
 import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
-import { fileToBase64, formatShortDate, todayIsoDate } from "../../lib/format";
+import { fileToBase64, formatMoney, formatShortDate, todayIsoDate } from "../../lib/format";
 import { getProfileConfig, isHanaActiveFromCoverage } from "../../lib/profiles";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { HanaImportRequest, HanaSourceKind } from "../../types/domain";
@@ -42,12 +43,30 @@ interface ConnectorItem {
 }
 
 interface PendingMigrationState {
+  tenant: string;
   kind: "quickbooks" | "sap";
   fileNames: string[];
   requestBody: Record<string, unknown>;
   report: Record<string, unknown>;
   canCommit: boolean;
   committed: boolean;
+}
+
+function migrationFigures({ kind, report }: PendingMigrationState): [string, number | string][] {
+  if (kind === "sap") return [
+    ["Stock quantity", String(report.total_stock_qty ?? "—")],
+    ["Stock value", String(report.total_stock_value ?? "—")],
+  ];
+  const { imported, accounts, transactions, customers, vendors, items, debits, credits } = reviewBooksImport(report);
+  return [
+    ["Debits in file", formatMoney(debits)],
+    ["Credits in file", formatMoney(credits)],
+    ["Accounts matched", accounts],
+    [imported ? "Transactions posted" : "Transactions in file", transactions],
+    [imported ? "Customers added" : "Customers", customers],
+    [imported ? "Vendors added" : "Vendors", vendors],
+    [imported ? "Items added" : "Items", items],
+  ];
 }
 
 interface LiveParityRow {
@@ -137,6 +156,7 @@ function extractMigrationWarnings(report: Record<string, unknown>): string[] {
 export function IntegrationsImportView() {
   const {
     activeTenant,
+    activeCompany,
     activeTenantObj,
     hanaMeta,
     isLiveServerConnected,
@@ -168,7 +188,9 @@ export function IntegrationsImportView() {
   );
   const [importLog, setImportLog] = useState<{ tone: "ok" | "error" | "info"; text: string } | null>(null);
   const [importing, setImporting] = useState(false);
-  const [pendingMigration, setPendingMigration] = useState<PendingMigrationState | null>(null);
+  const [migration, setPendingMigration] = useState<PendingMigrationState | null>(null);
+  const pendingMigration = migration?.tenant === activeTenant && migration.requestBody.company === activeCompany
+    ? migration : null;
 
   // Credential Vault drawer state (write-only; secret values are never displayed)
   const [credDrawerProvider, setCredDrawerProvider] = useState<VaultProviderDef | null>(null);
@@ -223,7 +245,7 @@ export function IntegrationsImportView() {
     setImportLog(null);
     setCustomTableDrawer(null);
     setCustomTableOffset(0);
-  }, [activeTenant]);
+  }, [activeTenant, activeCompany]);
 
   useEffect(() => {
     if (!showHanaTab && activeTab === "hana") {
@@ -854,63 +876,31 @@ export function IntegrationsImportView() {
     setSubmittedExtQuery(next);
   };
 
-  // Step 1: Dry-run migration upload (commit: false)
   const handleMigrationUpload = async (kind: "quickbooks" | "sap", fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0) return;
+    if (!fileList?.length || importing) return;
+    setPendingMigration(null);
+    setImportLog(null);
+    if (!isLiveServerConnected) {
+      setImportLog({ tone: "info", text: "Connect to your company to check a file against your books." });
+      return;
+    }
     const files = Array.from(fileList);
     const firstFile = files[0];
     setImporting(true);
     try {
       if (kind === "quickbooks") {
-        let body: Record<string, unknown>;
-        if (files.length > 1) {
-          const fileMap: Record<string, string> = {};
-          for (const f of files) {
-            fileMap[f.name] = await f.text();
-          }
-          body = { format: "csv", files: fileMap, commit: false };
-        } else {
-          const lowerName = firstFile.name.toLowerCase();
-          const isZip = lowerName.endsWith(".zip");
-          const isText =
-            lowerName.endsWith(".iif") ||
-            lowerName.endsWith(".csv") ||
-            lowerName.endsWith(".json") ||
-            lowerName.endsWith(".xml");
-          const format = isZip
-            ? "zip"
-            : lowerName.endsWith(".iif")
-              ? "iif"
-              : lowerName.endsWith(".json")
-                ? "qbo_json"
-                : lowerName.endsWith(".csv")
-                  ? "csv"
-                  : "auto";
-          body = isText
-            ? { format, filename: firstFile.name, payload: await firstFile.text(), commit: false }
-            : {
-                format,
-                filename: firstFile.name,
-                content_base64: await fileToBase64(firstFile),
-                commit: false,
-              };
-        }
-
+        const body = { company: activeCompany, ...(await quickBooksBody(files)) };
         const res = await bomcadApi.migrateQuickbooks(activeTenant, body);
-        const balanced = res.balanced !== false && res.trial_balance_balanced !== false;
+        const { valid } = reviewBooksImport(res);
         setPendingMigration({
-          kind: "quickbooks",
+          tenant: activeTenant,
+          kind,
           fileNames: files.map((f) => f.name),
           requestBody: body,
           report: res,
-          canCommit: balanced,
+          canCommit: valid,
           committed: false,
         });
-        setImportLog({
-          tone: balanced ? "ok" : "error",
-          text: `QuickBooks dry-run validated ${files.map((f) => f.name).join(", ")} (balanced=${String(balanced)}).`,
-        });
-        pushToast({ tone: "ok", title: `QuickBooks migration previewed: ${firstFile.name}` });
       } else {
         const tables: Record<string, string> = {};
         for (const f of files) {
@@ -922,10 +912,11 @@ export function IntegrationsImportView() {
             lowerName.endsWith(".txt");
           tables[f.name] = isText ? await f.text() : await fileToBase64(f);
         }
-        const body: Record<string, unknown> = { tables, commit: false };
+        const body = { company: activeCompany, tables, commit: false };
         const res = await bomcadApi.migrateSap(activeTenant, body);
         const blocked = Boolean(res.blocked ?? false);
         setPendingMigration({
+          tenant: activeTenant,
           kind: "sap",
           fileNames: files.map((f) => f.name),
           requestBody: body,
@@ -942,69 +933,31 @@ export function IntegrationsImportView() {
         pushToast({ tone: "ok", title: `SAP LTMC migration previewed: ${firstFile.name}` });
       }
     } catch (err) {
-      if (isLiveServerConnected) {
-        const formatted = formatApiError(err);
-        setImportLog({
-          tone: "error",
-          text: `${formatted.title}: ${formatted.message}`,
-        });
-        reportApiError(`${kind === "quickbooks" ? "QuickBooks" : "SAP LTMC"} dry-run`, err);
-      } else {
-        await fileToBase64(firstFile);
-        setPendingMigration({
-          kind,
-          fileNames: files.map((f) => f.name),
-          requestBody: { commit: false },
-          report: { balanced: true, blocked: false, preview: true },
-          canCommit: true,
-          committed: false,
-        });
-        const sizeLabel =
-          firstFile.size < 1024 ? `${firstFile.size} B` : `${(firstFile.size / 1024).toFixed(1)} KB`;
-        setImportLog({
-          tone: "info",
-          text: `Checked ${firstFile.name} (${sizeLabel}). Connect to your company to bring it in.`,
-        });
-        pushToast({ tone: "info", title: `Checked ${firstFile.name}` });
-      }
+      const formatted = formatApiError(err);
+      setImportLog({ tone: "error", text: formatted.message });
+      reportApiError(kind === "quickbooks" ? "Check QuickBooks export" : "Check SAP LTMC template", err);
     } finally {
       setImporting(false);
     }
   };
 
-  // Step 2: Commit validated Dry-Run Migration (`commit: true`)
   const handleCommitPendingMigration = async () => {
-    if (!pendingMigration || !pendingMigration.canCommit || pendingMigration.committed) return;
+    if (!pendingMigration?.canCommit || pendingMigration.committed || importing || !isLiveServerConnected) return;
     setImporting(true);
     try {
-      if (!isLiveServerConnected) {
-        setPendingMigration((prev) => (prev ? { ...prev, committed: true } : null));
-        pushToast({
-          tone: "info",
-          title: "Preview commit simulated",
-          detail: "Connect to your workspace to commit this migration to your books.",
-        });
-        return;
-      }
-
       const commitBody = { ...pendingMigration.requestBody, commit: true };
       const res =
         pendingMigration.kind === "quickbooks"
           ? await bomcadApi.migrateQuickbooks(activeTenant, commitBody)
           : await bomcadApi.migrateSap(activeTenant, commitBody);
 
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["trial-balance", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["dimension-pnl", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
-          queryClient.invalidateQueries({ queryKey: ["master", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["books-accounts", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["books-bills", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["books-invoices", activeTenant] }),
-      ]);
-
-      setPendingMigration((prev) => (prev ? { ...prev, report: res, committed: true } : null));
+      const committed = res.committed === true;
+      setPendingMigration({ ...pendingMigration, report: res, canCommit: false, committed });
+      if (!committed) {
+        setImportLog({ tone: "error", text: "Nothing was imported. Check the file and try again." });
+        return;
+      }
+      await refreshImportedBooks(queryClient, activeTenant);
       const label = pendingMigration.kind === "quickbooks" ? "QuickBooks" : "SAP LTMC";
       setImportLog({
         tone: "ok",
@@ -1198,18 +1151,16 @@ export function IntegrationsImportView() {
               )}
             </div>
 
-            {/* 2-Step QuickBooks & SAP LTMC Migration Wizard (Dry-Run -> Commit) */}
             <div className="card" data-testid="migration-wizard-card">
               <div className="card-header">
                 <h2 className="card-title">
                   <FileSpreadsheet size={14} />
-                  <span>QuickBooks & SAP LTMC 2-Step Cutover</span>
+                  <span>Import from QuickBooks or SAP LTMC</span>
                 </h2>
-                <span className="badge badge-teal mono">Step 1 Dry-Run → Step 2 Commit</span>
               </div>
               <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 <p style={{ margin: 0, fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-                  Step 1 runs a read-only Trial Balance tie-out and pre-check. Step 2 commits validated records to your ledger.
+                  Choose an export to check the totals before you import.
                 </p>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                   <label className="btn btn-primary" style={{ cursor: "pointer" }}>
@@ -1220,6 +1171,7 @@ export function IntegrationsImportView() {
                       accept=".csv,.iif,.zip,.json"
                       multiple
                       hidden
+                      disabled={importing}
                       onChange={(e) => {
                         void handleMigrationUpload("quickbooks", e.target.files);
                         e.target.value = "";
@@ -1234,6 +1186,7 @@ export function IntegrationsImportView() {
                       accept=".xml,.csv,.xlsx,.json"
                       multiple
                       hidden
+                      disabled={importing}
                       onChange={(e) => {
                         void handleMigrationUpload("sap", e.target.files);
                         e.target.value = "";
@@ -1273,7 +1226,7 @@ export function IntegrationsImportView() {
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                       <div>
                         <strong style={{ fontSize: "var(--text-sm)" }}>
-                          {pendingMigration.kind === "quickbooks" ? "QuickBooks" : "SAP LTMC"} Tie-Out Preview
+                          {pendingMigration.kind === "quickbooks" ? "QuickBooks" : "SAP LTMC"} {pendingMigration.committed ? "import" : "preview"}
                         </strong>
                         <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                           {pendingMigration.fileNames.join(", ")}
@@ -1296,7 +1249,6 @@ export function IntegrationsImportView() {
                       </span>
                     </div>
 
-                    {/* Entity counts & TB tie-out summary */}
                     <div
                       style={{
                         display: "grid",
@@ -1305,45 +1257,17 @@ export function IntegrationsImportView() {
                         fontSize: "var(--text-xs)",
                       }}
                     >
-                      {pendingMigration.report.trial_balance_debits !== undefined && (
-                        <div className="kpi-card" style={{ padding: 6 }}>
-                          <span className="kpi-label">TB Debits</span>
-                          <span className="mono" style={{ fontWeight: 700 }}>
-                            {String(pendingMigration.report.trial_balance_debits)}
-                          </span>
+                      {migrationFigures(pendingMigration).map(([label, value]) => (
+                        <div key={label} className="kpi-card" style={{ padding: 6 }}>
+                          <span className="kpi-label">{label}</span>
+                          <span className="mono" style={{ fontWeight: 700 }}>{value}</span>
                         </div>
-                      )}
-                      {pendingMigration.report.trial_balance_credits !== undefined && (
-                        <div className="kpi-card" style={{ padding: 6 }}>
-                          <span className="kpi-label">TB Credits</span>
-                          <span className="mono" style={{ fontWeight: 700 }}>
-                            {String(pendingMigration.report.trial_balance_credits)}
-                          </span>
-                        </div>
-                      )}
-                      {[
-                        ["accounts_persisted", "Accounts"],
-                        ["customers_persisted", "Customers"],
-                        ["vendors_persisted", "Vendors"],
-                        ["items_persisted", "Items"],
-                        ["journals_persisted", "Journals"],
-                        ["total_stock_qty", "Stock Qty"],
-                        ["total_stock_value", "Stock Value"],
-                      ]
-                        .filter(([k]) => pendingMigration.report[k] !== undefined)
-                        .map(([k, label]) => (
-                          <div key={k} className="kpi-card" style={{ padding: 6 }}>
-                            <span className="kpi-label">{label}</span>
-                            <span className="mono" style={{ fontWeight: 700 }}>
-                              {String(pendingMigration.report[k])}
-                            </span>
-                          </div>
-                        ))}
+                      ))}
                     </div>
 
                     {extractMigrationWarnings(pendingMigration.report).length > 0 && (
                       <div className="banner banner-warn" style={{ flexDirection: "column", gap: 4, fontSize: "var(--text-xs)" }}>
-                        <strong>Pre-Check Warnings / Diagnostics:</strong>
+                        <strong>Check these entries</strong>
                         {extractMigrationWarnings(pendingMigration.report)
                           .slice(0, 6)
                           .map((w, idx) => (
@@ -1364,7 +1288,7 @@ export function IntegrationsImportView() {
                         type="button"
                         className="btn btn-primary"
                         data-testid="commit-migration-btn"
-                        disabled={!canManageIntegrations || !pendingMigration.canCommit || pendingMigration.committed || importing}
+                        disabled={!canManageIntegrations || !isLiveServerConnected || !pendingMigration.canCommit || importing}
                         onClick={() => void handleCommitPendingMigration()}
                       >
                         <CheckCircle2 size={13} />

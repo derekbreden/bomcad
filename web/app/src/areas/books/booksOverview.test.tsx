@@ -129,6 +129,10 @@ describe("Books overview", () => {
             customers: 5,
             vendors: 8,
             transactions: 22,
+            accounts_persisted: 0,
+            journals_persisted: isCommit ? 22 : 0,
+            customers_persisted: isCommit ? 4 : 0,
+            vendors_persisted: isCommit ? 6 : 0,
             trial_balance_debits: "120000.00",
             trial_balance_credits: "120000.00",
             trial_balance_variance: "0.00",
@@ -156,15 +160,21 @@ describe("Books overview", () => {
     await waitFor(() => {
       expect(screen.getByTestId("books-qb-dry-run-summary")).toHaveTextContent("Ready to import");
     });
+    const summary = within(screen.getByTestId("books-qb-dry-run-summary"));
+    expect(summary.getByText("Transactions in file").nextElementSibling).toHaveTextContent("22");
+    expect(summary.getByText("Accounts matched").nextElementSibling).toHaveTextContent("14");
+    expect(summary.getByText("5 customers, 8 vendors")).toBeVisible();
     const dryRunReq = requests.find((r) => r.path.endsWith("/migrations/quickbooks"))!;
-    expect((dryRunReq.body as Record<string, unknown>).commit).toBe(false);
+    expect(dryRunReq.body).toMatchObject({ company: "US01", commit: false });
 
     fireEvent.click(screen.getByTestId("books-qb-commit-btn"));
     await waitFor(() => {
       expect(requests.filter((r) => r.path.endsWith("/migrations/quickbooks"))).toHaveLength(2);
     });
     const commitReq = requests.filter((r) => r.path.endsWith("/migrations/quickbooks"))[1];
-    expect((commitReq.body as Record<string, unknown>).commit).toBe(true);
+    expect(commitReq.body).toMatchObject({ company: "US01", commit: true });
+    expect(await summary.findByText("4 customers, 6 vendors")).toBeVisible();
+    expect(summary.getByText("Transactions posted").nextElementSibling).toHaveTextContent("22");
   });
 
   it("leads with checking as of the local date, then recent lines and what needs attention; tax info carries entity type and fiscal year", async () => {

@@ -2669,6 +2669,8 @@ export interface PcMarsMigrationRequest {
 
 export interface PcMarsPreviewEntryDto {
   entry_id: string;
+  already_posted: boolean;
+  bank_change?: string;
   date: string;
   reference: string;
   description: string;

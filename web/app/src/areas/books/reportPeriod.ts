@@ -23,7 +23,7 @@ function readPeriod(tenant: string): Period | undefined {
   }
 }
 
-function storePeriod(tenant: string, period: Period) {
+export function selectReportPeriod(tenant: string, period: Period) {
   try {
     localStorage.setItem(key(tenant), JSON.stringify(period));
   } catch {
@@ -33,7 +33,7 @@ function storePeriod(tenant: string, period: Period) {
 
 export function rememberAnnualPosting(tenant: string, postingDate: string) {
   if (!validDate(postingDate)) return;
-  if (readPeriod(tenant) === undefined) storePeriod(tenant, Number(postingDate.slice(0, 4)));
+  if (readPeriod(tenant) === undefined) selectReportPeriod(tenant, Number(postingDate.slice(0, 4)));
   try {
     sessionStorage.setItem(`${key(tenant)}.depreciation`, postingDate);
   } catch {
@@ -65,7 +65,7 @@ export function useReportPeriod(tenant: string, annual: boolean) {
     : period === "all" ? { from: "2000-01-01", to: postingDate && postingDate > today ? postingDate : today }
     : period;
   const select = (next: Period) => {
-    storePeriod(tenant, next);
+    selectReportPeriod(tenant, next);
     setChoices((current) => ({ ...current, [tenant]: next }));
     setDraft(null);
   };

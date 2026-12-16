@@ -769,7 +769,10 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
             balanced: true,
             trial_balance_debits: "12500.00",
             trial_balance_credits: "12500.00",
-            accounts_persisted: 18,
+            accounts_mapped: 18,
+            accounts_persisted: 0,
+            transactions: 6,
+            journals_persisted: committed ? 5 : 0,
             committed,
           },
         });
@@ -797,6 +800,9 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     await waitFor(() => {
       expect(screen.getByTestId("migration-dry-run-panel")).toBeInTheDocument();
     });
+    const preview = within(screen.getByTestId("migration-dry-run-panel"));
+    expect(preview.getByText("Transactions in file").nextElementSibling).toHaveTextContent("6");
+    expect(preview.getByText("Accounts matched").nextElementSibling).toHaveTextContent("18");
     const qbCallsAfterDryRun = requests.filter((r) => r.path.endsWith("/migrations/quickbooks"));
     expect(qbCallsAfterDryRun).toHaveLength(1);
     expect((qbCallsAfterDryRun[0].body as Record<string, unknown>).commit).toBe(false);
@@ -807,6 +813,8 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     });
     const qbCallsAfterCommit = requests.filter((r) => r.path.endsWith("/migrations/quickbooks"));
     expect((qbCallsAfterCommit[1].body as Record<string, unknown>).commit).toBe(true);
+
+    expect((await preview.findByText("Transactions posted")).nextElementSibling).toHaveTextContent("5");
 
     // 2. SAP LTMC preserves T10 text on dry-run AND commits with commit: true
     const maraCsv = "MATNR,MAKTX\nP-100,Valve Housing\n";

@@ -64,6 +64,9 @@ impl Default for PcMarsImportOptions {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PcMarsPreviewEntry {
     pub entry_id: String,
+    pub already_posted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "rust_decimal::serde::str_option")]
+    pub bank_change: Option<Decimal>,
     pub date: NaiveDate,
     pub reference: String,
     pub description: String,
@@ -566,6 +569,17 @@ impl PcMarsImporter {
         }
 
         let mut staged_journals: Vec<JournalEntry> = Vec::new();
+        let existing_je_ids: BTreeSet<String> = db
+            .query(&EventFilter {
+                company: Some(options.company.clone()),
+                aggregate_type: Some("journal".to_string()),
+                event_type: Some("journal.posted".to_string()),
+                ..Default::default()
+            })?
+            .into_iter()
+            .map(|ev| ev.aggregate_id)
+            .collect();
+
         let mut preview_entries: Vec<PcMarsPreviewEntry> = Vec::new();
         let mut enterprises_set: BTreeSet<String> = BTreeSet::new();
         let mut physical_quantity_rows = 0usize;
@@ -669,23 +683,23 @@ impl PcMarsImporter {
                 errors.push(format!("PcMars entry '{}' validation failed: {e}", ref_str));
                 continue;
             }
-            if preview_entries.len() < 50 {
-                let fa = first_acct.unwrap_or_else(|| cash_default_acct.clone());
-                preview_entries.push(PcMarsPreviewEntry {
-                    entry_id: je_id,
-                    date: *date,
-                    reference: ref_str.clone(),
-                    description: rows[0].description.clone(),
-                    account_code: fa.code,
-                    account_name: fa.name,
-                    schedule_f_line: fa.tax_line_hint,
-                    enterprise: first_ent,
-                    quantity: first_qty,
-                    unit: first_unit,
-                    total_debit: sum_dr,
-                    total_credit: sum_cr,
-                });
-            }
+            let fa = first_acct.unwrap_or_else(|| cash_default_acct.clone());
+            preview_entries.push(PcMarsPreviewEntry {
+                already_posted: existing_je_ids.contains(&je_id),
+                bank_change: bank_change(&entry, &cash_default_acct.code),
+                entry_id: je_id,
+                date: *date,
+                reference: ref_str.clone(),
+                description: rows[0].description.clone(),
+                account_code: fa.code,
+                account_name: fa.name,
+                schedule_f_line: fa.tax_line_hint,
+                enterprise: first_ent,
+                quantity: first_qty,
+                unit: first_unit,
+                total_debit: sum_dr,
+                total_credit: sum_cr,
+            });
             staged_journals.push(entry);
         }
 
@@ -837,7 +851,7 @@ impl PcMarsImporter {
                 posting_date: r.date,
                 document_date: r.date,
                 period: FiscalPeriod::from_date(r.date),
-                reference: format!("PCMARS:{ref_label}"),
+                reference: format!("PCMARS:{}", r.reference),
                 source_event_id: None,
                 reverses_entry_id: None,
                 lines: if acct_is_debit {
@@ -852,22 +866,22 @@ impl PcMarsImporter {
                 continue;
             }
 
-            if preview_entries.len() < 50 {
-                preview_entries.push(PcMarsPreviewEntry {
-                    entry_id: je_id,
-                    date: r.date,
-                    reference: ref_label,
-                    description: r.description.clone(),
-                    account_code: acct.code.clone(),
-                    account_name: acct.name.clone(),
-                    schedule_f_line: acct.tax_line_hint.clone(),
-                    enterprise: r.enterprise.clone(),
-                    quantity: r.quantity,
-                    unit: r.unit.clone(),
-                    total_debit: abs_amt,
-                    total_credit: abs_amt,
-                });
-            }
+            preview_entries.push(PcMarsPreviewEntry {
+                already_posted: existing_je_ids.contains(&je_id),
+                bank_change: bank_change(&entry, &offset_acct.code),
+                entry_id: je_id,
+                date: r.date,
+                reference: r.reference.clone(),
+                description: r.description.clone(),
+                account_code: acct.code.clone(),
+                account_name: acct.name.clone(),
+                schedule_f_line: acct.tax_line_hint.clone(),
+                enterprise: r.enterprise.clone(),
+                quantity: r.quantity,
+                unit: r.unit.clone(),
+                total_debit: abs_amt,
+                total_credit: abs_amt,
+            });
             staged_journals.push(entry);
         }
 
@@ -1038,17 +1052,6 @@ impl PcMarsImporter {
         })?;
 
         // 5. Append balanced JournalEntry events atomically (idempotent via deterministic EventId).
-        let existing_je_ids: BTreeSet<String> = db
-            .query(&EventFilter {
-                company: Some(options.company.clone()),
-                aggregate_type: Some("journal".to_string()),
-                event_type: Some("journal.posted".to_string()),
-                ..Default::default()
-            })?
-            .into_iter()
-            .map(|ev| ev.aggregate_id)
-            .collect();
-
         let mut envelopes = Vec::new();
         for je in &staged_journals {
             if existing_je_ids.contains(&je.id) {
@@ -1085,6 +1088,13 @@ impl PcMarsImporter {
         report.journals_persisted = journals_persisted;
         Ok(report)
     }
+}
+
+fn bank_change(entry: &JournalEntry, account: &str) -> Option<Decimal> {
+    entry.lines.iter()
+        .filter(|line| line.account.as_str() == account)
+        .map(|line| line.functional_debit - line.functional_credit)
+        .reduce(|sum, amount| sum + amount)
 }
 
 fn build_pcmars_dims(r: &ParsedPcMarsRow, acct: &MappedFarmAccount) -> DimensionTags {
@@ -1594,6 +1604,55 @@ fn deterministic_event_id(namespace: &str, company: &str, key: &str) -> EventId 
 mod tests {
     use super::*;
     use bomcad_master::BusinessProfile;
+
+    #[test]
+    fn preview_and_register_agree_on_check_numbers_deposits_and_repeated_imports() {
+        let db = TenantDb::open_in_memory().unwrap();
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::seed_coa_for_profile(tx, "US01", BusinessProfile::AgFarm)
+        }).unwrap();
+        let csv = "Date,Check Number,Payee,Account,Description,Amount,Enterprise,Bushels\n\
+11/13/2025,211,West Branch Co-op,6190,Field diesel,-225.75,corn-2025,\n\
+11/21/2025,DEP003,Bent Creek Elevator,4120,Grain sale,1200.00,corn-2025,300\n";
+        let mut opts = PcMarsImportOptions::default();
+        let preview = PcMarsImporter::import_csv(csv, &db, &opts).unwrap();
+        assert_eq!((preview.transactions, preview.journals_persisted), (2, 0));
+        let rows = &preview.preview_entries;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].reference, "211");
+        assert_eq!(rows[0].bank_change, Some(Decimal::new(-22575, 2)));
+        assert_eq!(rows[1].reference, "DEP003");
+        assert_eq!(rows[1].bank_change, Some(Decimal::from(1200)));
+        assert_eq!(rows[1].quantity, Some(Decimal::from(300)));
+        assert!(rows.iter().all(|row| !row.already_posted));
+        opts.commit = true;
+        let saved = PcMarsImporter::import_csv(csv, &db, &opts).unwrap();
+        assert_eq!(saved.journals_persisted, preview.transactions);
+        assert_eq!(saved.preview_entries, preview.preview_entries);
+        let journals = db.query(&EventFilter {
+            company: Some(opts.company.clone()),
+            event_type: Some("journal.posted".into()),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(journals.len(), 2);
+        for row in rows {
+            let posted = journals.iter().find(|e| e.aggregate_id == row.entry_id).unwrap();
+            assert_eq!(posted.payload["reference"], format!("PCMARS:{}", row.reference));
+        }
+        opts.commit = false;
+        let repeated = PcMarsImporter::import_csv(csv, &db, &opts).unwrap();
+        assert!(repeated.preview_entries.iter().all(|r| r.already_posted));
+
+        let mut many = String::from("Date,Check Number,Account,Amount\n");
+        for n in 0..56 {
+            many.push_str(&format!("12/01/2025,00{n},6190,-12.25\n"));
+        }
+        let full = PcMarsImporter::import_csv(&many, &db, &opts).unwrap();
+        assert_eq!(full.transactions, 56);
+        assert_eq!(full.preview_entries.len(), 56);
+        assert_eq!(full.preview_entries[55].reference, "0055");
+    }
 
     #[test]
     fn pcmars_dry_run_and_commit_tie_out_and_preserve_physical_quantities() {

@@ -1,11 +1,15 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, FileSpreadsheet, Upload } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../../api/client";
 import { DrawerModal } from "../../../components/DrawerModal";
-import { countOf, fileToBase64, formatMoney, parseDecimal } from "../../../lib/format";
+import { type ImportReport, quickBooksBody, refreshImportedBooks, reviewBooksImport } from "../../../lib/booksImport";
+import { countOf, formatMoney, formatSignedMoney, parseDecimal } from "../../../lib/format";
+import { queueNavHints } from "../../../lib/navHints";
 import { getProfileConfig, type BooksImportSource } from "../../../lib/profiles";
 import { useAppState } from "../../../state/AppStateContext";
+import { selectReportPeriod } from "../reportPeriod";
+import { PcMarsTransactions } from "./PcMarsTransactions";
 
 const IMPORT_SOURCE_NAMES: Record<BooksImportSource, string> = {
   pcmars: "PcMars",
@@ -23,41 +27,21 @@ export interface QuickBooksImportModalProps {
   onImported?: () => void;
 }
 
-/** A file checked against the books, before or after it is imported. */
 interface CheckedImport {
   source: BooksImportSource;
   fileNames: string[];
   requestBody: Record<string, unknown>;
-  report: Record<string, unknown>;
-  balances: boolean;
-  imported: boolean;
-}
-
-function quickBooksFormat(name: string): string {
-  const lower = name.toLowerCase();
-  if (lower.endsWith(".zip")) return "zip";
-  if (lower.endsWith(".iif")) return "iif";
-  if (lower.endsWith(".json")) return "qbo_json";
-  if (lower.endsWith(".csv")) return "csv";
-  return "auto";
-}
-
-async function quickBooksBody(files: File[]): Promise<Record<string, unknown>> {
-  if (files.length > 1) {
-    const byName: Record<string, string> = {};
-    for (const f of files) byName[f.name] = await f.text();
-    return { format: "auto", files: byName, commit: false };
-  }
-  const file = files[0];
-  const format = quickBooksFormat(file.name);
-  return format === "zip" || format === "auto"
-    ? { format, filename: file.name, content_base64: await fileToBase64(file), commit: false }
-    : { format, filename: file.name, payload: await file.text(), commit: false };
+  report: ImportReport;
 }
 
 /** Brings prior books in from PcMars or QuickBooks: check the file first, then import it. */
-export function QuickBooksImportModal({ open, onClose, onImported }: QuickBooksImportModalProps) {
-  const { activeTenant, activeTenantObj, activeTenantProfile, isLiveServerConnected, navigate, pushToast, reportApiError } =
+export function QuickBooksImportModal(props: QuickBooksImportModalProps) {
+  const { activeTenant, activeCompany } = useAppState();
+  return props.open ? <ImportBooks key={activeTenant + "/" + activeCompany} {...props} /> : null;
+}
+
+function ImportBooks({ open, onClose, onImported }: QuickBooksImportModalProps) {
+  const { activeTenant, activeCompany, activeTenantProfile, isLiveServerConnected, navigate, pushToast, reportApiError } =
     useAppState();
   const queryClient = useQueryClient();
   const booksDefaults = getProfileConfig(activeTenantProfile).books;
@@ -67,10 +51,6 @@ export function QuickBooksImportModal({ open, onClose, onImported }: QuickBooksI
   const [busy, setBusy] = useState(false);
   const [checked, setChecked] = useState<CheckedImport | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (open) setSource(sources[0]);
-  }, [open, sources]);
 
   const reset = () => {
     setChecked(null);
@@ -85,36 +65,24 @@ export function QuickBooksImportModal({ open, onClose, onImported }: QuickBooksI
 
   const handleFilePick = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
+    reset();
     if (!isLiveServerConnected) {
       setErrorMessage("Connect to your company to import prior books.");
       return;
     }
     const files = Array.from(fileList);
     setBusy(true);
-    setErrorMessage(null);
     try {
-      const requestBody =
-        source === "pcmars"
-          ? {
-              company: activeTenantObj?.companies?.[0],
-              filename: files[0].name,
-              csv_text: await files[0].text(),
-              commit: false,
-            }
-          : await quickBooksBody(files);
-      const report: Record<string, unknown> =
-        source === "pcmars"
-          ? ((await bomcadApi.migratePcMars(activeTenant, requestBody)) as unknown as Record<string, unknown>)
-          : await bomcadApi.migrateQuickbooks(activeTenant, requestBody);
-      const variance = parseDecimal(report.trial_balance_variance as string | number | undefined);
-      setChecked({
-        source,
-        fileNames: files.map((f) => f.name),
-        requestBody,
-        report,
-        balances: report.balanced !== false && report.trial_balance_balanced !== false && Math.abs(variance) < 0.005,
-        imported: false,
-      });
+      const requestBody = {
+        company: activeCompany,
+        ...(source === "pcmars"
+          ? { filename: files[0].name, csv_text: await files[0].text(), commit: false }
+          : await quickBooksBody(files)),
+      };
+      const report: ImportReport = source === "pcmars"
+        ? await bomcadApi.migratePcMars(activeTenant, requestBody)
+        : await bomcadApi.migrateQuickbooks(activeTenant, requestBody);
+      setChecked({ source, fileNames: files.map((f) => f.name), requestBody, report });
     } catch (err) {
       setErrorMessage(formatApiError(err).message || `Bomcad couldn't read that ${IMPORT_SOURCE_NAMES[source]} file.`);
       reportApiError(`Read the ${IMPORT_SOURCE_NAMES[source]} file`, err);
@@ -123,31 +91,35 @@ export function QuickBooksImportModal({ open, onClose, onImported }: QuickBooksI
     }
   };
 
+  const report = checked?.report;
+  const {
+    imported, valid, repeated, rows, existing, debits, credits, difference, problems,
+    transactions, accounts, customers, vendors,
+  } = reviewBooksImport(report ?? {});
+  const enterprises = report?.enterprises_discovered ?? [];
+  const notes = report?.warnings ?? [];
+  const years = new Set(rows.map((row) => row.date.slice(0, 4)));
+  const year = years.size === 1 ? Number(rows[0].date.slice(0, 4)) : undefined;
+  const pending = rows.filter((row) => !row.already_posted);
+  const net = pending.length && pending.every((row) => row.bank_change != null)
+    ? pending.reduce((sum, row) => sum + Math.round(parseDecimal(row.bank_change) * 100), 0) / 100
+    : undefined;
+
   const handleImport = async () => {
-    if (!checked || !checked.balances || checked.imported) return;
+    if (!checked || !valid || imported || repeated || !isLiveServerConnected) return;
     setBusy(true);
     setErrorMessage(null);
     try {
       const body = { ...checked.requestBody, commit: true };
-      const report: Record<string, unknown> =
-        checked.source === "pcmars"
-          ? ((await bomcadApi.migratePcMars(activeTenant, body)) as unknown as Record<string, unknown>)
-          : await bomcadApi.migrateQuickbooks(activeTenant, body);
-      await Promise.all(
-        [
-          "overview",
-          "books-overview-statements",
-          "statements",
-          "trial-balance",
-          "dimension-pnl",
-          "books-accounts",
-          "finance-journal",
-          "books-bills",
-          "books-invoices",
-          "books-checks",
-        ].map((key) => queryClient.invalidateQueries({ queryKey: [key, activeTenant] })),
-      );
-      setChecked((prev) => (prev ? { ...prev, report, imported: true } : null));
+      const result: ImportReport = checked.source === "pcmars"
+        ? await bomcadApi.migratePcMars(activeTenant, body)
+        : await bomcadApi.migrateQuickbooks(activeTenant, body);
+      setChecked({ ...checked, report: result });
+      if (!result.committed) {
+        setErrorMessage("Nothing was imported. Check the file and try again.");
+        return;
+      }
+      await refreshImportedBooks(queryClient, activeTenant);
       pushToast({ tone: "ok", title: `Imported your ${IMPORT_SOURCE_NAMES[checked.source]} books` });
       onImported?.();
     } catch (err) {
@@ -158,18 +130,11 @@ export function QuickBooksImportModal({ open, onClose, onImported }: QuickBooksI
     }
   };
 
-  const r = checked?.report ?? {};
-  const accounts = Number(r.accounts_persisted ?? r.accounts_mapped ?? 0);
-  const transactions = Number(r.journals_persisted ?? r.transactions ?? 0);
-  const customers = Number(r.customers_persisted ?? r.customers ?? 0);
-  const vendors = Number(r.vendors_persisted ?? r.vendors ?? 0);
-  const enterprises = Array.isArray(r.enterprises_discovered) ? (r.enterprises_discovered as unknown[]).map(String) : [];
-  const debits = parseDecimal(r.trial_balance_debits as string | number | undefined);
-  const credits = parseDecimal(r.trial_balance_credits as string | number | undefined);
-  const problems = Array.isArray(r.errors) ? (r.errors as unknown[]).map(String) : [];
-  const notes = Array.isArray(r.warnings) ? (r.warnings as unknown[]).map(String) : [];
   const fileLabel = checked?.fileNames.join(", ") ?? "";
-  const sourceName = IMPORT_SOURCE_NAMES[source];
+  const title = repeated ? fileLabel + " is already in your books"
+    : imported ? "Imported " + fileLabel
+    : valid ? "Ready to import " + fileLabel
+    : "Check " + fileLabel;
 
   return (
     <DrawerModal
@@ -177,10 +142,10 @@ export function QuickBooksImportModal({ open, onClose, onImported }: QuickBooksI
       onClose={handleClose}
       title={`Import from ${importSourcesLabel(sources)}`}
       variant="modal"
-      width="lg"
+      width={rows.length > 0 ? "xl" : "lg"}
       testId="books-qb-import-modal"
       footer={
-        checked?.imported ? (
+        imported || repeated ? (
           <>
             <button
               type="button"
@@ -197,10 +162,12 @@ export function QuickBooksImportModal({ open, onClose, onImported }: QuickBooksI
               className="btn btn-primary"
               onClick={() => {
                 handleClose();
+                if (year) selectReportPeriod(activeTenant, year);
+                queueNavHints({ "bomcad.books.reportsTab": booksDefaults.scheduleF ? "schedule-f" : "pnl" });
                 navigate("books.reports");
               }}
             >
-              {booksDefaults.scheduleF ? "See Schedule F" : "See profit and loss"}
+              See {year && year + " "}{booksDefaults.scheduleF ? "Schedule F" : "profit and loss"}
             </button>
           </>
         ) : (
@@ -212,11 +179,11 @@ export function QuickBooksImportModal({ open, onClose, onImported }: QuickBooksI
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={busy || !checked.balances}
+                disabled={busy || !valid || !isLiveServerConnected}
                 onClick={() => void handleImport()}
                 data-testid="books-qb-commit-btn"
               >
-                {busy ? "Importing…" : "Import"}
+                {busy ? "Importing…" : existing ? "Import " + countOf(transactions - existing, "new transaction") : "Import"}
               </button>
             )}
           </>
@@ -250,11 +217,11 @@ export function QuickBooksImportModal({ open, onClose, onImported }: QuickBooksI
           <FileSpreadsheet size={18} className="receipt-drop-icon" />
           <div className="books-import-pick-text">
             <div className="receipt-drop-title">
-              {source === "pcmars" ? "Choose your PcMars export (.csv)" : "Choose your QuickBooks export"}
+              {source === "pcmars" ? "Choose a PcMars transaction CSV" : "Choose your QuickBooks export"}
             </div>
             <div className="receipt-drop-detail">
               {source === "pcmars"
-                ? "Accounts, Schedule F lines, enterprises and bushels or head come across. Nothing is saved until you import."
+                ? "Include Date, Account and Amount or separate Debit and Credit columns. You can also include Check Number, Payee, Enterprise and Bushels."
                 : "QuickBooks Desktop (.iif or .csv), QuickBooks Online (.csv or .json), several files at once, or a .zip. Nothing is saved until you import."}
             </div>
           </div>
@@ -283,31 +250,33 @@ export function QuickBooksImportModal({ open, onClose, onImported }: QuickBooksI
           </div>
         )}
 
-        {checked && (
+        {checked && report && (
           <section className="card" data-testid="books-qb-dry-run-summary">
             <div className="card-header">
-              <h2 className="card-title">
-                {checked.imported
-                  ? `Imported ${fileLabel}`
-                  : checked.balances
-                    ? `Ready to import ${fileLabel}`
-                    : `${fileLabel} doesn't balance`}
-              </h2>
+              <h2 className="card-title">{title}</h2>
             </div>
-            {!checked.balances && (
+            {!valid && !problems.length && (
               <div className="card-body">
-                Its debits and credits are {formatMoney(Math.abs(debits - credits))} apart. Correct it in {sourceName},
-                export it again and choose the new file.
+                {difference >= 0.005
+                  ? "Debits and credits differ by " + formatMoney(difference) + "."
+                  : transactions === 0 ? "No transactions were found." : "The totals don’t match the source."}
               </div>
             )}
+            {rows.length > 0 && <PcMarsTransactions entries={rows} />}
             <dl className="books-figures">
               <div>
-                <dt>Accounts</dt>
-                <dd className="num">{accounts}</dd>
-              </div>
-              <div>
-                <dt>Transactions</dt>
+                <dt>{imported ? "Transactions posted" : "Transactions in file"}</dt>
                 <dd className="num">{transactions}</dd>
+              </div>
+              {existing > 0 && (
+                <div>
+                  <dt>Already in your books</dt>
+                  <dd className="num">{existing}</dd>
+                </div>
+              )}
+              <div>
+                <dt>Accounts matched</dt>
+                <dd className="num">{accounts}</dd>
               </div>
               {checked.source === "pcmars" ? (
                 <div>
@@ -316,20 +285,26 @@ export function QuickBooksImportModal({ open, onClose, onImported }: QuickBooksI
                 </div>
               ) : (
                 <div>
-                  <dt>Customers and vendors</dt>
+                  <dt>{imported ? "Customers and vendors added" : "Customers and vendors"}</dt>
                   <dd>
                     {countOf(customers, "customer")}, {countOf(vendors, "vendor")}
                   </dd>
                 </div>
               )}
               <div>
-                <dt>Debits</dt>
+                <dt>Debits in file</dt>
                 <dd className="money">{formatMoney(debits)}</dd>
               </div>
               <div>
-                <dt>Credits</dt>
+                <dt>Credits in file</dt>
                 <dd className="money">{formatMoney(credits)}</dd>
               </div>
+              {net !== undefined && valid && (
+                <div className="is-total">
+                  <dt>{imported ? "Net change posted" : "Net change to post"}</dt>
+                  <dd className="money">{formatSignedMoney(net)}</dd>
+                </div>
+              )}
             </dl>
             {problems.length > 0 && (
               <div className="card-body">
