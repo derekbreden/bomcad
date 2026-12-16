@@ -1,5 +1,38 @@
 # First-visit design experiments
 
+## Mateo needs to recover a rained-out morning
+
+Mateo starts by looking for a way to move missed visits in Jobber. The [captured
+results](evidence/rain/captured-results.png) already link to [Jobber’s new schedule
+instructions](https://help.getjobber.com/en/articles/schedule-overview-new-schedule/),
+which cover moving selected visits together. Bomcad was absent from the captured results.
+The reader chose Jobber; the replay ended at that choice.
+
+Juniper Cafe needs 45 minutes and opens at 08:00. North’s first opening is 08:40. The
+other two missed stops fit Wednesday. Each prototype result was inserted at the same
+spot among the captured choices.
+
+| What opened | What Mateo took away |
+| --- | --- |
+| [A guide to moving the selected visits](evidence/rain/move-selected-visits.png) | Check that only the two eligible visit IDs are selected. Move those, verify their times, and leave Juniper open until he can call. |
+| [A local draft with two moves and one call](evidence/rain/two-moves-one-call.png) | Pasted the missed visits and open windows. The draft kept all three visit IDs, gave East and West times, and named Juniper as the visit to arrange. |
+
+Both readers planned to make the changes in Jobber. With three tidy records, the guide
+and draft led to the same decision.
+
+### East corrected its opening in the crew thread
+
+Two fresh readers then saw a later East message replacing the 09:20 window with 10:40.
+One converted that correction into a row of open times. The other pasted the crew
+messages. Both moved East to 10:40–11:20 in their plan and left Juniper open.
+The [version that read the thread](evidence/rain/crew-correction.png) showed the time of
+East’s correction next to the move. Its reader said that saved a second pass through the
+texts.
+
+The notes and visits were fictional. The planner used the windows supplied by the crews.
+A scripted check reopened its downloaded draft and verified that Juniper stayed open.
+Applying a plan and preserving visit history in the live calendar remain untested.
+
 ## Max needs both edges of a tunnel opening
 
 Max’s long HO passenger car rubs on a curved tunnel portal. His first useful result is
