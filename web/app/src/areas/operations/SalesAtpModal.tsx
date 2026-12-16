@@ -64,15 +64,17 @@ function spare(stock?: Record<string, unknown>) {
 }
 
 function heldFor(stock: Record<string, unknown>) {
-  return [
+  const earlierOrders = asText(stock.earlier_demand, "");
+  const holds = [
     [stock.reserved, "reserved"],
     [stock.production_demand, "for production"],
     [stock.outbound, "for transfers"],
-    [stock.earlier_demand, "for sales orders"],
+    [earlierOrders, "for earlier sales orders"],
     [stock.safety_stock, parseDecimal(asText(stock.reserve_used, "0")) > 0
       ? `safety stock (${stock.reserve_used} for this order)` : "safety stock"],
   ].filter(([qty]) => parseDecimal(asText(qty, "0")) > 0)
     .map(([qty, use]) => `${qty} ${use}`).join(" · ");
+  return holds || (earlierOrders && Number(earlierOrders) === 0 ? "0 for earlier sales orders" : "—");
 }
 
 function formatReceiptSource(raw: unknown): string {
@@ -618,6 +620,8 @@ function SalesAvailability({
                       {(result.plant_stocks ?? []).map((ps, idx) => {
                         const plantCode = asText(ps.plant, `P-${idx + 1}`);
                         const isReq = plantCode === result.requested_plant;
+                        const incoming = asText(ps.incoming_qty, "");
+                        const freeOnArrival = asText(ps.scheduled_receipt_qty, "");
                         return (
                           <tr key={plantCode} style={{ cursor: "default" }}>
                             <td data-label="Plant" className="mono" style={{ fontWeight: isReq ? 700 : 500 }}>
@@ -625,14 +629,14 @@ function SalesAvailability({
                               {isReq && <span className="badge badge-teal">Requested</span>}
                             </td>
                             <td data-label="On hand" className="align-right mono num">{asText(ps.on_hand)}</td>
-                            <td data-label="Held for">{heldFor(ps) || "—"}</td>
+                            <td data-label="Held for">{heldFor(ps)}</td>
                             <td data-label="Available now" className="align-right mono num" style={{ fontWeight: 650 }}>
                               {asText(ps.available, "0")}
                             </td>
                             <td data-label="Incoming" className="align-right mono num">
-                              {asText(ps.incoming_qty, "0")}
-                              {parseDecimal(asText(ps.incoming_qty, "0")) > parseDecimal(asText(ps.scheduled_receipt_qty, "0")) && (
-                                <div style={{ color: "var(--text-muted)", fontSize: "var(--text-xs)" }}>{asText(ps.scheduled_receipt_qty, "0")} free</div>
+                              {incoming || "—"}
+                              {incoming && freeOnArrival && parseDecimal(incoming) > parseDecimal(freeOnArrival) && (
+                                <div style={{ color: "var(--text-muted)", fontSize: "var(--text-xs)" }}>{freeOnArrival} free</div>
                               )}
                             </td>
                           </tr>

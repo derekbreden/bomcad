@@ -228,6 +228,7 @@
       {
         "available": "14",
         "earlier_demand": "0",
+        "incoming_qty": "12",
         "on_hand": "14",
         "plant": "P100",
         "scheduled_receipt_qty": "12"
@@ -235,6 +236,7 @@
       {
         "available": "0",
         "earlier_demand": "0",
+        "incoming_qty": "0",
         "on_hand": "0",
         "plant": "P200",
         "scheduled_receipt_qty": "0"
@@ -251,6 +253,7 @@
       {
         "due_date": "2026-12-21",
         "id": "WO-MH-3001",
+        "open_qty": "12",
         "plant": "P100",
         "qty": "12",
         "source": "work_order"

@@ -7,6 +7,7 @@ import { jsonResp, renderLive } from "../../test/liveView";
 import type { SalesOrderLineRecord, ShipSalesOrderRequest } from "../../types/domain";
 import { SalesAtpModal } from "./SalesAtpModal";
 import { SalesCpqView } from "./SalesCpqView";
+import salesSample from "./SalesSample.json";
 
 afterEach(() => {
   cleanup();
@@ -420,6 +421,27 @@ it("uses scheduled production for the escalation and exports only outstanding sa
   expect(draft).not.toContain("16");
 });
 
+it("shows the on-hand, incoming and earlier-order quantities for Northstar's availability check", async () => {
+  const stock = salesSample.stock;
+  vi.spyOn(globalThis, "fetch").mockImplementation(async () => ok(stock));
+  const noop = () => {};
+  renderLive("midwest", "enterprise_mfg", (
+    <SalesAtpModal open onClose={noop} tenant="midwest" company={stock.company} isLiveServerConnected
+      initial={{ salesOrderId: salesSample.diagnostics.order.id, partId: stock.part_id,
+        qtyRequested: stock.qty_requested, requestedPlant: stock.requested_plant, requestedDate: stock.requested_date }}
+      items={[]} plants={[]} onOpenApprovals={noop} onToast={noop} onError={noop} />
+  ));
+  expect(await screen.findByTestId("atp-promised-date")).toHaveTextContent("Short 4 · 26 of 30 covered by Dec 21");
+  const plant = screen.getByRole("row", { name: /^P100 Requested/ });
+  expect(plant.querySelector('[data-label="On hand"]')).toHaveTextContent(/^14$/);
+  expect(plant.querySelector('[data-label="Held for"]')).toHaveTextContent(/^0 for earlier sales orders$/);
+  expect(plant.querySelector('[data-label="Incoming"]')).toHaveTextContent(/^12$/);
+  const receipt = within(screen.getByTestId("atp-scheduled-receipts-table")).getByRole("row", { name: /^WO-MH-3001/ });
+  expect(receipt.querySelector('[data-label="Incoming"]')).toHaveTextContent(/^12$/);
+  expect(receipt.querySelector('[data-label="Available on arrival"]')).toHaveTextContent(/^12$/);
+  expect(receipt.querySelector('[data-label="Expected"]')).toHaveTextContent(/Dec 21/);
+});
+
 it("distinguishes stock for earlier orders from the quantity free for a separate backorder", async () => {
   vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
     const body = JSON.parse(String(init?.body ?? "{}"));
@@ -427,7 +449,10 @@ it("distinguishes stock for earlier orders from the quantity free for a separate
     return ok({
       ...body, promised_date: null, local_available: "0", qty_requested: "4", promised_qty: "0",
       shortage_qty: "4", can_promise_on_time: false, legs: [],
-      plant_stocks: [{ plant: "P100", on_hand: "14", earlier_demand: "14", available: "0", incoming_qty: "12", scheduled_receipt_qty: "0" }],
+      plant_stocks: [
+        { plant: "P100", on_hand: "14", earlier_demand: "14", available: "0", incoming_qty: "12", scheduled_receipt_qty: "0" },
+        { plant: "P200", on_hand: "0", available: "0" },
+      ],
       scheduled_receipts: [{ id: "STO1", source: "stock_transfer_order", plant: "P100", open_qty: "12", qty: "0", due_date: "2027-01-12" }],
     });
   });
@@ -441,6 +466,9 @@ it("distinguishes stock for earlier orders from the quantity free for a separate
   expect(result).toHaveTextContent("Short 4 · 0 of 4 covered");
   expect(result).toHaveTextContent("14 on hand at P100 · 14 needed for earlier orders · 0 available now");
   expect(screen.getByText("0 free")).toBeVisible();
+  const otherPlant = screen.getByRole("row", { name: /^P200/ });
+  expect(otherPlant.querySelector('[data-label="Held for"]')).toHaveTextContent(/^—$/);
+  expect(otherPlant.querySelector('[data-label="Incoming"]')).toHaveTextContent(/^—$/);
   const incoming = within(screen.getByTestId("atp-scheduled-receipts-table"));
   expect(incoming.getByRole("columnheader", { name: "Available on arrival" })).toBeVisible();
   expect(incoming.getByRole("cell", { name: "12" })).toBeVisible();
