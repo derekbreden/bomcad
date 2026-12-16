@@ -96,11 +96,7 @@ def header(prefix, current, route=None):
         start = route or current
         trial = f'<a class="button" href="{prefix}{studios.trial(start)}">Try in browser <span aria-hidden="true">→</span></a>'
     else:
-        choices = "".join(
-            f'<a href="{prefix}{studios.trial(key)}">{studios.icon(key, prefix)}{studio.name}<small>{studios.STARTS[key]["label"]}</small></a>'
-            for key, studio in studios.STUDIOS.items()
-        )
-        trial = f'<details class="trial"><summary class="button">Try in browser <span aria-hidden="true">⌄</span></summary><div class="trial-menu">{choices}</div></details>'
+        trial = f'<details class="trial"><summary class="button">Try in browser <span aria-hidden="true">⌄</span></summary>{studios.entrances(prefix, menu=True)}</details>'
     return (
         '<header class="site">\n<div class="bar">\n'
         f'<a class="brand" href="{prefix or "./"}"><img src="{prefix}brand/mark.svg" width="28" height="28" alt="">{wordmark()}<span class="visually-hidden">Bomcad home</span></a>\n'

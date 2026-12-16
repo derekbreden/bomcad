@@ -12,20 +12,25 @@ def icon(key, prefix=""):
     return f'<svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="{prefix}brand/studios.svg#{key}"/></svg>'
 
 
-def entrances():
+def entrances(prefix="", *, menu=False):
     groups = {
         "bom": [("inventory", "Inventory"), ("bom", "Assembly cost")],
         "cad": [("cad", "3D viewer"), ("change", "Change study")],
         "books": [("books", "Checkbook"), ("reports", "Farm reports")],
         "tickets": [("tickets", "Crew schedule"), ("software", "Software bugs")],
-        "sales": [("quotes", "Quotes"), ("sales", "Orders")],
+        "sales": [("quotes", "Quotes"), ("sales", "Orders"), ("counter", "Counter sales")],
     }
     rows = []
     for key, tasks in groups.items():
         name = STUDIOS[key].name
-        options = ''.join(f'<a href="{trial(start)}" data-trial="{start}">{label}</a>' for start, label in tasks)
-        rows.append(f'<div><a href="{key}/" data-key="{key}">{icon(key)}<strong>{name}</strong></a><div>{options}</div></div>')
-    return '<nav class="entrances" aria-label="Studios and browser samples">' + ''.join(rows) + '</nav>'
+        title = f'{icon(key, prefix)}<strong>{name}</strong>'
+        heading = f'<span>{title}</span>' if menu else f'<a href="{key}/" data-key="{key}">{title}</a>'
+        options = ''.join(f'<a href="{prefix}{trial(start)}" data-trial="{start}">{label}</a>' for start, label in tasks)
+        rows.append(f'<div>{heading}<div>{options}</div></div>')
+    links = ''.join(rows)
+    if menu:
+        return f'<div class="trial-menu">{links}<a href="{prefix}erp/">All workflows →</a></div>'
+    return f'<nav class="entrances" aria-label="Studios and browser samples">{links}</nav>'
 
 
 def first_jobs():
