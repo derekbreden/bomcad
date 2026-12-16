@@ -168,15 +168,16 @@ pub fn company_branding_from_workspace(ws: &BooksWorkspace) -> CompanyBranding {
 
 /// Print the current balance. A future-dated invoice can be previewed as of issue.
 pub fn render_domestic_invoice_pdf(ws: &BooksWorkspace, invoice_id: &str) -> ErpResult<Vec<u8>> {
-    render_invoice_pdf(ws, invoice_id, None)
+    render_invoice_pdf(ws, invoice_id, None, false).map(|(_, bytes)| bytes)
 }
 
 /// Renders the invoice as the record holds it on `as_of` (today when `None`).
-fn render_invoice_pdf(
+pub(crate) fn render_invoice_pdf(
     ws: &BooksWorkspace,
     invoice_id: &str,
     as_of: Option<NaiveDate>,
-) -> ErpResult<Vec<u8>> {
+    gift: bool,
+) -> ErpResult<(String, Vec<u8>)> {
     let inv = match as_of {
         Some(day) => invoice_at(ws, invoice_id, day)?
             .ok_or_else(|| ErpError::NotFound(format!("invoice '{invoice_id}' not found on {day}")))?,
@@ -196,7 +197,83 @@ fn render_invoice_pdf(
             }
         }
     };
-    render_invoice(ws, inv)
+    if inv.counter_sale.is_some() && inv.status == "paid" {
+        let kind = if gift { "gift-receipt" } else { "receipt" };
+        return Ok((format!("{kind}-{invoice_id}.pdf"), render_receipt(ws, &inv, gift)?));
+    }
+    if gift {
+        return Err(ErpError::Validation("Choose a paid counter sale for a gift receipt.".into()));
+    }
+    Ok((format!("invoice-{invoice_id}.pdf"), render_invoice(ws, inv)?))
+}
+
+fn render_receipt(ws: &BooksWorkspace, invoice: &BooksInvoice, gift: bool) -> ErpResult<Vec<u8>> {
+    let (Some(sale), [line]) = (&invoice.counter_sale, invoice.lines.as_slice()) else {
+        return Err(ErpError::Validation("Check the stock item on this receipt.".into()));
+    };
+    let branding = company_branding_from_workspace(ws);
+    let kind = if gift { "Gift receipt" } else { "Receipt" };
+    let number = &invoice.invoice_id;
+    let seller = &branding.legal_name;
+    let meta = DocumentMeta::from_branding(
+        format!("{seller} · {kind} {number}"),
+        format!("{seller} · {kind} {number}"),
+        &branding,
+    );
+    let mut doc = PdfDocument::new(PageSize::Letter, meta);
+    doc.draw_header_banner(
+        &kind.to_uppercase(),
+        number,
+        &invoice.date.format("%B %-d, %Y").to_string(),
+        &[("PAID", BadgeStyle::Pass)],
+        Some(number),
+    )
+    .map_err(|e| ErpError::Storage(e.to_string()))?;
+
+    let mut description = line.description.clone();
+    if let Some(lot) = &sale.lot_id {
+        description.push_str(&format!("\nLot {lot}"));
+    }
+    if let Some(serial) = &sale.serial_no {
+        description.push_str(&format!("\nSerial {serial}"));
+    }
+    let mut columns = vec![
+        TableColumn::new("Item", 104.0, Align::Left),
+        TableColumn::new("Description", if gift { 336.0 } else { 192.0 }, Align::Left),
+        TableColumn::new("Quantity", 88.0, Align::Right),
+    ];
+    let mut cells = vec![
+        CellContent::Monospace(line.part_id.clone()),
+        CellContent::Text(description),
+        CellContent::Monospace(format!("{} {}", line.quantity.normalize(), sale.unit)),
+    ];
+    let ccy = ws.currency();
+    if !gift {
+        columns.extend([
+            TableColumn::new("Unit price", 72.0, Align::Right),
+            TableColumn::new("Amount", 72.0, Align::Right),
+        ]);
+        cells.extend([
+            CellContent::Monospace(format_unit_price(line.unit_price, ccy)),
+            CellContent::Monospace(format_amount(invoice.subtotal, ccy)),
+        ]);
+    }
+    doc.draw_table(&columns, &[TableRow::new(cells)]);
+    if !gift {
+        let money = |value| format!("{} {ccy}", format_amount(value, ccy));
+        let tax = format!("Sales tax ({}%)", sale.tax_rate.normalize());
+        let paid = format!("Paid by {}", sale.payment.label().to_lowercase());
+        doc.draw_totals_box(&[
+            ("Subtotal", money(invoice.subtotal), false),
+            (&tax, money(invoice.tax_amount), false),
+            (&paid, money(invoice.amount_paid), true),
+        ]);
+    }
+    let contact = build_from_lines(&branding, seller);
+    if contact.len() > 1 {
+        doc.draw_card(seller, &contact[1..]);
+    }
+    doc.finish().map_err(|e| ErpError::Storage(e.to_string()))
 }
 
 /// Prints a customer estimate as the record holds it: its lines or quantity options, its
@@ -371,14 +448,6 @@ fn invoice_at(ws: &BooksWorkspace, id: &str, date: NaiveDate) -> ErpResult<Optio
         .invoices
         .into_iter()
         .find(|invoice| invoice.invoice_id == id.trim()))
-}
-
-pub(crate) fn render_invoice_as_of(
-    ws: &BooksWorkspace,
-    id: &str,
-    date: NaiveDate,
-) -> ErpResult<Vec<u8>> {
-    render_invoice_pdf(ws, id, Some(date))
 }
 
 fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> {
@@ -984,7 +1053,7 @@ mod tests {
         );
 
         let text = extract_pdf_text(
-            &render_invoice_as_of(&ws, "INV-2026-501", nd(2026, 6, 2)).expect("render invoice"),
+            &render_invoice_pdf(&ws, "INV-2026-501", Some(nd(2026, 6, 2)), false).expect("render invoice").1,
         );
         assert!(!text.contains("BOMCAD INDUSTRIAL ERP"));
         assert!(!text.contains("checkout.sandbox.local"));
@@ -1007,8 +1076,8 @@ mod tests {
         )
         .expect("record a live payment link");
         let live_text = extract_pdf_text(
-            &render_invoice_as_of(&ws, "INV-2026-501", nd(2026, 6, 2))
-                .expect("render invoice with live link"),
+            &render_invoice_pdf(&ws, "INV-2026-501", Some(nd(2026, 6, 2)), false)
+                .expect("render invoice with live link").1,
         );
         assert!(live_text.contains("Pay Online: https://pay.heartlandprecision.com/inv/INV-2026-501"));
     }

@@ -7,7 +7,7 @@ import { recordSampleMovement } from "./InventorySample";
 import { DrawerModal } from "../../components/DrawerModal";
 import { formatMoney, todayIsoDate } from "../../lib/format";
 import type { StockPositionRow } from "./InventoryRemnantsView";
-import "./InventoryCount.css";
+import "./StockEntry.css";
 
 export interface CountItem {
   partId: string;
@@ -175,10 +175,10 @@ export function InventoryCount({ tenant, company, currency, item, ids, plants, p
     onClose?.();
   };
   const form = (
-    <form className="inventory-count" onSubmit={(e) => { e.preventDefault(); void save(); }} data-testid="inventory-count">
+    <form className="stock-entry" onSubmit={(e) => { e.preventDefault(); void save(); }} data-testid="inventory-count">
       {!onClose && <h2>Count your first item</h2>}
       {item ? <div><strong>{item.name}</strong><div className="cell-muted">{part}</div></div> : (
-        <fieldset className="count-pair" disabled={busy || created}>
+        <fieldset className="stock-entry-pair" disabled={busy || created}>
           <label className="field">Item name
             <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="M8 hex bolts" required />
           </label>
@@ -217,7 +217,7 @@ export function InventoryCount({ tenant, company, currency, item, ids, plants, p
           <input className="input" value={lot} onChange={(e) => setLot(e.target.value)} />
         </label>}
         {conflict && <p role="alert">Choose the existing location and lot above to count this stock.</p>}
-        <div className="count-pair">
+        <div className="stock-entry-pair">
           <label className="field">{item ? `Quantity counted (${unit})` : "Quantity counted"}
             <input className="input" required inputMode="decimal" value={count} onChange={(e) => setCount(e.target.value)} disabled={!selection} />
           </label>
@@ -232,7 +232,7 @@ export function InventoryCount({ tenant, company, currency, item, ids, plants, p
         {count && !difference && <p role="alert">Enter a nonnegative count in numbers.</p>}
         {tooFew && <p role="alert">{selected.reserved} {unit} reserved. Review reservations before reducing this balance.</p>}
         {serialNo && count && count !== "0" && count !== "1" && <p role="alert">Count one or zero for this serial number.</p>}
-        {needsValue && <div className="count-pair">
+        {needsValue && <div className="stock-entry-pair">
           <label className="field">Unit cost ({currency})
             <input className="input" inputMode="decimal" value={price} required disabled={created} placeholder="Unit cost"
               onChange={(e) => setCost(e.target.value)} pattern="[0-9]+([.][0-9]{1,6})?" />
@@ -250,13 +250,13 @@ export function InventoryCount({ tenant, company, currency, item, ids, plants, p
         </div>}
       </fieldset>
       {opening && difference === "0" && <p role="alert">Enter the opening quantity you have on the shelf.</p>}
-      {difference && selection && !conflict && (!opening || gain) && <div className="count-summary" aria-live="polite">
+      {difference && selection && !conflict && (!opening || gain) && <div className="stock-entry-summary" aria-live="polite">
         <span>{opening ? "Opening value" : "Change on shelf"}</span>
         <strong>{!opening ? difference === "0" ? "No change" : `${gain ? "+" : ""}${difference} ${unit}`
           : price && Number.isFinite(Number(price)) ? formatMoney(Number(difference) * Number(price), currency) : "—"}</strong>
       </div>}
       {error && <p role="alert">{error}</p>}
-      <div className="count-actions">
+      <div className="stock-entry-actions">
         {onClose && <button type="button" className="btn" disabled={busy} onClick={close}>{created ? "Close" : "Cancel"}</button>}
         <button className="btn btn-primary" type="submit" disabled={busy || !valid} data-testid="save-inventory-count">
           {busy ? "Checking stock…" : opening ? "Add item and count" : difference === "0" ? "Check balance" : "Save count"}

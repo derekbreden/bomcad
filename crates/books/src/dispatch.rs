@@ -60,7 +60,7 @@ use crate::export_zip::{
     build_1099_iris_export_with_branding, build_accountant_zip_bytes_extended,
     import_cpa_adjusting_entries_csv_with_options,
 };
-use crate::pdf::render_domestic_invoice_pdf;
+use crate::pdf::render_invoice_pdf;
 use crate::purchasing::{
     CreatePoV3Request, PayBillV2Request, ReceivePoV2Request, RecordBillV2Request,
     create_purchase_order_v3, list_goods_receipts, list_purchase_orders, list_vendor_bills,
@@ -291,13 +291,12 @@ pub fn dispatch_json_with_workspace(
         "books.rma.warranty_exchange" => post_ws(ws, &params, record_warranty_rma_exchange),
         "books.invoices.pdf" => {
             let inv_id = req_str(&params, "invoice_id")?;
-            let bytes = match opt_date(&params, "as_of")? {
-                Some(day) => crate::pdf::render_invoice_as_of(ws, &inv_id, day)?,
-                None => render_domestic_invoice_pdf(ws, &inv_id)?,
-            };
+            let (filename, bytes) = render_invoice_pdf(
+                ws, &inv_id, opt_date(&params, "as_of")?, opt_bool(&params, "gift").unwrap_or(false),
+            )?;
             Ok(json!({
                 "invoice_id": inv_id,
-                "filename": format!("invoice-{inv_id}.pdf"),
+                "filename": filename,
                 "mime_type": "application/pdf",
                 "size_bytes": bytes.len(),
                 "pdf_base64": base64::engine::general_purpose::STANDARD.encode(&bytes),

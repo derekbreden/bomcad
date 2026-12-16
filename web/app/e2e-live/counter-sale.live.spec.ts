@@ -1,0 +1,83 @@
+import { expect, test, type Locator } from "@playwright/test";
+import { startLiveBomcadServer, attachLiveAuditor } from "./helpers/liveServer";
+import { todayIsoDate } from "../src/lib/format";
+
+test("a walk-in takes a paid light, with a gift receipt that Books can reprint", async ({ page }, info) => {
+  const server = await startLiveBomcadServer();
+  try {
+    const auditor = attachLiveAuditor(page);
+    const tenant = "willow-spoke", company = "US01", part = "FF-R";
+    const base = `/tenants/${tenant}`;
+    await server.createTenant({ slug: tenant, company_code: company, business_profile: "smb_general", legal_name: "Willow Spoke Bikes" });
+    const post = (path: string, body: Record<string, unknown>) => server.apiFetch(base + path, { method: "POST", body });
+    await post("/master/items", {
+      id: part, company, sku: part, name: "Firefly USB rear light", base_unit: "ea", kind: "purchased",
+      standard_unit_cost_6dp: "11.25", default_sell_price: "24.00",
+    });
+    await post("/ledger/movements", {
+      movement_type: "701", company, plant: "US01-01", part_id: part, storage_location: "Lights",
+      unit: "ea", qty: "4", expected_on_hand: "0", expected_reserved: "0", unit_cost: "11.25",
+      posting_date: todayIsoDate(), reference: "COUNT", reason: "On the shelf",
+    });
+    await server.authenticatePage(page, `#${tenant}/operations/inventory`);
+    const shelf = page.getByTestId("shelf-row-FF-R");
+    await expect(shelf).toContainText("$24.00");
+    await page.getByLabel("Find a part or location").fill("firefly rear");
+    await shelf.getByRole("button", { name: "Sell", exact: true }).click();
+    const form = page.getByRole("dialog", { name: "Counter sale" });
+    await expect(form.getByLabel("Unit price (USD)")).toHaveValue("24.00");
+    await form.getByLabel("Sales tax (%)").fill("0");
+    await expect(form).toContainText("Total $24.00");
+    await page.screenshot({ path: info.outputPath("counter.png") });
+    await page.setViewportSize({ width: 390, height: 844 });
+    const fits = () => expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+    await fits();
+    await page.screenshot({ path: info.outputPath("counter-phone.png") });
+    const [response] = await Promise.all([
+      page.waitForResponse(r => r.url().endsWith("books.counter.sale")),
+      form.getByRole("button", { name: "Record cash sale" }).click(),
+    ]);
+    expect(response.ok(), await response.text()).toBeTruthy();
+    const id = response.request().postDataJSON().receipt_id;
+    const paid = page.getByRole("dialog", { name: "Paid receipt" });
+    await expect(paid).toContainText(id);
+    await expect(paid).toContainText(/Cash received\s*\$24\.00/);
+    await fits();
+    await page.screenshot({ path: info.outputPath("paid-phone.png") });
+    async function print(button: Locator, kind: string, name: string) {
+      const [pdf] = await Promise.all([page.waitForEvent("download"), button.click()]);
+      expect(pdf.suggestedFilename()).toBe(`${kind}-${id}.pdf`);
+      await pdf.saveAs(info.outputPath(`${name}.pdf`));
+    }
+    await print(paid.getByRole("button", { name: "Receipt PDF", exact: true }), "receipt", "receipt");
+    await print(paid.getByRole("button", { name: "Gift receipt PDF" }), "gift-receipt", "gift");
+    await paid.getByRole("button", { name: "Open in Books" }).click();
+    const inspector = page.getByTestId("properties-inspector");
+    await expect(inspector).toContainText("Firefly USB rear light");
+    await expect(inspector).toContainText(/Cash received\s*\$24\.00/);
+    await page.screenshot({ path: info.outputPath("books-phone.png") });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.reload();
+    await expect(inspector).toContainText(id);
+    await page.getByRole("button", { name: "Close Properties Inspector" }).click();
+    const row = page.getByRole("main").getByRole("row").filter({ hasText: id });
+    await page.getByLabel("Search by number, customer or item…").fill("Firefly");
+    await expect(row).toContainText("Firefly USB rear light");
+    await expect(row).toContainText("Paid");
+    await expect(row.getByRole("button", { name: "Pay", exact: true })).toHaveCount(0);
+    await page.screenshot({ path: info.outputPath("books.png") });
+    await print(row.getByRole("button", { name: "Receipt PDF", exact: true }), "receipt", "reprint");
+    await row.getByRole("button", { name: `Actions for invoice ${id}` }).click();
+    await print(page.getByRole("menuitem", { name: "Gift receipt PDF" }), "gift-receipt", "gift-reprint");
+    await post("/books/op/books.counter.sale", response.request().postDataJSON());
+    const { positions } = await server.apiFetch<{ positions: { on_hand: string; total_value: string }[] }>(
+      base + "/ledger/stock?company=US01&part_id=FF-R",
+    );
+    expect(positions).toHaveLength(1);
+    expect(Number(positions[0].on_hand)).toBe(3);
+    expect(Number(positions[0].total_value)).toBe(33.75);
+    await auditor.assertClean(page);
+  } finally {
+    await server.stop();
+  }
+});

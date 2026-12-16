@@ -307,7 +307,12 @@ pub fn execute_books_op(
         other => other,
     };
 
-    let mut result = dispatch_json_with_workspace(&ws, dispatch_op, params).map_err(map_books_err)?;
+    let mut result = if dispatch_op == "books.counter.sale" {
+        let request = serde_json::from_value(params).map_err(|e| FinanceError::Validation(e.to_string()))?;
+        json!(crate::builds_sales::record_counter_sale(&ws, caller.actor, request).map_err(map_books_err)?)
+    } else {
+        dispatch_json_with_workspace(&ws, dispatch_op, params).map_err(map_books_err)?
+    };
     scrub_vault_paths(&mut result);
 
     if is_read {

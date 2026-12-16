@@ -70,19 +70,19 @@ it("carries a shelf count, selling price and plant into an order and keeps the u
   visit(client, "inventory");
   expect(screen.getByTestId("shelf-search-input")).toHaveValue("TUBE");
   const row = await screen.findByTestId("shelf-row-TUBE");
-  expect(row).toHaveTextContent("12 ea");
-  expect(row).toHaveTextContent("5 to spare");
+  expect(row).toHaveTextContent("12 ea on hand");
+  expect(row.querySelector('[data-label="Available"]')).toHaveTextContent(/^5 ea/);
   click("shelf-count-TUBE");
   fill("Quantity counted (ea)", "16");
   click("save-inventory-count");
-  await waitFor(() => expect(row).toHaveTextContent("9 to spare"));
+  await waitFor(() => expect(row.querySelector('[data-label="Available"]')).toHaveTextContent(/^9 ea/));
   click("shelf-receive-stock-btn");
   fill("Quantity", "3");
   fill("Unit cost (USD)", "5.00");
   fill("Reference", "DELIVERY-7");
   expect(screen.getByText("16 → 19 ea")).toBeVisible();
   click("submit-stock-movement-btn");
-  await waitFor(() => expect(row).toHaveTextContent("12 to spare"));
+  await waitFor(() => expect(row.querySelector('[data-label="Available"]')).toHaveTextContent(/^12 ea/));
   expect(client.getQueryData(["ledger-movements", slug, ""])).toMatchObject({
     movements: expect.arrayContaining([expect.objectContaining({sap_code: "101", reference: "DELIVERY-7", total_value: "15.00"})]),
   });

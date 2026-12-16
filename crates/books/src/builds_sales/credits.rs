@@ -291,6 +291,7 @@ pub fn record_customer_credit_v3(
         "credit_open"
     };
     let invoice = BooksInvoice {
+        counter_sale: None,
         invoice_id: credit_id.into(),
         date: req.date,
         due_date: req.date,

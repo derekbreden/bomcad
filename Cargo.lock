@@ -469,6 +469,7 @@ dependencies = [
  "bomcad-issues",
  "bomcad-ledger",
  "bomcad-master",
+ "bomcad-ops",
  "bomcad-platform-db",
  "cc",
  "chrono",

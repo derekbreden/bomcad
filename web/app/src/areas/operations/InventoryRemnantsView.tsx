@@ -32,6 +32,7 @@ import { DataTable } from "../../components/DataTable";
 import { recordSampleMovement } from "./InventorySample";
 import { ReceivingAddress } from "./ReceivingAddress";
 import { InventoryCount, type CountItem } from "./InventoryCount";
+import { CounterSaleDrawer, counterShelves, type CounterItem } from "./CounterSale";
 import { useTransferRequest } from "./useTransferRequest";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu, type RowActionItem } from "../../components/RowActionMenu";
@@ -780,6 +781,8 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   const canPostStock = !inBrowserSample && (!isLiveServerConnected || caps.can_post_stock);
   const canCount = liveAuthenticated && canPostStock && !caps.is_agent;
   const canAddItem = inBrowserSample || (canCount && (caps.can_edit_engineering_master || caps.is_admin));
+  const canSellHere = canCount && caps.can_write_sales && caps.can_post_invoice && caps.can_post_journal;
+  const [selling, setSelling] = useState<CounterItem | null>(null);
   const [counting, setCounting] = useState<CountItem | "new" | null>(null);
   const canApprovePo = !inBrowserSample && (!isLiveServerConnected || caps.can_approve_po || caps.can_manage_procurement);
   const canCreateDraftPo = !inBrowserSample && (!isLiveServerConnected ||
@@ -1085,6 +1088,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     }
     setMmbeFilter("all");
     setCounting(null);
+    setSelling(null);
     if (!consumed) setShelfSearch("");
     setShelfFilter("all");
   }, [activeTenant, isLiveServerConnected, hanaMeta.active]);
@@ -1879,20 +1883,15 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   }, [shelfRows, purchaseOrders]);
 
   const filteredShelfRows = useMemo(() => {
-    const q = shelfSearchKey(shelfSearch);
+    const terms = shelfSearch.trim().split(/\s+/).filter(Boolean).map(shelfSearchKey);
     return shelfRows.filter((row) => {
       if (shelfFilter === "low_or_out" && row.status === "in_stock") return false;
       if (shelfFilter === "on_order" && row.onOrder <= 0) return false;
-      if (!q) return true;
-      return (
-        shelfSearchKey(row.partId).includes(q) ||
-        shelfSearchKey(row.sku).includes(q) ||
-        shelfSearchKey(row.name).includes(q) ||
-        shelfSearchKey(row.category).includes(q) ||
-        row.positions.some((p) =>
-          [p.storageLocation, p.lotId, p.serialNo, p.plant].some((value) => shelfSearchKey(value ?? "").includes(q)),
-        )
-      );
+      if (!terms.length) return true;
+      const fields = [row.partId, row.sku, row.name, row.category, ...row.positions.flatMap(
+        p => [p.storageLocation, p.lotId, p.serialNo ?? "", p.plant],
+      )].map(shelfSearchKey);
+      return terms.every(q => fields.some(field => field.includes(q)));
     });
   }, [shelfRows, shelfFilter, shelfSearch]);
 
@@ -3398,6 +3397,20 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     }
   };
 
+  const startOrder = (part: string, plant = "") => {
+    setSelling(null);
+    emitNavHints({
+      "bomcad.sales.tab": "orders",
+      "bomcad.sales.stock": JSON.stringify({ tenant: activeTenant, company: activeCompany, part, plant }),
+    });
+    navigate("ops.sales");
+  };
+
+  const sellingPrice = (part: string) => {
+    const price = itemEntryById.get(part)?.data.default_sell_price;
+    return price && parseDecimal(price) > 0 ? price : "";
+  };
+
   const inspectShelfRow = (row: ShelfPartRow) => {
     setSelectedId(row.partId);
     const stock = multiPlantByPart.get(row.partId)?.by_plant.filter(
@@ -3424,7 +3437,10 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         {
           title: "Stock Summary",
           items: [
-            { label: "Part ID / SKU", value: row.sku, mono: true },
+            { label: "Part number", value: row.sku, mono: true },
+            ...(sellingPrice(row.partId) ? [{
+              label: "Selling price", value: formatMoney(sellingPrice(row.partId), companyCurrency), mono: true,
+            }] : []),
             { label: "On Hand", value: `${formatQty(row.onHand)} ${row.unit}`, mono: true },
             { label: "Unreserved", value: `${formatQty(row.available)} ${row.unit}`, mono: true },
             ...stock.map((p) => ({
@@ -3942,6 +3958,12 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
 
       {subtab === "shelf" && (
         <div data-testid="inv-shelf-panel" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
+          {selling && canSellHere && <CounterSaleDrawer key={activeTenant} item={selling}
+            company={activeCompany} currency={companyCurrency}
+            onClose={() => setSelling(null)}
+            onOrder={plant => startOrder(selling.partId, plant || shelfPlantFilter)}
+            onSaved={() => { setSelectedId(selling.partId); void invalidateInventoryQueries(); }}
+          />}
           {counting && (countItem ? canCount || countedParts.has(countItem.partId) : canAddItem) && countForm(false)}
           {firstItem ? countForm(true) : shelfRows.length === 0 ? (
             <div className="ops-empty">
@@ -4035,7 +4057,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                   <thead>
                     <tr>
                       <th>Part</th>
-                      <th className="align-right">{shelfPlantFilter ? `Unreserved at ${shelfPlantFilter}` : "Unreserved"}</th>
+                      <th className="align-right">{shelfPlantFilter ? `Available at ${shelfPlantFilter}` : "Available"}</th>
                       <th className="align-right">On order</th>
                       <th className="align-right">Reorder at</th>
                       <th>Notes</th>
@@ -4079,18 +4101,18 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                       const spare = supply?.reduce((sum, p) => sum + parseDecimal(p.transferable_qty), 0) ?? 0;
                       const buffer = supply?.reduce((sum, p) => sum + parseDecimal(p.safety_stock), 0) ?? 0;
                       const stocked = new Set(row.positions.filter((p) => parseDecimal(p.onHand) > 0).map((p) => p.plant));
+                      const price = sellingPrice(row.partId);
+                      const counter = canSellHere && itemEntryById.has(row.partId)
+                        && ["purchased", "manufactured", "raw_bar_stock"].includes(row.itemKind);
                       const sell: RowActionItem | undefined = inBrowserSample || (liveAuthenticated && caps.can_write_sales && !caps.is_agent)
                         ? {
                             label: "Sell",
                             testId: `shelf-sell-${row.partId}`,
-                            title: `Start a sales order for ${row.name}`,
+                            title: counter ? `Sell ${row.name} at the counter` : `Start a sales order for ${row.name}`,
                             onClick: () => {
-                              const plant = shelfPlantFilter || (stocked.size === 1 ? [...stocked][0] : "");
-                              emitNavHints({
-                                "bomcad.sales.tab": "orders",
-                                "bomcad.sales.stock": JSON.stringify({ tenant: activeTenant, company: activeCompany, part: row.partId, plant }),
-                              });
-                              navigate("ops.sales");
+                              if (!counter) return startOrder(row.partId, shelfPlantFilter || (stocked.size === 1 ? [...stocked][0] : ""));
+                              setSelling({ partId: row.partId, name: row.name, unit: row.unit, price,
+                                shelves: counterShelves(row.positions, supply) });
                             },
                           }
                         : undefined;
@@ -4145,6 +4167,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                               {Boolean(row.sku && row.sku !== row.name) && <span className="mono">{row.sku}</span>}
                               {Boolean(row.sku && row.sku !== row.name) && <span aria-hidden="true"> · </span>}
                               <span>{row.category}</span>
+                              {price && <span> · {formatMoney(price, companyCurrency)}</span>}
                             </div>
                             {row.positions.length > 0 && (
                               <div className="shelf-locations">
@@ -4155,14 +4178,14 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                           </td>
                           <td
                             className="align-right num"
-                            data-label={shelfPlantFilter ? `Unreserved at ${shelfPlantFilter}` : "Unreserved"}
+                            data-label={shelfPlantFilter ? `Available at ${shelfPlantFilter}` : "Available"}
                           >
                             <div style={{ fontWeight: 650, whiteSpace: "nowrap" }}>
-                              {formatQty(row.available)} {row.unit}
+                              {formatQty(supply?.length ? Math.min(spare, row.available) : row.available)} {row.unit}
                             </div>
                             {(needed > 0 || buffer > 0) && (
                               <div className="cell-muted" style={{ fontSize: "var(--text-xs)", whiteSpace: "normal" }}>
-                                {formatQty(spare)} to spare
+                                {formatQty(row.onHand)} {row.unit} on hand
                                 <br />{[needed > 0 && `${formatQty(needed)} needed`, buffer > 0 && `${formatQty(buffer)} buffer`].filter(Boolean).join(" · ")}
                               </div>
                             )}

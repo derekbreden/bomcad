@@ -7,6 +7,7 @@ import {
 } from "lucide-react";
 import { DrawerModal } from "../../../components/DrawerModal";
 import { bomcadApi, formatApiError } from "../../../api/client";
+import type { CounterSale } from "../invoicePdf";
 import type { ItemRecord, PostalAddress } from "../../../types/domain";
 import { currencyMinorUnits, formatMoney, formatShortDate, parseDecimal, todayIsoDate } from "../../../lib/format";
 import {
@@ -91,6 +92,7 @@ function OpenInvoiceSelect({
 }
 
 export interface InvoiceModalInvoiceSummary {
+  counterSale?: CounterSale;
   taxAmount?: string;
   shipmentId?: string;
   issueDate?: string;

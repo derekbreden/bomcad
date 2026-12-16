@@ -1,5 +1,6 @@
 import { inBrowserSample } from "../../lib/browserSample";
 import { sampleWork, useJobs } from "../issues/work";
+import { downloadInvoicePdf, type CounterSale } from "./invoicePdf";
 import { ApplyCredit, creditAccounts } from "./components/ApplyCredit";
 import { RecordPaymentModal } from "./components/RecordPaymentModal";
 import { ServiceBilling } from "./components/ServiceBilling";
@@ -75,6 +76,7 @@ const activityLabels = {
 interface RichInvoiceRow extends Omit<DemoInvoice, "status"> {
   status: DemoInvoice["status"] | (typeof invoiceStatuses)[keyof typeof invoiceStatuses];
   shipmentId?: string;
+  counterSale?: CounterSale;
   paid?: string;
   credited?: string;
   lines?: { part_id: string; description: string; quantity: string; unit_price: string }[];
@@ -176,6 +178,7 @@ function resolveEstimateConversionState(
 }
 
 function formatInvoiceSource(inv: Record<string, unknown>, invoiceId: string): string {
+  if (inv.counter_sale) return "Counter sale";
   if (inv.visit_id) return "Job " + inv.visit_id;
   if (inv.estimate_id) return "Estimate";
   if (inv.shipment_id) return "Shipment";
@@ -214,6 +217,7 @@ function extractLiveInvoices(raw: unknown): RichInvoiceRow[] | null {
       ),
       status,
       source: status === "Exchanged" ? "Warranty exchange" : parseDecimal(total) < 0 ? "Credit memo" : formatInvoiceSource(inv, id),
+      counterSale: inv.counter_sale as CounterSale | undefined,
       shipmentId: typeof inv.shipment_id === "string" ? inv.shipment_id : undefined,
       paid: inv.amount_paid != null ? String(inv.amount_paid) : undefined,
       credited: inv.amount_credited != null ? String(inv.amount_credited) : undefined,
@@ -254,15 +258,6 @@ function extractLiveEstimates(raw: unknown): LiveEstimateRow[] {
         }))
       : [],
   }));
-}
-
-function base64ToBlob(base64: string, mimeType: string): Blob {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return new Blob([bytes], { type: mimeType });
 }
 
 const sampleTabs: BooksMoneyInTab[] = ["invoices"];
@@ -470,13 +465,14 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
     }
     const memo = parseDecimal(inv.total) < 0;
     const exchange = inv.status === "Exchanged";
-    const amount = (value: string) => formatMoney(Math.abs(parseDecimal(value)));
-    const kind = exchange ? "Warranty exchange" : memo ? "Credit memo" : "Customer invoice";
+    const activity = inv.activity?.filter(entry => !inv.counterSale || entry.kind !== "payment");
+    const amount = (value: string) => formatMoney(Math.abs(parseDecimal(value)), inv.counterSale?.currency);
+    const kind = exchange ? "Warranty exchange" : memo ? "Credit memo" : inv.counterSale ? "Counter sale" : "Customer invoice";
     inspect({
       id: inv.id,
       kind,
       area: "books",
-      title: inv.customer,
+      title: inv.counterSale ? inv.lines?.[0]?.description || "Counter sale" : inv.customer,
       status: {
         label: inv.status,
         tone: inv.status === "Paid" ? "green" : inv.status === "Overdue" ? "red" : "teal",
@@ -487,10 +483,13 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
           title: kind + " " + inv.id,
           items: [
             { label: "Issued", value: formatShortDate(inv.issueDate, true) },
-            { label: exchange ? "Customer charge" : memo ? "Credit issued" : "Invoice total", value: amount(inv.total), mono: true },
+            { label: exchange ? "Customer charge" : memo ? "Credit issued" : inv.counterSale ? "Receipt total" : "Invoice total", value: amount(inv.total), mono: true },
             ...(inv.taxAmount && parseDecimal(inv.taxAmount)
               ? [{ label: "Tax included", value: amount(inv.taxAmount), mono: true }] : []),
-            ...(!memo && !exchange ? [
+            ...(inv.counterSale ? [
+              { label: inv.counterSale.payment === "cash" ? "Cash received" : "Paid by card", value: amount(inv.paid ?? "0"), mono: true },
+              { label: "Sold from", value: inv.counterSale.storage_location },
+            ] : !memo && !exchange ? [
               { label: "Payments received", value: amount(inv.paid ?? "0"), mono: true },
               { label: "Credits applied", value: amount(inv.credited ?? "0"), mono: true },
               { label: "Due date", value: formatShortDate(inv.dueDate, true) },
@@ -500,15 +499,15 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
             ...(inv.paymentLinkUrl ? [{ label: "Payment link", value: inv.paymentLinkUrl }] : []),
           ],
         },
-        ...(inv.activity?.length ? [{
+        ...(activity?.length ? [{
           title: "Account activity",
-          items: inv.activity.map(entry => ({
+          items: activity.map(entry => ({
             label: formatShortDate(entry.date, true) + " · " + activityLabels[entry.kind] + " " + entry.reference,
             value: amount(entry.amount),
           })),
         }] : []),
         ...(inv.lines?.length ? [{
-          title: memo || exchange ? "Details" : "Invoice items",
+          title: memo || exchange ? "Details" : inv.counterSale ? "Items" : "Invoice items",
           items: inv.lines.map(line => ({
             label: [line.part_id, line.description].filter(Boolean).join(" · "),
             value: line.quantity + " × " + amount(line.unit_price),
@@ -644,7 +643,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
     }
   };
 
-  const handleDownloadInvoicePdf = async (inv: RichInvoiceRow) => {
+  const handleDownloadInvoicePdf = async (inv: RichInvoiceRow, gift = false) => {
     if (!isLiveServerConnected) {
       pushToast({
         tone: "info",
@@ -654,18 +653,10 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
       return;
     }
     try {
-      const res = await bomcadApi.booksOp<Record<string, unknown>>(
-        activeTenant,
-        "books.invoices.pdf",
-        { invoice_id: inv.id, as_of: asOf },
-      );
-      const b64 = typeof res.pdf_base64 === "string" ? res.pdf_base64 : "";
-      if (b64) {
-        const blob = base64ToBlob(b64, "application/pdf");
-        const prefix = inv.status === "Exchanged" ? "exchange" : parseDecimal(inv.total) < 0 ? "credit-memo" : "invoice";
-        triggerBlobDownload(blob, `${prefix}-${inv.id}.pdf`);
-        pushToast({ tone: "ok", title: `Downloaded PDF for ${inv.id}` });
-      }
+      const kind = gift ? "gift-receipt" : inv.counterSale ? "receipt" : inv.status === "Exchanged"
+        ? "exchange" : parseDecimal(inv.total) < 0 ? "credit-memo" : "invoice";
+      await downloadInvoicePdf(activeTenant, inv.id, asOf, kind, inv.counterSale?.company);
+      pushToast({ tone: "ok", title: `Downloaded PDF for ${inv.id}` });
     } catch (err) {
       reportApiError(`Download PDF for ${inv.id}`, err);
     }
@@ -688,16 +679,22 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
         ),
       },
       {
-        accessorKey: "customer",
+        id: "customer",
+        accessorFn: inv => [inv.customer, ...inv.lines?.map(line => line.part_id + " " + line.description) ?? []].join(" "),
         header: "Customer",
-        cell: ({ row }) => <span>{row.original.customer}</span>,
+        cell: ({ row: { original: inv } }) => inv.counterSale ? (
+          <div>
+            <div>{inv.lines?.[0]?.description}</div>
+            <span className="cell-muted">{inv.counterSale.part_id} · {inv.customer}</span>
+          </div>
+        ) : <span>{inv.customer}</span>,
       },
       {
         accessorKey: "dueDate",
         header: "Due",
         cell: ({ row }) => (
           <div className="date-cell">
-            {parseDecimal(row.original.total) > 0 &&
+            {!row.original.counterSale && parseDecimal(row.original.total) > 0 &&
               <div className="mono date-cell">{formatShortDate(row.original.dueDate, true)}</div>}
             <div className="mono date-cell" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
               Issued {formatShortDate(row.original.issueDate, true)}
@@ -716,11 +713,11 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
           return (
             <div style={{ whiteSpace: "nowrap" }}>
               <div className="money" style={{ fontWeight: 650 }}>
-                {formatMoney(Math.abs(bal))}
+                {formatMoney(Math.abs(bal), row.original.counterSale?.currency)}
               </div>
               {showTotal && (
                 <div className="money" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                  of {formatMoney(Math.abs(tot))}
+                  of {formatMoney(Math.abs(tot), row.original.counterSale?.currency)}
                 </div>
               )}
             </div>
@@ -767,6 +764,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
               issueDate: inv.issueDate,
               taxAmount: inv.taxAmount,
               shipmentId: inv.shipmentId,
+              counterSale: inv.counterSale,
               customerId: inv.customerId,
               customer: inv.customer,
               total: inv.total,
@@ -818,13 +816,17 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
             <RowActionMenu
               menuLabel={`Actions for invoice ${inv.id}`}
               primary={{
-                label: "PDF",
+                label: inv.counterSale ? "Receipt PDF" : "PDF",
                 onClick: () => void handleDownloadInvoicePdf(inv),
               }}
               secondary={useCredit}
               overflow={
                 inv.status === "Paid"
                   ? [
+                      ...(inv.counterSale ? [{
+                        label: "Gift receipt PDF",
+                        onClick: () => void handleDownloadInvoicePdf(inv, true),
+                      }] : []),
                       {
                         label: isAgFarm ? "Credit memo" : "Credit memo or return",
                         disabled: !canIssueCreditNote,
@@ -955,7 +957,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
               getRowId={(r) => r.id}
               selectedId={selectedId}
               onSelectRow={selectInvoice}
-              searchPlaceholder="Search invoices by number or customer…"
+              searchPlaceholder="Search by number, customer or item…"
             />
           </div>}
 

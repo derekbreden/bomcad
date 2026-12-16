@@ -1,5 +1,9 @@
 use std::collections::BTreeMap;
 
+mod counter;
+pub use counter::{CounterPayment, CounterSale};
+pub(crate) use counter::record_counter_sale;
+
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -420,6 +424,8 @@ impl From<CreateEstimateRequest> for CreateEstimateV2Request {
 /// Customer invoice backed by canonical `bomcad-finance` AR subledger (`1200`) + Tax Payable (`2200`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BooksInvoice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counter_sale: Option<CounterSale>,
     pub invoice_id: String,
     pub date: NaiveDate,
     pub due_date: NaiveDate,
@@ -2301,6 +2307,8 @@ pub fn list_estimates(ws: &BooksWorkspace) -> ErpResult<Vec<BooksEstimate>> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct InvoiceMetaPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    counter_sale: Option<CounterSale>,
     invoice_id: String,
     date: NaiveDate,
     due_date: NaiveDate,
@@ -2367,11 +2375,64 @@ pub fn create_customer_invoice_v3(
 /// Concrete v4 entry point for JSON/FFI dispatchers supporting `deposit_credit_applied`.
 pub fn create_customer_invoice_v4(
     ws: &BooksWorkspace,
-    mut req: CreateInvoiceV4Request,
+    req: CreateInvoiceV4Request,
 ) -> ErpResult<BooksInvoice> {
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.invoices.create")?;
+    let prior = list_customer_invoices(ws, NaiveDate::MAX)?.invoices;
+    let PreparedInvoice {
+        invoice,
+        events,
+        deferred_acct,
+    } = prepare_invoice(ws, &actor, req, None, &prior)?;
+    if events.is_empty() {
+        return Ok(invoice);
+    }
+    ws.store().append_expected_all(
+        &[
+            ("books_invoice", invoice.invoice_id.as_str(), 0),
+            ("journal", &invoice.journal_entry_id, 0),
+        ],
+        &events,
+    )?;
+
+    if let Some(account) = deferred_acct {
+        build_finance_engine(ws)?.post_ar_receipt(
+            ws.store(),
+            &actor,
+            &ArReceiptRequest {
+                receipt_id: format!("INVDEP-{}", invoice.invoice_id),
+                company: ws.company().clone(),
+                invoice_id: invoice.invoice_id.clone(),
+                receipt_date: invoice.date,
+                amount: invoice.deposit_credit_applied,
+                currency: ws.currency(),
+                fx_rate_to_functional: Decimal::ONE,
+                cash_account: Some(account),
+                reference: format!("Customer deposit credit applied to invoice {}", invoice.invoice_id),
+            },
+        )?;
+    }
+    if let Some(ref est_id) = invoice.estimate_id {
+        sync_estimate_conversion_to_master(ws, est_id, &invoice.invoice_id);
+    }
+    Ok(invoice)
+}
+
+struct PreparedInvoice {
+    invoice: BooksInvoice,
+    events: Vec<EventEnvelope>,
+    deferred_acct: Option<AccountCode>,
+}
+
+fn prepare_invoice(
+    ws: &BooksWorkspace,
+    actor: &bomcad_erp_core::Actor,
+    mut req: CreateInvoiceV4Request,
+    counter_sale: Option<CounterSale>,
+    prior: &[BooksInvoice],
+) -> ErpResult<PreparedInvoice> {
     let inv_id = req.invoice_id.trim().to_string();
     if inv_id.is_empty() {
         return Err(ErpError::Validation("invoice_id must not be empty".into()));
@@ -2755,9 +2816,9 @@ pub fn create_customer_invoice_v4(
     };
 
     let basic_lines: Vec<InvoiceLineInput> = req.lines.iter().map(InvoiceLineV2::to_basic).collect();
-    let prior = list_customer_invoices(ws, NaiveDate::MAX)?.invoices;
     if let Some(existing) = prior.iter().find(|i| i.invoice_id == inv_id) {
-        if existing.date == req.date
+        if existing.counter_sale == counter_sale
+            && existing.date == req.date
             && existing.due_date == due_date
             && existing.customer_id == req.customer_id.trim()
             && existing.customer_name == req.customer_name.trim()
@@ -2773,7 +2834,7 @@ pub fn create_customer_invoice_v4(
             if let Some(ref est_id) = existing.estimate_id {
                 sync_estimate_conversion_to_master(ws, est_id, &existing.invoice_id);
             }
-            return Ok(existing.clone());
+            return Ok(PreparedInvoice { invoice: existing.clone(), events: Vec::new(), deferred_acct: None });
         }
         return Err(ErpError::Validation(format!(
             "invoice '{inv_id}' already exists with different billing details"
@@ -2814,6 +2875,12 @@ pub fn create_customer_invoice_v4(
         }
     }
 
+    if let Some(sale) = &counter_sale {
+        let line = &mut tax_lines[0];
+        line.unit = sale.unit;
+        line.tax_rate = sale.tax_rate / Decimal::from(100);
+        line.tax_amount = tax_amount;
+    }
     let tax_inv = TaxInvoice {
         invoice_id: inv_id.clone(),
         company: ws.company().clone(),
@@ -2841,9 +2908,9 @@ pub fn create_customer_invoice_v4(
             electronic_scheme: None,
             exemption_certificate: req.exemption_certificate_id.clone(),
         },
-        payment_terms: "Net 30".to_string(),
+        payment_terms: if counter_sale.is_some() { "Paid at sale" } else { "Net 30" }.into(),
         payment_method: "AR".to_string(),
-        payment_form: "card_or_transfer".to_string(),
+        payment_form: counter_sale.as_ref().map_or("card_or_transfer", |s| s.payment.label()).into(),
         buyer_reference: req.customer_po.clone().or_else(|| req.shipment_id.clone()),
         export_code: None,
         lines: tax_lines,
@@ -2859,12 +2926,13 @@ pub fn create_customer_invoice_v4(
 
     let engine = build_finance_engine(ws)?;
     let (posted, mut batch) = if dist_lines.is_empty() {
-        engine.prepare_ar_invoice(ws.store(), &actor, &tax_inv, ccy, Some(rev_acct.clone()))?
+        engine.prepare_ar_invoice(ws.store(), actor, &tax_inv, ccy, Some(rev_acct.clone()))?
     } else {
-        engine.prepare_ar_invoice_with_lines(ws.store(), &actor, &tax_inv, ccy, dist_lines)?
+        engine.prepare_ar_invoice_with_lines(ws.store(), actor, &tax_inv, ccy, dist_lines)?
     };
 
     let meta = InvoiceMetaPayload {
+        counter_sale: counter_sale.clone(),
         invoice_id: inv_id.clone(),
         date: req.date,
         due_date,
@@ -2949,38 +3017,6 @@ pub fn create_customer_invoice_v4(
             .with_occurred_at(date_to_utc(req.date)),
         );
     }
-    ws.store().append_expected_all(
-        &[
-            ("books_invoice", inv_id.as_str(), 0),
-            ("journal", &posted.journal.entry.id, 0),
-        ],
-        &batch,
-    )?;
-
-    if let Some(ref def_acct) = deferred_acct
-        && deposit_credit > Decimal::ZERO
-    {
-        engine.post_ar_receipt(
-            ws.store(),
-            &actor,
-            &ArReceiptRequest {
-                receipt_id: format!("INVDEP-{inv_id}"),
-                company: ws.company().clone(),
-                invoice_id: inv_id.clone(),
-                receipt_date: req.date,
-                amount: deposit_credit,
-                currency: ccy,
-                fx_rate_to_functional: Decimal::ONE,
-                cash_account: Some(def_acct.clone()),
-                reference: format!("Customer deposit credit applied to invoice {inv_id}"),
-            },
-        )?;
-    }
-
-    if let Some(ref est_id) = req.estimate_id {
-        sync_estimate_conversion_to_master(ws, est_id, &inv_id);
-    }
-
     let initial_status = if net_open_after_deposit.is_zero() {
         "paid"
     } else if deposit_credit > Decimal::ZERO {
@@ -2989,7 +3025,8 @@ pub fn create_customer_invoice_v4(
         "open"
     };
 
-    Ok(BooksInvoice {
+    let invoice = BooksInvoice {
+        counter_sale,
         invoice_id: inv_id,
         date: req.date,
         due_date,
@@ -3027,7 +3064,8 @@ pub fn create_customer_invoice_v4(
         amount_credited: Decimal::ZERO,
         activity: Vec::new(),
         deposit_credit_applied: deposit_credit,
-    })
+    };
+    Ok(PreparedInvoice { invoice, events: batch, deferred_acct })
 }
 
 /// Attaches a verified live payment processor checkout URL to an open customer invoice.
@@ -4180,6 +4218,7 @@ pub fn list_customer_invoices(
             total_overdue += open_amt;
         }
         invoices.push(BooksInvoice {
+            counter_sale: m.counter_sale,
             payment_link_url: links
                 .remove(&m.invoice_id)
                 .filter(|(amount, _)| open_amt > Decimal::ZERO && *amount == open_amt)
@@ -4240,6 +4279,7 @@ pub fn list_customer_invoices(
         }
         let activity = ledger.activity.remove(&id).unwrap_or_default();
         invoices.push(BooksInvoice {
+            counter_sale: None,
             status: document_status(&it, &activity).into(),
             invoice_id: it.invoice_id.clone(),
             date: it.issue_date,
