@@ -94,6 +94,7 @@ export interface BomcadViewerElement extends HTMLElement {
   select?: (name: string | null) => void;
   xray?: (names: string[]) => void;
   only?: (names: string[]) => void;
+  isolate?: (name: string | null) => void;
   highlight?: (names: string[]) => void;
   clear?: () => void;
   frame?: (names?: string[]) => void;
@@ -119,6 +120,8 @@ export interface BomcadViewer3DProps {
   theme?: ThemeMode | "auto";
   /** Optional solid name to highlight/select programmatically. */
   selectedSolid?: string | null;
+  /** Only this solid is visible. Pass null to restore the surrounding solids. */
+  isolatedSolid?: string | null;
   /** When true, switches non-selected solids (or all solids) to x-ray inspection mode. */
   xray?: boolean;
   /** When true, hides `<bomcad-viewer>`'s built-in floating toolbar & sha256 info strip. */
@@ -342,6 +345,7 @@ export function BomcadViewer3D({
   mode = "select",
   theme = "auto",
   selectedSolid,
+  isolatedSolid,
   xray = false,
   hideBuiltinToolbar = false,
   transparent = false,
@@ -610,7 +614,8 @@ export function BomcadViewer3D({
         el.xray(loadedSolids);
       }
     }
-  }, [selectedSolid, xray, loadedSolids, webglReady, scriptReady]);
+    if (isolatedSolid !== undefined) el.isolate?.(isolatedSolid);
+  }, [selectedSolid, isolatedSolid, xray, loadedSolids, webglReady, scriptReady]);
 
   useEffect(() => {
     const el = viewerRef.current;

@@ -1224,6 +1224,15 @@ class BomcadViewer extends HTMLElement {
     this.#paintAll();
   }
 
+  // Limits visible bodies while keeping the camera, selection and x-ray state.
+  isolate(name) {
+    const body = this.solids.find(s => s.name === name);
+    if (name != null && !body) return;
+    this.state.hidden = new Set(body ? this.solids.filter(s => s !== body).map(s => s.index) : []);
+    this.#clearHover();
+    this.#paintAll();
+  }
+
   // Turns the named bodies to x-ray.
   xray(names) {
     for (const n of [].concat(names ?? [])) for (const s of this.#solidsNamed(n)) this.state.xray.add(s.index);

@@ -42,6 +42,7 @@ export function LocalModel({ file, ...props }: ModelProps) {
 function MeasuredModel({ file, model, theme, onCompare, choosePart }: ModelProps & { model: OpenedModel }) {
   const [info, setInfo] = useState<BomcadViewerLoadDetail>();
   const [selection, setSelection] = useState<BomcadViewerSelectDetail>();
+  const [hideOtherParts, setHideOtherParts] = useState(false);
   const [unit, setUnit] = useState<"in" | "mm">("mm");
   const [confirmedUnit, setConfirmedUnit] = useState(false);
   const [inputUnit, setInputUnit] = useState<"m" | "mm" | "in" | undefined>(
@@ -50,20 +51,29 @@ function MeasuredModel({ file, model, theme, onCompare, choosePart }: ModelProps
   const size = boundsDimensionsMm(selection?.solid ? selection.bounds : info?.bounds);
   const loadCopy = useCallback(async () => model.bytes.slice().buffer, [model]);
   const solids = info?.solids ?? [];
+  const isolated = hideOtherParts ? selection?.solid ?? null : null;
 
   return <>
     <BomcadViewer3D bytes={model.bytes} fileName={model.name} height="clamp(230px, 55dvh, 640px)"
       className="local-preview" inputUnit={inputUnit}
-      theme={theme} onLoad={setInfo} selectedSolid={selection?.solid} onSelectSolid={setSelection} />
+      theme={theme} onLoad={setInfo} selectedSolid={selection?.solid} isolatedSolid={choosePart ? isolated : undefined}
+      onSelectSolid={detail => {
+        if (!isolated || detail.solid) setSelection(detail);
+      }} />
     {info && <div className="local-model-controls">
       <div className="local-model-size" aria-live="polite">
         <strong>{selection?.solid || (info.format === "glb" ? countOf(solids.length, "mesh", "meshes") : countOf(solids.length, "solid"))}</strong>
         {size && <div>{formatStudioDims(size, unit)} {unit}</div>}
       </div>
+      {choosePart && solids.length > 1 && selection?.solid && <button type="button" className="btn"
+        onClick={() => setHideOtherParts(!hideOtherParts)}>
+        {isolated ? "Show other parts" : "Hide other parts"}
+      </button>}
       {onCompare && <button className="btn" onClick={() => onCompare(confirmedUnit ? inputUnit : undefined)}>Compare revisions</button>}
       {choosePart && solids.length > 1 ? <label>Part
         <select className="select" value={selection?.solid ?? ""} onChange={event => {
           const solid = event.currentTarget.value;
+          if (!solid) setHideOtherParts(false);
           setSelection(solid ? { solid } : undefined);
         }}>
           <option value="">Whole model</option>
