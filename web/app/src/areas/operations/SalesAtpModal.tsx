@@ -59,6 +59,22 @@ function asText(val: unknown, fallback = "—"): string {
   return fallback;
 }
 
+function spare(stock?: Record<string, unknown>) {
+  return parseDecimal(asText(stock?.transferable ?? stock?.available, "0"));
+}
+
+function heldFor(stock: Record<string, unknown>) {
+  return [
+    [stock.reserved, "reserved"],
+    [stock.production_demand, "for production"],
+    [stock.outbound, "for transfers"],
+    [stock.earlier_demand, "for sales orders"],
+    [stock.safety_stock, parseDecimal(asText(stock.reserve_used, "0")) > 0
+      ? `safety stock (${stock.reserve_used} for this order)` : "safety stock"],
+  ].filter(([qty]) => parseDecimal(asText(qty, "0")) > 0)
+    .map(([qty, use]) => `${qty} ${use}`).join(" · ");
+}
+
 function formatReceiptSource(raw: unknown): string {
   const text = asText(raw, "Scheduled Receipt");
   switch (text.toLowerCase()) {
@@ -86,7 +102,7 @@ function describeLegKind(leg: Record<string, unknown>) {
       const customs = Number(kind.customs_days);
       return {
         label: kind.receipt_id ? `Transfer after ${kind.receipt_id}` : "Stock transfer",
-        detail: `${transit} working day${transit === 1 ? "" : "s"} in transit${customs ? `, ${customs} days in customs` : ""}`,
+        detail: `${transit} working day${transit === 1 ? "" : "s"} in transit${customs ? `, ${customs} day${customs === 1 ? "" : "s"} in customs` : ""}`,
         badge: "badge-blue",
       };
     }
@@ -163,6 +179,7 @@ function SalesAvailability({
   const localStock = result?.plant_stocks?.find((stock) => stock.plant === result.requested_plant);
   const onHand = asText(localStock?.on_hand, result?.local_available);
   const earlierDemand = parseDecimal(asText(localStock?.earlier_demand, "0"));
+  const reserveUsed = parseDecimal(asText(localStock?.reserve_used, "0"));
   const coveredBy = result?.legs?.map((leg) => asText(leg.available_date, "")).sort().at(-1);
   const onSchedule = result?.can_promise_on_time && !result.ctp_date;
 
@@ -174,30 +191,30 @@ function SalesAvailability({
   const [staged, setStaged] = useState<{ proposal: StageRescueStoResponse; result: SalesAtpResponse } | null>(null);
   const stagedSto = staged?.result === result ? staged?.proposal : null;
 
-  const alternativeStockPlants = useMemo(() => {
-    if (!result) return [];
-    return (result.plant_stocks ?? []).filter(
-      (ps) =>
-        asText(ps.plant, "") !== result.requested_plant &&
-        parseDecimal(String(ps.available ?? "0")) > 0,
-    );
-  }, [result]);
+  const alternativeStockPlants = useMemo(() =>
+    result?.plant_stocks?.filter((ps) => ps.plant !== result.requested_plant && spare(ps) > 0) ?? [],
+  [result]);
+  const source = alternativeStockPlants.find((ps) => ps.plant === stoFromPlant);
+  const earliest = asText(source?.earliest_arrival, "");
+  const replenish = parseDecimal(asText(localStock?.replenishment_qty, "0"));
+  const needed = Math.max(0, parseDecimal(result?.qty_requested) - parseDecimal(result?.local_available)) + replenish;
+  const transferError = source && parseDecimal(stoQty) > spare(source)
+    ? `${stoFromPlant} has ${spare(source)} to spare.`
+    : stoDueDate && stoDueDate < earliest ? `Earliest arrival is ${formatShortDate(earliest)}.` : "";
+  const readyToRequest = source && !transferError && parseDecimal(stoQty) > 0 && stoDueDate;
 
   useEffect(() => {
     if (!result) return;
     const transfer = result.recommended_rescue_sto;
-    const source = alternativeStockPlants[0];
-    const from = transfer?.from_plant ?? asText(source?.plant, "");
-    const available = parseDecimal(String(source?.available ?? "0"));
-    const needed = Math.max(0, parseDecimal(result.qty_requested) - parseDecimal(result.local_available));
-    setStoFromPlant(from);
-    setStoQty(transfer?.qty ?? String(Math.min(available, needed)));
-    setStoDueDate(transfer?.estimated_arrival_date || result.requested_date);
+    const first = alternativeStockPlants.find((ps) => ps.plant === transfer?.from_plant) ?? alternativeStockPlants[0];
+    setStoFromPlant(asText(first?.plant, ""));
+    setStoQty(String(Math.min(spare(first), transfer ? parseDecimal(transfer.qty) : needed)));
+    setStoDueDate(asText(first?.earliest_arrival, transfer?.estimated_arrival_date || result.requested_date));
     setStoReason(`Transfer ${result.part_id} to ${result.requested_plant}${salesOrderId ? ` for ${salesOrderId}` : ""}`);
-  }, [result, alternativeStockPlants, salesOrderId]);
+  }, [result, alternativeStockPlants, salesOrderId, needed]);
 
   const handleStageRescueSto = async () => {
-    if (!result || !stoFromPlant || parseDecimal(stoQty) <= 0) return;
+    if (!result || !readyToRequest) return;
     setStagingSto(true);
     try {
       const res = await bomcadApi.stageRescueStoProposal(tenant, {
@@ -436,6 +453,7 @@ function SalesAvailability({
                   Requested {formatShortDate(result.requested_date, true)} · {onHand} on hand at {result.requested_plant}
                   {earlierDemand > 0 && ` · ${earlierDemand} needed for earlier ${salesOrderLine ? "deliveries" : "orders"}`}
                   {parseDecimal(onHand) !== parseDecimal(result.local_available) && ` · ${result.local_available} available now`}
+                  {reserveUsed > 0 && ` · This order would use ${reserveUsed} of ${asText(localStock?.safety_stock)} units of safety stock`}
                   {result.ctp_date
                     ? ` · Possible build ${formatShortDate(result.ctp_date)} · no work order yet`
                     : allowCtp && !onSchedule && " · No earlier build date available"}
@@ -448,10 +466,7 @@ function SalesAvailability({
               )}
             </div>
 
-            {/* Rescue STO Staging Card */}
-            {!sample && (result.rescue_sto_recommended ||
-              result.recommended_rescue_sto ||
-              alternativeStockPlants.length > 0) && (
+            {!sample && needed > 0 && alternativeStockPlants.length > 0 && (
               <div className="card" data-testid="atp-rescue-sto-card">
                 <div className="card-header">
                   <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
@@ -460,11 +475,15 @@ function SalesAvailability({
                   </h3>
                   {result.recommended_rescue_sto && (
                     <span className="badge badge-blue mono">
-                      Recommended: {result.recommended_rescue_sto.from_plant} → {result.recommended_rescue_sto.to_plant} ({result.recommended_rescue_sto.transit_working_days}d transit)
+                      {result.recommended_rescue_sto.from_plant} → {result.recommended_rescue_sto.to_plant}
+                      {" · "}{formatShortDate(result.recommended_rescue_sto.estimated_arrival_date)}
                     </span>
                   )}
                 </div>
                 <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  {replenish > 0 && !stagedSto && (
+                    <div>{result.requested_plant} needs the first {replenish} for existing orders and safety stock.</div>
+                  )}
                   {stagedSto ? (
                     <div
                       className="blocker-banner blocker-banner--ok"
@@ -500,25 +519,22 @@ function SalesAvailability({
                             id="sto-from-plant"
                             className="select"
                             value={stoFromPlant}
-                            onChange={(e) => setStoFromPlant(e.target.value)}
+                            onChange={(e) => {
+                              const selected = alternativeStockPlants.find((ps) => ps.plant === e.target.value);
+                              setStoFromPlant(e.target.value);
+                              setStoQty(String(Math.min(spare(selected), needed)));
+                              setStoDueDate(asText(selected?.earliest_arrival, result.requested_date));
+                            }}
                           >
                             <option value="">Choose source plant…</option>
                             {alternativeStockPlants.map((ps) => {
                               const p = asText(ps.plant, "");
                               return (
                                 <option key={p} value={p}>
-                                  {p} ({asText(ps.available, "0")} available)
+                                  {p} ({spare(ps)} to spare)
                                 </option>
                               );
                             })}
-                            {result.recommended_rescue_sto &&
-                              !alternativeStockPlants.some(
-                                (ps) => asText(ps.plant, "") === result.recommended_rescue_sto?.from_plant,
-                              ) && (
-                                <option value={result.recommended_rescue_sto.from_plant}>
-                                  {result.recommended_rescue_sto.from_plant} (Recommended)
-                                </option>
-                              )}
                           </select>
                         </div>
                         <div className="field">
@@ -526,7 +542,8 @@ function SalesAvailability({
                           <input
                             id="sto-qty-input"
                             type="number"
-                            min={0.01}
+                            min={0}
+                            max={spare(source)}
                             step="any"
                             className="input mono num"
                             value={stoQty}
@@ -539,6 +556,7 @@ function SalesAvailability({
                             id="sto-due-input"
                             type="date"
                             className="input mono"
+                            min={earliest}
                             value={stoDueDate}
                             onChange={(e) => setStoDueDate(e.target.value)}
                           />
@@ -554,12 +572,13 @@ function SalesAvailability({
                           />
                         </div>
                       </div>
+                      {transferError && <div role="alert">{transferError}</div>}
                       <div style={{ display: "flex", justifyContent: "flex-end" }}>
                         <button
                           type="button"
                           className="btn btn-primary"
                           data-testid="atp-stage-rescue-sto-btn"
-                          disabled={!canStageSto || stagingSto || !stoFromPlant || parseDecimal(stoQty) <= 0}
+                          disabled={!canStageSto || stagingSto || !readyToRequest}
                           title={!canStageSto ? "Read-only role cannot stage rescue transfers" : undefined}
                           onClick={() => void handleStageRescueSto()}
                         >
@@ -573,8 +592,7 @@ function SalesAvailability({
               </div>
             )}
 
-            {/* Two-Column Breakdown: Plant Stocks & Sources */}
-            <div className="grid-2">
+            <div style={{ display: "grid", gap: "var(--gap-md)" }}>
               <div className="card">
                 <div className="card-header">
                   <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
@@ -590,7 +608,9 @@ function SalesAvailability({
                     <thead>
                       <tr>
                         <th>Plant</th>
-                        <th className="align-right">Available Now</th>
+                        <th className="align-right">On hand</th>
+                        <th>Held for</th>
+                        <th className="align-right">Available now</th>
                         <th className="align-right">Incoming</th>
                       </tr>
                     </thead>
@@ -604,11 +624,10 @@ function SalesAvailability({
                               {plantCode}{" "}
                               {isReq && <span className="badge badge-teal">Requested</span>}
                             </td>
+                            <td data-label="On hand" className="align-right mono num">{asText(ps.on_hand)}</td>
+                            <td data-label="Held for">{heldFor(ps) || "—"}</td>
                             <td data-label="Available now" className="align-right mono num" style={{ fontWeight: 650 }}>
                               {asText(ps.available, "0")}
-                              {!isReq && parseDecimal(asText(ps.earlier_demand, "0")) > 0 && (
-                                <div className="cell-muted">{asText(ps.earlier_demand)} needed for earlier orders</div>
-                              )}
                             </td>
                             <td data-label="Incoming" className="align-right mono num">
                               {asText(ps.scheduled_receipt_qty, "0")}

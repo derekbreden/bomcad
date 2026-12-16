@@ -879,6 +879,10 @@ export interface CreateSpecialOrderEcoRequest {
   notes?: string;
 }
 
+function withLocalDay<T extends object>(fields?: T) {
+  return { ...fields, utc_offset_minutes: -new Date().getTimezoneOffset() };
+}
+
 export const bomcadApi = {
   // Health & Auth
   health: async (): Promise<HealthResponse> => {
@@ -1866,12 +1870,12 @@ export const bomcadApi = {
   evaluateSalesAtp: (tenant: string, body: SalesAtpRequest) =>
     apiRequest<SalesAtpResponse>(
       `/tenants/${encodeURIComponent(tenant)}/sales/atp`,
-      { method: "POST", body },
+      { method: "POST", body: withLocalDay(body) },
     ),
   stageRescueStoProposal: (tenant: string, body: StageRescueStoRequest) =>
     apiRequest<StageRescueStoResponse>(
       `/tenants/${encodeURIComponent(tenant)}/sales/atp/stage-rescue-sto`,
-      { method: "POST", body },
+      { method: "POST", body: withLocalDay(body) },
     ),
   listSalesPriceLists: (tenant: string, company?: string) =>
     apiRequest<SalesPriceListsResponse>(
@@ -1924,12 +1928,12 @@ export const bomcadApi = {
   listSalesQuotes: (tenant: string, query?: { company?: string; customer_id?: string }) =>
     apiRequest<{ quotes: Array<Record<string, unknown>> }>(
       `/tenants/${encodeURIComponent(tenant)}/sales/quotes`,
-      { query },
+      { query: withLocalDay(query) },
     ),
   createSalesQuote: (tenant: string, payload: CreateSalesQuoteRequest | Record<string, unknown>) =>
     apiRequest<Record<string, unknown>>(`/tenants/${encodeURIComponent(tenant)}/sales/quotes`, {
       method: "POST",
-      body: payload,
+      body: withLocalDay(payload),
     }),
   awardSalesQuote: (
     tenant: string,
@@ -1938,7 +1942,7 @@ export const bomcadApi = {
   ) =>
     apiRequest<Record<string, unknown>>(
       `/tenants/${encodeURIComponent(tenant)}/sales/quotes/${encodeURIComponent(id)}/award`,
-      { method: "POST", body: payload },
+      { method: "POST", body: withLocalDay(payload) },
     ),
   convertBooksEstimateToSalesOrder: (
     tenant: string,
@@ -1966,12 +1970,12 @@ export const bomcadApi = {
       estimate_id?: string;
     }>(
       `/tenants/${encodeURIComponent(tenant)}/ops/estimates/${encodeURIComponent(estimateId)}/convert-to-sales-order`,
-      { method: "POST", body: payload },
+      { method: "POST", body: withLocalDay(payload) },
     ),
   downloadSalesQuotePdf: (tenant: string, id: string, query?: { company?: string }) =>
     apiDownloadBinary(
       `/tenants/${encodeURIComponent(tenant)}/sales/quotes/${encodeURIComponent(id)}/pdf`,
-      { method: "GET", query, accept: "application/pdf" },
+      { method: "GET", query: withLocalDay(query), accept: "application/pdf" },
     ),
 
   // Quality CRUD (Gauges, Inspection Plans, Physical Inspections, NCRs, CAPAs)
@@ -3182,25 +3186,25 @@ export const bomcadApi = {
   getMultiPlantStock: (tenant: string, query?: Record<string, string | undefined>) =>
     apiRequest<Record<string, unknown>>(
       `/tenants/${encodeURIComponent(tenant)}/ops/multi-plant-stock`,
-      { query },
+      { query: withLocalDay(query) },
     ),
 
   expediteTransfer: (tenant: string, payload: Record<string, unknown>) =>
     apiRequest<Record<string, unknown>>(
       `/tenants/${encodeURIComponent(tenant)}/ops/transfers/expedite`,
-      { method: "POST", body: payload },
+      { method: "POST", body: withLocalDay(payload) },
     ),
 
   shipTransfer: (tenant: string, transferId: string, payload: Record<string, unknown> = {}) =>
     apiRequest<Record<string, unknown>>(
       `/tenants/${encodeURIComponent(tenant)}/ops/transfers/${encodeURIComponent(transferId)}/ship`,
-      { method: "POST", body: payload },
+      { method: "POST", body: withLocalDay(payload) },
     ),
 
   receiveTransfer: (tenant: string, transferId: string, payload: Record<string, unknown> = {}) =>
     apiRequest<Record<string, unknown>>(
       `/tenants/${encodeURIComponent(tenant)}/ops/transfers/${encodeURIComponent(transferId)}/receive`,
-      { method: "POST", body: payload },
+      { method: "POST", body: withLocalDay(payload) },
     ),
 
   deliverOfflineMutation: async (item: OfflineQueuedMutation): Promise<void> => {

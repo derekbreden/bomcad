@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { jsonResp, renderLive } from "../../test/liveView";
 import { InventoryRemnantsView } from "./InventoryRemnantsView";
+import { SalesAtpModal } from "./SalesAtpModal";
 import { PlanningApsView } from "./PlanningApsView";
 
 afterEach(() => {
@@ -35,7 +36,8 @@ it("keeps the actions with the filtered parts and requests only the suggested am
         },
         other_plants_availability: parts.map((part_id) => ({
           part_id, plant_id: "P200", active_plant_id: "P100", unrestricted_qty: "20",
-          net_available_qty: "5", recommended_expedite_qty: part_id === "CORE" ? "3" : "0",
+          earliest_arrival: "2026-12-22", need_date: "2026-12-18", transfer_out_qty: "10",
+          open_demand_qty: "11", safety_stock_qty: "4", net_available_qty: "5", recommended_expedite_qty: part_id === "CORE" ? "3" : "0",
         })),
       } });
     }
@@ -55,9 +57,13 @@ it("keeps the actions with the filtered parts and requests only the suggested am
   fireEvent.change(search, { target: { value: "" } });
   fireEvent.click(screen.getByTestId("planning-tab-md04"));
   expect(screen.queryByTestId("md04-expedite-transfer-SEAL-P200")).toBeNull();
-  fireEvent.click(screen.getByTestId("md04-expedite-transfer-CORE-P200"));
+  const request = screen.getByTestId("md04-expedite-transfer-CORE-P200");
+  expect(request.closest("tr")).toHaveTextContent("10 for transfers · 1 for orders · 4 safety stock");
+  expect(request.closest("tr")).toHaveTextContent(/Arrives .*22.*needed .*18/);
+  fireEvent.click(request);
   expect(await screen.findByText(/Transfer requested · STO-123/)).toBeInTheDocument();
   expect(requests).toEqual([expect.objectContaining({
+    required_date: "2026-12-22", utc_offset_minutes: -new Date().getTimezoneOffset(),
     part_id: "CORE", from_plant_id: "P200", to_plant_id: "P100", qty: "3", dispatch_now: false,
   })]);
 });
@@ -91,4 +97,48 @@ it("confirms the unshipped quantity, source and destination before posting a shi
   fireEvent.click(ship);
   fireEvent.click(screen.getByRole("button", { name: "Ship now" }));
   await waitFor(() => expect(shipments).toEqual([expect.objectContaining({ qty: "6" })]));
+});
+
+it("shows commitments by plant and only offers stock that can reach the destination", async () => {
+  const staged: unknown[] = [];
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    if (String(url).endsWith("/sales/atp/stage-rescue-sto")) {
+      staged.push(body);
+      return jsonResp({ ok: true, data: { proposal_id: "STO-14" } }, 201);
+    }
+    return jsonResp({ ok: true, data: {
+      ...body, promised_date: null, local_available: "0", qty_requested: "13", promised_qty: "3",
+      shortage_qty: "10", can_promise_on_time: false, legs: [],
+      plant_stocks: [
+        { plant: "P100", on_hand: "18", production_demand: "12", safety_stock: "15", available: "0" },
+        { plant: "P200", on_hand: "28", outbound: "20", safety_stock: "15", available: "0", transferable: "0" },
+        { plant: "P300", on_hand: "9", available: "3", transferable: "3", earliest_arrival: "2026-12-28" },
+      ],
+    } });
+  });
+  const noop = () => {};
+  renderLive("midwest", "enterprise_mfg", (
+    <SalesAtpModal open onClose={noop} tenant="midwest" company="MH01" isLiveServerConnected
+      initial={{ partId: "SPOOL", qtyRequested: "13", requestedPlant: "P100", requestedDate: "2026-12-15" }}
+      items={[]} plants={[]} onOpenApprovals={noop} onToast={noop} onError={noop} />
+  ), { capabilities });
+  const stage = await screen.findByTestId("atp-stage-rescue-sto-btn");
+  expect(screen.getByText("20 for transfers · 15 safety stock")).toBeInTheDocument();
+  expect(screen.getByLabelText("Source Plant")).toHaveValue("P300");
+  expect(screen.queryByRole("option", { name: /^P200/ })).toBeNull();
+  const qty = screen.getByLabelText("Transfer Qty");
+  const due = screen.getByLabelText("Target Arrival Date");
+  expect(qty).toHaveValue(3);
+  expect(due).toHaveValue("2026-12-28");
+  fireEvent.change(qty, { target: { value: "4" } });
+  expect(stage).toBeDisabled();
+  fireEvent.change(qty, { target: { value: "3" } });
+  fireEvent.change(due, { target: { value: "2026-12-15" } });
+  expect(stage).toBeDisabled();
+  fireEvent.change(due, { target: { value: "2026-12-28" } });
+  fireEvent.click(stage);
+  await waitFor(() => expect(staged).toEqual([expect.objectContaining({
+    from_plant: "P300", to_plant: "P100", qty: "3", due_date: "2026-12-28",
+  })]));
 });

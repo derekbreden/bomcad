@@ -16,6 +16,7 @@ export interface OrderReview {
   cancelTransfer?: boolean;
   start?: string;
   reason?: string;
+  blocker?: string;
   demand?: string;
   submit: () => Promise<void>;
 }
@@ -23,7 +24,7 @@ export interface OrderReview {
 export function PlanningOrderReview({ order, onClose }: { order: OrderReview; onClose: () => void }) {
   const [busy, setBusy] = useState(false);
   const submit = async () => {
-    if (busy) return;
+    if (busy || order.blocker) return;
     setBusy(true);
     try {
       await order.submit();
@@ -51,7 +52,7 @@ export function PlanningOrderReview({ order, onClose }: { order: OrderReview; on
           <button type="button" className="btn" onClick={onClose} disabled={busy}>
             {order.purchaseOrder ? "Keep order" : order.cancelTransfer ? "Keep transfer" : "Cancel"}
           </button>
-          <button type="button" className={order.purchaseOrder || order.cancelTransfer ? "btn btn-danger" : "btn btn-primary"} onClick={() => void submit()} disabled={busy}>
+          <button type="button" className={order.purchaseOrder || order.cancelTransfer ? "btn btn-danger" : "btn btn-primary"} onClick={() => void submit()} disabled={busy || !!order.blocker}>
             {busy ? "Submitting…" : order.action}
           </button>
         </>
@@ -65,6 +66,7 @@ export function PlanningOrderReview({ order, onClose }: { order: OrderReview; on
           </div>
         ))}
       </dl>
+      {order.blocker && <div className="blocker-banner blocker-banner--warn" role="alert" style={{ marginTop: 16 }}>{order.blocker}</div>}
       {order.reason && <div style={{ marginTop: 16 }}>{order.reason}</div>}
       {order.purchaseOrder && (
         <RecordLink kind="purchase_order" id={order.purchaseOrder} onOpen={onClose}>Review purchase order</RecordLink>

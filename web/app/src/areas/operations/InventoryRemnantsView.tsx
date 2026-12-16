@@ -216,6 +216,7 @@ interface MultiPlantByPlantDto {
   open_demand_qty: string;
   available: string;
   transferable_qty: string;
+  transfer_out_qty?: string;
   safety_stock: string;
   net_atp: string;
 }
@@ -226,6 +227,7 @@ interface MultiPlantTransferRecDto {
   transferable_qty: string;
   shortage_qty: string;
   suggested_transfer_qty: string;
+  earliest_arrival?: string;
 }
 
 export interface MultiPlantPartDto {
@@ -1537,6 +1539,10 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     return map;
   }, [multiPlantParts]);
 
+  const transferSource = multiPlantByPart.get(manualTransferPartId.trim())?.by_plant
+    .find((plant) => plant.plant_id === manualTransferFromPlant);
+  const transferLimit = transferSource ? parseDecimal(transferSource.transferable_qty) : undefined;
+  const transferExceedsStock = transferLimit != null && parseDecimal(manualTransferQty) > transferLimit;
   const multiPlantActiveTransfers = useMemo<MultiPlantActiveTransferDto[]>(() => {
     const raw = multiPlantStockQuery.data?.active_transfers;
     return Array.isArray(raw) ? (raw as MultiPlantActiveTransferDto[]) : [];
@@ -2347,6 +2353,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       pushToast({ tone: "warn", title: "Choose a part, source plant, and destination plant" });
       return;
     }
+    if (transferExceedsStock) return;
     if (manualTransferFromPlant === manualTransferToPlant) {
       pushToast({ tone: "warn", title: "Source and destination plants must be different" });
       return;
@@ -4128,6 +4135,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                               fromPlantId: topTransferRec.from_plant_id,
                               toPlantId: topTransferRec.to_plant_id,
                               qty: topTransferRec.suggested_transfer_qty,
+                              requiredDate: topTransferRec.earliest_arrival,
                             }),
                         });
                       }
@@ -4389,7 +4397,8 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                                   return (
                                     <div key={`${mp.part_id}-${bp.plant_id}`} className="num">
                                       <span className="cell-muted">{bp.plant_id}</span> {bp.available} unreserved · {bp.transferable_qty} to spare
-                                      {inTransit > 0 ? `, ${bp.in_transit_in} on the way` : ""}
+                                      {parseDecimal(bp.transfer_out_qty) > 0 && ` · ${bp.transfer_out_qty} for transfers`}
+                                      {inTransit > 0 ? ` · ${bp.in_transit_in} on the way` : ""}
                                       {atp < 0 && (
                                         <span style={{ color: "var(--err-ink)" }}> · short {Math.abs(atp)}</span>
                                       )}
@@ -4401,6 +4410,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                                 {rec ? (
                                   <span>
                                     {rec.suggested_transfer_qty} from {rec.from_plant_id} to {rec.to_plant_id}
+                                    {rec.earliest_arrival && ` · arrives ${formatShortDate(rec.earliest_arrival)}`}
                                   </span>
                                 ) : (
                                   <span className="cell-muted">Nothing to move</span>
@@ -4420,6 +4430,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                                               fromPlantId: rec.from_plant_id,
                                               toPlantId: rec.to_plant_id,
                                               qty: rec.suggested_transfer_qty,
+                                              requiredDate: rec.earliest_arrival,
                                             }),
                                         }
                                       : undefined
@@ -6566,7 +6577,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               type="submit"
               form="shelf-expedite-transfer-form"
               className="btn btn-primary"
-              disabled={requesting}
+              disabled={requesting || transferExceedsStock}
               data-testid="shelf-expedite-transfer-submit-btn"
             >
               <Truck size={12} />
@@ -6634,9 +6645,15 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               step="any"
               className="input mono num"
               required
+              max={transferLimit}
               value={manualTransferQty}
               onChange={(e) => setManualTransferQty(e.target.value)}
             />
+            {transferSource && (
+              <span className="cell-muted" aria-live="polite">
+                {transferSource.transferable_qty} to spare at {transferSource.plant_id}
+              </span>
+            )}
           </div>
           <div className="field">
             <label htmlFor="exp-notes">Notes (optional)</label>

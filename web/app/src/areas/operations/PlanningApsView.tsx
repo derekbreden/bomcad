@@ -190,6 +190,9 @@ interface Md04OtherPlantRow {
   net_available_qty: string;
   safety_stock_qty: string;
   open_demand_qty: string;
+  transfer_out_qty: string;
+  earliest_arrival: string;
+  need_date: string;
   active_plant_id: string;
   active_plant_shortage_qty: string;
   can_cover_shortage: boolean;
@@ -1570,6 +1573,13 @@ export function PlanningApsView() {
     retry: false,
   });
   const stockReport = supplyPlant ? plantStockQuery.data : md04Query.data;
+  const transferBlockers = (stockReport?.transfer_blockers ?? md04Query.data?.transfer_blockers ?? {}) as Record<string, string>;
+  const checkTransfers = (ids: string[]) => {
+    const blocked = ids.find((id) => transferBlockers[id]);
+    if (!blocked) return true;
+    pushToast({ tone: "warn", title: `Check transfer ${blocked}`, detail: transferBlockers[blocked] });
+    return false;
+  };
 
   const md07Query = useQuery({
     queryKey: ["mrp-md07", activeTenant, plantFilter, controllerFilter, planningDate],
@@ -1842,6 +1852,9 @@ export function PlanningApsView() {
       net_available_qty: String(item.net_available_qty ?? "0"),
       safety_stock_qty: String(item.safety_stock_qty ?? "0"),
       open_demand_qty: String(item.open_demand_qty ?? "0"),
+      transfer_out_qty: String(item.transfer_out_qty ?? "0"),
+      earliest_arrival: String(item.earliest_arrival ?? ""),
+      need_date: String(item.need_date ?? ""),
       active_plant_id: String(item.active_plant_id ?? supplyPlant),
       active_plant_shortage_qty: String(item.active_plant_shortage_qty ?? "0"),
       can_cover_shortage: Boolean(item.can_cover_shortage),
@@ -2264,7 +2277,7 @@ export function PlanningApsView() {
       fromPlantId: row.plant_id,
       toPlantId: row.active_plant_id,
       qty: row.recommended_expedite_qty,
-      requiredDate: planningDate,
+      requiredDate: row.earliest_arrival || undefined,
     }),
   });
 
@@ -2541,7 +2554,7 @@ export function PlanningApsView() {
     const rowsToConvert = md04Rows.filter(
       (r) => r.mrpElement === "PlannedOrder" && selectedPloIds.has(r.docRef) && !convertedOrders.has(r.docRef),
     );
-    if (rowsToConvert.length === 0) return;
+    if (rowsToConvert.length === 0 || !checkTransfers(rowsToConvert.map((row) => row.docRef))) return;
 
     const conversions = rowsToConvert.map((r) => {
       const resolved = resolveConvertTarget(r);
@@ -2596,7 +2609,7 @@ export function PlanningApsView() {
   };
 
   const handleCollectiveMd07Convert = async (ids: string[], target: "wo" | "pr" | "sto") => {
-    if (ids.length === 0) return;
+    if (ids.length === 0 || (target === "sto" && !checkTransfers(ids))) return;
     if (!isLiveServerConnected) return;
     try {
       const batchPayload: BatchConvertPlannedOrdersRequest & {
@@ -3151,6 +3164,7 @@ export function PlanningApsView() {
       due: row.date,
       start: plan?.start,
       source: row.sourcePlant,
+      blocker: target === "sto" ? transferBlockers[row.docRef] : undefined,
       reason: (exc && exceptionGap(exc)?.detail) ?? receiptUse(row.deltaQty, row.projectedAvail, row.safetyStock),
       earliest: earliestByOrder.get(row.docRef),
       demand: row.peggedTo !== "—" ? formatPeggedDemandLabel(row.peggedTo) : undefined,
@@ -3192,7 +3206,7 @@ export function PlanningApsView() {
         };
       } else if (kind === "transfer" && canPlan) {
         primary = {
-          label: `Transfer ${qty}`,
+          label: transferBlockers[r.docRef] ? "Check stock" : `Transfer ${qty}`,
           onClick: () => reviewConversion(r, "sto"),
         };
       }
@@ -4189,15 +4203,27 @@ export function PlanningApsView() {
                             <td data-label="Stock to spare" className="align-right num">
                               <div>{row.net_available_qty} to spare</div>
                               <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                                {row.unrestricted_qty} on hand · {row.open_demand_qty} needed · {row.safety_stock_qty} safety stock
+                                {row.unrestricted_qty} on hand
+                                {parseDecimal(row.transfer_out_qty) > 0 && ` · ${row.transfer_out_qty} for transfers`}
+                                {parseDecimal(row.open_demand_qty) > parseDecimal(row.transfer_out_qty) &&
+                                  ` · ${stockQty(parseDecimal(row.open_demand_qty) - parseDecimal(row.transfer_out_qty))} for orders`}
+                                {parseDecimal(row.safety_stock_qty) > 0 && ` · ${row.safety_stock_qty} safety stock`}
                                 {parseDecimal(row.reserved_qty) > 0 && ` · ${row.reserved_qty} reserved`}
                               </div>
                             </td>
                             <td data-label="Suggested transfer" className="align-right num">
                               {recQty > 0 ? (
-                                <span className={`badge ${row.can_cover_shortage ? "badge-green" : "badge-amber"} num`}>
-                                  {row.recommended_expedite_qty} {row.can_cover_shortage ? "covers full need" : "partial"}
-                                </span>
+                                <>
+                                  <span className={`badge ${row.can_cover_shortage ? "badge-green" : "badge-amber"} num`}>
+                                    {row.recommended_expedite_qty} {recQty >= shortage ? "covers full quantity" : "partial"}
+                                  </span>
+                                  {row.earliest_arrival && (
+                                    <div className="cell-muted">
+                                      Arrives {formatShortDate(row.earliest_arrival)}
+                                      {row.need_date && row.earliest_arrival > row.need_date && ` · needed ${formatShortDate(row.need_date)}`}
+                                    </div>
+                                  )}
+                                </>
                               ) : (
                                 <span style={{ color: "var(--text-muted)" }}>—</span>
                               )}
@@ -4718,6 +4744,7 @@ export function PlanningApsView() {
                             (matchedPlo?.kind === "make" && !canBuild) ||
                             (matchedPlo?.kind === "transfer" && (!caps.can_write_draft || caps.is_agent || !matchedPlo.sourcePlant))
                           );
+                          const blocker = isCreation && !firmOnly ? transferBlockers[exc.referenceId] : undefined;
                           const primaryLabel = firmOnly ? `Firm ${orderQty}` : triageMeta.primaryLabel;
                           const firmDue = matchedPlo?.firmed && matchedPlo.due;
                           const humanMessage = gap
@@ -4941,7 +4968,7 @@ export function PlanningApsView() {
                                         } : undefined
                                       : canPrimaryVerb
                                       ? {
-                                          label: primaryLabel,
+                                          label: blocker ? "Check stock" : primaryLabel,
                                           title:
                                             isPloRef && isCreation
                                               ? `${firmOnly ? "Firm" : "Convert"} ${trimmedRef} (${orderQty})`
@@ -4953,6 +4980,7 @@ export function PlanningApsView() {
                                             if (!isCreation) return void submit();
                                             setOrderReview({
                                               action: primaryLabel,
+                                              blocker,
                                               part: exc.partId,
                                               plant: exc.plant,
                                               qty: matchedPlo?.qty ?? parseDecimal(exc.qty),

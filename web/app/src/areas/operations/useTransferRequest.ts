@@ -1,7 +1,7 @@
 import { inBrowserSample } from "../../lib/browserSample";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { bomcadApi } from "../../api/client";
-import { parseDecimal, todayIsoDate } from "../../lib/format";
+import { formatShortDate, parseDecimal } from "../../lib/format";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 
 interface TransferRequest {
@@ -28,7 +28,7 @@ export function useTransferRequest() {
         to_plant_id: item.toPlantId,
         part_id: item.partId,
         qty: item.qty,
-        required_date: item.requiredDate || todayIsoDate(),
+        required_date: item.requiredDate || undefined,
         priority: "expedite",
         dispatch_now: false,
         dest_storage_location: item.destination,
@@ -40,10 +40,11 @@ export function useTransferRequest() {
           client.invalidateQueries({ queryKey: [key, activeTenant] }),
         ),
       );
+      const arrival = (res.sto as { due_date?: string } | undefined)?.due_date ?? item.requiredDate;
       pushToast({
         tone: "ok",
         title: `Transfer requested · ${res.transfer_id ?? res.sto_id}`,
-        detail: `Waiting for the warehouse to ship ${item.qty} of ${item.partId} from ${item.fromPlantId} to ${item.toPlantId}.`,
+        detail: `Waiting for the warehouse to ship ${item.qty} of ${item.partId} from ${item.fromPlantId} to ${item.toPlantId}.${arrival ? ` Expected ${formatShortDate(arrival)}.` : ""}`,
       });
     },
     onError: (err, item) => reportApiError(`Request transfer of ${item.partId}`, err),

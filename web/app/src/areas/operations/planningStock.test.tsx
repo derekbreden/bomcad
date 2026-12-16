@@ -10,7 +10,7 @@ afterEach(() => {
   localStorage.clear();
 });
 
-function openPlan(canRelease = true) {
+function openPlan(canRelease = true, blocker?: string) {
   const requests: unknown[] = [];
   const date = "2028-02-15";
   const make = { id: "PLO-VALVE-01", part_id: "VALVE", kind: "make", qty: "14", due_date: date, start_date: "2028-02-10" };
@@ -33,6 +33,7 @@ function openPlan(canRelease = true) {
       })),
     } } });
     if (path.endsWith("/mrp/md04")) return jsonResp({ ok: true, data: {
+      transfer_blockers: blocker ? { [move.id]: blocker } : {},
       mrp: {
         planned_orders: [make, move],
         firmed_order_ids: [move.id],
@@ -131,4 +132,13 @@ it("offers to firm a make proposal when the planner cannot create work orders", 
   expect(await table.findByRole("button", { name: "Firm order" })).toBeInTheDocument();
   expect(table.queryByRole("button", { name: "Build 14" })).toBeNull();
   expect(table.queryByLabelText("Select PLO-VALVE-01")).toBeNull();
+});
+
+it("checks a plan against source commitments before creating a warehouse request", async () => {
+  const requests = openPlan(true, "B can send 13 of CORE.");
+  fireEvent.click(await screen.findByRole("button", { name: "Check stock" }));
+  const dialog = screen.getByRole("dialog");
+  expect(within(dialog).getByRole("alert")).toHaveTextContent("B can send 13 of CORE.");
+  expect(within(dialog).getByRole("button", { name: "Transfer 20" })).toBeDisabled();
+  expect(requests).toHaveLength(0);
 });
