@@ -2,7 +2,8 @@
 use super::*;
 
 #[derive(Default)]
-pub(super) struct History {
+pub(crate) struct History {
+    pub(super) accepted_terms: Option<reply::AcceptedTerms>,
     pub status: String,
     customer_po: Option<String>,
     sent_by: Option<String>,
@@ -13,6 +14,33 @@ pub(super) struct History {
 }
 
 impl History {
+    pub(super) fn apply_to_order(
+        &self,
+        reference: &mut Option<String>,
+        buyer: &mut CustomerRecord,
+        currency: bomcad_erp_core::Currency,
+    ) -> SalesOrdersResult<()> {
+        if let Some(terms) = &self.accepted_terms {
+            if terms.currency != currency {
+                return Err(SalesOrdersError::Conflict(
+                    "The company currency changed after acceptance. Confirm a new quote in the current currency.".into(),
+                ));
+            }
+            if let Some(days) = terms.days {
+                buyer.payment_terms_days = days;
+            }
+        }
+        if let Some(po) = &self.customer_po {
+            if reference.as_deref().is_some_and(|v| v.trim() != po) {
+                return Err(SalesOrdersError::Validation(
+                    "Keep the PO supplied with the acceptance.".into(),
+                ));
+            }
+            *reference = Some(po.clone());
+        }
+        Ok(())
+    }
+
     pub(super) fn describe(&self, row: &mut Value) {
         for (key, value) in [
             ("customer_po", &self.customer_po),
@@ -65,6 +93,13 @@ pub(super) fn read(db: &TenantDb, company: &CompanyCode) -> ErpResult<BTreeMap<S
                         row.sent_by = Some(event.actor_id.clone());
                     }
                     if row.status == "accepted" {
+                        row.accepted_terms = event
+                            .payload
+                            .get("accepted_terms")
+                            .filter(|t| !t.is_null())
+                            .cloned()
+                            .map(serde_json::from_value)
+                            .transpose()?;
                         row.customer_po = field("customer_po").map(String::from);
                         row.buyer_note = field("notes").map(String::from);
                     }

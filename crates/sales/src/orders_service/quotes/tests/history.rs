@@ -62,3 +62,28 @@ fn accepted_ship_date_holds_for_standard_quotes_too() {
     req.requested_ship_date = Some(due + chrono::Duration::days(2));
     assert!(configuration::order_dates(&quote, &req, today, 14, Decimal::from(5), None).is_err());
 }
+
+#[test]
+fn the_order_uses_the_buyers_po_and_terms_recorded_at_acceptance() {
+    let id = "QT-NET";
+    let db = seed_quote_fixture(id);
+    let actor = sales_rep_actor();
+    let caller = SalesOrdersCaller {
+        actor: &actor,
+        is_agent: false,
+    };
+    db.append(&[EventEnvelope::new(
+        CompanyCode::new("US01"),None,"shari","crm",CRM_QUOTE_LIFECYCLE_AGG,id,
+        CRM_EV_QUOTE_LIFECYCLE_CHANGED,
+        json!({"quote_id":id,"to_status":"accepted","customer_po":"PO-91","accepted_terms":{
+            "key":"OFFER","seller":"Mill Supply","buyer":"Apex Fabrication","days":14,"currency":"USD"
+        }}),
+    )]).unwrap();
+    let mut req = default_award_req();
+    assert!(award_quote(&db, caller, id, default_award_req()).is_err());
+    req.customer_po = None;
+    let created = award_quote(&db, caller, id, req).unwrap();
+    let order = &created.data["sales_order_record"];
+    assert_eq!(order["customer_po"], "PO-91");
+    assert_eq!(order["payment_terms_days"], 14);
+}

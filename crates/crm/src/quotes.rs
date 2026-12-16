@@ -49,6 +49,8 @@ struct QuoteLifecycleEventPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     customer_po: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    accepted_terms: Option<reply::AcceptedTerms>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     notes: Option<String>,
     actor_id: String,
     occurred_at: DateTime<Utc>,
@@ -509,6 +511,7 @@ impl CrmEngine {
                 from_status: current.to_string(),
                 to_status: "sent".to_string(),
                 customer_po: None,
+                accepted_terms: None,
                 recipient_email: recipient_email.clone(),
                 notes: trim_opt(req.notes.as_deref()),
                 actor_id: ctx.actor.id.clone(),
@@ -558,9 +561,7 @@ impl CrmEngine {
         }
 
         let now = Utc::now();
-        if let Some(expected) = req.offer_key.as_deref() {
-            reply::check_offer(db, &stored.data, expected)?;
-        }
+        let terms = reply::accepted_terms(db, &stored.data, req.offer_key.as_deref())?;
         let mut updated = stored.data.clone();
         accept_quantity(&mut updated, req.selected_qty)?;
         updated.status = QuoteStatus::Approved;
@@ -577,6 +578,7 @@ impl CrmEngine {
                 from_status: current.to_string(),
                 to_status: "accepted".to_string(),
                 customer_po: trim_opt(req.customer_po.as_deref()),
+                accepted_terms: Some(terms),
                 recipient_email: None,
                 notes: trim_opt(req.notes.as_deref()),
                 actor_id: ctx.actor.id.clone(),
@@ -634,6 +636,7 @@ impl CrmEngine {
                 from_status: current.to_string(),
                 to_status: "expired".to_string(),
                 customer_po: None,
+                accepted_terms: None,
                 recipient_email: None,
                 notes: trim_opt(req.reason.as_deref()).or_else(|| trim_opt(req.notes.as_deref())),
                 actor_id: ctx.actor.id.clone(),
@@ -990,6 +993,51 @@ mod tests {
     }
 
     #[test]
+    fn accepting_locks_the_offered_terms_even_when_customer_defaults_change() {
+        use bomcad_master::CustomerRecord;
+        let db = TenantDb::open_in_memory().unwrap();
+        let actor = Actor::system_admin("sales");
+        let ctx = CrmContext {
+            actor: &actor,
+            members: &[],
+        };
+        let id = "QT-CREDIT";
+        seed_quote(&db, id, QuoteStatus::Draft, None);
+        db.with_writer_tx(|tx| {
+            let account: CustomerRecord = serde_json::from_value(json!({
+                "id":"CUST-01","company":"US01","code":"HPR","name":"High Plains","payment_terms_days":0
+            }))?;
+            MasterStore::create(tx,&account)?;
+            Ok(())
+        }).unwrap();
+        let change = |days| {
+            db.with_writer_tx(|tx| {
+                let stored = MasterStore::get::<CustomerRecord>(tx, "CUST-01")?.unwrap();
+                let mut account = stored.data;
+                account.payment_terms_days = days;
+                MasterStore::update(tx, &account, stored.version)?;
+                Ok(())
+            })
+            .unwrap();
+        };
+        let before = sales_view(&db, &actor, id);
+        let action = || QuoteActionRequest {
+            offer_key: Some(before["offer_key"].as_str().unwrap().into()),
+            ..Default::default()
+        };
+        CrmEngine::send_quote(&db, &ctx, id, action()).unwrap();
+        change(30);
+        assert!(CrmEngine::accept_quote(&db, &ctx, id, action()).is_err());
+        change(0);
+        CrmEngine::accept_quote(&db, &ctx, id, action()).unwrap();
+        change(60);
+        let accepted = sales_view(&db, &actor, id);
+        assert_eq!(accepted["payment_terms_days"], 0);
+        assert_eq!(accepted["offer_buyer"], "High Plains");
+        assert_eq!(accepted["offer_key"], before["offer_key"]);
+    }
+
+    #[test]
     fn a_counteroffer_becomes_a_distinct_draft_with_no_po_or_stale_acceptance() {
         let db = TenantDb::open_in_memory().unwrap();
         let actor = Actor::system_admin("sales");
@@ -1141,6 +1189,7 @@ mod tests {
                     from_status: "draft".to_string(),
                     to_status: "sent".to_string(),
                     customer_po: None,
+                    accepted_terms: None,
                     recipient_email: Some("buyer@acme.test".to_string()),
                     notes: None,
                     actor_id: admin.id.clone(),
@@ -1236,6 +1285,7 @@ mod tests {
                 from_status: "sent".to_string(),
                 to_status: "accepted".to_string(),
                 customer_po: None,
+                accepted_terms: None,
                 recipient_email: None,
                 notes: None,
                 actor_id: admin.id.clone(),

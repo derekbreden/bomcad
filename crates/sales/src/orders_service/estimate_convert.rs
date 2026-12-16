@@ -123,7 +123,7 @@ pub fn convert_estimate_to_sales_order(
     let existing_quote = db
         .with_reader(|conn| MasterStore::get::<QuoteEstimateRecord>(conn, &est_id))?
         .filter(|s| s.data.company == company && !s.status.eq_ignore_ascii_case("archived"));
-    let prior_lifecycle_status = ensure_quote_awardable(
+    let history = ensure_quote_awardable(
         db,
         &company,
         &est_id,
@@ -551,7 +551,7 @@ pub fn convert_estimate_to_sales_order(
         &caller.actor.id,
         "ops-estimates",
         &est_id,
-        &prior_lifecycle_status,
+        &history.status,
         &so_id,
         converted_at,
     );

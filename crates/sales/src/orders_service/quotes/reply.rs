@@ -2,7 +2,27 @@
 use super::*;
 use bomcad_erp_core::Currency;
 use bomcad_master::CompanyRecord;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AcceptedTerms {
+    pub(super) key: String,
+    pub(super) seller: String,
+    pub(super) buyer: String,
+    pub(super) days: Option<u16>,
+    pub(super) currency: Currency,
+}
+
+impl AcceptedTerms {
+    pub(super) fn display(&self, row: &mut Value) {
+        row["offer_key"] = json!(self.key);
+        row["offer_seller"] = json!(self.seller);
+        row["offer_buyer"] = json!(self.buyer);
+        row["currency"] = json!(self.currency);
+        row["payment_terms_days"] = json!(self.days);
+    }
+}
 
 struct Customer {
     name: String,
@@ -27,12 +47,11 @@ impl Terms {
         })
     }
 
-    pub(super) fn project(
+    pub(super) fn for_quote(
         &mut self,
         db: &TenantDb,
         q: &QuoteEstimateRecord,
-        row: &mut Value,
-    ) -> ErpResult<()> {
+    ) -> ErpResult<AcceptedTerms> {
         let id = q.customer_id.as_str();
         if !self.buyers.contains_key(id) {
             let customer = db
@@ -65,24 +84,33 @@ impl Terms {
             q.tax_amount,
         ))?;
         let hash = format!("{:X}", Sha256::digest(terms));
-        row["offer_key"] = json!(&hash[..24]);
-        row["offer_seller"] = json!(self.seller);
-        row["currency"] = json!(self.currency);
-        row["payment_terms_days"] = json!(days);
-        Ok(())
+        Ok(AcceptedTerms {
+            key: hash[..24].to_string(),
+            seller: self.seller.clone(),
+            buyer: name.to_string(),
+            days,
+            currency: self.currency,
+        })
     }
 }
 
 pub fn check_offer(db: &TenantDb, q: &QuoteEstimateRecord, expected: &str) -> ErpResult<()> {
-    let mut row = json!({});
-    Terms::load(db, &q.company)?.project(db, q, &mut row)?;
-    if row["offer_key"] != expected {
+    accepted_terms(db, q, Some(expected)).map(|_| ())
+}
+
+pub fn accepted_terms(
+    db: &TenantDb,
+    q: &QuoteEstimateRecord,
+    expected: Option<&str>,
+) -> ErpResult<AcceptedTerms> {
+    let current = Terms::load(db, &q.company)?.for_quote(db, q)?;
+    if expected.is_some_and(|key| key != current.key) {
         return Err(ErpError::Validation(
             "The customer or terms changed. Check the current offer before recording this reply."
                 .into(),
         ));
     }
-    Ok(())
+    Ok(current)
 }
 
 pub fn proposed_lines(

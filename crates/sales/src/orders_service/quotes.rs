@@ -301,16 +301,16 @@ fn load_books_estimate_state(
 }
 
 /// Validates that a quote or Books estimate is eligible for award or conversion,
-/// returning its prior lifecycle status for synchronized CRM transition events.
+/// returning the accepted terms and prior status for the order.
 pub(crate) fn ensure_quote_awardable(
     db: &TenantDb,
     company: &CompanyCode,
     quote_id: &str,
     quote: Option<&QuoteEstimateRecord>,
     today: NaiveDate,
-) -> SalesOrdersResult<String> {
-    let lifecycle_statuses = history::read(db, company)?;
-    let crm_lifecycle = lifecycle_statuses.get(quote_id).map(|event| event.status.as_str());
+) -> SalesOrdersResult<history::History> {
+    let mut record = history::read(db, company)?.remove(quote_id).unwrap_or_default();
+    let crm_lifecycle = (!record.status.is_empty()).then_some(record.status.as_str());
     let books_state = load_books_estimate_state(db, company, quote_id)?;
 
     if let Some(q) = quote {
@@ -389,7 +389,8 @@ pub(crate) fn ensure_quote_awardable(
         .or_else(|| crm_lifecycle.map(ToOwned::to_owned))
         .or(books_state.status)
         .unwrap_or_else(|| "sent".to_string());
-    Ok(prior_status)
+    record.status = prior_status;
+    Ok(record)
 }
 
 pub(crate) fn build_quote_converted_lifecycle_event(
@@ -441,7 +442,11 @@ pub(crate) fn quote_rows(
         .into_iter()
         .map(|mut quote| {
             let mut row = serde_json::to_value(&quote)?;
-            terms.project(db, &quote, &mut row)?;
+            if let Some(saved) = statuses.get(&quote.id).and_then(|h| h.accepted_terms.as_ref()) {
+                saved.display(&mut row);
+            } else {
+                terms.for_quote(db, &quote)?.display(&mut row);
+            }
             for option in &mut quote.qty_options {
                 option.unit_price = production_unit_price(option);
             }
@@ -593,7 +598,7 @@ pub fn award_quote(
     db: &TenantDb,
     caller: SalesOrdersCaller<'_>,
     quote_id: &str,
-    req: AwardSalesQuoteRequest,
+    mut req: AwardSalesQuoteRequest,
 ) -> SalesOrdersResult<SalesOrdersOutcome> {
     let lc = caller.as_ledger_caller();
     let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
@@ -613,11 +618,11 @@ pub fn award_quote(
     Authorizer::check(caller.actor, Permission::WriteDraft, &company, Some(&plant))?;
 
     let today = business_date(Utc::now(), req.utc_offset_minutes);
-    let prior_lifecycle_status =
+    let history =
         ensure_quote_awardable(db, &company, &quote.id, Some(&quote), today)?;
 
     let revision =
-        configuration::reviewed_revision(&quote.lines, &prior_lifecycle_status, &plant, today)?;
+        configuration::reviewed_revision(&quote.lines, &history.status, &plant, today)?;
     if revision.is_some() && !req.create_work_order {
         return Err(SalesOrdersError::Validation(
             "Create the work order for the approved batch with the sales order.".into(),
@@ -635,7 +640,7 @@ pub fn award_quote(
         &quote, &req, today, lead_days, selected_qty, revision.as_ref(),
     )?;
 
-    let customer = db
+    let mut customer = db
         .with_reader(|conn| {
             if let Some(s) = MasterStore::get::<CustomerRecord>(conn, quote.customer_id.as_str())?
                 && s.data.company == company
@@ -711,6 +716,7 @@ pub fn award_quote(
 
     let currency = company_currency(db, &company)?;
 
+    history.apply_to_order(&mut req.customer_po, &mut customer, currency)?;
     let mut so_master_lines: Vec<SalesOrderLineRecord> = Vec::new();
     let mut order_total = Decimal::ZERO;
 
@@ -1082,7 +1088,7 @@ pub fn award_quote(
         &caller.actor.id,
         "sales",
         &quote.id,
-        &prior_lifecycle_status,
+        &history.status,
         &so_id,
         awarded_at,
     );
@@ -1332,7 +1338,7 @@ pub fn render_quote_pdf_bytes(
             format!("Check the status of quote {quote_id} before printing it."),
         )),
     };
-    let doc = QuotePdfDoc {
+    let mut doc = QuotePdfDoc {
         kind: QuoteKind::Quotation(state),
         quote_number: quote.id.clone(),
         quote_date: quote.quote_date,
@@ -1349,6 +1355,13 @@ pub fn render_quote_pdf_bytes(
         include_acceptance_signature: true,
         page_size_a4: false,
     };
+
+    if let Some(terms) = statuses.get(&quote.id).and_then(|h| h.accepted_terms.as_ref()) {
+        doc.branding.legal_name = terms.seller.clone();
+        doc.customer.name = terms.buyer.clone();
+        doc.currency = terms.currency;
+        doc.payment_terms = terms.days.map(bomcad_docs_pdf::payment_terms_label);
+    }
 
     let bytes = render_quote_pdf(&doc)
         .map_err(|e| SalesOrdersError::Validation(format!("quote PDF rendering failed: {e}")))?;
