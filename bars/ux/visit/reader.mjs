@@ -7,7 +7,7 @@ import { root } from "./build.mjs";
 const [dir, home] = process.argv.slice(2);
 const study = JSON.parse(readFileSync(join(home, "study.json")));
 const room = new Room(dir, home, study.entry);
-Object.assign(room.state, { person: study.person, kind: "reader" });
+Object.assign(room.state, { person: study.person, kind: "reader", supplied: Boolean(study.intent) });
 const elapsed = () => Date.now() - study.started;
 const text = value => ({ type: "text", text: value });
 const string = description => ({ type: "string", description, minLength: 1 });
@@ -33,7 +33,7 @@ const finish = tool("finish", "End the visit for good. Reference screen numbers.
   outcome: pick("done", "sample only", "left", "stuck", "study limit"),
   result: string("What you actually got for today's need. What will you do now?"),
   evidence: frame("Decisive screen, including on a decision to leave."),
-  useful: frame("First screen where you can take a useful action on today's task."),
+  useful: frame("First screen that answers your question or lets you take a useful action."),
   hesitation: frame("First point of confusion or doubt."),
   draw: impression("What drew you in? Quote the screen."),
   doubt: impression("What first gave you pause? Include your biggest complaint, any trust problem or words for someone else. Quote the screen."),
@@ -55,8 +55,8 @@ async function call(name, args) {
     if (!state.frames[evidence - 1] || [useful, hesitation].some(n => n !== 0 && !state.frames[n - 1]))
       throw Error("Use recorded screen numbers.");
 
-    if (args.outcome === "done" && (!useful || state.frames[evidence - 1].surface === "Search"))
-      throw Error("Which screens let you act and show the result?");
+    if (args.outcome === "done" && !useful)
+      throw Error("Which screen first helped you meet today's need?");
     state.report = args;
     if (room.left) state.exit = "Chose a different result";
     state.reportMs = elapsed();

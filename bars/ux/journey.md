@@ -1,87 +1,62 @@
 # Cold journey
 
-Give each reader three things: one person from [personas.md](personas.md), exactly as written
-there; two addresses, one for the site and one for a Bomcad that has never been opened; and the
-journey and report below. Nothing else: no report from an earlier journey, no list of what changed or what to look for, no
-release notes, nothing from the builders, not the passing line below, and not the other pages in
-this folder. What the person needs to know, the product has to tell them.
-
-The reader drives a browser themselves and goes where that person would go. Screens chosen by
-someone else are a tour, and a tour judges the choosing. Every finding comes with a screenshot of
-where it happened.
-
-Use at least one reader for each person. Give each a fresh session, browser profile and company.
-Readers can use the builders' model family. Keep each reader's history separate from the builders
-and from every other reader.
+Start with [one person](personas.md) who has decided it's worth looking around.
+[Why now?](README.md#where-to-start) Leave that to the reader. The requests in a
+person's profile tell us what a day in their life is like. They give us no reason
+to assume that person would interrupt it to try new software.
 
 ## The journey
 
-The reader takes it in order, as the person, and writes down what they think at each step before
-taking the next.
+Give a fresh reader their profile, the [reader instructions](visit/prompt.md) and
+a clean browser and workspace. Keep the product name, the builders' plans, the
+change being tried and other readers' findings out of the introduction.
 
-1. **Arriving.** Someone mentioned Bomcad to you. Open the site on the device you would use. In
-   thirty seconds, what do you think it is? Is there a reason you’d stay? Decide whether to try it
-   in your browser, download it or leave. Quote what made up your mind. If you leave, that’s the end
-   of the journey and your verdict stands.
-2. **Getting in.** Follow the path you chose. If you choose a download, say which one. The second
-   address stands in for the app you would install. If you start in the browser and later move to
-   the app, say what you expect to find there before you open it. Note when you don’t know what to
-   do next.
-3. **Your work.** Do what people come to you for, as your definition says, in a company like yours:
-   start your own, or open the sample most like it. Go where you would go: the drawers and menus, the
-   printout you would hand someone, the file you would send your accountant or your supplier, the
-   phone in your pocket, and the role you would really sign in as.
-4. **The next day.** Close the browser, come back, and find something you did yesterday. Then look
-   for one thing you would expect a product like this to do.
+Before seeing results the reader records how they manage today, what makes a change
+worth considering, their own search, what would be enough and what they'd do instead.
+Follow their choices from there. They can pick a different result, leave at the first
+doubt, try a sample, download, or discover they already have what they need.
 
-## The report
+Stop at the first useful result or wherever they'd give up. If they came to keep a
+record, can they find it again? Let daily use, a return visit or a complicated job
+have a separate trial when that's the question. Keep the first decision intact.
 
-1. **Site decision.** Did you try it in your browser, download it or leave? What on the page
-   decided it? If you changed your mind, when and why?
-2. **Verdict:** not ready, frustrating, usable but rough, solid or ecstatic, in two sentences.
-3. **Biggest complaint:** a headline of one to three words, a short blurb, then a little more detail.
-4. **Where I got stuck:** each moment, with its screenshot.
-5. **Written for someone else:** every line that is not for me, quoted, with where it appears.
-6. **What I would not trust:** a number that does not add up, an action that should not be allowed,
-   a document that says something untrue.
-7. **What delighted me.**
-8. **What exists that I could not find.** Asked only after the rest is written: the reader gets the
-   list of what Bomcad does at the top of the [README](../../README.md) and names what they looked
-   for and missed.
+## Running a visit
+
+On the Mac, choose a name from `node bars/ux/visit.mjs --help`. To see what
+brings Ray out looking, run
+
+```sh
+node bars/ux/visit.mjs Ray
+```
+
+The reader sees a controlled search with local results from the current checkout.
+The result itself may answer their question. Search ranking in the wild and how
+often someone would go looking remain open questions.
+
+For a quick design trial, add `--preview`. A reader who chooses to download gets
+the current interface in Chrome with a fresh local server. Use the default Mac
+build to judge desktop launch. The [visit guide](visit/README.md) covers the
+limits of each test, how to time a rebuild and how to replay the evidence.
+
+## Trying a design
+
+Start with the reader's own account of what mattered before they saw the product.
+Which decision did the design make hard? Change the product and use the directory
+from that first visit to give a fresh reader the same reason, search, idea of success
+and fallback. The first reader's choices and verdict stay private.
+
+```sh
+node bars/ux/visit.mjs --again VISIT_DIRECTORY
+```
+
+Compare what each reader did unaided. Repeating a starting point tests a design under
+those circumstances. To find out what would bring another person here, start a new visit
+with their name alone. Keep the visits that led elsewhere.
 
 ## Passing
 
-- Every reader chooses to continue in the browser or download the app.
-- Every reader reaches their own work without a guide and does what their definition says people
-  come to them for.
-- "Written for someone else" comes back empty from every reader.
-- Every verdict is ecstatic.
-- The next journey's readers, new and given nothing from this one, agree.
-
-Whoever runs the journey hands each report, as the reader wrote it, to the session holding the bar
-and to the builders. When a reader gets lost, the product lost them.
-
-## Standing it up
-
-**The site.** <https://bomcad.com> for what is live. For what is not pushed yet, serve the working
-tree's site:
-
-```sh
-python3 -m http.server 8000 -d docs
-```
-
-Start each reader in a clean browser profile. Keep the same profile when that reader returns.
-
-**A Bomcad never opened.** The current build on an empty folder, with nothing on its path that an
-installed app would not have. Hand the reader the sign-in address it prints: it opens the same first
-screen the desktop app shows after install. It stands in for every installed Bomcad; for the phone,
-use a phone-sized window on the same address. The server carries the web app as `web/app/dist`
-stood when the server was built, so build the web app first if it has changed.
-
-```sh
-(cd web/app && npm run build)
-cargo build -p bomcad
-bomcad="$PWD/target/debug/bomcad"
-cold=$(mktemp -d)
-cd "$cold" && env -i PATH=/usr/bin:/bin HOME="$cold" "$bomcad" serve --workspace "$cold" --port 3590
-```
+Use at least one fresh reader for each person. Apply the [UX bar](README.md#how-it-is-judged)
+to the reason each gave before seeing a result. Pass the report as written to the builders
+and the person holding the bar. Include where the reader stopped and what the trial skipped.
+A decision to leave is a completed visit. A failure of the test computer leaves an open
+question about the product.
