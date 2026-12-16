@@ -102,6 +102,9 @@ pub(super) fn prepare(
             study["effectiveDate"],
             study["evidence"]["proposedPart"],
             study["evidence"]["proposedQty"],
+            study["evidence"]["plate"],
+            study["evidence"]["layout"],
+            cfg["machine_time"],
             cfg["requested_ship_date"]
         ]);
         if shared
@@ -109,7 +112,7 @@ pub(super) fn prepare(
             .is_some_and(|prior| prior != identity)
         {
             return Err(invalid(
-                "Keep the same product, change and requested ship date for every quantity.",
+                "Keep the same product, drawing, time estimates and requested ship date for every quantity.",
             ));
         }
         option.option_id = format!("QTY-{}", line.qty.normalize());

@@ -43,6 +43,40 @@ fn price_uses_the_catalog_or_the_reviewed_batch_and_charges_setup_once() {
 }
 
 #[test]
+fn machine_estimate_counts_one_setup_then_each_cycle_and_rounds_the_whole_run() {
+    let db = seed_quote_fixture("QT-BASE");
+    let mut line = revised_line();
+    let cfg = line.configuration_json.as_mut().unwrap();
+    cfg["machine_time"] = json!({"setupMinutes":"30", "cycleMinutes":"2.5", "hourlyRate":"90.00", "fixedCost":"10.00"});
+    cfg["additional_batch_cost"] = json!("73.75");
+    let price = |line| configuration::price_basis(&db, &"US01".into(), vec![line]);
+    let priced = price(line.clone()).unwrap();
+    let basis = priced[0].configuration_json.as_ref().unwrap();
+    assert_eq!(basis["estimated_unit_cost"], "144.750000");
+    assert_eq!(basis["machine_time"]["cycleMinutes"], "2.5");
+    for (key, value) in [
+        ("setupMinutes", "29"),
+        ("cycleMinutes", "2.5001"),
+        ("hourlyRate", "0"),
+        ("fixedCost", "-1"),
+    ] {
+        let mut bad = line.clone();
+        bad.configuration_json.as_mut().unwrap()["machine_time"][key] = json!(value);
+        assert!(price(bad).is_err());
+    }
+    let mut stale = line.clone();
+    stale.qty = Decimal::from(6);
+    assert!(price(stale).is_err());
+    let cfg = line.configuration_json.as_mut().unwrap();
+    cfg["machine_time"] =
+        json!({"setupMinutes":"0", "cycleMinutes":"0.06", "hourlyRate":"1.00", "fixedCost":"0.00"});
+    cfg["additional_batch_cost"] = json!("0.01");
+    assert!(price(line.clone()).is_ok());
+    line.configuration_json.as_mut().unwrap()["additional_batch_cost"] = json!("0.00");
+    assert!(price(line).is_err());
+}
+
+#[test]
 fn engineering_approval_covers_only_one_exact_batch() {
     let today = Utc::now().date_naive();
     let check = |line: QuoteLineRecord, status: &str| {

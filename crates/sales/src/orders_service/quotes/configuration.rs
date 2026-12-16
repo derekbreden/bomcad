@@ -324,6 +324,47 @@ pub(super) fn identify_lines(
     Ok(())
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MachineTime {
+    #[serde(with = "rust_decimal::serde::str")]
+    setup_minutes: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    cycle_minutes: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    hourly_rate: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    fixed_cost: Decimal,
+}
+
+impl MachineTime {
+    fn total(&self, quantity: Decimal) -> Option<Decimal> {
+        let valid = |v: Decimal, places| v >= Decimal::ZERO && v.scale() <= places;
+        if !valid(self.setup_minutes, 3)
+            || !valid(self.cycle_minutes, 3)
+            || !valid(self.fixed_cost, 2)
+            || !valid(self.hourly_rate, 2)
+            || self.hourly_rate.is_zero()
+            || !quantity.fract().is_zero()
+            || !(Decimal::ONE..=Decimal::from(100_000)).contains(&quantity)
+        {
+            return None;
+        }
+        let minutes = self
+            .cycle_minutes
+            .checked_mul(quantity)?
+            .checked_add(self.setup_minutes)?;
+        if minutes.is_zero() {
+            return None;
+        }
+        minutes
+            .checked_mul(self.hourly_rate)?
+            .checked_div(Decimal::from(60))?
+            .round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointAwayFromZero)
+            .checked_add(self.fixed_cost)
+    }
+}
+
 /// Keep the internal estimate at the date of quotation even if catalog prices change before delivery.
 pub(super) fn price_basis(
     db: &TenantDb,
@@ -340,6 +381,21 @@ pub(super) fn price_basis(
         };
         cfg.remove("service_visit_id");
         cfg.remove("pickup_hold");
+        if let Some(time) = cfg.get("machine_time") {
+            let estimate = serde_json::from_value::<MachineTime>(time.clone())
+                .ok()
+                .and_then(|inputs| inputs.total(line.qty));
+            let other = cfg
+                .get("additional_batch_cost")
+                .and_then(Value::as_str)
+                .and_then(|v| v.parse::<Decimal>().ok());
+            if estimate.is_none() || estimate != other || !cfg.contains_key("study") {
+                return Err(SalesOrdersError::Validation(format!(
+                    "Check the machine time, hourly rate and batch costs for {} units.",
+                    line.qty
+                )));
+            }
+        }
         if let Some(study) = cfg.get("study") {
             batch_components(study)?;
             let materials = material_estimate(study)?;
