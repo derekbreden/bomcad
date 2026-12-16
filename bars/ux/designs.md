@@ -266,6 +266,10 @@ Dec 14, 2026, and $47.83 from the fictional scan. Search for `47.83` had no matc
 to the receipts table and choosing Review reopened the original image. The download
 click produced no file in the test. The receipt stayed unposted.
 
+Upload receipts now sits in the same Books overview header for a new company and one
+with records. In a clean Mac build, one click from the empty overview opened Bills &
+receipts with the file chooser available. The check used the same role that can upload.
+
 ## Kelly needs to spot gaps before an ECO review
 
 QA asked again which drawing revision went with a special order. Kelly searched for an

@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import * as format from "../../lib/format";
+import { useAppState } from "../../state/AppStateContext";
 import { jsonResp, renderLive, type CapturedRequest } from "../../test/liveView";
 import { BooksOverviewView } from "./BooksOverviewView";
+import { MoneyOutView } from "./MoneyOutView";
 
 describe("Books overview", () => {
   afterEach(() => {
@@ -350,6 +352,7 @@ describe("Books overview", () => {
       <BooksOverviewView offlineQueuedCount={0} />,
     );
     const setupBtn = await screen.findByTestId("books-overview-more-btn");
+    expect(screen.getByRole("button", { name: "Upload receipts" })).toBeVisible();
     expect(setupBtn).toHaveTextContent("Setup & import");
     fireEvent.click(setupBtn);
     expect(screen.getByTestId("books-overview-tax-info-btn")).toHaveTextContent("Farm tax info");
@@ -360,7 +363,7 @@ describe("Books overview", () => {
     overviewView.unmount();
   });
 
-  it("a farm with no records sees its setup steps and no zero totals", async () => {
+  it("keeps empty-company setup and opens receipt intake for a member who can post journals", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = new URL(String(input), "http://localhost");
       if (url.pathname.endsWith("/finance/statements")) {
@@ -376,7 +379,22 @@ describe("Books overview", () => {
       }
       return jsonResp({ ok: true, data: [] });
     });
-    const ovView = renderLive("callahan-farm", "ag_farm", <BooksOverviewView offlineQueuedCount={0} />);
+    const financeView = renderLive("callahan-farm", "ag_farm", <BooksOverviewView offlineQueuedCount={0} />, {
+      capabilities: { can_manage_finance_master: true, can_post_journal: false },
+    });
+    await screen.findByTestId("books-overview-empty");
+    expect(screen.getByRole("button", { name: "Enter opening balances" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Upload receipts" })).not.toBeInTheDocument();
+    financeView.unmount();
+
+    function OverviewToMoneyOut() {
+      const { destination } = useAppState();
+      return destination === "books.money-out" ? <MoneyOutView /> : <BooksOverviewView offlineQueuedCount={0} />;
+    }
+
+    const ovView = renderLive("callahan-farm", "ag_farm", <OverviewToMoneyOut />, {
+      capabilities: { can_post_journal: true },
+    });
     expect(ovView.container.querySelector(".view-subtitle")).toBeNull();
     const emptyCard = await screen.findByTestId("books-overview-empty");
     expect(emptyCard).toHaveTextContent(/Set up your books/i);
@@ -388,6 +406,10 @@ describe("Books overview", () => {
     expect(emptyCard).not.toHaveTextContent(/Create First Invoice/i);
     expect(ovView.container.querySelectorAll(".btn-primary")).toHaveLength(1);
     expect(ovView.container.textContent).not.toContain("$0.00");
+    fireEvent.click(screen.getByRole("button", { name: "Upload receipts" }));
+    expect(await screen.findByRole("heading", { name: "Money Out" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Bills & receipts" })).toHaveClass("active");
+    expect(screen.getByTestId("receipt-dropzone")).toBeVisible();
     ovView.unmount();
   });
 });

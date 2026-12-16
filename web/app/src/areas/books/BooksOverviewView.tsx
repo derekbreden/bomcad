@@ -614,6 +614,17 @@ export function BooksOverviewView({ offlineQueuedCount }: { offlineQueuedCount: 
               )}
             </div>
           )}
+          {caps.can_post_journal && (!isLiveServerConnected || liveAuthenticated) && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => open("books.money-out", { "bomcad.books.moneyOutTab": "bills" })}
+              data-testid="books-overview-upload-receipt-btn"
+            >
+              <FileUp size={13} aria-hidden="true" />
+              <span>Upload receipts</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -765,15 +776,6 @@ export function BooksOverviewView({ offlineQueuedCount }: { offlineQueuedCount: 
                     >
                       <Landmark size={13} />
                       <span>Deposit</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => open("books.money-out", { "bomcad.books.moneyOutTab": "bills" })}
-                      data-testid="books-overview-upload-receipt-btn"
-                    >
-                      <FileUp size={13} />
-                      <span>Upload receipts</span>
                     </button>
                   </div>
                 )}
