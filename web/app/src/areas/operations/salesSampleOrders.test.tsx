@@ -113,6 +113,15 @@ it("carries a shelf count, selling price and plant into an order and keeps the u
   fill("Selling price (USD)", "12.95");
   click("save-inventory-count");
   await screen.findByTestId("shelf-row-TUBE");
+  click("shelf-receive-stock-btn");
+  fill("Plant", "P200");
+  fill("Quantity", "9");
+  fill("Unit cost (USD)", "4.50");
+  fill("Reference", "P200 delivery");
+  click("submit-stock-movement-btn");
+  const balance = () => screen.getByTestId("shelf-row-TUBE").querySelector('[data-label^="Available"]');
+  await waitFor(() => expect(balance()).toHaveTextContent(/^21 ea/));
+  fill("Filter stock by plant", "P100");
   fill("Find a part or location", "27x1 1/4");
   click("shelf-sell-TUBE");
   visit(client, "orders");
@@ -129,24 +138,27 @@ it("carries a shelf count, selling price and plant into an order and keeps the u
   expect(checkSampleStock(client, slug, {company: code, part_id: "TUBE", requested_plant: "P100", qty_requested: "6"}))
     .toMatchObject({ promised_qty: "5", shortage_qty: "1" });
   expect(screen.queryByTestId("so-action-ship")).toBeNull();
-  click("so-view-stock");
+  const shelf = screen.getByRole("button", {name: "View shelf stock at P100"});
+  expect(shelf.closest('td')).toHaveTextContent("12 available for this order");
+  fireEvent.click(shelf);
   visit(client, "inventory");
   expect(screen.getByTestId("shelf-search-input")).toHaveValue("TUBE");
+  expect(screen.getByTestId("shelf-plant-filter")).toHaveValue("P100");
   const row = await screen.findByTestId("shelf-row-TUBE");
   expect(row).toHaveTextContent("12 ea on hand");
   expect(row).toHaveTextContent("7 for ");
-  expect(row.querySelector('[data-label="Available"]')).toHaveTextContent(/^5 ea/);
+  expect(balance()).toHaveTextContent(/^5 ea/);
   click("shelf-count-TUBE");
   fill("Quantity counted (ea)", "16");
   click("save-inventory-count");
-  await waitFor(() => expect(row.querySelector('[data-label="Available"]')).toHaveTextContent(/^9 ea/));
+  await waitFor(() => expect(balance()).toHaveTextContent(/^9 ea/));
   click("shelf-receive-stock-btn");
   fill("Quantity", "3");
   fill("Unit cost (USD)", "5.00");
   fill("Reference", "DELIVERY-7");
   expect(screen.getByText("16 → 19 ea")).toBeVisible();
   click("submit-stock-movement-btn");
-  await waitFor(() => expect(row.querySelector('[data-label="Available"]')).toHaveTextContent(/^12 ea/));
+  await waitFor(() => expect(balance()).toHaveTextContent(/^12 ea/));
   expect(client.getQueryData(["ledger-movements", slug, ""])).toMatchObject({
     movements: expect.arrayContaining([expect.objectContaining({sap_code: "101", reference: "DELIVERY-7", total_value: "15.00"})]),
   });
@@ -154,7 +166,7 @@ it("carries a shelf count, selling price and plant into an order and keeps the u
   fill("Quantity counted (ea)", "7");
   click("save-inventory-count");
   const pickup = await screen.findByTestId("shelf-orders-TUBE");
-  expect(row.querySelector('[data-label="Available"]')).toHaveTextContent(/^0 ea/);
+  expect(balance()).toHaveTextContent(/^0 ea/);
   expect(row).toHaveTextContent("Committed");
   expect(row).toHaveTextContent("7 for ");
   fill("Find a part or location", firstOrder(client).id);
@@ -218,7 +230,7 @@ it("names the actual customer on a trial quote without copying a private inquiry
   expect(order).toMatchObject({customer_id: customer.id, payment_terms_days: 0, lines: [{item_id: "INSTALL"}]});
   visit(client, "orders");
   expect(await screen.findByTestId("sales-order-detail-panel")).toHaveTextContent("June Moreno");
-  expect(screen.queryByTestId("so-view-stock")).toBeNull();
+  expect(screen.queryByRole("button", {name: /^View shelf stock/})).toBeNull();
   press("Record delivery");
   press("Confirm delivery");
   expect(firstOrder(client).status).toBe("shipped");
@@ -282,7 +294,7 @@ it("matches custom lines independently and issues only the received kit when ins
   expect(panel).toHaveTextContent("LIGHT · 1 ea short");
   expect(panel).not.toHaveTextContent("8 hr short");
   expect(panel).toHaveTextContent("$829.00");
-  click("so-view-stock");
+  fireEvent.click(within(panel).getByRole("button", {name: "View shelf stock at P100"}));
   visit(client, "inventory");
   expect(await screen.findByTestId("shelf-row-LIGHT")).toBeVisible();
   click("shelf-receive-stock-btn");

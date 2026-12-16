@@ -2010,10 +2010,11 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   const [selectedVbfaDoc, setSelectedVbfaDoc] = useState<string | null>(null);
   const [releasingId, setReleasingId] = useState<string | null>(null);
 
-  const viewStock = (part: string) => {
+  const viewStock = (part: string, plant = "") => {
     emitNavHints({
       "bomcad.inventory.tab": "shelf",
       [`bomcad.inventory.item.${activeTenant}.${activeCompany}`]: part,
+      [`bomcad.inventory.plant.${activeTenant}.${activeCompany}`]: plant,
     });
     navigate("ops.inventory");
   };
@@ -6393,7 +6394,6 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             const custObj = customerMap.get(activeSelectedOrder.customer_id);
             const orderTotal = computeOrderTotal(activeSelectedOrder);
             const account = activeDiagnostics?.customer;
-            const stockItem = activeSelectedOrder.lines.find(line => !nonStock(kinds.get(line.item_id)))?.item_id;
             const money = (amount: string) => formatMoney(amount, activeSelectedOrder.currency);
             const statusMeta = humanOrderStatus(activeSelectedOrder.status);
             const shipClosed = isOrderClosedStatus(activeSelectedOrder.status);
@@ -6839,10 +6839,6 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                       )}
                       {inBrowserSample && !shipClosed && !shipBlocked && activeDiagnostics?.can_ship && activeSelectedOrder.status === "confirmed" &&
                         <SampleShipment key={activeSelectedOrder.id} tenant={activeTenant} order={activeSelectedOrder}/>}
-                      {inBrowserSample && !shipClosed && stockItem && <button type="button" className="btn" data-testid="so-view-stock"
-                        onClick={() => viewStock(stockItem)}>
-                        View {stockItem} in inventory
-                      </button>}
                       {!inBrowserSample && !pickup?.pending && !shipClosed && !shipBlocked && activeDiagnostics?.can_ship && caps.can_post_stock && (
                         <button
                           type="button"
@@ -7683,7 +7679,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                                     >
                                       <span className="dot" />
                                       <span>
-                                        {avail ? `${avail.available} available now` : "Not checked"}
+                                        {avail ? `${avail.available} available for this order` : "Not checked"}
                                       </span>
                                     </span>}
                                     {avail?.expected_receipts?.map((w) => (
@@ -7693,6 +7689,15 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                                     ))}
                                     {avail && netShortfall > 0 && (
                                       <div className="num">{netShortfall} short by {formatShortDate(line.requested_date || activeSelectedOrder.requested_date)}</div>
+                                    )}
+                                    {!shipClosed && !work && (
+                                      <button type="button" className="btn-link" style={{display: "flex"}} data-testid={`so-line-inventory-${line.line_no}`}
+                                        onClick={(event) => {
+                                          event.stopPropagation();
+                                          viewStock(line.item_id, linePlant);
+                                        }}>
+                                        {linePlant ? `View shelf stock at ${linePlant}` : "View shelf stock"}
+                                      </button>
                                     )}
                                   </td>
                                   <td data-label="Amount" className="r num money" style={{ fontSize: "12.5px" }}>
@@ -7708,11 +7713,6 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                                           testId: `so-line-atp-${line.line_no}`,
                                           disabled: lineOpenQty <= 0,
                                           onClick: () => checkOrderStock(activeSelectedOrder, line),
-                                        },
-                                        {
-                                          label: "View in inventory",
-                                          testId: `so-line-inventory-${line.line_no}`,
-                                          onClick: () => viewStock(line.item_id),
                                         }] : []),
                                         ...(!shipClosed &&
                                         isLiveServerConnected &&

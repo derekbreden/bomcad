@@ -902,10 +902,11 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         hintedTab = "shelf";
       }
       const item = consumeNavHint(`bomcad.inventory.item.${activeTenant}.${activeCompany}`);
+      const plant = consumeNavHint(`bomcad.inventory.plant.${activeTenant}.${activeCompany}`);
       if (item) {
         setShelfSearch({ partId: item });
         setShelfFilter("all");
-        setShelfPlantFilter("");
+        setShelfPlantFilter(plant ?? "");
         setSelectedId(item);
         hintedTab = "shelf";
       }
