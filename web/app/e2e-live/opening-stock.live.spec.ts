@@ -80,3 +80,70 @@ test("owned stock stays out of income through the first cash and card sales and 
     await server.stop();
   }
 });
+
+test("a pasted stock sheet opens the new store with reviewed costs and counter prices", async ({ page }, info) => {
+  const server = await startLiveBomcadServer();
+  try {
+    const auditor = attachLiveAuditor(page);
+    const tenant = "chainline", company = "US01", date = todayIsoDate();
+    await server.createTenant({ slug: tenant, company_code: company, business_profile: "smb_general", legal_name: "Chainline Bicycles" });
+    await server.authenticatePage(page, "#" + tenant + "/operations/inventory");
+    const button = (name: string) => page.getByRole("button", { name, exact: true });
+    const form = page.getByTestId("opening-stock");
+    const requests: unknown[] = [];
+    page.on("request", req => {
+      if (req.url().endsWith("/ledger/opening-stock")) requests.push(req.postDataJSON());
+    });
+    await button("Import opening stock").click();
+    const data = "SKU,Description,On hand,Cost,Shop sticker\r\n0012,\"Light, rear\",4,13.50,24\r\nAV-26,Tube,2,4.25,11.50";
+    await form.locator("input[type=file]").setInputFiles({
+      name: "bike-stock.csv", mimeType: "text/csv", buffer: Buffer.from(data + "\r\n0012,Bell,1,8,12"),
+    });
+    await expect(form).toContainText("Repeats row 2");
+    await expect(button("Add 3 items")).toBeDisabled();
+    await form.getByLabel("Location for all items").fill("Wall");
+    await button("Edit rows").click();
+    await form.getByLabel(/paste cells/).fill(data);
+    await button("Review stock").click();
+    await form.locator("summary").click();
+    await form.getByLabel("Selling price").selectOption("4");
+    await form.locator("summary").click();
+    await expect(form).toContainText("$62.50");
+    await expect(form).toContainText("$24.00");
+    await expect(form).toContainText("Light, rear");
+    expect(requests).toHaveLength(0);
+    await page.screenshot({ path: info.outputPath("ready.png") });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+    await page.screenshot({ path: info.outputPath("ready-phone.png") });
+    const [response] = await Promise.all([
+      page.waitForResponse(r => r.url().endsWith("/ledger/opening-stock")),
+      button("Add 2 items").click(),
+    ]);
+    expect(response.status(), await response.text()).toBe(201);
+    expect(requests).toHaveLength(1);
+    await expect(form).toBeHidden();
+    const light = page.getByTestId("shelf-row-0012");
+    await expect(light).toContainText("Light, rear");
+    await expect(page.getByTestId("shelf-row-AV-26")).toContainText("Tube");
+    await page.reload();
+    await expect(light).toContainText("$24.00");
+    await page.screenshot({ path: info.outputPath("stocked-phone.png") });
+    await light.getByRole("button", { name: "Sell", exact: true }).click();
+    const sell = page.getByRole("dialog", { name: "Counter sale" });
+    expect(Number(await sell.getByLabel("Unit price (USD)").inputValue())).toBe(24);
+    await page.keyboard.press("Escape");
+    await button("Import opening stock").click();
+    await form.getByLabel(/paste cells/).fill(data);
+    await button("Review stock").click();
+    await expect(form).toContainText("Already in the catalog");
+    await expect(button("Add 2 items")).toBeDisabled();
+    expect(requests).toHaveLength(1);
+    const path = "/tenants/" + tenant + "/finance/statements?company=" + company + "&basis=accrual&from=" + date + "&to=" + date;
+    const { income_statement } = await server.apiFetch<{ income_statement: { net_income: string } }>(path);
+    expect(Number(income_statement.net_income) + 0).toBe(0);
+    await auditor.assertClean(page);
+  } finally {
+    await server.stop();
+  }
+});

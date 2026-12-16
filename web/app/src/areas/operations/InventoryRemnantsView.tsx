@@ -34,6 +34,7 @@ import { nonStock } from "./SalesQuoteModel";
 import { initialSampleParts, recordSampleMovement } from "./InventorySample";
 import { ReceivingAddress } from "./ReceivingAddress";
 import { InventoryCount, type CountItem } from "./InventoryCount";
+import { OpeningStock } from "./OpeningStock";
 import { formatQty, shelfBalance, shelfLocations, stockLabel } from "./shelfAvailability";
 import { extractLiveStock, normalizeBucket, shelfQueries } from "./shelfData";
 import { formatItemCategoryLabel, shelfMatch } from "./shelfSearch";
@@ -668,6 +669,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     : canCount && caps.can_write_sales && caps.can_post_invoice && caps.can_post_journal;
   const [selling, setSelling] = useState<CounterItem | null>(null);
   const [counting, setCounting] = useState<CountItem | "new" | null>(null);
+  const [importingStock, setImportingStock] = useState(false);
   const canApprovePo = !inBrowserSample && (!isLiveServerConnected || caps.can_approve_po || caps.can_manage_procurement);
   const canCreateDraftPo = !inBrowserSample && (!isLiveServerConnected ||
     caps.can_create_draft_po ||
@@ -972,6 +974,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     }
     setMmbeFilter("all");
     setCounting(null);
+    setImportingStock(false);
     setSelling(null);
     if (!consumed) setShelfSearch("");
     setShelfFilter("all");
@@ -3555,19 +3558,19 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   const countItem = counting && counting !== "new" ? counting : undefined;
   const countPlants = availableShelfPlants.length ? availableShelfPlants : [defaultPlantId];
   const stockedPlants = new Set(countItem?.positions.map((p) => p.plant));
+  const stockEntry = () => ({
+    tenant: activeTenant, company: activeCompany, currency: companyCurrency,
+    plants: countPlants, plantNames: new Map(plantsList.map((p) => [p.plant_id, p.name])),
+    initialPlant: shelfPlantFilter || (countPlants.length === 1 ? countPlants[0]
+      : stockedPlants.size === 1 ? countItem?.positions[0].plant ?? "" : ""),
+    ids: new Set(shelfRows.flatMap((row) => [row.partId.toLowerCase(), row.sku.toLowerCase()])),
+  });
   const countForm = (first: boolean) => (
     <InventoryCount
       key={activeTenant}
-      tenant={activeTenant}
-      company={activeCompany}
-      currency={companyCurrency}
+      {...stockEntry()}
       units={UNIT_OPTIONS}
-      plants={countPlants}
-      plantNames={new Map(plantsList.map((p) => [p.plant_id, p.name]))}
-      initialPlant={shelfPlantFilter || (countPlants.length === 1 ? countPlants[0]
-        : stockedPlants.size === 1 ? countItem?.positions[0].plant ?? "" : "")}
       item={countItem}
-      ids={new Set(shelfRows.flatMap((row) => [row.partId.toLowerCase(), row.sku.toLowerCase()]))}
       load={async (plant, part_id) => {
         const stock = extractLiveStock(await bomcadApi.getStockLedger(activeTenant, { company: activeCompany, plant, part_id }));
         if (!stock) throw new Error("The shelf balance is unavailable. Try again.");
@@ -3644,6 +3647,9 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
           )}
         </div>
         <div className="page-actions" style={{ flexWrap: "wrap" }}>
+          {subtab === "shelf" && canAddItem && !shelfLoading && !itemsQuery.isError && !stockQuery.isError && (
+            <button className="btn" onClick={() => setImportingStock(true)}><Upload size={13} />Import opening stock</button>
+          )}
           {subtab === "shelf" && shelfRows.length > 0 && (
             <>
               {canAddItem && <button type="button" className={inBrowserSample ? "btn btn-primary" : "btn"} data-testid="shelf-add-item"
@@ -3818,6 +3824,21 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
             onSaved={() => { setSelectedId(selling.partId); if (!inBrowserSample) void invalidateInventoryQueries(); }}
           />}
           {counting && (countItem ? canCount || sampleParts.has(countItem.partId) : canAddItem) && countForm(false)}
+          {importingStock && canAddItem && <OpeningStock {...stockEntry()}
+            key={activeTenant + "/" + activeCompany} onClose={() => setImportingStock(false)}
+            onSaved={(count, amount, plant) => {
+              setImportingStock(false);
+              setShelfSearch("");
+              setShelfFilter("all");
+              setShelfPlantFilter(plant);
+              if (!inBrowserSample) {
+                void queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "items"] });
+                void queryClient.invalidateQueries({ queryKey: ["master-items-sales", activeTenant] });
+                void invalidateInventoryQueries();
+              }
+              pushToast({ tone: "ok", title: countOf(count, "item") + " added",
+                detail: formatMoney(amount, companyCurrency) + " in opening stock · " + plant });
+            }} />}
           {firstItem ? countForm(true) : shelfRows.length === 0 ? (
             <div className="ops-empty">
               {shelfLoading ? <p className="ops-empty-text">Loading parts and stock…</p> : (

@@ -1,0 +1,78 @@
+.opening-sheet, .opening-sheet .field {
+  display: grid;
+  min-width: 0;
+  gap: 14px;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.opening-sheet { font-size: var(--text-sm); line-height: 1.45; }
+.opening-sheet .field { gap: 5px; }
+.opening-sheet p { margin: 0; color: var(--text-secondary); }
+.opening-sheet textarea.input {
+  height: auto;
+  white-space: pre;
+  overflow: auto;
+  resize: vertical;
+  font: 13px/1.6 var(--font-mono, monospace);
+}
+
+.opening-sheet :is(.input, .select) { width: 100%; min-width: 0; }
+.opening-sheet .btn-link, .opening-actions, .opening-value {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.opening-actions { width: 100%; }
+.opening-controls {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 182px), 1fr));
+  gap: 10px;
+}
+.opening-sheet summary { cursor: pointer; color: var(--text-primary); font-weight: 600; }
+.opening-sheet details[open] summary { margin-bottom: 10px; }
+.opening-sheet [role=alert], .opening-sheet b { color: var(--err-ink); }
+.opening-value {
+  padding: 12px 14px;
+  border: 1px solid var(--line-default);
+  border-radius: var(--radius-sm);
+}
+.opening-value strong { font-size: 17px; font-weight: 600; }
+.opening-value > div:last-child { text-align: right; }
+.opening-sheet table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.opening-sheet th, .opening-sheet td {
+  text-align: left;
+  padding: 8px 6px;
+  border-bottom: 1px solid var(--line-default);
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.opening-sheet table :is(th, td):nth-child(n+4) { text-align: right; }
+.opening-sheet :is(td, .opening-value) span {
+  display: block;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+@media (max-width: 720px) {
+  .opening-sheet :is(.input, .select), .opening-sheet textarea.input { font-size: 16px; }
+  .opening-sheet .btn, .opening-actions .btn { min-height: 42px; }
+  .opening-sheet :is(table, thead, tbody, tr) { display: block; }
+  .opening-sheet thead { display: none; }
+  .opening-sheet tr { border-block-end: 1px solid var(--line-default); padding-block: 8px; }
+  .opening-sheet table td[data-label] {
+    display: grid;
+    grid-template-columns: 86px minmax(0, 1fr);
+    align-items: baseline;
+    border: none;
+    text-align: right;
+    padding: 3px 0;
+  }
+  .opening-sheet td[data-label]::before {
+    content: attr(data-label);
+    text-align: left;
+    color: var(--text-secondary);
+  }
+  .opening-sheet td > * { grid-column: 2; }
+  .opening-value > div:last-child { text-align: left; }
+}

@@ -20,6 +20,10 @@ export function decimal(value: string, places: number) {
   return BigInt(whole + fraction.slice(0, places).padEnd(places, "0"));
 }
 
+export function inventoryValue(quantity: bigint, unitCost: bigint, digits: number) {
+  return rounded(quantity * unitCost, 10n ** BigInt(12 - digits));
+}
+
 export function saleTotals(quantity: string, price: string, rate: string, currency: string) {
   const digits = currencyMinorUnits(currency);
   const units = decimal(quantity, 6);

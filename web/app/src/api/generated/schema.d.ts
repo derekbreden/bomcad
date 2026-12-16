@@ -2828,6 +2828,23 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/tenants/{tenant}/ledger/opening-stock": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create purchased items and post their opening stock and equity together */
+        post: operations["post_opening_stock"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tenants/{tenant}/ledger/reconcile": {
         parameters: {
             query?: never;
@@ -6613,6 +6630,26 @@ export type components = {
             openapi: string;
             paths: Record<string, never>;
             "x-wildcard-mounts"?: Record<string, never>[];
+        };
+        OpeningStockRequest: {
+            company: string;
+            plant: string;
+            posting_date: string;
+            rows: components["schemas"]["OpeningStockRow"][];
+        };
+        OpeningStockResult: {
+            currency: string;
+            items: number;
+            total_value: string;
+        };
+        OpeningStockRow: {
+            name: string;
+            part_id: string;
+            qty: string;
+            sell_price?: string;
+            storage_location: string;
+            unit: string;
+            unit_cost: string;
         };
         OrderInvoiceCredit: {
             amount: string;
@@ -15151,6 +15188,43 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post_opening_stock: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OpeningStockRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: components["schemas"]["OpeningStockResult"];
                     };
                 };
             };

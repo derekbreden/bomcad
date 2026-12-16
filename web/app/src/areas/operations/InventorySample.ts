@@ -53,6 +53,8 @@ interface Movement {
   reason: string;
   newItem?: ItemRecord;
   opening?: boolean;
+  date?: string;
+  value?: string;
   receipt?: string;
 }
 
@@ -75,7 +77,7 @@ export function recordSampleMovement(client: QueryClient, count: Movement) {
     && p.storage_location === location && (p.lot_id ?? "") === lot;
   const prior = ledger.positions.find(matches);
   const quantity = String(Number((Number(prior?.on_hand ?? 0) + Number(difference)).toFixed(6)));
-  const total = (receipt ? Number(prior?.total_value ?? 0) + Number(difference) * Number(price)
+  const total = count.value ?? (receipt ? Number(prior?.total_value ?? 0) + Number(difference) * Number(price)
     : Number(quantity) * Number(price)).toFixed(2);
   const cost = receipt && Number(quantity) > 0 ? (Number(total) / Number(quantity)).toFixed(6) : price;
   const change = Number(total) - Number(prior?.total_value ?? 0);
@@ -108,7 +110,7 @@ export function recordSampleMovement(client: QueryClient, count: Movement) {
   };
   const reference = receipt || (count.opening ? "OPENING" : "COUNT");
   const movement: StockMovementDto = {
-    id: `${receipt ? "RCV" : reference}-${history.length + 1}`, seq: history.length + 1, date: todayIsoDate(), recorded_at: new Date().toISOString(),
+    id: `${receipt ? "RCV" : reference}-${history.length + 1}`, seq: history.length + 1, date: count.date ?? todayIsoDate(), recorded_at: new Date().toISOString(),
     movement_type: receipt ? "GoodsReceipt" : count.opening ? "OpeningStock" : "CycleCountAdjustment",
     sap_code: receipt ? "101" : count.opening ? "561" : Number(difference) > 0 ? "701" : "702", part_id: part,
     plant, sloc: location, lot_id: lot || null, qty: difference, unit, unit_cost: price, total_value: Math.abs(change).toFixed(2),

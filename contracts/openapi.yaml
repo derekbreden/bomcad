@@ -3714,6 +3714,62 @@ components:
         - components
         - paths
       type: object
+    OpeningStockRequest:
+      properties:
+        company:
+          type: string
+        plant:
+          type: string
+        posting_date:
+          type: string
+        rows:
+          items:
+            $ref: "#/components/schemas/OpeningStockRow"
+          type: array
+      required:
+        - company
+        - plant
+        - posting_date
+        - rows
+      type: object
+    OpeningStockResult:
+      properties:
+        currency:
+          type: string
+        items:
+          minimum: 0
+          type: integer
+        total_value:
+          type: string
+      required:
+        - items
+        - total_value
+        - currency
+      type: object
+    OpeningStockRow:
+      properties:
+        name:
+          type: string
+        part_id:
+          type: string
+        qty:
+          type: string
+        sell_price:
+          type: string
+        storage_location:
+          type: string
+        unit:
+          type: string
+        unit_cost:
+          type: string
+      required:
+        - part_id
+        - name
+        - storage_location
+        - qty
+        - unit
+        - unit_cost
+      type: object
     OrderInvoiceCredit:
       properties:
         amount:
@@ -16341,6 +16397,50 @@ paths:
         - cookieAuth: []
         - bearerAuth: []
       summary: Post a stock movement or reversal with GL journal posting
+      tags:
+        - ledger
+      x-bomcad-access:
+        allow_agent: false
+        kind: tenant
+        permissions:
+          - post_stock
+  /api/tenants/{tenant}/ledger/opening-stock:
+    post:
+      operationId: post_opening_stock
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/OpeningStockRequest"
+        required: true
+      responses:
+        "201":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data:
+                        $ref: "#/components/schemas/OpeningStockResult"
+                    type: object
+          description: Created
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Create purchased items and post their opening stock and equity together
       tags:
         - ledger
       x-bomcad-access:

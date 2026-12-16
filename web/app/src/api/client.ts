@@ -1542,6 +1542,10 @@ export const bomcadApi = {
       `/tenants/${encodeURIComponent(tenant)}/ledger/reconcile`,
       { query: company ? { company } : undefined },
     ),
+  postOpeningStock: (tenant: string, body: OpenApiSchemas["OpeningStockRequest"]) =>
+    apiRequest<OpenApiSchemas["OpeningStockResult"]>(`/tenants/${encodeURIComponent(tenant)}/ledger/opening-stock`, {
+      method: "POST", body,
+    }),
   postStockMovement: (tenant: string, payload: Record<string, unknown>) =>
     apiRequest<Record<string, unknown>>(`/tenants/${encodeURIComponent(tenant)}/ledger/movements`, {
       method: "POST",
