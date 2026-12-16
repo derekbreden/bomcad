@@ -48,6 +48,25 @@ describe("Studio navigation", () => {
     }
   });
 
+  it("keeps the same engineering company through review, quotation and order", () => {
+    const hardware = sampleAt("eng.materials");
+    for (const page of ["work.issues", "ops.quotes", "ops.sales", "ops.inventory"] as const) {
+      expect(sampleAt(page, hardware.slug)).toEqual(hardware);
+    }
+    expect(sampleAt("work.issues", undefined, "ENG")).toEqual(hardware);
+    expect(sampleAt("work.issues", hardware.slug, "APP")).toEqual(sampleAt("work.jobs"));
+    expect(sampleAt("ops.sales", "not-a-sample")).toEqual(sampleAt("ops.sales"));
+    const before = window.location.href;
+    try {
+      window.history.replaceState(null, "", "/try/?studio=tickets#work/issues/ENG-1?project=ENG");
+      expect(initialSample(new URLSearchParams(window.location.search))).toEqual(hardware);
+      window.history.replaceState(null, "", "/try/?studio=sales&sample=" + hardware.slug + "#operations/orders");
+      expect(initialSample(new URLSearchParams(window.location.search))).toEqual(hardware);
+    } finally {
+      window.history.replaceState(null, "", before);
+    }
+  });
+
   it("opens the requested job with the company whose records it uses", () => {
     expect(studios.map(item => item.title)).toEqual(["BOM", "CAD", "Books", "Tickets", "Sales"]);
     for (const studio of studios) {

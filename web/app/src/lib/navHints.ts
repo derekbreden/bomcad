@@ -2,6 +2,14 @@ import { useEffect, useRef } from "react";
 
 export const BOMCAD_NAV_HINT_EVENT = "bomcad:nav-hint";
 
+export function peekNavHint(key: string) {
+  try {
+    return sessionStorage.getItem(key) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Writes cross-view navigation hints into `sessionStorage` and emits a synchronous
  * reactive `bomcad:nav-hint` event so views that are already mounted respond immediately

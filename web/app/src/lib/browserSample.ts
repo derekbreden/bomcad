@@ -16,14 +16,21 @@ export function browserStart(params: URLSearchParams) {
   return findStudio(params.get("studio")) ?? studios[0];
 }
 
-export function sampleAt(page: DestinationId) {
+export function sampleAt(page: DestinationId, tenant?: string | null, project?: string) {
+  const hardware = tenant === sampleCompanies.hardware_d2c.slug;
+  if ((page === "work.issues" && (project ? project === "ENG" : hardware)) ||
+      (hardware && (page === "ops.quotes" || page === "ops.sales" || page === "ops.inventory"))) {
+    return sampleCompany("hardware_d2c");
+  }
   const profile = sampleStart(page)?.sample ?? studioFor(page)?.sample;
   return sampleCompany(profile ?? studios[0].sample);
 }
 
 export function initialSample(params: URLSearchParams) {
-  const page = resolveRouteTarget(window.location.hash).destination;
-  return page && samplePages.includes(page) ? sampleAt(page) : sampleCompany(requestedStart(params)?.sample ?? browserStart(params).sample);
+  const { destination: page, navHints } = resolveRouteTarget(window.location.hash);
+  return page && samplePages.includes(page)
+    ? sampleAt(page, params.get("sample"), navHints?.["bomcad.issues.focusProjectKey"])
+    : sampleCompany(requestedStart(params)?.sample ?? browserStart(params).sample);
 }
 
 export function sampleCompany(profile: SampleProfile): TenantSummary {

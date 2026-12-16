@@ -114,7 +114,8 @@ export function Sidebar() {
     const page = DESTINATIONS.find(d => d.id === id);
     if (!page || (inBrowserSample && !samplePages.includes(id))) return null;
     const label = getDestinationDisplayLabel(id, page.label, activeTenantProfile, isLiveServerConnected || inBrowserSample);
-    const other = inBrowserSample && sampleAt(id).slug !== activeTenant ? sampleAt(id).legal_name : null;
+    const example = inBrowserSample ? sampleAt(id, activeTenant) : null;
+    const other = example && example.slug !== activeTenant ? example.legal_name : null;
     const tcode = DEST_SAP_TCODE[id];
     const count = inBrowserSample ? 0 : attention[id] ?? 0;
     return (

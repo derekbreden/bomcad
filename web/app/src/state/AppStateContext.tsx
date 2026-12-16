@@ -33,7 +33,7 @@ import {
   readShowAllWorkspacesPreference,
   writeShowAllWorkspacesPreference,
 } from "../lib/profiles";
-import { emitNavHints } from "../lib/navHints";
+import { emitNavHints, peekNavHint } from "../lib/navHints";
 import { addressOf, DEFAULT_BY_AREA, parseBomcadDeepLink, resolveRouteTarget } from "../lib/routing";
 
 export interface ActiveHanaMeta extends HanaTenantMeta {
@@ -750,7 +750,11 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         }
         const studio = studioFor(nextDest);
         if (studio) {
-          const sample = sampleAt(nextDest);
+          const address = new URL(window.location.href);
+          const project = nextDest === "work.issues" ? peekNavHint("bomcad.issues.focusProjectKey") : undefined;
+          const linked = resolveRouteTarget(address.hash).destination === nextDest;
+          const source = linked ? address.searchParams.get("sample") : activeTenantRef.current;
+          const sample = sampleAt(nextDest, source, project);
           if (activeTenantRef.current !== sample.slug) {
             setTenants([sample]);
             setActiveTenant(sample.slug);
@@ -975,6 +979,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     const params = new URLSearchParams(window.location.search);
     if (inBrowserSample) {
       params.set("studio", studioFor(destination)?.id ?? "bom");
+      if (activeTenant && sampleAt(destination).slug !== activeTenant) params.set("sample", activeTenant);
+      else params.delete("sample");
       if (requestedStart(params)?.page !== destination) params.delete("start");
       params.delete("tenant");
     } else if (activeTenant) params.set("tenant", activeTenant);
