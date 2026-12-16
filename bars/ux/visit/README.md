@@ -110,9 +110,11 @@ The study matches whole words in any order and ignores case. Every term is requi
 one word from each group of alternatives is enough. Here both “free electrician estimate
 template Mac” and “simple electrical estimate template Mac free” qualify. The reader’s
 exact query still supplies the other choices. The offer appears first among its captured
-results. A capture that already has a proposed result keeps that placement. For an
+results. Repeat `--sponsored-offer` to cover distinct needs in one name-only study. Where
+offers overlap, the first matching file supplies the sponsored result. A capture that
+already has a proposed result keeps that placement. For an
 isolated replay, supply the reader’s exact captures with `--search-results` in place of
-`--live-search`. The visit records the offer and its term groups so the report shows the
+`--live-search`. The visit records each offer and its term groups so the report shows the
 study scope alongside what the reader actually searched for.
 
 ## Measuring the loop

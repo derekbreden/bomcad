@@ -28,7 +28,8 @@ function earliest(...stops) {
 const usedAd = visit => visit.searches?.some(hasProposedAd) ?? false;
 const fromChannel = (stop, paid) => Boolean(stop?.paid) === paid ? stop : undefined;
 export const outsidePaidPlacement = visit => Boolean(visit.paidSearch) && !usedAd(visit) &&
-  !visit.searches?.some(search => search.unavailable && matchesSponsoredOffer(visit.sponsoredOffer, search.query));
+  !visit.searches?.some(search => search.unavailable &&
+    visit.sponsoredOffers?.some(offer => matchesSponsoredOffer(offer, search.query)));
 
 const circumstances = ["today", "query", "enough", "fallback"];
 

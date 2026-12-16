@@ -4,7 +4,8 @@ import { escape as html, hasProposedAd } from "./search.mjs";
 import { decisionFrame, handoff, keepFirst, lost, outsidePaidPlacement, sameQuestion, stopAt } from "./handoff.mjs";
 
 export function readVisit(dir) {
-  const visit = JSON.parse(readFileSync(join(dir, "visit.json")));
+  const { sponsoredOffer, ...visit } = JSON.parse(readFileSync(join(dir, "visit.json")));
+  visit.sponsoredOffers ??= sponsoredOffer ? [sponsoredOffer] : [];
   for (const [i, frame] of visit.frames.entries()) {
     if (frame.file !== (i + 1) + ".png" || !existsSync(join(dir, frame.file)))
       throw Error("Missing or invalid screen " + (i + 1));
@@ -37,7 +38,10 @@ const badge = (label, value) => `<div><dt>${label}</dt><dd>${html(value)}</dd></
 
 function column(v, title, path, priority) {
   const { frames, report: r, build } = v;
-  const offerTerms = v.sponsoredOffer?.queryTerms.map(group => group.join(" or ")).join(" · ");
+  const offerTerms = v.sponsoredOffers.map(({ result, queryTerms }) => {
+    const terms = queryTerms.map(group => group.join(" or ")).join(" · ");
+    return `<aside><strong>${html(result.title)}</strong><br>Required terms · ${html(terms)}</aside>`;
+  });
   const searches = [...new Map(v.searches?.map(s => [s.query, s])).values()];
   const searchLabels = searches.some(s => s.capturedAt || s.unavailable) ? searches.map(search => {
     const { query, proposedPosition, capturedAt, unavailable } = search;
@@ -78,7 +82,7 @@ function column(v, title, path, priority) {
     <div>
       <div class="caption">${html(title)} · ${assisted ? "Assisted preview" : app ? build.mode : "Browser"}</div>
       <h2>${html(finding(v))}</h2>
-      ${offerTerms ? `<aside>Offer requires every term group · ${html(offerTerms)}</aside>` : ""}
+      ${offerTerms.join("")}
       ${searchLabels.join("")}
       ${conditional ? `<aside><strong>Conditional</strong> · ${html(priority.gaps.join(" "))}</aside>` : ""}
     </div>

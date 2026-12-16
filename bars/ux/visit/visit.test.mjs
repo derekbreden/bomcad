@@ -173,7 +173,7 @@ test("Live search keeps a captured query and records an unavailable refinement a
   assert.equal(handoff(visit, "missing").first, undefined);
 });
 
-test("A sponsored offer follows the reader’s exact capture across eligible wordings", async t => {
+test("A reader’s exact capture gets the first eligible sponsored offer", async t => {
   const path = join(folder(t), "offer.json");
   const offer = {
     title: "Fill in a free electrical estimate",
@@ -182,6 +182,10 @@ test("A sponsored offer follows the reader’s exact capture across eligible wor
   };
   writeFileSync(path, JSON.stringify(offer));
   const sponsoredOffer = readSponsoredOffer(path);
+  const maker = { ...offer, title: "Keep estimates by customer",
+    queryTerms: ["mac", "estimate", ["electrician", "electricians"], "maker"] };
+  writeFileSync(path, JSON.stringify(maker));
+  const makerOffer = readSponsoredOffer(path);
   const alternatives = [{ title: "An editable worksheet", url: "https://estimate-guide.example/worksheet" },
     { title: "Print a different estimate", url: "https://another.example/print" }];
   const capturedAt = "2026-12-16T17:29:00.000Z";
@@ -190,7 +194,7 @@ test("A sponsored offer follows the reader’s exact capture across eligible wor
   const unchanged = structuredClone(saved);
   const asked = [];
   const room = Object.assign(Object.create(Room.prototype), {
-    state: { problems: [], paidSearch: true, sponsoredOffer }, searchCaptures: [saved],
+    state: { problems: [], paidSearch: true, sponsoredOffers: [sponsoredOffer, makerOffer] }, searchCaptures: [saved],
     liveSearch: async query => {
       asked.push(query);
       return { query, capturedAt, list: alternatives };
@@ -217,6 +221,14 @@ test("A sponsored offer follows the reader’s exact capture across eligible wor
   assert.deepEqual(asked, ["Simple electrician estimate template MAC, free!"]);
   assert.deepEqual(room.searchCaptures[0], unchanged);
 
+  const makerQuery = "free estimate maker for electricians Mac no signup";
+  const makerResult = await route(searchUrl(makerQuery));
+  assert.match(makerResult.body, />Sponsored<[^]*Keep estimates by customer[^]*An editable worksheet/);
+  assert.doesNotMatch(makerResult.body, /Fill in a free electrical estimate/);
+  const overlap = await route(searchUrl("free Mac template estimate maker electrician"));
+  assert.match(overlap.body, />Sponsored<[^]*Fill in a free electrical estimate[^]*An editable worksheet/);
+  assert.doesNotMatch(overlap.body, /Keep estimates by customer/);
+
   const unrelated = "free electrical estimate template machine";
   const other = await route(searchUrl(unrelated));
   assert.doesNotMatch(other.body, />Sponsored</);
@@ -225,7 +237,7 @@ test("A sponsored offer follows the reader’s exact capture across eligible wor
   assert(room.left);
 
   room.liveSearch = undefined;
-  const uncaptured = "free Mac electrician estimate template";
+  const uncaptured = "free Mac electrician estimate maker";
   const unavailable = await route(searchUrl(uncaptured));
   assert.match(unavailable.body, /No results on this page/);
   const missed = reader(["Search"], "left");

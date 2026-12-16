@@ -19,7 +19,7 @@ function asset(base, url) {
 }
 
 export class Room {
-  constructor(dir, home, entry = "match", searchCaptures = [], liveSearch, sponsoredOffer) {
+  constructor(dir, home, entry = "match", searchCaptures = [], liveSearch, sponsoredOffers = []) {
     this.dir = dir;
     this.home = home;
     this.entry = entry;
@@ -29,8 +29,8 @@ export class Room {
     this.build = JSON.parse(readFileSync(join(home, "build.json")));
     this.desktop = this.build.mode === "Mac" ? new Desktop(home) : new Preview(home);
     this.documents = new Map();
-    const paidSearch = Boolean(sponsoredOffer) || searchCaptures.some(hasProposedAd);
-    this.state = { frames: [], entry, build: this.build, problems: [], sponsoredOffer, ...(paidSearch ? { paidSearch } : {}) };
+    const paidSearch = sponsoredOffers.length > 0 || searchCaptures.some(hasProposedAd);
+    this.state = { frames: [], entry, build: this.build, problems: [], sponsoredOffers, ...(paidSearch ? { paidSearch } : {}) };
     this.started = performance.now();
   }
 
@@ -120,12 +120,11 @@ export class Room {
         }
         if (!capture) this.fault("Live search results were unavailable.");
       }
-      const offer = this.state.sponsoredOffer;
-      const eligible = matchesSponsoredOffer(offer, q);
-      if (eligible && capture && capture.proposedPosition === undefined) {
+      const offer = this.state.sponsoredOffers?.find(candidate => matchesSponsoredOffer(candidate, q));
+      if (offer && capture && capture.proposedPosition === undefined) {
         capture = { ...capture, list: [offer.result, ...capture.list], proposedPosition: 1 };
       }
-      const unavailable = !capture && (this.captureUnavailable || eligible);
+      const unavailable = !capture && Boolean(this.captureUnavailable || offer);
       if (unavailable && !this.captureUnavailable) this.fault("Captured results for this sponsored placement were unavailable.");
       const list = unavailable ? [] : capture?.list ?? results(this.site, q, this.entry);
       this.state.searches ??= [];
