@@ -347,97 +347,6 @@ export function resolveRouteTarget(
       : { tenant: queryTenant, recordId: queryRecordId };
   }
 
-  const lower = cleaned.toLowerCase();
-  const tab = queryParams.get("tab");
-  const sales = ROUTE_ALIAS_MAP[lower] ?? lower;
-  const day = queryParams.get("day");
-  if (sales === "work.jobs" && validDate(day)) {
-    const crew = queryParams.get("crew");
-    return { destination: "work.jobs", area: "work", tenant: queryTenant, rawPath: cleaned,
-      navHints: { "bomcad.work.calendarDate": day, ...(crew && { "bomcad.work.calendarCrew": crew }) } };
-  }
-  if (sales === "books.money-in" && tab && ["visits", "customers", "invoices", "farm", "batch", "crm"].includes(tab)) {
-    return { destination: "books.money-in", area: "books", tenant: queryTenant, rawPath: cleaned,
-      navHints: { "bomcad.books.moneyInTab": tab } };
-  }
-  if (sales === "books.money-out" && tab && ["bills", "checks", "vendors", "landed", "1099"].includes(tab)) {
-    return { destination: "books.money-out", area: "books", tenant: queryTenant, rawPath: cleaned,
-      navHints: { "bomcad.books.moneyOutTab": tab } };
-  }
-  if (sales === "eng.materials" && tab === "change") {
-    return { destination: "eng.materials", area: "engineering", tenant: queryTenant, rawPath: cleaned,
-      navHints: { "bomcad.materials.tab": "change" } };
-  }
-  const project = queryParams.get("project")?.trim();
-  const ticket = /^work\/issues\/([^/]+)$/i.exec(cleaned)?.[1];
-  if ((sales === "work.issues" || ticket) && project) {
-    return { destination: "work.issues", area: "work", tenant: queryTenant, rawPath: cleaned,
-      recordId: ticket,
-      navHints: { "bomcad.issues.focusProjectKey": project, ...(ticket && { "bomcad.issues.focusIssueKey": ticket }) } };
-  }
-  if (tab && (sales === "ops.quotes" || sales === "ops.sales") &&
-      ["atp", "configurator", "customers", "price-lists", "new"].includes(tab)) {
-    return { destination: sales, area: "operations", tenant: queryTenant, recordId: queryRecordId,
-      rawPath: cleaned, navHints: { "bomcad.sales.tab": tab } };
-  }
-  if (VALID_DESTINATIONS.has(lower)) {
-    const dest = lower as DestinationId;
-    const meta = DESTINATIONS.find((d) => d.id === dest);
-    const navHints = hintsForRouteAlias(lower, queryRecordId);
-    return {
-      destination: dest,
-      area: meta?.area ?? areaHint,
-      tenant: queryTenant,
-      recordId: queryRecordId,
-      rawPath: cleaned,
-      ...(navHints ? { navHints } : {}),
-    };
-  }
-
-  // Exact alias match (e.g. `mrp`, `books/money-out`, `approvals`, `eto-ecm`, `copilots`, `ledger`)
-  const direct = Object.hasOwn(ROUTE_ALIAS_MAP, lower) ? ROUTE_ALIAS_MAP[lower] : undefined;
-  if (direct) {
-    if (lower === "overview" && areaHint === "books") {
-      return {
-        destination: "books.overview",
-        area: "books",
-        tenant: queryTenant,
-        recordId: queryRecordId,
-        rawPath: cleaned,
-      };
-    }
-    const meta = DESTINATIONS.find((d) => d.id === direct);
-    const navHints = hintsForRouteAlias(lower, queryRecordId);
-    return {
-      destination: direct,
-      area: meta?.area ?? areaHint,
-      tenant: queryTenant,
-      recordId: queryRecordId,
-      rawPath: cleaned,
-      ...(navHints ? { navHints } : {}),
-    };
-  }
-
-  // Area-prefixed alias match (e.g. area="books", route="review" -> books.reports)
-  if (areaHint) {
-    const combinedKey = `${areaHint}/${lower}`;
-    const combined = ROUTE_ALIAS_MAP[combinedKey];
-    if (combined) {
-      const navHints = hintsForRouteAlias(combinedKey, queryRecordId) ?? hintsForRouteAlias(lower, queryRecordId);
-      return {
-        destination: combined,
-        area: areaHint,
-        tenant: queryTenant,
-        recordId: queryRecordId,
-        rawPath: cleaned,
-        ...(navHints ? { navHints } : {}),
-      };
-    }
-  }
-
-  // Multi-segment path parsing:
-  // Supports `tenants/<slug>/<area>/<dest>/<record?>`, `t/<slug>/<area>/<dest>/<record?>`,
-  // `<slug>/<area>/<dest>/<record?>`, `<area>/<company>/proposals/<id>`, and `<area>/<dest>/<record?>`.
   const parts = cleaned.split("/").filter(Boolean);
   let tenant: string | undefined = queryTenant;
   let cursor = 0;
@@ -456,6 +365,95 @@ export function resolveRouteTarget(
   }
 
   const rest = parts.slice(cursor);
+
+  const path = rest.join("/");
+  const lower = path.toLowerCase();
+  const tab = queryParams.get("tab");
+  const sales = ROUTE_ALIAS_MAP[lower] ?? lower;
+  const day = queryParams.get("day");
+  if (sales === "work.jobs" && validDate(day)) {
+    const crew = queryParams.get("crew");
+    return { destination: "work.jobs", area: "work", tenant, rawPath: cleaned,
+      navHints: { "bomcad.work.calendarDate": day, ...(crew && { "bomcad.work.calendarCrew": crew }) } };
+  }
+  if (sales === "books.money-in" && tab && ["visits", "customers", "invoices", "farm", "batch", "crm"].includes(tab)) {
+    return { destination: "books.money-in", area: "books", tenant, rawPath: cleaned,
+      navHints: { "bomcad.books.moneyInTab": tab } };
+  }
+  if (sales === "books.money-out" && tab && ["bills", "checks", "vendors", "landed", "1099"].includes(tab)) {
+    return { destination: "books.money-out", area: "books", tenant, rawPath: cleaned,
+      navHints: { "bomcad.books.moneyOutTab": tab } };
+  }
+  if (sales === "eng.materials" && tab === "change") {
+    return { destination: "eng.materials", area: "engineering", tenant, rawPath: cleaned,
+      navHints: { "bomcad.materials.tab": "change" } };
+  }
+  const project = queryParams.get("project")?.trim();
+  const ticket = /^work\/issues\/([^/]+)$/i.exec(path)?.[1];
+  if ((sales === "work.issues" || ticket) && project) {
+    return { destination: "work.issues", area: "work", tenant, rawPath: cleaned,
+      recordId: ticket,
+      navHints: { "bomcad.issues.focusProjectKey": project, ...(ticket && { "bomcad.issues.focusIssueKey": ticket }) } };
+  }
+  if (tab && (sales === "ops.quotes" || sales === "ops.sales") &&
+      ["atp", "configurator", "customers", "price-lists", "new"].includes(tab)) {
+    return { destination: sales, area: "operations", tenant, recordId: queryRecordId,
+      rawPath: cleaned, navHints: { "bomcad.sales.tab": tab } };
+  }
+  if (VALID_DESTINATIONS.has(lower)) {
+    const dest = lower as DestinationId;
+    const meta = DESTINATIONS.find((d) => d.id === dest);
+    const navHints = hintsForRouteAlias(lower, queryRecordId);
+    return {
+      destination: dest,
+      area: meta?.area ?? areaHint,
+      tenant,
+      recordId: queryRecordId,
+      rawPath: cleaned,
+      ...(navHints ? { navHints } : {}),
+    };
+  }
+
+  // Exact alias match (e.g. `mrp`, `books/money-out`, `approvals`, `eto-ecm`, `copilots`, `ledger`)
+  const direct = Object.hasOwn(ROUTE_ALIAS_MAP, lower) ? ROUTE_ALIAS_MAP[lower] : undefined;
+  if (direct) {
+    if (lower === "overview" && areaHint === "books") {
+      return {
+        destination: "books.overview",
+        area: "books",
+        tenant,
+        recordId: queryRecordId,
+        rawPath: cleaned,
+      };
+    }
+    const meta = DESTINATIONS.find((d) => d.id === direct);
+    const navHints = hintsForRouteAlias(lower, queryRecordId);
+    return {
+      destination: direct,
+      area: meta?.area ?? areaHint,
+      tenant,
+      recordId: queryRecordId,
+      rawPath: cleaned,
+      ...(navHints ? { navHints } : {}),
+    };
+  }
+
+  // Area-prefixed alias match (e.g. area="books", route="review" -> books.reports)
+  if (areaHint) {
+    const combinedKey = `${areaHint}/${lower}`;
+    const combined = ROUTE_ALIAS_MAP[combinedKey];
+    if (combined) {
+      const navHints = hintsForRouteAlias(combinedKey, queryRecordId) ?? hintsForRouteAlias(lower, queryRecordId);
+      return {
+        destination: combined,
+        area: areaHint,
+        tenant,
+        recordId: queryRecordId,
+        rawPath: cleaned,
+        ...(navHints ? { navHints } : {}),
+      };
+    }
+  }
 
   // Proposal deep links: `{area}/{company}/proposals/{id}` or `{area}/proposals/{id}` or `proposals/{id}`
   const proposalsIdx = rest.findIndex((seg) => seg.toLowerCase() === "proposals");

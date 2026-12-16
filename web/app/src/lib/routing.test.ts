@@ -9,6 +9,16 @@ describe("page addresses", () => {
     }
   });
 
+  it("opens the chosen tab and date inside the named company", () => {
+    expect(resolveRouteTarget("#tenants/valves/books/money-in?tab=customers")).toMatchObject({
+      tenant: "valves", destination: "books.money-in", navHints: { "bomcad.books.moneyInTab": "customers" },
+    });
+    expect(resolveRouteTarget("#t/front/work/jobs?day=2027-01-02&crew=Blue")).toMatchObject({
+      tenant: "front", destination: "work.jobs",
+      navHints: { "bomcad.work.calendarDate": "2027-01-02", "bomcad.work.calendarCrew": "Blue" },
+    });
+  });
+
   it("opens the work order named on the production copy", () => {
     expect(resolveRouteTarget("#operations/mes/WO-MH-3001").navHints)
       .toEqual({ "bomcad.mes.focusWorkOrderId": "WO-MH-3001", "bomcad.mes.viewMode": "table" });
