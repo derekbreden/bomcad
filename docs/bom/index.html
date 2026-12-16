@@ -31,7 +31,7 @@
     <div class="studio-try"><a class="button" href="../try/?studio=bom#engineering/materials">Cost a build <span aria-hidden="true">→</span></a><p class="free">Temporary sample · No sign-up</p></div>
   </header>
   <section class="demonstration" aria-label="BOM examples">
-      <div role="tablist" class="selector" aria-label="Explore BOM"><button type="button" role="tab" id="view-assembly" aria-controls="assembly" aria-selected="true">One assembly</button><button type="button" role="tab" id="view-assembly-run" aria-controls="assembly-run" aria-selected="false" tabindex="-1">A run of 50</button><button type="button" role="tab" id="view-assembly-uses" aria-controls="assembly-uses" aria-selected="false" tabindex="-1">Where used</button><button type="button" role="tab" id="view-change" aria-controls="change" aria-selected="false" tabindex="-1">Change preview</button><button type="button" role="tab" id="view-ops-inventory" aria-controls="ops-inventory" aria-selected="false" tabindex="-1">Inventory</button><button type="button" role="tab" id="view-ops-planning" aria-controls="ops-planning" aria-selected="false" tabindex="-1">Shortages</button><button type="button" role="tab" id="view-ops-purchasing" aria-controls="ops-purchasing" aria-selected="false" tabindex="-1">Purchasing</button></div>
+      <div role="tablist" class="selector" aria-label="Explore BOM"><button type="button" role="tab" id="view-assembly" aria-controls="assembly" aria-selected="true">One assembly</button><button type="button" role="tab" id="view-assembly-run" aria-controls="assembly-run" aria-selected="false" tabindex="-1">A run of 50</button><button type="button" role="tab" id="view-assembly-uses" aria-controls="assembly-uses" aria-selected="false" tabindex="-1">Where used</button><button type="button" role="tab" id="view-change" aria-controls="change" aria-selected="false" tabindex="-1">Change preview</button><button type="button" role="tab" id="view-shop-counter" aria-controls="shop-counter" aria-selected="false" tabindex="-1">Counter sales</button><button type="button" role="tab" id="view-ops-inventory" aria-controls="ops-inventory" aria-selected="false" tabindex="-1">Inventory</button><button type="button" role="tab" id="view-ops-planning" aria-controls="ops-planning" aria-selected="false" tabindex="-1">Shortages</button><button type="button" role="tab" id="view-ops-purchasing" aria-controls="ops-purchasing" aria-selected="false" tabindex="-1">Purchasing</button></div>
       <figure id="assembly" role="tabpanel" aria-labelledby="view-assembly"
           data-trial="../try/?studio=bom#engineering/materials" data-get="../?studio=bom#get" data-action="Cost a build">
           <figcaption>A $46.50 core and a $9.75 clamp put the Ranch Water Monitor at $56.25 in materials.</figcaption>
@@ -84,6 +84,19 @@
     </picture>
     <span class="expand" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg></span>
   </a>
+        </figure><figure id="shop-counter" role="tabpanel" aria-labelledby="view-shop-counter"
+          data-trial="../try/?studio=bom&amp;start=counter#operations/inventory?tab=counter" data-get="../?studio=bom&amp;start=counter#get" data-action="Sell from the shelf" hidden>
+          <figcaption>Sell a rear light at a bicycle shop. Cash received, the receipt and the new shelf count all come from the same sale. <a class="text-link" href="../try/?studio=bom&amp;start=counter#operations/inventory?tab=counter">Sell from the shelf →</a></figcaption>
+          <a class="screen" href="../images/app/shop-counter-light.webp" aria-label="Enlarge Willow Spoke Bikes · Counter sales"
+    style="--x:0;--y:0;--w:1600;--h:1000;--trim:0">
+    <picture>
+      <source media="(max-width:40rem) and (prefers-color-scheme:dark)" srcset="../images/app/shop-counter-mobile-dark.webp">
+      <source media="(max-width:40rem)" srcset="../images/app/shop-counter-mobile-light.webp">
+      <source media="(prefers-color-scheme:dark)" srcset="../images/app/shop-counter-dark.webp">
+      <img src="../images/app/shop-counter-light.webp" width="1600" height="1000" loading="lazy" alt="Willow Spoke Bikes · Counter sales">
+    </picture>
+    <span class="expand" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg></span>
+  </a>
         </figure><figure id="ops-inventory" role="tabpanel" aria-labelledby="view-ops-inventory"
           data-trial="../try/?studio=bom&amp;start=inventory#operations/inventory" data-get="../?studio=bom&amp;start=inventory#get" data-action="Check stock" hidden>
           <figcaption>Find the spool cores at both plants. Compare what’s on hand with what the other plant can spare. <a class="text-link" href="../try/?studio=bom&amp;start=inventory#operations/inventory">Check stock →</a></figcaption>
@@ -130,7 +143,7 @@
       <p>Free on your computer or team server. Hosting by invitation is $20 a month for your whole company.</p>
       <a href="../?studio=bom#get" class="text-link">Get Bomcad BOM →</a>
     </div>
-    <ul><li><a href="../change-preview/">Design change <span aria-hidden="true">→</span></a></li><li><a href="../assembly-costing/">Assembly costing <span aria-hidden="true">→</span></a></li><li><a href="../engineering-change-orders/">Engineering change orders <span aria-hidden="true">→</span></a></li><li><a href="../parts-inventory/">Parts inventory <span aria-hidden="true">→</span></a></li><li><a href="../production-planning/">Production planning <span aria-hidden="true">→</span></a></li><li><a href="../samples/#midwest">Engineering changes at Midwest <span aria-hidden="true">→</span></a></li><li><a href="../reference/sap-crosswalk/#engineering-3d-cad-boms--ecos">BOMs and change orders in SAP <span aria-hidden="true">→</span></a></li></ul>
+    <ul><li><a href="../change-preview/">Design change <span aria-hidden="true">→</span></a></li><li><a href="../assembly-costing/">Assembly costing <span aria-hidden="true">→</span></a></li><li><a href="../engineering-change-orders/">Engineering change orders <span aria-hidden="true">→</span></a></li><li><a href="../counter-sales/">Counter sales <span aria-hidden="true">→</span></a></li><li><a href="../parts-inventory/">Parts inventory <span aria-hidden="true">→</span></a></li><li><a href="../production-planning/">Production planning <span aria-hidden="true">→</span></a></li><li><a href="../samples/#midwest">Engineering changes at Midwest <span aria-hidden="true">→</span></a></li><li><a href="../reference/sap-crosswalk/#engineering-3d-cad-boms--ecos">BOMs and change orders in SAP <span aria-hidden="true">→</span></a></li></ul>
   </section>
 </main>
 <script type="module" src="../tabs.js"></script>

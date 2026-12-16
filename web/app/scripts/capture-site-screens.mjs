@@ -133,7 +133,7 @@ try {
   }
 
   const slugs = {};
-  for (const profile of ["hardware_d2c", "ag_farm", "cnc_job_shop", "local_service", "enterprise_mfg"]) {
+  for (const profile of ["hardware_d2c", "ag_farm", "cnc_job_shop", "local_service", "enterprise_mfg", "smb_general"]) {
     const res = await first.request.post(`${base}/api/tenants/seed-sample`, { data: { profile } });
     if (!res.ok()) throw new Error(`seed ${profile}: ${res.status()} ${await res.text()}`);
     const body = await res.json();
@@ -401,6 +401,35 @@ try {
   });
 
   await pair("ops-planning", "operations/planning", midwest);
+  for (const viewport of [DESKTOP, PHONE]) {
+    for (const theme of ["light", "dark"]) {
+      const suffix = `${viewport === PHONE ? "-mobile" : ""}-${theme}`;
+      const needs = name => wanted(name) || wanted(name + suffix);
+      if (!["shop-shelf", "shop-counter", "shop-paid", "shop-books"].some(needs)) continue;
+      const {context, page} = await open(viewport, theme, "operations/inventory", slugs.smb_general);
+      const record = async name => {
+        if (!needs(name)) return;
+        await page.waitForTimeout(300);
+        await capture(page, viewport, name + suffix);
+      };
+      const light = page.getByTestId("shelf-row-FF-R");
+      await page.getByLabel("Find a part or location").fill("firefly");
+      await light.getByText("Sell", {exact: true}).waitFor();
+      await record("shop-shelf");
+      await light.getByRole("button", {name: "Sell", exact: true}).click();
+      const checkout = page.getByRole("dialog", {name: "Counter sale"});
+      await checkout.getByLabel("Sales tax (%)").fill("0");
+      await record("shop-counter");
+      await checkout.getByRole("button", {name: "Record cash sale"}).click();
+      const paid = page.getByRole("dialog", {name: "Paid receipt"});
+      await paid.getByText("Cash received").waitFor();
+      await record("shop-paid");
+      await paid.getByText("Open in Books").click();
+      await page.getByTestId("properties-inspector").getByText("Cash received").waitFor();
+      await record("shop-books");
+      await context.close();
+    }
+  }
   await pair("ops-inventory", "operations/inventory", midwest);
   const northstar = async (page) => {
     const row = page.getByTestId("so-row-SO-MH-8001");

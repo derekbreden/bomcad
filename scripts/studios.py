@@ -183,6 +183,10 @@ CROPS = {
     "quote-review": (283, 58, 1300, 690),
     "quote-draft": (283, 58, 1300, 845),
     "ops-purchasing": (283, 58, 1300, 350),
+    "shop-shelf": (283, 58, 1300, 670),
+    "shop-counter": (930, 0, 670, 850),
+    "shop-paid": (930, 0, 670, 710),
+    "shop-books": (760, 0, 840, 880),
     "ops-inventory": (283, 58, 1300, 792),
     "jobs": (283, 58, 1300, 694),
     "jobs-ready": (283, 58, 1300, 555),
@@ -223,6 +227,7 @@ def screenshot(file, alt, *, full=False, eager=False, prefix="../"):
 
 
 SCENE_START = {
+    "shop-counter": "counter",
     "ops-inventory": "inventory", "ops-purchasing": "inventory", "ops-planning": "planning", "ops-supply": "planning",
     "work-issues": "field", "software-board": "software", "capital": "capex", "support": "support",
     "books-reports": "reports", "example-sparkline": "billing", "jobs": "tickets", "jobs-ready": "tickets",
@@ -330,6 +335,9 @@ SAMPLES = [
     ("midwest", "Two plants", "Midwest Hydraulic Controls", "sales", "sales-orders",
      "Northstar needs 30 valves. Check the work already in the shop, see what the other plant can spare and plan a split delivery.",
      "engineering-change-orders", "Review a special request"),
+    ("willow", "Bicycle shop", "Willow Spoke Bikes", "counter", "shop-shelf",
+     "Sell a light, check how many remain on the shelf and reprint the paid receipt without entering a customer or a shipping address.",
+     "counter-sales", "Follow a cash sale"),
     ("redstone", "Machine shop", "Redstone Precision", "tickets", "example-redstone",
      "On the first screen of the installed app, choose Browse companies, then Redstone Precision. Under Tickets, open Quality & Certs to check a manifold’s bore, height and flatness against the drawing.",
      "reference/formats", "Bring in a drawing"),
@@ -340,12 +348,12 @@ def samples_page():
     buttons, sections = [], []
     for anchor, tag, company, key, file, copy, slug, more in SAMPLES:
         buttons.append(f'<a href="#{anchor}">{tag}</a>')
-        studio = STUDIOS[key]
+        studio_key = STARTS[key]["studio"].lower()
         if anchor == "redstone":
             button = '<a class="button" href="../?studio=tickets#get">Get the desktop app →</a>'
         else:
-            button = f'<a class="button" href="../{trial(key)}">Try {studio.name} →</a>'
-        sections.append(f"""<section class="step tone-{key}" id="{anchor}">
+            button = f'<a class="button" href="../{trial(key)}">{STARTS[key]["action"]} →</a>'
+        sections.append(f"""<section class="step tone-{studio_key}" id="{anchor}">
           <div class="lesson">
             <p class="eyebrow">{tag}</p>
             <h2>{company}</h2><p>{copy}</p>
@@ -356,7 +364,7 @@ def samples_page():
     return f"""<main class="wrap" id="content">
       <header class="page-head">
         <h1>Sample companies</h1>
-        <p class="lead">Try a studio in your browser. The desktop app and team server include all five companies, each separate from your own records.</p>
+        <p class="lead">Try a studio in your browser. The desktop app and team server include all six companies, each separate from your own records.</p>
         <nav class="links pathways" aria-label="Choose a sample">{''.join(buttons)}</nav>
       </header>
       {''.join(sections)}
@@ -379,7 +387,7 @@ def write_pages(docs, page):
 
     publish("", "Bomcad · Free software for design, jobs, inventory, sales and bookkeeping",
             "Price a job, open a CAD model, cost an assembly or balance a checkbook. Use any Bomcad studio on its own or together in one company.", home())
-    publish("samples/", "Sample companies · Bomcad", "Browse records from a hardware maker, a farm, a service company, a two-plant manufacturer and a machine shop.", samples_page(), "samples")
+    publish("samples/", "Sample companies · Bomcad", "Browse records from a hardware maker, a farm, a service company, a bicycle shop, a two-plant manufacturer and a machine shop.", samples_page(), "samples")
     publish("erp/", "Workflows · Bomcad", "See real examples of bookkeeping, job scheduling, CAD, assembly costing, inventory, orders and quotes.", workflows_page(), "erp")
     for key, studio in STUDIOS.items():
         publish(f"{key}/", f"{studio.title} · Bomcad {studio.name}", studio.pitch, studio_page(key), key, studio.scenes[0][0])

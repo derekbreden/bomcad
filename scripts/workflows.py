@@ -10,6 +10,7 @@ STARTS = {row["id"]: row for row in json.loads(
 )}
 
 COMPANIES = {
+    "smb_general": "Willow Spoke Bikes",
     "hardware_d2c": "Sunpulse Telemetry",
     "enterprise_mfg": "Midwest Hydraulic Controls",
     "ag_farm": "Cedar Ridge Orchard",
@@ -49,6 +50,7 @@ STUDIOS = {
             ("assembly-run", "A run of 50", "Three mainboards are available for this build. With 15 held as safety stock, Sunpulse needs another 47."),
             ("assembly-uses", "Where used", "Follow the mainboard up through the sealed core to the finished monitor before changing suppliers."),
             ("change", "Change preview", "Try a second sealed core in each monitor. Check the extra cost, shortages and open orders before proposing a revision."),
+            ("shop-counter", "Counter sales", "Sell a rear light at a bicycle shop. Cash received, the receipt and the new shelf count all come from the same sale."),
             ("ops-inventory", "Inventory", "Find the spool cores at both plants. Compare what’s on hand with what the other plant can spare."),
             ("ops-planning", "Shortages", "See which builds need parts and the quantities planning suggests buying or making."),
             ("ops-purchasing", "Purchasing", "In the installed app, check an open purchase order for the supplier, delivery date and quantity still due."),
@@ -234,6 +236,18 @@ WORKFLOWS = {
             ("work-invoice", "Review the next draft", "When the crew finishes at Willow Court, choose Complete visit, then Review draft. Check the address and $185 total before printing the draft."),
         ),
         start="billing",
+    ),
+    "counter-sales": Workflow(
+        "bom", "Counter sales", "Can I ring up a part right from the shelf?",
+        "A rider wants a rear light. Take a cash payment, print a gift receipt and find the sale again in Books.",
+        "counter sale cash register retail point of sale POS inventory bike shop receipt reprint gift shelf",
+        (
+            ("shop-shelf", "Find the right light", "Search for Firefly. The front and rear lights sit together. Choose Sell on the $24 rear light. There are four on the shelf."),
+            ("shop-counter", "Take $24 in cash", "Keep the quantity at one. Enter 0 for the tax rate in this example, then choose Record cash sale. Three rear lights remain."),
+            ("shop-paid", "Leave the price off the gift", "Print a gift receipt for the rider. The receipt number identifies the sale if the light comes back. The buyer’s copy includes the amount paid."),
+            ("shop-books", "Find the same sale in Books", "Choose Open in Books. Check the payment, the shelf it came from and the zero balance. Return to Inventory to check the remaining count."),
+        ),
+        start="counter",
     ),
     "parts-inventory": Workflow(
         "bom", "Parts inventory", "Which shelf has the parts?",
