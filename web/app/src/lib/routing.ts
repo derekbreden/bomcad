@@ -301,6 +301,11 @@ function hintsForRouteAlias(aliasKey: string, recordId?: string): Record<string,
   return Object.keys(base).length > 0 ? { ...base } : undefined;
 }
 
+export function bankingRecordPath(kind: "register" | "feed", id: string, account: string) {
+  const section = kind === "register" ? "register/" : "";
+  return `books/banking/${section}${encodeURIComponent(id)}?account=${encodeURIComponent(account)}`;
+}
+
 const KNOWN_TENANT_FOLLOWERS = new Set(["engineering", "operations", "work", "books", "ecm", "quality"]);
 
 export function normalizeArea(raw?: string | null): BomcadArea | undefined {
@@ -373,6 +378,22 @@ export function resolveRouteTarget(
     const crew = queryParams.get("crew");
     return { destination: "work.jobs", area: "work", tenant, rawPath: cleaned,
       navHints: { "bomcad.work.calendarDate": day, ...(crew && { "bomcad.work.calendarCrew": crew }) } };
+  }
+  if (lower === "books/banking" || lower.startsWith("books/banking/")) {
+    const register = rest[2]?.toLowerCase() === "register";
+    const id = rest.slice(register ? 3 : 2).map(decodeURIComponent).join("/");
+    const account = queryParams.get("account")?.trim();
+    const action = register ? "register" : id ? "feed" : tab;
+    if (id || account || action === "feed" || action === "register") {
+      return {
+        destination: "books.banking", area: "books", tenant, rawPath: cleaned, recordId: id || undefined,
+        navHints: {
+          "bomcad.books.bankingAction": action === "feed" ? "feed" : "register",
+          ...(id && { "bomcad.books.bankRecord": id }),
+          ...(account && { "bomcad.books.bankAccount": account }),
+        },
+      };
+    }
   }
   if (sales === "books.money-in" && tab && ["visits", "customers", "invoices", "farm", "batch", "crm"].includes(tab)) {
     return { destination: "books.money-in", area: "books", tenant, rawPath: cleaned,

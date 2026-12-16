@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { DESTINATIONS } from "../types/domain";
-import { addressOf, parseBomcadDeepLink, resolveRouteTarget } from "./routing";
+import { addressOf, bankingRecordPath, parseBomcadDeepLink, resolveRouteTarget } from "./routing";
+import { rememberPage, returnPage } from "./returnPage";
+import { sampleAt } from "./browserSample";
 
 describe("page addresses", () => {
   it("leads every page's address back to that page", () => {
@@ -29,6 +31,28 @@ describe("page addresses", () => {
     expect(resolveRouteTarget("#field/INV-237")).toMatchObject({
       destination: "books.money-in", tenant: undefined, recordId: "INV-237",
     });
+  });
+
+  it("distinguishes a register entry from a bank feed line and remembers the selected account", () => {
+    const id = "Deposit / North #3?A&B";
+    const record = bankingRecordPath("register", id, "1137");
+    const target = {
+      destination: "books.banking", recordId: id,
+      navHints: { "bomcad.books.bankingAction": "register", "bomcad.books.bankRecord": id, "bomcad.books.bankAccount": "1137" },
+    };
+    expect(parseBomcadDeepLink("bomcad://field/" + record)).toMatchObject({ ...target, tenant: "field" });
+    expect(resolveRouteTarget("#tenants/field/" + record)).toMatchObject({ ...target, tenant: "field" });
+    expect(resolveRouteTarget("#books/banking/register/PAY-81")).toMatchObject({
+      recordId: "PAY-81", navHints: { "bomcad.books.bankingAction": "register", "bomcad.books.bankRecord": "PAY-81" },
+    });
+    expect(resolveRouteTarget("#books/banking/STL-1137")).toMatchObject({
+      recordId: "STL-1137", navHints: { "bomcad.books.bankingAction": "feed", "bomcad.books.bankRecord": "STL-1137" },
+    });
+    const company = sampleAt("books.banking");
+    rememberPage("sam", company.slug, "books.banking", "#" + record);
+    expect(returnPage(company, "sam")).toBe("#" + record);
+    rememberPage("sam", company.slug, "books.banking", "#" + record + "&tenant=other");
+    expect(returnPage(company, "sam")).toBe("books.banking");
   });
 
   it("opens the chosen tab and date inside the named company", () => {

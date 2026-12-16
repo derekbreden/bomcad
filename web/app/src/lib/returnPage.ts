@@ -15,8 +15,9 @@ function storageKey(owner: string, slug: string) {
 function detailPage(hash: string) {
   if (!hash.startsWith("#")) return;
   const query = new URLSearchParams(hash.split("?")[1]);
-  if ([...query.keys()].some(key => !["project", "tab", "day", "crew"].includes(key))) return;
   const target = resolveRouteTarget(hash);
+  const allowed = target.destination === "books.banking" ? ["account", "tab"] : ["project", "tab", "day", "crew"];
+  if ([...query.keys()].some(key => !allowed.includes(key))) return;
   if (!target.tenant && target.navHints && target.destination && studioFor(target.destination)) {
     return target.destination;
   }

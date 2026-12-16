@@ -8,7 +8,9 @@ export const PAGE_ADDRESS = "bomcad:page-address";
 export function usePageAddress(tenant: string, hash: string | undefined) {
   useEffect(() => {
     if (!tenant || !hash) return;
-    const timer = window.setTimeout(() => {
+    let active = true;
+    queueMicrotask(() => {
+      if (!active) return;
       const current = new URL(window.location.href);
       const page = resolveRouteTarget(hash);
       if (!page.destination || page.tenant || resolveRouteTarget(current.hash).destination !== page.destination) return;
@@ -18,7 +20,7 @@ export function usePageAddress(tenant: string, hash: string | undefined) {
         if (inBrowserSample) window.dispatchEvent(new Event("bomcad:sample-address"));
       }
       if (!inBrowserSample) window.dispatchEvent(new CustomEvent(PAGE_ADDRESS, { detail: { tenant, hash } }));
-    }, 0);
-    return () => window.clearTimeout(timer);
+    });
+    return () => { active = false; };
   }, [hash, tenant]);
 }

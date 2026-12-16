@@ -29,6 +29,8 @@ import {
   todayIsoDate,
   triggerBlobDownload,
 } from "../../lib/format";
+import { usePageAddress } from "../../lib/usePageAddress";
+import { bankingRecordPath } from "../../lib/routing";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { inBrowserSample } from "../../lib/browserSample";
 import { useOrchard } from "./sampleBooks";
@@ -44,6 +46,8 @@ import {
   type JournalEntryWithHumanDesc,
 } from "./components/booksExportUtils";
 import {
+  findBankRecord,
+  type BankRecordLink,
   extractCheckRows,
   extractLiveBankLines,
   resolveRegisterPayeeAndMemo,
@@ -177,6 +181,9 @@ export function BankingReconView() {
     authUser,
     setAuthModalOpen,
     inspect,
+    inspected,
+    inspectorOpen,
+    clearInspected,
     pushToast,
     reportApiError,
   } = useAppState();
@@ -194,6 +201,7 @@ export function BankingReconView() {
     Record<string, JournalEntryView[]>
   >(() => PREVIEW_CHECKBOOK_ENTRIES);
   const [selectedAccount, setSelectedAccount] = useState<string>("1100");
+  const [request, setRequest] = useState<BankRecordLink | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedRegisterId, setSelectedRegisterId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -249,16 +257,31 @@ export function BankingReconView() {
     return Number.isFinite(n) ? n : 0;
   }, [checkOffsetY]);
 
+  const leaveRecord = () => {
+    setRequest(null);
+    setSelectedId(null);
+    setSelectedRegisterId(null);
+    if (inspected?.kind === "Checkbook Register Entry" || inspected?.kind === "Bank Statement Line") {
+      clearInspected();
+    }
+  };
+
   useNavHintListener(() => {
     const action = consumeNavHint("bomcad.books.bankingAction");
-    if (action === "write-check") {
+    if (!action) return;
+    leaveRecord();
+    const account = consumeNavHint("bomcad.books.bankAccount") ?? undefined;
+    const id = consumeNavHint("bomcad.books.bankRecord");
+    if (account) setSelectedAccount(account);
+    if (action === "register" || action === "feed") {
+      setActiveTab(action);
+      if (id) setRequest({ kind: action, account, id });
+    } else if (action === "write-check") {
       setActiveTab("register");
       setWriteCheckOpen(true);
     } else if (action === "deposit") {
       setActiveTab("register");
       setRecordDepositOpen(true);
-    } else if (action === "feed") {
-      setActiveTab("feed");
     } else if (action === "reconcile") {
       setActiveTab("paper");
     }
@@ -344,6 +367,7 @@ export function BankingReconView() {
     queryKey: [
       "finance-journal",
       activeTenant,
+      activeCompany,
       registerAccountCode,
       regFrom,
       regTo,
@@ -352,6 +376,7 @@ export function BankingReconView() {
     ],
     queryFn: () =>
       bomcadApi.getFinanceJournal(activeTenant, {
+        company: activeCompany,
         account: registerAccountCode,
         ...(regFrom ? { from: regFrom } : {}),
         ...(regTo ? { to: regTo } : {}),
@@ -666,7 +691,7 @@ export function BankingReconView() {
       title: rowPayee || entry.reference || entry.id,
       subtitle: rowMemo || (ref === "—" ? undefined : ref),
       status,
-      deepLink: `bomcad://${activeTenant}/books/banking/register/${entry.id}`,
+      deepLink: `bomcad://${activeTenant}/${bankingRecordPath("register", entry.id, registerAccountCode)}`,
       sections: [
         ...(offsetLines.length > 1 && !entry.is_reversed && !entry.reverses_entry_id ? [{
           title: delta < 0 ? "Payment split" : "Deposit split",
@@ -725,6 +750,84 @@ export function BankingReconView() {
     });
   };
 
+  const inspectFeedLine = (line: BankFeedLine) => {
+    setSelectedId(line.id);
+    inspect({
+      id: line.id,
+      kind: "Bank Statement Line",
+      area: "books",
+      title: line.payee,
+      status: {
+        label: line.status,
+        tone: line.status === "Matched" || line.status === "Split" ? "green" : "orange",
+      },
+      deepLink: `bomcad://${activeTenant}/${bankingRecordPath("feed", line.id, line.account)}`,
+      sections: [
+        {
+          title: "Feed Transaction",
+          items: [
+            { label: "Posted Date", value: line.date, mono: true },
+            { label: "Account", value: line.account, mono: true },
+            { label: "Amount", value: formatMoney(line.amount), mono: true },
+            { label: "Memo", value: line.memo || "—" },
+            ...(line.matchedJournalId
+              ? [{ label: "Matched Journal", value: line.matchedJournalId, mono: true }]
+              : []),
+            ...(line.suggestedRule ? [{ label: "Suggestion", value: line.suggestedRule }] : []),
+          ],
+        },
+      ],
+    });
+  };
+
+  const accountCodes = reconcilableAccounts.map(a => a.code);
+  const linked = useQuery({
+    queryKey: ["finance-journal", activeTenant, "bank-record", activeCompany, request, accountCodes],
+    queryFn: ({ signal }) => findBankRecord(activeTenant, activeCompany, request!, accountCodes, signal),
+    enabled: liveAuthenticated && Boolean(request) && accountsQuery.isSuccess,
+    retry: false,
+  });
+  const match = linked.data;
+  useEffect(() => {
+    if (!request || !liveAuthenticated || linked.isFetching) return;
+    if (accountsQuery.isError || linked.isError || match === null) {
+      pushToast({
+        tone: "warn",
+        title: match === null ? "Transaction not found in this account" : "Couldn’t open the linked transaction",
+      });
+      setRequest(null);
+      return;
+    }
+    if (!match || match.kind === "choose") return;
+    if (match.account !== registerAccountCode) {
+      setSelectedAccount(match.account);
+      return;
+    }
+    if (match.kind === "register") {
+      if (checksLookupQuery.isLoading) return;
+      const { entry } = match;
+      setRegFilterChip("all");
+      setRegSearch("");
+      setRegFrom(entry.date);
+      setRegTo(entry.date);
+      setRegIncludeReversed(entry.is_reversed || Boolean(entry.reverses_entry_id));
+      inspectRegisterEntry(entry);
+    } else {
+      inspectFeedLine(match.line);
+    }
+    setRequest(null);
+  }, [request, liveAuthenticated, accountsQuery.isError, linked.isFetching, linked.isError, match,
+    registerAccountCode, checksLookupQuery.isLoading]);
+
+  const viewing = inspectorOpen && (activeTab === "register" && inspected?.kind === "Checkbook Register Entry"
+    ? selectedRegisterId : activeTab === "feed" && inspected?.kind === "Bank Statement Line" ? selectedId : null);
+  const bankPage = activeTab === "feed" ? "feed" : "register";
+  usePageAddress(activeTenant, !liveAuthenticated || request || !registerAccountCode ? undefined
+    : viewing ? "#" + bankingRecordPath(bankPage, viewing, registerAccountCode)
+    : activeTab === "register" || activeTab === "feed"
+      ? `#books/banking?tab=${bankPage}&account=${encodeURIComponent(registerAccountCode)}`
+      : "#books/banking");
+
   const invalidateBankingQueries = async () => {
     setExtraRegisterEntries([]);
     await queryClient.invalidateQueries({ queryKey: ["finance-journal", activeTenant] });
@@ -746,6 +849,7 @@ export function BankingReconView() {
     setLoadingMoreReg(true);
     try {
       const res = await bomcadApi.getFinanceJournal(activeTenant, {
+        company: activeCompany,
         account: registerAccountCode,
         ...(regFrom ? { from: regFrom } : {}),
         ...(regTo ? { to: regTo } : {}),
@@ -1927,7 +2031,7 @@ export function BankingReconView() {
             aria-label="Bank or card account selector"
             data-testid="banking-account-select"
             value={activeTab === "feed" ? activeAccountCode : registerAccountCode}
-            onChange={(e) => setSelectedAccount(e.target.value)}
+            onChange={(e) => { leaveRecord(); setSelectedAccount(e.target.value); }}
           >
             {!isLiveServerConnected && activeTab === "feed" && (
               <option value="ALL">All accounts</option>
@@ -2093,7 +2197,7 @@ export function BankingReconView() {
           role="tab"
           aria-selected={activeTab === "register"}
           className={`subtab${activeTab === "register" ? " active" : ""}`}
-          onClick={() => setActiveTab("register")}
+          onClick={() => { leaveRecord(); setActiveTab("register"); }}
           data-testid="tab-checkbook-register"
         >
           Register
@@ -2103,7 +2207,7 @@ export function BankingReconView() {
           role="tab"
           aria-selected={activeTab === "paper"}
           className={`subtab${activeTab === "paper" ? " active" : ""}`}
-          onClick={() => setActiveTab("paper")}
+          onClick={() => { leaveRecord(); setActiveTab("paper"); }}
           data-testid="tab-paper-reconcile"
         >
           Reconcile
@@ -2113,7 +2217,7 @@ export function BankingReconView() {
           role="tab"
           aria-selected={activeTab === "feed"}
           className={`subtab${activeTab === "feed" ? " active" : ""}`}
-          onClick={() => setActiveTab("feed")}
+          onClick={() => { leaveRecord(); setActiveTab("feed"); }}
           data-testid="tab-bank-feed-recon"
         >
           <span>Bank feed</span>
@@ -2128,7 +2232,7 @@ export function BankingReconView() {
           role="tab"
           aria-selected={activeTab === "checks"}
           className={`subtab${activeTab === "checks" ? " active" : ""}`}
-          onClick={() => setActiveTab("checks")}
+          onClick={() => { leaveRecord(); setActiveTab("checks"); }}
           data-testid="tab-checks-batch-print"
         >
           <span>Checks</span>
@@ -2139,6 +2243,17 @@ export function BankingReconView() {
           )}
         </button>
       </div>}
+
+      {request && match?.kind === "choose" && (
+        <div className="banner banner-info" role="status">
+          <strong>Which account should open for this transaction?</strong>
+          {reconcilableAccounts.filter(a => match.accounts.includes(a.code)).map(a => (
+            <button key={a.code} className="btn" onClick={() => setRequest({ ...request, account: a.code })}>
+              {a.name} ({a.code})
+            </button>
+          ))}
+        </div>
+      )}
 
       {isLiveServerConnected && !authUser && (
         <div
@@ -3116,35 +3231,7 @@ export function BankingReconView() {
               columns={columns}
               getRowId={(r) => r.id}
               selectedId={selectedId}
-              onSelectRow={(line) => {
-                setSelectedId(line.id);
-                inspect({
-                  id: line.id,
-                  kind: "Bank Statement Line",
-                  area: "books",
-                  title: line.payee,
-                  status: {
-                    label: line.status,
-                    tone: line.status === "Matched" || line.status === "Split" ? "green" : "orange",
-                  },
-                  deepLink: `bomcad://${activeTenant}/books/banking/${line.id}`,
-                  sections: [
-                    {
-                      title: "Feed Transaction",
-                      items: [
-                        { label: "Posted Date", value: line.date, mono: true },
-                        { label: "Account", value: line.account, mono: true },
-                        { label: "Amount", value: formatMoney(line.amount), mono: true },
-                        { label: "Memo", value: line.memo || "—" },
-                        ...(line.matchedJournalId
-                          ? [{ label: "Matched Journal", value: line.matchedJournalId, mono: true }]
-                          : []),
-                        ...(line.suggestedRule ? [{ label: "Suggestion", value: line.suggestedRule }] : []),
-                      ],
-                    },
-                  ],
-                });
-              }}
+              onSelectRow={inspectFeedLine}
               searchPlaceholder="Search bank transactions…"
             />
           </div>

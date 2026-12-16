@@ -2,6 +2,7 @@
  * How the checkbook reads its records from the server: register lines and their payees, written
  * checks, and bank feed lines.
  */
+import { bomcadApi } from "../../../api/client";
 import type { DemoBankLine } from "../../../data/demoWorkspace";
 import type { JournalEntryView } from "../../../types/domain";
 import {
@@ -184,4 +185,59 @@ export function extractLiveBankLines(raw: unknown, fallbackAccount: string): Ban
       suggestedMatches,
     };
   });
+}
+
+export interface BankRecordLink {
+  kind: "register" | "feed";
+  id: string;
+  account?: string;
+}
+
+type BankRecord =
+  | { kind: "choose"; accounts: string[] }
+  | { kind: "register"; account: string; entry: RegisterEntryWithPayee }
+  | { kind: "feed"; account: string; line: BankFeedLine };
+
+async function journalEntry(tenant: string, company: string, id: string, signal: AbortSignal, account?: string) {
+  let offset = 0;
+  while (!signal.aborted) {
+    const page = await bomcadApi.getFinanceJournal(tenant, {
+      company, account, q: id, include_reversed: true, order: "desc", limit: 200, offset,
+    });
+    const match = page.entries.find(entry => entry.id === id);
+    if (match) return match;
+    offset += page.entries.length;
+    if (!page.entries.length || offset >= page.total) return;
+  }
+}
+
+export async function findBankRecord(
+  tenant: string, company: string, link: BankRecordLink, accounts: string[], signal: AbortSignal,
+): Promise<BankRecord | null> {
+  if (link.account && !accounts.includes(link.account)) return null;
+
+  if (link.kind === "feed") {
+    const matches: BankFeedLine[] = [];
+    for (const code of link.account ? [link.account] : accounts) {
+      if (signal.aborted) return null;
+      const data = await bomcadApi.booksOp(tenant, "books.statements.list", { company, account_code: code });
+      const line = extractLiveBankLines(data, code)?.find(l => l.id === link.id && l.account === code);
+      if (line) matches.push(line);
+    }
+    if (matches.length > 1) return { kind: "choose", accounts: matches.map(line => line.account) };
+    return matches.length ? { kind: "feed", account: matches[0].account, line: matches[0] } : null;
+  }
+
+  let account = link.account;
+  if (!account) {
+    const journal = await journalEntry(tenant, company, link.id, signal);
+    if (!journal) return null;
+    const banks = accounts.filter(code => journal.lines.some(line => line.account === code));
+    if (banks.length > 1) return { kind: "choose", accounts: banks };
+    account = banks[0];
+  }
+  if (!account) return null;
+  const entry = await journalEntry(tenant, company, link.id, signal, account);
+  if (!entry?.lines.some(line => line.account === account)) return null;
+  return { kind: "register", account, entry };
 }

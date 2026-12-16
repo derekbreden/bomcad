@@ -2,6 +2,8 @@ import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/re
 import { afterEach, expect, it, vi } from "vitest";
 import { jsonResp, renderLive } from "../../test/liveView";
 import { BankingReconView } from "./BankingReconView";
+import { bomcadApi } from "../../api/client";
+import { findBankRecord } from "./components/checkbookRecords";
 
 afterEach(() => {
   cleanup();
@@ -77,4 +79,24 @@ it("one statement follows the account through the register, feed and check-off f
   await waitFor(() => expect(paper.getByTestId("paper-recon-difference")).toHaveTextContent("-$35.00"));
   expect(toggles).toEqual([expect.objectContaining({ journal_entry_id: "repair", ending_balance: "960.00", cleared: true })]);
   expect(end).toHaveValue("960.00");
+});
+
+it("looks past similar IDs in another page and checks the account against the journal lines", async () => {
+  const entry = {
+    id: "PAY-81", date: "2023-04-01", reference: "81", description: "Rental",
+    is_reversed: true, total_debit: "25.00", total_credit: "25.00",
+    lines: [{ account: "1137", account_name: "Market", debit: "0.00", credit: "25.00", memo: "Rental" }],
+  };
+  const search = vi.spyOn(bomcadApi, "getFinanceJournal")
+    .mockResolvedValueOnce({ entries: [{ ...entry, id: "PAY-810" }, { ...entry, id: "pay-81" }], total: 3 })
+    .mockResolvedValue({ entries: [entry], total: 3 });
+  const find = (account: string) => findBankRecord("field", "SHOP", { kind: "register", id: entry.id, account },
+    ["1100", "1137"], new AbortController().signal);
+  expect(await find("1137")).toEqual({ kind: "register", account: "1137", entry });
+  expect(search).toHaveBeenLastCalledWith("field", expect.objectContaining({
+    company: "SHOP", q: "PAY-81", account: "1137", offset: 2, include_reversed: true,
+  }));
+  expect(await find("1100")).toBeNull();
+  expect(await find("1138")).toBeNull();
+  expect(search).toHaveBeenCalledTimes(3);
 });
