@@ -2,6 +2,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { loadBrowserRecords } from "../../data/browserRecords";
+import { todayIsoDate } from "../../lib/format";
+import { dayAfter } from "../issues/visitDates";
 import { sampleCompanies } from "../../lib/studios";
 import { AppStateProvider } from "../../state/AppStateContext";
 import { InventoryRemnantsView } from "./InventoryRemnantsView";
@@ -101,6 +103,10 @@ it("checks a new quote behind existing demand, records acceptance, converts once
   const verdict = await screen.findByTestId("atp-verdict-banner");
   expect(verdict).toHaveTextContent("0 of 15 covered");
   expect(verdict).toHaveTextContent("30 needed for earlier orders");
+  const requested = dayAfter(todayIsoDate(), 44);
+  fill("Requested Ship Date", requested);
+  click("atp-evaluate-btn");
+  await screen.findByTestId("atp-verdict-banner");
   fireEvent.click(within(screen.getByRole("dialog")).getAllByRole("button", { name: "Close" })[0]);
   click("quote-accept-" + quote);
   fill("Customer reference or PO", "PO-811");
@@ -109,11 +115,13 @@ it("checks a new quote behind existing demand, records acceptance, converts once
   click("quote-award-" + quote);
   expect(screen.getByLabelText("Fulfillment plant")).toHaveValue("P100");
   expect(screen.getByLabelText("Customer PO Number")).toHaveValue("PO-811");
+  expect(screen.getByLabelText("Requested ship date")).toHaveValue(requested);
   fireEvent.click(screen.getByRole("button", {name:"Create sales order"}));
   const order = firstOrder(client);
   expect(order).toMatchObject({
-    customer_po: "PO-811", plant_id: "P100",
-    lines: [{qty_ordered: "15", unit_price: "560.00"}, {qty_ordered: "10", unit_price: "78.00"}],
+    customer_po: "PO-811", plant_id: "P100", requested_date: requested, order_date: todayIsoDate(),
+    lines: [{qty_ordered: "15", unit_price: "560.00", requested_date: requested},
+      {qty_ordered: "10", unit_price: "78.00", requested_date: requested}],
   });
   expect(checkSampleStock(client, slug, {company: code, part_id: "MHC-VALVE-ASSY", requested_plant: "P100",
     qty_requested: "15", sales_order_id: order.id, sales_order_line: 1}).plant_stocks)
