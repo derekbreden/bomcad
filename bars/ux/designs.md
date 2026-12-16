@@ -1,5 +1,30 @@
 # First-visit design experiments
 
+## Which earlier fix applies to Shari’s blocked order?
+
+Shari remembers the rep’s symptom and needs the workaround, department and CRM ticket.
+The reader given [the captured first search](evidence/order-blocks/captured-search.png)
+found a pinned Apple Notes format, tried two more searches in the study and chose to use
+Notes. With a hypothetical result about searching by error wording, a fresh reader
+[saved an invented case and found it again](evidence/order-blocks/saved-case.png) by
+searching “shipping point.” She asked whether it would survive clearing browser data.
+A scripted check confirmed that a saved case could be found again after a reload.
+
+In a separate situation, SAP showed “Configuration incomplete” on SO-67214, line 20,
+while Configurator showed Complete. CRM-4812 and CRM-5079 recorded the same message.
+One involved an incomplete variant, and the other a missing sales view. Each of three
+fresh readers saw one proposed result in the same position in the search replay.
+
+| What Shari saw | What she would do next |
+| --- | --- |
+| [The two earlier cases in the log](evidence/order-blocks/same-symptom.png) | Check the material sales view in SAP. Verify CRM-5079 and contact Material Master Data if the view is missing. |
+| [An order lookup that found a matching case](evidence/order-blocks/matching-conditions.png) | Verify the view in SAP for sales area 1000 / 10. The reader treated the prototype’s proposed escalation as conditional because the records were fictional. |
+| [The lookup with the sales-view record unavailable](evidence/order-blocks/sales-view-unavailable.png) | Check the same sales area in SAP. The reader understood that an unavailable record leaves the fix undecided. |
+
+The case log was enough for its reader to rule out the incomplete-variant fix. The order
+lookup showed where to verify the deciding fact. The study stopped at that decision,
+using fictional data for the SAP, Configurator and CRM records.
+
 ## Austin needs to catch overdue ECO replies
 
 Austin looked for an Excel tracker he could use after checking SAP and flagged mail.
