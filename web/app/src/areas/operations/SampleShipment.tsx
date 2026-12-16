@@ -3,7 +3,9 @@ import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Truck } from "lucide-react";
 import type { PickupRequest } from "../../types/counter";
 import type { ItemRecord, SalesOrderDiagnosticsResponse, SalesOrderRecord } from "../../types/domain";
-import { todayIsoDate } from "../../lib/format";
+import { currencyMinorUnits, todayIsoDate } from "../../lib/format";
+import { decimal, moneyString, saleTotals } from "../books/receiptAmounts";
+import { pickupHold } from "./counterCheckout";
 import { sampleIssue } from "./InventorySample";
 import { nonStock } from "./SalesQuoteModel";
 import { refreshSampleSupply } from "./SalesSampleOrders";
@@ -21,6 +23,8 @@ export function shipSampleOrder(client: QueryClient, tenant: string, company: st
       (client.getQueryDefaults(key).initialData as Orders)?.items.some(o => o.id === orderId)) {
     throw new Error("Check this order’s availability before shipping.");
   }
+  let receipt: SampleDelivery["receipt"];
+  if (!pickup && pickupHold(order)) throw new Error("Collect payment at pickup before releasing this item.");
   if (pickup) {
     const offer = info.pickup;
     const [line] = order.lines;
@@ -35,6 +39,14 @@ export function shipSampleOrder(client: QueryClient, tenant: string, company: st
           s.lot_id === pickup.lot_id && s.serial_no === pickup.serial_no)) {
       throw new Error("Check the customer, item and price before collecting payment.");
     }
+    const digits = currencyMinorUnits(pickup.currency);
+    const totals = saleTotals(pickup.quantity, pickup.unit_price, pickup.tax_rate, pickup.currency);
+    const credit = pickup.credit ? decimal(pickup.credit.amount, digits) : 0n;
+    const total = decimal(pickup.amount_paid, digits);
+    if (!totals || !total || total !== decimal(totals.paid, digits) || credit === null || credit > total) {
+      throw new Error("Check the payment amount for this pickup.");
+    }
+    receipt = { id: pickup.receipt_id, paid: moneyString(total - credit, digits), subtotal: totals.subtotal };
   }
   const picks = order.lines.map(line => ({
     shelf: pickup,
@@ -45,7 +57,7 @@ export function shipSampleOrder(client: QueryClient, tenant: string, company: st
   const items = client.getQueryData<{ items: { data: ItemRecord }[] }>(["master", tenant, "items"])?.items;
   const delivery: SampleDelivery = {
     id: "DEL-" + order.id, date: pickup?.date ?? todayIsoDate(),
-    receipt: pickup && { id: pickup.receipt_id, total: pickup.amount_paid },
+    receipt,
     lines: picks.map(pick => {
       const cost = costs[stock.indexOf(pick)];
       const unitCost = cost === undefined

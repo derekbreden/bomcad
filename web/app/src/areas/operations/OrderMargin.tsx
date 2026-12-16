@@ -12,7 +12,7 @@ import { CreateInvoiceModal, type DeliveryInvoice } from "../books/components/In
 import { nonStock, serviceVisitId } from "./SalesQuoteModel";
 import { sampleMargin, type SampleDelivery } from "./sampleMargin";
 import { BatchHistory, MarginChange } from "./BatchHistory";
-import { cashEntry, deliveryResult, postedMargin, type History, type Margin as View, type Entry } from "./marginFacts";
+import { cashEntry, deliveryResult, deliverySales, estimatedDelivery, postedMargin, type History, type Margin as View, type Entry } from "./marginFacts";
 import "./orderMargin.css";
 
 type Change = OpenApiSchemas["OrderMarginChange"];
@@ -152,7 +152,8 @@ function MarginPanel({ order, view, history, save, kinds, postDelivery }: {
   const unbilled = view.lines.some(l => Number(l.unbilled) > 0);
   const invoiceId = `INV-${order.id}-${view.entries.filter(e => e.kind === "invoice" || e.kind === "reversed").length + 1}`;
   const priorInvoice = view.available.some(e => e.reference === invoiceId && e.kind === "invoice");
-  const net = Number(view.invoiced) - Number(view.credits);
+  const estimated = estimatedDelivery(view, inBrowserSample);
+  const net = deliverySales(view, inBrowserSample);
   const extra = Number(view.additional_cost);
   const delivered = Number(view.delivered_value);
   const result = deliveryResult(view, inBrowserSample);
@@ -166,10 +167,10 @@ function MarginPanel({ order, view, history, save, kinds, postDelivery }: {
     ? `${Number(ordered.qty_shipped)} of ${Number(ordered.qty_ordered)} delivered` : "Deliveries";
   const expenseTypes = new Set(view.entries.filter(e => expenses.includes(e.kind)).map(e => e.kind));
   const costTitle = expenseTypes.size === 1 ? labels[Array.from(expenseTypes)[0]] : "Additional costs";
-  const summary = !shipped ? planned : result != null ? (inBrowserSample ? "Estimated on deliveries" : "Delivered margin")
+  const summary = !shipped ? planned : result != null ? (estimated ? "Estimated on deliveries" : "Delivered margin")
     : view.gaps.length ? "Review delivery" : needsCost.length ? (work ? "Missing cost" : "Missing goods cost") : "Unbilled delivery";
   const summaryValue = shipped ? result : estimate == null ? undefined : Number(estimate);
-  const summarySales = shipped ? (inBrowserSample ? delivered : net) : Number(view.order_value);
+  const summarySales = shipped ? net : Number(view.order_value);
   function clear() {
     setForm(null);
     setRemove(undefined);
@@ -233,9 +234,9 @@ function MarginPanel({ order, view, history, save, kinds, postDelivery }: {
             <div className="om-pair om-sum"><span>{planned}</span><span>{money(estimate!)}{ratio(Number(estimate), Number(view.order_value))}</span></div>
           </>}
         {shipped && <>
-          <div className="om-pair om-label"><strong>{deliveryCount}</strong><span>{inBrowserSample ? "Sample estimate" : "Before tax"}</span></div>
-          {(inBrowserSample || delivered !== Number(view.invoiced)) && included(delivered, "At order prices")}
-          {!inBrowserSample && <>
+          <div className="om-pair om-label"><strong>{deliveryCount}</strong><span>{estimated ? "Sample estimate" : "Before tax"}</span></div>
+          {(estimated || delivered !== Number(view.invoiced)) && included(delivered, "At order prices")}
+          {!estimated && <>
             {included(view.invoiced, "Invoiced")}
             {Number(view.credits) !== 0 && <>
               {included(-Number(view.credits), "Customer credits")}
@@ -243,8 +244,8 @@ function MarginPanel({ order, view, history, save, kinds, postDelivery }: {
             </>}
           </>}
           {included(-Number(view.goods_cost), work
-            ? (inBrowserSample ? "Estimated line costs" : needsCost.length ? "Known line costs" : "Cost of delivered items")
-            : (inBrowserSample ? "Estimated cost of goods" : needsCost.length ? "Known cost of goods" : "Cost of goods"))}
+            ? (estimated ? "Estimated line costs" : needsCost.length ? "Known line costs" : "Cost of delivered items")
+            : (estimated ? "Estimated cost of goods" : needsCost.length ? "Known cost of goods" : "Cost of goods"))}
           {Number(view.return_cost_change) !== 0 && included(-Number(view.return_cost_change), "Returns and replacements")}
         </>}
         {extra > 0 && included(-extra, costTitle)}

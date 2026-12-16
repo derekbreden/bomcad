@@ -1,6 +1,6 @@
 import type { QueryClient } from "@tanstack/react-query";
 import type { SalesOrderDiagnosticsResponse } from "../../types/domain";
-import type { SaleRequest } from "../../types/counter";
+import type { BasketRequest, SaleRequest } from "../../types/counter";
 import type { CounterItem } from "./CounterSale";
 import { decimal } from "../books/receiptAmounts";
 
@@ -19,8 +19,12 @@ export interface PickupCheckout {
   item: CounterItem;
 }
 
+export function counterKey(tenant: string, company: string, user?: string) {
+  return JSON.stringify(["counter-sale", tenant, company, user]);
+}
+
 interface PendingSale {
-  request: SaleRequest;
+  request: SaleRequest | BasketRequest;
   pickup?: PickupCheckout;
 }
 

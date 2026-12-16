@@ -36,6 +36,27 @@ export function saleTotals(quantity: string, price: string, rate: string, curren
   return { subtotal: moneyString(subtotal, digits), tax: moneyString(tax, digits), paid: moneyString(subtotal + tax, digits) };
 }
 
+export function basketTotals(lines: { quantity: string; unit_price: string }[], rate: string, currency: string) {
+  if (!lines.length) return;
+  const digits = currencyMinorUnits(currency);
+  let subtotal = 0n;
+  let tax = 0n;
+  const items = [];
+  for (const line of lines) {
+    const amounts = saleTotals(line.quantity, line.unit_price, rate, currency);
+    if (!amounts) return;
+    const price = decimal(amounts.subtotal, digits);
+    const included = decimal(amounts.tax, digits);
+    if (price === null || included === null) return;
+    subtotal += price;
+    tax += included;
+    items.push(amounts);
+  }
+  if (subtotal + tax > Number.MAX_SAFE_INTEGER) return;
+  return { subtotal: moneyString(subtotal, digits), tax: moneyString(tax, digits),
+    paid: moneyString(subtotal + tax, digits), items };
+}
+
 export function cashChange(paid: string, tendered: string, currency: string) {
   const digits = currencyMinorUnits(currency);
   const received = decimal(tendered.trim(), digits);

@@ -1,5 +1,7 @@
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { inBrowserSample } from "../../lib/browserSample";
+import { shopInvoices } from "./sampleCounter";
 import { bomcadApi } from "../../api/client";
 import { currencyMinorUnits, formatMoney, formatShortDate } from "../../lib/format";
 import type { CounterCredit } from "../../types/counter";
@@ -19,12 +21,14 @@ export type AvailableCredit = Omit<CounterCredit, "amount"> & { date: string };
 export function useCounterCredits(
   tenant: string, company: string, currency: string, date: string, enabled: boolean, customerId?: string,
 ) {
+  const client = useQueryClient();
   return useQuery({
     queryKey: ["books-invoices", tenant, date, company, "counter-credit", currency],
     queryFn: async () => {
-      const { invoices } = await bomcadApi.booksOp<{ invoices: Memo[] }>(
-        tenant, "books.invoices.list", { company, as_of: date },
-      );
+      const invoices: Memo[] = inBrowserSample ? shopInvoices(client, tenant) :
+        (await bomcadApi.booksOp<{ invoices: Memo[] }>(
+          tenant, "books.invoices.list", { company, as_of: date },
+        )).invoices;
       const digits = currencyMinorUnits(currency);
       return invoices.flatMap<AvailableCredit>(memo => {
         if (memo.status !== "credit_open" || !memo.open_amount.startsWith("-") || memo.date > date ||

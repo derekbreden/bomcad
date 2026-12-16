@@ -89,6 +89,39 @@ it("checks an interrupted payment with the same receipt after reopening an empty
   expect(post.mock.calls[0]).toEqual(post.mock.calls[1]);
 });
 
+it("keeps the entire receipt for a retry even when reopened from the second item", async () => {
+  const patch: CounterItem = { ...item, partId: "KIT", name: "Puncture kit", price: "6.50" };
+  const post = vi.spyOn(bomcadApi, "booksOp").mockRejectedValueOnce(new TypeError("Offline"))
+    .mockResolvedValueOnce({
+      invoice_id: "RCPT-2", date: "2026-12-15", subtotal: "30.50", tax_amount: "0", amount_paid: "30.50",
+      lines: [item, patch].map(i => ({ description: i.name, quantity: "1", unit_price: i.price })),
+      counter_sale: { payment: "card", items: [item, patch].map(i => ({
+        part_id: i.partId, storage_location: "Lights", subtotal: i.price,
+      })) },
+    });
+  const { unmount } = renderLive("cycles", "smb_general",
+    <CounterSaleDrawer item={item} company="US01" currency="USD" find={() => [patch]}
+      onOrder={vi.fn()} onSaved={vi.fn()} onClose={vi.fn()} />);
+  enter("Payment received", "card");
+  enter("Sales tax (%)", "0");
+  fireEvent.click(screen.getByRole("button", { name: "Add another item" }));
+  fireEvent.click(screen.getByRole("button", { name: /Puncture kit/ }));
+  expect(screen.queryByRole("button", { name: "Hold for pickup" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Create sales order" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Record card payment" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("No confirmation");
+  expect(post.mock.calls[0][2]).toMatchObject({ amount_paid: "30.50", lines: [
+    {part_id: item.partId, quantity: "1"}, {part_id: patch.partId, quantity: "1"},
+  ] });
+  unmount();
+  open({ ...patch, shelves: [] });
+  fireEvent.click(screen.getByRole("button", { name: "Retry $30.50 card sale" }));
+  const paid = await screen.findByRole("dialog", { name: "Paid receipt" });
+  expect(paid).toHaveTextContent(item.name);
+  expect(paid).toHaveTextContent(patch.name);
+  expect(post.mock.calls[1]).toEqual(post.mock.calls[0]);
+});
+
 it("keeps the form editable after the server rejects a stock change", async () => {
   const post = vi.spyOn(bomcadApi, "booksOp").mockRejectedValue(new BomcadApiError(400, "validation", "Only 1 available."));
   open();

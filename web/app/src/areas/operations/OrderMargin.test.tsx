@@ -277,3 +277,15 @@ it("does not infer profit for an unbilled shipment, an unmatched bid or a change
   expect(tier).toMatchObject({sale: 1488, count: 25, setup: 63, price: 57});
   expect(tier.result).toBeUndefined();
 });
+
+it("reports net sales and the cost of the items kept after a browser pickup return", () => {
+  const delivery = {
+    id: "SHIP-1", date: "2026-04-02", lines: [{ line_no: 1, qty: "6", unit_cost: "28" }],
+    receipt: { id: "RC-17", paid: "200.00", subtotal: "300",
+      returns: [{ id: "CM-17", date: "2026-04-03", subtotal: "100", cost: "56" }] },
+  };
+  const settled = sampleMargin(sale, [delivery], []);
+  expect(settled).toMatchObject({ credits: "100", return_cost_change: "-56", contribution: "88" });
+  expect(orderBatch(sale, settled, true)).toMatchObject({ cash: 200, sales: 200, result: 88 });
+  expect(settled.entries).toContainEqual(expect.objectContaining({ kind: "credit", reference: "CM-17", amount: "-100" }));
+});

@@ -1,5 +1,5 @@
 import { sampleCompanies } from "../../lib/studios";
-import { printShopReceipt, shopReceipts } from "../operations/sampleCounter";
+import { printShopCredit, printShopReceipt, shopInvoices } from "../operations/sampleCounter";
 import { inBrowserSample } from "../../lib/browserSample";
 import { sampleWork, useJobs } from "../issues/work";
 import { downloadInvoicePdf } from "./invoicePdf";
@@ -352,7 +352,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
 
   const invoicesQuery = useQuery({
     queryKey: ["books-invoices", activeTenant, asOf],
-    queryFn: async () => shop ? shopReceipts(queryClient, activeTenant) : sampleWork ? (await sampleWork).invoices() :
+    queryFn: async () => shop ? shopInvoices(queryClient, activeTenant) : sampleWork ? (await sampleWork).invoices() :
       bomcadApi.booksOp<unknown>(activeTenant, "books.invoices.list", {
         as_of: asOf,
       }),
@@ -475,8 +475,8 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
   const account = source && accounts.get(source.id);
   const handleDownloadInvoicePdf = useCallback(async (inv: RichInvoiceRow, gift = false) => {
     if (shop) {
-      const receipt = shopReceipts(queryClient, activeTenant).find(row => row.invoice_id === inv.id);
-      if (!receipt || !printShopReceipt(receipt, gift)) {
+      const copy = shopInvoices(queryClient, activeTenant).find(row => row.invoice_id === inv.id);
+      if (!copy || !(copy.status === "paid" ? printShopReceipt(copy, gift) : printShopCredit(copy))) {
         pushToast({ tone: "warn", title: "Couldn’t open the receipt", detail: "Allow pop-ups and try again." });
       }
       return;
@@ -505,13 +505,13 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
   ], [handleDownloadInvoicePdf, shop]);
 
   const returnAction = useCallback((inv: RichInvoiceRow) => {
-    if (!liveAuthenticated || !canIssueCreditNote || !inv.counterSale || remainingOnReceipt(inv) <= 0) return;
+    if ((!shop && (!liveAuthenticated || !canIssueCreditNote)) || !inv.counterSale || !remainingOnReceipt(inv)) return;
     return { label: "Return", onClick: () => { clearInspected(); setReturnId(inv.id); } };
-  }, [liveAuthenticated, canIssueCreditNote, clearInspected]);
+  }, [liveAuthenticated, shop, canIssueCreditNote, clearInspected]);
 
   const selectInvoice = useCallback((inv: RichInvoiceRow) => {
     setSelectedId(inv.id);
-    if (sampleWork && !inv.counterSale) {
+    if (sampleWork && !shop && !inv.counterSale) {
       setDraftVisitId(inv.id);
       return;
     }
@@ -534,7 +534,8 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
       id: inv.id,
       kind,
       area: "books",
-      title: inv.counterSale ? inv.lines?.[0]?.description || "Counter sale" : inv.customer,
+      title: inv.counterSale?.items ? countOf(inv.counterSale.items.length, "item") :
+        inv.counterSale ? inv.lines?.[0]?.description || "Counter sale" : inv.customer,
       status: {
         label: inv.status,
         tone: inv.status === "Paid" ? "green" : inv.status === "Overdue" ? "red" : "teal",
@@ -544,7 +545,8 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
         {
           title: kind + " " + inv.id,
           actions: (liveAuthenticated || shop) && inv.counterSale ? receiptActions(inv) :
-            liveAuthenticated ? [{ label: "Download PDF", onClick: () => void handleDownloadInvoicePdf(inv) }] : undefined,
+            liveAuthenticated || shop ? [{ label: shop ? "Print credit memo" : "Download PDF",
+              onClick: () => void handleDownloadInvoicePdf(inv) }] : undefined,
           items: [
             { label: "Issued", value: formatShortDate(inv.issueDate, true) },
             { label: exchange ? "Customer charge" : memo ? "Credit issued" : inv.counterSale ? "Receipt total" : "Invoice total", value: amount(inv.total), mono: true },
@@ -565,7 +567,9 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
                 { label: "Collected by", value: inv.customer },
                 { label: "Sales order", value: inv.counterSale.pickup.order_id },
               ] : []),
-              { label: "Sold from", value: inv.counterSale.storage_location },
+              { label: "Sold from", value: inv.counterSale.items
+                  ? [...new Set(inv.counterSale.items.map(item => item.storage_location))].join(", ")
+                  : inv.counterSale.storage_location },
             ] : !memo && !exchange ? [
               { label: "Payments received", value: amount(inv.paid ?? "0"), mono: true },
               { label: "Credits applied", value: amount(inv.credited ?? "0"), mono: true },
@@ -580,7 +584,9 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
           title: "Returns",
           items: inv.counterSale.returns.map(r => ({
             label: formatShortDate(r.date, true) + " · " + r.credit_id,
-            value: r.quantity + (inv.counterSale?.unit === "ea" ? "" : " " + inv.counterSale?.unit),
+            value: inv.counterSale?.items
+              ? r.quantity + " × " + inv.lines?.[(r.line_no ?? 1) - 1]?.description
+              : r.quantity + (inv.counterSale?.unit === "ea" ? "" : " " + inv.counterSale?.unit),
           })),
         }] : []),
         ...visits.map(({ visit, name, location }) => ({
@@ -604,8 +610,8 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
         ...(inv.lines?.length ? [{
           title: memo || exchange ? "Details" : inv.counterSale ? "Items" : "Invoice items",
           actions: takeReturn ? [takeReturn] : undefined,
-          items: inv.lines.map(line => ({
-            label: [!line.is_service && line.part_id, line.description].filter(Boolean).join(" · "),
+          items: inv.lines.map((line, i) => ({
+            label: [inv.counterSale?.items && String(i + 1), !line.is_service && line.part_id, line.description].filter(Boolean).join(" · "),
             value: line.quantity + " × " + amount(line.unit_price),
           })),
         }] : []),
@@ -761,8 +767,8 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
         header: shop ? "Item" : "Customer",
         cell: ({ row: { original: inv } }) => inv.counterSale ? (
           <div>
-            <div>{inv.lines?.[0]?.description}</div>
-            <span className="cell-muted">{inv.counterSale.part_id} · {inv.customer}</span>
+            <div>{inv.lines?.[0]?.description}{inv.counterSale.items && " +" + (inv.counterSale.items.length - 1)}</div>
+            <span className="cell-muted">{inv.counterSale.items ? countOf(inv.counterSale.items.length, "item") : inv.counterSale.part_id} · {inv.customer}</span>
           </div>
         ) : <span>{inv.customer}</span>,
       },
@@ -860,6 +866,10 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
               primary={receipt} secondary={takeReturn ?? gift} overflow={takeReturn ? [gift] : undefined}
             />;
           }
+          if (shop) return <button type="button" className="btn btn-sm" onClick={event => {
+            event.stopPropagation();
+            void handleDownloadInvoicePdf(inv);
+          }}>Print credit memo</button>;
           if (inBrowserSample) return (
             <button type="button" className="btn btn-sm" onClick={event => {
               event.stopPropagation();
@@ -980,7 +990,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
           {shop && invoices.length === 0 && <p>No sales yet. Pick an item from the shelf to record a walk-in sale.</p>}
           {(!inBrowserSample || invoices.length > 0) && <div className="card">
             <div className="card-header">
-              <h2 className="card-title">{shop ? "Paid receipts" : inBrowserSample ? "Posted invoices" : "Invoices and credit memos"}</h2>
+              <h2 className="card-title">{shop ? "Receipts and credits" : inBrowserSample ? "Posted invoices" : "Invoices and credit memos"}</h2>
               <CounterTotals key={activeTenant + asOf} days={days} busy={invoicesQuery.isFetching}
                 failed={invoicesQuery.isError} refresh={() => void invoicesQuery.refetch()}
                 openDocument={id => {

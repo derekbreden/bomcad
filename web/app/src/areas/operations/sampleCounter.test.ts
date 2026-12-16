@@ -4,12 +4,17 @@ import { loadBrowserRecords } from "../../data/browserRecords";
 import { todayIsoDate } from "../../lib/format";
 import { sampleCompanies } from "../../lib/studios";
 import type { LedgerMovementsResponse, SalesOrderDiagnosticsResponse, SalesOrderRecord } from "../../types/domain";
-import { recordSampleMovement } from "./InventorySample";
+import { recordSampleMovement, type SampleLedger } from "./InventorySample";
+import { shipSampleOrder } from "./SampleShipment";
+import { afterReturns, counterDays } from "../books/counterDays";
+import { extractLiveInvoices } from "../books/MoneyInView";
 import { releaseSampleHold, saveSampleOrder } from "./SalesSampleOrders";
 import { orderCheckout } from "./counterCheckout";
 import { sampleMargin, type SampleDelivery } from "./sampleMargin";
-import { pickupAtCounter, printShopReceipt, sellAtCounter, shopReceipts } from "./sampleCounter";
-import type { SaleRequest } from "../../types/counter";
+import {
+  pickupAtCounter, printShopCredit, printShopReceipt, returnToShop, sellAtCounter, sellBasket, shopInvoices, shopReceipts,
+} from "./sampleCounter";
+import type { BasketRequest, SaleRequest } from "../../types/counter";
 import * as paper from "../books/components/booksExportUtils";
 
 const { slug, code } = sampleCompanies.smb_general;
@@ -145,6 +150,7 @@ it("releases a trial hold without taking payment, and never revives a cancelled 
     ["sales-order-diagnostics", slug, order.id, code])!;
   expect(orderCheckout(slug, code, undefined, order.id, query(), true).offer?.taxRate).toBe("7.5");
   expect(() => sellAtCounter(client, slug, light, sale)).toThrow(/order/);
+  expect(() => shipSampleOrder(client, slug, code, order.id)).toThrow(/pickup/);
   releaseSampleHold(client, slug, order);
   expect(query().order.status).toBe("cancelled");
   expect(orderCheckout(slug, code, undefined, order.id, query(), true).offer).toBeUndefined();
@@ -153,4 +159,191 @@ it("releases a trial hold without taking payment, and never revives a cancelled 
   expect(() => pickupAtCounter(client, slug, order.id, { ...sale, customer_id: "Nell", quantity: "4",
     amount_paid: "96", order_version: 1, line_no: 1, confirmed: true })).toThrow();
   expect(sellAtCounter(client, slug, light, sale).invoice_id).toBe(sale.receipt_id);
+});
+
+const tube = { partId: "TUBE-700", name: "700c tube · Presta valve", unit: "ea" };
+const buyer = { customer_id: "NELL", customer_name: "Nell West" };
+const first = { part_id: light.partId, storage_location: sale.storage_location, quantity: "1", unit_price: "24" };
+const second = { part_id: tube.partId, storage_location: "Tires", quantity: "2", unit_price: "12.45" };
+const basket: BasketRequest = {
+  company: code, date: sale.date, plant: sale.plant, receipt_id: "RC-10", currency: "USD", payment: "card",
+  tax_rate: "8.25", amount_paid: "78.91", lines: [first, second, first],
+};
+const returned = {
+  ...buyer, company: code, date: sale.date, source_receipt_id: basket.receipt_id, credit_id: "CM-1",
+  source_receipt_line: 2, amount: "12.45", tax_amount: "1.02",
+  rma_restock: { part_id: tube.partId, quantity: "1", destination: "fg" },
+};
+const days = (client: QueryClient) => counterDays(extractLiveInvoices(shopInvoices(client, slug))!);
+const shelf = (client: QueryClient) => client.getQueryData<SampleLedger>(["ledger-stock", slug])!;
+
+it("keeps each shelf issue and rounded return on its receipt line, including repeated items", () => {
+  const { client, moves } = store();
+  const print = vi.spyOn(paper, "printLedgerTable").mockReturnValue(true);
+  const items = [light, tube, light];
+  const receipt = sellBasket(client, slug, items, basket);
+  expect(sellBasket(client, slug, items, basket)).toEqual(receipt);
+  expect(receipt).toMatchObject({ grand_total: "78.91", tax_amount: "6.01", subtotal: "72.90", amount_paid: "78.91" });
+  expect(receipt.counter_sale).not.toHaveProperty("part_id");
+  const issues = moves().filter(m => m.counter_receipt?.id === basket.receipt_id).reverse();
+  expect(issues.map(m => [m.part_id, m.qty, m.date])).toEqual([
+    [light.partId, "-1", sale.date], [tube.partId, "-2", sale.date], [light.partId, "-1", sale.date],
+  ]);
+  expect(receipt.counter_sale).toMatchObject({ total_cost: "30.00", items: [
+    { stock_event_id: issues[0].id, part_id: light.partId, tax_amount: "1.98" },
+    { stock_event_id: issues[1].id, part_id: tube.partId, tax_amount: "2.05", total_cost: "7.50" },
+    { stock_event_id: issues[2].id, part_id: light.partId, tax_amount: "1.98" },
+  ] });
+  printShopReceipt(receipt, true);
+  printShopReceipt(receipt, false);
+  expect(print.mock.calls[0][0].rows).toEqual([[light.name, "1"], [tube.name, "2"], [light.name, "1"]]);
+  expect(print.mock.calls[1][0].rows).toContainEqual([tube.name, "2", "$12.45", "$24.90"]);
+  expect(() => sellBasket(client, slug, [tube, light, light], { ...basket, lines: [second, first, first] })).toThrow(/different sale/);
+  const snapshot = moves();
+  for (const bad of [
+    { source_receipt_line: undefined }, { source_receipt_line: 1 }, { source_receipt_line: 4 }, { tax_amount: "1.03" },
+    { rma_restock: { ...returned.rma_restock, destination: "scrap" } }, { date: todayIsoDate(-1) },
+    { customer_name: "Walk-in" }, { credit_id: basket.receipt_id }, { company: "US02" },
+  ]) expect(() => returnToShop(client, slug, { ...returned, ...bad })).toThrow();
+  expect(moves()).toBe(snapshot);
+  const memo = returnToShop(client, slug, returned);
+  expect(returnToShop(client, slug, returned)).toEqual(memo);
+  expect(memo).toMatchObject({ status: "credit_open", grand_total: "-13.47", tax_amount: "-1.02", open_amount: "-13.47" });
+  const hold = { ...returned, tax_amount: "1.03", rma_restock: { ...returned.rma_restock, destination: "quarantine" } };
+  expect(() => returnToShop(client, slug, hold)).toThrow(/credit number/);
+  const other = returnToShop(client, slug, { ...hold, credit_id: "CM-2" });
+  expect(other.open_amount).toBe("-13.48");
+  expect(() => returnToShop(client, slug, { ...hold, credit_id: "CM-3" })).toThrow();
+  const tubes = shelf(client).positions.filter(p => p.part_id === tube.partId);
+  expect(tubes).toMatchObject([
+    { on_hand: "11", available: "11", bucket: { kind: "unrestricted" } },
+    { on_hand: "1", available: "0", total_value: "3.75", bucket: { kind: "quarantine" } },
+  ]);
+  expect(Number(shelf(client).total_value) - Number(shelf(client).unrestricted_value)).toBeCloseTo(3.75);
+  expect(moves().slice(0, 2)).toMatchObject([{ reference: "CM-2", sloc: "Tires" }, { reference: "CM-1", sloc: "Tires" }]);
+  expect(shopReceipts(client, slug)[0].counter_sale.returns?.map(r => r.line_no)).toEqual([2, 2]);
+  expect(days(client)[0]).toMatchObject({ card: 7891n, cash: 0n, credit: 2695n, taxReturned: 205n, unresolved: [] });
+  expect(afterReturns(days(client)[0])).toMatchObject({ total: 5196n, beforeTax: 4800n });
+  expect(() => sellAtCounter(client, slug, tube, { ...sale, ...second, quantity: "12", amount_paid: "149.40" })).toThrow();
+  expect(() => returnToShop(client, slug, { ...returned, source_receipt_line: 3, credit_id: "CM-4",
+    amount: "24", tax_amount: "1.98", rma_restock: { ...returned.rma_restock, part_id: light.partId },
+  })).not.toThrow();
+  expect(shopReceipts(client, slug)[0].counter_sale.returns?.at(-1)?.line_no).toBe(3);
+});
+
+function exchange(client: QueryClient) {
+  sellAtCounter(client, slug, light, { ...sale, tax_rate: "8.25", amount_paid: "25.98" });
+  const request = { ...returned, source_receipt_id: sale.receipt_id, source_receipt_line: undefined,
+    amount: "24", tax_amount: "1.98", rma_restock: { ...returned.rma_restock, part_id: light.partId } };
+  const memo = returnToShop(client, slug, request);
+  const credit = { ...buyer, available: "25.98", amount: "12.45", credit_id: memo.invoice_id };
+  return { request, credit };
+}
+
+it("spends a returned light on a tube and keeps the exact change on the next split purchase", () => {
+  const { client, moves } = store();
+  const print = vi.spyOn(paper, "printLedgerTable").mockReturnValue(true);
+  const { request, credit } = exchange(client);
+  const replacement: SaleRequest = { ...sale, ...second, quantity: "1", receipt_id: "TUBE-1",
+    amount_paid: "12.45", payment: "credit", credit };
+  const before = moves();
+  for (const bad of [
+    { credit: { ...credit, customer_id: "OTHER" } }, { credit: { ...credit, customer_name: "Ada" } },
+    { credit: { ...credit, available: "24" } }, { credit: { ...credit, amount: "12.46" } },
+    { date: todayIsoDate(-1) }, { payment: "card" as const }, { cash_tendered: "1" }, { receipt_id: credit.credit_id },
+  ]) expect(() => sellAtCounter(client, slug, tube, { ...replacement, ...bad })).toThrow();
+  expect(moves()).toBe(before);
+  const paid = sellAtCounter(client, slug, tube, replacement);
+  expect(paid).toMatchObject({ ...buyer, amount_paid: "0.00", amount_credited: "12.45", grand_total: "12.45" });
+  expect(returnToShop(client, slug, request)).toMatchObject({ status: "credit_open", open_amount: "-13.53" });
+  expect(sellAtCounter(client, slug, tube, replacement)).toEqual(paid);
+  expect(() => sellAtCounter(client, slug, tube, { ...replacement, receipt_id: "STALE" })).toThrow(/credit/);
+  const split = { ...sale, credit: { ...credit, available: "13.53", amount: "13.53" }, receipt_id: "SPLIT", cash_tendered: "20" };
+  expect(() => sellAtCounter(client, slug, light, { ...split, cash_tendered: "10" })).toThrow(/cash/);
+  const later = sellAtCounter(client, slug, light, split);
+  expect(later).toMatchObject({ amount_paid: "10.47", amount_credited: "13.53", grand_total: "24.00" });
+  expect(sellAtCounter(client, slug, light, split)).toEqual(later);
+  expect(sellAtCounter(client, slug, tube, replacement)).toEqual(paid);
+  expect(() => sellAtCounter(client, slug, light, { ...split, receipt_id: "SPENT" })).toThrow();
+  const memo = returnToShop(client, slug, request);
+  expect(memo).toMatchObject({ status: "applied", open_amount: "0.00" });
+  expect(shopInvoices(client, slug)).toHaveLength(4);
+  expect(shopReceipts(client, slug)).toHaveLength(3);
+  expect(days(client)[0]).toMatchObject({ cash: 3645n, card: 0n, credit: 2598n, creditUsed: 2598n, unresolved: [] });
+  expect(afterReturns(days(client)[0])).toMatchObject({ total: 3645n, tax: 0n });
+  printShopReceipt(paid, false);
+  printShopReceipt(later, false);
+  printShopReceipt(later, true);
+  printShopCredit(memo);
+  expect(print.mock.calls[0][0].rows).toContainEqual(["Credit left", "", "", "$13.53"]);
+  expect(JSON.stringify(print.mock.calls[0][0])).not.toMatch(/by card|by cash/i);
+  expect(print.mock.calls[1][0].rows.slice(-3)).toEqual([
+    ["Paid by cash", "", "", "$10.47"], ["Cash received", "", "", "$20.00"], ["Change", "", "", "$9.53"],
+  ]);
+  expect(JSON.stringify(print.mock.calls[2][0])).not.toMatch(/\$|credit|Nell|CM-1|cash|tax/i);
+  expect(print.mock.calls[3][0].rows.at(-1)).toEqual(["Credit left", "", "$0.00"]);
+  const next = { ...returned, source_receipt_id: paid.invoice_id, source_receipt_line: 1, credit_id: "CM-3", tax_amount: "0" };
+  expect(() => returnToShop(client, slug, { ...next, customer_id: "OTHER" })).toThrow();
+  expect(returnToShop(client, slug, next)).toMatchObject({ ...buyer, open_amount: "-12.45" });
+});
+
+it("rechecks every repeated pick against current stock and commitments before using credit", () => {
+  const { client, moves } = store();
+  const { credit } = exchange(client);
+  const entry: BasketRequest = {
+    ...basket, lines: [{ ...first, quantity: "2" }, { ...first, quantity: "2" }], tax_rate: "0",
+    amount_paid: "96", credit: { ...credit, amount: credit.available },
+  };
+  saveSampleOrder(client, slug, {
+    id: "SO-MAE", company: code, plant_id: sale.plant, customer_id: "MAE", order_date: sale.date, currency: "USD",
+    status: "confirmed", lines: [{ line_no: 1, item_id: light.partId, description: light.name, unit: "ea",
+      qty_ordered: "1", unit_price: "24" }],
+  });
+  const before = { moves: moves(), ledger: shelf(client), invoices: shopInvoices(client, slug) };
+  expect(() => sellBasket(client, slug, [light, light], entry)).toThrow(/order/);
+  expect(() => sellBasket(client, slug, [light, light], {
+    ...entry, lines: [first, { ...first, storage_location: "Other" }], amount_paid: "48",
+  })).toThrow(/location/);
+  expect(moves()).toBe(before.moves);
+  expect(shelf(client)).toBe(before.ledger);
+  expect(shopInvoices(client, slug)).toBe(before.invoices);
+  const active = { ...entry, lines: [first, entry.lines[1]], amount_paid: "72" };
+  const ok = sellBasket(client, slug, [light, light], active);
+  expect(ok.amount_paid).toBe("46.02");
+  expect(sellBasket(client, slug, [light, light], active)).toEqual(ok);
+  expect(() => sellAtCounter(client, slug, light, { ...sale, receipt_id: "STALE" })).toThrow(/order/);
+  expect(days(client)[0]).toMatchObject({ cash: 2598n, card: 4602n, creditUsed: 2598n, unresolved: [] });
+});
+
+it("ties a credit-paid pickup and its return to one customer, receipt and order margin", () => {
+  const { client, moves } = store();
+  const { credit } = exchange(client);
+  const order: SalesOrderRecord = {
+    id: "SO-NELL", company: code, plant_id: sale.plant, customer_id: buyer.customer_id, order_date: sale.date,
+    requested_date: sale.date, currency: sale.currency, status: "confirmed", payment_terms_days: 0,
+    lines: [{ line_no: 1, item_id: tube.partId, description: tube.name, unit: "ea", qty_ordered: "1",
+      unit_price: "12.45", configuration_json: { pickup_hold: { staff_note: "Fit the valve." } } }],
+  };
+  client.setQueryData(["master-customers-cpq", slug], { items: [{ data: { id: buyer.customer_id, name: buyer.customer_name } }] });
+  saveSampleOrder(client, slug, order);
+  const pickup = { ...sale, ...second, quantity: "1", customer_id: buyer.customer_id, line_no: 1, order_version: 1,
+    receipt_id: "PICKUP", amount_paid: "12.45", confirmed: true as const, payment: "credit" as const, credit };
+  expect(() => pickupAtCounter(client, slug, order.id, { ...pickup, customer_id: "OTHER" })).toThrow();
+  const paid = pickupAtCounter(client, slug, order.id, pickup);
+  expect(pickupAtCounter(client, slug, order.id, pickup)).toEqual(paid);
+  expect(JSON.stringify(paid)).not.toContain("Fit the valve.");
+  expect(moves()[0]).toMatchObject({ qty: "-1", counter_receipt: { id: "PICKUP", order_id: order.id, date: sale.date } });
+  const margin = () => sampleMargin(client.getQueryData<SalesOrderDiagnosticsResponse>(
+    ["sales-order-diagnostics", slug, order.id, code])!.order,
+    client.getQueryData<SampleDelivery[]>(["sample-deliveries", slug, code, order.id])!, []);
+  expect(margin()).toMatchObject({ invoiced: "12.45", credits: "0", goods_cost: "3.75" });
+  expect(margin().entries.some(row => row.kind === "receipt")).toBe(false);
+  const back = { ...returned, source_receipt_id: "PICKUP", credit_id: "CM-PICKUP", source_receipt_line: 1, tax_amount: "0" };
+  expect(() => returnToShop(client, slug, { ...back, customer_id: "OTHER" })).toThrow(/Nell/);
+  returnToShop(client, slug, back);
+  returnToShop(client, slug, back);
+  expect(margin()).toMatchObject({ credits: "12.45", return_cost_change: "-3.75", contribution: "0" });
+  expect(margin().entries.filter(row => row.kind === "credit")).toHaveLength(1);
+  expect(moves().filter(row => row.reference === back.credit_id)).toHaveLength(1);
+  expect(days(client)[0]).toMatchObject({ cash: 2598n, card: 0n, creditUsed: 1245n, credit: 3843n, unresolved: [] });
 });

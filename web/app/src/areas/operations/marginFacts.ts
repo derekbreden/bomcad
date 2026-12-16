@@ -21,8 +21,16 @@ export function postedMargin(tenant: string, order: OrderKey) {
   return { path, invoicePath: orderPath + "/invoice", options };
 }
 
+export function estimatedDelivery(view: Margin, sample: boolean) {
+  return sample && !Number(view.invoiced);
+}
+
+export function deliverySales(view: Margin, sample: boolean) {
+  return estimatedDelivery(view, sample) ? Number(view.delivered_value) : Number(view.invoiced) - Number(view.credits);
+}
+
 export function deliveryResult(view: Margin, sample: boolean) {
-  if (!sample) return view.contribution != null ? Number(view.contribution) : undefined;
+  if (!estimatedDelivery(view, sample)) return view.contribution != null ? Number(view.contribution) : undefined;
   const covered = view.entries.some(e => e.kind === "shipment") &&
     view.lines.every(l => Number(l.uncosted) === 0) && !view.gaps.length;
   if (covered) return Number(view.delivered_value) - Number(view.goods_cost) - Number(view.additional_cost);
@@ -48,7 +56,7 @@ export function changes(view: Margin, order: SalesOrderRecord, sample: boolean, 
   const projectedCost = delivered - Number(view.delivered_estimate);
   const unitImpact = projectedCost - allowance - Number(view.goods_cost);
   const rows = [
-    { name: "Invoice price", amount: sample ? 0 : Number(view.invoiced) - delivered },
+    { name: "Invoice price", amount: estimatedDelivery(view, sample) ? 0 : Number(view.invoiced) - delivered },
     { name: "Customer credits", amount: -Number(view.credits) },
     { name: unitImpact < 0 ? "Higher direct costs" : "Lower direct costs", amount: unitImpact },
     { name: "Returns and replacements", amount: -Number(view.return_cost_change) },
@@ -105,7 +113,7 @@ export function orderBatch(order: SalesOrderRecord, view: Margin, sample: boolea
     cost: view.estimated_cost == null ? undefined : Number(view.estimated_cost),
     estimate: view.estimated_margin == null ? undefined : Number(view.estimated_margin),
     materialsOnly: view.materials_only, expected: delivered && view.delivered_estimate != null ? Number(view.delivered_estimate) : undefined,
-    result, sales: result == null ? undefined : sample ? Number(view.delivered_value) : Number(view.invoiced) - Number(view.credits),
+    result, sales: result == null ? undefined : deliverySales(view, sample),
     cash: payments.length ? payments.reduce((sum, e) => sum + Number(e.amount), 0) : undefined,
     status: order.status === "cancelled" ? "Cancelled" : view.gaps.length ? "Review records" : !delivered ? "Unshipped"
       : unbilled ? "Unbilled" : uncosted ? "Missing cost" : undefined,

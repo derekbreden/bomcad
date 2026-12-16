@@ -1,6 +1,6 @@
 import type { SalesOrderRecord } from "../../types/domain";
 import { priceStudy } from "../engineering/quoteStudy";
-import { batchAllowance, changes, deliveryResult, type Margin } from "./marginFacts";
+import { batchAllowance, changes, deliveryResult, deliverySales, type Margin } from "./marginFacts";
 import { nonStock } from "./SalesQuoteModel";
 import type { QuoteEntry } from "./SalesQuoteInput";
 
@@ -20,7 +20,7 @@ export function previousResult(order: SalesOrderRecord, view: Margin, sample: bo
   const delivered = order.lines.some(l => Number(l.qty_shipped) > 0);
   const returned = Number(view.return_cost_change) !== 0 ||
     view.entries.some(e => ["replacement", "scrapped", "restocked", "exchange"].includes(e.kind));
-  const sales = sample ? Number(view.delivered_value) : Number(view.invoiced) - Number(view.credits);
+  const sales = deliverySales(view, sample);
   const result = deliveryResult(view, sample);
   const status = order.status === "cancelled" ? "Cancelled" : !delivered ? "No delivery recorded" :
     view.gaps.length ? view.gaps[0] : !complete ? "Partly delivered" : returned ? "Returns or replacements" :

@@ -6,24 +6,46 @@ export interface CounterCredit {
   available: string;
 }
 
-export interface CounterSale {
-  pickup?: { order_id: string; line_no: number; shipment_id: string; order_version: number };
-  returns?: { credit_id: string; date: string; quantity: string }[];
-  company: string;
-  currency: string;
+interface SaleStock {
   part_id: string;
-  plant: string;
   storage_location: string;
   lot_id?: string;
   serial_no?: string;
+}
+
+interface CounterStock extends SaleStock {
   stock_event_id: string;
   unit: string;
   unit_cost: string;
+}
+
+export interface CounterItemLine extends CounterStock {
   total_cost: string;
+  subtotal: string;
+  tax_amount: string;
+}
+
+interface Tender {
+  company: string;
+  currency: string;
+  plant: string;
   payment: "cash" | "card" | "credit";
   credit?: CounterCredit;
   cash_tendered?: string;
   tax_rate: string;
+}
+
+export type CounterSale = Tender & {
+  pickup?: { order_id: string; line_no: number; shipment_id: string; order_version: number };
+  returns?: { credit_id: string; date: string; quantity: string; line_no?: number }[];
+  total_cost: string;
+} & ((CounterStock & { items?: never }) | ({ items: CounterItemLine[] } & { [K in keyof CounterStock]?: never }));
+
+export interface ReceiptLine {
+  description: string;
+  part_id?: string;
+  quantity: string;
+  unit_price: string;
 }
 
 export interface Receipt {
@@ -37,26 +59,24 @@ export interface Receipt {
   amount_paid: string;
   customer_id?: string;
   customer_name: string;
-  lines: [{ description: string; quantity: string; unit_price: string }];
+  lines: ReceiptLine[];
 }
 
-export interface SaleRequest {
-  receipt_id: string;
-  date: string;
-  currency: string;
-  company: string;
-  part_id: string;
-  plant: string;
-  storage_location: string;
-  lot_id?: string;
-  serial_no?: string;
+export interface SaleLine extends SaleStock {
   quantity: string;
   unit_price: string;
-  tax_rate: string;
+}
+
+interface CounterRequest extends Tender {
+  receipt_id: string;
+  date: string;
   amount_paid: string;
-  payment: CounterSale["payment"];
-  credit?: CounterCredit;
-  cash_tendered?: string;
+}
+
+export type SaleRequest = CounterRequest & SaleLine;
+
+export interface BasketRequest extends CounterRequest {
+  lines: SaleLine[];
 }
 
 export interface PickupRequest extends SaleRequest {

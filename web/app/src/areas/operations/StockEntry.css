@@ -11,6 +11,13 @@
   margin: 12px auto;
   padding: clamp(16px, 3vw, 30px);
 }
+.basket-item { display: grid; min-width: 0; gap: 10px; }
+.basket-item + .basket-item { border-top: 1px solid var(--line-default); padding-top: 14px; }
+.basket-item .btn-link, .basket-add { min-height: 32px; }
+.basket-add { align-self: start; justify-self: start; }
+@media (pointer: coarse) {
+  .basket-item .btn-link, .basket-add { min-height: 44px; }
+}
 .stock-entry h2 { margin: 0 0 4px; font-size: 17px; font-weight: 600; }
 .stock-entry .stock-entry-pair { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); }
 .stock-entry label.field, .stock-entry .count-previous {

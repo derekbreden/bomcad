@@ -38,6 +38,7 @@ import { OpeningStock } from "./OpeningStock";
 import { formatQty, shelfBalance, shelfLocations, stockLabel } from "./shelfAvailability";
 import { extractLiveStock, normalizeBucket, shelfQueries } from "./shelfData";
 import { formatItemCategoryLabel, shelfMatch } from "./shelfSearch";
+import { counterKey, pendingSale } from "./counterCheckout";
 import { CounterSaleDrawer, counterShelves, type CounterItem } from "./CounterSale";
 import { useTransferRequest } from "./useTransferRequest";
 import { DrawerModal } from "../../components/DrawerModal";
@@ -3269,6 +3270,24 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     return price && parseDecimal(price) > 0 ? price : "";
   };
 
+  const waiting = liveAuthenticated && pendingSale(counterKey(activeTenant, activeCompany, authUser?.email))?.request;
+  const waitingPart = waiting && ("lines" in waiting ? waiting.lines[0]?.part_id : waiting.part_id);
+  const findForSale = (search: string, plant: string, exclude: Set<string>) => {
+    const matches = shelfMatch(search);
+    const results: CounterItem[] = [];
+    for (const row of shelfRows) {
+      if (exclude.has(row.partId) || row.available <= 0 || !matches(row) || !itemEntryById.has(row.partId)
+          || !["purchased", "manufactured", "raw_bar_stock"].includes(row.itemKind)) continue;
+      const shelves = counterShelves(row.positions, row.availability.supply)
+        .filter(source => source.plant === plant && Number(source.available) > 0);
+      if (shelves.length) results.push({
+        partId: row.partId, name: row.name, unit: row.unit, price: sellingPrice(row.partId), shelves,
+      });
+      if (results.length >= 12) break;
+    }
+    return results;
+  };
+
   const openShelfOrder = (id: string) => {
     clearInspected();
     emitNavHints({ "bomcad.sales.tab": "orders", "bomcad.sales.focusOrderId": id });
@@ -3826,10 +3845,10 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
 
       {subtab === "shelf" && (
         <div data-testid="inv-shelf-panel" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
-          {selling && (selling.hold ? canHold : canSellHere) && <CounterSaleDrawer key={activeTenant} item={selling} hold={selling.hold}
+          {selling && (selling.hold ? canHold : canSellHere) && <CounterSaleDrawer key={activeTenant} item={selling} hold={selling.hold} find={findForSale}
             company={activeCompany} currency={companyCurrency}
             onClose={() => setSelling(null)}
-            onOrder={plant => startOrder(selling.partId, plant || shelfPlantFilter)}
+            onOrder={(plant, part) => startOrder(part || selling.partId, plant || shelfPlantFilter)}
             onSaved={() => { setSelectedId(selling.partId); if (!inBrowserSample) void invalidateInventoryQueries(); }}
           />}
           {counting && (countItem ? canCount || sampleParts.has(countItem.partId) : canAddItem) && countForm(false)}
@@ -3993,7 +4012,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                       });
                       const sell: RowActionItem | undefined = inBrowserSample || (liveAuthenticated && caps.can_write_sales && !caps.is_agent)
                         ? {
-                            label: "Sell",
+                            label: counter && waitingPart === row.partId ? "Check payment" : "Sell",
                             testId: `shelf-sell-${row.partId}`,
                             title: counter ? `Sell ${row.name} at the counter` : `Start a sales order for ${row.name}`,
                             onClick: () => {
@@ -4002,13 +4021,14 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                             },
                           }
                         : undefined;
-                      const pickup = row.available === 0 && orders.length > 0 && row.onHand > 0;
+                      const pickup = row.available <= 0 && orders.length > 0 && row.onHand > 0;
                       const openOrders: RowActionItem | undefined = orders.length ? {
                         label: singleOrder ? "Open order" : "View orders",
                         testId: `shelf-orders-${row.partId}`,
                         onClick: () => singleOrder ? openShelfOrder(singleOrder) : inspectShelfRow(row),
                       } : undefined;
-                      const counterAction = pickup ? openOrders : sell;
+                      const unavailable = counter && row.available <= 0 && waitingPart !== row.partId;
+                      const counterAction = pickup && waitingPart !== row.partId ? openOrders : unavailable ? undefined : sell;
                       const hold: RowActionItem | undefined = canHold && stockedItem && row.available > 0 ? {
                         label: "Hold", title: "Hold for pickup", testId: `shelf-hold-${row.partId}`, onClick: () => atCounter(true),
                       } : undefined;

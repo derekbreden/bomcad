@@ -4,6 +4,7 @@ import { countOf, formatMoney, formatShortDate } from "../../../lib/format";
 import { afterReturns, countCash, type CounterDay } from "../counterDays";
 import { moneyString } from "../receiptAmounts";
 import { printLedgerTable } from "./booksExportUtils";
+import { CountDraft, useCountDraft } from "./CountDraft";
 import "./creditForm.css";
 
 interface Props {
@@ -22,6 +23,8 @@ function label(day: CounterDay) {
 export function CounterTotals({ days, busy, failed, refresh, openDocument, triggerLabel = "Counter totals" }: Props) {
   const [key, setKey] = useState("");
   const day = days.find(item => item.key === key);
+  const draft = useCountDraft(day, "Cash");
+  const ready = !busy && !failed && !day?.unresolved.length;
   const close = () => setKey("");
   if (!days.length) return null;
   return <>
@@ -32,7 +35,7 @@ export function CounterTotals({ days, busy, failed, refresh, openDocument, trigg
           {busy ? "Updating…" : "Refresh receipts"}
         </button>
         <button type="submit" className="btn btn-primary" form="drawer-count"
-          disabled={failed || busy || !!day.unresolved.length}>Print count</button>
+          disabled={!ready || draft.changed}>Print count</button>
       </>}>
       <div className="credit-form">
         {days.length > 1 && <div className="field">
@@ -43,23 +46,23 @@ export function CounterTotals({ days, busy, failed, refresh, openDocument, trigg
         </div>}
         {failed && <div role="alert">Couldn’t update this count. Refresh receipts to try again.</div>}
         {day.unresolved.length > 0 && <div role="alert">Check the amounts on {day.unresolved.join(", ")} before counting cash.</div>}
-        <CashCount day={day} key={key} onOpen={id => { close(); openDocument(id); }} />
+        <CashCount day={day} key={key} draft={draft} ready={ready} onOpen={id => { close(); openDocument(id); }} />
       </div>
     </DrawerModal>}
   </>;
 }
 
-function CashCount({ day, onOpen }: { day: CounterDay; onOpen: (id: string) => void }) {
-  const [opening, setOpening] = useState("");
-  const [counted, setCounted] = useState("");
-  const [removed, setRemoved] = useState("");
+function CashCount({ day, onOpen, draft, ready }: {
+  day: CounterDay; onOpen: (id: string) => void; draft: ReturnType<typeof useCountDraft>; ready: boolean;
+}) {
+  const { opening, counted, removed } = draft.count;
   const [printError, setPrintError] = useState(false);
   const { cash, card, credit, creditUsed, tax, entries, currency, digits } = day;
   const net = afterReturns(day);
   const totals = countCash(day, opening, removed, counted);
   const { start, end, expected, variance } = totals;
   const money = (value: bigint) => formatMoney(moneyString(value, digits), currency);
-  const difference = variance === null ? "" : variance === 0n ? "Cash matches" :
+  const difference = !ready || draft.changed || variance === null ? "" : variance === 0n ? "Cash matches" :
     variance < 0n ? money(-variance) + " short" : money(variance) + " over";
   const summary = [
     ["Cash received", money(cash)], ["Card payments", money(card)],
@@ -78,9 +81,9 @@ function CashCount({ day, onOpen }: { day: CounterDay; onOpen: (id: string) => v
   }
   function printCount(event: React.FormEvent) {
     event.preventDefault();
-    if (variance === null || start === null || end === null || totals.removed === null || expected === null) return;
+    if (!difference || start === null || end === null || totals.removed === null || expected === null) return;
     setPrintError(!printLedgerTable({
-      title: "Counter totals", subtitle: label(day),
+      title: "Counter totals · Draft count", subtitle: label(day),
       headers: ["Record", "Details", "Amount"], rightAlignCols: [2],
       rows: [
         ...summary.map(([name, amount]) => [name, "", amount]),
@@ -90,11 +93,11 @@ function CashCount({ day, onOpen }: { day: CounterDay; onOpen: (id: string) => v
       ],
     }));
   }
-  function field(id: string, title: string, value: string, update: (value: string) => void, optional = false) {
+  function field(id: string, title: string, name: "opening" | "removed" | "counted", optional = false) {
     return <div className="field">
       <label htmlFor={id}>{title}</label>
       <input id={id} className="input" inputMode="decimal" required={!optional} placeholder={optional ? "0" : undefined}
-        value={value} autoComplete="off" onChange={e => update(e.target.value)}
+        value={draft.count[name]} autoComplete="off" onChange={e => draft.update(name, e.target.value)}
         pattern={digits ? "[0-9]{1,12}(\\.[0-9]{1," + digits + "})?" : "[0-9]{1,12}"} />
     </div>;
   }
@@ -103,13 +106,14 @@ function CashCount({ day, onOpen }: { day: CounterDay; onOpen: (id: string) => v
       <dt>{title}</dt><dd className="money">{amount}</dd>
     </Fragment>)}</dl>
     <div className="form-line-grid">
-      {field("cash-opening", "Opening cash", opening, setOpening)}
-      {field("cash-out", "Cash taken out", removed, setRemoved, true)}
-      {field("cash-count", "Counted cash", counted, setCounted)}
+      {field("cash-opening", "Opening cash", "opening")}
+      {field("cash-out", "Cash taken out", "removed", true)}
+      {field("cash-count", "Counted cash", "counted")}
     </div>
-    {expected !== null && expected < 0n && <div role="alert">Cash taken out exceeds the opening cash and cash sales.</div>}
+    <CountDraft draft={draft} ready={ready} />
+    {ready && expected !== null && expected < 0n && <div role="alert">Cash taken out exceeds the opening cash and cash sales.</div>}
     <dl role="status">
-      <dt>Expected cash</dt><dd>{expected !== null && expected >= 0n ? money(expected) : "—"}</dd>
+      <dt>Expected cash</dt><dd>{ready && expected !== null && expected >= 0n ? money(expected) : "—"}</dd>
       {difference && <><dt>Drawer count</dt><dd>{difference}</dd></>}
     </dl>
     {printError && <div role="alert">Couldn’t open the count. Allow pop-ups and try again.</div>}

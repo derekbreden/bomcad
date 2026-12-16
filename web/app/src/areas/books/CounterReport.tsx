@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Printer, RefreshCw } from "lucide-react";
 import { bomcadApi } from "../../api/client";
@@ -6,8 +6,9 @@ import { inBrowserSample } from "../../lib/browserSample";
 import { countOf, formatMoney, formatShortDate, todayIsoDate } from "../../lib/format";
 import { emitNavHints } from "../../lib/navHints";
 import { useAppState } from "../../state/AppStateContext";
-import { shopReceipts } from "../operations/sampleCounter";
+import { shopInvoices } from "../operations/sampleCounter";
 import { extractLiveInvoices } from "./MoneyInView";
+import { CountDraft, useCountDraft } from "./components/CountDraft";
 import { CounterTotals } from "./components/CounterTotals";
 import { printLedgerTable } from "./components/booksExportUtils";
 import { afterReturns, counterDays, type CounterDay } from "./counterDays";
@@ -21,7 +22,7 @@ export function useCounterReport(enabled: boolean) {
   return useQuery({
     queryKey: ["books-invoices", activeTenant, date, company, "counter-report"],
     queryFn: async () => {
-      const records = inBrowserSample ? shopReceipts(client, activeTenant) :
+      const records = inBrowserSample ? shopInvoices(client, activeTenant) :
         await bomcadApi.booksOp<unknown>(activeTenant, "books.invoices.list", { company, as_of: date });
       const invoices = extractLiveInvoices(records);
       if (!invoices) throw new Error("Couldn’t read the receipts.");
@@ -81,7 +82,9 @@ function SalesDay({ day, invoices, name, busy, refresh }: {
   day: CounterDay; invoices: Invoices; name: string; busy: boolean; refresh: () => void;
 }) {
   const { navigate } = useAppState();
-  const [batch, setBatch] = useState("");
+  const draft = useCountDraft(day, "Card");
+  const terminalInput = useRef<HTMLInputElement>(null);
+  const batch = draft.count.counted;
   const [printError, setPrintError] = useState(false);
   const { cash, card, creditUsed, credit, tax, digits, currency } = day;
   const records = new Map(invoices.map(row => [row.id, row]));
@@ -90,8 +93,10 @@ function SalesDay({ day, invoices, name, busy, refresh }: {
   const issued = day.entries.flatMap(({ id, amount, source }) => {
     if (!source) return [];
     const sale = records.get(source);
-    const quantity = sale?.counterSale?.returns?.find(item => item.credit_id === id)?.quantity;
-    const item = sale?.lines?.[0]?.description || sale?.counterSale?.part_id;
+    const returned = sale?.counterSale?.returns?.find(item => item.credit_id === id);
+    const quantity = returned?.quantity;
+    const line = sale?.lines?.[(returned?.line_no ?? 1) - 1];
+    const item = line?.description || line?.part_id || sale?.counterSale?.part_id;
     return [{ id, amount, source, date: formatShortDate(sale?.issueDate, true),
       item: item && quantity ? quantity + " × " + item : item }];
   });
@@ -99,7 +104,8 @@ function SalesDay({ day, invoices, name, busy, refresh }: {
   const { gross } = net;
   const complete = day.unresolved.length === 0;
   const terminal = decimal(batch.trim(), digits);
-  const variance = terminal === null ? null : terminal - card;
+  const variance = !complete || busy || draft.changed || terminal === null ? null : terminal - card;
+  const canPrint = complete && !busy && (!batch || variance !== null);
   const match = variance === null ? "" : !variance ? "Card totals match" :
     variance < 0n ? amount(-variance) + " short" : amount(variance) + " over";
   const openDocument = (id: string) => {
@@ -135,6 +141,7 @@ function SalesDay({ day, invoices, name, busy, refresh }: {
     ["After returns with tax", net.total] as const, ["Tax after returns", net.tax] as const,
   ] : summary;
   function print() {
+    if (!canPrint) return;
     const table = printLedgerTable({
       title: "Daily counter report" + (inBrowserSample ? " · Sample" : ""),
       subtitle: [name, day.company, location(day)].join(" · "),
@@ -146,7 +153,7 @@ function SalesDay({ day, invoices, name, busy, refresh }: {
         ...figures.map(([title, value]) => [title, "", "", "", amount(value)]),
         ["Cash and cards", "", "", "", amount(cash + card)],
         [credit ? "Net sales before tax" : "Sales before tax", "", "", "", amount(net.beforeTax)],
-        ...(terminal !== null ? [["Card terminal", match, "", "", amount(terminal)]] : []),
+        ...(terminal !== null ? [["Card terminal (draft)", match, "", "", amount(terminal)]] : []),
         ...issued.map(e => [e.id, [e.item, "Return on " + e.source + " · " + e.date].filter(Boolean).join(" · "),
           "Store credit issued", "", amount(e.amount)]),
       ],
@@ -165,7 +172,9 @@ function SalesDay({ day, invoices, name, busy, refresh }: {
       <div className="card-header">
         <h2 className="card-title">{countOf(rows.length, "receipt")}</h2>
         <div className="card-header-side">
-          <button className="btn" type="button" onClick={print} disabled={!complete || busy || !!batch && terminal === null}>
+          {complete && !busy && draft.changed && <button type="button" className="btn-link"
+            aria-controls="counter-batch" onClick={() => terminalInput.current?.focus()}>Recheck terminal</button>}
+          <button className="btn" type="button" onClick={print} disabled={!canPrint}>
             <Printer size={14} /> Print day
           </button>
           {complete && <CounterTotals days={[day]} busy={busy} failed={false} refresh={refresh}
@@ -197,11 +206,13 @@ function SalesDay({ day, invoices, name, busy, refresh }: {
         <strong className="money">{amount(e.amount)}</strong>
       </div>)}
     </section>}
-    {complete && card > 0n && <section className="card counter-terminal">
+    {complete && (card > 0n || !!batch) && <section className="card counter-terminal">
       <label htmlFor="counter-batch">Card terminal total before fees</label>
-      <input className="input" id="counter-batch" inputMode="decimal" autoComplete="off" value={batch}
-        onChange={e => setBatch(e.target.value)} aria-invalid={!!batch && terminal === null} />
-      <span role="status">{batch ? match || "Enter the terminal amount in " + currency + "." : "Expected " + amount(card)}</span>
+      <input ref={terminalInput} className="input" id="counter-batch" inputMode="decimal" autoComplete="off" value={batch}
+        onChange={e => draft.update("counted", e.target.value)} aria-invalid={!!batch && terminal === null} />
+      <span role="status">{busy ? "Updating…" : !batch || draft.changed ? "Expected " + amount(card) :
+        match || "Enter the terminal amount in " + currency + "."}</span>
+      <CountDraft draft={draft} ready={!busy} />
     </section>}
   </>;
 }

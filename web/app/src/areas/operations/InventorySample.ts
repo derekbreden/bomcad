@@ -56,6 +56,7 @@ interface Movement {
   date?: string;
   value?: string;
   receipt?: string;
+  returned?: { creditId: string; totalCost: string; quarantine: boolean; serial?: string };
 }
 
 export function recordSampleMovement(client: QueryClient, input: Movement | Movement[]) {
@@ -87,7 +88,7 @@ export function recordSampleMovement(client: QueryClient, input: Movement | Move
       }
       used.add(part.toLowerCase());
       used.add(newItem.sku.toLowerCase());
-    } else if (!existing.has(part) || (!receipt && original.has(part) && !added.has(part))) {
+    } else if (!existing.has(part) || (!receipt && !count.returned && original.has(part) && !added.has(part))) {
       throw new Error("Choose a part number of your own for the sample count.");
     }
     if (changed.has(part)) throw new Error("Use one row per item.");
@@ -99,6 +100,7 @@ export function recordSampleMovement(client: QueryClient, input: Movement | Move
   const parts = [...stock.parts.filter(p => !changed.has(p.part_id)), ...updates.map(u => u.summary)];
   const movements = [...updates.map(u => u.movement).reverse(), ...history];
   const delta = updates.reduce((sum, u) => sum + cents(u.change), 0);
+  const unrestricted = updates.reduce((sum, u) => sum + (u.position.bucket.kind === "unrestricted" ? cents(u.change) : 0), 0);
   const items = counts.flatMap(({ newItem }) => newItem ? [{ id: newItem.id, data: newItem, version: 1, archived: false }] : []);
   if (items.length) {
     client.setQueryData(catalogKey, { ...catalog, items: [...catalog.items, ...items], total: catalog.items.length + items.length });
@@ -106,7 +108,7 @@ export function recordSampleMovement(client: QueryClient, input: Movement | Move
   client.setQueryData(ledgerKey, {
     ...ledger, positions, unified_positions: positions, position_count: positions.length,
     total_value: ((cents(Number(ledger.total_value)) + delta) / 100).toFixed(2),
-    unrestricted_value: ((cents(Number(ledger.unrestricted_value)) + delta) / 100).toFixed(2),
+    unrestricted_value: ((cents(Number(ledger.unrestricted_value)) + unrestricted) / 100).toFixed(2),
   });
   client.setQueryData(stockKey, { ...stock, parts });
   client.setQueryData(historyKey, { company, movements, count: movements.length });
@@ -114,31 +116,45 @@ export function recordSampleMovement(client: QueryClient, input: Movement | Move
 }
 
 function stockUpdate(count: Movement, ledger: SampleLedger, stock: SampleStock, seq: number) {
-  const { company, part, plant, location, lot, name, unit, price, difference, newItem, receipt } = count;
+  const { company, part, plant, location, lot, name, unit, price, difference, newItem, receipt, returned } = count;
+  const bucket = returned?.quarantine ? "quarantine" : "unrestricted";
+  const serial = returned?.serial;
+  if (serial && ledger.positions.some(p => p.serial_no === serial && Number(p.on_hand) > 0)) {
+    throw new Error("Serial " + serial + " is already in stock.");
+  }
   const matches = (p: SamplePosition) => p.part_id === part && p.plant === plant
-    && p.storage_location === location && (p.lot_id ?? "") === lot;
+    && p.storage_location === location && (p.lot_id ?? "") === lot
+    && p.bucket.kind === bucket && (p.serial_no || undefined) === serial;
   const prior = newItem ? undefined : ledger.positions.find(matches);
   const quantity = String(Number((Number(prior?.on_hand ?? 0) + Number(difference)).toFixed(6)));
-  const total = count.value ?? (receipt ? Number(prior?.total_value ?? 0) + Number(difference) * Number(price)
+  const received = returned ? Number(returned.totalCost) : Number(difference) * Number(price);
+  const total = count.value ?? (receipt || returned ? Number(prior?.total_value ?? 0) + received
     : Number(quantity) * Number(price)).toFixed(2);
-  const cost = receipt && Number(quantity) > 0 ? (Number(total) / Number(quantity)).toFixed(6) : price;
+  const cost = (receipt || returned) && Number(quantity) > 0 ? (Number(total) / Number(quantity)).toFixed(6) : price;
   const change = Number(total) - Number(prior?.total_value ?? 0);
   const position = {
     kind: "standard", company, plant, part_id: part, storage_location: location,
-    bucket: { kind: "unrestricted" }, lot_id: lot || null, base_unit: unit, serial_no: null,
-    on_hand: quantity, reserved: "0", available: quantity, unit_cost: cost, total_value: total,
+    bucket: { kind: bucket }, lot_id: lot || null, base_unit: unit, serial_no: serial ?? null,
+    on_hand: quantity, reserved: "0", available: returned?.quarantine ? "0" : quantity, unit_cost: cost, total_value: total,
+    ...((receipt || returned) && prior?.layers && { layers: [
+      ...prior.layers, { remaining_qty: difference, remaining_value: received.toFixed(2), unit_cost: price },
+    ] }),
   };
   const available = newItem ? undefined : stock.parts.find(s => s.part_id === part);
+  if (returned && !available?.by_plant.some(p => p.plant_id === plant)) {
+    throw new Error("Check the original stock location for " + part + ".");
+  }
   const byPlant = stock.plants.map(({ plant_id, name }) => {
     const prev = available?.by_plant.find(p => p.plant_id === plant_id);
     if (prev) {
       if (plant_id !== plant) return prev;
       const add = (qty: string) => String(roundQty(Number(qty) + Number(difference)));
+      if (returned?.quarantine) return { ...prev, quarantined: add(prev.quarantined) };
       return { ...prev, unrestricted: add(prev.unrestricted), available: add(prev.available),
         net_atp: add(prev.net_atp), transferable_qty: add(prev.transferable_qty) };
     }
     const elsewhere = newItem ? 0 : ledger.positions.reduce((sum, p) =>
-      p !== prior && p.part_id === part && p.plant === plant_id ? sum + Number(p.on_hand) : sum, 0);
+      p !== prior && p.part_id === part && p.plant === plant_id && p.bucket.kind === "unrestricted" ? sum + Number(p.on_hand) : sum, 0);
     const onHand = String(roundQty(elsewhere + (plant === plant_id ? Number(quantity) : 0)));
     return {
       plant_id, plant_name: name, unrestricted: onHand, available: onHand, net_atp: onHand,
@@ -147,15 +163,18 @@ function stockUpdate(count: Movement, ledger: SampleLedger, stock: SampleStock, 
     };
   });
   const summary = {
-    total_quarantined: "0", total_in_transit: "0", transfer_recommendations: [], ...available,
+    total_in_transit: "0", transfer_recommendations: [], ...available,
     part_id: part, name, by_plant: byPlant,
+    total_quarantined: String(roundQty(byPlant.reduce((sum, p) => sum + Number(p.quarantined), 0))),
     total_unrestricted: byPlant.reduce((sum, p) => sum + Number(p.unrestricted), 0).toString(),
   };
-  const reference = receipt || (count.opening ? "OPENING" : "COUNT");
+  const reference = returned?.creditId || receipt || (count.opening ? "OPENING" : "COUNT");
+  const prefix = returned ? "RMA" : receipt ? "RCV" : reference;
   const movement: StockMovementDto = {
-    id: `${receipt ? "RCV" : reference}-${seq}`, seq, date: count.date ?? todayIsoDate(), recorded_at: new Date().toISOString(),
-    movement_type: receipt ? "GoodsReceipt" : count.opening ? "OpeningStock" : "CycleCountAdjustment",
-    sap_code: receipt ? "101" : count.opening ? "561" : Number(difference) > 0 ? "701" : "702", part_id: part,
+    id: `${prefix}-${seq}`, seq, date: count.date ?? todayIsoDate(), recorded_at: new Date().toISOString(),
+    movement_type: returned ? "Customer return" : receipt ? "GoodsReceipt" : count.opening ? "OpeningStock" : "CycleCountAdjustment",
+    sap_code: returned ? "" : receipt ? "101" : count.opening ? "561" : Number(difference) > 0 ? "701" : "702", part_id: part,
+    serial_no: serial, bucket,
     plant, sloc: location, lot_id: lot || null, qty: difference, unit, unit_cost: price, total_value: Math.abs(change).toFixed(2),
     currency: count.currency, reference, reason: count.reason, actor: "Sample", reversed: false,
   };
@@ -163,7 +182,7 @@ function stockUpdate(count: Movement, ledger: SampleLedger, stock: SampleStock, 
 }
 
 interface SampleIssue {
-  shelf?: { storage_location: string; lot_id?: string; serial_no?: string };
+  shelf?: { storage_location: string; lot_id?: string; serial_no?: string; receipt_id?: string; date?: string };
   part: string;
   quantity: number;
   unit: string;
@@ -207,6 +226,10 @@ export function sampleIssue(client: QueryClient, tenant: string, company: string
   const shelf = structuredClone(read<SampleStock>(client, stockKey));
   const movements = [...(read<{ movements: StockMovementDto[] }>(client, historyKey)?.movements ?? [])];
   if (!ledger || !shelf || !lines.length) throw new Error("Choose stock to issue.");
+  const receipt = lines[0].shelf?.receipt_id;
+  if (receipt && movements.some(movement => movement.counter_receipt?.id === receipt)) {
+    throw new Error("This receipt already moved stock. Reopen it before selling more.");
+  }
   let removed = 0;
   const costs = lines.map(({ part, quantity, unit, shelf: selected }) => {
     const row = shelf.parts.find(p => p.part_id === part);
@@ -219,7 +242,7 @@ export function sampleIssue(client: QueryClient, tenant: string, company: string
       if (!held || !selected || Number(held.quantity) !== quantity) {
         throw new Error("Check the stock still held for this order.");
       }
-    } else if (selected && quantity > Number(local.transferable_qty)) {
+    } else if (selected && !(quantity <= Number(local.transferable_qty))) {
       throw new Error("An order or a stock reserve needs some of those units.");
     }
     let needed = quantity;
@@ -233,6 +256,7 @@ export function sampleIssue(client: QueryClient, tenant: string, company: string
           (position.serial_no || "") !== (selected.serial_no || ""))) continue;
       const take = Math.min(Number(position.available), Number(position.on_hand), needed);
       if (!(take > 0)) continue;
+      if (selected && take !== quantity) throw new Error("Check the stock left on this shelf for " + part + ".");
       const amount = issueCost(position, take);
       position.on_hand = String(roundQty(Number(position.on_hand) - take));
       position.available = String(roundQty(Number(position.available) - take));
@@ -241,12 +265,18 @@ export function sampleIssue(client: QueryClient, tenant: string, company: string
       needed = roundQty(needed - take);
       const shipment = kind !== "build";
       const seq = movements.length + 1;
+      const date = selected?.date ?? todayIsoDate();
+      const counter = selected?.receipt_id ? {
+        id: selected.receipt_id, date, order_id: kind === "pickup" ? reference : undefined,
+      } : undefined;
       movements.unshift({
-        id: (shipment ? "SHIP-" : "BUILD-") + seq, seq, date: todayIsoDate(), recorded_at: new Date().toISOString(),
+        id: (shipment ? "SHIP-" : "BUILD-") + seq, seq, date, recorded_at: new Date().toISOString(),
         movement_type: shipment ? "OutboundDelivery" : "GoodsIssueToOrder", sap_code: shipment ? "601" : "261",
-        part_id: part, plant, sloc: position.storage_location, lot_id: position.lot_id, qty: String(-take), unit,
+        part_id: part, plant, sloc: position.storage_location, lot_id: position.lot_id,
+        serial_no: position.serial_no, qty: String(-take), unit,
         unit_cost: (amount / 100 / take).toFixed(6), total_value: (amount / 100).toFixed(2), currency: "USD",
-        reference, order_id: reference, actor: "Sample", reversed: false,
+        reference, order_id: counter ? counter.order_id : reference, counter_receipt: counter,
+        actor: "Sample", reversed: false,
       });
     }
     if (needed > 0) throw new Error("Check the location and unit for " + part + ".");
