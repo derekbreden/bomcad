@@ -33,7 +33,7 @@ it("keeps sales, store credit issued and credit applied on their own days in Boo
   const credit = { ...memo, amount: "25.80", customer_name: "Private customer" };
   shop([
     { ...light, counter_sale: { ...tender, returns: [memo] } },
-    { invoice_id: memo.credit_id, date: memo.date, grand_total: "-25.80", open_amount: "0" },
+    { invoice_id: memo.credit_id, date: memo.date, grand_total: "-25.80", tax_amount: "-1.80", open_amount: "0" },
     { ...light, invoice_id: "RC-302", date: "2026-03-04" },
     { ...light, invoice_id: "RC-303", date: "2026-03-04", grand_total: "41.92", amount_paid: "16.12",
       amount_credited: "25.80", tax_amount: "2.92", counter_sale: { ...tender, payment: "card", credit },
@@ -64,6 +64,10 @@ it("keeps sales, store credit issued and credit applied on their own days in Boo
   click("Print day");
   const returned = JSON.stringify(print.mock.calls[1][0]);
   expect(returned).toContain("Store credit issued");
+  expect(returned).toContain("Net sales before tax");
+  expect(returned).toContain("-$24.00");
+  expect(returned).toContain("Tax after returns");
+  expect(returned).toContain("-$1.80");
   expect(returned).toContain("1 × Rear light · Return on RC-301");
   select(2);
   expect(screen.queryByRole("button", { name: "CM-1" })).toBeNull();

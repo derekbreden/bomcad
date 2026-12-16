@@ -16,6 +16,8 @@ interface Receipt {
   taxAmount?: string;
   lines?: { description: string; quantity: string }[];
   counterSale?: CounterSale;
+  customer?: string;
+  customerId?: string;
 }
 
 export function remainingOnReceipt(receipt: Receipt) {
@@ -34,9 +36,9 @@ export function ReturnSale({ receipt, onClose, onPosted }: Props) {
   const { activeTenant, pushToast } = useAppState();
   const client = useQueryClient();
   const [id] = useState(creditNumber);
-  const credit = receipt.counterSale?.credit;
-  const [customerId, setCustomerId] = useState(credit?.customer_id ?? "");
-  const [name, setName] = useState(credit?.customer_name ?? "");
+  const { credit, pickup } = receipt.counterSale ?? {};
+  const [customerId, setCustomerId] = useState((pickup ? receipt.customerId : credit?.customer_id) ?? "");
+  const [name, setName] = useState((pickup ? receipt.customer : credit?.customer_name) ?? "");
   const [day, setDay] = useState(() => [todayIsoDate(), receipt.issueDate].sort()[1]);
   const [destination, setDestination] = useState("fg");
   const remaining = remainingOnReceipt(receipt);
@@ -104,9 +106,10 @@ export function ReturnSale({ receipt, onClose, onPosted }: Props) {
           <option value="quarantine">Hold for inspection · {shelf}</option>
         </select>
       </div>
-      {credit ? <dl>
-        <dt>Credit to</dt><dd>{credit.customer_name}</dd>
-        <dt>Original credit</dt><dd>{credit.credit_id}</dd>
+      {credit || pickup ? <dl>
+        <dt>Credit to</dt><dd>{name}</dd>
+        {pickup && <><dt>Sales order</dt><dd>{pickup.order_id}</dd></>}
+        {credit && <><dt>Original credit</dt><dd>{credit.credit_id}</dd></>}
       </dl> : <>
         <ContactPickerField kind="customers" label="Saved customer" selectedId={customerId} selectedName={name}
           onSelect={c => { setCustomerId(c.id); setName(c.name); }} />

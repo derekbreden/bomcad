@@ -1,7 +1,7 @@
 import { Fragment, useState } from "react";
 import { DrawerModal } from "../../../components/DrawerModal";
 import { countOf, formatMoney, formatShortDate } from "../../../lib/format";
-import { countCash, type CounterDay } from "../counterDays";
+import { afterReturns, countCash, type CounterDay } from "../counterDays";
 import { moneyString } from "../receiptAmounts";
 import { printLedgerTable } from "./booksExportUtils";
 import "./creditForm.css";
@@ -55,6 +55,7 @@ function CashCount({ day, onOpen }: { day: CounterDay; onOpen: (id: string) => v
   const [removed, setRemoved] = useState("");
   const [printError, setPrintError] = useState(false);
   const { cash, card, credit, creditUsed, tax, entries, currency, digits } = day;
+  const net = afterReturns(day);
   const totals = countCash(day, opening, removed, counted);
   const { start, end, expected, variance } = totals;
   const money = (value: bigint) => formatMoney(moneyString(value, digits), currency);
@@ -63,9 +64,11 @@ function CashCount({ day, onOpen }: { day: CounterDay; onOpen: (id: string) => v
   const summary = [
     ["Cash received", money(cash)], ["Card payments", money(card)],
     ["Total received", money(cash + card)],
-    ...(creditUsed ? [["Store credit used", money(creditUsed)], ["Gross sales with tax", money(cash + card + creditUsed)]] : []),
+    ...(creditUsed ? [["Store credit used", money(creditUsed)], ["Gross sales with tax", money(net.gross)]] : []),
     ["Sales tax included", money(tax)],
-    ...(credit ? [["Store credit issued", money(credit)]] : []),
+    ...(credit ? [
+      ["Store credit issued", money(credit)], ["Net sales before tax", money(net.beforeTax)], ["Tax after returns", money(net.tax)],
+    ] : []),
   ];
   function detail(e: CounterDay["entries"][number]) {
     if (e.source) return "Store credit for " + e.source;

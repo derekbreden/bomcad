@@ -24,6 +24,7 @@ export interface CounterDay {
   tax: bigint;
   credit: bigint;
   creditUsed: bigint;
+  taxReturned: bigint;
   entries: { id: string; kind: "Cash" | "Card" | "Store credit"; amount: bigint; source?: string; used?: bigint; memo?: string }[];
   unresolved: string[];
 }
@@ -38,7 +39,7 @@ export function counterDays(invoices: Invoice[]) {
     function forDate(date: string): CounterDay {
       const key = JSON.stringify([date, company, plant, currency]);
       if (!days.has(key)) days.set(key, {
-        key, date, company, plant, currency, digits, cash: 0n, card: 0n, tax: 0n, credit: 0n, creditUsed: 0n,
+        key, date, company, plant, currency, digits, cash: 0n, card: 0n, tax: 0n, credit: 0n, creditUsed: 0n, taxReturned: 0n,
         entries: [], unresolved: [],
       });
       return days.get(key)!;
@@ -66,14 +67,23 @@ export function counterDays(invoices: Invoice[]) {
       const memo = documents.get(id);
       const credit = memo?.total.startsWith("-") && memo.issueDate === date && decimal(memo.total.slice(1), digits);
       const issued = forDate(date);
-      if (!credit) issued.unresolved.push(id);
+      const taxReturned = decimal((memo?.taxAmount ?? "0").replace(/^-/, ""), digits);
+      if (!credit || taxReturned === null || taxReturned > credit) issued.unresolved.push(id);
       else {
         issued.credit += credit;
+        issued.taxReturned += taxReturned;
         issued.entries.push({ id, kind: "Store credit", amount: credit, source: row.id });
       }
     }
   }
   return [...days.values()].sort((a, b) => b.date.localeCompare(a.date) || a.key.localeCompare(b.key));
+}
+
+export function afterReturns(day: CounterDay) {
+  const gross = day.cash + day.card + day.creditUsed;
+  const tax = day.tax - day.taxReturned;
+  const total = gross - day.credit;
+  return { gross, total, tax, beforeTax: total - tax };
 }
 
 export function countCash(day: CounterDay, opening: string, takenOut: string, counted: string) {

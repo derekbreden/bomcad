@@ -499,6 +499,11 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
     }
   }, [activeTenant, asOf, isLiveServerConnected, pushToast, queryClient, reportApiError, shop]);
 
+  const returnAction = useCallback((inv: RichInvoiceRow) => {
+    if (!liveAuthenticated || !canIssueCreditNote || !inv.counterSale || remainingOnReceipt(inv) <= 0) return;
+    return { label: "Return", onClick: () => { clearInspected(); setReturnId(inv.id); } };
+  }, [liveAuthenticated, canIssueCreditNote, clearInspected]);
+
   const selectInvoice = useCallback((inv: RichInvoiceRow) => {
     setSelectedId(inv.id);
     if (sampleWork && !inv.counterSale) {
@@ -552,6 +557,10 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
                 value: amount(cash ? cash.received : inv.paid ?? "0"), mono: true,
               }]),
               ...(cash ? [{ label: "Change given", value: amount(cash.change), mono: true }] : []),
+              ...(inv.counterSale.pickup ? [
+                { label: "Collected by", value: inv.customer },
+                { label: "Sales order", value: inv.counterSale.pickup.order_id },
+              ] : []),
               { label: "Sold from", value: inv.counterSale.storage_location },
             ] : !memo && !exchange ? [
               { label: "Payments received", value: amount(inv.paid ?? "0"), mono: true },
@@ -590,6 +599,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
         }] : []),
         ...(inv.lines?.length ? [{
           title: memo || exchange ? "Details" : inv.counterSale ? "Items" : "Invoice items",
+          action: returnAction(inv),
           items: inv.lines.map(line => ({
             label: [!line.is_service && line.part_id, line.description].filter(Boolean).join(" · "),
             value: line.quantity + " × " + amount(line.unit_price),
@@ -597,14 +607,14 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
         }] : []),
       ],
     });
-  }, [activeTenant, clearInspected, inspect, shop, jobs.data, jobs.isLoading, liveAuthenticated, openRecord, handleDownloadInvoicePdf]);
+  }, [activeTenant, clearInspected, inspect, shop, jobs.data, jobs.isLoading, liveAuthenticated, openRecord, handleDownloadInvoicePdf, returnAction]);
   useEffect(() => {
-    if (!postedInvoiceId || invoicesQuery.isLoading || jobs.isLoading || (!liveAuthenticated && !inBrowserSample)) return;
+    if (!postedInvoiceId || invoicesQuery.isFetching || invoicesQuery.isLoading || jobs.isLoading || (!liveAuthenticated && !inBrowserSample)) return;
     const posted = invoices.find((inv) => inv.id === postedInvoiceId);
     if (posted) selectInvoice(posted);
     else pushToast({ tone: "warn", title: "Couldn’t open invoice " + postedInvoiceId });
     setPostedInvoiceId("");
-  }, [postedInvoiceId, invoicesQuery.isLoading, jobs.isLoading, liveAuthenticated, invoices, selectInvoice, pushToast]);
+  }, [postedInvoiceId, invoicesQuery.isFetching, invoicesQuery.isLoading, jobs.isLoading, liveAuthenticated, invoices, selectInvoice, pushToast]);
 
   const openInvoice = subtab === "invoices" && inspectorOpen && inspected?.id === selectedId;
   usePageAddress(activeTenant, !liveAuthenticated || postedInvoiceId ? undefined
@@ -889,9 +899,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
                 label: inv.counterSale ? "Receipt PDF" : "PDF",
                 onClick: () => void handleDownloadInvoicePdf(inv),
               }}
-              secondary={inv.counterSale && canIssueCreditNote && remainingOnReceipt(inv) > 0
-                ? { label: "Return", onClick: () => setReturnId(inv.id) }
-                : useCredit}
+              secondary={returnAction(inv) ?? useCredit}
               overflow={inv.counterSale
                 ? [{ label: "Gift receipt PDF", onClick: () => void handleDownloadInvoicePdf(inv, true) }]
                 : inv.status === "Paid"
@@ -906,7 +914,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
         },
       },
     ],
-    [handleDownloadInvoicePdf, shop, isAgFarm, canPostCashReceipt, canIssueCreditNote, accounts],
+    [handleDownloadInvoicePdf, shop, isAgFarm, canPostCashReceipt, canIssueCreditNote, accounts, returnAction],
   );
 
   return (

@@ -37,10 +37,10 @@ test("a returned gift buys a tube and pays part of another sale without inflatin
     const form = page.getByRole("dialog", { name: "Counter sale" });
     const paid = page.getByRole("dialog", { name: "Paid receipt" });
     const inspector = page.getByTestId("properties-inspector");
+    const stock = "#" + tenant + "/operations/inventory";
+    await server.authenticatePage(page, stock);
+    await page.setViewportSize({ width: 390, height: 844 });
     async function start(part: string) {
-      await page.setViewportSize({ width: 1280, height: 850 });
-      await server.authenticatePage(page, "#" + tenant + "/operations/inventory");
-      await page.setViewportSize({ width: 390, height: 844 });
       await page.getByTestId("shelf-sell-" + part).click();
       await form.getByLabel("Sales tax (%)").fill("8.25");
       await form.getByLabel("Payment received").selectOption("credit");
@@ -60,6 +60,7 @@ test("a returned gift buys a tube and pays part of another sale without inflatin
       await pdf.saveAs(info.outputPath(name + ".pdf"));
       await paid.getByRole("button", { name: "Open in Books" }).click();
       await expect(inspector).toContainText(id);
+      await expect(page.getByText(/Couldn.t open invoice/)).toHaveCount(0);
       return id;
     }
     await start("TUBE");
@@ -69,6 +70,8 @@ test("a returned gift buys a tube and pays part of another sale without inflatin
     await expect(inspector).toContainText(/Store credit used\s*\$12\.45/);
     await expect(inspector).not.toContainText("Paid by card");
     await capture("credit-in-books");
+    await page.getByRole("button", { name: "Close Properties Inspector" }).click();
+    await page.evaluate(hash => { window.location.hash = hash; }, stock);
     await start("LIGHT");
     await expect(form).toContainText(/Balance due\s*\$12\.45/);
     await form.getByLabel("Pay balance by").selectOption("cash");
@@ -87,15 +90,15 @@ test("a returned gift buys a tube and pays part of another sale without inflatin
     await expect(totals).toContainText(/Card payments\s*\$25\.98/);
     await expect(totals).toContainText(/Store credit used\s*\$25\.98/);
     await expect(totals).toContainText(/Store credit issued\s*\$25\.98/);
+    await expect(totals).toContainText(/Net sales before tax\s*\$35\.50/);
+    await expect(totals).toContainText(/Tax after returns\s*\$2\.93/);
     await totals.getByLabel("Opening cash").fill("50");
     await totals.getByLabel("Counted cash").fill("62.45");
     await expect(totals).toContainText("Cash matches");
     await capture("register");
     await totals.getByRole("button", { name: second }).click();
     await expect(inspector).toContainText(second);
-    await page.getByRole("button", { name: "Close Properties Inspector" }).click();
-    await page.setViewportSize({ width: 1280, height: 850 });
-    await page.getByRole("row").filter({ hasText: second }).getByRole("button", { name: "Return", exact: true }).click();
+    await inspector.getByRole("button", { name: "Return", exact: true }).click();
     const back = page.getByTestId("return-sale");
     await expect(back).toContainText("Pat Lane");
     await expect(back.getByLabel("Name for the credit")).toHaveCount(0);

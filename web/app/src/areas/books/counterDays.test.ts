@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { counterDays, countCash } from "./counterDays";
+import { afterReturns, counterDays, countCash } from "./counterDays";
 
 const sale = { company: "US01", plant: "East", currency: "USD", payment: "cash" } as const;
 const light = {
@@ -67,4 +67,18 @@ it("keeps an unmatched credit or missing tender out of a finished count", () => 
   const [day] = counterDays([{ ...light, paid: "0", credited: "25.80", counterSale: { ...sale, payment: "credit" } }]);
   expect(day.unresolved).toEqual(["RC-1"]);
   expect(countCash(day, "10", "0", "10").variance).toBeNull();
+});
+
+it("shows sales and tax after a gift return even when the credit is spent on the same day", () => {
+  const memo = { id: "CM-1", issueDate: light.issueDate, total: "-32.25", taxAmount: "-2.25" };
+  const credit = { credit_id: memo.id, customer_id: "T", customer_name: "Tess", available: "32.25", amount: "21.50" };
+  const [day] = counterDays([
+    { ...light, total: "32.25", taxAmount: "2.25", paid: "32.25", counterSale: { ...sale, payment: "card",
+      returns: [{ credit_id: memo.id, date: memo.issueDate, quantity: "1" }] } },
+    memo,
+    { ...light, id: "RC-2", total: "21.50", taxAmount: "1.50", paid: "0", credited: "21.50",
+      counterSale: { ...sale, payment: "credit", credit } },
+  ]);
+  expect(afterReturns(day)).toEqual({ gross: 5375n, total: 2150n, tax: 150n, beforeTax: 2000n });
+  expect(day.card).toBe(3225n);
 });

@@ -10,7 +10,7 @@ import { shopReceipts } from "../operations/sampleCounter";
 import { extractLiveInvoices } from "./MoneyInView";
 import { CounterTotals } from "./components/CounterTotals";
 import { printLedgerTable } from "./components/booksExportUtils";
-import { counterDays, type CounterDay } from "./counterDays";
+import { afterReturns, counterDays, type CounterDay } from "./counterDays";
 import { decimal, moneyString } from "./receiptAmounts";
 import "./counterReport.css";
 
@@ -95,7 +95,8 @@ function SalesDay({ day, invoices, name, busy, refresh }: {
     return [{ id, amount, source, date: formatShortDate(sale?.issueDate, true),
       item: item && quantity ? quantity + " × " + item : item }];
   });
-  const gross = cash + card + creditUsed;
+  const net = afterReturns(day);
+  const { gross } = net;
   const complete = day.unresolved.length === 0;
   const terminal = decimal(batch.trim(), digits);
   const variance = terminal === null ? null : terminal - card;
@@ -123,13 +124,16 @@ function SalesDay({ day, invoices, name, busy, refresh }: {
     };
   });
   const summary = [
-    ["Sales including tax", gross],
+    [credit ? "Gross sales with tax" : "Sales including tax", gross],
     ["Cash received", cash],
     ["Card payments", card],
     ["Store credit used", creditUsed],
     ["Tax included", tax],
   ] as const;
-  const figures = issued.length ? [...summary, ["Return credits issued", credit] as const] : summary;
+  const figures = issued.length ? [
+    ...summary, ["Return credits issued", credit] as const,
+    ["After returns with tax", net.total] as const, ["Tax after returns", net.tax] as const,
+  ] : summary;
   function print() {
     const table = printLedgerTable({
       title: "Daily counter report" + (inBrowserSample ? " · Sample" : ""),
@@ -139,13 +143,12 @@ function SalesDay({ day, invoices, name, busy, refresh }: {
       rows: [
         ...rows.map(row => [row.id, [row.item, row.detail].filter(Boolean).join(" · "),
           [row.payment, row.applied, row.memo].filter(Boolean).join(" · "), row.tax, row.total]),
-        ...summary.map(([title, value]) => [title, "", "", "", amount(value)]),
+        ...figures.map(([title, value]) => [title, "", "", "", amount(value)]),
         ["Cash and cards", "", "", "", amount(cash + card)],
-        ["Sales before tax", "", "", "", amount(gross - tax)],
+        [credit ? "Net sales before tax" : "Sales before tax", "", "", "", amount(net.beforeTax)],
         ...(terminal !== null ? [["Card terminal", match, "", "", amount(terminal)]] : []),
         ...issued.map(e => [e.id, [e.item, "Return on " + e.source + " · " + e.date].filter(Boolean).join(" · "),
           "Store credit issued", "", amount(e.amount)]),
-        ...(issued.length ? [["New return credits", "", "", "", amount(credit)]] : []),
       ],
     });
     setPrintError(!table);
@@ -180,7 +183,7 @@ function SalesDay({ day, invoices, name, busy, refresh }: {
         </tr>)}</tbody>
       </table>}
       {complete && <div className="counter-close">
-        <div>Sales before tax <strong>{amount(gross - tax)}</strong></div>
+        <div>{credit ? "Net sales before tax" : "Sales before tax"} <strong>{amount(net.beforeTax)}</strong></div>
         <div>Cash and cards <strong>{amount(cash + card)}</strong></div>
       </div>}
     </section>
