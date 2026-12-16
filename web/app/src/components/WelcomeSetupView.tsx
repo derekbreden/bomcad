@@ -13,7 +13,7 @@ import { bomcadApi, formatApiError, getStoredBearerToken, setStoredBearerToken }
 import { BUSINESS_TYPES } from "../lib/businessTypes";
 import { slugifyTenant } from "../lib/format";
 import { returnPage } from "../lib/returnPage";
-import { salesWorkspaceTenant } from "../lib/salesWorkspaceTransfer";
+import { hasSalesWorkspaceCopy, salesWorkspaceTenant } from "../lib/salesWorkspaceTransfer";
 import { hasExplicitInitialRoute, useAppState } from "../state/AppStateContext";
 import { YourNameField } from "./YourNameField";
 import type { BusinessProfile, TenantSummary } from "../types/domain";
@@ -90,7 +90,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
   const [invoiceSetup, setInvoiceSetup] = useState<"short" | "full">();
   const [chosenProfile, setProfile] = useState<BusinessProfile>();
   const serviceStart = first?.page === "work.jobs" || first?.id === "field" ||
-    first?.id === "service-estimates" || first?.id === "estimate-billing";
+    first?.id === "service-estimates" || first?.id === "estimate-billing" || hasSalesWorkspaceCopy();
   const profile = chosenProfile ?? (serviceStart ? "local_service" : "smb_general");
   const [openingStudio, setOpeningStudio] = useState<string>();
   const [creating, setCreating] = useState(false);
@@ -230,7 +230,8 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
 
   if (mode === "auth") {
     const firstPerson = hosted ? Boolean(invitation) : needsSetup;
-    const heading = hosted && invitation ? "Choose your password" : firstPerson
+    const acceptingInvitation = hosted && invitation && authForm === "register";
+    const heading = acceptingInvitation ? "Choose your password" : firstPerson && !hosted
       ? teamServer
         ? "Create the administrator account"
         : "Create your account"
@@ -248,7 +249,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
             </div>
           )}
 
-          {hosted && invitation && <p>Enter the email address that received the link.</p>}
+          {acceptingInvitation && <p>Enter the email address that received the link.</p>}
           <form onSubmit={handleAuthSubmit} className="welcome-form">
             {authForm === "register" && (
               <div className="field">
@@ -288,11 +289,15 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
               />
             </div>
             <button type="submit" className="btn btn-primary welcome-submit" disabled={authBusy}>
-              <span>{authBusy ? "Signing in…" : hosted && invitation ? "Save password and sign in" : authForm === "register" ? "Create account" : "Sign in"}</span>
+              <span>{authBusy ? "Signing in…" : acceptingInvitation ? "Save password and sign in" : authForm === "register" ? "Create account" : "Sign in"}</span>
               <ArrowRight size={14} />
             </button>
           </form>
 
+          {hosted && invitation && <button type="button" className="btn-link" onClick={() => {
+            setAuthError(null);
+            setAuthForm(authForm === "register" ? "login" : "register");
+          }}>{acceptingInvitation ? "Already set a password? Sign in" : "Use this invitation"}</button>}
           {!firstPerson && (
             <div className="welcome-foot">
               {hosted ? (

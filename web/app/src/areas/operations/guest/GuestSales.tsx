@@ -3,7 +3,8 @@ import { FileUp, Plus, Search } from "lucide-react";
 import "../SalesQuotes.css";
 import "../SalesCustomerCopy.css";
 import "./guestSales.css";
-import { GuestSalesEditor } from "./GuestSalesEditor";
+import { ServiceSaleEditor } from "../ServiceSaleEditor";
+import type { SalesInvitation } from "../../../lib/salesWorkspaceTransfer";
 import { GuestSalesReview } from "./GuestSalesReview";
 import { downloadEditableSale } from "./guestSalesCopy";
 import {
@@ -19,8 +20,9 @@ function recordView(record: GuestSalesRecord): View {
   return latest && salesFieldsEqual(latest.fields, record.draft) ? latest.revision : "edit";
 }
 
-export function GuestSales({ kind, onOpenKind }: {
+export function GuestSales({ kind, invitation, onOpenKind }: {
   kind: GuestSalesKind;
+  invitation?: SalesInvitation;
   onOpenKind?: (record: GuestSalesRecord, persisted: boolean) => void;
 }) {
   const [record, setRecord] = useState(() => openRecentGuestSale(kind));
@@ -67,6 +69,9 @@ export function GuestSales({ kind, onOpenKind }: {
     setIssue("");
     try {
       const imported = parseGuestSalesFile(await file.text());
+      if (invitation && imported.id !== invitation.recordId) {
+        throw new Error("Choose the editable copy for " + invitation.recordId + ".");
+      }
       persist(imported);
       setLastDownload(undefined);
       setView(recordView(imported));
@@ -89,6 +94,7 @@ export function GuestSales({ kind, onOpenKind }: {
   };
 
   const revision = typeof view === "number" ? record.revisions[view - 1] : undefined;
+  const waitingForCopy = invitation && record.id !== invitation.recordId;
   const copyDetails = lastDownload?.recordId === record.id ? <div className="gs-copy-details">
     <button type="button" className="btn" onClick={() => editablePicker.current?.click()}>
       <FileUp size={15} /> Open editable file
@@ -101,10 +107,10 @@ export function GuestSales({ kind, onOpenKind }: {
       {originatingEstimate && <button className="btn btn-ghost" type="button" onClick={() => open(originatingEstimate)}>
         Back to estimate
       </button>}
-      {view === "saved"
+      {!invitation && (view === "saved"
         ? <button className="btn" type="button" onClick={() => setView(recordView(record))}>Back to current {record.kind}</button>
-        : <button className="btn btn-ghost" type="button" onClick={showSaved}>Saved {record.kind}s</button>}
-      {(view === "saved" || revision) && <button className="btn" type="button" onClick={() => open(newGuestSale(record.kind))}>
+        : <button className="btn btn-ghost" type="button" onClick={showSaved}>Saved {record.kind}s</button>)}
+      {!invitation && (view === "saved" || revision) && <button className="btn" type="button" onClick={() => open(newGuestSale(record.kind))}>
         <Plus size={15} /> New {record.kind}
       </button>}
       {view === "edit" && record.revisions.length > 0 && <button className="btn btn-ghost" type="button"
@@ -126,7 +132,10 @@ export function GuestSales({ kind, onOpenKind }: {
       {lastDownload?.from === "storage" && copyDetails}
     </div>}
     {issue && <p className="gs-issue" role="alert">{issue}</p>}
-    {view === "saved" ? <section className="gs-saved" aria-labelledby="gs-saved-heading">
+    {waitingForCopy ? <div className="gs-storage">
+      <p>Open editable copy <strong>{invitation.recordId}</strong> to continue it in {invitation.host}.</p>
+      <a className="btn-link" href={invitation.address}>Open the workspace on its own</a>
+    </div> : view === "saved" ? <section className="gs-saved" aria-labelledby="gs-saved-heading">
       <h2 id="gs-saved-heading">Saved {record.kind}s</h2>
       {saved.length ? <>
         <label className="sq-field">Find by customer or job
@@ -150,12 +159,12 @@ export function GuestSales({ kind, onOpenKind }: {
           })}
         </ul>
       </> : <p>{`Your ${record.kind}s will appear here as you write them.`}</p>}
-    </section> : revision ? <GuestSalesReview record={record} revision={revision} actionsRef={reviewActions}
+    </section> : revision ? <GuestSalesReview record={record} revision={revision} actionsRef={reviewActions} invitation={invitation}
       onDownload={() => downloadCopy("record")} afterDownload={recordCopyDetails}
       onRevise={() => setView("edit")}
-      onConvert={record.kind === "estimate" && revision.revision === record.revisions.length ? convert : undefined}
+      onConvert={!invitation && record.kind === "estimate" && revision.revision === record.revisions.length ? convert : undefined}
       onSelectRevision={setView} /> :
-      <GuestSalesEditor record={record} key={record.id} onDownload={() => downloadCopy("record")} afterDownload={recordCopyDetails} onChange={draft => {
+      <ServiceSaleEditor record={record} key={record.id} onDownload={() => downloadCopy("record")} afterDownload={recordCopyDetails} onChange={draft => {
         persist({ ...record, draft, updatedAt: new Date().toISOString() }, record);
       }} onReview={() => {
         try {

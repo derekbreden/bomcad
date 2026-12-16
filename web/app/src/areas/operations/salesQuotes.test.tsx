@@ -10,6 +10,7 @@ import type { SalesItem, UnifiedQuoteRow } from "./SalesQuoteModel";
 import { guestSaleTotals, newGuestSale, reviewGuestSale } from "./guest/guestSalesRecord";
 import { workspaceSalesRequest } from "../books/workspaceSalesCopy";
 import { moneyString } from "../books/receiptAmounts";
+import * as customerPdf from "./guest/GuestSalesPdf";
 
 const valve: SalesItem = {
   id: "VALVE", sku: "VA-10", name: "Valve", base_unit: "ea", default_sell_price: "590.00", standard_unit_cost_6dp: "245",
@@ -213,7 +214,7 @@ it("keeps a priced Sales estimate subtotal visible until the rest of the lines a
   expect(save).toBeEnabled();
 });
 
-it("revises an imported Books estimate in place and fetches its new PDF", async () => {
+it("revises a Books estimate in place and prints the new customer copy", async () => {
   const draft = newGuestSale("estimate");
   Object.assign(draft.draft, {
     seller: "Blue Cable Electric", customer: "Morgan Ellis", job: "Garage outlet", notes: "Old note",
@@ -228,10 +229,7 @@ it("revises an imported Books estimate in place and fetches its new PDF", async 
   const customerName = "Ellis Workshop";
   let estimate = { ...request, customer_id: customerId, customer_name: customerName, total: "465.00", status: "open" };
   const writes: unknown[] = [];
-  const download = vi.spyOn(bomcadApi, "downloadBooksEstimatePdf").mockImplementation(async () => ({
-    filename: `Morgan Ellis - Garage outlet - Rev ${writes.length ? 2 : 1}.pdf`,
-    blob: new Blob(["%PDF"], {type: "application/pdf"}), sha256: null,
-  }));
+  const print = vi.spyOn(customerPdf, "customerCopyPdf").mockResolvedValue(new Blob(["%PDF"], { type: "application/pdf" }));
   const savedFiles = vi.spyOn(format, "triggerBlobDownload").mockImplementation(() => {});
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const path = new URL(String(input), "http://localhost").pathname;
@@ -260,7 +258,7 @@ it("revises an imported Books estimate in place and fetches its new PDF", async 
   fireEvent.click(await screen.findByTestId(`quote-row-${original.id}`));
   expect(await screen.findByText("Old note")).toBeVisible();
   const revise = await screen.findByRole("button", { name: "Revise estimate" });
-  await waitFor(() => expect(download).toHaveBeenCalled());
+  await waitFor(() => expect(print).toHaveBeenCalledWith(expect.objectContaining({ revision: 1, notes: "Old note" })));
   fireEvent.click(revise);
   const editor = within(screen.getByRole("dialog", { name: "Revise estimate" }));
   expect(editor.getByLabelText("Customer")).toHaveValue(customerName);
@@ -275,6 +273,7 @@ it("revises an imported Books estimate in place and fetches its new PDF", async 
   expect(await review.findByText(/Revision 2/)).toBeVisible();
   expect(review.getByText("$545.00")).toBeVisible();
   expect(review.getByText("Updated note")).toBeVisible();
+  await waitFor(() => expect(print).toHaveBeenCalledWith(expect.objectContaining({ revision: 2, notes: "Updated note" })));
   expect(writes).toHaveLength(2);
   expect(writes[0]).toEqual(writes[1]);
   expect(writes[1]).toMatchObject({

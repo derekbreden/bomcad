@@ -16,7 +16,7 @@ import shlex
 import sqlite3
 import subprocess
 import time
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 from urllib.request import urlopen
 
 import experiments
@@ -67,6 +67,13 @@ def studio_id(screen):
     return None
 
 
+def hosting_request(subject):
+    if not subject.startswith("Hosted Bomcad · "):
+        return None, None
+    screen, _, record = subject.removeprefix("Hosted Bomcad · ").partition(" · ")
+    return studio_id(screen), record if re.fullmatch(r"(?:EST|INV)-\d{8}-[0-9A-F]{8}", record) else None
+
+
 def receive(db, headers):
     """Read only mail headers. A sender cannot change a company's owner or confirm a fix."""
     msg = BytesParser(policy=policy.default).parsebytes(headers, headersonly=True)
@@ -101,7 +108,7 @@ def receive(db, headers):
     else:
         screen, version = reported.groups() if reported else (None, None)
         if subject.startswith("Hosted Bomcad · "):
-            studio = studio_id(subject.removeprefix("Hosted Bomcad · "))
+            studio, _ = hosting_request(subject)
             screen = start_name(studio) if studio else None
         number = db.execute("""INSERT INTO request(sender,subject,message_id,opened,screen,reported)
                                VALUES(?,?,?,?,?,?)""",
@@ -159,6 +166,10 @@ def invite(db, number, domain, studio=None, operator=subprocess.check_output):
         db.execute("UPDATE request SET domain=?,screen=? WHERE id=?", (domain, start_name(key), number))
         db.execute("""INSERT INTO outreach(request,invited) VALUES(?,?)
                       ON CONFLICT(request) DO UPDATE SET invited=excluded.invited""", (number, int(time.time())))
+    _, record = hosting_request(row["subject"])
+    if record:
+        tool = "quoting-software" if record.startswith("EST-") else "invoice-maker"
+        return f"https://bomcad.com/{tool}/#" + urlencode({"open": record, "workspace": link})
     return link
 
 

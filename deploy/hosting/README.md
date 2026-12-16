@@ -96,10 +96,14 @@ python3 desk.py invite 1 team.example.org
 ```
 
 The invitation opens the studio named in the request. Add `--studio quotes` to choose
-Quotes explicitly, for example if the person wrote without a studio. The printed link is
-a secret. Send it privately to the verified address. It expires after one hour, works
-once and replaces prior links. The register records when it was created and omits
-the access code.
+Quotes explicitly, for example if the person wrote without a studio. A request from the
+estimate or invoice tool carries its document number. That invitation reopens the saved
+job and lets the owner continue it into the new company. It offers the editable file
+picker on another device. The owner reviews the import after company setup.
+
+The printed link is a secret. Send it privately to the verified address. It expires
+after one hour, works once and replaces prior links. The register records when it was
+created and omits the access code.
 
 The owner can try the studio with disposable data in a separate tab. Creating a company
 opens the chosen studio with its own records. Add colleagues from **Team members**.

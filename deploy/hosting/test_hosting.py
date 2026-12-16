@@ -100,6 +100,18 @@ class Hosting(unittest.TestCase):
                 self.assertEqual(desk.studio_id(workspace.start_name(key)), key)
         self.assertNotIn("/*campaigns*/", page)
 
+    def test_estimate_invitation_reopens_the_job_on_the_public_tool(self):
+        item = desk.receive(self.db, note(sender=OWNER,
+                            subject="Hosted Bomcad · Estimates and invoices · EST-20261216-AABBCCDD"))
+        private = f"https://{DOMAIN}/{workspace.start_query('estimate-billing')}#access=join_example"
+        link = desk.invite(self.db, item, DOMAIN, operator=lambda *args, **kwargs: private)
+        from urllib.parse import parse_qs, urlsplit
+        address = urlsplit(link)
+        self.assertEqual(address.path, "/quoting-software/")
+        self.assertEqual(parse_qs(address.fragment),
+                         {"open": ["EST-20261216-AABBCCDD"], "workspace": [private]})
+        self.assertNotIn(b"join_example", (self.root / "desk.sqlite").read_bytes())
+
     def test_inbox(self):
         item = desk.receive(self.db, note())
         opened = self.db.execute("SELECT opened FROM request WHERE id=?", (item,)).fetchone()[0]

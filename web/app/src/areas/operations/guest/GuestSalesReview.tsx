@@ -2,20 +2,19 @@ import { useEffect, useMemo, useState, type ReactNode, type Ref } from "react";
 import { ArrowRight, Download, Printer } from "lucide-react";
 import { salesCopyBody, salesCopyHtml, salesCopyStem, type SalesCustomerCopy } from "../SalesCustomerCopy";
 import { printDocument } from "../../../lib/printDocument";
-import { openSalesWorkspace } from "../../../lib/salesWorkspaceTransfer";
-import { guestCustomerCopy } from "./guestSalesCopy";
+import { openSalesWorkspace, requestSalesHosting, type SalesInvitation } from "../../../lib/salesWorkspaceTransfer";
+import { guestCustomerCopy, serviceSalePdf } from "./guestSalesCopy";
 import { guestSalesFile, salesFieldsEqual, type GuestSalesRecord, type GuestSalesRevision } from "./guestSalesRecord";
 
 function useDownloadPdf(copy: SalesCustomerCopy) {
-  const [download, setDownload] = useState<{ copy: SalesCustomerCopy; url: string; failed?: boolean }>();
+  const [download, setDownload] = useState<{ copy: SalesCustomerCopy; url: string; filename?: string; failed?: boolean }>();
   useEffect(() => {
     let current = true;
     let url = "";
-    void import("./GuestSalesPdf").then(async ({ customerCopyPdf }) => {
-      const blob = await customerCopyPdf(copy);
+    void serviceSalePdf(copy).then(({ blob, filename }) => {
       if (current) {
         url = URL.createObjectURL(blob);
-        setDownload({ copy, url });
+        setDownload({ copy, url, filename });
       }
     }).catch(() => {
       if (current) setDownload({ copy, url: "", failed: true });
@@ -28,9 +27,10 @@ function useDownloadPdf(copy: SalesCustomerCopy) {
   return download?.copy === copy ? download : undefined;
 }
 
-export function GuestSalesReview({ record, revision, actionsRef, onDownload, afterDownload, onRevise, onConvert, onSelectRevision }: {
+export function GuestSalesReview({ record, revision, invitation, actionsRef, onDownload, afterDownload, onRevise, onConvert, onSelectRevision }: {
   record: GuestSalesRecord;
   revision: GuestSalesRevision;
+  invitation?: SalesInvitation;
   actionsRef: Ref<HTMLDivElement>;
   onDownload: () => void;
   afterDownload: ReactNode;
@@ -46,10 +46,20 @@ export function GuestSalesReview({ record, revision, actionsRef, onDownload, aft
   const stem = salesCopyStem(copy.customer, copy.job, copy.number, revision.revision);
   const currentRevision = revision.revision === record.revisions.length;
   const editing = !salesFieldsEqual(record.draft, record.revisions[record.revisions.length - 1].fields);
+  const continueInWorkspace = (address: string) => {
+    setError("");
+    setNotice("");
+    try {
+      openSalesWorkspace(address, guestSalesFile(record));
+      setNotice("Sign in to the workspace to review the import.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Open your workspace and import the editable copy.");
+    }
+  };
   return <>
     <div className="gs-output-actions" ref={actionsRef} role="group" aria-label="Customer copy actions" tabIndex={-1}>
       {pdf?.url
-        ? <a className="btn btn-primary" href={pdf.url} download={stem + ".pdf"}><Download size={15} /> Download PDF</a>
+        ? <a className="btn btn-primary" href={pdf.url} download={pdf.filename}><Download size={15} /> Download PDF</a>
         : !pdf?.failed && <button type="button" className="btn btn-primary" disabled>Preparing PDF…</button>}
       <button type="button" className="btn" onClick={() => {
         setError(printDocument(salesCopyHtml(copy), stem) ? "" : "Open the PDF to print your customer copy.");
@@ -75,26 +85,22 @@ export function GuestSalesReview({ record, revision, actionsRef, onDownload, aft
             <Download size={14} /> Download editable copy
           </button>
           {afterDownload}
-          {!editing && <details className="sq-inquiry gs-workspace">
+          {!editing && (invitation ? <button type="button" className="btn btn-primary"
+            onClick={() => continueInWorkspace(invitation.address)}>Continue in {invitation.host} <ArrowRight size={14}/></button>
+          : <details className="sq-inquiry gs-workspace">
             <summary>Save to a workspace</summary>
             <form className="sq-fields" onSubmit={event => {
               event.preventDefault();
-              setError("");
-              setNotice("");
-              try {
-                openSalesWorkspace(workspaceAddress, guestSalesFile(record));
-                setNotice("Sign in to the workspace to review the import.");
-              } catch (err) {
-                setError(err instanceof Error ? err.message : "Open your workspace and import the editable copy.");
-              }
+              continueInWorkspace(workspaceAddress);
             }}>
               <label className="sq-field">Workspace address
                 <input type="text" className="input" inputMode="url" required value={workspaceAddress}
                   placeholder="shop.example.com" onChange={e => setWorkspaceAddress(e.target.value)} />
               </label>
               <button type="submit" className="btn">Open workspace <ArrowRight size={14} /></button>
+              <a className="btn-link" href={requestSalesHosting(record.id)}>Ask Derek for a hosted workspace</a>
             </form>
-          </details>}
+          </details>)}
         </>}
         {notice && <small role="status">{notice}</small>}
         {error && <p role="alert">{error}</p>}

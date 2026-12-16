@@ -18,7 +18,10 @@ import { ServiceBilling } from "./components/ServiceBilling";
 import { ServiceFieldVisits } from "./components/ServiceFieldVisits";
 import { ServiceDrafts } from "./components/ServiceDrafts";
 import { WorkspaceSalesImport } from "./components/WorkspaceSalesImport";
-import { downloadWorkspaceSalesCopy, readCustomerDocument, type CustomerDocument } from "./workspaceSalesCopy";
+import { downloadWorkspaceSalesCopy, readCustomerDocument, type CustomerDocument, type WorkspaceSalesCustomer } from "./workspaceSalesCopy";
+import { WorkspaceServiceSale } from "../operations/WorkspaceServiceSale";
+import { newGuestSale, type GuestSalesRecord } from "../operations/guest/guestSalesRecord";
+import { savedServiceSalePdf } from "../operations/guest/guestSalesCopy";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
@@ -397,6 +400,11 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
 
   // Transactional drawers
   const [createInvoiceOpen, setCreateInvoiceOpen] = useState(false);
+  const [serviceInvoice, setServiceInvoice] = useState<{
+    workspace: string;
+    record: GuestSalesRecord;
+    customer?: WorkspaceSalesCustomer;
+  }>();
   const [invoicePrefill, setInvoicePrefill] = useState<InvoicePrefillFromEstimate | null>(null);
   const [depositDrawerOpen, setDepositDrawerOpen] = useState(false);
   const [creditDrawerOpen, setCreditDrawerOpen] = useState(false);
@@ -473,6 +481,17 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
   }, [masterCompaniesQuery.data, activeTenantObj]);
 
   const service = moneyInTabs.includes("visits");
+  const serviceInvoiceEntry = liveAuthenticated && !masterCompaniesQuery.isPending && service && resolvedCompanyMeta.currency === "USD";
+  const workspace = activeTenant + ":" + resolvedCompanyMeta.code;
+  const openServiceInvoice = (estimate?: LiveEstimateRow) => {
+    const record = newGuestSale("invoice", estimate?.customerDocument?.editable_copy?.record);
+    if (!estimate) record.draft.seller = resolvedCompanyMeta.name;
+    if (estimate) record.draft.customer = estimate.customer_name;
+    setServiceInvoice({
+      workspace, record,
+      customer: estimate && { id: estimate.customer_id, name: estimate.customer_name },
+    });
+  };
   const jobs = useJobs((!shop && subtab === "invoices") || (service && (subtab === "batch" || subtab === "visits")));
   const routesQuery = useQuery({
     queryKey: ["books-routes", activeTenant],
@@ -548,6 +567,15 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
       return;
     }
     try {
+      const editable = inv.customerDocument?.editable_copy?.record;
+      if (!gift && editable?.kind === "invoice" && !inv.paymentLinkUrl &&
+          parseDecimal(inv.total) === parseDecimal(inv.balanceDue) && !inv.activity?.length) {
+        const pdf = await savedServiceSalePdf(editable);
+        if (pdf) {
+          triggerBlobDownload(pdf.blob, pdf.filename);
+          return;
+        }
+      }
       const kind = gift ? "gift-receipt" : inv.counterSale ? "receipt" : inv.status === "Exchanged"
         ? "exchange" : parseDecimal(inv.total) < 0 ? "credit-memo" : "invoice";
       await downloadInvoicePdf(activeTenant, inv.id, asOf, kind, inv.counterSale?.company);
@@ -734,11 +762,11 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
     pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
   };
 
-  const handleDownloadEstimatePdf = async (estimateId: string) => {
+  const handleDownloadEstimatePdf = async (estimate: LiveEstimateRow) => {
+    const estimateId = estimate.estimate_id;
     try {
-      const pdf = await bomcadApi.downloadBooksEstimatePdf(activeTenant, estimateId, {
-        company: activeTenantObj?.companies?.[0],
-      });
+      const pdf = await (savedServiceSalePdf(estimate.customerDocument?.editable_copy?.record) ??
+        bomcadApi.downloadBooksEstimatePdf(activeTenant, estimateId, { company: resolvedCompanyMeta.code }));
       triggerBlobDownload(pdf.blob, pdf.filename || `${estimateId}.pdf`);
     } catch (err) {
       reportApiError(`Download estimate ${estimateId}`, err);
@@ -1098,6 +1126,10 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
                     type="button"
                     className="btn btn-primary"
                     onClick={() => {
+                      if (serviceInvoiceEntry) {
+                        openServiceInvoice();
+                        return;
+                      }
                       setInvoicePrefill(null);
                       setCreateInvoiceOpen(true);
                     }}
@@ -1110,6 +1142,10 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
                 <RowActionMenu
                   menuLabel="More ways to bring money in"
                   overflow={[
+                    ...(canPostAr && serviceInvoiceEntry ? [{
+                      label: "Invoice with catalog or posting details",
+                      onClick: () => { setInvoicePrefill(null); setCreateInvoiceOpen(true); },
+                    }] : []),
                     ...(canWriteEstimates
                       ? [{ label: "New estimate", onClick: () => setCreateEstimateOpen(true), testId: "new-estimate-btn" }]
                       : []),
@@ -1176,6 +1212,10 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
                         label: document ? "Make invoice" : "Convert → Invoice",
                         disabled: !canPostAr,
                         onClick: () => {
+                          if (document?.editable_copy?.record.kind === "estimate") {
+                            openServiceInvoice(est);
+                            return;
+                          }
                           setInvoicePrefill({
                             estimateId: est.estimate_id,
                             customerId: est.customer_id,
@@ -1223,7 +1263,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
                                 {
                                   label: "Download PDF",
                                   testId: `estimate-pdf-${est.estimate_id}`,
-                                  onClick: () => void handleDownloadEstimatePdf(est.estimate_id),
+                                  onClick: () => void handleDownloadEstimatePdf(est),
                                 },
                                 ...(document?.editable_copy ? [{
                                   label: "Download editable copy", onClick: () => downloadWorkspaceSalesCopy(document),
@@ -1273,10 +1313,20 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
         }
       />}
 
+      {serviceInvoice && serviceInvoice.workspace === workspace && canPostAr && <WorkspaceServiceSale
+        key={serviceInvoice.record.id}
+        tenant={activeTenant} company={resolvedCompanyMeta.code}
+        record={serviceInvoice.record} customer={serviceInvoice.customer}
+        onClose={() => setServiceInvoice(undefined)}
+        onSaved={record => showPosting(record.draft.date, record.id)}
+      />}
       <CreateEstimateModal
         open={createEstimateOpen}
         onClose={() => setCreateEstimateOpen(false)}
         currency={resolvedCompanyMeta.currency}
+        company={resolvedCompanyMeta.code}
+        seller={resolvedCompanyMeta.name}
+        onSaved={record => openRecord("quote", record.id)}
       />
       {liveAuthenticated && !inBrowserSample && !masterCompaniesQuery.isPending && <WorkspaceSalesImport
         open={salesImportOpen}

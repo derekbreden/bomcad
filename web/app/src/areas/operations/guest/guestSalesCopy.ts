@@ -32,3 +32,16 @@ export function downloadEditableSale(record: GuestSalesRecord) {
   triggerBlobDownload(new Blob([guestSalesFile(record)], { type: "application/json" }), name);
   return name;
 }
+
+export async function serviceSalePdf(copy: SalesCustomerCopy) {
+  const { customerCopyPdf } = await import("./GuestSalesPdf");
+  return {
+    blob: await customerCopyPdf(copy),
+    filename: salesCopyStem(copy.customer, copy.job, copy.number, copy.revision) + ".pdf",
+  };
+}
+
+export function savedServiceSalePdf(record?: GuestSalesRecord) {
+  const revision = record?.revisions.at(-1);
+  return record && revision ? serviceSalePdf(guestCustomerCopy(record, revision)) : undefined;
+}

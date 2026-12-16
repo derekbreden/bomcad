@@ -1,4 +1,6 @@
-import { triggerBlobDownload } from "../../lib/format";
+import type { QueryClient } from "@tanstack/react-query";
+import { bomcadApi } from "../../api/client";
+import { downloadEditableSale } from "../operations/guest/guestSalesCopy";
 import {
   guestSaleTotals,
   guestSalesFile,
@@ -87,9 +89,15 @@ export function workspaceSalesRequest(record: GuestSalesRecord, company: string,
 }
 
 export function downloadWorkspaceSalesCopy(document: CustomerDocument) {
-  const copy = document.editable_copy;
-  if (!copy) return;
-  const name = [copy.record?.draft?.customer, document.job, copy.record?.id]
-    .filter(Boolean).join(" - ").replace(/[\\/<>:"|?*\x00-\x1F]/g, "-").slice(0, 170);
-  triggerBlobDownload(new Blob([JSON.stringify(copy)], { type: "application/json" }), (name || "Customer copy") + ".bomcad.json");
+  if (document.editable_copy) downloadEditableSale(document.editable_copy.record);
+}
+
+export async function saveWorkspaceSale(client: QueryClient, tenant: string, company: string, record: GuestSalesRecord, customer?: WorkspaceSalesCustomer) {
+  workspaceSalesCopy(guestSalesFile(record));
+  const { operation, payload } = workspaceSalesRequest(record, company, customer);
+  await bomcadApi.booksOp(tenant, operation, payload);
+  const keys = record.kind === "invoice"
+    ? ["books-invoices", "books-estimates", "statements", "overview", "sales-quotes", "master-quotes"]
+    : ["books-estimates", "sales-quotes", "master-quotes"];
+  await Promise.all(keys.map(key => client.invalidateQueries({ queryKey: [key, tenant] })));
 }

@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { finishSalesWorkspaceCopy, openSalesWorkspace, requestSalesWorkspaceCopy, salesWorkspaceTenant } from "./salesWorkspaceTransfer";
+import { finishSalesWorkspaceCopy, openSalesWorkspace, readSalesInvitation, requestSalesWorkspaceCopy, requestSalesHosting, salesWorkspaceTenant } from "./salesWorkspaceTransfer";
 
 const source = "https://bomcad.com";
 const nonce = "c4f40d5a-fdfe-4d1e-94bc-dabfae6bc6bf";
@@ -17,6 +17,7 @@ function pending() {
 
 afterEach(() => {
   window.history.replaceState(null, "", "/");
+  sessionStorage.clear();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
@@ -55,8 +56,13 @@ it("waits for the intended company and keeps the handoff available until confirm
   expect(received).toHaveBeenCalledWith("editable record");
   expect(salesWorkspaceTenant()).toBe("west");
   expect(unavailable).not.toHaveBeenCalled();
+  vi.stubGlobal("opener", null);
+  requestSalesWorkspaceCopy("west", received, unavailable);
+  expect(received).toHaveBeenCalledTimes(2);
+  expect(received).toHaveBeenLastCalledWith("editable record");
   finishSalesWorkspaceCopy();
   expect(salesWorkspaceTenant()).toBeNull();
+  expect(sessionStorage.length).toBe(0);
 });
 
 it("offers the file picker when a different signed-in company opens the link", () => {
@@ -69,4 +75,13 @@ it("offers the file picker when a different signed-in company opens the link", (
   expect(unavailable).toHaveBeenCalledWith(expect.stringContaining("company in your link"));
   expect(guest.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "bomcad-sales-copy-request" }), source);
   expect(received).not.toHaveBeenCalled();
+});
+
+it("reopens the requested estimate before offering the private hosted invitation", () => {
+  const recordId = "EST-20261216-AABBCCDD";
+  const address = "https://shop.example.org/?studio=books&start=estimate-billing#access=invite_example";
+  window.history.replaceState(null, "", "#" + new URLSearchParams({ open: recordId, workspace: address }));
+  expect(readSalesInvitation()).toEqual({ recordId, address, host: "shop.example.org" });
+  expect(window.location.hash).toBe("#open=" + recordId);
+  expect(new URL(requestSalesHosting(recordId)).searchParams.get("subject")).toBe("Hosted Bomcad · Estimates and invoices · " + recordId);
 });

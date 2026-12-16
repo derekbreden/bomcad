@@ -218,56 +218,44 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     const onClose = vi.fn();
     renderLiveView("willow-electric", "local_service", <CreateEstimateModal open onClose={onClose} />);
     const drawer = within(await screen.findByTestId("create-estimate-drawer"));
-    const priceMode = drawer.getByLabelText("Pricing Mode");
-    const quantityBreaks = drawer.getByRole("option", { name: "Mutually Exclusive Qty Breaks" });
-    const total = drawer.getByRole("status");
-    expect(drawer.getByLabelText("Unit Price ($)")).toHaveValue("");
-    expect(total).toHaveTextContent("Estimate total —");
-    expect(quantityBreaks).toBeEnabled();
-    fireEvent.change(drawer.getByLabelText("Customer Name"), { target: { value: "Flint Hollow Workshop" } });
-    const labor = within(drawer.getByRole("group", { name: "Estimate line 1" }));
-    fireEvent.change(labor.getByLabelText("Description"), { target: { value: "Garage installation labor" } });
-    fireEvent.change(labor.getByLabelText("Quantity"), { target: { value: "3.5" } });
-    fireEvent.change(labor.getByLabelText("Unit Price ($)"), { target: { value: "95.03" } });
-    fireEvent.change(drawer.getByLabelText("Estimated Tax ($)"), { target: { value: "32.70" } });
-    expect(total).toHaveTextContent("Estimate total $365.30");
-    fireEvent.change(priceMode, { target: { value: "qty_breaks" } });
-    expect(priceMode).toHaveValue("qty_breaks");
-    expect(labor.getByLabelText("Description")).toHaveValue("Garage installation labor");
-    expect(drawer.queryByRole("button", { name: "Add line" })).toBeNull();
-    expect(drawer.queryByLabelText("Estimated Tax ($)")).toBeNull();
-    expect(total).toHaveTextContent("Option total $332.60");
-    fireEvent.change(priceMode, { target: { value: "standard" } });
-    expect(drawer.getByLabelText("Estimated Tax ($)")).toHaveValue("32.70");
-
-    fireEvent.click(drawer.getByRole("button", { name: "Add line" }));
-    expect(quantityBreaks).toBeDisabled();
-    expect(total).toHaveTextContent("Priced lines subtotal $332.60");
-    fireEvent.click(drawer.getByRole("button", { name: "Remove estimate line 2" }));
-    expect(quantityBreaks).toBeEnabled();
-    fireEvent.click(drawer.getByRole("button", { name: "Add line" }));
-    const materials = within(drawer.getByRole("group", { name: "Estimate line 2" }));
-    fireEvent.change(materials.getByLabelText("Description"), { target: { value: "Garage lighting materials" } });
-    fireEvent.change(materials.getByLabelText("Quantity"), { target: { value: "0.5" } });
-    const save = drawer.getByRole<HTMLButtonElement>("button", { name: "Save Estimate" });
-    expect(materials.getByLabelText("Unit Price ($)")).toHaveValue("");
+    fireEvent.click(drawer.getByRole("button", { name: "Quote quantity options" }));
+    const options = within(screen.getByRole("dialog", { name: "Quote quantity options" }));
+    expect(options.queryByRole("button", { name: "Add line" })).toBeNull();
+    expect(options.queryByLabelText("Estimated Tax ($)")).toBeNull();
+    fireEvent.click(options.getByRole("button", { name: "Cancel" }));
+    const service = within(await screen.findByTestId("create-estimate-drawer"));
+    fireEvent.change(service.getByLabelText("Customer"), { target: { value: "Flint Hollow Workshop" } });
+    fireEvent.change(service.getByLabelText("Job"), { target: { value: "Garage installation" } });
+    const labor = within(service.getByRole("group", { name: "Line 1" }));
+    fireEvent.change(labor.getByLabelText("Description 1"), { target: { value: "Garage installation labor" } });
+    fireEvent.change(labor.getByLabelText(/Qty/), { target: { value: "3.5" } });
+    fireEvent.change(labor.getByLabelText("Unit price"), { target: { value: "95.03" } });
+    fireEvent.click(service.getByText("Dates, tax and notes"));
+    fireEvent.change(service.getByLabelText("Sales tax amount ($)"), { target: { value: "32.70" } });
+    const total = service.getByRole("status");
+    expect(total).toHaveTextContent("Total$365.30");
+    fireEvent.click(service.getByRole("button", { name: "Add a line" }));
+    expect(total).toHaveTextContent("Subtotal$332.60");
+    const materials = within(service.getByRole("group", { name: "Line 2" }));
+    fireEvent.change(materials.getByLabelText("Description 2"), { target: { value: "Garage lighting materials" } });
+    fireEvent.change(materials.getByLabelText(/Qty/), { target: { value: "0.5" } });
+    const save = service.getByRole<HTMLButtonElement>("button", { name: "Save estimate" });
+    expect(materials.getByLabelText("Unit price")).toHaveValue("");
     fireEvent.submit(save.form!);
     expect(posted).toEqual([]);
-    expect(total).toHaveTextContent("Priced lines subtotal $332.60");
-
-    fireEvent.change(materials.getByLabelText("Unit Price ($)"), { target: { value: "0" } });
-    expect(total).toHaveTextContent("Estimate total $365.30");
-    fireEvent.change(materials.getByLabelText("Unit Price ($)"), { target: { value: "149.97" } });
-    expect(total).toHaveTextContent("Estimate total $440.28");
+    expect(total).toHaveTextContent("Subtotal$332.60");
+    fireEvent.change(materials.getByLabelText("Unit price"), { target: { value: "0" } });
+    expect(total).toHaveTextContent("Total$365.30");
+    fireEvent.change(materials.getByLabelText("Unit price"), { target: { value: "149.97" } });
+    expect(total).toHaveTextContent("Total$440.28");
     fireEvent.click(save);
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
     expect(posted).toMatchObject([{
-      mode: "standard",
       customer_name: "Flint Hollow Workshop",
       estimated_tax: "32.70",
       lines: [
-        { description: "Garage installation labor", quantity: "3.5", unit_price: "95.03" },
-        { description: "Garage lighting materials", quantity: "0.5", unit_price: "149.97" },
+        { description: "Garage installation labor", quantity: "3.500000", unit_price: "95.03" },
+        { description: "Garage lighting materials", quantity: "0.500000", unit_price: "149.97" },
       ],
     }]);
   });
@@ -292,43 +280,45 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
 
     renderLiveView("willow-electric", "local_service", <EstimateEntry />);
     const draft = within(await screen.findByTestId("create-estimate-drawer"));
-    const firstId = draft.getByLabelText<HTMLInputElement>("Estimate #").value;
-    fireEvent.change(draft.getByLabelText("Customer Name"), { target: { value: "Alder Switch" } });
-    fireEvent.change(draft.getByLabelText("Description"), { target: { value: "Warranty inspection" } });
-    fireEvent.change(draft.getByLabelText("Unit Price ($)"), { target: { value: "0" } });
+    const firstId = draft.getByText(/^EST-/).textContent;
+    fireEvent.change(draft.getByLabelText("Customer"), { target: { value: "Alder Switch" } });
+    fireEvent.change(draft.getByLabelText("Job"), { target: { value: "Outlet inspection" } });
+    fireEvent.change(draft.getByLabelText("Description 1"), { target: { value: "Warranty inspection" } });
+    fireEvent.change(draft.getByLabelText("Unit price"), { target: { value: "0" } });
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByTestId("create-estimate-drawer")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "New estimate" }));
     const drawerElement = await screen.findByTestId("create-estimate-drawer");
     const drawer = within(drawerElement);
-    expect(drawer.getByLabelText("Estimate #")).toHaveValue(firstId);
-    expect(drawer.getByLabelText("Customer Name")).toHaveValue("Alder Switch");
-    expect(drawer.getByRole("status")).toHaveTextContent("Estimate total $0.00");
-    fireEvent.click(drawer.getByRole("button", { name: "Save Estimate" }));
+    expect(drawer.getByText(/^EST-/)).toHaveTextContent(firstId!);
+    expect(drawer.getByLabelText("Customer")).toHaveValue("Alder Switch");
+    expect(drawer.getByRole("status")).toHaveTextContent("$0.00");
+    fireEvent.click(drawer.getByRole("button", { name: "Save estimate" }));
     await waitFor(() => expect(posted).toHaveLength(1));
-    await waitFor(() => expect(drawer.getByRole("button", { name: "Save Estimate" })).toBeEnabled());
-    expect(drawer.getByLabelText("Estimate #")).toHaveValue(firstId);
-    expect(drawer.getByLabelText("Customer Name")).toHaveValue("Alder Switch");
-    expect(drawer.getByLabelText("Description")).toHaveValue("Warranty inspection");
-    expect(drawer.getByLabelText("Unit Price ($)")).toHaveValue("0");
+    await waitFor(() => expect(drawer.getByRole("button", { name: "Save estimate" })).toBeEnabled());
+    expect(drawer.getByText(/^EST-/)).toHaveTextContent(firstId!);
+    expect(drawer.getByLabelText("Customer")).toHaveValue("Alder Switch");
+    expect(drawer.getByLabelText("Description 1")).toHaveValue("Warranty inspection");
+    expect(drawer.getByLabelText("Unit price")).toHaveValue("0");
 
-    fireEvent.click(drawer.getByRole("button", { name: "Save Estimate" }));
+    fireEvent.click(drawer.getByRole("button", { name: "Save estimate" }));
     await waitFor(() => expect(drawerElement).not.toBeInTheDocument());
     expect(posted[1]).toEqual(posted[0]);
     expect(posted[1]).toMatchObject({ estimate_id: firstId, lines: [{ unit_price: "0.00" }] });
 
     fireEvent.click(screen.getByRole("button", { name: "New estimate" }));
     const next = within(await screen.findByTestId("create-estimate-drawer"));
-    const nextId = next.getByLabelText<HTMLInputElement>("Estimate #").value;
+    const nextId = next.getByText(/^EST-/).textContent;
     expect(nextId).toBeTruthy();
     expect(nextId).not.toBe(firstId);
-    expect(next.getByLabelText("Customer Name")).toHaveValue("");
-    expect(next.getByLabelText("Unit Price ($)")).toHaveValue("");
-    fireEvent.change(next.getByLabelText("Customer Name"), { target: { value: "Birch Workshop" } });
-    fireEvent.change(next.getByLabelText("Description"), { target: { value: "Replace an outlet" } });
-    fireEvent.change(next.getByLabelText("Unit Price ($)"), { target: { value: "110" } });
-    expect(next.getByRole("status")).toHaveTextContent("Estimate total $110.00");
-    fireEvent.click(next.getByRole("button", { name: "Save Estimate" }));
+    expect(next.getByLabelText("Customer")).toHaveValue("");
+    expect(next.getByLabelText("Unit price")).toHaveValue("");
+    fireEvent.change(next.getByLabelText("Customer"), { target: { value: "Birch Workshop" } });
+    fireEvent.change(next.getByLabelText("Job"), { target: { value: "Outlet replacement" } });
+    fireEvent.change(next.getByLabelText("Description 1"), { target: { value: "Replace an outlet" } });
+    fireEvent.change(next.getByLabelText("Unit price"), { target: { value: "110" } });
+    expect(next.getByRole("status")).toHaveTextContent("$110.00");
+    fireEvent.click(next.getByRole("button", { name: "Save estimate" }));
     await waitFor(() => expect(posted).toHaveLength(3));
     expect(posted[2]).toMatchObject({ estimate_id: nextId, customer_name: "Birch Workshop", lines: [{ unit_price: "110.00" }] });
   });

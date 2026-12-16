@@ -5,6 +5,11 @@ from workspace import STARTS, start_name, start_query
 
 # Job, landing page, search phrase, two candidate invitations, observed result, return visit.
 EXPERIMENTS = [
+    ("estimate-billing", "quoting-software", "free electrician estimate template printable",
+     "Free printable electrical estimate", "Fill in labor and materials and save a PDF",
+     "On the phone, fill in the job and find the named customer PDF in Files.",
+     "Find the editable job at the next call, change the hours and reopen the revised PDF. "
+     "If the owner chooses hosting, bring the job into that company and make the invoice."),
     ("inventory", "parts-inventory", "parts inventory spreadsheet replacement",
      "How many can you sell today?", "Count parts without a production setup",
      "Add an item, count twelve and reserve seven on a sales order. Check what remains.",
@@ -25,9 +30,9 @@ EXPERIMENTS = [
      "What would fifty units cost?", "Which parts are you short?",
      "Change the run size to fifty. Identify the cost and the quantity to buy.",
      "Try the next batch using a different part."),
-    ("quotes", "quoting-software", "turn quote into sales order",
-     "Price thirty valves from an inquiry", "Keep your margin off the customer copy",
-     "Prepare an itemized quote. Check the customer copy and convert it with a PO number.",
+    ("quotes", "machining-quote", "price a machining job by quantity",
+     "Quote one part or a batch", "Keep your margin off the customer copy",
+     "Prepare a quote for the flange. Check the customer copy and convert it with a PO number.",
      "Check what can ship against the same order."),
     ("cad", "step-viewer", "open step file locally",
      "Measure a STEP part in your browser", "Check a supplier’s drawing in inches",

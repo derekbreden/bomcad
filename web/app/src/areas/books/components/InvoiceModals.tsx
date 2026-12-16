@@ -19,6 +19,8 @@ import {
 } from "../../../lib/states";
 import { getProfileConfig } from "../../../lib/profiles";
 import { useAppState } from "../../../state/AppStateContext";
+import { WorkspaceServiceSale } from "../../operations/WorkspaceServiceSale";
+import { newGuestSale, type GuestSalesRecord } from "../../operations/guest/guestSalesRecord";
 import { ContactPickerField, contactIdForName, useMasterContacts } from "./ContactsBookPanel";
 import { SearchSelect, pickDefaultAccount, type SearchSelectOption } from "./SearchSelect";
 
@@ -893,6 +895,9 @@ export interface CreateEstimateModalProps {
   open: boolean;
   onClose: () => void;
   currency?: string;
+  company?: string;
+  seller?: string;
+  onSaved?: (record: GuestSalesRecord) => void;
 }
 
 type EstimateLine = Pick<DraftInvoiceLine, "id" | "description" | "quantity" | "unit_price">;
@@ -926,16 +931,50 @@ function estimateMinorUnits(quantity: string, price: string, digits: number) {
   return amount;
 }
 
-export function CreateEstimateModal({ open, onClose, currency = "USD" }: CreateEstimateModalProps) {
+export function CreateEstimateModal({ open, onClose, currency = "USD", company, seller, onSaved }: CreateEstimateModalProps) {
+  const { activeTenant, activeTenantObj, liveAuthenticated } = useAppState();
   const [draftKey, setDraftKey] = useState(0);
-  return <EstimateDraft key={draftKey} open={open} onClose={onClose} currency={currency}
-    onSaved={() => {
-      setDraftKey((key) => key + 1);
-      onClose();
-    }} />;
+  const [quantityQuote, setQuantityQuote] = useState(false);
+  const service = currency === "USD" && liveAuthenticated;
+  const companyCode = company ?? activeTenantObj?.companies?.[0] ?? "US01";
+  const businessName = seller ?? activeTenantObj?.legal_name ?? "";
+  const closeOptions = () => { if (quantityQuote) setQuantityQuote(false); else onClose(); };
+  return <>
+    {service && <NewServiceEstimate key={activeTenant + ":" + companyCode + ":" + draftKey} open={open && !quantityQuote} tenant={activeTenant}
+      company={companyCode} seller={businessName} onClose={onClose} onQuantityQuote={() => setQuantityQuote(true)}
+      onSaved={record => {
+        setDraftKey(key => key + 1);
+        onSaved?.(record);
+      }}/>}
+    {(!service || quantityQuote) && <EstimateDraft key={draftKey} open={open} onClose={closeOptions} currency={currency}
+      company={company} optionsOnly={service}
+      onSaved={() => {
+        setDraftKey(key => key + 1);
+        setQuantityQuote(false);
+        onClose();
+      }} />}
+  </>;
 }
 
-function EstimateDraft({ open, onClose, onSaved, currency }: CreateEstimateModalProps & { onSaved: () => void; currency: string }) {
+function NewServiceEstimate({ seller, ...props }: Pick<
+  React.ComponentProps<typeof WorkspaceServiceSale>,
+  "open" | "tenant" | "company" | "onSaved" | "onClose" | "onQuantityQuote"
+> & { seller: string }) {
+  const [record] = useState(() => {
+    const blank = newGuestSale("estimate");
+    return { ...blank, draft: { ...blank.draft, seller } };
+  });
+  return <WorkspaceServiceSale {...props} record={record}/>;
+}
+
+function EstimateDraft({ open, onClose, onSaved, currency, company, optionsOnly }: {
+  open: boolean;
+  onClose: () => void;
+  onSaved: () => void;
+  currency: string;
+  company?: string;
+  optionsOnly: boolean;
+}) {
   const { activeTenant, isLiveServerConnected, pushToast, reportApiError } = useAppState();
   const queryClient = useQueryClient();
   const today = useMemo(() => todayIsoDate(), []);
@@ -949,7 +988,7 @@ function EstimateDraft({ open, onClose, onSaved, currency }: CreateEstimateModal
   const [validUntil, setValidUntil] = useState(() => addDaysIso(today, 30));
   const [customerId, setCustomerId] = useState("");
   const [customerName, setCustomerName] = useState("");
-  const [mode, setMode] = useState<"standard" | "qty_breaks">("standard");
+  const [mode, setMode] = useState<"standard" | "qty_breaks">(optionsOnly ? "qty_breaks" : "standard");
   const [lines, setLines] = useState<EstimateLine[]>([
     { id: "1", description: "", quantity: "1", unit_price: "" },
   ]);
@@ -996,6 +1035,7 @@ function EstimateDraft({ open, onClose, onSaved, currency }: CreateEstimateModal
     }
 
     const payload = {
+      ...(company && { company }),
       estimate_id: estimateId.trim() || defaultId,
       date,
       valid_until: validUntil || undefined,
@@ -1034,7 +1074,7 @@ function EstimateDraft({ open, onClose, onSaved, currency }: CreateEstimateModal
     <DrawerModal
       open={open}
       onClose={closeDraft}
-      title="New estimate"
+      title={optionsOnly ? "Quote quantity options" : "New estimate"}
       subtitle="Nothing posts until the customer accepts and it becomes an invoice."
       width="md"
       testId="create-estimate-drawer"
@@ -1074,7 +1114,7 @@ function EstimateDraft({ open, onClose, onSaved, currency }: CreateEstimateModal
               required
             />
           </div>
-          <div className="field">
+          {!optionsOnly && <div className="field">
             <label htmlFor="est-mode">Pricing Mode</label>
             <select
               id="est-mode"
@@ -1088,7 +1128,7 @@ function EstimateDraft({ open, onClose, onSaved, currency }: CreateEstimateModal
               <option value="qty_breaks" disabled={hasMultipleLines}>Mutually Exclusive Qty Breaks</option>
             </select>
             {hasMultipleLines && <small className="cell-muted">Remove extra lines to use quantity breaks.</small>}
-          </div>
+          </div>}
           <div className="field">
             <label htmlFor="est-date">Date</label>
             <input

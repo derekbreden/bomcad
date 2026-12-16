@@ -5,7 +5,7 @@ import { DrawerModal } from "../../../components/DrawerModal";
 import { formatShortDate } from "../../../lib/format";
 import { finishSalesWorkspaceCopy, requestSalesWorkspaceCopy } from "../../../lib/salesWorkspaceTransfer";
 import { formatSalesAmount, guestSaleTotals, type GuestSalesRecord } from "../../operations/guest/guestSalesRecord";
-import { readCustomerDocument, workspaceSalesCopy, workspaceSalesRequest, type WorkspaceSalesCustomer } from "../workspaceSalesCopy";
+import { readCustomerDocument, saveWorkspaceSale, workspaceSalesCopy, type WorkspaceSalesCustomer } from "../workspaceSalesCopy";
 import { ContactPickerField } from "./ContactsBookPanel";
 
 interface WorkspaceSaleRow {
@@ -118,13 +118,8 @@ export function WorkspaceSalesImport({
     setBusy(true);
     setError("");
     try {
-      const { operation, payload } = workspaceSalesRequest(record, company, assigned ?? selectedCustomer);
-      await bomcadApi.booksOp(tenant, operation, payload);
+      await saveWorkspaceSale(queryClient, tenant, company, record, assigned ?? selectedCustomer);
       finishSalesWorkspaceCopy();
-      const keys = invoice
-        ? ["books-invoices", "books-estimates", "statements", "overview"]
-        : ["books-estimates", "sales-quotes", "master-quotes"];
-      await Promise.all(keys.map(key => queryClient.invalidateQueries({ queryKey: [key, tenant] })));
       setRecord(undefined);
       onOpenChange(false);
       onSaved(record);

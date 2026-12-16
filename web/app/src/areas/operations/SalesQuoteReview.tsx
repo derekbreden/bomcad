@@ -22,7 +22,8 @@ import { approvedChange } from "../issues/engineeringReview";
 import type { Correction } from "./quoteCorrections";
 import { CorrectionTerms, QuoteCorrection } from "./QuoteCorrection";
 import { downloadWorkspaceSalesCopy, workspaceSalesCopy } from "../books/workspaceSalesCopy";
-import { WorkspaceEstimateEditor } from "./WorkspaceEstimateEditor";
+import { WorkspaceServiceSale } from "./WorkspaceServiceSale";
+import { savedServiceSalePdf } from "./guest/guestSalesCopy";
 import type { GuestSalesRecord } from "./guest/guestSalesRecord";
 
 type RecordAction = "send" | "accept" | "expire";
@@ -98,7 +99,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
   const doc = useQuery({
     queryKey: ["sales-quote-document", tenant, company, quote.source, quote.id, quote.status, quote.offerKey, estimateRevision],
     queryFn: async () => !live ? sampleQuoteDocument(quote, seller) : estimate
-      ? bomcadApi.downloadBooksEstimatePdf(tenant, quote.id, { company })
+      ? savedServiceSalePdf(editable?.record) ?? bomcadApi.downloadBooksEstimatePdf(tenant, quote.id, { company })
       : bomcadApi.downloadSalesQuotePdf(tenant, quote.id, { company }),
     staleTime: Infinity, gcTime: 0, retry: false,
   });
@@ -212,9 +213,12 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
           </div>
         )}
       </section>
-      {editingEstimate && <WorkspaceEstimateEditor tenant={tenant} company={company}
-        customerId={quote.customerId} customerName={quote.customerName} validUntil={quote.validUntil}
-        record={editingEstimate} onClose={() => setEditingEstimate(undefined)} />}
+      {editingEstimate && <WorkspaceServiceSale tenant={tenant} company={company}
+        customer={{ id: quote.customerId, name: quote.customerName }}
+        record={{ ...editingEstimate, draft: {
+          ...editingEstimate.draft, customer: quote.customerName,
+          dueDate: quote.validUntil ?? editingEstimate.draft.dueDate,
+        } }} onClose={() => setEditingEstimate(undefined)} />}
       <aside className="sq-summary">
         {!customerEstimate && steps.includes(stage) && (
           <ol className="sq-steps">

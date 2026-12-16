@@ -1,17 +1,19 @@
 import { useState, type ReactNode } from "react";
 import { ArrowRight, Plus } from "lucide-react";
-import { QuoteLineDescription, QuoteLinePriceFields, QuoteLineUnit } from "../SalesLineFields";
+import { QuoteLineDescription, QuoteLinePriceFields, QuoteLineUnit } from "./SalesLineFields";
 import {
   emptySalesLine, formatSalesAmount, guestSaleTotals, salesReviewProblem,
   type GuestSalesFields, type GuestSalesLine, type GuestSalesRecord,
-} from "./guestSalesRecord";
+} from "./guest/guestSalesRecord";
 
-export function GuestSalesEditor({ record, onChange, onReview, onDownload, afterDownload, submitLabel, busy = false }: {
+export function ServiceSaleEditor({ record, onChange, onReview, onDownload, afterDownload, customerChoice, customerLocked, submitLabel, busy = false }: {
   record: GuestSalesRecord;
   onChange: (fields: GuestSalesFields) => void;
   onReview: () => void;
   onDownload?: () => void;
   afterDownload?: ReactNode;
+  customerChoice?: ReactNode;
+  customerLocked?: boolean;
   submitLabel?: string;
   busy?: boolean;
 }) {
@@ -36,7 +38,8 @@ export function GuestSalesEditor({ record, onChange, onReview, onDownload, after
     <fieldset className="sq-fields" disabled={busy}>
       <div className="gs-parties">
         <label className="sq-field">Customer
-          <input className="input" value={draft.customer} required onChange={e => update({ customer: e.target.value })} />
+          <input className="input" value={draft.customer} required readOnly={customerLocked}
+            onChange={e => update({ customer: e.target.value })} />
         </label>
         <label className="sq-field">Job
           <input className="input" value={draft.job} required onChange={e => update({ job: e.target.value })} />
@@ -46,6 +49,7 @@ export function GuestSalesEditor({ record, onChange, onReview, onDownload, after
             onChange={e => update({ seller: e.target.value })} />
         </label>
       </div>
+      {customerChoice}
       <div className="sq-line-heading"><h2>Work and materials</h2></div>
       {draft.lines.map((line, index) => {
         const amount = totals.amounts[index];
