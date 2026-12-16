@@ -18,6 +18,8 @@
 //! Also provides [`import_cpa_adjusting_entries_csv`] to round-trip Delbert CPA's year-end
 //! adjusting journal entries cleanly back into the canonical ledger.
 
+mod inventory_costs;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Write};
 
@@ -197,13 +199,7 @@ pub fn build_accountant_zip_bytes_extended(
         ordered_files.push(("06_schedule_f_form_1040.csv".into(), sf_csv.into_bytes()));
     } else {
         let cogs_csv = build_cogs_rollforward_csv(
-            ws,
-            &catalog,
-            &engine,
-            &stmts.income_statement,
-            &all_entries,
-            from,
-            to,
+            ws, &catalog, engine.coa(), &stmts, &all_entries,
         )?;
         ordered_files.push((
             "06_cogs_inventory_rollforward.csv".into(),
@@ -1494,79 +1490,14 @@ fn build_gl_detail_csv(
 fn build_cogs_rollforward_csv(
     ws: &BooksWorkspace,
     catalog: &BTreeMap<AccountCode, BooksAccount>,
-    engine: &bomcad_finance::FinanceEngine,
-    is: &bomcad_finance::IncomeStatement,
+    coa: &bomcad_finance::ChartOfAccounts,
+    statements: &crate::reports::BooksFinancialStatements,
     entries: &[JournalEntry],
-    from: NaiveDate,
-    to: NaiveDate,
 ) -> ErpResult<String> {
-    let inv_codes: BTreeSet<AccountCode> = catalog
-        .values()
-        .filter(|a| a.role.is_inventory_like())
-        .map(|a| a.code.clone())
-        .collect();
-
-    let sum_inventory = |bs: &bomcad_finance::BalanceSheet| -> Decimal {
-        bs.assets
-            .iter()
-            .filter(|(k, _)| inv_codes.contains(*k))
-            .map(|(_, v)| *v)
-            .sum()
-    };
-
-    let beg_bs = match from.pred_opt() {
-        Some(prev) => engine.balance_sheet(ws.store(), ws.company(), prev)?,
-        None => engine.balance_sheet(ws.store(), ws.company(), from)?,
-    };
-    let end_bs = engine.balance_sheet(ws.store(), ws.company(), to)?;
-
-    let beginning_inventory = sum_inventory(&beg_bs);
-    let ending_inventory = sum_inventory(&end_bs);
-
-    // Purchases = net external additions to inventory accounts during `[from, to]`
-    // (entries that debit inventory against non-inventory accounts such as GR/IR, AP, Cash;
-    // excludes internal Raw->WIP->FG inventory reclassifications where net inventory delta is 0).
-    let mut purchases = Decimal::ZERO;
-    for e in entries {
-        if e.posting_date < from || e.posting_date > to || e.id.starts_with("OPEN-") {
-            continue;
-        }
-        let net_inv_delta: Decimal = e
-            .lines
-            .iter()
-            .filter(|l| inv_codes.contains(&l.account))
-            .map(|l| l.functional_debit - l.functional_credit)
-            .sum();
-        // Exclude pure COGS relief entries (which credit inventory, net_inv_delta < 0).
-        if net_inv_delta > Decimal::ZERO {
-            purchases += net_inv_delta;
-        }
-    }
-
-    let direct_labor = is
-        .account_balances
-        .get(&AccountCode::from(accounts::DIRECT_LABOR_APPLIED))
-        .copied()
-        .unwrap_or(Decimal::ZERO);
-    let other_direct = [
-        accounts::SUBCONTRACT_COGS,
-        accounts::MACHINE_OVERHEAD_APPLIED,
-        accounts::PURCHASE_PRICE_VARIANCE,
-        accounts::MFG_USAGE_VARIANCE,
-        accounts::SCRAP_CYCLE_VARIANCE,
-    ]
-    .iter()
-    .map(|c| {
-        is.account_balances
-            .get(&AccountCode::from(*c))
-            .copied()
-            .unwrap_or(Decimal::ZERO)
-    })
-    .sum::<Decimal>();
-
-    let goods_available = beginning_inventory + purchases + direct_labor + other_direct;
-    let calculated_cogs = goods_available - ending_inventory;
-    let gl_cogs = is.total_cogs;
+    let costs = inventory_costs::rollforward(ws, catalog, coa, statements, entries)?;
+    let goods_available = costs.opening + costs.purchases + costs.labor + costs.other + costs.direct;
+    let calculated_cogs = goods_available - costs.ending;
+    let gl_cogs = statements.income_statement.total_cogs;
     let variance = calculated_cogs - gl_cogs;
 
     let mut wtr = csv::Writer::from_writer(Vec::new());
@@ -1577,38 +1508,44 @@ fn build_cogs_rollforward_csv(
         (
             "Beginning Inventory",
             "Form 1125-A Line 1 / Schedule C Line 35",
-            beginning_inventory,
-            "Inventory asset accounts (1300-1340) as of day prior to period start",
+            costs.opening,
+            "Prior closing inventory plus opening balances recorded during the period",
         ),
         (
             "Purchases (Materials & Merchandise)",
             "Form 1125-A Line 2 / Schedule C Line 36",
-            purchases,
-            "Net external inventory receipts & purchases during period",
+            costs.purchases,
+            "Inventory received less supplier returns and refunds",
         ),
         (
             "Cost of Direct Labor",
             "Form 1125-A Line 3 / Schedule C Line 37",
-            direct_labor,
-            "GL 5200 Direct Labor Applied",
+            costs.labor,
+            "Direct labor added to inventory, net of reversals",
         ),
         (
             "Subcontract, Overhead & Production Variances",
             "Form 1125-A Line 5 / Schedule C Line 38-39",
-            other_direct,
-            "GL 5020, 5210, 5100-5120",
+            costs.other,
+            "Overhead added to inventory and subcontract costs expensed directly",
+        ),
+        (
+            "Direct Costs Expensed Without Inventory",
+            "",
+            costs.direct,
+            "Other costs posted directly to cost of goods sold, less refunds and reversals",
         ),
         (
             "Goods Available for Sale",
             "Form 1125-A Line 6 / Schedule C Line 40",
             goods_available,
-            "Beginning Inventory + Purchases + Direct Labor + Other Direct Costs",
+            "Beginning inventory plus purchases and direct costs",
         ),
         (
             "Less: Ending Inventory",
             "Form 1125-A Line 7 / Schedule C Line 41",
-            ending_inventory,
-            "Inventory asset accounts (1300-1340) as of period end",
+            costs.ending,
+            "Closing inventory includes customer returns restored to stock at cost",
         ),
         (
             "Calculated Cost of Goods Sold (Rollforward)",
@@ -1618,15 +1555,15 @@ fn build_cogs_rollforward_csv(
         ),
         (
             "GL Recorded Cost of Goods Sold",
-            "Income Statement (5000/5020/5050)",
+            "Income Statement",
             gl_cogs,
-            "Total COGS posted in GL income statement for period",
+            "All accounts in the income statement’s cost of goods sold section",
         ),
         (
             "Rollforward vs GL Variance",
             "Reconciliation Check",
             variance,
-            "Zero when all inventory reductions flowed through COGS (non-zero indicates direct write-offs/variances)",
+            "Calculated less recorded cost of goods sold, including stock changes posted elsewhere",
         ),
     ];
 
@@ -3914,6 +3851,8 @@ fn parse_cpa_amount(raw: &str, row_no: usize, field: &str) -> ErpResult<Decimal>
 
 #[cfg(test)]
 mod tests {
+    mod rollforward;
+
     use std::io::Read;
 
     use bomcad_erp_core::{Currency, JournalEntry, JournalLine, accounts};

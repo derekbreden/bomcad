@@ -1,0 +1,171 @@
+use super::*;
+
+const OPENING: &str = "Beginning Inventory";
+const PURCHASES: &str = "Purchases (Materials & Merchandise)";
+const LABOR: &str = "Cost of Direct Labor";
+const OTHER: &str = "Subcontract, Overhead & Production Variances";
+const DIRECT: &str = "Direct Costs Expensed Without Inventory";
+const AVAILABLE: &str = "Goods Available for Sale";
+const ENDING: &str = "Less: Ending Inventory";
+const CALCULATED: &str = "Calculated Cost of Goods Sold (Rollforward)";
+const RECORDED: &str = "GL Recorded Cost of Goods Sold";
+const DIFFERENCE: &str = "Rollforward vs GL Variance";
+
+fn shop() -> (TempDir, BooksWorkspace) {
+    let dir = TempDir::new().unwrap();
+    let ws = BooksWorkspace::create_blank(
+        dir.path().join("shop"),
+        serde_json::from_value(serde_json::json!({
+            "company_code": "SHOP", "legal_name": "Garden Shop"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    (dir, ws)
+}
+
+fn post(ws: &BooksWorkspace, date: NaiveDate, id: &str, amounts: &[(&str, &str)]) {
+    let actor = ActionSignOff::owner_confirmed("owner")
+        .require_confirmed(ws.company(), "books.journal.post")
+        .unwrap();
+    let lines = amounts
+        .iter()
+        .map(|&(account, amount)| {
+            let value = dec(amount);
+            if value < Decimal::ZERO {
+                JournalLine::credit(account, -value, Currency::USD, id)
+            } else {
+                JournalLine::debit(account, value, Currency::USD, id)
+            }
+        })
+        .collect();
+    build_finance_engine(ws)
+        .unwrap()
+        .post_journal(
+            ws.store(),
+            &actor,
+            JournalEntry {
+                id: id.into(),
+                company: ws.company().clone(),
+                posting_date: date,
+                document_date: date,
+                period: FiscalPeriod::from_date(date),
+                reference: id.into(),
+                source_event_id: None,
+                reverses_entry_id: None,
+                lines,
+                posted_by: actor.id.clone(),
+            },
+        )
+        .unwrap();
+}
+
+fn quarter(ws: &BooksWorkspace) -> BTreeMap<String, String> {
+    let artifact = build_accountant_zip_bytes(ws, nd(2026, 7, 1), nd(2026, 9, 30), "smb_general")
+        .unwrap();
+    let mut archive = ZipArchive::new(Cursor::new(artifact.zip_bytes.as_slice())).unwrap();
+    let csv = read_zip_entry(&mut archive, "06_cogs_inventory_rollforward.csv");
+    let mut rows = BTreeMap::new();
+    for row in csv::Reader::from_reader(csv.as_slice()).records() {
+        let row = row.unwrap();
+        assert!(rows.insert(row[0].to_string(), row[2].to_string()).is_none());
+    }
+    rows
+}
+
+#[test]
+fn receipt_and_check_paid_directly_to_cost_of_sales() {
+    let (_dir, ws) = shop();
+    post(&ws, nd(2026, 9, 1), "CAPITAL", &[("1100", "2000"), ("3000", "-2000")]);
+    post(&ws, nd(2026, 9, 10), "SALE", &[("1100", "300"), ("4000", "-300")]);
+    post(&ws, nd(2026, 9, 14), "RECEIPT", &[("5000", "41.25"), ("1100", "-41.25")]);
+    post(&ws, nd(2026, 9, 28), "CHECK-102", &[("5000", "75"), ("1100", "-75")]);
+    post(&ws, nd(2026, 9, 30), "BANK-FEE", &[("6210", "4"), ("1100", "-4")]);
+    post(&ws, nd(2026, 10, 1), "NEXT", &[("5000", "9"), ("1100", "-9")]);
+
+    let rows = quarter(&ws);
+    for row in [OPENING, PURCHASES, LABOR, OTHER, ENDING, DIFFERENCE] {
+        assert_eq!(rows[row], "0.00", "{row}");
+    }
+    for row in [DIRECT, AVAILABLE, CALCULATED, RECORDED] {
+        assert_eq!(rows[row], "116.25", "{row}");
+    }
+}
+
+#[test]
+fn opening_stock_supplier_refund_and_customer_return_keep_their_own_costs() {
+    let (_dir, ws) = shop();
+    post(&ws, nd(2026, 6, 30), "PRIOR", &[("1300", "100"), ("2100", "-100")]);
+    let date = nd(2026, 7, 1);
+    post(&ws, date, "OPEN-PERIOD", &[("1300", "20"), ("3000", "-20")]);
+    post(&ws, date, "PURCHASE", &[("1300", "60"), ("2100", "-60")]);
+    post(&ws, date, "SUPPLIER-CREDIT", &[("2100", "12"), ("1300", "-12")]);
+    post(&ws, date, "TRANSFER", &[("1320", "35"), ("1300", "-35")]);
+    post(&ws, date, "SHIP", &[("5000", "30"), ("1320", "-30")]);
+    post(&ws, date, "RETURN", &[
+        ("1320", "8"), ("5000", "-8"), ("4000", "24"), ("1100", "-24"),
+    ]);
+
+    let rows = quarter(&ws);
+    assert_eq!(rows[OPENING], "120.00");
+    assert_eq!(rows[PURCHASES], "48.00");
+    assert_eq!(rows[DIRECT], "0.00");
+    assert_eq!(rows[ENDING], "146.00");
+    assert_eq!(rows[CALCULATED], "22.00");
+    assert_eq!(rows[RECORDED], "22.00");
+    assert_eq!(rows[DIFFERENCE], "0.00");
+}
+
+#[test]
+fn reversals_reduce_the_original_categories_in_the_period_posted() {
+    let (_dir, ws) = shop();
+    let prior = nd(2026, 6, 30);
+    post(&ws, prior, "PRIOR-PURCHASE", &[("1300", "20"), ("2100", "-20")]);
+    post(&ws, prior, "PRIOR-CHECK", &[("5000", "15"), ("1100", "-15")]);
+    post(&ws, prior, "PRIOR-SALE", &[("5000", "10"), ("1300", "-10")]);
+    post(&ws, prior, "PRIOR-BUILD", &[("1310", "22"), ("5200", "-12"), ("5210", "-10")]);
+    post(&ws, nd(2026, 7, 1), "VOID-CHECK", &[("5000", "9"), ("1100", "-9")]);
+    post(&ws, nd(2026, 7, 1), "OPEN-STOCK", &[("1300", "6"), ("3000", "-6")]);
+    let actor = ActionSignOff::owner_confirmed("owner")
+        .require_confirmed(ws.company(), "books.journal.reverse")
+        .unwrap();
+    let engine = build_finance_engine(&ws).unwrap();
+    for id in ["PRIOR-CHECK", "PRIOR-SALE", "PRIOR-BUILD", "PRIOR-PURCHASE", "VOID-CHECK", "OPEN-STOCK"] {
+        engine
+            .reverse_journal_for_company(ws.store(), &actor, ws.company(), id, nd(2026, 7, 2))
+            .unwrap();
+    }
+
+    let rows = quarter(&ws);
+    assert_eq!(rows[OPENING], "32.00");
+    assert_eq!(rows[PURCHASES], "-20.00");
+    assert_eq!(rows[DIRECT], "-15.00");
+    assert_eq!(rows[LABOR], "-12.00");
+    assert_eq!(rows[OTHER], "-10.00");
+    assert_eq!(rows[ENDING], "0.00");
+    assert_eq!(rows[CALCULATED], "-25.00");
+    assert_eq!(rows[RECORDED], "-25.00");
+    assert_eq!(rows[DIFFERENCE], "0.00");
+}
+
+#[test]
+fn split_costs_and_manufacturing_leave_a_stock_write_off_visible_once() {
+    let (_dir, ws) = shop();
+    let date = nd(2026, 8, 5);
+    post(&ws, date, "MATERIALS", &[("1300", "40"), ("2100", "-40")]);
+    post(&ws, date, "BUILD", &[("1310", "30"), ("5200", "-20"), ("5210", "-10")]);
+    post(&ws, date, "SUBCONTRACT", &[("5020", "15"), ("2100", "-15")]);
+    post(&ws, date, "WARRANTY", &[("5620", "5"), ("1100", "-5")]);
+    post(&ws, date, "SPLIT", &[("5000", "30"), ("1300", "-22"), ("1100", "-8")]);
+    post(&ws, date, "WRITE-OFF", &[("5120", "10"), ("1300", "-10")]);
+
+    let rows = quarter(&ws);
+    assert_eq!(rows[PURCHASES], "40.00");
+    assert_eq!(rows[LABOR], "20.00");
+    assert_eq!(rows[OTHER], "25.00");
+    assert_eq!(rows[DIRECT], "13.00");
+    assert_eq!(rows[ENDING], "38.00");
+    assert_eq!(rows[CALCULATED], "60.00");
+    assert_eq!(rows[RECORDED], "50.00");
+    assert_eq!(rows[DIFFERENCE], "10.00");
+}

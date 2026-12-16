@@ -1951,7 +1951,7 @@ pub fn financial_statements(
     })
 }
 
-fn load_opening_journal_ids(ws: &BooksWorkspace) -> ErpResult<BTreeSet<String>> {
+pub(crate) fn load_opening_journal_ids(ws: &BooksWorkspace) -> ErpResult<BTreeSet<String>> {
     let mut ids = BTreeSet::new();
     let events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
@@ -1966,12 +1966,8 @@ fn load_opening_journal_ids(ws: &BooksWorkspace) -> ErpResult<BTreeSet<String>> 
     Ok(ids)
 }
 
-fn is_opening_journal(entry: &JournalEntry, opening_ids: &BTreeSet<String>) -> bool {
-    opening_ids.contains(&entry.id)
-        || entry.id.starts_with("OPEN-")
-        || entry.id.starts_with("JE-OPEN-")
-        || entry.reference.starts_with("OPEN:")
-        || entry.reference.starts_with("OPEN-")
+pub(crate) fn is_opening_journal(entry: &JournalEntry, opening_ids: &BTreeSet<String>) -> bool {
+    opening_ids.contains(&entry.id) || is_opening_balance_entry(entry)
 }
 
 fn journal_entry_source_and_adjusting(entry: &JournalEntry) -> (Option<String>, bool) {
