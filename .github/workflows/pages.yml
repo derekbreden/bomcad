@@ -29,7 +29,13 @@ jobs:
       - name: Refresh the model contributions from Git history
         run: python3 scripts/build-site.py --credits-only
 
-      - name: Stage the browser sample from the desktop build
+      - name: Build the desktop interface and its CAD examples
+        working-directory: web/app
+        run: |
+          npm ci --no-audit --no-fund
+          npm exec -- vite build
+
+      - name: Stage the browser sample
         run: |
           npm --prefix step ci --ignore-scripts --omit=dev --no-audit --no-fund
           bash scripts/stage-browser-sample.sh
