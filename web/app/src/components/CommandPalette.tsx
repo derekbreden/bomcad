@@ -4,7 +4,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowRight, HardDrive, Plus, Search, SlidersHorizontal, SunMoon, Terminal } from "lucide-react";
 import { bomcadApi } from "../api/client";
-import { formatMoney, todayIsoDate } from "../lib/format";
+import { formatMoney, formatShortDate, todayIsoDate } from "../lib/format";
+import { customerSearchText, quoteSearchText } from "../areas/operations/customerSearch";
 import { formatStatusLabel } from "../lib/enumLabels";
 import { billKey, billSearchText, billStatus, extractLiveBills, vendorBillQuery } from "../areas/books/vendorBills";
 import { formatIssueStatusLabel } from "../areas/issues/issueLabels";
@@ -353,6 +354,7 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
     setAgentConnectOpen,
     inspect,
     activeTenant,
+    activeCompany,
     activeTenantObj,
     authUser,
     activeTenantProfile,
@@ -376,13 +378,13 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
   const asOf = todayIsoDate();
   const tickets = useTicketSearch(activeTenant, liveSearchEnabled ? query : "", 12);
   const search = tickets.term.toLowerCase();
-  const scope = [activeTenant, viewer];
+  const scope = [activeTenant, activeCompany, viewer];
   const liveOptions = { enabled: liveSearchEnabled, retry: false, gcTime: 0 };
   const masterSearch = (kind: "items" | "customers" | "sales-orders" | "purchase-orders", prefix: RegExp) => {
     const text = search.replace(prefix, "");
     return {
       queryKey: ["cmd-master", kind, ...scope, text],
-      queryFn: () => bomcadApi.listMaster(activeTenant, kind, { search: text, limit: 50 }),
+      queryFn: () => bomcadApi.listMaster(activeTenant, kind, { company: activeCompany, search: text, limit: 50 }),
       ...liveOptions,
       enabled: liveSearchEnabled && (!query.trim() || !!search),
     };
@@ -394,10 +396,18 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
   });
   const jobs = useJobs(liveSearchEnabled);
   const liveItemsQuery = useQuery(masterSearch("items", /^(?:item|part|master|mm02)(?:\s+|$)/));
-  const liveCustomersQuery = useQuery(masterSearch("customers", /^(?:customer|account|xd03)(?:\s+|$)/));
+  const directory = useQuery({
+    queryKey: ["cmd-accounts", ...scope],
+    queryFn: () => bomcadApi.listMaster(activeTenant, "customers", { company: activeCompany, limit: 250 }),
+    ...liveOptions,
+  });
+  const liveCustomersQuery = useQuery({
+    ...masterSearch("customers", /^(?:customer|account|xd03)(?:\s+|$)/),
+    enabled: liveSearchEnabled && !!search && (directory.data?.total ?? 0) > (directory.data?.items?.length ?? 0),
+  });
   const liveQuotesQuery = useQuery({
-    queryKey: ["cmd-quotes", ...scope],
-    queryFn: () => bomcadApi.listSalesQuotes(activeTenant),
+    queryKey: ["cmd-quotes", ...scope, asOf],
+    queryFn: () => bomcadApi.listSalesQuotes(activeTenant, { company: activeCompany }),
     ...liveOptions,
   });
   const liveSalesOrdersQuery = useQuery(masterSearch("sales-orders", /^(?:sales order|so|va01|va02)(?:\s+|$)/));
@@ -428,7 +438,7 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
     ...liveOptions,
   });
 
-  const sources = [projects, jobs, liveItemsQuery, liveCustomersQuery, liveQuotesQuery, liveSalesOrdersQuery,
+  const sources = [projects, jobs, liveItemsQuery, directory, liveCustomersQuery, liveQuotesQuery, liveSalesOrdersQuery,
     liveWorkOrdersQuery, livePurchaseOrdersQuery, liveEcosQuery, liveInvoicesQuery, liveBillsQuery, liveProposalsQuery];
   const isLoadingLiveRecords = liveSearchEnabled && (tickets.loading || sources.some((source) => source.isFetching));
   const failed = liveSearchEnabled ? sources.filter((source) => source.isError) : [];
@@ -581,13 +591,30 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
           run: () => navigateClean("work.projects", { "bomcad.work.focusProjectKey": project.key }),
         });
       }
+      workEntries.push({
+        id: "job-calendar",
+        group: "JOBS",
+        label: "Calendar",
+        detail: "View visits by day and crew",
+        keywords: "jobs visits schedule service calendar appointments dispatch crew routes",
+        showWhenEmpty: false,
+        run: () => navigateClean("work.jobs", { "bomcad.work.calendarDate": todayIsoDate() }),
+      });
+      const accounts = new Map(
+        [...(directory.data?.items ?? []), ...(liveCustomersQuery.data?.items ?? [])].map((entry) => [
+          entry.id, { entry, name: asStr(entry.data.name, entry.id), text: customerSearchText(entry.data) },
+        ]),
+      );
       for (const job of jobs.data ?? []) {
         workEntries.push({
           id: "live-job-" + job.visit.visit_id,
           group: "JOB",
           label: job.name + " · " + job.customer,
           detail: [visitWhen(job.visit), job.visit.crew_id, jobStatus(job)].filter(Boolean).join(" · "),
-          keywords: jobSearchText(job),
+          keywords: [
+            jobSearchText(job), "job visit", job.visit.customer_id, accounts.get(job.visit.customer_id)?.text,
+            ...(job.lines ?? []).map((line) => line.description),
+          ].join(" ").toLowerCase(),
           showWhenEmpty: false,
           run: () => openRecordFromPalette("service_visit", job.visit.visit_id),
         });
@@ -658,23 +685,21 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
         };
       });
 
-      const rawCustomers = Array.isArray(liveCustomersQuery.data?.items)
-        ? liveCustomersQuery.data.items
-        : [];
-      customerEntries = rawCustomers.map((entry) => {
+      customerEntries = Array.from(accounts.values(), ({ entry, text }) => {
         const data = (entry.data ?? {}) as Record<string, unknown>;
         const id = asStr(entry.id || data.id, "CUST");
         const code = asStr(data.code, id);
         const name = asStr(data.name, code);
         const email = asStr(data.email, "");
+        const phone = asStr(data.phone, "");
         const creditLimit = asStr(data.credit_limit, "—");
         const creditHold = Boolean(data.credit_hold);
         return {
           id: `live-cust-${id}`,
           group: "CUSTOMERS",
           label: `${name}${code && code !== name ? ` (${code})` : ""}`,
-          detail: `${email ? `${email} · ` : ""}Credit Limit ${creditLimit}${creditHold ? " · Credit Hold" : ""}`,
-          keywords: `${id} ${code} ${name} ${email} customer account xd03`.toLowerCase(),
+          detail: [phone, email, creditHold ? "Credit hold" : ""].filter(Boolean).join(" · ") || "Customer",
+          keywords: [id, text, "customer account xd03"].join(" ").toLowerCase(),
           showWhenEmpty: false,
           run: () => {
             inspect({
@@ -710,14 +735,15 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
         const id = asStr(q.id, `QT-${idx + 1}`);
         const title = asStr(q.title, id);
         const customerId = asStr(q.customer_id, "");
-        const status = asStr(q.status, "draft");
+        const account = accounts.get(customerId);
+        const status = asStr(q.lifecycle_status ?? q.status, "draft");
         const quoteDate = asStr(q.quote_date, "—");
         return {
           id: `live-quote-${id}`,
           group: "QUOTES",
           label: `${id} · ${title}`,
-          detail: `${customerId ? `${customerId} · ` : ""}${status} · ${quoteDate}`,
-          keywords: `${id} ${title} ${customerId} ${status} quote estimate cpq`.toLowerCase(),
+          detail: [account?.name || customerId, formatStatusLabel(status), formatShortDate(quoteDate, true)].filter(Boolean).join(" · "),
+          keywords: [id, title, account?.text, quoteSearchText(q), q.customer_po, status, "quote estimate cpq"].join(" ").toLowerCase(),
           showWhenEmpty: false,
           run: () => {
             inspect({
@@ -1259,6 +1285,7 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
     search,
     liveSearchEnabled,
     openRecordFromPalette,
+    directory.data,
     liveCustomersQuery.data,
     liveEcosQuery.data,
     liveInvoicesQuery.data,

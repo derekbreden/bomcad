@@ -10,7 +10,10 @@ import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
 import { countOf, formatMoney, formatShortDate, parseDecimal, paymentTermsLabel, todayIsoDate } from "../../lib/format";
-import { useCapabilities } from "../../state/AppStateContext";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
+import { emitNavHints } from "../../lib/navHints";
+import { jobStatus, useJobs, visitWhen } from "../issues/work";
+import { customerSearchText } from "./customerSearch";
 import { CUSTOMER_TIER_OPTIONS } from "../../types/domain";
 import type { CustomerContactRecord, CustomerRecord, InspectedRecord, ItemRecord, PostalAddress } from "../../types/domain";
 import type { ExtendedCustomerRecord } from "./SalesOrderModal";
@@ -130,6 +133,9 @@ export function SalesCustomer360Panel({
   onRequestFinanceRelease, onInspect, onToast, onError,
 }: SalesCustomer360PanelProps) {
   const caps = useCapabilities();
+  const { activeTenant, activeCompany, navigate } = useAppState();
+  const canReadJobs = isLiveServerConnected && caps.can_read_all && tenant === activeTenant && company === activeCompany;
+  const jobs = useJobs(canReadJobs);
   const canEditCustomers = !caps.is_agent && (caps.can_write_sales || caps.can_manage_credit_and_blocks || caps.is_admin);
   const canWriteSales = !caps.is_agent && (caps.can_write_sales || caps.is_admin);
   const canRequestRelease = !caps.is_agent && (caps.can_write_sales || caps.can_write_draft || caps.is_admin);
@@ -145,7 +151,7 @@ export function SalesCustomer360Panel({
   const [search, setSearch] = useState("");
   const selectedCustomerId = customers.find(({ id, data }) =>
     id === customerId || data.id === customerId || data.code === customerId
-  )?.id ?? customers[0]?.id ?? null;
+  )?.id ?? customerId ?? customers[0]?.id ?? null;
   const [innerTab, setInnerTab] = useState<CrmInnerTab>("overview");
 
   // Customer Add/Edit modal state
@@ -297,10 +303,7 @@ export function SalesCustomer360Panel({
   const filteredCustomers = useMemo(() => {
     const q = search.trim().toLowerCase();
     if (!q) return customers;
-    return customers.filter((entry) => {
-      const c = entry.data;
-      return [entry.id, c.code, c.name, c.email, c.customer_tier, c.price_list_id].some((v) => (v ?? "").toLowerCase().includes(q));
-    });
+    return customers.filter((entry) => customerSearchText(entry.data).includes(q));
   }, [customers, search]);
 
   const selectedEntry = useMemo(() => customers.find((c) => c.id === selectedCustomerId) ?? null, [customers, selectedCustomerId]);
@@ -410,7 +413,10 @@ export function SalesCustomer360Panel({
       );
       onSelectCustomer(payload.id);
       setEditorOpen(false);
-      onToast({ tone: "ok", title: editingEntry ? `Updated Customer ${payload.name}` : `Created Customer ${payload.name}`, detail: `${countOf(validContacts.length, "contact")} saved.` });
+      onToast({
+        tone: "ok", title: (editingEntry ? "Updated " : "Added ") + payload.name,
+        detail: validContacts.length ? countOf(validContacts.length, "contact") + " saved." : undefined,
+      });
     } catch (err) {
       onError(editingEntry ? `Save customer ${payload.id}` : "Create customer", err);
     } finally {
@@ -702,7 +708,14 @@ export function SalesCustomer360Panel({
     }
   };
 
-  const primaryContact = c360?.contacts.find((ct) => ct.is_primary) ?? c360?.contacts[0] ?? null;
+  const account = c360?.customer ?? selectedEntry?.data;
+  const primaryContact = c360?.contacts.find((ct) => ct.is_primary)
+    ?? (account?.email || account?.phone ? { name: account.name, email: account.email, phone: account.phone, role: "" } : null)
+    ?? c360?.contacts[0];
+  const visits = canReadJobs && account?.id && Array.isArray(jobs.data)
+    ? jobs.data.filter((job) => job.visit.customer_id === account.id)
+      .sort((a, b) => b.visit.visit_date.localeCompare(a.visit.visit_date))
+    : [];
   const detailName = c360?.customer.name ?? selectedEntry?.data.name ?? selectedCustomerId;
   const onHold = Boolean(c360?.credit.credit_hold || c360?.customer.delivery_block || c360?.customer.billing_block);
 
@@ -890,16 +903,31 @@ export function SalesCustomer360Panel({
           {innerTab === "overview" &&
             (customer360Query.isLoading ? (
               <p className="cell-muted">Loading {detailName}…</p>
-            ) : !c360 ? null : (
+            ) : !c360 ? (
+              <p className="cell-muted" role="alert">Couldn’t open this customer in this company.</p>
+            ) : (
               <div className="customer-overview">
-                <section data-testid="customer-360-contacts-card">
-                  <h3 className="customer-section-title">Contacts</h3>
-                  {c360.contacts.length === 0 ? (
-                    <p className="cell-muted" style={{ margin: 0, fontSize: "var(--text-sm)" }}>
-                      No contacts yet. Add the buyer, accounts payable and receiving in Edit.
-                    </p>
-                  ) : (
-                    c360.contacts.map((ct) => (
+                {visits.length > 0 && (
+                  <section>
+                    <h3 className="customer-section-title">Service visits</h3>
+                    {visits.map((job) => (
+                      <button key={job.visit.visit_id} type="button" className="customer-record-row" onClick={() => {
+                        emitNavHints({ "bomcad.work.focusVisitId": job.visit.visit_id });
+                        navigate("work.jobs");
+                      }}>
+                        <span>
+                          {job.name}
+                          <span className="cell-muted"> · {visitWhen(job.visit)}</span>
+                        </span>
+                        <span className="cell-muted">{jobStatus(job)}</span>
+                      </button>
+                    ))}
+                  </section>
+                )}
+                {c360.contacts.length > 0 && (
+                  <section data-testid="customer-360-contacts-card">
+                    <h3 className="customer-section-title">Contacts</h3>
+                    {c360.contacts.map((ct) => (
                       <div key={ct.id} className="capa-action-row">
                         <div style={{ minWidth: 0 }}>
                           <div>
@@ -913,9 +941,9 @@ export function SalesCustomer360Panel({
                           </div>
                         </div>
                       </div>
-                    ))
-                  )}
-                </section>
+                    ))}
+                  </section>
+                )}
 
                 {c360.orders.length > 0 && (
                   <section>
