@@ -267,7 +267,12 @@ function base64ToBlob(base64: string, mimeType: string): Blob {
 
 const sampleTabs: BooksMoneyInTab[] = ["invoices"];
 
-export function MoneyInView({ offlineSync }: MoneyInViewProps) {
+export function MoneyInView(props: MoneyInViewProps) {
+  const { activeTenant, activeTenantProfile } = useAppState();
+  return <CompanyMoneyIn key={JSON.stringify([activeTenant, activeTenantProfile])} {...props} />;
+}
+
+function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
   const {
     activeTenant,
     activeTenantObj,
@@ -308,14 +313,6 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
   const [asOf, setAsOf] = useState(todayIsoDate);
   const includePosting = (date: string) => setAsOf(current => current < date ? date : current);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-
-  useEffect(() => {
-    setSubtab(moneyInTabs[0]);
-    setAsOf(todayIsoDate());
-    setDraftVisitId("");
-    setFieldVisitId("");
-    setPostedInvoiceId("");
-  }, [activeTenant, moneyInTabs]);
 
   useNavHintListener(() => {
     const requested = consumeNavHint("bomcad.books.moneyInTab");

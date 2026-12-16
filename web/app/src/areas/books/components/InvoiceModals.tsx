@@ -7,8 +7,8 @@ import {
 } from "lucide-react";
 import { DrawerModal } from "../../../components/DrawerModal";
 import { bomcadApi, formatApiError } from "../../../api/client";
-import type { ItemRecord } from "../../../types/domain";
-import { formatMoney, formatShortDate, parseDecimal, todayIsoDate } from "../../../lib/format";
+import type { ItemRecord, PostalAddress } from "../../../types/domain";
+import { currencyMinorUnits, formatMoney, formatShortDate, parseDecimal, todayIsoDate } from "../../../lib/format";
 import {
   LOCAL_JURISDICTION_PRESETS,
   US_STATES_TAX_TABLE,
@@ -102,8 +102,7 @@ export interface InvoiceModalInvoiceSummary {
   paymentLinkUrl?: string;
 }
 
-export interface InvoicePrefillFromEstimate {
-  estimateId: string;
+interface InvoicePrefill {
   customerId: string;
   customerName: string;
   lines: Array<{
@@ -115,6 +114,24 @@ export interface InvoicePrefillFromEstimate {
     revenue_account?: string;
   }>;
   estimatedTax?: string;
+}
+
+export interface InvoicePrefillFromEstimate extends InvoicePrefill {
+  estimateId: string;
+  order?: undefined;
+}
+
+export interface DeliveryInvoice extends InvoicePrefill {
+  estimateId?: undefined;
+  order: {
+    id: string;
+    invoiceId: string;
+    company: string;
+    termsDays?: number;
+    customerPo?: string;
+    shipTo?: PostalAddress;
+    currency: string;
+  };
 }
 
 interface DraftInvoiceLine {
@@ -139,8 +156,8 @@ function addDaysIso(baseIso: string, days: number): string {
 export interface CreateInvoiceModalProps {
   open: boolean;
   onClose: () => void;
-  prefill?: InvoicePrefillFromEstimate | null;
-  onPosted?: (date: string) => void;
+  prefill?: InvoicePrefillFromEstimate | DeliveryInvoice | null;
+  onPosted?: (date: string, invoiceId: string) => void;
   onCreatedPreview?: (invoice: {
     id: string;
     customer: string;
@@ -170,6 +187,12 @@ export function CreateInvoiceModal({
   const queryClient = useQueryClient();
   const booksDefaults = getProfileConfig(activeTenantProfile).books;
   const isAgFarm = booksDefaults.scheduleF;
+  const order = prefill?.order;
+  const currency = order?.currency ?? "USD";
+  const money = (amount: string | number) => formatMoney(amount, currency);
+  const decimals = currencyMinorUnits(currency);
+  const shipCountry = order?.shipTo?.country_iso2 || "US";
+  const showStateTax = !isAgFarm && shipCountry === "US";
 
   const coaQuery = useQuery({
     queryKey: ["books-accounts", activeTenant],
@@ -236,13 +259,19 @@ export function CreateInvoiceModal({
   useEffect(() => {
     if (!open) return;
     const nowIso = todayIsoDate();
-    setInvoiceId(`INV-${nowIso.replace(/-/g, "")}-${Math.floor(10 + Math.random() * 89)}`);
+    setInvoiceId(order?.invoiceId ?? `INV-${nowIso.replace(/-/g, "")}-${Math.floor(10 + Math.random() * 89)}`);
     setDate(nowIso);
-    setDueDate(addDaysIso(nowIso, 30));
+    setDueDate(addDaysIso(nowIso, order?.termsDays ?? 30));
+    if (order) {
+      setCustomerPo(order.customerPo ?? "");
+      setShipToState(order.shipTo?.state ?? "");
+      setShipToCity(order.shipTo?.city ?? "");
+      setShipToPostal(order.shipTo?.postal_code ?? "");
+    }
     setRevenueAccountTouched(false);
     setRevenueAccount(resolvedDefaultRevenueAccount);
     if (prefill) {
-      setEstimateId(prefill.estimateId);
+      setEstimateId(prefill.estimateId ?? "");
       setCustomerId(prefill.customerId || "");
       setCustomerName(prefill.customerName || "");
       setTaxAmount(prefill.estimatedTax ?? "0.00");
@@ -274,7 +303,7 @@ export function CreateInvoiceModal({
     } else {
       setEstimateId("");
     }
-  }, [open, prefill]);
+  }, [open, prefill, order]);
 
   useEffect(() => {
     if (!open || revenueAccountTouched) return;
@@ -318,6 +347,7 @@ export function CreateInvoiceModal({
         "books.tax.quote",
         {
           date,
+          ...(order && { company: order.company }),
           ship_to_state: stateInfo.code,
           ship_to_city: shipToCity.trim() || preset?.city || "",
           ship_to_postal_code: shipToPostal.trim() || preset?.zipPrefix || "",
@@ -335,7 +365,7 @@ export function CreateInvoiceModal({
       setTaxNote(note);
       pushToast({
         tone: "info",
-        title: `Quoted ${stateInfo.code} tax: ${formatMoney(liveTax)}`,
+        title: `Quoted ${stateInfo.code} tax: ${money(liveTax)}`,
         detail: note,
       });
     } catch (err) {
@@ -355,8 +385,8 @@ export function CreateInvoiceModal({
         const lineObj: Record<string, unknown> = {
           part_id: l.part_id.trim(),
           description: l.description.trim(),
-          quantity: qtyNum.toString(),
-          unit_price: unitPriceNum.toFixed(2),
+          quantity: order ? l.quantity : qtyNum.toString(),
+          unit_price: order ? l.unit_price : unitPriceNum.toFixed(decimals),
           is_service: l.is_service,
         };
         if (l.revenue_account.trim()) {
@@ -378,6 +408,7 @@ export function CreateInvoiceModal({
     }
 
     const payload: Record<string, unknown> = {
+      ...(order && { company: order.company }),
       invoice_id: invoiceId.trim() || `INV-${Date.now().toString().slice(-6)}`,
       date,
       due_date: dueDate || undefined,
@@ -385,21 +416,22 @@ export function CreateInvoiceModal({
       customer_name: customerName.trim() || "Customer",
       revenue_account: revenueAccount.trim() || resolvedDefaultRevenueAccount,
       lines: cleanedLines,
-      tax_amount: isAgFarm ? "0.00" : parseDecimal(taxAmount).toFixed(2),
+      tax_amount: isAgFarm ? "0.00" : parseDecimal(taxAmount).toFixed(decimals),
       tax_note: taxNote.trim(),
       ...(!isAgFarm
         ? {
-            ship_to_state: stateInfo.code,
+            ship_to_state: shipToState || undefined,
+            ship_to_street: order?.shipTo?.street || undefined,
             ship_to_city: shipToCity.trim() || undefined,
             ship_to_postal_code: shipToPostal.trim() || undefined,
-            ship_to_country: "US",
+            ship_to_country: shipCountry,
           }
         : {}),
       ...(customerPo.trim() ? { customer_po: customerPo.trim() } : {}),
       ...(estimateId.trim() ? { estimate_id: estimateId.trim() } : {}),
       ...(depositAppliedNum > 0
         ? {
-            deposit_credit_applied: depositAppliedNum.toFixed(2),
+            deposit_credit_applied: depositAppliedNum.toFixed(decimals),
             deferred_revenue_account: "2400",
           }
         : {}),
@@ -421,12 +453,12 @@ export function CreateInvoiceModal({
         ]);
         pushToast({
           tone: "ok",
-          title: `Posted Invoice ${String(payload.invoice_id)} (${formatMoney(grandTotal)})`,
-          detail: isAgFarm
+          title: `Posted Invoice ${String(payload.invoice_id)} (${money(grandTotal)})`,
+          detail: order ? `Delivery for ${order.id}` : isAgFarm
             ? `Dr 1200 AR${taxNote.trim() ? ` · ${taxNote.trim()}` : ""}`
             : `Dr 1200 AR · Ship-to ${stateInfo.code}${taxNote.trim() ? ` · ${taxNote.trim()}` : ""}`,
         });
-        onPosted?.(date);
+        onPosted?.(date, String(payload.invoice_id));
         onClose();
       } catch (err) {
         reportApiError(`Create invoice ${String(payload.invoice_id)}`, err);
@@ -453,13 +485,37 @@ export function CreateInvoiceModal({
     onClose();
   };
 
+  const revenueField = (
+    <div className="field">
+      <label htmlFor="inv-rev-acct">{order ? "Revenue account" : "Default Revenue GL"}</label>
+      <input
+        id="inv-rev-acct"
+        list="invoice-revenue-coa-options"
+        className="input mono"
+        value={revenueAccount}
+        onChange={(e) => {
+          setRevenueAccountTouched(true);
+          setRevenueAccount(e.target.value);
+        }}
+        placeholder={isAgFarm ? "4120 / 4000" : "4000"}
+      />
+      <datalist id="invoice-revenue-coa-options">
+        {liveRevenueAccounts.map((a) => (
+          <option key={a.code} value={a.code}>
+            {a.code} — {a.name}
+          </option>
+        ))}
+      </datalist>
+    </div>
+  );
+
   return (
     <DrawerModal
       open={open}
       onClose={onClose}
-      title="New Customer Invoice"
+      title={order ? `Invoice ${order.id}` : "New Customer Invoice"}
       subtitle={
-        isAgFarm
+        order ? `Delivered items · ${order.termsDays === 0 ? "Due on receipt" : `Net ${order.termsDays ?? 30} days`}` : isAgFarm
           ? "Multi-line farm sales invoice with grain deductions, enterprise tags, and 2400 deposit application"
           : "Multi-line AR invoice with 50-state destination tax, grain deductions, and 2400 deposit application"
       }
@@ -477,7 +533,7 @@ export function CreateInvoiceModal({
             disabled={submitting}
             data-testid="submit-create-invoice-btn"
           >
-            {submitting ? "Posting Invoice…" : `Post Invoice (${formatMoney(grandTotal)})`}
+            {submitting ? "Posting Invoice…" : `Post Invoice (${money(grandTotal)})`}
           </button>
         </>
       }
@@ -494,6 +550,7 @@ export function CreateInvoiceModal({
               id="inv-id"
               className="input mono"
               value={invoiceId}
+              readOnly={Boolean(order)}
               onChange={(e) => setInvoiceId(e.target.value)}
               required
             />
@@ -505,7 +562,10 @@ export function CreateInvoiceModal({
               type="date"
               className="input mono"
               value={date}
-              onChange={(e) => setDate(e.target.value)}
+              onChange={(e) => {
+                setDate(e.target.value);
+                if (order) setDueDate(addDaysIso(e.target.value, order.termsDays ?? 30));
+              }}
               required
             />
           </div>
@@ -519,30 +579,10 @@ export function CreateInvoiceModal({
               onChange={(e) => setDueDate(e.target.value)}
             />
           </div>
-          <div className="field">
-            <label htmlFor="inv-rev-acct">Default Revenue GL</label>
-            <input
-              id="inv-rev-acct"
-              list="invoice-revenue-coa-options"
-              className="input mono"
-              value={revenueAccount}
-              onChange={(e) => {
-                setRevenueAccountTouched(true);
-                setRevenueAccount(e.target.value);
-              }}
-              placeholder={isAgFarm ? "4120 / 4000" : "4000"}
-            />
-            <datalist id="invoice-revenue-coa-options">
-              {liveRevenueAccounts.map((a) => (
-                <option key={a.code} value={a.code}>
-                  {a.code} — {a.name}
-                </option>
-              ))}
-            </datalist>
-          </div>
+          {!order && revenueField}
         </div>
 
-        <ContactPickerField
+        {!order && <ContactPickerField
           kind="customers"
           label="Saved Customer (Optional)"
           selectedId={customerId}
@@ -552,7 +592,7 @@ export function CreateInvoiceModal({
             setCustomerId(cust.id);
             setCustomerName(cust.name);
           }}
-        />
+        />}
 
         <div className="form-grid">
           <div className="field">
@@ -562,6 +602,7 @@ export function CreateInvoiceModal({
               className="input"
               placeholder="e.g. Cargill Grain Elevator / Acme Robotics"
               value={customerName}
+              readOnly={Boolean(order && prefill?.customerName)}
               onChange={(e) => setCustomerName(e.target.value)}
               required
             />
@@ -575,7 +616,7 @@ export function CreateInvoiceModal({
               onChange={(e) => setCustomerPo(e.target.value)}
             />
           </div>
-          <div className="field">
+          {!order && <div className="field">
             <label htmlFor="inv-enterprise">Enterprise / Class Tag</label>
             <input
               id="inv-enterprise"
@@ -584,10 +625,25 @@ export function CreateInvoiceModal({
               value={enterpriseTag}
               onChange={(e) => setEnterpriseTag(e.target.value)}
             />
-          </div>
+          </div>}
         </div>
 
-        <div className="card" style={{ margin: 0 }}>
+        {order ? (
+          <div className="card" style={{ margin: 0 }}>
+            <div className="card-header"><span className="card-title">Delivered items to bill</span></div>
+            <div className="card-body">
+              {lines.map(line => (
+                <div key={line.id} style={{ display: "flex", gap: 12, alignItems: "baseline", justifyContent: "space-between", padding: "6px 0" }}>
+                  <div style={{ minWidth: 0, overflowWrap: "anywhere" }}>
+                    <strong>{line.description || line.part_id}</strong>
+                    <div>{line.quantity} × {money(line.unit_price)}</div>
+                  </div>
+                  <strong className="money">{money(parseDecimal(line.quantity) * parseDecimal(line.unit_price))}</strong>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : <div className="card" style={{ margin: 0 }}>
           <div className="card-header">
             <span className="card-title">Invoice Line Items</span>
             <button
@@ -717,13 +773,12 @@ export function CreateInvoiceModal({
               </div>
             ))}
           </div>
-        </div>
+        </div>}
 
-        {/* Ship-To Destination & 50-State Sales Tax (hidden on ag_farm) */}
-        {!isAgFarm && (
+        {showStateTax && (
           <div className="form-grid" data-testid="invoice-ship-to-tax-section">
             <div className="field">
-              <label htmlFor="inv-ship-state">Ship-To State (50 States + DC)</label>
+              <label htmlFor="inv-ship-state">{order ? "Ship-to state" : "Ship-To State (50 States + DC)"}</label>
               <select
                 id="inv-ship-state"
                 className="select"
@@ -733,6 +788,7 @@ export function CreateInvoiceModal({
                   setLocalPresetId("");
                 }}
               >
+                {order && <option value="">Choose a state</option>}
                 {US_STATES_TAX_TABLE.map((s) => (
                   <option key={s.code} value={s.code}>
                     {s.code} — {s.name} ({s.defaultRatePct.toFixed(2)}%)
@@ -792,7 +848,7 @@ export function CreateInvoiceModal({
         <div className="form-grid">
           {!isAgFarm && (
             <div className="field">
-              <label htmlFor="inv-tax-amt">Sales Tax Amount ($)</label>
+              <label htmlFor="inv-tax-amt">Sales Tax Amount ({currency === "USD" ? "$" : currency})</label>
               <div style={{ display: "flex", gap: 6 }}>
                 <input
                   id="inv-tax-amt"
@@ -803,7 +859,7 @@ export function CreateInvoiceModal({
                 <button
                   type="button"
                   className="btn"
-                  disabled={quotingTax}
+                  disabled={quotingTax || !showStateTax || !getUsStateInfo(shipToState)}
                   onClick={() => void handleQuoteDestinationTax()}
                 >
                   {quotingTax ? "Quoting…" : "Quote Tax"}
@@ -812,7 +868,7 @@ export function CreateInvoiceModal({
             </div>
           )}
           <div className="field">
-            <label htmlFor="inv-deposit-apply">Apply Deposit Credit (GL 2400)</label>
+            <label htmlFor="inv-deposit-apply">{order ? "Deposit to apply" : "Apply Deposit Credit (GL 2400)"}</label>
             <input
               id="inv-deposit-apply"
               className="input mono num"
@@ -838,16 +894,21 @@ export function CreateInvoiceModal({
           </div>
         </div>
 
+        {order && <details>
+          <summary style={{cursor: "pointer"}}>Revenue account · {revenueAccount}</summary>
+          {revenueField}
+        </details>}
+
         <div className="banner banner-info" style={{ justifyContent: "space-between" }}>
           <span>
-            Subtotal <strong>{formatMoney(subtotal)}</strong> + Tax{" "}
-            <strong>{formatMoney(taxAmount)}</strong>
+            Subtotal <strong>{money(subtotal)}</strong> + Tax{" "}
+            <strong>{money(taxAmount)}</strong>
             {depositAppliedNum > 0
-              ? ` − Deposit (2400) ${formatMoney(depositAppliedNum)}`
+              ? ` − Deposit (2400) ${money(depositAppliedNum)}`
               : ""}
           </span>
           <span className="money" style={{ fontWeight: 700 }}>
-            Grand Total {formatMoney(grandTotal)} · Net Due {formatMoney(netBalanceDue)}
+            Grand Total {money(grandTotal)} · Net Due {money(netBalanceDue)}
           </span>
         </div>
       </form>
