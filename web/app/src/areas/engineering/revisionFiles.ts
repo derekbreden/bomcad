@@ -18,8 +18,9 @@ export function localRevision(source: File | TenantFileMeta, unit?: ModelUnit): 
 }
 
 export const examples = [
-  { name: "Motor bracket A.step", href: "./step/bracket.step" },
-  { name: "Motor bracket B.step", href: "./step/bracket-b.step" },
+  { revision: "A", name: "Motor bracket A.step", href: "./step/bracket.step" },
+  { revision: "B", name: "Motor bracket B.step", href: "./step/bracket-b.step" },
+  { revision: "C", name: "Motor bracket C.step", href: "./step/bracket-c.step" },
 ];
 
 export async function openExample({ name, href }: typeof examples[number]) {

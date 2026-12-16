@@ -10,6 +10,7 @@ const stepDir = path.resolve(__dirname, "../../step");
 const stepFiles = new Map([
   ["browser.js", "browser.js"], ["convert.js", "convert.cjs"], ["NOTICE.txt", "NOTICE.txt"],
   ["bracket.step", "../examples/bracket/bracket.step"], ["bracket-b.step", "../examples/bracket/bracket-b.step"],
+  ["bracket-c.step", "../examples/bracket/bracket-c.step"],
 ]);
 const readerFiles = new Set(["occt-import-js.js", "occt-import-js.wasm", "license.occt-import-js.txt", "license.occt.txt"]);
 

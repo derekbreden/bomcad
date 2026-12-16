@@ -7,6 +7,8 @@ import { BudgetCheck } from "./PurchaseFields";
 import { ComparePurchase, decisionOwner, EditPurchase, PurchaseDecision } from "./PurchaseDecision";
 import { cents, cost, currentApproval, purchase, signedSteps, total, type Offer } from "./purchase";
 import { EngineeringDecision } from "./EngineeringDecision";
+import { CheckCorrection, FitDecision } from "./FitDecision";
+import { fitReview, fitSignatures, fitVerified, type FitVerification } from "./fitReview";
 import { affectedOrders, fitProblem, reviewedStudy, reviewEntries, reviewStatus } from "./engineeringReview";
 import { startsHere } from "./ticketActions";
 import "./work.css";
@@ -109,7 +111,10 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
   const [comparing, setComparing] = useState<Offer>();
   const offer = issue && purchase(issue);
   const study = issue && reviewedStudy(issue);
-  const compact = !!study || !!offer || visitLinks.length > 0 || project?.workflow.statuses.some(({ key }) =>
+  const fit = issue && fitReview(issue);
+  const [checkingVersion, setCheckingVersion] = useState<number>();
+  const decision = !!study || !!offer || !!fit;
+  const compact = decision || visitLinks.length > 0 || project?.workflow.statuses.some(({ key }) =>
     key === "resolved" || key === "follow_up" || key === "decision");
 
   const [drafts, setDrafts] = useState({ title: "", description: "", parent: "", points: "", estimate: "" });
@@ -131,6 +136,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
   const [comment, setComment] = useState({ body: "", internal: false });
 
   useEffect(() => {
+    setCheckingVersion(undefined);
     setExpanded(false); setCommenting(false); setEditingPurchase(false); setComparing(undefined);
     setCopyAddress("");
     setTransitionPrompt(null);
@@ -140,7 +146,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
     setNewLabel("");
     setComment({ body: "", internal: false });
     setActiveTab("comments");
-  }, [issueKey]);
+  }, [issueKey, tenant]);
 
   useEffect(() => {
     if (!issue) return;
@@ -193,7 +199,8 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
   const patchIssue = (patch: Omit<UpdateIssueRequest, "expected_version">, label: string) =>
     !issue || !canWrite ? Promise.resolve() : runAction(label, () => workBoard.updateIssue(tenant, issue.key, { expected_version: issue.version, ...patch }));
 
-  const executeTransition = (tr: WorkflowTransition, resolution?: IssueResolution | null, commentText?: string | null, balance?: number | null) => {
+  const executeTransition = (tr: WorkflowTransition, resolution?: IssueResolution | null, commentText?: string | null,
+    balance?: number | null, proof?: FitVerification) => {
     if (!issue || !canWrite) return;
     void runAction("Update ticket", async () => {
       const updated = await workBoard.transitionIssue(tenant, issue.key, {
@@ -202,14 +209,16 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
         resolution: resolution ?? null,
         comment: commentText?.trim() || null,
         ...(balance == null ? {} : { budget_available_cents: balance }),
+        ...(proof && { fit_verification: proof }),
       });
+      setCheckingVersion(undefined);
       setTransitionPrompt(null);
       if (comparing && tr.name === "Reopen") {
         setComparing(undefined);
         if (updated.issue.version === issue.version + 1) setEditingPurchase(comparing);
       }
       const outcome = updated.issue.resolution;
-      const result = study ? reviewStatus(updated.issue) : outcome && outcome !== "done" ? RESOLUTION_LABELS[outcome] : formatIssueStatusLabel(updated.issue.status, statusNames);
+      const result = study || fit ? reviewStatus(updated.issue) : outcome && outcome !== "done" ? RESOLUTION_LABELS[outcome] : formatIssueStatusLabel(updated.issue.status, statusNames);
       pushToast({ tone: "ok", title: `${updated.issue.key} · ${result}` });
       return updated;
     });
@@ -217,6 +226,11 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
 
   const handleTransitionClick = (tr: WorkflowTransition) => {
     if (!issue || !canWrite || busyAction) return;
+    if (fit && tr.name === "Record verification") {
+      setTransitionPrompt(null);
+      setCheckingVersion(issue.version);
+      return;
+    }
     if (tr.require_resolution || tr.require_comment || tr.outcome || tr.human_only || tr.lead_only) {
       setTransitionPrompt({ version: issue.version, transition: tr, resolution: "done", comment: "" });
       return;
@@ -393,12 +407,13 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
           tr.require_resolution && !tr.require_comment && !tr.lead_only && !tr.human_only;
         const active = transitionPrompt?.transition.name === tr.name;
         const recommended = !transitionPrompt && (offer ? ["Submit request", "Verify budget"].includes(tr.name) :
+          fit ? tr.name === "Record verification" || tr.name === "Approve revision" :
           study && (fitProblem(study) ? tr.name === "Return for revision" : tr.name === "Record verification" || tr.name === "Approve revision"));
         return (
           <button type="button" key={tr.name} className={active || quickResolve || recommended ? "btn btn-primary" : "btn"}
             disabled={Boolean(busyAction)}
             onClick={() => quickResolve ? executeTransition(tr, "done") : handleTransitionClick(tr)}>
-            {quickResolve && <Check size={14} />}{tr.name}
+            {quickResolve && <Check size={14} />}{fit && tr.name === "Record verification" ? "Check a correction" : tr.name}
           </button>
         );
       })}
@@ -409,6 +424,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
         <span style={{ fontSize: "13px", fontWeight: 600, color: "var(--text-primary)" }}>
           {transitionPrompt.transition.name} · {offer ? cost(offer) + " · " + offer.quote : study
             ? study.partId + " · Rev " + study.toRevision + " · " + study.quantity + " " + study.unit
+            : fit && issue && transitionPrompt.transition.outcome === "approved" ? fitVerified(issue)?.candidate.file
             : formatIssueStatusLabel(transitionPrompt.transition.to, statusNames)}
           {!study && !offer && transitionPrompt.transition.outcome && " · " + RESOLUTION_LABELS[transitionPrompt.transition.outcome]}
         </span>
@@ -444,6 +460,12 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
   </>;
 
   if (concise && detail && issue) {
+    const verification = visibleTransitions.find(tr => tr.name === "Record verification");
+    if (fit && canWrite && verification && checkingVersion === issue.version) {
+      return <CheckCorrection key={tenant + ":" + issue.key} tenant={tenant} onClose={() => setCheckingVersion(undefined)}
+        task={{ key: issue.key, company: issue.company, review: fit, busy: !!busyAction,
+          record: (proof, note) => executeTransition(verification, null, note, null, proof) }} />;
+    }
     const approval = offer && currentApproval(issue);
     const reopen = canWrite && approval && visibleTransitions.find(tr => tr.name === "Reopen");
     if (reopen && approval && comparing) {
@@ -466,12 +488,12 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
           })} />
       </DrawerModal>;
     }
-    const signed = study ? reviewEntries(issue) : offer ? signedSteps(issue) : [];
+    const signed = study ? reviewEntries(issue) : fit ? fitSignatures(issue) : offer ? signedSteps(issue) : [];
     const done = issue.status_category === "done";
     const linkedJobs = visitLinks.map((link) => jobs.data?.find((job) => job.visit.visit_id === link.entity_id));
     return (
       <DrawerModal open onClose={onClose} title={study ? study.partId + " · Rev " + (study.fromRevision || "—") + " → " + study.toRevision : issue.title} subtitle={`${issue.key} · ${project?.name ?? issue.project_key}`}
-        variant="drawer" width={study || offer ? "lg" : "md"} testId="issue-detail-drawer">
+        variant="drawer" width={decision ? "lg" : "md"} testId="issue-detail-drawer">
         <article className={study ? "work-detail study-ticket" : offer ? "work-detail purchase-ticket" : "work-detail"}>
           {study ? <EngineeringDecision detail={detail} study={study} onSelect={onSelectIssue}
             lead={resolveIssueMemberName(project?.lead_id, memberNames, "Project lead")} /> : <>
@@ -484,14 +506,15 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
             {requirements}
             {linkButton}
           </div>
-          {offer ? <PurchaseDecision key={issue.key} issue={issue} offer={offer} tenant={tenant}
+          {fit ? <FitDecision issue={issue} review={fit} assignee={resolveIssueMemberName(issue.assignee_id, memberNames)} /> :
+            offer ? <PurchaseDecision key={issue.key} issue={issue} offer={offer} tenant={tenant}
             related={relatedIssues} onSelect={onSelectIssue} refresh={() => void detailQuery.refetch()}
             compare={reopen ? proposal => { setTransitionPrompt(null); setComparing(proposal); } : undefined}
             edit={canWrite ? proposal => { setTransitionPrompt(null); setEditingPurchase(proposal ?? true); } : undefined} />
             : issue.description && <p>{issue.description}</p>}
           </>}
           {study && issue.blocked_by.length > 0 && <div className="work-row">{requirements}</div>}
-          {(study || offer) && detail.attachments.map(file => <button type="button" key={file.id} className="btn-link"
+          {decision && detail.attachments.map(file => <button type="button" key={file.id} className="btn-link"
             onClick={() => void handleDownloadAttachment(file.id, file.filename)}>
             <Download size={14} /> {file.filename} · {formatAttachmentBytes(file.size_bytes)}
           </button>)}
@@ -526,7 +549,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
           </form>}
           <div className="work-row">
             <button className="btn-link" onClick={() => setExpanded(true)}>All ticket details <ArrowRight size={14} /></button>
-            {(study || offer) && canWrite && !inBrowserSample && <>
+            {decision && canWrite && !inBrowserSample && <>
               <input ref={fileInputRef} type="file" hidden onChange={(ev) => void handleUploadAttachment(ev.target.files?.[0])} />
               <button className="btn-link" disabled={Boolean(busyAction)} onClick={() => fileInputRef.current?.click()}>
                 <Paperclip size={13} /> Attach evidence</button>
@@ -569,7 +592,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
               </div>
               {linkButton}
             </div>
-            {study || offer ? <button type="button" className="btn-link" style={{ alignSelf: "start" }}
+            {decision ? <button type="button" className="btn-link" style={{ alignSelf: "start" }}
               onClick={() => setExpanded(false)}>{offer ? "Review the purchase" : "Review the change"} <ArrowRight size={14} /></button> : actions}
           </div>
 
@@ -577,7 +600,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
             <div style={{ flex: "999 1 400px", minWidth: 0, display: "flex", flexDirection: "column", gap: "14px" }}>
               {/* Title and description */}
               <div style={{ ...COL, gap: "6px" }}>
-                {canWrite && !study && !offer ? (
+                {canWrite && !decision ? (
                   <>
                     <textarea
                       className="textarea ticket-title-field"
@@ -902,7 +925,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
               </MetaRow>
 
               <MetaRow label="Type">
-                {canWrite && !study && !offer ? (
+                {canWrite && !decision ? (
                   <select className="select" aria-label="Ticket type" value={issue.issue_type} disabled={Boolean(busyAction)} onChange={(ev) => void patchIssue({ issue_type: ev.target.value as IssueType }, "Update type")}>
                     {ISSUE_TYPE_OPTIONS.map((t) => <option key={t} value={t}>{ISSUE_TYPE_LABELS[t]}</option>)}
                   </select>

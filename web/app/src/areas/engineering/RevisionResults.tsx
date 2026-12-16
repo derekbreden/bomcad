@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Download, Focus, RotateCcw } from "lucide-react";
 import { BomcadViewer3D } from "../../components/BomcadViewer3D";
 import { triggerBlobDownload } from "../../lib/format";
 import type { ThemeMode } from "../../types/domain";
 import type { Bounds, ModelInfo, Pair } from "./geometryEngine";
 import { fileLabel, type RevisionFile } from "./revisionFiles";
+import { failedBodies, selectedFit, type Correction } from "./fitComparison";
+import { RecordFitReview, RequestFitReview } from "./FitReviewAction";
 import { layerBody, revisionLayers, type LayerMode } from "./revisionLayers";
 import {
   autoPairs, checkText, gapText, length, neighbors, pairSolid, vector, volume,
@@ -13,6 +15,8 @@ import {
 
 interface Props {
   review: Review;
+  correction?: Correction;
+  onClose: () => void;
   left: RevisionFile;
   right: RevisionFile;
   theme: ThemeMode;
@@ -147,19 +151,24 @@ function scaleWarning({ earlier, later }: Review) {
   return "";
 }
 
-export function RevisionResults({ review, left, right, theme, onMatch, onMeasure, checks, measuringError }: Props) {
+export function RevisionResults({ review, left, right, theme, onMatch, onMeasure, checks, measuringError,
+  correction, onClose }: Props) {
   const { earlier, later, bodies } = review;
+  const failed = failedBodies(review, correction);
+  const sidebar = useRef<HTMLElement>(null);
   const [pairing, setPairing] = useState(false);
-  const [part, setPart] = useState(bodies[0]);
+  const [part, setPart] = useState(failed?.part ?? bodies[0]);
   const [mode, setMode] = useState<LayerMode>("Overlay");
   const [isolate, setIsolate] = useState(false);
-  const [picked, setPicked] = useState<string>();
+  const [picked, setPicked] = useState(failed?.neighbor.name);
   const [viewError, setViewError] = useState("");
   const candidates = useMemo(() => neighbors(review, part), [review, part]);
   const neighbor = candidates.find(body => body.name === picked) ?? candidates[0];
   const [scanning, setScanning] = useState(false);
   const readings = useMemo(() => new Map(checks.filter(fit => fit.part === part.name).map(fit => [fit.neighbor, fit])), [part, checks]);
   const check = neighbor && readings.get(neighbor.name);
+  const measured = useMemo(() => check && selectedFit(review, left, right, check), [review, left, right, check]);
+  const offTarget = failed && (failed.part !== part || failed.neighbor.name !== neighbor?.name);
   const contacts = candidates.filter(body => body.possibleContact);
   const unmeasured = contacts.filter(body => !readings.has(body.name));
   const next = !check ? neighbor : scanning ? unmeasured[0] : undefined;
@@ -193,6 +202,8 @@ export function RevisionResults({ review, left, right, theme, onMatch, onMeasure
   }
   return <>
     <div className="revision-line">
+      {changed.length && !pairing ? <button className="btn-link revision-count" type="button"
+        onClick={() => sidebar.current?.scrollIntoView({ block: "start" })}>{changed.length} to review ↓</button> : null}
       <strong>{changed.length ? changed.length + " to review" : "No change resolved"}</strong>
       <button type="button" className="btn-link" aria-expanded={pairing} onClick={() => setPairing(!pairing)}>
         {matching(review)}
@@ -230,7 +241,7 @@ export function RevisionResults({ review, left, right, theme, onMatch, onMeasure
           <small>{points ? mode === "Overlay" ? "Center shift" : "Closest points" : "X Y Z in mm"}</small>
         </div>
       </section>
-      <section className="revision-sidebar">
+      <section className="revision-sidebar" ref={sidebar}>
         <div className="revision-list" aria-label="Solids">
           {bodies.map(body => <button key={body.name} type="button" aria-pressed={part === body}
             onClick={() => inspect(body)}>
@@ -258,6 +269,11 @@ export function RevisionResults({ review, left, right, theme, onMatch, onMeasure
               </>}
           </div>
         </div>}
+        {correction ? !failed ? <p role="alert">The earlier model does not match this ticket.
+          Choose {correction.review.later.file} as Earlier.</p> :
+          (check || offTarget || !neighbor) && <RecordFitReview key={part.name + neighbor?.name} task={correction} measured={measured}
+            reset={offTarget ? () => { inspect(failed.part); setPicked(failed.neighbor.name); setMode("Overlay"); } : undefined} /> :
+          check && <RequestFitReview key={part.name + neighbor?.name} measured={measured} onClose={onClose} />}
         {contacts.length > 1 && <div className="revision-contacts">
           <button type="button" className="btn-link" aria-expanded={scanning} onClick={() => setScanning(!scanning)}>
             {scanning ? unmeasured.length ? "Stop checking" : "Hide checks" : "Check possible contacts (" + contacts.length + ")"}

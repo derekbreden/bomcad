@@ -2,16 +2,19 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ArrowLeftRight, FileBox, FolderOpen } from "lucide-react";
 import { DrawerModal } from "../../components/DrawerModal";
+import { useAppState } from "../../state/AppStateContext";
 import type { TenantFileMeta, ThemeMode } from "../../types/domain";
 import type { ModelUnit, Pair } from "./geometryEngine";
 import { previewFormats } from "./modelFile";
 import { examples, fileLabel, openExample, localRevision, revisionBytes, type RevisionFile } from "./revisionFiles";
 import { type Fit, type Review, type ReviewReply, type ReviewRequest } from "./revisionAnalysis";
 import { RevisionResults } from "./RevisionResults";
+import type { Correction } from "./fitComparison";
 import "./revisionCompare.css";
 
 interface Props {
   earlier?: RevisionFile;
+  correction?: Correction;
   tenant: string;
   vault: TenantFileMeta[];
   theme: ThemeMode;
@@ -71,15 +74,26 @@ function Source({ slot, file, vault, onPick, onFiles }: {
   );
 }
 
-export function RevisionCompare({ earlier, vault, theme, tenant, onClose }: Props) {
+export function RevisionCompare(props: Props) {
+  const { activeCompany } = useAppState();
+  const company = props.correction?.company ?? activeCompany;
+  return <CompareModels key={props.tenant + ":" + company} {...props} activeCompany={company} />;
+}
+
+function CompareModels({ earlier, correction, vault: available, theme, tenant, onClose, activeCompany }: Props & { activeCompany: string }) {
+  const vault = available.filter(file => !file.company || file.company === activeCompany);
   const [files, setFiles] = useState<{ Earlier?: RevisionFile; Later?: RevisionFile }>(() => ({
-    Earlier: earlier && localRevision(earlier.source, earlier.unit),
+    Earlier: earlier && (earlier.source instanceof File || !earlier.source.company || earlier.source.company === activeCompany)
+      ? localRevision(earlier.source, earlier.unit) : undefined,
   }));
   const [loadingExample, setLoadingExample] = useState(false);
+  const practice = correction ? examples.slice(1) : examples.slice(0, 2);
+  const failed = correction?.review.later;
+  const offerExample = !failed || [examples[1].name, "bracket-b.step"].includes(failed.file);
   async function example() {
     setLoadingExample(true);
     try {
-      const [Earlier, Later] = await Promise.all(examples.map(openExample));
+      const [Earlier, Later] = await Promise.all(practice.map(openExample));
       setFiles(current => current === files ? { Earlier, Later } : current);
     } catch {
       setError("Couldn’t load the example. You can still choose files on this device.");
@@ -157,9 +171,12 @@ export function RevisionCompare({ earlier, vault, theme, tenant, onClose }: Prop
     task.current?.postMessage({ part, neighbor } satisfies ReviewRequest);
   }, []);
   return createPortal(
-    <DrawerModal open onClose={onClose} variant="modal" width="wide" title="Compare revisions"
-      subtitle="Local files stay on this device. Both models use their original coordinates.">
-      <div className="revision-review">
+    <DrawerModal open onClose={onClose} variant="modal" width="wide"
+      title={correction ? correction.key + " · Check a correction" : "Compare revisions"}
+      subtitle={correction && failed ? failed.part.name + " / " + failed.neighbor.name +
+        " · Minimum clearance " + correction.review.minimum_mm + " mm" :
+        "Local files stay on this device. Both models use their original coordinates."}>
+      <div className="revision-review" data-correction={!!correction}>
         <div className="revision-files">
           <Source slot="Earlier" file={left} vault={vault} onPick={f => pick("Earlier", f)}
             onFiles={files => pickFiles("Earlier", files)} />
@@ -173,21 +190,24 @@ export function RevisionCompare({ earlier, vault, theme, tenant, onClose }: Prop
         {error ? <p role="alert">{error}</p> : needsUnit ?
           <p role="status">STL files don’t specify units. Choose the units used for export.</p> :
           !pending ? <>
-            <p>STEP, IGES, BREP, STL, GLB or Bomcad mesh. Drop both files together or choose them separately.</p>
-            <div className="revision-example">
-              <div><strong>Try a motor bracket</strong>
-                <p>Check a new carriage position and a thicker cover.</p>
-                <div>{examples.map((model, i) => <a key={model.href} href={model.href} download={model.name}>
-                  Download {i ? "B" : "A"} · STEP</a>)}</div>
+            {failed ? <p>Choose <strong>{failed.file}</strong> as Earlier, then the correction as Later.
+              Both files stay on this device. The model fingerprint must match the ticket.</p> :
+              <p>STEP, IGES, BREP, STL, GLB or Bomcad mesh. Drop both files together or choose them separately.</p>}
+            {offerExample && <div className="revision-example">
+              <div><strong>{failed ? "Try the corrected bracket" : "Try a motor bracket"}</strong>
+                <p>{failed ? "Revision C keeps the thicker cover and raises the carriage." :
+                  "Check a new carriage position and a thicker cover."}</p>
+                <div>{practice.map(model => <a key={model.href} href={model.href} download={model.name}>
+                  Download {model.revision} · STEP</a>)}</div>
               </div>
               <button className="btn btn-primary" type="button" data-testid="compare-motor-bracket"
                 disabled={loadingExample} onClick={() => void example()}>
-                {loadingExample ? "Opening…" : "Compare motor bracket"}
+                {loadingExample ? "Opening…" : failed ? "Compare corrected bracket" : "Compare motor bracket"}
               </button>
-            </div>
+            </div>}
           </> :
           !review ? <p role="status">Measuring both models…</p> : left && right &&
-          <RevisionResults review={review} left={left} right={right} theme={theme}
+          <RevisionResults review={review} left={left} right={right} theme={theme} correction={correction} onClose={onClose}
             onMatch={match} onMeasure={measure} checks={checks} measuringError={measuringError} />}
       </div>
     </DrawerModal>, document.body,

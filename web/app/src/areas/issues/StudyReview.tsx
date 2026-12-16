@@ -87,14 +87,18 @@ function nextProject(projects: IssueProject[]) {
   return key;
 }
 
-export async function requestReview(study: QuoteStudy, reason: string, lead?: string, previous?: string) {
-  const { tenant, company, partId, partName, fromRevision, toRevision, change, quantity, evidence } = study;
+export async function engineeringProject(tenant: string, company: string, lead?: string) {
   const projects = await workBoard.listProjects(tenant, true);
-  const project = projects.find(p => !p.archived && p.company === company && isReviewWorkflow(p.workflow))
+  return projects.find(p => !p.archived && p.company === company && isReviewWorkflow(p.workflow))
     ?? await workBoard.createProject(tenant, {
       key: nextProject(projects), name: "Engineering changes", company,
       workflow_preset: "engineering_quality", lead_id: lead || undefined,
     });
+}
+
+export async function requestReview(study: QuoteStudy, reason: string, lead?: string, previous?: string) {
+  const { tenant, company, partId, partName, fromRevision, toRevision, change, quantity, evidence } = study;
+  const project = await engineeringProject(tenant, company, lead);
   const links: IssueLinkTarget[] = [{ kind: "domain_entity", entity_kind: "part", entity_id: partId, label: partName }];
   for (const id of evidence?.workOrders ?? []) links.push({ kind: "domain_entity", entity_kind: "work_order", entity_id: id });
   for (const id of evidence?.salesOrders ?? []) links.push({ kind: "domain_entity", entity_kind: "sales_order", entity_id: id });

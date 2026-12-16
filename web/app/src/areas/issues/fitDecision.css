@@ -1,0 +1,7 @@
+.fit-decision { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); }
+.fit-decision .work-row { justify-content: space-between; }
+.fit-reading { border-top: 1px solid var(--line-default); padding-block: 12px 4px; }
+.fit-reading p { font-variant-numeric: tabular-nums; }
+.fit-reading details { margin-top: 6px; font-size: 12px; }
+.fit-reading summary { cursor: pointer; color: var(--accent-ink); }
+.fit-reading code { display: block; margin-bottom: 6px; overflow-wrap: anywhere; }

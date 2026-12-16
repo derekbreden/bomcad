@@ -9,6 +9,7 @@
 .revision-review :is([role=alert], [data-overlap=true]) { color: var(--err-ink); }
 .revision-review button { font: inherit; }
 .revision-review .btn-link { display: inline-flex; align-items: center; gap: 5px; }
+.revision-review .revision-count { display: none; }
 .revision-review .btn[aria-pressed=true], .revision-review .btn[aria-pressed=true]:hover {
   background: var(--accent-ink);
   border-color: var(--accent-ink);
@@ -104,6 +105,11 @@
 .revision-fit dt, .revision-basis { color: var(--text-secondary); }
 .revision-basis { font-size: 12px; border-top: 1px solid var(--border-hairline); padding-top: 10px; }
 .revision-basis summary { cursor: pointer; }
+.revision-review[data-correction=true] .revision-sidebar > .revision-list { max-height: clamp(94px, 13dvh, 124px); }
+.fit-request { display: grid; gap: 10px; padding: 12px; border-radius: 8px; background: var(--bg-subtle); overflow-wrap: anywhere; }
+.fit-request label { display: grid; gap: 4px; min-width: 0; }
+.fit-request small { color: var(--text-secondary); }
+.request-fit-review { margin-top: 8px; }
 .revision-contacts { display: grid; gap: 6px; margin-top: 10px; }
 .revision-contacts .btn-link { justify-self: start; }
 .revision-contacts small { color: var(--text-secondary); }
@@ -115,6 +121,8 @@
 .revision-match-list .select, .revision-fit .select { min-width: 0; width: 100%; }
 
 @media (max-width: 830px) {
+  .revision-review .revision-count { display: inline-flex; }
+  .revision-count + strong { display: none; }
   .revision-grid { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .revision-line { gap: 5px 8px; }
   .revision-line .btn { font-size: 12px; padding-inline: 7px; }
