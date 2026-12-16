@@ -100,11 +100,11 @@ export class Preview {
     this.child = spawn(join(this.home, "bomcad"), args, {
       cwd: this.workspace, env: { HOME: this.home, PATH: "/usr/bin:/bin" }, stdio: ["ignore", "ignore", "pipe"],
     });
-    const origin = await new Promise((resolve, reject) => {
+    const start = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(Error("The local server did not start.")), 15000);
       const lines = createInterface({ input: this.child.stderr });
       lines.on("line", line => {
-        const match = line.match(/http:\/\/127\.0\.0\.1:\d+(?=\/\?loopback_token=)/);
+        const match = line.match(/http:\/\/127\.0\.0\.1:\d+\/\?loopback_token=\S+/);
         if (match) {
           clearTimeout(timer);
           resolve(match[0]);
@@ -113,6 +113,7 @@ export class Preview {
       this.child.once("error", reject);
       this.child.once("exit", () => { clearTimeout(timer); reject(Error("The local server closed.")); });
     });
+    const origin = new URL(start).origin;
     if (!this.context) {
       this.context = await browser.newContext({ viewport: { width: 1440, height: 920 }, serviceWorkers: "block" });
       await this.context.route("**/*", route => new URL(route.request().url()).origin === origin
@@ -120,7 +121,7 @@ export class Preview {
     }
     this.page = await this.context.newPage();
     try {
-      await this.page.goto(origin, { waitUntil: "domcontentloaded", timeout: 10000 });
+      await this.page.goto(start, { waitUntil: "domcontentloaded", timeout: 10000 });
     } catch {
       throw Error("Could not open the local session.");
     }

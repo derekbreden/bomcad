@@ -31,7 +31,7 @@ side by side and link to the earlier pictures, so keep the evidence directories 
 
 - **Preview** rebuilds the site, browser trial, app assets and Rust engine. A real click on the
   site's Mac download fetches a local ZIP. Opening it unpacks the interface, starts the server
-  with an empty workspace and opens its root in Chrome without a sign-in link. This is a fast
+  with an empty workspace and opens its local sign-in link in Chrome. This is a fast
   way to try a design. The file format, rendering engine and authentication path differ from
   Mac. It cannot establish that installation or a desktop session works.
 - **Mac** is the default. The same click downloads a freshly assembled disk image. Opening the

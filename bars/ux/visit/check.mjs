@@ -11,6 +11,13 @@ export async function check(dir, home) {
     const point = [box.x + box.width / 2, box.y + box.height / 2].map(Math.round);
     await room.turn(["click " + point.join(" ")]);
   };
+  const checkPreviewSession = async () => {
+    if (!room.desktop.page) return;
+    await room.desktop.page.waitForFunction(async () => {
+      if (new URL(location.href).searchParams.has("loopback_token")) return false;
+      return (await fetch("/api/auth/me")).ok;
+    }, null, { polling: 200, timeout: 6000 });
+  };
   try {
     await assert.rejects(room.act("open " + room.build.filename), /No such download/);
     await room.start({ query: "checkbook software mac" });
@@ -26,8 +33,10 @@ export async function check(dir, home) {
     if (!room.downloaded) await room.turn(["wait"]);
     assert(room.downloaded);
     const launch = await room.turn(["open " + room.build.filename]);
+    await checkPreviewSession();
     const pid = room.desktop.child.pid;
     const reopened = await room.turn(["relaunch"]);
+    await checkPreviewSession();
     assert.notEqual(room.desktop.child.pid, pid);
     for (const picture of [launch, reopened]) {
       assert.equal(picture.frame.surface, room.build.mode);
