@@ -251,6 +251,21 @@ checks deposits in transit.” She chose Coraa for its separate timing lists, bo
 adjustments and a difference she could trace. Her fallback was last month’s Excel sheet.
 The visit ended at the click, before she opened a workbook.
 
+## Ruth needs to find a scanned receipt again
+
+Ruth had already dug through the same client’s receipts twice. She searched “Mac receipt
+organizer export to Excel no subscription” and chose ReceiptDesk Pro for its XLSX export.
+She wanted to verify she could pull up the original scan by dollar amount. The visit
+ended at the click. She would keep her folders and spreadsheet for this close. A separate
+check of the [App Store listing](https://apps.apple.com/us/app/receiptdesk-pro/id6799606451?mt=12)
+found that the app takes Japanese receipts in whole yen. Bomcad had no offer on this query.
+
+In a clean local Mac company, the empty Books overview was missing the guide’s Upload
+receipts action. The other route, Money Out → Bills & receipts, read Riverbend Hardware,
+Dec 14, 2026, and $47.83 from the fictional scan. Search for `47.83` had no match. Returning
+to the receipts table and choosing Review reopened the original image. The download
+click produced no file in the test. The receipt stayed unposted.
+
 ## Kelly needs to spot gaps before an ECO review
 
 QA asked again which drawing revision went with a special order. Kelly searched for an
@@ -287,6 +302,17 @@ Moving the CSV choice to the example results let a reader see it when she wanted
 bring her own rows. She stopped because she had no export with affected revisions on
 hand before review. A browser check opened the fictional CSV and kept the exact part
 and revision separate from similarly named rows.
+
+A reader starting by name searched “manufacturing corrective action tracker template”
+after another QA meeting chasing overdue fixes. She chose 8Dflow for the separate fields
+for implementation evidence, verification, and closure. The visit ended at the click.
+She would take those fields back to Jira. The current ECO and CAD offers stayed out.
+
+In a separate scripted check, Field issues opened the grounds maintenance board. An
+Engineering changes project let the checker add fictional implementation measurements
+to an Investigating ticket and keep them on reopening. Record verification required its
+own comment and left the ticket in Lead decision. The same temporary sample identity
+used both actions. Verification by a different QA reviewer remains open.
 
 ## Jerry wants to trace a feed receipt before recommending a switch
 
@@ -683,3 +709,15 @@ customer’s name and estimate number. After entering a filename, the check reop
 one-page PDF with the same customer, both lines, $572.50, validity date and signature line.
 With the printable copy’s name passed to Print, the Chrome save panel proposed that same
 customer and estimate number. The second check ended at the filename field.
+
+A phone reader starting by name searched “free electrician estimate template on phone”
+between calls. He chose the sponsored browser offer and checked Download for a phone app
+that could keep editable jobs. He returned from the Mac and Windows choices, filled in
+two lines and exclusions, and reopened the $815 customer copy. He still wanted an editable
+copy on the phone.
+
+In a matched replay, the same sponsored position advertised a printable phone copy and
+put editable quotes on Mac or Windows. The reader still checked Download, then returned
+and reopened his $850 garage estimate. The customer and quote number were in the filename.
+He would rename it after the garage job he expected to look for. The phone room opened the
+downloaded HTML. The native Files and print steps remain open.
