@@ -1,0 +1,130 @@
+import type { BomRecord, ItemRecord } from "../../types/domain";
+import { buildPlan, effectiveOn, round3 } from "../engineering/buildPlan";
+import type { QuoteStudy } from "../engineering/quoteStudy";
+import type { MultiPlantPartDto } from "./InventoryRemnantsView";
+
+type Components = QuoteStudy["components"];
+export type PlantBalance = MultiPlantPartDto["by_plant"][number];
+
+export interface BuildPart {
+  item: ItemRecord;
+  nested: boolean;
+  required: number;
+  available: number;
+  earlier: number;
+  reserve: number;
+  make: number;
+  shortage: number;
+  replenish: number;
+  inbound: number;
+}
+
+function shopTime(item: ItemRecord | undefined, plant: string) {
+  const policy = item?.plant_mrp?.[plant];
+  const days = policy?.in_house_production_days ?? policy?.lead_time_days;
+  return days != null && Number.isSafeInteger(days) && days > 0 ? days : null;
+}
+
+/** A changed order consumes its reviewed components, never the stock of the original revision. */
+export function buildMaterials(study: QuoteStudy, plant: string, catalog: ItemRecord[], boms: BomRecord[], stock: MultiPlantPartDto[]) {
+  const date = study.effectiveDate;
+  const items = new Map(catalog.filter(i => i.company === study.company).map(i => [i.id, i]));
+  const balances = new Map(stock.map(p => [p.part_id, p.by_plant.find(b => b.plant_id === plant)]));
+  const children = new Map<string, BomRecord>();
+  const ambiguous = new Set<string>();
+  for (const bom of boms) {
+    if (bom.company !== study.company || bom.plant_id !== plant || !effectiveOn(bom, date)) continue;
+    if (children.has(bom.parent_item_id)) ambiguous.add(bom.parent_item_id);
+    children.set(bom.parent_item_id, bom);
+  }
+  const data = { bomByParent: children, itemById: items, stockByPart: new Map(), date };
+  const root = boms.find(b => b.company === study.company && b.id === study.bomId && b.parent_item_id === study.partId &&
+    (!b.plant_id || b.plant_id === plant) && b.revision === study.fromRevision && effectiveOn(b, date));
+
+  // Rebuild from the reviewed line so that fixed quantities, scrap and rounding survive a size change.
+  function sizing() {
+    const e = study.evidence;
+    if (!root || !e) return;
+    const lines = root.lines.filter(l => l.component_item_id === e.currentPart && effectiveOn(l, date) &&
+      Number(l.qty_per) === Number(e.currentQty) && l.unit === e.unit);
+    if (lines.length !== 1) return;
+    const revised = { ...root, lines: root.lines.map(l => l === lines[0]
+      ? { ...l, component_item_id: e.proposedPart, qty_per: e.proposedQty } : l) };
+    const size = (qty: number) => buildPlan(revised, qty, data).components;
+    const saved = new Map(study.components.map(c => [c.part_id + "|" + c.unit, Number(c.qty_required)]));
+    const evaluated = size(study.quantity);
+    if (evaluated.length === saved.size &&
+      evaluated.every(c => saved.get(c.part_id + "|" + c.unit) === Number(c.qty_required))) return size;
+  }
+  const resize = sizing();
+
+  function plan(quantity: number, incoming?: ReadonlyMap<string, number>, spendReserve = false) {
+    const inputs = quantity === study.quantity ? study.components : resize?.(quantity);
+    if (!inputs?.length) throw new Error("Reopen the engineering study to check quantities for another batch size.");
+    const parts = new Map<string, BuildPart>();
+    const dependent = new Map<string, Components>();
+    const stack = new Set([study.partId]);
+
+    // Gather a shared assembly's demand across every parent before expanding its missing units.
+    function visit(id: string) {
+      if (stack.has(id)) throw new Error("Check the component loop on " + id + ".");
+      const bom = children.get(id);
+      if (!bom || dependent.has(id)) return;
+      stack.add(id);
+      const { components } = buildPlan(bom, 1, data);
+      for (const child of components) visit(child.part_id);
+      stack.delete(id);
+      dependent.set(id, components);
+    }
+    for (const component of inputs) visit(component.part_id);
+
+    function add(components: Components, nested: boolean) {
+      for (const { part_id: id, qty_required, unit } of components) {
+        const item = items.get(id);
+        const qty = Number(qty_required);
+        if (!item || unit !== item.base_unit || !(qty > 0) || !Number.isFinite(qty)) {
+          throw new Error("Check the unit and quantity for " + id + ".");
+        }
+        const local = balances.get(id);
+        const part = parts.get(id) ?? {
+          item, nested, required: 0, make: 0, available: Number(local?.available ?? 0),
+          earlier: Number(local?.open_demand_qty ?? 0), inbound: incoming?.get(id) ?? 0,
+          reserve: Number(local?.safety_stock ?? item.plant_mrp?.[plant]?.safety_stock ?? 0), shortage: 0, replenish: 0,
+        };
+        parts.set(id, part);
+        part.required = round3(part.required + qty);
+        const needed = round3(part.required + part.earlier - part.available - part.inbound);
+        part.shortage = Math.max(0, needed);
+        part.replenish = Math.max(0, round3(needed + part.reserve));
+      }
+    }
+    add(inputs, false);
+    for (const id of [...dependent.keys()].reverse()) {
+      const part = parts.get(id);
+      if (!part) continue;
+      part.make = Math.min(part.required, spendReserve ? part.shortage : part.replenish);
+      part.shortage = part.replenish = 0;
+      if (!part.make) continue;
+      if (ambiguous.has(id)) throw new Error("Choose the active bill of materials for " + id + ".");
+      const { components } = buildPlan(children.get(id)!, part.make, data);
+      if (!components.length) throw new Error("Check the materials for " + id + ".");
+      add(components, true);
+    }
+    const durations = new Map<string, number | null>();
+    function elapsed(id: string, components: Components) {
+      let duration = shopTime(items.get(id), plant);
+      if (duration == null) return null;
+      let longest = 0;
+      for (const { part_id } of components) {
+        if (!parts.get(part_id)?.make) continue;
+        const child = durations.get(part_id);
+        if (child == null) return null;
+        longest = Math.max(longest, child);
+      }
+      return duration + longest;
+    }
+    for (const [id, children] of dependent) durations.set(id, elapsed(id, children));
+    return { parts: [...parts.values()], shopDays: elapsed(study.partId, inputs) };
+  }
+  return { items, balances, plan, canResize: !!resize };
+}

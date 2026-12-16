@@ -1,25 +1,15 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { inBrowserSample } from "../../lib/browserSample";
 import type { BomRecord, ItemRecord, SalesOrderRecord, StockMovementDto } from "../../types/domain";
-import { buildPlan, effectiveOn, round3 } from "../engineering/buildPlan";
+import { round3 } from "../engineering/buildPlan";
+import { buildMaterials } from "./buildMaterials";
+export type { BuildPart } from "./buildMaterials";
 import type { QuoteStudy } from "../engineering/quoteStudy";
 import type { MultiPlantPartDto } from "./InventoryRemnantsView";
 import { recordSampleMovement, sampleIssue } from "./InventorySample";
 
 interface Master<T> { items: { data: T; archived?: boolean }[] }
 interface Ledger { positions: { plant: string; storage_location: string }[] }
-
-export interface BuildPart {
-  item: ItemRecord;
-  nested: boolean;
-  required: number;
-  available: number;
-  earlier: number;
-  reserve: number;
-  make: number;
-  shortage: number;
-  replenish: number;
-}
 
 function read<T>(client: QueryClient, key: string[]) {
   return client.getQueryData<T>(key) ?? client.getQueryDefaults(key).initialData as T;
@@ -51,56 +41,14 @@ export function orderBuild(client: QueryClient, tenant: string, order: SalesOrde
   if (!source || !location) throw new Error("Check this assembly and its stock location.");
   const receipt = history.find(m => m.reference === order.id && m.part_id === line.item_id &&
     m.movement_type === "GoodsReceipt" && !m.reversed);
-  const items = new Map(catalog.items.filter(r => !r.archived && r.data.company === company).map(({data}) => [data.id, data]));
+  const items = catalog.items.filter(r => !r.archived).map(r => r.data);
   const common = { tenant, company, plant, location, currency: order.currency, receipt: order.id };
-  const parts = new Map<string, BuildPart>();
-  if (!receipt) {
-    if (catalog.items.some(row => row.data.id === line.item_id)) throw new Error("This revision already has a stock record.");
-    const date = study.effectiveDate;
-    const children = new Map(boms.items.filter(r => !r.archived && r.data.company === company &&
-      r.data.plant_id === plant && effectiveOn(r.data, date)).map(({data}) => [data.parent_item_id, data]));
-    const path = new Set<string>();
-    function plan(bom: BomRecord, batch: number) {
-      if (path.has(bom.parent_item_id)) throw new Error("Check the component loop on " + bom.parent_item_id + ".");
-      path.add(bom.parent_item_id);
-      // Expand only the missing portion of each subassembly. A core on the shelf already contains its board.
-      const { components } = buildPlan(bom, batch, {
-        bomByParent: new Map(), itemById: items, stockByPart: new Map(), date,
-      });
-      if (!components.length) throw new Error("Check the materials for " + bom.parent_item_id + ".");
-      for (const { part_id: id, qty_required: amount, unit } of components) {
-        const item = items.get(id);
-        const qty = Number(amount);
-        if (!item || unit !== item.base_unit || !(qty > 0) || !Number.isFinite(qty)) {
-          throw new Error("Check the unit and quantity for " + id + ".");
-        }
-        const local = stock.parts.find(p => p.part_id === id)?.by_plant.find(p => p.plant_id === plant);
-        const part = parts.get(id) ?? {
-          item, nested: path.size > 1, required: 0, make: 0, available: Number(local?.available ?? 0), earlier: Number(local?.open_demand_qty ?? 0),
-          reserve: Number(local?.safety_stock ?? 0), shortage: 0, replenish: 0,
-        };
-        parts.set(id, part);
-        part.required = round3(part.required + qty);
-        const needed = round3(part.required + part.earlier - part.available);
-        const child = children.get(id);
-        if (child && needed > part.make) {
-          const total = Math.min(part.required, needed);
-          const additional = round3(total - part.make);
-          part.make = total;
-          if (additional > 0) plan(child, additional);
-        } else if (!child) {
-          part.shortage = Math.max(0, needed);
-          part.replenish = Math.max(0, round3(needed + part.reserve));
-        }
-      }
-      path.delete(bom.parent_item_id);
-    }
-    plan({
-      id: study.bomId, parent_item_id: line.item_id, company, plant_id: plant, revision: study.toRevision, base_qty: "1",
-      lines: study.components.map(c => ({ component_item_id: c.part_id, qty_per: c.qty_required, unit: c.unit, fixed_qty: true })),
-    }, study.quantity);
+  if (!receipt && catalog.items.some(row => row.data.id === line.item_id)) {
+    throw new Error("This revision already has a stock record.");
   }
-  return { common, source, study, line, receipt, parts: Array.from(parts.values()), lot: order.id + "-" + (history.length + 1) };
+  const parts = receipt ? [] : buildMaterials(study, plant, items,
+    boms.items.filter(r => !r.archived).map(r => r.data), stock.parts).plan(study.quantity).parts;
+  return { common, source, study, line, receipt, parts, lot: order.id + "-" + (history.length + 1) };
 }
 
 export function receiveBuildPart(client: QueryClient, tenant: string, order: SalesOrderRecord, id: string, quantity: number, price: string) {

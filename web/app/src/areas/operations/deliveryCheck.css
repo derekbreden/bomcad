@@ -1,0 +1,56 @@
+.delivery-check {
+  border: 1px solid var(--line-default);
+  border-radius: 8px;
+  min-width: 0;
+  color: var(--ink-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+  container-type: inline-size;
+}
+.delivery-check strong { color: var(--ink-primary); font-weight: 600; }
+.delivery-summary {
+  display: grid;
+  align-items: center;
+  text-align: left;
+  width: 100%;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 12px;
+  padding: 11px 14px;
+  color: inherit;
+  background: var(--bg-subtle);
+  border-radius: inherit;
+  cursor: pointer;
+  font: inherit;
+  border: none;
+}
+.delivery-summary:hover { background: color-mix(in srgb, var(--accent) 6%, var(--bg-subtle)); }
+.delivery-summary strong { display: block; font-size: 14px; margin-top: 2px; }
+.delivery-check .delivery-late { color: var(--warn-ink); }
+.delivery-try, .delivery-options label, .delivery-check .btn-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+}
+.delivery-try { color: var(--accent-ink); font-weight: 550; }
+.delivery-detail { padding: 13px 14px; display: grid; gap: 10px; min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.delivery-inputs { display: grid; gap: 10px; grid-template-columns: 1fr 1.45fr 1fr; }
+.delivery-row, .delivery-options { display: flex; gap: 4px 12px; justify-content: space-between; flex-wrap: wrap; align-items: center; }
+.delivery-check .delivery-options { justify-content: flex-start; }
+.delivery-options:empty { display: none; }
+.delivery-options > label { color: var(--ink-primary); cursor: pointer; }
+.delivery-timing { color: var(--ink-primary); }
+.delivery-part { border-top: 1px solid var(--line-default); padding-top: 9px; }
+.delivery-part > .delivery-row { color: var(--ink-primary); font-size: 13px; margin-bottom: 2px; }
+.delivery-buy { color: var(--ink-primary); margin-top: 2px; }
+@container (max-width: 405px) {
+  .delivery-summary { grid-template-columns: auto minmax(0,1fr); gap: 5px 10px; padding: 10px 11px; }
+  .delivery-summary > svg { align-self: start; margin-top: 2px; }
+  .delivery-try { grid-column: 2; }
+  .delivery-inputs { grid-template-columns: 1fr 1fr; }
+  .delivery-inputs > label:nth-child(2) { grid-column: 1 / -1; grid-row: 2; }
+  .delivery-detail { padding: 12px; }
+}
+@media print { .delivery-check { display: none; } }

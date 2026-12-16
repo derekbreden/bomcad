@@ -6,6 +6,7 @@ import { NewCustomer, NewQuoteItem } from "./SalesQuoteRecords";
 import { formatMoney, todayIsoDate } from "../../lib/format";
 import type { QuoteLineRecord, SalesPriceLookupResponse } from "../../types/domain";
 import { priceStudy, type QuoteStudy } from "../engineering/quoteStudy";
+import { DeliveryCheck } from "./DeliveryCheck";
 import { revisionLine } from "./SalesStudy";
 import { normalizeOrderUnit } from "./SalesQuoteModel";
 import { makeEntry, readInquiry, readQuoteSheet, type QuoteEntry } from "./SalesQuoteInput";
@@ -256,6 +257,7 @@ export function SalesQuoteEditor({ tenant, company, source, study, live, canAddI
             <input type="date" className="input" value={shipDate} min={today} onChange={(e) => setShipDate(e.target.value)}/>
           </label>
         </div>}
+        {study && <DeliveryCheck study={study} tenant={tenant} company={company} live={live} requested={shipDate}/>}
         {source === "design" && drawings.length > 0 && (
           <label className="sq-field">Catalog drawings
             <select className="input" data-testid="quote-drawing" value={entries[0].part} onChange={(e) => {

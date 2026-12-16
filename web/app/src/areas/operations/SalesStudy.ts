@@ -35,6 +35,5 @@ export function requiredParts(quote: UnifiedQuoteRow) {
   for (const line of quote.lines) {
     if (line.item_id && !line.is_configured_mto && line.item_id !== "SERVICE") add(line.item_id, Number(line.qty));
   }
-  for (const row of studyOf(quote)?.components ?? []) add(row.part_id, Number(row.qty_required));
   return parts;
 }

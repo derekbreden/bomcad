@@ -4,6 +4,7 @@ import { ArrowRight, Check, Download, FileText, History, Mail, Share2 } from "lu
 import { bomcadApi, formatApiError } from "../../api/client";
 import { formatMoney, formatShortDate, triggerBlobDownload } from "../../lib/format";
 import type { UnifiedQuoteRow } from "./SalesQuoteModel";
+import { DeliveryCheck } from "./DeliveryCheck";
 import { requiredParts, requestedShipDate, studyOf } from "./SalesStudy";
 import { StudyReview, useStudyDecision } from "../issues/StudyReview";
 import { quoteStage, salesQuoteLabel } from "./SalesQuotes";
@@ -25,7 +26,7 @@ interface ReviewProps {
   onRecord: (action: RecordAction, email?: string, notes?: string) => Promise<boolean>;
   onOrder: (plant: string, reference: string) => void;
   plants: {id: string; name: string}[];
-  onCheck: (part: string, quantity: number, plant: string) => void;
+  onCheck: (part: string, quantity: number, plant: string, byDate?: string) => void;
   onOpenOrder: (id: string) => void;
   onRevise: () => void;
   onHistory: () => void;
@@ -103,6 +104,9 @@ export function SalesQuoteReview({ tenant, company, seller, quote, email, live, 
             </button>
           )}
         </div>
+        {study && stage !== "closed" && stage !== "converted" && !estimate &&
+          <DeliveryCheck key={quote.id} study={study} tenant={tenant} company={company} live={live}
+            plant={plant || study.plant} requested={shipDate} onCheck={onCheck}/>}
         {preview && saved && previewUrl ? (
           <iframe title="Customer document" className="sq-preview" src={previewUrl}/>
         ) : (
@@ -199,9 +203,9 @@ export function SalesQuoteReview({ tenant, company, seller, quote, email, live, 
           <small>Build {study.quantity} {study.unit}{shipDate && " · Requested " + formatShortDate(shipDate, true)}</small>
           <StudyReview study={study} quoteId={quote.id}/>
         </div>}
-        {!confirm && stage !== "closed" && stage !== "converted" && !estimate && demand.size > 0 && (
+        {!confirm && stage !== "closed" && stage !== "converted" && !estimate && (demand.size > 0 || (study && !routing && plants.length > 1)) && (
           <section className="sq-supply">
-            <strong>{study ? "Check parts for this build" : "Check availability"}</strong>
+            <strong>Check availability</strong>
             {plants.length > 1 && !routing && <label className="sq-field">Ship from
               <select className="select" value={plant} onChange={(e) => setSelectedPlant(e.target.value)}>
                 <option value="" disabled>Choose a plant…</option>
