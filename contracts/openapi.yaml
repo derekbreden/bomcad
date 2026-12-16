@@ -2862,9 +2862,14 @@ components:
           items:
             properties:
               configuration_json:
+                additionalProperties: false
                 properties:
                   pickup_hold:
+                    additionalProperties: false
                     properties:
+                      staff_note:
+                        maxLength: 240
+                        type: string
                       tax_rate:
                         type: string
                     type: object

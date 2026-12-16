@@ -6386,6 +6386,7 @@ export type components = {
             lines: {
                 configuration_json: {
                     pickup_hold: {
+                        staff_note?: string;
                         tax_rate?: string;
                     };
                 };
