@@ -70,7 +70,7 @@ async function read(work, home, dir, profile, study, signal) {
 }
 
 export async function visit(person, { out, entry = "match", intent, series, searchCaptures, searchBrowser, sponsoredOffers,
-  earlier, fixture, mac = true, phone = false, pinnedSite }) {
+  scenario, earlier, fixture, mac = true, phone = false, pinnedSite }) {
   const profile = people[names.indexOf(person)];
   if (!fixture && !profile) throw Error("Choose " + names.join(", "));
   const started = Date.now();
@@ -99,7 +99,7 @@ export async function visit(person, { out, entry = "match", intent, series, sear
     state.build = build;
     state.totalMs = Date.now() - started;
     const priority = handoff(state, dir, earlier);
-    writeFileSync(path, JSON.stringify({ priority, series, ...state }, null, 2));
+    writeFileSync(path, JSON.stringify({ priority, scenario, series, ...state }, null, 2));
     console.log(brief(priority));
     if (!state.report) throw Error("Incomplete visit. Do not count as a reader verdict.");
     return dir;

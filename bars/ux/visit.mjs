@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { root, prepare } from "./visit/build.mjs";
@@ -9,7 +9,7 @@ import { names, visit } from "./visit/run.mjs";
 import { hasProposedAd, readSearchCapture, readSponsoredOffer, recordedSearchCaptures } from "./visit/search.mjs";
 
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
-  again: { type: "string" }, out: { type: "string" }, home: { type: "boolean" },
+  again: { type: "string" }, scenario: { type: "string" }, out: { type: "string" }, home: { type: "boolean" },
   preview: { type: "boolean" }, phone: { type: "boolean" }, site: { type: "string" },
   check: { type: "boolean" }, build: { type: "boolean" },
   "search-results": { type: "string", multiple: true },
@@ -17,11 +17,12 @@ const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   "sponsored-offer": { type: "string", multiple: true },
   help: { type: "boolean", short: "h" },
 } });
-const usage = `node bars/ux/visit.mjs PERSON [--home] [--preview | --phone | --site DIRECTORY] [--out DIRECTORY]
+const usage = `node bars/ux/visit.mjs PERSON [--scenario KEY] [--home] [--preview | --phone | --site DIRECTORY] [--out DIRECTORY]
 node bars/ux/visit.mjs --again VISIT_DIRECTORY [--preview | --phone | --site DIRECTORY] [--search-results FILE]
 node bars/ux/visit.mjs --check | --build [--preview | --phone | --site DIRECTORY]
 
 Choose ${names.join(", ")}. Omit --home to use the closest matching page.
+--scenario KEY starts a fresh reader with the search and expectation in bars/ux/scenarios.json.
 --again uses the earlier situation, query and captured results unless new search inputs are supplied.
 Repeat --search-results for queries the reader might try. Each capture appears when its query matches.
 --live-search BROWSER captures a new query in the selected Chrome browser.
@@ -35,6 +36,11 @@ async function main() {
   if (values.help) return console.log(usage);
   if ([values.build, values.check, values.again, ...positionals].filter(Boolean).length !== 1 ||
       values.home && !positionals.length) throw Error(usage);
+  if (values.scenario !== undefined && !positionals.length) throw Error("Choose a person to start a scenario.");
+  const scenario = values.scenario === undefined ? undefined
+    : JSON.parse(readFileSync(join(import.meta.dirname, "scenarios.json"), "utf8"))
+      .find(item => item.key === values.scenario);
+  if (values.scenario !== undefined && !scenario) throw Error("Choose a scenario key from bars/ux/scenarios.json.");
   const searchBrowser = values["live-search"];
   const offerFiles = values["sponsored-offer"] ?? [];
   if ((values["search-results"] || searchBrowser !== undefined || offerFiles.length) && (values.check || values.build))
@@ -59,11 +65,18 @@ async function main() {
   const keepSearch = previous && !values["search-results"] && !searchBrowser && !offerFiles.length;
   const searchCaptures = keepSearch ? recordedSearchCaptures(previous.searches)
     : (values["search-results"] ?? []).map(path => readSearchCapture(resolve(path)));
+  if (scenario && !searchBrowser && !searchCaptures.length) throw Error("Supply a saved or live search capture for the scenario.");
   const sponsoredOffers = keepSearch ? previous.sponsoredOffers
     : offerFiles.map(path => readSponsoredOffer(resolve(path)));
   if (sponsoredOffers.length && !searchBrowser && !searchCaptures.length) throw Error("Supply a saved or live search capture for sponsored offers.");
   const paid = sponsoredOffers.length > 0 || searchCaptures.some(hasProposedAd);
-  const { intent, series, priority } = previous ? repeat(previous, values.again, out, paid) : {};
+  const { series, priority, intent: earlierIntent } = previous ? repeat(previous, values.again, out, paid) : {};
+  const intent = scenario ? {
+    today: "This is the job you set aside time to look for today.",
+    query: scenario.query,
+    enough: scenario.expectation,
+    fallback: "Keep using the way you handle this job today if you find nothing worth trying.",
+  } : earlierIntent;
   const capturedQueries = new Set(searchCaptures.map(capture => capture.query));
   if (capturedQueries.size !== searchCaptures.length) throw Error("Supply one capture for each query.");
   if (intent && !keepSearch && capturedQueries.size && !searchBrowser && !capturedQueries.has(intent.query.trim())) {
@@ -71,7 +84,7 @@ async function main() {
   }
   if (priority) console.log(brief(priority));
   const dir = await visit(person, { out, mac, phone, pinnedSite, entry, intent, series, searchCaptures, searchBrowser, sponsoredOffers,
-    earlier: priority?.first, fixture: values.check && check });
+    scenario: scenario?.key ?? previous?.scenario, earlier: priority?.first, fixture: values.check && check });
   const sources = [{ dir, label: previous ? "Repeated start" : values.check ? "Script" : person }];
   if (previous) sources.unshift({ dir: resolve(values.again), label: "Earlier visit" });
   console.log(report(dir, sources));

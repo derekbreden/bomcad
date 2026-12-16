@@ -1,0 +1,184 @@
+[
+  {
+    "key": "estimate-billing",
+    "query": "free electrician estimate template printable",
+    "expectation": "On the phone, fill in the job and find the named customer PDF in Files.",
+    "hosting": {
+      "start": "estimate-billing",
+      "page": "quoting-software",
+      "ads": [
+        "Free printable electrical estimate",
+        "Fill in labor and materials and save a PDF"
+      ],
+      "follow": "Find the editable job at the next call, change the hours and reopen the revised PDF. If the owner chooses hosting, bring the job into that company and make the invoice."
+    }
+  },
+  {
+    "key": "inventory",
+    "query": "parts inventory spreadsheet replacement",
+    "expectation": "Add an item, count twelve and reserve seven on a sales order. Check what remains.",
+    "hosting": {
+      "start": "inventory",
+      "page": "parts-inventory",
+      "ads": [
+        "How many can you sell today?",
+        "Count parts without a production setup"
+      ],
+      "follow": "Receive the next box and check the same shelf."
+    }
+  },
+  {
+    "key": "tickets",
+    "query": "recurring lawn care scheduling",
+    "expectation": "Move one visit to another crew. Find it on the calendar and verify the rest of the series.",
+    "hosting": {
+      "start": "tickets",
+      "page": "job-scheduling",
+      "ads": [
+        "Rain tomorrow? Move the route",
+        "Keep next week’s visits in place"
+      ],
+      "follow": "Record the work on a phone and invoice only completed visits."
+    }
+  },
+  {
+    "key": "software",
+    "query": "bug tracking with dependencies",
+    "expectation": "Open the waiting QA task, follow the blocker and see which decision is allowed.",
+    "hosting": {
+      "start": "software",
+      "page": "software-issues",
+      "ads": [
+        "Can QA start yet?",
+        "See what’s blocking this release"
+      ],
+      "follow": "Bring a disputed fix back to the team for another review."
+    }
+  },
+  {
+    "key": "reports",
+    "query": "farm checkbook schedule f",
+    "expectation": "Trace a report amount back to the entries in the orchard’s register.",
+    "hosting": {
+      "start": "reports",
+      "page": "farm-bookkeeping",
+      "ads": [
+        "Trace farm income to the checkbook",
+        "Find what made up that interest figure"
+      ],
+      "follow": "Check the next statement with a bank match already recorded."
+    }
+  },
+  {
+    "key": "bom",
+    "query": "bill of materials cost calculator",
+    "expectation": "Change the run size to fifty. Identify the cost and the quantity to buy.",
+    "hosting": {
+      "start": "bom",
+      "page": "assembly-costing",
+      "ads": [
+        "What would fifty units cost?",
+        "Which parts are you short?"
+      ],
+      "follow": "Try the next batch using a different part."
+    }
+  },
+  {
+    "key": "quotes",
+    "query": "price a machining job by quantity",
+    "expectation": "Prepare a quote for the flange. Check the customer copy and convert it with a PO number.",
+    "hosting": {
+      "start": "quotes",
+      "page": "machining-quote",
+      "ads": [
+        "Quote one part or a batch",
+        "Keep your margin off the customer copy"
+      ],
+      "follow": "Check what can ship against the same order."
+    }
+  },
+  {
+    "key": "cad",
+    "query": "open step file locally",
+    "expectation": "Open the practice model, isolate the cover and measure it on the device.",
+    "hosting": {
+      "start": "cad",
+      "page": "step-viewer",
+      "ads": [
+        "Measure a STEP part in your browser",
+        "Check a supplier’s drawing in inches"
+      ],
+      "follow": "Open a second model and measure a gap between two solids."
+    }
+  },
+  {
+    "key": "change",
+    "query": "engineering change cost impact",
+    "expectation": "Move the bracket, check for overlap and save a brief for the proposed twenty-unit build.",
+    "hosting": {
+      "start": "change",
+      "page": "change-preview",
+      "ads": [
+        "Will the new bracket fit?",
+        "Cost a revision before you release it"
+      ],
+      "follow": "Review a revision with another person and start a change order in the company."
+    }
+  },
+  {
+    "key": "capex",
+    "query": "equipment approval workflow",
+    "expectation": "Check the lift quote against the budget and record a decision with a reason.",
+    "hosting": {
+      "start": "capex",
+      "page": "capital-requests",
+      "ads": [
+        "Can the fleet afford a new lift?",
+        "Keep the reason with the purchase decision"
+      ],
+      "follow": "Find the evidence for the decision and review the next request."
+    }
+  },
+  {
+    "key": "support",
+    "query": "customer support ticket follow up",
+    "expectation": "Open the address problem, read the release note and identify what still needs verification.",
+    "hosting": {
+      "start": "support",
+      "page": "customer-support",
+      "ads": [
+        "Which fixes reached the customer?",
+        "Follow an invoice problem past release day"
+      ],
+      "follow": "Record the customer’s response and choose whether to reopen the ticket."
+    }
+  },
+  {
+    "key": "billing",
+    "query": "invoice recurring service visits",
+    "expectation": "Find a completed visit, check the terms and review what the customer will see.",
+    "hosting": {
+      "start": "billing",
+      "page": "service-invoices",
+      "ads": [
+        "Bill the jobs the crew finished",
+        "Leave next week’s work off this invoice"
+      ],
+      "follow": "Record the payment and check the outstanding balance."
+    }
+  },
+  {
+    "key": "sales",
+    "query": "sales order stock availability",
+    "expectation": "Compare on-hand, scheduled and committed quantities for Northstar’s order.",
+    "hosting": {
+      "start": "sales",
+      "page": "sales-orders",
+      "ads": [
+        "Can we promise Friday?",
+        "Check the shortfall before you promise a date"
+      ],
+      "follow": "Check the delivery after a receipt changes the available quantity."
+    }
+  }
+]

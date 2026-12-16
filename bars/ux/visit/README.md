@@ -12,6 +12,12 @@ node bars/ux/visit.mjs --again .local/visits/Jo-XXXXXX --preview
 node bars/ux/visit.mjs --again .local/visits/Jo-YYYYYY
 ```
 
+For the first matched visit on a [paid-search scenario](../scenarios.json), pass
+`PERSON --scenario KEY` with a saved or live search capture. This gives the reader the
+scenario's exact search and expected result. A capture with a proposed sponsored result
+sets the ad and its position. Use `--again` to keep the scenario and its starting
+circumstances on later visits.
+
 Use the directory printed by the preceding visit. Change the product itself between visits.
 Only the situation, query, idea of success and fallback go to the next reader in that role.
 They see search results and can leave immediately.

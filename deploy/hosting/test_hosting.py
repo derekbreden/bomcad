@@ -92,12 +92,22 @@ class Hosting(unittest.TestCase):
 
     def test_experiments_retain_the_requested_task(self):
         page = experiments.render(self.root).read_text()
-        for key, slug, _, a, b, *_ in experiments.EXPERIMENTS:
-            with self.subTest(job=key):
+        entries = json.loads(page.split("const campaigns=", 1)[1].splitlines()[0].removesuffix(";"))
+        drafts = [scenario for scenario in json.loads(experiments.SCENARIO_PATH.read_text(encoding="utf-8"))
+                  if "hosting" in scenario]
+        for scenario, entry in zip(drafts, entries, strict=True):
+            draft = scenario["hosting"]
+            start = draft["start"]
+            a, b = draft["ads"]
+            with self.subTest(job=scenario["key"]):
                 self.assertTrue(a and b and a != b)
-                self.assertIn(f"https://bomcad.com/{slug}/", page)
-                self.assertIn(f"https://bomcad.com/try/{workspace.start_query(key)}#", page)
-                self.assertEqual(desk.studio_id(workspace.start_name(key)), key)
+                self.assertEqual(entry["key"], scenario["key"])
+                self.assertEqual(entry["phrase"], scenario["query"])
+                self.assertEqual(entry["result"], scenario["expectation"])
+                self.assertEqual(entry["ads"], [a, b])
+                self.assertEqual(entry["landing"], f"https://bomcad.com/{draft['page']}/")
+                self.assertTrue(entry["trial"].startswith(f"https://bomcad.com/try/{workspace.start_query(start)}#"))
+                self.assertEqual(desk.studio_id(workspace.start_name(start)), start)
         self.assertNotIn("/*campaigns*/", page)
 
     def test_estimate_invitation_reopens_the_job_on_the_public_tool(self):

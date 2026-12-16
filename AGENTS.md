@@ -43,6 +43,9 @@ Bomcad through daily use is chosen for that person and placed by hand.
 
 - Progress is a difference a person can notice. [The same receipt](bars/ux/README.md#how-it-is-judged)
   can come from very different visits.
+- Start paid-search work from a [scenario](bars/ux/scenarios.json) with the exact search
+  we intend to advertise on and the result the person expects after clicking.
+  [Iterate that pair](bars/ux/journey.md) and resume it from its first open decision.
 - [Follow the person forward](bars/ux/README.md#where-to-start) from why they went looking.
   **Fix the earliest place you lost them first.** Keep it first in every handoff until
   fresh readers get through it unaided. Everything after a shortcut is conditional.
