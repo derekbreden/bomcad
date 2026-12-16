@@ -153,6 +153,17 @@
 .sq-line .sq-money strong { line-height: 36px; color: var(--ink-primary); font-size: 13px; }
 .sq-line .sq-remove { padding: 0; width: 30px; height: 36px; border-color: transparent; box-shadow: none; }
 .sq-line .sq-description { grid-column: 1 / -1; }
+.sq-description-editor {
+  display: grid; grid-template-columns: minmax(0, 1fr); min-height: 36px; font-size: 13px; line-height: 1.4;
+}
+.sq-description-editor::after, .sq-line .sq-description-editor .input {
+  grid-area: 1 / 1; min-width: 0; padding: 8px 10px; font: inherit; font-weight: 400;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.sq-description-editor::after {
+  content: attr(data-description) " "; visibility: hidden; border: 1px solid transparent;
+}
+.sq-line .sq-description-editor .input { height: auto; overflow: hidden; resize: none; }
 .sq-service-line { grid-template-columns: minmax(0, .75fr) minmax(0, 1fr) minmax(0, 1fr) 30px; }
 .sq-line-options { grid-column: 1 / -1; }
 .sq-line-options[open] > summary, .sq-margin[open] > summary { margin-bottom: 12px; }
@@ -216,6 +227,8 @@
   .sq-field .input, .sq-line .input { height: 40px; font-size: 15px; }
   .sq-line { grid-template-columns: minmax(64px, 1fr) minmax(85px, 1fr) minmax(0, 1.35fr) 32px; gap: 7px; }
   .sq-line .sq-product { grid-column: 1 / -1; }
+  .sq-description-editor { min-height: 40px; font-size: 15px; }
+  .guest-sales .sq-description-editor { min-height: 44px; font-size: 16px; }
   .sq-line .sq-money strong { overflow-wrap: anywhere; white-space: normal; line-height: 1.4; min-height: 31px; }
   .sq-line .sq-remove { height: 40px; }
   .sq-contents > div { grid-template-columns: 1fr auto; gap: 4px; }

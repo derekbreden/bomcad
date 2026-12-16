@@ -15,9 +15,19 @@ export function QuoteLineDescription({ index, value, onChange, labeled, placehol
   labeled?: boolean;
   placeholder?: string;
 }) {
-  const input = <input aria-label={`Description ${index + 1}`} placeholder={placeholder}
+  const name = `Description ${index + 1}`;
+  if (!labeled) return <input aria-label={name} placeholder={placeholder}
     className="input sq-description" value={value} onChange={e => onChange(e.target.value)} />;
-  return labeled ? <label className="sq-field sq-description">Description{input}</label> : input;
+  return <label className="sq-field sq-description">Description
+    <span className="sq-description-editor" data-description={value}>
+      <textarea className="input" aria-label={name} placeholder={placeholder} rows={1}
+        value={value} onChange={event => onChange(event.target.value)} onKeyDown={event => {
+          if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+          event.preventDefault();
+          event.currentTarget.form?.querySelector<HTMLButtonElement>('button[type="submit"]')?.click();
+        }} />
+    </span>
+  </label>;
 }
 
 export function QuoteLinePriceFields(props: {

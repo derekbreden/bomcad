@@ -314,6 +314,11 @@ same-named files to open that draft. He used Review estimate to read the whole d
 and checked the same total. That action recorded the first customer copy in his study
 browser. He stopped there.
 
+With the editable description wrapping on the phone, another reader opened the saved
+$637.50 draft and saw the workbench outlet in the materials line. He scrolled down for
+the total and could answer Pat from the draft. He made no edit and left both downloads
+available.
+
 A reader who expected to revise his price chose the PDF offer but downloaded the editable
 $1,185 draft and found it again by job name. In a separate visit, the customer needed a
 clean copy, and Ray chose the sponsored offer at position two. He entered $260 in parts
