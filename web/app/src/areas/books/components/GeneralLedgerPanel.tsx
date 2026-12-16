@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
-import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import {
   BookOpen,
   ChevronDown,
@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { bomcadApi } from "../../../api/client";
 import { useQueryErrorToast } from "../../../api/useQueryErrorToast";
-import { countOf, formatMoney, parseDecimal, todayIsoDate } from "../../../lib/format";
+import { countOf, formatMoney, formatShortDate, parseDecimal, todayIsoDate } from "../../../lib/format";
 import { useAppState } from "../../../state/AppStateContext";
 import type { JournalEntryView } from "../../../types/domain";
 import {
@@ -24,6 +24,7 @@ import {
 } from "./booksExportUtils";
 import { PREVIEW_CHECKBOOK_ENTRIES } from "./CheckbookActionModals";
 import { LoadErrorBanner } from "./LoadErrorBanner";
+import { useRegisterAccounts } from "./useRegisterAccounts";
 import { formatReportDates } from "../reportPeriod";
 import "./generalLedger.css";
 
@@ -33,6 +34,13 @@ export interface GeneralLedgerPanelProps {
   dates: { from: string; to: string };
   invalid: boolean;
   companyName: string;
+}
+
+function registerLine(entry: JournalEntryView, code: string) {
+  for (let i = entry.lines.length - 1; i >= 0; i--) {
+    if (entry.lines[i].account === code) return i;
+  }
+  return -1;
 }
 
 interface AccountChoice {
@@ -63,6 +71,7 @@ export function GeneralLedgerPanel({
 }: GeneralLedgerPanelProps) {
   const {
     activeTenant,
+    activeCompany,
     isLiveServerConnected,
     liveAuthenticated,
     inspect,
@@ -87,24 +96,11 @@ export function GeneralLedgerPanel({
     }
   }, [printEntries]);
 
-  const accountsQuery = useQuery({
-    queryKey: ["books-accounts", activeTenant],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.accounts.list", {}),
-    enabled: liveAuthenticated,
-    retry: false,
-  });
-
+  const accountsQuery = useRegisterAccounts(toDate);
   const accountChoices = useMemo<AccountChoice[]>(() => {
-    const raw = accountsQuery.data;
-    const list = Array.isArray(raw)
-      ? raw
-      : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).accounts)
-        ? ((raw as Record<string, unknown>).accounts as unknown[])
-        : [];
-    if (list.length > 0) {
-      return (list as Array<Record<string, unknown>>)
-        .filter((a) => typeof a?.code === "string")
-        .map((a) => ({ code: String(a.code), name: String(a.name ?? a.code) }))
+    if (isLiveServerConnected) {
+      return (accountsQuery.data ?? [])
+        .map((a) => ({ code: a.code, name: a.name ?? a.code }))
         .sort((a, b) => a.code.localeCompare(b.code));
     }
     return [
@@ -117,9 +113,10 @@ export function GeneralLedgerPanel({
       { code: "6320", name: "Office & Shop Supplies" },
       { code: "6400", name: "Fuel & Oil" },
     ];
-  }, [accountsQuery.data]);
+  }, [accountsQuery.data, isLiveServerConnected]);
 
   const filters = {
+    company: activeCompany,
     from: fromDate,
     to: toDate,
     account: selectedAccount || undefined,
@@ -203,6 +200,7 @@ export function GeneralLedgerPanel({
     setReversingId(entry.id);
     try {
       await bomcadApi.reverseJournal(activeTenant, entry.id, {
+        company: activeCompany,
         date: todayIsoDate(),
         reason: "Reversed from General Ledger",
       });
@@ -253,7 +251,7 @@ export function GeneralLedgerPanel({
           entry.date, entry.id, entry.reference, getHumanEntryDescription(entry), entryStatus(entry),
           line.account, line.account_name, line.memo, line.debit, line.credit,
         ];
-        if (selectedAccount) row.push(index === entry.lines.length - 1 ? entry.running_balance ?? "" : "");
+        if (selectedAccount) row.push(index === registerLine(entry, selectedAccount) ? entry.running_balance ?? "" : "");
         return row;
       }));
       exportRowsToCsv(`general-ledger-${selectedAccount || "all"}-${fromDate}-to-${toDate}.csv`, headers, rows);
@@ -326,7 +324,7 @@ export function GeneralLedgerPanel({
   };
 
   const selectedAccountName = accountChoices.find((a) => a.code === selectedAccount)?.name;
-  const colSpan = selectedAccount ? 9 : 8;
+  const colSpan = 8;
   const noOutput = invalid || exporting || journalQuery.isFetchingNextPage || !glModel.entries.length;
   const paper = printEntries ?? glModel.entries;
   const scope = [companyName, formatReportDates(dates), selectedAccount && [selectedAccount, selectedAccountName].join(" "),
@@ -336,24 +334,24 @@ export function GeneralLedgerPanel({
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }} data-testid="general-ledger-panel">
       {selectedAccount && (
         <div className="kpi-grid" data-testid="gl-account-balance-strip">
-          <div className="kpi-card">
-            <span className="kpi-label">Filtered Account</span>
+          <div className="kpi-card ledger-account">
+            <span className="kpi-label">Account</span>
             <span className="kpi-value mono">{selectedAccount}</span>
             <span className="kpi-sub">{selectedAccountName ?? `Account ${selectedAccount}`}</span>
           </div>
           <div className="kpi-card">
             <span className="kpi-label">Opening Balance</span>
             <span className="kpi-value money">
-              {glModel.openingBalance !== undefined ? formatMoney(glModel.openingBalance) : "$0.00"}
+              {glModel.openingBalance == null ? "—" : formatMoney(glModel.openingBalance)}
             </span>
-            <span className="kpi-sub">{fromDate ? `Before ${fromDate}` : "Beginning"}</span>
+            <span className="kpi-sub">{fromDate ? `Before ${formatShortDate(fromDate, true)}` : "Beginning"}</span>
           </div>
           <div className="kpi-card">
             <span className="kpi-label">Closing Balance</span>
             <span className="kpi-value money">
-              {glModel.closingBalance !== undefined ? formatMoney(glModel.closingBalance) : "$0.00"}
+              {glModel.closingBalance == null ? "—" : formatMoney(glModel.closingBalance)}
             </span>
-            <span className="kpi-sub">{glModel.total} matching journal entries</span>
+            <span className="kpi-sub">{formatShortDate(toDate, true)} · {countOf(glModel.total, "entry", "entries")}</span>
           </div>
         </div>
       )}
@@ -411,7 +409,7 @@ export function GeneralLedgerPanel({
         >
           <select
             className="select mono"
-            style={{ width: "auto", minWidth: 210, maxWidth: 280 }}
+            style={{ width: "auto", minWidth: 210, maxWidth: "min(480px, 100%)" }}
             value={selectedAccount}
             onChange={(e) => onSelectAccount(e.target.value)}
             aria-label="Filter General Ledger by account"
@@ -503,9 +501,8 @@ export function GeneralLedgerPanel({
                 <th>Ref</th>
                 <th>Description</th>
                 <th>Status</th>
-                <th className="align-right">Debits</th>
-                <th className="align-right">Credits</th>
-                {selectedAccount && <th className="align-right">Running Bal</th>}
+                <th className="align-right">{selectedAccount ? "Change" : "Debits"}</th>
+                <th className="align-right">{selectedAccount ? "Balance" : "Credits"}</th>
                 <th className="align-right" aria-label="Actions" />
               </tr>
             </thead>
@@ -571,14 +568,20 @@ export function GeneralLedgerPanel({
                             <span>Posted</span>
                           )}
                         </td>
-                        <td className="align-right money" data-label="Debits">{formatMoney(entry.total_debit)}</td>
-                        <td className="align-right money" data-label="Credits">{formatMoney(entry.total_credit)}</td>
-                        {selectedAccount && (
-                          <td className="align-right money" data-label="Balance" style={{ fontWeight: 650 }}>
-                            {entry.running_balance !== undefined
-                              ? formatMoney(entry.running_balance)
-                              : "—"}
-                          </td>
+                        {selectedAccount ? (
+                          <>
+                            <td className="align-right money" data-label="Change">
+                              {entry.account_delta == null ? "—" : formatMoney(entry.account_delta)}
+                            </td>
+                            <td className="align-right money" data-label="Balance" style={{ fontWeight: 650 }}>
+                              {entry.running_balance == null ? "—" : formatMoney(entry.running_balance)}
+                            </td>
+                          </>
+                        ) : (
+                          <>
+                            <td className="align-right money" data-label="Debits">{formatMoney(entry.total_debit)}</td>
+                            <td className="align-right money" data-label="Credits">{formatMoney(entry.total_credit)}</td>
+                          </>
                         )}
                         <td className="align-right row-actions" onClick={(e) => e.stopPropagation()}>
                           {!entry.is_reversed && !entry.reverses_entry_id ? (
@@ -691,7 +694,7 @@ export function GeneralLedgerPanel({
               <td>{cleanCheckbookText(line.memo || getHumanEntryDescription(entry))}</td>
               <td>{parseDecimal(line.debit) ? formatMoney(line.debit) : ""}</td>
               <td>{parseDecimal(line.credit) ? formatMoney(line.credit) : ""}</td>
-              {selectedAccount && <td>{i === entry.lines.length - 1 && entry.running_balance && formatMoney(entry.running_balance)}</td>}
+              {selectedAccount && <td>{i === registerLine(entry, selectedAccount) && entry.running_balance && formatMoney(entry.running_balance)}</td>}
             </tr>)}
           </tbody>)}
         </table>}

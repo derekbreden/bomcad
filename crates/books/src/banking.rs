@@ -16,7 +16,7 @@ use bomcad_erp_core::{
 
 use crate::accounts::{
     AccountRole, BooksAccount, build_finance_engine, find_existing_journal, load_accounts_catalog,
-    require_active_account,
+    register_delta, register_entries, require_active_account,
 };
 use crate::types::{
     ActionSignOff, BOOKS_WRITER_ID, date_to_utc, de_decimal_flex, de_opt_decimal_flex, fmt_money_2,
@@ -3081,7 +3081,7 @@ pub fn paper_reconcile_status(
         _ => round_ccy(tb.account_debit_minus_credit(code.as_str()), ccy),
     };
 
-    let raw_entries = engine.load_journal_entries(ws.store(), ws.company())?;
+    let raw_entries = register_entries(ws)?;
     let humanizer = crate::reports::JournalHumanizer::load(ws);
     let mut je_by_id: BTreeMap<String, JournalEntry> = BTreeMap::new();
     let mut gl_entries = Vec::new();
@@ -3741,9 +3741,7 @@ fn load_account_gl_entries(
     account: &AccountCode,
     acct_type: AccountType,
 ) -> ErpResult<Vec<GlAccountMovement>> {
-    let engine = build_finance_engine(ws)?;
-    let entries = engine.load_journal_entries(ws.store(), ws.company())?;
-    Ok(entries
+    Ok(register_entries(ws)?
         .into_iter()
         .filter_map(|entry| account_movement(entry, account, acct_type))
         .collect())
@@ -3766,18 +3764,14 @@ fn account_movement(
         if memo.is_empty() {
             memo = line.memo.clone();
         }
-        net += line.functional_debit - line.functional_credit;
+        net += register_delta(acct_type, line);
     }
     Some(GlAccountMovement {
         journal_entry_id: entry.id,
         posting_date: entry.posting_date,
         reference: entry.reference,
         memo,
-        signed_impact: if acct_type == AccountType::Liability {
-            -net
-        } else {
-            net
-        },
+        signed_impact: net,
         reverses_entry_id: entry.reverses_entry_id,
     })
 }

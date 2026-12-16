@@ -17,6 +17,70 @@ describe("Report activity", () => {
     vi.restoreAllMocks();
   });
 
+  it("opens the dated register from Accounts and puts its balance on the selected posting in exports", async () => {
+    const charts: unknown[] = [];
+    const journals: URL[] = [];
+    const csv = vi.spyOn(downloads, "exportRowsToCsv").mockImplementation(() => {});
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const ok = (data: unknown) => jsonResp({ ok: true, data });
+      if (url.pathname.endsWith("/books.accounts.list")) {
+        const body = JSON.parse(String(init?.body));
+        charts.push(body);
+        return ok([{ code: "5010", name: "Job materials", account_type: "expense", active: true,
+          balance: body.as_of === day.to ? "9.50" : "0.00" }]);
+      }
+      if (url.pathname.endsWith("/finance/journal")) {
+        journals.push(url);
+        return ok({
+          total: 1, opening_balance: "0.00", closing_balance: "9.50", entries: [{
+            id: "CARD", date: day.to, reference: "6128", description: "Switch", account_delta: "9.50",
+            running_balance: "9.50", total_debit: "9.50", total_credit: "9.50", lines: [
+              { account: "5010", account_name: "Job materials", memo: "Switch", debit: "9.50", credit: "0" },
+              { account: "2050", account_name: "Business card", memo: "Switch", debit: "0", credit: "9.50" },
+            ],
+          }],
+        });
+      }
+      return ok({});
+    });
+    localStorage.setItem("bomcad.books.reportPeriod.wire", JSON.stringify(day));
+    renderLive("wire", "local_service", <ReportsCpaView />);
+    fireEvent.click(await screen.findByTestId("tab-chart-of-accounts"));
+    expect(await screen.findByTestId("coa-balance-5010")).toHaveTextContent("$9.50");
+    expect(charts[0]).toEqual({ company: "US01", as_of: day.to });
+    expect(screen.queryByLabelText("Accounting basis")).toBeNull();
+    fireEvent.click(screen.getByTestId("coa-view-register-5010"));
+    await screen.findByTestId("gl-expand-CARD");
+    expect(journals[0].searchParams.get("to")).toBe(day.to);
+    expect(journals[0].searchParams.get("account")).toBe("5010");
+    expect(journals[0].searchParams.get("company")).toBe("US01");
+    expect(screen.getByTestId("gl-account-balance-strip")).toHaveTextContent("$9.50");
+    fireEvent.click(screen.getByTestId("gl-export-csv-btn"));
+    expect(csv.mock.calls[0][2].map(row => [row[5], row.at(-1)])).toEqual([["5010", "9.50"], ["2050", ""]]);
+    const printRows = [...document.querySelectorAll(".ledger-paper tbody tr")];
+    expect(printRows.map(row => row.lastElementChild?.textContent)).toEqual(["$9.50", ""]);
+  });
+
+  it("keeps settled accounts at zero on the trial balance", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+      const data = String(input).includes("/finance/trial-balance") ? {
+        lines: [{
+          account: "2050", name: "Business card", account_type: "liability",
+          total_debit: "9.50", total_credit: "9.50", net_debit: "0", net_credit: "0",
+        }],
+        total_net_debits: "0", total_net_credits: "0", is_balanced: true,
+      } : {};
+      return jsonResp({ ok: true, data });
+    });
+    renderLive("wire", "local_service", <ReportsCpaView />);
+    fireEvent.click(await screen.findByRole("tab", { name: "Trial Balance" }));
+    const trial = within(screen.getByTestId("trial-balance-statement"));
+    const row = (await trial.findByText("Business card")).closest("tr");
+    expect(row).not.toHaveTextContent("$9.50");
+    expect(screen.queryByLabelText("Accounting basis")).toBeNull();
+  });
+
   it("shows the settling check with the earlier bill on a cash report and scopes ledger lines to the same dates", async () => {
     const queries: URLSearchParams[] = [];
     const activity: unknown[] = [];

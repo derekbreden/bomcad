@@ -1282,6 +1282,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     });
     const createAcctReq = requests.find((r) => r.path.endsWith("/books/op/books.accounts.create"))!;
     expect(createAcctReq.body).toEqual({
+      company: "US01",
       code: "6415",
       name: "Crop Insurance",
       account_type: "expense",
@@ -1800,6 +1801,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       expect(requests.some((r) => r.path.endsWith("/books/op/books.accounts.update"))).toBe(true);
     });
     expect(requests.find((r) => r.path.endsWith("/books/op/books.accounts.update"))?.body).toEqual({
+      company: "US01",
       code: "6400",
       tax_line_hint: "Schedule F Line 19",
     });

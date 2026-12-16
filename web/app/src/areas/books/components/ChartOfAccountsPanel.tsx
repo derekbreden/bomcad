@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   Check,
   ListTree,
@@ -13,11 +13,13 @@ import { useQueryErrorToast } from "../../../api/useQueryErrorToast";
 import { RowActionMenu } from "../../../components/RowActionMenu";
 import { DEMO_ACCOUNT_LINES } from "../../../data/demoWorkspace";
 import { formatAccountRole } from "../../../lib/enumLabels";
-import { formatMoney, parseDecimal } from "../../../lib/format";
+import { formatMoney, formatShortDate, parseDecimal, todayIsoDate } from "../../../lib/format";
 import { useAppState, useCapabilities } from "../../../state/AppStateContext";
 import { ACCOUNT_ROLE_OPTIONS, SCHEDULE_F_TAX_LINES } from "./booksExportUtils";
 import { OpeningBalancesModal } from "./CompanyTaxInfoModal";
 import { LoadErrorBanner } from "./LoadErrorBanner";
+import { useRegisterAccounts } from "./useRegisterAccounts";
+import type { BooksAccountDto } from "../../../types/domain";
 
 export interface CoaRow {
   code: string;
@@ -28,12 +30,13 @@ export interface CoaRow {
   active: boolean;
   isSystem: boolean;
   taxLineHint: string;
-  balance: string;
+  balance?: string;
 }
 
 export interface ChartOfAccountsPanelProps {
   onViewRegister: (accountCode: string) => void;
   isAgProfile?: boolean;
+  asOf?: string;
 }
 
 const ACCOUNT_TYPE_LABELS: Record<CoaRow["accountType"], string> = {
@@ -80,13 +83,8 @@ function defaultRoleForType(type: CoaRow["accountType"], code: string): string {
   }
 }
 
-function extractLiveCoaRows(raw: unknown): CoaRow[] {
-  const list = Array.isArray(raw)
-    ? raw
-    : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).accounts)
-      ? ((raw as Record<string, unknown>).accounts as unknown[])
-      : [];
-  return (list as Array<Record<string, unknown>>)
+function extractLiveCoaRows(list: BooksAccountDto[] = []): CoaRow[] {
+  return list
     .filter((a) => a && typeof a.code === "string" && a.code.trim().length > 0)
     .map((a) => {
       const code = String(a.code);
@@ -99,7 +97,7 @@ function extractLiveCoaRows(raw: unknown): CoaRow[] {
         active: a.active !== false,
         isSystem: Boolean(a.is_system),
         taxLineHint: String(a.tax_line_hint ?? ""),
-        balance: String(a.balance ?? "0.00"),
+        balance: a.balance,
       };
     })
     .sort((a, b) => a.code.localeCompare(b.code));
@@ -134,8 +132,9 @@ function buildDemoCoaRows(): CoaRow[] {
 export function ChartOfAccountsPanel({
   onViewRegister,
   isAgProfile = false,
+  asOf = todayIsoDate(),
 }: ChartOfAccountsPanelProps) {
-  const { activeTenant, isLiveServerConnected, liveAuthenticated, inspect, pushToast, reportApiError } =
+  const { activeTenant, activeCompany, isLiveServerConnected, liveAuthenticated, inspect, pushToast, reportApiError } =
     useAppState();
   const caps = useCapabilities();
   const canManageCoa = caps.can_manage_finance_master || caps.can_post_journal;
@@ -164,12 +163,9 @@ export function ChartOfAccountsPanel({
   const [mutatingCode, setMutatingCode] = useState<string | null>(null);
   const [openingBalOpen, setOpeningBalOpen] = useState(false);
 
-  const accountsQuery = useQuery({
-    queryKey: ["books-accounts", activeTenant],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.accounts.list", {}),
-    enabled: liveAuthenticated,
-    retry: false,
-  });
+  const accountsQuery = useRegisterAccounts(asOf);
+  const closing = `Closing balance · ${formatShortDate(asOf, true)}`;
+  const amount = (row: CoaRow) => row.balance == null ? "—" : formatMoney(row.balance);
 
   useQueryErrorToast("the chart of accounts", accountsQuery.error, liveAuthenticated);
 
@@ -246,6 +242,7 @@ export function ChartOfAccountsPanel({
     setCreating(true);
     try {
       await bomcadApi.booksOp(activeTenant, "books.accounts.create", {
+        company: activeCompany,
         code,
         name,
         account_type: newType,
@@ -287,6 +284,7 @@ export function ChartOfAccountsPanel({
     setMutatingCode(acct.code);
     try {
       await bomcadApi.booksOp(activeTenant, "books.accounts.rename", {
+        company: activeCompany,
         code: acct.code,
         new_name: trimmed,
       });
@@ -322,6 +320,7 @@ export function ChartOfAccountsPanel({
     setMutatingCode(acct.code);
     try {
       await bomcadApi.updateBooksAccount(activeTenant, {
+        company: activeCompany,
         code: acct.code,
         tax_line_hint: cleanHint || null,
       });
@@ -357,6 +356,7 @@ export function ChartOfAccountsPanel({
     setMutatingCode(acct.code);
     try {
       await bomcadApi.updateBooksAccount(activeTenant, {
+        company: activeCompany,
         code: acct.code,
         role: metaRole,
         parent_code: cleanParent || null,
@@ -392,6 +392,7 @@ export function ChartOfAccountsPanel({
     setMutatingCode(acct.code);
     try {
       await bomcadApi.booksOp(activeTenant, "books.accounts.deactivate", {
+        company: activeCompany,
         code: acct.code,
         active: nextActive,
       });
@@ -426,7 +427,7 @@ export function ChartOfAccountsPanel({
           items: [
             { label: "Account Code", value: acct.code, mono: true },
             { label: "Type", value: ACCOUNT_TYPE_LABELS[acct.accountType] },
-            { label: "Current Balance", value: formatMoney(acct.balance), mono: true },
+            { label: closing, value: amount(acct), mono: true },
             { label: "Status", value: acct.active ? "Active" : "Inactive" },
             ...(acct.taxLineHint
               ? [{ label: "Tax / Schedule Line", value: acct.taxLineHint }]
@@ -650,7 +651,10 @@ export function ChartOfAccountsPanel({
               <th style={{ width: 108 }}>Type</th>
               <th>Tax / Schedule Line</th>
               <th style={{ width: 88 }}>Status</th>
-              <th className="align-right" style={{ width: 132 }}>Balance</th>
+              <th className="align-right" style={{ width: 146 }}>
+                Closing balance
+                <div className="cell-muted">{formatShortDate(asOf, true)}</div>
+              </th>
               <th className="align-right" style={{ width: 250 }}>Actions</th>
             </tr>
           </thead>
@@ -762,12 +766,12 @@ export function ChartOfAccountsPanel({
                     <td data-label="Status">
                       <span className={acct.active ? undefined : "cell-muted"}>{acct.active ? "Active" : "Inactive"}</span>
                     </td>
-                    <td data-label="Balance"
+                    <td data-label="Closing balance" title={closing} data-testid={`coa-balance-${acct.code}`}
                       className={`align-right money ${
                         parseDecimal(acct.balance) < 0 ? "money-neg" : ""
                       }`}
                     >
-                      {formatMoney(acct.balance)}
+                      {amount(acct)}
                     </td>
                     <td className="align-right" onClick={(e) => e.stopPropagation()}>
                       <RowActionMenu

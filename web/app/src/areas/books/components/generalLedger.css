@@ -1,5 +1,9 @@
 .ledger-paper { display: none; }
 
+@media (max-width: 640px) {
+  .kpi-card.ledger-account { display: none; }
+}
+
 @media print {
   @page ledger { size: landscape; margin: 11mm; }
   html:has(.ledger-paper),

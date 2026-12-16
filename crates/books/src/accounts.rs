@@ -8,7 +8,7 @@ use bomcad_erp_core::{
     AccountCode, AccountType, CompanyBranding, ErpError, ErpResult, EventEnvelope, EventFilter,
     EventStore, FiscalPeriod, JournalEntry, JournalLine, accounts,
 };
-use bomcad_finance::{AccountDef, ChartOfAccounts, FinanceEngine, PostedJournal};
+use bomcad_finance::{AccountDef, ChartOfAccounts, FinanceEngine, NormalBalance, PostedJournal};
 use bomcad_master::{BusinessProfile, CompanyRecord, MasterStore, UpsertAccountInput};
 
 use crate::pdf::company_branding_from_workspace;
@@ -924,23 +924,34 @@ pub fn build_finance_engine(ws: &BooksWorkspace) -> ErpResult<FinanceEngine> {
     Ok(FinanceEngine::with_coa(BOOKS_WRITER_ID, coa))
 }
 
-/// Lists all accounts with their live natural-sign GL balance as of `as_of`.
+pub(crate) fn register_entries(ws: &BooksWorkspace) -> ErpResult<Vec<JournalEntry>> {
+    FinanceEngine::new(BOOKS_WRITER_ID)
+        .load_journal_entries_for_ledger(ws.store(), ws.company(), "0L")
+}
+
+pub(crate) fn register_delta(account_type: AccountType, line: &JournalLine) -> Decimal {
+    match NormalBalance::for_account_type(account_type) {
+        NormalBalance::Debit => line.functional_debit - line.functional_credit,
+        NormalBalance::Credit => line.functional_credit - line.functional_debit,
+    }
+}
+
+/// Each balance is the closing amount of its register. A fiscal trial balance
+/// moves earlier income into retained earnings without a register posting.
 pub fn list_accounts(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<Vec<BooksAccount>> {
     let mut catalog = load_accounts_catalog(ws)?;
-    let engine = build_finance_engine(ws)?;
-    let tb = engine.trial_balance(ws.store(), ws.company(), as_of)?;
-    for line in tb.lines {
-        if let Some(acct) = catalog.get_mut(&line.account) {
-            acct.balance = match acct.account_type {
-                AccountType::Asset | AccountType::Expense | AccountType::ContraAsset => {
-                    line.total_debit - line.total_credit
-                }
-                AccountType::Liability
-                | AccountType::Equity
-                | AccountType::Revenue
-                | AccountType::Clearing => line.total_credit - line.total_debit,
-            };
+    for entry in register_entries(ws)? {
+        if entry.posting_date > as_of {
+            break;
         }
+        for line in entry.lines {
+            if let Some(account) = catalog.get_mut(&line.account) {
+                account.balance += register_delta(account.account_type, &line);
+            }
+        }
+    }
+    for account in catalog.values_mut() {
+        account.balance = round_ccy(account.balance, ws.currency());
     }
     Ok(catalog.into_values().collect())
 }

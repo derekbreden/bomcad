@@ -883,16 +883,12 @@ function extractLiveTrialBalance(raw: Record<string, unknown> | undefined): {
   if (!Array.isArray(lines)) return null;
   const rows: TrialBalanceRow[] = lines.map((item) => {
     const line = item as Record<string, unknown>;
-    const netDr = parseDecimal(line.net_debit as string);
-    const netCr = parseDecimal(line.net_credit as string);
-    const totDr = parseDecimal(line.total_debit as string);
-    const totCr = parseDecimal(line.total_credit as string);
     return {
       code: String(line.account ?? ""),
       name: String(line.name ?? `GL Account ${String(line.account ?? "")}`),
       type: String(line.account_type ?? "Account"),
-      dr: netDr > 0 || netCr > 0 ? netDr : totDr,
-      cr: netDr > 0 || netCr > 0 ? netCr : totCr,
+      dr: parseDecimal((line.net_debit ?? line.total_debit) as string),
+      cr: parseDecimal((line.net_credit ?? line.total_credit) as string),
     };
   });
   return {
@@ -1055,7 +1051,7 @@ export function ReportsCpaView() {
   });
 
   const activeTenantObj = tenants.find((t) => t.slug === activeTenant);
-  const activeCompany = activeTenantObj?.companies?.[0];
+  const activeCompany = appState.activeCompany || activeTenantObj?.companies?.[0];
   const companyName = activeTenantObj?.legal_name?.trim() || activeTenant;
   const liveHanaActive =
     ctxHanaMeta !== undefined
@@ -1281,8 +1277,8 @@ export function ReportsCpaView() {
   }, [activeTenant, defaultJeDebitAccount, booksDefaults.expenseAccounts]);
 
   const statementsQuery = useQuery({
-    queryKey: ["statements", activeTenant, basis, fromDate, toDate],
-    queryFn: () => bomcadApi.getStatements(activeTenant, { basis, from: fromDate, to: toDate }),
+    queryKey: ["statements", activeTenant, activeCompany, basis, fromDate, toDate],
+    queryFn: () => bomcadApi.getStatements(activeTenant, { company: activeCompany, basis, from: fromDate, to: toDate }),
     enabled: liveAuthenticated && reportTab !== "hana-finance",
     retry: false,
   });
@@ -1303,25 +1299,26 @@ export function ReportsCpaView() {
   });
 
   const bridgeAccrualQuery = useQuery({
-    queryKey: ["statements", activeTenant, "accrual", fromDate, toDate],
+    queryKey: ["statements", activeTenant, activeCompany, "accrual", fromDate, toDate],
     queryFn: () =>
-      bomcadApi.getStatements(activeTenant, { basis: "accrual", from: fromDate, to: toDate }),
+      bomcadApi.getStatements(activeTenant, { company: activeCompany, basis: "accrual", from: fromDate, to: toDate }),
     enabled: liveAuthenticated && reportTab === "cash-accrual-bridge",
     retry: false,
   });
 
   const bridgeCashQuery = useQuery({
-    queryKey: ["statements", activeTenant, "cash", fromDate, toDate],
+    queryKey: ["statements", activeTenant, activeCompany, "cash", fromDate, toDate],
     queryFn: () =>
-      bomcadApi.getStatements(activeTenant, { basis: "cash", from: fromDate, to: toDate }),
+      bomcadApi.getStatements(activeTenant, { company: activeCompany, basis: "cash", from: fromDate, to: toDate }),
     enabled: liveAuthenticated && reportTab === "cash-accrual-bridge",
     retry: false,
   });
 
   const dimensionPnlQuery = useQuery({
-    queryKey: ["dimension-pnl", activeTenant, dimensionKey, basis, fromDate, toDate],
+    queryKey: ["dimension-pnl", activeTenant, activeCompany, dimensionKey, basis, fromDate, toDate],
     queryFn: () =>
       bomcadApi.getDimensionPnl(activeTenant, {
+        company: activeCompany,
         dimension: dimensionKey,
         basis,
         from: fromDate,
@@ -1332,8 +1329,8 @@ export function ReportsCpaView() {
   });
 
   const trialBalanceQuery = useQuery({
-    queryKey: ["trial-balance", activeTenant, toDate],
-    queryFn: () => bomcadApi.getTrialBalance(activeTenant, { as_of: toDate }),
+    queryKey: ["trial-balance", activeTenant, activeCompany, toDate],
+    queryFn: () => bomcadApi.getTrialBalance(activeTenant, { company: activeCompany, as_of: toDate }),
     enabled: liveAuthenticated && reportTab !== "hana-finance",
     retry: false,
   });
@@ -2731,7 +2728,7 @@ export function ReportsCpaView() {
               </button>
             ))}
           </div>}
-          {reportTab !== "general-ledger" && <div className="segmented" role="group" aria-label="Accounting basis">
+          {!["general-ledger", "chart-of-accounts", "trial-balance"].includes(reportTab) && <div className="segmented" role="group" aria-label="Accounting basis">
             <button
               type="button"
               className={!comparingBasis && basis === "cash" ? "active" : ""}
@@ -2873,6 +2870,7 @@ export function ReportsCpaView() {
       {/* Chart of Accounts */}
       {reportTab === "chart-of-accounts" && (
         <ChartOfAccountsPanel
+          asOf={toDate}
           isAgProfile={booksDefaults.scheduleF}
           onViewRegister={(accountCode) => {
             setGlAccountFilter(accountCode);
@@ -2884,7 +2882,7 @@ export function ReportsCpaView() {
       {/* General Ledger */}
       {reportTab === "general-ledger" && (
         <GeneralLedgerPanel
-          key={activeTenant}
+          key={`${activeTenant}:${activeCompany}`}
           dates={dates}
           invalid={range.invalid}
           companyName={companyName}

@@ -22,7 +22,7 @@ use bomcad_master::{
 
 use crate::accounts::{
     AccountRole, BooksAccount, build_finance_engine, find_existing_journal, list_accounts,
-    load_accounts_catalog, require_active_account, small_biz_accounts,
+    load_accounts_catalog, register_delta, register_entries, require_active_account, small_biz_accounts,
 };
 use crate::ag_domain::list_enterprise_acres;
 use crate::assets_loans::{LivestockClass, list_fixed_assets, list_vendor_tax_profiles};
@@ -4201,11 +4201,6 @@ impl JournalHumanizer {
     }
 }
 
-fn account_code_matches_filter(code: &AccountCode, filter_lower: &str) -> bool {
-    let code_lower = code.as_str().trim().to_ascii_lowercase();
-    code_lower == filter_lower || code_lower.starts_with(filter_lower)
-}
-
 fn is_opening_balance_entry(entry: &JournalEntry) -> bool {
     entry.id.starts_with("OPEN-")
         || entry.id.starts_with("JE-OPEN-")
@@ -4244,8 +4239,11 @@ fn journal_rows(
     let humanizer = JournalHumanizer::load(ws);
     let ccy = ws.currency();
     let zero_ccy = Decimal::new(0, ccy.minor_units());
-    let mut all_entries = engine.load_journal_entries(ws.store(), ws.company())?;
-    all_entries.sort_by(|a, b| a.posting_date.cmp(&b.posting_date).then(a.id.cmp(&b.id)));
+    let all_entries = if req.account.is_some() {
+        register_entries(ws)?
+    } else {
+        engine.load_journal_entries(ws.store(), ws.company())?
+    };
 
     let mut reversed_by: BTreeMap<String, String> = BTreeMap::new();
     for entry in &all_entries {
@@ -4262,19 +4260,11 @@ fn journal_rows(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    let account_filter_lower = account_filter.as_deref().map(str::to_ascii_lowercase);
     let clearances = account_filter
         .as_deref()
         .map(|code| crate::banking::account_clearances(ws, &AccountCode::from(code)))
         .transpose()?
         .unwrap_or_default();
-    let debit_normal = account_filter.as_deref().map(|acct| {
-        matches!(
-            engine.coa().classify(&AccountCode::from(acct)),
-            AccountType::Asset | AccountType::Expense
-        )
-    });
-
     let q_lower = req
         .q
         .as_deref()
@@ -4298,25 +4288,14 @@ fn journal_rows(
             continue;
         }
 
-        let entry_account_delta: Option<Decimal> = if let Some(ref acct_low) = account_filter_lower
-        {
-            let mut touches = false;
-            let mut delta = zero_ccy;
-            let is_dr_norm = debit_normal.unwrap_or(true);
-            for l in &entry.lines {
-                if account_code_matches_filter(&l.account, acct_low) {
-                    touches = true;
-                    let line_delta = if is_dr_norm {
-                        l.functional_debit - l.functional_credit
-                    } else {
-                        l.functional_credit - l.functional_debit
-                    };
-                    delta += line_delta;
-                }
-            }
-            if !touches {
-                continue;
-            }
+        let entry_account_delta = if let Some(code) = &account_filter {
+            let delta = entry
+                .lines
+                .iter()
+                .filter(|line| line.account.as_str() == code)
+                .map(|line| register_delta(engine.coa().classify(&line.account), line))
+                .reduce(|total, change| total + change);
+            let Some(delta) = delta else { continue };
             Some(round_ccy(delta, ccy))
         } else {
             None
