@@ -1,4 +1,3 @@
-import { useEffect } from "react";
 import { inBrowserSample } from "../../lib/browserSample";
 
 export function issueHash(project: string, ticket?: string | null) {
@@ -13,19 +12,4 @@ export function issueLink(tenant: string, project: string, ticket: string) {
   else link.searchParams.set("tenant", tenant);
   link.hash = issueHash(project, ticket);
   return link.href;
-}
-
-export function useTicketAddress(tenant: string, hash: string | undefined) {
-  useEffect(() => {
-    if (!tenant || !hash) return;
-    const timer = window.setTimeout(() => {
-      const current = new URL(window.location.href);
-      const path = hash.split(/[/?]/).slice(0, 2).join("/");
-      if (!current.hash.startsWith(path) || current.hash === hash) return;
-      if (!inBrowserSample && current.searchParams.get("tenant") !== tenant) return;
-      window.history.replaceState(window.history.state, "", hash);
-      if (inBrowserSample) window.dispatchEvent(new Event("bomcad:sample-address"));
-    }, 0);
-    return () => window.clearTimeout(timer);
-  }, [hash, tenant]);
 }

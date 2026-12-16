@@ -10,13 +10,8 @@ export function peekNavHint(key: string) {
   }
 }
 
-/**
- * Writes cross-view navigation hints into `sessionStorage` and emits a synchronous
- * reactive `bomcad:nav-hint` event so views that are already mounted respond immediately
- * (e.g. running a ⌘K T-code while already on that route), while unmounted views consume
- * the hints on mount via `useNavHintListener`.
- */
-export function emitNavHints(hints: Record<string, string>): void {
+/** Queue without notifying the mounted page when switching companies. */
+export function queueNavHints(hints: Record<string, string>): void {
   try {
     for (const [key, value] of Object.entries(hints)) {
       sessionStorage.setItem(key, value);
@@ -24,6 +19,10 @@ export function emitNavHints(hints: Record<string, string>): void {
   } catch {
     // Ignore restricted storage contexts.
   }
+}
+
+export function emitNavHints(hints: Record<string, string>): void {
+  queueNavHints(hints);
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(BOMCAD_NAV_HINT_EVENT, { detail: hints }));
   }

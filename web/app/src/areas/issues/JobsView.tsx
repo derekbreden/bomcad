@@ -4,6 +4,7 @@ import { ArrowLeft, ArrowRight, CalendarDays, Check, ChevronRight, Plus, Search 
 import { bomcadApi, formatApiError } from "../../api/client";
 import { useOpenRecord } from "../../components/RecordLink";
 import { formatMoney, todayIsoDate } from "../../lib/format";
+import { usePageAddress } from "../../lib/usePageAddress";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { jobStatus, sampleWork, workBoard, useWork, visitWhen, type Job } from "./work";
 import { visitTerms } from "./visitDates";
@@ -37,7 +38,12 @@ export function JobsView() {
     if (filter === "To invoice" && (visit.status !== "completed" || visit.billed_invoice_id)) return false;
     return [visit.visit_id, job.name, job.customer, job.location, visit.crew_id].join(" ").toLowerCase().includes(search.trim().toLowerCase());
   });
-  const active = all.find((job) => job.visit.visit_id === selected) ?? shown[0];
+  const active = selected ? all.find((job) => job.visit.visit_id === selected) : shown[0];
+  const missing = selected && jobs.isSuccess && !active;
+  const day = calendar && new URLSearchParams({ day: calendar.day });
+  if (calendar?.crew) day?.set("crew", calendar.crew);
+  usePageAddress(tenant, !jobs.isSuccess ? undefined : day ? "#work/jobs?" + day
+    : selected && active ? "#work/jobs/" + encodeURIComponent(selected) : "#work/jobs");
   const changeFilter = (next: typeof filter) => { setSelected(""); setFilter(next); };
   return (
     <div className="work-view">
@@ -48,6 +54,7 @@ export function JobsView() {
           {canSchedule && <button className="btn btn-primary" onClick={() => setSchedule("new")}><Plus size={14} />New job</button>}
         </div>}
       </div>
+      {missing && <p role="status" className="work-note">This visit is no longer available in this company.</p>}
       {jobs.isError ? <p role="alert">Couldn’t load jobs. <button className="btn-link" onClick={() => void jobs.refetch()}>Try again</button></p>
         : jobs.isLoading ? <p className="cell-muted">Loading jobs…</p>
         : !all.length ? (

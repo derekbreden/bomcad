@@ -120,6 +120,12 @@ export function formatPercent(value: number | string | null | undefined, decimal
   return `${parseDecimal(value).toFixed(decimals)}%`;
 }
 
+export function validDate(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d\d-\d\d$/.test(value)) return false;
+  const date = new Date(value);
+  return Number.isFinite(date.valueOf()) && date.toISOString().startsWith(value);
+}
+
 export function todayIsoDate(): string {
   const d = new Date();
   const y = d.getFullYear();

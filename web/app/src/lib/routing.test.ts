@@ -8,4 +8,16 @@ describe("page addresses", () => {
       expect(resolveRouteTarget(addressOf(dest.id)).destination, addressOf(dest.id)).toBe(dest.id);
     }
   });
+
+  it("opens the saved calendar or visit, including encoded crew names and invoice numbers", () => {
+    expect(resolveRouteTarget("#work/jobs?day=2026-12-16&crew=North+%26+West").navHints)
+      .toEqual({ "bomcad.work.calendarDate": "2026-12-16", "bomcad.work.calendarCrew": "North & West" });
+    expect(resolveRouteTarget("#work/jobs?day=2026-02-30").navHints).toBeUndefined();
+    expect(resolveRouteTarget("#work/jobs/VISIT-2").navHints)
+      .toEqual({ "bomcad.work.focusVisitId": "VISIT-2" });
+    expect(resolveRouteTarget("#books/money-in?tab=batch").navHints)
+      .toEqual({ "bomcad.books.moneyInTab": "batch" });
+    expect(resolveRouteTarget("#books/invoices/B%2F17%20%23A").navHints)
+      .toEqual({ "bomcad.books.focusInvoiceId": "B/17 #A" });
+  });
 });

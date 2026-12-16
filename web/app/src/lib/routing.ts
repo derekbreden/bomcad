@@ -1,3 +1,4 @@
+import { validDate } from "./format";
 import { DESTINATIONS, type BomcadArea, type DestinationId } from "../types/domain";
 
 export interface ResolvedNavigation {
@@ -266,6 +267,7 @@ const ECO_FOCUS_ALIASES = new Set([
 function hintsForRouteAlias(aliasKey: string, recordId?: string): Record<string, string> | undefined {
   const route = ROUTE_ALIAS_MAP[aliasKey] ?? aliasKey;
   if (recordId && route === "work.issues") return { "bomcad.issues.focusIssueKey": recordId };
+  if (recordId && route === "books.money-in") return { "bomcad.books.focusInvoiceId": recordId };
   if (recordId && route === "work.jobs") return { "bomcad.work.focusVisitId": recordId };
   if (recordId && route === "work.projects") return { "bomcad.work.focusProjectKey": recordId };
   if (aliasKey === "configurator" || aliasKey === "cpq") return { "bomcad.sales.tab": "configurator" };
@@ -344,6 +346,16 @@ export function resolveRouteTarget(
   const lower = cleaned.toLowerCase();
   const tab = queryParams.get("tab");
   const sales = ROUTE_ALIAS_MAP[lower] ?? lower;
+  const day = queryParams.get("day");
+  if (sales === "work.jobs" && validDate(day)) {
+    const crew = queryParams.get("crew");
+    return { destination: "work.jobs", area: "work", tenant: queryTenant, rawPath: cleaned,
+      navHints: { "bomcad.work.calendarDate": day, ...(crew && { "bomcad.work.calendarCrew": crew }) } };
+  }
+  if (sales === "books.money-in" && tab && ["visits", "customers", "invoices", "farm", "batch", "crm"].includes(tab)) {
+    return { destination: "books.money-in", area: "books", tenant: queryTenant, rawPath: cleaned,
+      navHints: { "bomcad.books.moneyInTab": tab } };
+  }
   if (sales === "eng.materials" && tab === "change") {
     return { destination: "eng.materials", area: "engineering", tenant: queryTenant, rawPath: cleaned,
       navHints: { "bomcad.materials.tab": "change" } };

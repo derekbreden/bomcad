@@ -7,7 +7,7 @@ import { countOf } from "../../lib/format";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { CreateProjectModal, ProjectSettingsModal } from "./IssueModals";
 import { jobStatus, projectMembers, workBoard, useWork, visitWhen } from "./work";
-import { useTicketAddress } from "./ticketAddress";
+import { usePageAddress } from "../../lib/usePageAddress";
 import "./work.css";
 
 export function ProjectsView() {
@@ -26,7 +26,7 @@ function ProjectList() {
   });
   const all = projects.data ?? [];
   const project = all.find((p) => p.key === key) ?? all[0];
-  useTicketAddress(tenant, project && "#work/projects/" + encodeURIComponent(project.key));
+  usePageAddress(tenant, project && "#work/projects/" + encodeURIComponent(project.key));
   const related = jobs.data?.filter((job) => job.visit.appointment?.project_key === project?.key || job.issues.some((issue) => issue.key.startsWith(`${project?.key}-`))) ?? [];
   const members = useQuery({
     queryKey: ["tenant-members", tenant],

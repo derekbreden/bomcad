@@ -34,6 +34,7 @@ import {
   todayIsoDate,
   triggerBlobDownload,
 } from "../../lib/format";
+import { usePageAddress } from "../../lib/usePageAddress";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { getProfileConfig, type BooksMoneyInTab } from "../../lib/profiles";
 import {
@@ -273,6 +274,8 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     activeTenantProfile,
     isLiveServerConnected,
     liveAuthenticated,
+    inspectorOpen,
+    inspected,
     inspect,
     pushToast,
     reportApiError,
@@ -475,7 +478,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         label: inv.status,
         tone: inv.status === "Paid" ? "green" : inv.status === "Overdue" ? "red" : "teal",
       },
-      deepLink: `bomcad://${activeTenant}/books/invoices/${inv.id}`,
+      deepLink: `bomcad://${activeTenant}/books/invoices/${encodeURIComponent(inv.id)}`,
       sections: [
         {
           title: kind + " " + inv.id,
@@ -518,6 +521,11 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     else pushToast({ tone: "warn", title: "Couldn’t open invoice " + postedInvoiceId });
     setPostedInvoiceId("");
   }, [postedInvoiceId, invoicesQuery.isLoading, liveAuthenticated, invoices, selectInvoice, pushToast]);
+
+  const openInvoice = subtab === "invoices" && inspectorOpen && inspected?.id === selectedId;
+  usePageAddress(activeTenant, !liveAuthenticated || postedInvoiceId ? undefined
+    : openInvoice && selectedId ? "#books/invoices/" + encodeURIComponent(selectedId)
+    : "#books/money-in" + (subtab === moneyInTabs[0] ? "" : "?tab=" + subtab));
 
   const effectiveRawRoutes = useMemo<LiveServiceRouteRaw[]>(() => {
     if (liveRawRoutes) return liveRawRoutes;

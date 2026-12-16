@@ -10,7 +10,8 @@ import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { requestedStart } from "../../lib/studios";
 import { inBrowserSample } from "../../lib/browserSample";
 import { projectMembers, workBoard } from "./work";
-import { issueHash, useTicketAddress } from "./ticketAddress";
+import { issueHash } from "./ticketAddress";
+import { usePageAddress } from "../../lib/usePageAddress";
 import { blockerText, needsBlockerCleared, startsHere } from "./ticketActions";
 import { countOf } from "../../lib/format";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
@@ -753,7 +754,7 @@ function TicketBoard() {
     [projects, selectedProjectKey],
   );
   const activeProjectKey = activeProject?.key ?? "";
-  useTicketAddress(activeTenant, activeProjectKey && !pendingProjectFromHint
+  usePageAddress(activeTenant, activeProjectKey && !pendingProjectFromHint
     ? issueHash(activeProjectKey, selectedIssueKey) : undefined);
   const members = membersQuery.data?.members ?? [];
 

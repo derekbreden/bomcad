@@ -1,4 +1,5 @@
-import { rememberPage, pageOwner } from "../lib/returnPage";
+import { rememberPage, pageOwner, returnPage } from "../lib/returnPage";
+import { PAGE_ADDRESS } from "../lib/usePageAddress";
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   formatApiError,
@@ -33,7 +34,7 @@ import {
   readShowAllWorkspacesPreference,
   writeShowAllWorkspacesPreference,
 } from "../lib/profiles";
-import { emitNavHints, peekNavHint } from "../lib/navHints";
+import { emitNavHints, peekNavHint, queueNavHints } from "../lib/navHints";
 import { addressOf, DEFAULT_BY_AREA, parseBomcadDeepLink, resolveRouteTarget } from "../lib/routing";
 
 export interface ActiveHanaMeta extends HanaTenantMeta {
@@ -194,6 +195,7 @@ interface AppStateContextValue {
   activeTenantObj: TenantSummary | undefined;
   activeTenantProfile: BusinessProfile;
   setActiveTenant: (slug: string) => void;
+  switchCompany: (slug: string) => void;
   hanaMeta: ActiveHanaMeta;
   setLiveHanaMetaForTenant: (tenant: string, meta: ActiveHanaMeta | null) => void;
   showAllWorkspaces: boolean;
@@ -391,15 +393,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   const initialNavRef = useRef<ReturnType<typeof readInitialNavigation> | null>(null);
   if (initialNavRef.current === null) {
     const nav = readInitialNavigation();
-    if (nav.navHints) {
-      try {
-        for (const [k, v] of Object.entries(nav.navHints)) {
-          sessionStorage.setItem(k, v);
-        }
-      } catch {
-        // Ignore restricted storage contexts.
-      }
-    }
+    if (nav.navHints) queueNavHints(nav.navHints);
     initialNavRef.current = nav;
   }
   const [destination, setDestination] = useState<DestinationId>(
@@ -793,6 +787,15 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     [setActiveTenant, pushToast],
   );
 
+  const switchCompany = useCallback((slug: string) => {
+    const company = tenants.find(t => t.slug === slug);
+    if (!company || activeTenantRef.current === slug) return;
+    const next = resolveRouteTarget(returnPage(company, owner.current));
+    if (next.navHints) queueNavHints(next.navHints);
+    setActiveTenant(slug);
+    if (next.destination) navigate(next.destination);
+  }, [tenants, navigate, setActiveTenant]);
+
   const setArea = useCallback(
     (nextArea: BomcadArea) => {
       const target = lastDestByArea[nextArea] ?? DEFAULT_BY_AREA[nextArea];
@@ -971,12 +974,20 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   // The address follows the page and the company, so a reload keeps a person where they were and
   // Back returns them to the page before. Pages the app opens by itself replace the address.
   useEffect(() => {
-    if (liveAuthenticated && !inBrowserSample) rememberPage(owner.current, activeTenant, destination);
-  }, [liveAuthenticated, activeTenant, authUser, destination]);
+    if (!liveAuthenticated || inBrowserSample) return;
+    rememberPage(owner.current, activeTenant, destination);
+    const save = (event: Event) => {
+      const { tenant, hash } = (event as CustomEvent<{ tenant: string; hash: string }>).detail;
+      if (tenant === activeTenant) rememberPage(owner.current, tenant, destination, hash);
+    };
+    window.addEventListener(PAGE_ADDRESS, save);
+    return () => window.removeEventListener(PAGE_ADDRESS, save);
+  }, [liveAuthenticated, activeTenant, authUser?.email, destination]);
 
   const writtenDestinationRef = useRef<DestinationId | null>(null);
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
+    const previousCompany = params.get("tenant");
     if (inBrowserSample) {
       params.set("studio", studioFor(destination)?.id ?? "bom");
       if (activeTenant && sampleAt(destination).slug !== activeTenant) params.set("sample", activeTenant);
@@ -988,7 +999,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     const query = params.toString();
     const current = window.location.hash;
     const detail = resolveRouteTarget(current);
-    const keepDetail = detail.destination === destination && !detail.tenant && !current.includes("access=");
+    const keepDetail = detail.destination === destination && !detail.tenant && !current.includes("access=")
+      && (inBrowserSample || !previousCompany || previousCompany === activeTenant);
     const first = inBrowserSample && writtenDestinationRef.current === null ? requestedStart(params) : undefined;
     const address = first?.page === destination ? "#" + first.route : addressOf(destination);
     const url = window.location.pathname + (query ? "?" + query : "") + (keepDetail ? current : address);
@@ -996,7 +1008,9 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       writtenDestinationRef.current = destination;
       return;
     }
-    const personMoved = (isLiveServerConnected || inBrowserSample) && writtenDestinationRef.current !== null && writtenDestinationRef.current !== destination;
+    const companyChanged = !inBrowserSample && previousCompany && activeTenant && previousCompany !== activeTenant;
+    const personMoved = (isLiveServerConnected || inBrowserSample) && writtenDestinationRef.current !== null
+      && (writtenDestinationRef.current !== destination || companyChanged);
     if (personMoved) window.history.pushState(null, "", url);
     else window.history.replaceState(null, "", url);
     writtenDestinationRef.current = destination;
@@ -1021,15 +1035,21 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       }
     };
 
-    const onHashChange = () => {
-      if (!window.location.hash || window.location.hash.length <= 1) return;
-      const areaHint = document.documentElement.dataset.area;
-      const resolved = resolveRouteTarget(window.location.hash, areaHint);
-      if (!inBrowserSample && resolved.tenant) {
-        setActiveTenant(resolved.tenant);
+    const followAddress = () => {
+      const { hash, pathname, search, searchParams } = new URL(window.location.href);
+      if (hash.length <= 1 && (!pathname || pathname === "/")) return;
+      const route = hash.length > 1 ? hash : pathname + search;
+      const area = searchParams.get("area") || document.documentElement.dataset.area;
+      const resolved = resolveRouteTarget(route, area);
+      const company = resolved.tenant ?? searchParams.get("tenant");
+      const switching = !inBrowserSample && company && company !== activeTenantRef.current;
+      if (switching) {
+        if (!tenants.some(t => t.slug === company)) return;
+        setActiveTenant(company);
       }
       if (resolved.navHints) {
-        emitNavHints(resolved.navHints);
+        if (switching) queueNavHints(resolved.navHints);
+        else emitNavHints(resolved.navHints);
       }
       if (resolved.destination) {
         navigate(resolved.destination);
@@ -1039,29 +1059,15 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       }
     };
 
+    // A single history traversal can fire both events, including when only the company changes.
+    let traversed = "";
     const onPopState = () => {
-      if (window.location.hash.length > 1) return;
-      if (!window.location.pathname || window.location.pathname === "/") return;
-      const areaHint =
-        new URLSearchParams(window.location.search).get("area") ||
-        document.documentElement.dataset.area ||
-        undefined;
-      const resolved = resolveRouteTarget(
-        `${window.location.pathname}${window.location.search}`,
-        areaHint,
-      );
-      if (!inBrowserSample && resolved.tenant) {
-        setActiveTenant(resolved.tenant);
-      }
-      if (resolved.navHints) {
-        emitNavHints(resolved.navHints);
-      }
-      if (resolved.destination) {
-        navigate(resolved.destination);
-      }
-      if (resolved.destination === "ops.review" && resolved.recordId) {
-        setFocusedProposalId(resolved.recordId);
-      }
+      traversed = window.location.href;
+      followAddress();
+    };
+    const onHashChange = (event: HashChangeEvent) => {
+      if (event.newURL !== traversed) followAddress();
+      traversed = "";
     };
 
     const onWindowDeepLink = (ev: Event) => {
@@ -1103,7 +1109,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       window.removeEventListener("bomcad:deep-link", onWindowDeepLink);
       unlistenTauri?.();
     };
-  }, [applyExternalRoute, handleDeepLink, navigate, setActiveTenant, setDensity, setTheme]);
+  }, [applyExternalRoute, handleDeepLink, navigate, setActiveTenant, setDensity, setTheme, tenants]);
 
   // Global keyboard shortcuts matching app/DESIGN.md + Escape closes slide-over drawer
   useEffect(() => {
@@ -1225,6 +1231,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       activeTenantObj,
       activeTenantProfile,
       setActiveTenant,
+      switchCompany,
       hanaMeta,
       setLiveHanaMetaForTenant,
       showAllWorkspaces,
@@ -1282,6 +1289,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       activeTenantObj,
       activeTenantProfile,
       setActiveTenant,
+      switchCompany,
       hanaMeta,
       setLiveHanaMetaForTenant,
       showAllWorkspaces,

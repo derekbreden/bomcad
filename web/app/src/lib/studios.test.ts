@@ -97,6 +97,21 @@ describe("Studio navigation", () => {
     expect(returnPage({ ...company, slug: "another" }, ana)).toBe("work.jobs");
   });
 
+  it("remembers only an address on the current page for the signed-in person and company", () => {
+    const company = sampleAt("work.jobs");
+    const ticket = "#work/issues/MOB-1?project=MOB";
+    const route = "#work/jobs?day=2026-12-16&crew=North+%26+West";
+    rememberPage("ana", company.slug, "work.issues", ticket);
+    rememberPage("ben", company.slug, "work.jobs", route);
+    expect(returnPage(company, { user_id: "ana" })).toBe(ticket);
+    expect(returnPage(company, { user_id: "ben" })).toBe(route);
+    expect(returnPage({ ...company, slug: "south" }, { user_id: "ana" })).not.toBe(ticket);
+    for (const unsafe of [ticket, "#elsewhere/work/jobs/25", "#work/jobs/25?tenant=south", "#work/jobs/25?access=secret"]) {
+      rememberPage("ben", company.slug, "work.jobs", unsafe);
+      expect(returnPage(company, { user_id: "ben" })).toBe("work.jobs");
+    }
+  });
+
   it("opens a specific ticket on the board in a shared link", () => {
     expect(resolveRouteTarget("#work/issues/APP-4?project=APP").navHints).toEqual({
       "bomcad.issues.focusProjectKey": "APP", "bomcad.issues.focusIssueKey": "APP-4",

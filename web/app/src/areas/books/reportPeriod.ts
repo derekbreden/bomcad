@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { formatShortDate, todayIsoDate } from "../../lib/format";
+import { formatShortDate, todayIsoDate, validDate } from "../../lib/format";
 
 interface Dates {
   from: string;
@@ -10,12 +10,6 @@ type Period = "ytd" | "all" | number | Dates;
 
 function key(tenant: string) {
   return `bomcad.books.reportPeriod.${tenant}`;
-}
-
-function validDate(value: unknown): value is string {
-  if (typeof value !== "string" || !/^\d{4}-\d\d-\d\d$/.test(value)) return false;
-  const date = new Date(value);
-  return Number.isFinite(date.valueOf()) && date.toISOString().startsWith(value);
 }
 
 function readPeriod(tenant: string): Period | undefined {

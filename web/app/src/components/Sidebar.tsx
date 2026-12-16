@@ -89,7 +89,7 @@ export function Sidebar() {
   const hosted = useServerStatus(false).data?.hosted;
   const {
     destination, navigate, setSidebarOpen, tenants, activeTenant, activeTenantObj,
-    activeTenantProfile, setActiveTenant, setCreateTenantOpen, isLiveServerConnected, hanaMeta,
+    activeTenantProfile, switchCompany, setCreateTenantOpen, isLiveServerConnected, hanaMeta,
   } = useAppState();
   const [showSapCodes] = useShowSapCodes();
   const attention = useAttentionCounts();
@@ -148,7 +148,7 @@ export function Sidebar() {
               <span className="company-badge" aria-hidden="true">{getCompanyInitials(company)}</span>
               <span className="company-title" aria-hidden="true">{company}</span>
               <select className="company-switcher-native" aria-label="Company scope selector"
-                title={company} value={activeTenant} onChange={event => setActiveTenant(event.target.value)}>
+                title={company} value={activeTenant} onChange={event => switchCompany(event.target.value)}>
                 {tenants.map(t => <option key={t.slug} value={t.slug}>{t.legal_name || t.slug}</option>)}
               </select>
               <span className="company-chevron" aria-hidden="true"><ChevronDown size={12} /></span>
