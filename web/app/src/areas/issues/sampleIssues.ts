@@ -47,7 +47,7 @@ function addComment(detail: IssueDetail, body: string, author: string, internal 
   return comment;
 }
 
-export function sampleIssues(today: string, profile: "hardware_d2c" | "local_service" = "local_service") {
+export function sampleIssues(today: string, profile: "hardware_d2c" | "enterprise_mfg" | "local_service" = "local_service") {
   const company = sampleCompanies[profile].code;
   const projects: IssueProject[] = [];
   const sprints: IssueSprint[] = [];
@@ -348,7 +348,7 @@ export function sampleIssues(today: string, profile: "hardware_d2c" | "local_ser
   };
 
   const names = new Set(["You"]);
-  if (profile === "hardware_d2c") {
+  if (profile !== "local_service") {
     addProject({ key: "ENG", name: "Engineering changes", workflow_preset: "engineering_quality" });
   } else {
     const project = addProject(seed.project as Omit<CreateProjectRequest, "company">);

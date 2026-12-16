@@ -15,6 +15,10 @@ export function loadBrowserRecords(client: QueryClient) {
   ] as const) {
     const { slug, code } = company;
     supply(["master", slug, "items"], records.items);
+    supply(["master", slug, "boms"], records.boms);
+    for (const [part, uses] of Object.entries(records.uses)) {
+      supply(["item-where-used", slug, part, code], uses);
+    }
     supply(["master", slug, "plants"], records.plants);
     supply(["master-plants", slug], records.plants);
     supply(["ledger-stock", slug], records.ledger);
@@ -38,11 +42,7 @@ export function loadBrowserRecords(client: QueryClient) {
     company: monitor.code, by_order: {}, open_orders: 0, open_order_value: "0.00", needs_attention: 0, ready_to_ship: 0,
   });
   client.setQueryDefaults(["sales-order-diagnostics", monitor.slug], { gcTime: Infinity });
-  supply(["master", monitor.slug, "boms"], sunpulse.boms);
   supply(["tenant-files", monitor.slug], sunpulse.files);
-  for (const [part, uses] of Object.entries(sunpulse.uses)) {
-    supply(["item-where-used", monitor.slug, part, monitor.code], uses);
-  }
 
   const factory = sampleCompanies.enterprise_mfg.slug;
   for (const name of ["companies", "vendors", "purchase-orders", "work-orders"] as const) {

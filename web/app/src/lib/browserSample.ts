@@ -17,10 +17,11 @@ export function browserStart(params: URLSearchParams) {
 }
 
 export function sampleAt(page: DestinationId, tenant?: string | null, project?: string) {
-  const hardware = tenant === sampleCompanies.hardware_d2c.slug;
-  if ((page === "work.issues" && (project ? project === "ENG" : hardware)) ||
-      (hardware && (page === "ops.quotes" || page === "ops.sales" || page === "ops.inventory"))) {
-    return sampleCompany("hardware_d2c");
+  const factory = tenant === sampleCompanies.enterprise_mfg.slug;
+  const manufacturer = factory || tenant === sampleCompanies.hardware_d2c.slug;
+  if ((page === "work.issues" && (project ? project === "ENG" : manufacturer)) ||
+      (manufacturer && ["eng.materials", "ops.inventory", "ops.sales", "ops.quotes"].includes(page))) {
+    return sampleCompany(factory ? "enterprise_mfg" : "hardware_d2c");
   }
   const profile = sampleStart(page)?.sample ?? studioFor(page)?.sample;
   return sampleCompany(profile ?? studios[0].sample);

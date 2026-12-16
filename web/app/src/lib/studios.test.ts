@@ -67,6 +67,22 @@ describe("Studio navigation", () => {
     }
   });
 
+  it("keeps a manufacturer’s parts, orders and engineering decisions together on reopen", () => {
+    const factory = sampleCompany("enterprise_mfg");
+    for (const page of ["eng.materials", "work.issues", "ops.inventory", "ops.quotes", "ops.sales"] as const) {
+      expect(sampleAt(page, factory.slug)).toEqual(factory);
+    }
+    expect(sampleAt("work.issues", factory.slug, "ENG")).toEqual(factory);
+    expect(sampleAt("work.issues", factory.slug, "APP")).toEqual(sampleAt("work.jobs"));
+    const before = window.location.href;
+    try {
+      window.history.replaceState(null, "", "/try/?studio=bom&sample=" + factory.slug + "#engineering/materials");
+      expect(initialSample(new URLSearchParams(window.location.search))).toEqual(factory);
+    } finally {
+      window.history.replaceState(null, "", before);
+    }
+  });
+
   it("opens the requested job with the company whose records it uses", () => {
     expect(studios.map(item => item.title)).toEqual(["BOM", "CAD", "Books", "Tickets", "Sales"]);
     for (const studio of studios) {

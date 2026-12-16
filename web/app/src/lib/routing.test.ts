@@ -9,6 +9,11 @@ describe("page addresses", () => {
     }
   });
 
+  it("opens the work order named on the production copy", () => {
+    expect(resolveRouteTarget("#operations/mes/WO-MH-3001").navHints)
+      .toEqual({ "bomcad.mes.focusWorkOrderId": "WO-MH-3001", "bomcad.mes.viewMode": "table" });
+  });
+
   it("opens the saved calendar or visit, including encoded crew names and invoice numbers", () => {
     expect(resolveRouteTarget("#work/jobs?day=2026-12-16&crew=North+%26+West").navHints)
       .toEqual({ "bomcad.work.calendarDate": "2026-12-16", "bomcad.work.calendarCrew": "North & West" });

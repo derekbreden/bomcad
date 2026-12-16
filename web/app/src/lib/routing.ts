@@ -271,6 +271,9 @@ function hintsForRouteAlias(aliasKey: string, recordId?: string): Record<string,
   if (recordId && route === "books.money-out") return { "bomcad.books.focusBill": recordId };
   if (recordId && route === "work.jobs") return { "bomcad.work.focusVisitId": recordId };
   if (recordId && route === "work.projects") return { "bomcad.work.focusProjectKey": recordId };
+  if (recordId && route === "ops.mes") {
+    return { "bomcad.mes.focusWorkOrderId": recordId, "bomcad.mes.viewMode": "table" };
+  }
   if (aliasKey === "configurator" || aliasKey === "cpq") return { "bomcad.sales.tab": "configurator" };
   if (aliasKey === "operations/sales/customers") {
     return { "bomcad.sales.tab": "customers", ...(recordId && { "bomcad.sales.focusCustomerId": recordId }) };
