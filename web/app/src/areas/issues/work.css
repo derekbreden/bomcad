@@ -151,6 +151,30 @@
   .visit-shift { gap: 6px; }
 }
 
+.service-invoice-copy {
+  color: var(--ink-primary);
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.service-invoice-copy :is(header, section, footer p) { display: flex; justify-content: space-between; gap: 12px; }
+.service-invoice-copy :is(header, section) { flex-wrap: wrap; }
+.service-invoice-copy header { border-bottom: 2px solid var(--accent); padding-bottom: 12px; }
+.service-invoice-copy header strong { color: var(--ink-secondary); }
+.service-invoice-copy :is(h1, h2, p) { margin: 0; }
+.service-invoice-copy h1 { font-size: 23px; }
+.service-invoice-copy h2 { font-size: 17px; }
+.service-invoice-copy small { color: var(--ink-secondary); }
+.service-invoice-copy section { margin-block: 18px; }
+.service-invoice-copy .service-invoice-lines { overflow-x: auto; }
+.service-invoice-copy table { width: 100%; border-collapse: collapse; }
+.service-invoice-copy :is(th, td) { border-bottom: 1px solid var(--line-default); padding: 8px 4px; }
+.service-invoice-copy :is(th, td):first-child { text-align: left; min-width: 7ch; }
+.service-invoice-copy :is(th, td):not(:first-child) { text-align: right; white-space: nowrap; }
+.service-invoice-copy footer { max-width: 250px; margin: 12px 0 0 auto; }
+.service-invoice-copy footer p { padding-block: 4px; }
+.service-invoice-copy footer p:last-child { border-top: 1px solid var(--line-default); font-weight: 700; }
+
 .service-print { display: none; }
 @media print {
   html:has(.service-print), body:has(> .service-print) {

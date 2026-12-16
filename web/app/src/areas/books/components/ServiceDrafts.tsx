@@ -35,12 +35,14 @@ function ServiceInvoice({ job, issued, onClose, onPosted }: {
   const canPost = !issued && (inBrowserSample || (!caps.is_agent && (caps.can_post_invoice || caps.can_post_journal)));
   const [date, setDate] = useState(() => issued?.issueDate ?? [todayIsoDate(), job.visit.visit_date].sort()[1]);
   const [posting, setPosting] = useState(false);
+  const [preview, setPreview] = useState(false);
   const [error, setError] = useState("");
   const client = useQueryClient();
   const openRecord = useOpenRecord();
   const visit = job.visit;
   const amount = (value: string) => formatMoney(value, job.currency);
   const due = dueDate(date, job.terms_days);
+  const canPreview = !!due && date >= visit.visit_date;
   const post = async () => {
     if (!canPost || posting || !readyToInvoice(job) || !due) return;
     setPosting(true); setError("");
@@ -62,47 +64,63 @@ function ServiceInvoice({ job, issued, onClose, onPosted }: {
     }
   };
 
+  const documentCopy = <>
+    <header>
+      <div><b>{activeTenantObj?.legal_name}</b><h1>{inBrowserSample ? "Sample invoice" : "Draft invoice"}</h1></div>
+      <strong>{issued?.id ?? "Draft"} · Not for payment</strong>
+    </header>
+    <section>
+      <div>
+        <small>Prepared for</small><h2>{job.customer}</h2>
+        {job.location && job.location !== job.customer && <p>{job.location}</p>}
+        <p>Job {visit.visit_id} · Visit on {formatShortDate(visit.visit_date, true)}</p>
+      </div>
+      <div><small>Invoice date</small><p>{formatShortDate(date, true)}</p><small>{visitTerms(job.terms_days)}</small><p>{formatShortDate(due, true)}</p></div>
+    </section>
+    <div className="service-invoice-lines">
+      <table>
+        <thead><tr><th>Service</th><th>Quantity</th><th>Rate</th><th>Amount</th></tr></thead>
+        <tbody>{job.lines.map((line, index) => (
+          <tr key={index}><td>{line.description}</td><td>{parseDecimal(line.quantity)}</td><td>{amount(line.unit_price)}</td><td>{amount(line.amount)}</td></tr>
+        ))}</tbody>
+      </table>
+    </div>
+    <footer>
+      <p><span>Subtotal</span>{amount(job.subtotal)}</p>
+      <p><span>Sales tax</span>{amount(job.tax_amount)}</p>
+      <p><span>Total · {job.currency}</span>{amount(job.total)}</p>
+      {issued?.payments?.map((paid, i) => (
+        <p key={i}><span>Paid {formatShortDate(paid.date, true)}</span>{amount(paid.amount)}</p>
+      ))}
+      {issued && <p><span>Balance due</span>{amount(issued.balanceDue)}</p>}
+    </footer>
+  </>;
+  const close = () => {
+    if (posting) return;
+    if (preview) setPreview(false);
+    else onClose();
+  };
+
   return (
-    <DrawerModal open onClose={() => !posting && onClose()} title={issued ? `Invoice ${issued.id}` : "Draft invoice"} subtitle={`Books · Job ${visit.visit_id}`} width="md"
-      testId="job-invoice" footer={<>
-        <button className="btn btn-ghost" disabled={posting} onClick={onClose}>Close</button>
-        <button className="btn" type="button" onClick={() => window.print()} disabled={posting || !due || date < visit.visit_date}>
-          <Printer size={15} />{issued ? "Print invoice" : "Print draft"}
+    <DrawerModal open onClose={close} title={preview ? "Customer copy" : issued ? `Invoice ${issued.id}` : "Draft invoice"}
+      subtitle={`Books · Job ${visit.visit_id}`} width="md" testId="job-invoice" footer={preview ? <>
+        <button className="btn btn-ghost" type="button" onClick={close}>Back to draft</button>
+        <button className="btn btn-primary" type="button" disabled={!canPreview} onClick={() => window.print()}>
+          <Printer size={15} />Print draft
         </button>
-        {canPost && <button className="btn btn-primary" onClick={() => void post()} disabled={posting || !due || date < visit.visit_date}>
+      </> : <>
+        <button className="btn btn-ghost" disabled={posting} onClick={onClose}>Close</button>
+        {issued ? <button className="btn" type="button" onClick={() => window.print()} disabled={!canPreview}>
+          <Printer size={15} />Print invoice
+        </button> : <button className="btn" type="button" disabled={posting || !canPreview} onClick={() => setPreview(true)}>
+          Preview customer copy
+        </button>}
+        {canPost && <button className="btn btn-primary" onClick={() => void post()} disabled={posting || !canPreview}>
             <Check size={15} />{posting ? "Posting…" : `Post invoice · ${amount(job.total)}`}
           </button>}
       </>}>
-      {due && date >= visit.visit_date && createPortal(
-        <article className="service-print">
-          <header>
-            <div><b>{activeTenantObj?.legal_name}</b><h1>{inBrowserSample ? "Sample invoice" : "Draft invoice"}</h1></div>
-            <strong>{issued?.id ?? "Draft"} · Not for payment</strong>
-          </header>
-          <section>
-            <div>
-              <small>Prepared for</small><h2>{job.customer}</h2>
-              {job.location && job.location !== job.customer && <p>{job.location}</p>}
-              <p>Job {visit.visit_id} · Visit on {formatShortDate(visit.visit_date, true)}</p>
-            </div>
-            <div><small>Invoice date</small><p>{formatShortDate(date, true)}</p><small>{visitTerms(job.terms_days)}</small><p>{formatShortDate(due, true)}</p></div>
-          </section>
-          <table>
-            <thead><tr><th>Service</th><th>Quantity</th><th>Rate</th><th>Amount</th></tr></thead>
-            <tbody>{job.lines.map((line, index) => (
-              <tr key={index}><td>{line.description}</td><td>{parseDecimal(line.quantity)}</td><td>{amount(line.unit_price)}</td><td>{amount(line.amount)}</td></tr>
-            ))}</tbody>
-          </table>
-          <footer>
-            <p><span>Subtotal</span>{amount(job.subtotal)}</p>
-            <p><span>Sales tax</span>{amount(job.tax_amount)}</p>
-            <p><span>Total · {job.currency}</span>{amount(job.total)}</p>
-            {issued?.payments?.map((paid, i) => (
-              <p key={i}><span>Paid {formatShortDate(paid.date, true)}</span>{amount(paid.amount)}</p>
-            ))}
-            {issued && <p><span>Balance due</span>{amount(issued.balanceDue)}</p>}
-          </footer>
-        </article>, document.body)}
+      {canPreview && createPortal(<article className="service-print">{documentCopy}</article>, document.body)}
+      {preview ? <article className="service-invoice-copy">{documentCopy}</article> :
       <article className="work-detail">
         <div><h2>{job.customer}</h2>{job.location && <p>{job.location}</p>}<p>Visit · {visitWhen(visit)}</p></div>
         <div className="work-row">
@@ -133,7 +151,7 @@ function ServiceInvoice({ job, issued, onClose, onPosted }: {
           <span><small>Open job {visit.visit_id} · {visitWhen(visit)}</small>{job.name}</span><ArrowRight size={16} />
         </button>
         {error && <p role="alert">{error}</p>}
-      </article>
+      </article>}
     </DrawerModal>
   );
 }
