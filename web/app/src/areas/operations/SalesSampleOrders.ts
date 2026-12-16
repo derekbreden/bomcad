@@ -1,3 +1,5 @@
+import { sampleCompanies } from "../../lib/studios";
+import type { SampleLedger } from "./InventorySample";
 import type { Job } from "../issues/work";
 import type { QueryClient } from "@tanstack/react-query";
 import { todayIsoDate } from "../../lib/format";
@@ -112,7 +114,9 @@ export function refreshSampleSupply(client: QueryClient, tenant: string, company
   const customers = sampleData<{items: {data: CustomerRecord}[]}>(client, ["master-customers-cpq", tenant]);
   const value = (o: SalesOrderRecord, open = true) => o.lines.reduce((sum, line) =>
     sum + (Number(line.qty_ordered) - (open ? Number(line.qty_shipped ?? 0) : 0)) * Number(line.unit_price), 0);
-  for (const { id, data: order } of added) {
+  const shop = tenant === sampleCompanies.smb_general.slug;
+  const positions = shop ? sampleData<SampleLedger>(client, ["ledger-stock", tenant])?.positions : undefined;
+  for (const { id, data: order, version } of added) {
     const blockers: SalesOrderBlocker[] = [];
     const customer = customers.items.find((c) => c.data.id === order.customer_id)?.data;
     const exposure = [...base.items, ...added].reduce((sum, item) =>
@@ -172,6 +176,20 @@ export function refreshSampleSupply(client: QueryClient, tenant: string, company
         other_open_so_backlog: (exposure - value(order)).toFixed(2), order_total: value(order, false).toFixed(2),
         total_exposure: exposure.toFixed(2) },
     };
+    const [line] = order.lines;
+    if (positions && order.status === "confirmed" && order.lines.length === 1 && diagnostics.can_ship &&
+        !order.billing_block && !order.delivery_block && !Number(line.qty_shipped) && order.currency === "USD" &&
+        Number(line.unit_price) > 0 && !line.wbs_id && !line.is_configured_mto && !line.configuration_json?.fulfillment_plant_id &&
+        !nonStock(items.find(item => item.id === line.item_id)?.kind)) {
+      const shelves = positions.filter(p =>
+        p.plant === order.plant_id && p.part_id === line.item_id && p.bucket.kind === "unrestricted" &&
+        p.base_unit === line.unit && Number(p.available) >= Number(line.qty_ordered),
+      ).map(p => ({
+        storage_location: p.storage_location, lot_id: p.lot_id || undefined,
+        serial_no: p.serial_no || undefined, available: line.qty_ordered,
+      }));
+      if (shelves.length) diagnostics.pickup = { order_version: version, line_no: line.line_no, plant: order.plant_id, shelves };
+    }
     client.setQueryData(["sales-order-diagnostics", tenant, id, company], diagnostics);
     if (order.status === "shipped") continue;
     summary.open_orders++;

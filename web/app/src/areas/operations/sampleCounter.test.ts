@@ -3,9 +3,11 @@ import { afterEach, expect, it, vi } from "vitest";
 import { loadBrowserRecords } from "../../data/browserRecords";
 import { todayIsoDate } from "../../lib/format";
 import { sampleCompanies } from "../../lib/studios";
-import type { LedgerMovementsResponse } from "../../types/domain";
+import type { LedgerMovementsResponse, SalesOrderDiagnosticsResponse } from "../../types/domain";
 import { recordSampleMovement } from "./InventorySample";
-import { printShopReceipt, sellAtCounter, shopReceipts } from "./sampleCounter";
+import { saveSampleOrder } from "./SalesSampleOrders";
+import { sampleMargin, type SampleDelivery } from "./sampleMargin";
+import { pickupAtCounter, printShopReceipt, sellAtCounter, shopReceipts } from "./sampleCounter";
 import type { SaleRequest } from "../../types/counter";
 import * as paper from "../books/components/booksExportUtils";
 
@@ -91,4 +93,33 @@ it("never sends the cash register screen to the gift printer if the receipt cann
   vi.spyOn(window, "open").mockReturnValue(null);
   expect(printShopReceipt(receipt, true)).toBe(false);
   expect(screen).not.toHaveBeenCalled();
+});
+
+it("collects a held item once at its agreed price and carries the same receipt into the order margin", () => {
+  const { client, moves } = store();
+  const id = "SO-NELL";
+  saveSampleOrder(client, slug, {
+    id, company: code, plant_id: sale.plant, customer_id: "Nell", order_date: sale.date, currency: "USD", status: "confirmed",
+    lines: [{ line_no: 10, item_id: light.partId, description: light.name, unit: light.unit, qty_ordered: "4", unit_price: "22" }],
+  });
+  const query = () => client.getQueryData<SalesOrderDiagnosticsResponse>(["sales-order-diagnostics", slug, id, code])!;
+  expect(query().pickup).toMatchObject({ order_version: 1, shelves: [{ storage_location: "Lights", available: "4" }] });
+  const request = { ...sale, customer_id: "Nell", quantity: "4", unit_price: "22", amount_paid: "88.00",
+    confirmed: true as const, order_version: 1, line_no: 10 };
+  expect(() => sellAtCounter(client, slug, light, sale)).toThrow(/order/);
+  expect(() => pickupAtCounter(client, slug, id, { ...request, customer_id: "Tess" })).toThrow(/customer/);
+  expect(() => pickupAtCounter(client, slug, id, { ...request, unit_price: "24", amount_paid: "96.00" })).toThrow(/price/);
+  expect(() => pickupAtCounter(client, slug, id, { ...request, order_version: 2 })).toThrow();
+  expect(shopReceipts(client, slug)).toHaveLength(0);
+  const receipt = pickupAtCounter(client, slug, id, request);
+  expect(receipt).toMatchObject({ customer_name: "Nell", amount_paid: "88.00", counter_sale: { pickup: { order_id: id } } });
+  expect(pickupAtCounter(client, slug, id, request)).toEqual(receipt);
+  expect(() => pickupAtCounter(client, slug, id, { ...request, receipt_id: "RCPT-NEW" })).toThrow();
+  expect(moves().filter(m => m.reference === id)).toMatchObject([{ qty: "-4", id: receipt.counter_sale.stock_event_id }]);
+  expect(query().pickup).toBeUndefined();
+  expect(query().order.status).toBe("shipped");
+  const deliveries = client.getQueryData<SampleDelivery[]>(["sample-deliveries", slug, code, id])!;
+  const margin = sampleMargin(query().order, deliveries, []);
+  expect(margin).toMatchObject({ invoiced: "88", contribution: "43", goods_cost: "45", lines: [{ unbilled: "0" }] });
+  expect(margin.entries).toContainEqual(expect.objectContaining({ kind: "invoice", reference: receipt.invoice_id }));
 });

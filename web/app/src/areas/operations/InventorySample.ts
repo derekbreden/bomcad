@@ -18,7 +18,7 @@ interface SamplePosition {
   total_value: string;
 }
 
-interface SampleLedger {
+export interface SampleLedger {
   positions: SamplePosition[];
   total_value: string;
   unrestricted_value: string;
@@ -165,7 +165,7 @@ function issueCost(position: SamplePosition, take: number) {
 
 /** Stage every pick together. Two lines for the same item draw from the same remaining lot. */
 export function sampleIssue(client: QueryClient, tenant: string, company: string, plant: string,
-  lines: SampleIssue[], reference: string, kind: "build" | "shipment"): number[] {
+  lines: SampleIssue[], reference: string, kind: "build" | "shipment" | "pickup"): number[] {
   const ledgerKey = ["ledger-stock", tenant];
   const stockKey = ["ops-multi-plant-stock", tenant, company];
   const historyKey = ["ledger-movements", tenant, ""];
@@ -180,7 +180,12 @@ export function sampleIssue(client: QueryClient, tenant: string, company: string
     if (!row || !local || !(quantity > 0) || !Number.isFinite(quantity) || quantity > Number(local.available)) {
       throw new Error("Check the quantity available for " + part + ".");
     }
-    if (selected && quantity > Number(local.transferable_qty)) {
+    if (kind === "pickup") {
+      const held = local.customer_orders?.find(o => o.order_id === reference);
+      if (!held || !selected || Number(held.quantity) !== quantity) {
+        throw new Error("Check the stock still held for this order.");
+      }
+    } else if (selected && quantity > Number(local.transferable_qty)) {
       throw new Error("An order or a stock reserve needs some of those units.");
     }
     let needed = quantity;
@@ -200,7 +205,7 @@ export function sampleIssue(client: QueryClient, tenant: string, company: string
       position.total_value = ((cents(Number(position.total_value)) - amount) / 100).toFixed(2);
       cost += amount;
       needed = roundQty(needed - take);
-      const shipment = kind === "shipment";
+      const shipment = kind !== "build";
       const seq = movements.length + 1;
       movements.unshift({
         id: (shipment ? "SHIP-" : "BUILD-") + seq, seq, date: todayIsoDate(), recorded_at: new Date().toISOString(),

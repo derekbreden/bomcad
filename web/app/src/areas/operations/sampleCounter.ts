@@ -1,10 +1,11 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { sampleCompanies } from "../../lib/studios";
 import { formatMoney, formatShortDate } from "../../lib/format";
-import type { StockMovementDto } from "../../types/domain";
+import type { SalesOrderDiagnosticsResponse, StockMovementDto } from "../../types/domain";
 import { printLedgerTable } from "../books/components/booksExportUtils";
-import type { Receipt, SaleRequest } from "../../types/counter";
+import type { PickupRequest, Receipt, SaleRequest } from "../../types/counter";
 import { cashChange, saleTotals } from "../books/receiptAmounts";
+import { shipSampleOrder } from "./SampleShipment";
 import { sampleIssue } from "./InventorySample";
 import { refreshSampleSupply } from "./SalesSampleOrders";
 
@@ -16,8 +17,24 @@ export function shopReceipts(client: QueryClient, tenant: string) {
   return client.getQueryData<ShopReceipt[]>(key(tenant)) ?? [];
 }
 
-export function sellAtCounter(
-  client: QueryClient, tenant: string, item: { name: string; partId: string; unit: string }, sale: SaleRequest,
+type CounterItem = { name: string; partId: string; unit: string };
+
+export function sellAtCounter(client: QueryClient, tenant: string, item: CounterItem, sale: SaleRequest) {
+  return completeSale(client, tenant, item, sale);
+}
+
+export function pickupAtCounter(client: QueryClient, tenant: string, orderId: string, sale: PickupRequest) {
+  const info = client.getQueryData<SalesOrderDiagnosticsResponse>(["sales-order-diagnostics", tenant, orderId, sale.company]);
+  const line = info?.order.lines.find(l => l.line_no === sale.line_no);
+  if (!line || !info) throw new Error("Reopen this order to check its items.");
+  return completeSale(client, tenant, { name: line.description, partId: line.item_id, unit: line.unit }, sale, {
+    orderId, request: sale, name: info.customer.name,
+  });
+}
+
+function completeSale(
+  client: QueryClient, tenant: string, item: CounterItem, sale: SaleRequest,
+  pickup?: { orderId: string; request: PickupRequest; name: string },
 ): ShopReceipt {
   const shop = sampleCompanies.smb_general;
   const totals = saleTotals(sale.quantity, sale.unit_price, sale.tax_rate, sale.currency);
@@ -33,7 +50,9 @@ export function sellAtCounter(
   const previous = receipts.find(r => r.invoice_id === sale.receipt_id);
   if (previous) {
     const { date, counter_sale: saved, lines: [line] } = previous;
-    if (date !== sale.date || line.quantity !== sale.quantity || line.unit_price !== sale.unit_price ||
+    if (saved.pickup?.order_id !== pickup?.orderId || saved.pickup?.order_version !== pickup?.request.order_version ||
+        saved.pickup?.line_no !== pickup?.request.line_no || previous.customer_id !== pickup?.request.customer_id ||
+        date !== sale.date || line.quantity !== sale.quantity || line.unit_price !== sale.unit_price ||
         saved.part_id !== sale.part_id || saved.payment !== sale.payment || saved.tax_rate !== sale.tax_rate ||
         saved.cash_tendered !== sale.cash_tendered || saved.plant !== sale.plant || saved.storage_location !== sale.storage_location ||
         saved.lot_id !== sale.lot_id || saved.serial_no !== sale.serial_no) {
@@ -41,17 +60,24 @@ export function sellAtCounter(
     }
     return previous;
   }
-  const [cost] = sampleIssue(client, tenant, sale.company, sale.plant, [{
-    part: item.partId, unit: item.unit, quantity: Number(sale.quantity), shelf: sale,
-  }], sale.receipt_id, "shipment");
+  const delivery = pickup && shipSampleOrder(client, tenant, sale.company, pickup.orderId, pickup.request);
+  const cost = delivery ? Number(delivery.lines[0].unit_cost) * Number(sale.quantity)
+    : sampleIssue(client, tenant, sale.company, sale.plant, [{
+      part: item.partId, unit: item.unit, quantity: Number(sale.quantity), shelf: sale,
+    }], sale.receipt_id, "shipment")[0];
   const history = client.getQueryData<{ movements: StockMovementDto[] }>(["ledger-movements", tenant, ""]);
   const receipt: ShopReceipt = {
-    invoice_id: sale.receipt_id, date: sale.date, due_date: sale.date, status: "paid", customer_name: "Walk-in",
+    invoice_id: sale.receipt_id, date: sale.date, due_date: sale.date, status: "paid",
+    customer_name: pickup?.name ?? "Walk-in", customer_id: pickup?.request.customer_id,
     subtotal: totals.subtotal, tax_amount: totals.tax, grand_total: totals.paid, amount_paid: totals.paid,
     lines: [{ description: item.name, quantity: sale.quantity, unit_price: sale.unit_price }],
     counter_sale: {
       company: sale.company, currency: sale.currency, payment: sale.payment, tax_rate: sale.tax_rate,
       cash_tendered: sale.cash_tendered,
+      pickup: pickup && delivery ? {
+        order_id: pickup.orderId, shipment_id: delivery.id, line_no: pickup.request.line_no,
+        order_version: pickup.request.order_version,
+      } : undefined,
       plant: sale.plant, storage_location: sale.storage_location, lot_id: sale.lot_id, serial_no: sale.serial_no,
       part_id: item.partId, unit: item.unit, unit_cost: (cost / Number(sale.quantity)).toFixed(6),
       total_cost: cost.toFixed(2), stock_event_id: history!.movements[0].id,
@@ -59,7 +85,7 @@ export function sellAtCounter(
   };
   client.setQueryDefaults(key(tenant), { gcTime: Infinity });
   client.setQueryData(key(tenant), [receipt, ...receipts]);
-  refreshSampleSupply(client, tenant, sale.company);
+  if (!delivery) refreshSampleSupply(client, tenant, sale.company);
   return receipt;
 }
 
@@ -73,6 +99,7 @@ export function printShopReceipt(receipt: Receipt, gift: boolean) {
     subtitle: [receipt.invoice_id, formatShortDate(receipt.date, true), "Sample"].join(" · "),
     headers: gift ? ["Item", "Quantity"] : ["Item", "Quantity", "Unit price", "Amount"],
     rows: gift ? [[item.description, item.quantity]] : [
+      ...(sale.pickup ? [["Order", sale.pickup.order_id, "", receipt.customer_name]] : []),
       [item.description, item.quantity, money(item.unit_price), money(receipt.subtotal)],
       ["Sales tax", "", "", money(receipt.tax_amount)],
       [sale.payment === "cash" ? "Paid by cash" : "Paid by card", "", "", money(receipt.amount_paid)],

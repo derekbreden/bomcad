@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Truck } from "lucide-react";
+import type { PickupRequest } from "../../types/counter";
 import type { ItemRecord, SalesOrderDiagnosticsResponse, SalesOrderRecord } from "../../types/domain";
 import { todayIsoDate } from "../../lib/format";
 import { sampleIssue } from "./InventorySample";
@@ -10,7 +11,7 @@ import type { SampleDelivery } from "./sampleMargin";
 
 interface Orders { items: { id: string; data: SalesOrderRecord; version: number }[] }
 
-export function shipSampleOrder(client: QueryClient, tenant: string, company: string, orderId: string) {
+export function shipSampleOrder(client: QueryClient, tenant: string, company: string, orderId: string, pickup?: PickupRequest) {
   const key = ["master-sales-orders", tenant];
   const saved = client.getQueryData<Orders>(key);
   const entry = saved?.items.find(item => item.id === orderId);
@@ -20,14 +21,28 @@ export function shipSampleOrder(client: QueryClient, tenant: string, company: st
       (client.getQueryDefaults(key).initialData as Orders)?.items.some(o => o.id === orderId)) {
     throw new Error("Check this order’s availability before shipping.");
   }
+  if (pickup) {
+    const offer = info.pickup;
+    const [line] = order.lines;
+    if (!offer || !pickup.confirmed || pickup.order_version !== entry.version ||
+        pickup.line_no !== offer.line_no || pickup.customer_id !== order.customer_id || pickup.plant !== offer.plant ||
+        pickup.part_id !== line.item_id || Number(pickup.quantity) !== Number(line.qty_ordered) ||
+        Number(pickup.unit_price) !== Number(line.unit_price) || pickup.currency !== order.currency ||
+        !offer.shelves.some(s => s.storage_location === pickup.storage_location &&
+          s.lot_id === pickup.lot_id && s.serial_no === pickup.serial_no)) {
+      throw new Error("Check the customer, item and price before collecting payment.");
+    }
+  }
   const picks = order.lines.map(line => ({
+    shelf: pickup,
     line_no: line.line_no, part: line.item_id, quantity: Number(line.qty_ordered) - Number(line.qty_shipped ?? 0), unit: line.unit,
   }));
   const stock = picks.filter(p => !nonStock(info.line_availability.find(l => l.line_no === p.line_no)?.status));
-  const costs = stock.length ? sampleIssue(client, tenant, company, order.plant_id, stock, order.id, "shipment") : [];
+  const costs = stock.length ? sampleIssue(client, tenant, company, order.plant_id, stock, order.id, pickup ? "pickup" : "shipment") : [];
   const items = client.getQueryData<{ items: { data: ItemRecord }[] }>(["master", tenant, "items"])?.items;
   const delivery: SampleDelivery = {
-    id: "DEL-" + order.id, date: todayIsoDate(),
+    id: "DEL-" + order.id, date: pickup?.date ?? todayIsoDate(),
+    receipt: pickup && { id: pickup.receipt_id, total: pickup.amount_paid },
     lines: picks.map(pick => {
       const cost = costs[stock.indexOf(pick)];
       const unitCost = cost === undefined

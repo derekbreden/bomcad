@@ -4,6 +4,7 @@ import type { SalesOrderRecord } from "../../types/domain";
 export interface SampleDelivery {
   id: string;
   date: string;
+  receipt?: { id: string; total: string };
   lines: { line_no: number; qty: string; unit_cost?: string }[];
 }
 
@@ -48,13 +49,26 @@ export function sampleMargin(
     goods += value;
     return { kind: "shipment", reference: delivery.id, date: delivery.date, detail: details.join(", "), amount: String(value) };
   });
+  const pickup = deliveries.find(delivery => delivery.receipt);
+  const receipt = pickup?.receipt;
+  const direct = extra.reduce((sum, e) => sum + Number(e.amount), 0);
+  if (pickup && receipt) {
+    for (const line of lines) line.unbilled = "0";
+    entries.push({
+      kind: "invoice", reference: receipt.id, date: pickup.date, detail: "Paid at pickup", amount: String(deliveredValue),
+    });
+    entries.push({
+      kind: "receipt", reference: receipt.id, date: pickup.date, detail: "Paid at pickup", amount: receipt.total,
+    });
+  }
   return {
     customer_name: "", version: 0, can_edit: true, can_invoice: false, materials_only: materialsOnly, gaps: [],
     order_value: String(orderValue), estimated_cost: hasEstimate ? String(estimatedCost) : undefined,
     estimated_margin: hasEstimate ? String(orderValue - estimatedCost) : undefined, delivered_value: String(deliveredValue),
-    delivered_estimate: hasEstimate ? String(deliveredEstimate) : undefined, invoiced: "0", credits: "0",
+    delivered_estimate: hasEstimate ? String(deliveredEstimate) : undefined, invoiced: receipt ? String(deliveredValue) : "0", credits: "0",
     goods_cost: String(goods), return_cost_change: "0",
-    additional_cost: String(extra.reduce((sum, e) => sum + Number(e.amount), 0)),
+    additional_cost: String(direct),
+    contribution: receipt && lines.every(l => !Number(l.uncosted)) ? String(deliveredValue - goods - direct) : undefined,
     entries: [...entries, ...extra], lines, available: [],
   };
 }
