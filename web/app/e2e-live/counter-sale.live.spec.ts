@@ -3,7 +3,7 @@ import { startLiveBomcadServer, attachLiveAuditor } from "./helpers/liveServer";
 import { todayIsoDate } from "../src/lib/format";
 
 test("a walk-in takes a paid light, with a gift receipt that Books can reprint", async ({ page }, info) => {
-  const server = await startLiveBomcadServer();
+  const server = await startLiveBomcadServer({ webDir: process.env.BOMCAD_TEST_WEB });
   try {
     const auditor = attachLiveAuditor(page);
     const tenant = "willow-spoke", company = "US01", part = "FF-R";
@@ -110,6 +110,30 @@ test("a walk-in takes a paid light, with a gift receipt that Books can reprint",
     await row.getByText("Firefly USB rear light").first().click();
     await expect(inspector).toContainText(memo);
     await page.screenshot({ path: info.outputPath("return-history.png") });
+    await page.getByRole("button", { name: "Close Properties Inspector" }).click();
+    await page.getByRole("button", { name: "Counter totals" }).click();
+    const totals = page.getByTestId("counter-totals");
+    await expect(totals).toContainText(/Store credit issued\s*\$24\.00/);
+    await totals.getByLabel("Opening cash").fill("75");
+    await totals.getByLabel("Cash taken out").fill("20");
+    await totals.getByLabel("Counted cash").fill("78.75");
+    await expect(totals).toContainText("$0.25 short");
+    await post("/books/op/books.counter.sale", {
+      ...response.request().postDataJSON(), receipt_id: "RCPT-SECOND", tax_rate: "7.5", amount_paid: "25.80", payment: "card",
+    });
+    await totals.getByRole("button", { name: "Refresh receipts" }).click();
+    await expect(totals).toContainText(/Total received\s*\$49\.80/);
+    await expect(totals).toContainText(/Sales tax included\s*\$1\.80/);
+    await expect(totals).toContainText(/Expected cash\s*\$79\.00/);
+    await expect(totals).toContainText("$0.25 short");
+    await page.screenshot({ path: info.outputPath("counter-count.png") });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await fits();
+    await totals.getByLabel("Counted cash").fill("79.00");
+    await expect(totals).toContainText("Cash matches");
+    await page.screenshot({ path: info.outputPath("counter-count-phone.png") });
+    await totals.getByRole("button", { name: memo }).click();
+    await expect(inspector).toContainText("Nell West");
     await auditor.assertClean(page);
   } finally {
     await server.stop();

@@ -1,0 +1,50 @@
+import { expect, it } from "vitest";
+import { counterDays, countCash } from "./counterDays";
+
+const sale = { company: "US01", plant: "East", currency: "USD", payment: "cash" } as const;
+const light = {
+  id: "RC-1", issueDate: "2026-12-15", total: "25.80", paid: "25.80", taxAmount: "1.800",
+  counterSale: sale,
+};
+
+it("balances only walk-in cash at that location and shows card receipts and included tax separately", () => {
+  const [day] = counterDays([
+    light,
+    { ...light, id: "RC-2", counterSale: { ...sale, payment: "card" } },
+    { ...light, id: "INV", counterSale: undefined },
+  ]);
+  expect(day).toMatchObject({ cash: 2580n, card: 2580n, tax: 360n, credit: 0n, unresolved: [] });
+  expect(countCash(day, "100", "20", "105.70")).toMatchObject({ expected: 10580n, variance: -10n });
+  expect(countCash(day, "0", "", "25.80").variance).toBe(0n);
+  expect(countCash(day, "0", "", "25.81").variance).toBe(1n);
+  expect(countCash(day, "", "", "0").variance).toBeNull();
+  expect(countCash(day, "10", "36", "0").variance).toBeNull();
+  expect(countCash(day, "10", "", "35.801").variance).toBeNull();
+});
+
+it("keeps store credit on the return date, even after it has been spent", () => {
+  const memo = { id: "CM-1", issueDate: "2026-12-17", total: "-25.80", balanceDue: "0" };
+  const returned = { ...light, counterSale: {
+    ...sale, returns: [{ date: memo.issueDate, quantity: "1", credit_id: memo.id }],
+  } };
+  const [later, earlier] = counterDays([returned, memo]);
+  expect(earlier).toMatchObject({ cash: 2580n, credit: 0n });
+  expect(later).toMatchObject({ cash: 0n, credit: 2580n, entries: [{ id: memo.id, source: light.id }] });
+  expect(countCash(later, "35", "", "35").variance).toBe(0n);
+  const [incomplete] = counterDays([returned]);
+  expect(incomplete.unresolved).toEqual([memo.id]);
+  expect(countCash(incomplete, "35", "", "35").variance).toBeNull();
+});
+
+it("separates companies, locations and currencies down to each currency’s minor unit", () => {
+  const days = counterDays([
+    light,
+    { ...light, id: "RC-2", counterSale: { ...sale, company: "US02" } },
+    { ...light, id: "RC-3", counterSale: { ...sale, plant: "West" } },
+    { ...light, id: "RC-4", counterSale: { ...sale, currency: "KWD" }, total: "1.005", paid: "1.005", taxAmount: "0.005" },
+    { ...light, id: "RC-5", counterSale: { ...sale, currency: "JPY" }, total: "501", paid: "501", taxAmount: "1" },
+  ]);
+  expect(days).toHaveLength(5);
+  expect(days.find(row => row.currency === "KWD")?.cash).toBe(1005n);
+  expect(days.find(row => row.currency === "JPY")?.cash).toBe(501n);
+});

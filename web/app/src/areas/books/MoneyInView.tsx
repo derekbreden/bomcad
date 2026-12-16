@@ -4,6 +4,8 @@ import { inBrowserSample } from "../../lib/browserSample";
 import { sampleWork, useJobs } from "../issues/work";
 import { downloadInvoicePdf, type CounterSale } from "./invoicePdf";
 import { ReturnSale, remainingOnReceipt } from "./components/ReturnSale";
+import { CounterTotals } from "./components/CounterTotals";
+import { counterDays } from "./counterDays";
 import { ApplyCredit, creditAccounts } from "./components/ApplyCredit";
 import { RecordPaymentModal } from "./components/RecordPaymentModal";
 import { ServiceBilling } from "./components/ServiceBilling";
@@ -463,6 +465,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
     return inBrowserSample || liveAuthenticated ? [] : previewInvoices;
   }, [invoicesQuery.data, liveAuthenticated, previewInvoices]);
 
+  const days = useMemo(() => counterDays(invoices), [invoices]);
   const accounts = useMemo(() => creditAccounts(canIssueCreditNote && liveAuthenticated ? invoices : []),
     [canIssueCreditNote, liveAuthenticated, invoices]);
   const receipt = returnId && invoices.find(i => i.id === returnId);
@@ -953,6 +956,12 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
           {(!inBrowserSample || invoices.length > 0) && <div className="card">
             <div className="card-header">
               <h2 className="card-title">{shop ? "Paid receipts" : inBrowserSample ? "Posted invoices" : "Invoices and credit memos"}</h2>
+              <CounterTotals key={activeTenant + asOf} days={days} busy={invoicesQuery.isFetching}
+                failed={invoicesQuery.isError} refresh={() => void invoicesQuery.refetch()}
+                openDocument={id => {
+                  const document = invoices.find(row => row.id === id);
+                  if (document) selectInvoice(document);
+                }} />
               {!inBrowserSample && <div className="card-header-side">
                 {liveAuthenticated && <label className="invoice-through">
                   Balances on

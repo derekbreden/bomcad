@@ -1,6 +1,7 @@
 import { currencyMinorUnits } from "../../lib/format";
 
-function moneyString(value: bigint, digits: number) {
+export function moneyString(value: bigint, digits: number): string {
+  if (value < 0n) return "-" + moneyString(-value, digits);
   const text = value.toString().padStart(digits + 1, "0");
   return digits ? text.slice(0, -digits) + "." + text.slice(-digits) : text;
 }
@@ -12,7 +13,7 @@ function rounded(value: bigint, divisor: bigint) {
   return twiceRemainder > divisor || (twiceRemainder === divisor && units % 2n !== 0n) ? units + 1n : units;
 }
 
-function decimal(value: string, places: number) {
+export function decimal(value: string, places: number) {
   if (!/^\d{1,12}(\.\d+)?$/.test(value)) return null;
   const [whole, fraction = ""] = value.split(".");
   if (/[1-9]/.test(fraction.slice(places))) return null;
