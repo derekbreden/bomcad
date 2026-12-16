@@ -12,49 +12,55 @@ import { visitTime } from "./visitDates";
 
 export const sampleWork = inBrowserSample ? import("./sampleWork").then(({ browserWork }) => browserWork()) : undefined;
 
-const trialEngineering = new Map<string, Promise<ReturnType<typeof import("./sampleIssues").sampleIssues>>>();
-function trialBoard(tenant: string) {
-  const profile = (["hardware_d2c", "enterprise_mfg"] as const)
+const trialCompanies = new Map<string, NonNullable<typeof sampleWork>>();
+export function trialWork(tenant: string) {
+  const profile = (["hardware_d2c", "enterprise_mfg", "smb_general"] as const)
     .find(key => sampleCompanies[key].slug === tenant);
   if (!profile) return sampleWork!;
-  let board = trialEngineering.get(tenant);
+  let board = trialCompanies.get(tenant);
   if (!board) {
-    board = import("./sampleIssues").then(({ sampleIssues }) => sampleIssues(todayIsoDate(), profile));
-    trialEngineering.set(tenant, board);
+    board = import("./sampleWork").then(({ browserWork }) => browserWork(profile));
+    trialCompanies.set(tenant, board);
   }
   return board;
 }
 
 type Board = Awaited<NonNullable<typeof sampleWork>>["issues"];
 export const workBoard: Board = sampleWork ? {
-  listProjects: async (...args) => (await trialBoard(args[0])).issues.listProjects(...args),
-  createProject: async (...args) => (await trialBoard(args[0])).issues.createProject(...args),
-  getBoard: async (...args) => (await trialBoard(args[0])).issues.getBoard(...args),
-  createIssue: async (...args) => (await trialBoard(args[0])).issues.createIssue(...args),
-  getIssue: async (...args) => (await trialBoard(args[0])).issues.getIssue(...args),
-  transitionIssue: async (...args) => (await trialBoard(args[0])).issues.transitionIssue(...args),
-  addComment: async (...args) => (await trialBoard(args[0])).issues.addComment(...args),
-  updateProject: async (...args) => (await trialBoard(args[0])).issues.updateProject(...args),
-  listIssues: async (...args) => (await trialBoard(args[0])).issues.listIssues(...args),
-  updateIssue: async (...args) => (await trialBoard(args[0])).issues.updateIssue(...args),
-  listSprints: async (...args) => (await trialBoard(args[0])).issues.listSprints(...args),
-  createSprint: async (...args) => (await trialBoard(args[0])).issues.createSprint(...args),
-  startSprint: async (...args) => (await trialBoard(args[0])).issues.startSprint(...args),
-  completeSprint: async (...args) => (await trialBoard(args[0])).issues.completeSprint(...args),
-  getMetrics: async (...args) => (await trialBoard(args[0])).issues.getMetrics(...args),
-  addLink: async (...args) => (await trialBoard(args[0])).issues.addLink(...args),
-  removeLink: async (...args) => (await trialBoard(args[0])).issues.removeLink(...args),
+  listProjects: async (...args) => (await trialWork(args[0])).issues.listProjects(...args),
+  createProject: async (...args) => (await trialWork(args[0])).issues.createProject(...args),
+  getBoard: async (...args) => (await trialWork(args[0])).issues.getBoard(...args),
+  createIssue: async (...args) => (await trialWork(args[0])).issues.createIssue(...args),
+  getIssue: async (...args) => (await trialWork(args[0])).issues.getIssue(...args),
+  transitionIssue: async (...args) => (await trialWork(args[0])).issues.transitionIssue(...args),
+  addComment: async (...args) => (await trialWork(args[0])).issues.addComment(...args),
+  updateProject: async (...args) => (await trialWork(args[0])).issues.updateProject(...args),
+  listIssues: async (...args) => (await trialWork(args[0])).issues.listIssues(...args),
+  updateIssue: async (...args) => (await trialWork(args[0])).issues.updateIssue(...args),
+  listSprints: async (...args) => (await trialWork(args[0])).issues.listSprints(...args),
+  createSprint: async (...args) => (await trialWork(args[0])).issues.createSprint(...args),
+  startSprint: async (...args) => (await trialWork(args[0])).issues.startSprint(...args),
+  completeSprint: async (...args) => (await trialWork(args[0])).issues.completeSprint(...args),
+  getMetrics: async (...args) => (await trialWork(args[0])).issues.getMetrics(...args),
+  addLink: async (...args) => (await trialWork(args[0])).issues.addLink(...args),
+  removeLink: async (...args) => (await trialWork(args[0])).issues.removeLink(...args),
 } : issuesApi;
 
 export async function projectMembers(tenant: string) {
   if (!sampleWork) return bomcadApi.listTenantMembers(tenant);
-  return { tenant, members: (await trialBoard(tenant)).members, available_roles: [] };
+  return { tenant, members: (await trialWork(tenant)).members, available_roles: [] };
 }
 
 export interface VisitAssignment {
   start_time?: string;
   crew_id?: string;
   crew_instructions?: string;
+}
+
+export interface SalesVisitLine {
+  order_id: string;
+  line_no: number;
+  unit: string;
 }
 
 export interface Visit {
@@ -72,7 +78,7 @@ export interface Visit {
   photos?: { photo_id: string; attachment_id: string; kind: string }[];
   billed_invoice_id?: string;
   billed_invoice_date?: string;
-  appointment?: { project_key?: string; start_time?: string; crew_instructions?: string };
+  appointment?: { sales_line?: SalesVisitLine; project_key?: string; start_time?: string; crew_instructions?: string };
 }
 
 export interface Job {
@@ -95,7 +101,7 @@ export function visitWhen(visit: Visit) {
 }
 
 export function readyToInvoice({ visit, total }: Job) {
-  return visit.status === "completed" && !visit.billed_invoice_id && Number(total) > 0;
+  return visit.status === "completed" && !visit.appointment?.sales_line && !visit.billed_invoice_id && Number(total) > 0;
 }
 
 export function jobStatus({ visit, issues }: Job) {
@@ -111,7 +117,7 @@ export function jobStatus({ visit, issues }: Job) {
 export function jobSearchText({ visit, name, customer, location, issues }: Job) {
   return [
     visit.visit_id, name, customer, location, visit.crew_id, visit.visit_date, visitWhen(visit),
-    visit.appointment?.crew_instructions, visit.notes, visit.billed_invoice_id,
+    visit.appointment?.sales_line?.order_id, visit.appointment?.crew_instructions, visit.notes, visit.billed_invoice_id,
     ...issues.flatMap((ticket) => [ticket.key, ticket.title, ticket.description, ticket.note]),
   ].join(" ").toLowerCase();
 }
@@ -120,7 +126,8 @@ export function useJobs(enabled = true) {
   const { activeTenant, liveAuthenticated, authUser } = useAppState();
   return useQuery({
     queryKey: ["service-jobs", activeTenant, authUser?.email],
-    queryFn: async () => sampleWork ? (await sampleWork).jobs() : bomcadApi.booksOp<Job[]>(activeTenant, "books.service.jobs.list", {}),
+    gcTime: inBrowserSample ? Infinity : undefined,
+    queryFn: async () => sampleWork ? (await trialWork(activeTenant)).jobs() : bomcadApi.booksOp<Job[]>(activeTenant, "books.service.jobs.list", {}),
     enabled: (inBrowserSample || liveAuthenticated) && enabled,
     retry: false,
   });
@@ -129,7 +136,7 @@ export function useJobs(enabled = true) {
 export function useServiceCustomers(tenant: string, enabled = true) {
   return useQuery({
     queryKey: ["books-service-customers", tenant],
-    queryFn: async () => sampleWork ? (await sampleWork).customers() : bomcadApi.booksOp<LiveServiceCustomer[]>(tenant, "books.service.customers.list", {}),
+    queryFn: async () => sampleWork ? (await trialWork(tenant)).customers() : bomcadApi.booksOp<LiveServiceCustomer[]>(tenant, "books.service.customers.list", {}),
     enabled, retry: false, refetchOnMount: "always",
   });
 }
@@ -153,11 +160,19 @@ export function useWork() {
     enabled: inBrowserSample || liveAuthenticated,
     retry: false,
   });
-  const refresh = () => Promise.all([
-    ...["service-jobs", "issues", "books-visits", "books-routes", "books-service-customers", "master-customers-cpq"]
-      .map(name => queryClient.invalidateQueries({ queryKey: [name, activeTenant] })),
-    queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "customers"] }),
-  ]);
+  const refresh = async () => {
+    await Promise.all([
+      ...["service-jobs", "issues", "books-visits", "books-routes", "books-service-customers", "master-customers-cpq"]
+        .map(name => queryClient.invalidateQueries({ queryKey: [name, activeTenant] })),
+      queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "customers"] }),
+      ...(liveAuthenticated ? ["sales-order-diagnostics", "sales-orders-readiness"].map(name =>
+        queryClient.invalidateQueries({ queryKey: [name, activeTenant] })) : []),
+    ]);
+    if (sampleWork && (await trialWork(activeTenant)).jobs().some(j => j.visit.appointment?.sales_line)) {
+      const { refreshSampleSupply } = await import("../operations/SalesSampleOrders");
+      refreshSampleSupply(queryClient, activeTenant, activeCompany);
+    }
+  };
   const openBoard = (key: string) => {
     emitNavHints({ "bomcad.issues.focusProjectKey": key });
     navigate("work.issues");

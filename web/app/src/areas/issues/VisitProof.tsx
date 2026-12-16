@@ -79,6 +79,7 @@ function ProofDrawer({ job, onClose }: { job: Job; onClose: () => void }) {
   const time = visitTime(visit);
   const work = [
     "Job " + visit.visit_id,
+    visit.appointment?.sales_line && "Order " + visit.appointment.sales_line.order_id,
     visit.billed_invoice_id && "Invoice " + visit.billed_invoice_id,
   ].filter(Boolean).join(" · ");
   const details = [

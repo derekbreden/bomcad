@@ -112,8 +112,8 @@ export function NewCustomer({ live, sender, customers, tenant, company, onClose,
   );
 }
 
-export function NewQuoteItem({ live, tenant, company, name, price, unit, lockUnit, onClose, onCreated }: {
-  live: boolean; lockUnit?: boolean;
+export function NewQuoteItem({ live, tenant, company, name, price, unit, estimate, lockUnit, onClose, onCreated }: {
+  live: boolean; lockUnit?: boolean; estimate?: string;
   tenant: string; company: string; name: string; price?: string; unit?: string;
   onClose: () => void; onCreated: (item: SalesItem) => void;
 }) {
@@ -121,7 +121,7 @@ export function NewQuoteItem({ live, tenant, company, name, price, unit, lockUni
   const [label, setLabel] = useState(name);
   const [sku, setSku] = useState("");
   const [kind, setKind] = useState<ItemKind | "">("");
-  const [cost, setCost] = useState("");
+  const [cost, setCost] = useState(estimate ?? "");
   const [sell, setSell] = useState(price ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");

@@ -163,13 +163,19 @@ it("matches custom lines independently and issues only the received kit when ins
   set("std-quote-customer-select", "C-NORTHSTAR");
   fill("Description 1", "Lighting kit");
   set("quote-price-0", "625");
+  fill("Private cost per ea for line 1", "220");
   press("Add item");
   fill("Description 2", "Installation");
   fill("Unit for line 2", "hr");
   set("quote-qty-1", "8");
   set("quote-price-1", "95");
+  fill("Private cost per hr for line 2", "-4");
+  expect(screen.getByTestId("save-standard-quote-btn")).toBeDisabled();
+  fill("Private cost per hr for line 2", "42");
   click("save-standard-quote-btn");
-  expect(await screen.findByTestId(/^quote-review-QT-/)).toHaveTextContent("$1,385.00");
+  const customerQuote = await screen.findByTestId(/^quote-review-QT-/);
+  expect(customerQuote).toHaveTextContent("$1,385.00");
+  expect(customerQuote.querySelector(".sq-paper")).not.toHaveTextContent(/\$(?:220|42|556|829)\.00/);
   press("Record as sent");
   press("I sent this quote");
   fireEvent.click(await screen.findByRole("button", {name: "Record acceptance"}));
@@ -181,6 +187,7 @@ it("matches custom lines independently and issues only the received kit when ins
     fireEvent.click(screen.getAllByRole("button", {name: "+ New catalog item"})[index]);
     fill("Part number", sku);
     fill("Item type", kind);
+    expect(Number((screen.getByLabelText("Internal cost per " + unit) as HTMLInputElement).value)).toBe(index ? 42 : 220);
     fill("Internal cost per " + unit, cost);
     press("Save item");
     await screen.findByTestId("award-quote-drawer");
@@ -196,6 +203,7 @@ it("matches custom lines independently and issues only the received kit when ins
   const panel = await screen.findByTestId("sales-order-detail-panel");
   expect(panel).toHaveTextContent("LIGHT · 1 ea short");
   expect(panel).not.toHaveTextContent("8 hr short");
+  expect(panel).toHaveTextContent("$829.00");
   click("so-view-stock");
   visit(client, "inventory");
   expect(await screen.findByTestId("shelf-row-LIGHT")).toBeVisible();
@@ -216,6 +224,7 @@ it("matches custom lines independently and issues only the received kit when ins
     movements: [{part_id:"LIGHT", sap_code:"601"}, {part_id:"LIGHT", sap_code:"101"}],
   });
   expect((await screen.findAllByText(/\$780\.00/)).length).toBeGreaterThan(0);
+  expect(screen.getByText("-$49.00")).toBeVisible();
   expect(fetch).not.toHaveBeenCalled();
 });
 

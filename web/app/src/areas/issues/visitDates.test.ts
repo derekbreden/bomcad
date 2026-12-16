@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import { todayIsoDate } from "../../lib/format";
 import { dayAfter, visitDates } from "./visitDates";
+import { readyToInvoice } from "./work";
 import { browserWork } from "./sampleWork";
 
 it("uses the original day rather than accumulating a February adjustment", () => {
@@ -122,4 +123,34 @@ it("keeps an early or duplicate booking out of drafts and allows a second stop",
   expect(board.jobs().some(j => j.visit.visit_id === later.visit_id && j.visit.status === "scheduled")).toBe(true);
   expect(board.jobs().filter(j => j.visit.route_id === visit.route_id && j.visit.status === "completed")
     .map(j => j.visit.visit_id)).toEqual([visit.visit_id]);
+});
+
+it("keeps a moved installation with its sold hours, location and single invoice in Sales", () => {
+  const board = browserWork("enterprise_mfg");
+  expect(board.jobs()).toEqual([]);
+  const sale = {
+    line: { order_id: "SO-82", line_no: 20, unit: "hr" }, customerId: "JUNE", customer: "June Moreno",
+    description: "Installation", terms: 0, quantity: "8", rate: "95", currency: "USD",
+  };
+  const day = todayIsoDate();
+  const input = {
+    source: "job", name: sale.description, customer_id: sale.customerId, sales_line: sale.line,
+    price: "760", visit_date: dayAfter(day, 1), crew_id: "East crew", crew_instructions: "Use the side gate",
+    location: "Shop", notes: "Confirm overtime", start_time: "09:00:00",
+  } as const;
+  const visit = board.schedule(input, sale);
+  expect(() => board.schedule(input, sale)).toThrow(/booked visit/);
+  expect(() => board.invoice(visit.visit_id, day)).toThrow();
+  board.move([visit.visit_id], input.visit_date, day, { crew_id: "West crew", start_time: "09:15:00" });
+  board.complete(visit.visit_id);
+  const [job] = board.jobs();
+  expect(job).toMatchObject({
+    name: sale.description, customer: sale.customer, location: "Shop", subtotal: "760.00", terms_days: 0,
+    lines: [{ unit_price: "95", quantity: "8" }],
+    visit: { crew_id: "West crew", status: "completed", notes: "Confirm overtime",
+      appointment: { start_time: "09:15:00", sales_line: sale.line, crew_instructions: "Use the side gate" } },
+  });
+  expect(readyToInvoice(job)).toBe(false);
+  expect(() => board.invoice(visit.visit_id, day)).toThrow();
+  expect(board.invoices()).toEqual([]);
 });

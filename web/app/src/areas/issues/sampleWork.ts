@@ -2,11 +2,11 @@ import { dayAfter, visitDates, visitTime } from "./visitDates";
 import { sampleIssues } from "./sampleIssues";
 import { todayIsoDate } from "../../lib/format";
 import type { LiveServiceCustomer } from "../books/components/ServiceCrmPanel";
-import type { ScheduleInput } from "./ScheduleVisit";
+import type { ScheduleInput, VisitOrder } from "./ScheduleVisit";
 import type { Job, VisitAssignment } from "./work";
 import seed from "../../../../../crates/samples/src/service_board.json";
 
-export function browserWork() {
+export function browserWork(profile: Parameters<typeof sampleIssues>[1] = "local_service") {
   const jobs: Job[] = [];
   const bills = new Map<string, {
     invoice_id: string; customer_name: string; customer_id: string; date: string; due_date: string;
@@ -14,7 +14,7 @@ export function browserWork() {
     payments: { date: string; amount: string }[];
   }>();
   const today = todayIsoDate();
-  const { issues, members, details, addProject, addIssue, addComment } = sampleIssues(today);
+  const { issues, members, details, addProject, addIssue, addComment } = sampleIssues(today, profile);
   const customers = new Map<string, LiveServiceCustomer>();
   const key = (text: string) => text.trim().replace(/\s+/g, " ").toLowerCase();
   const checkSlot = (job: Job, date: string) => {
@@ -53,17 +53,22 @@ export function browserWork() {
     selected.forEach(job => checkSlot(job, to));
     selected.forEach(job => { job.visit.visit_date = to; });
   };
-  const schedule = (input: ScheduleInput) => {
+  const schedule = (input: ScheduleInput, sale?: VisitOrder) => {
     const previous = jobs.find((job) => job.visit.route_id === input.route_id);
+    if (previous?.visit.appointment?.sales_line || input.sales_line && (
+        !sale || input.repeat || jobs.some(({visit}) => {
+          const booked = visit.appointment?.sales_line;
+          return booked?.order_id === input.sales_line?.order_id && booked?.line_no === input.sales_line?.line_no;
+        }))) throw new Error("Open the booked visit to change its date or crew.");
     const id = String(jobs.length + 101);
     const customerId = previous?.visit.customer_id ?? input.customer_id ?? "CUST-" + id;
     const existing = customers.get(customerId);
-    if (!existing && input.customer_id) throw new Error("Choose an active customer.");
-    if (!existing && input.customer && [...customers.values()].some(c => key(c.name) === key(input.customer!))) {
+    if (!existing && input.customer_id && !sale) throw new Error("Choose an active customer.");
+    if (!existing && !sale && input.customer && [...customers.values()].some(c => key(c.name) === key(input.customer!))) {
       throw new Error(`Choose ${input.customer} from your existing customers.`);
     }
     const customer: LiveServiceCustomer = existing ? structuredClone(existing) : {
-      customer_id: customerId, name: input.customer!, phone: input.phone, payment_terms_days: input.payment_terms_days ?? 15, properties: [],
+      customer_id: customerId, name: sale?.customer ?? input.customer!, phone: input.phone, payment_terms_days: sale?.terms ?? input.payment_terms_days ?? 15, properties: [],
     };
     const site = previous?.visit.property_id ?? input.property_id;
     const label = input.location?.trim() || customer.name;
@@ -81,11 +86,11 @@ export function browserWork() {
       visit: {
         visit_id: id, route_id: input.route_id ?? "JOB-" + id, customer_id: customerId, property_id: propertyId,
         visit_date: input.visit_date, status: "scheduled", notes: input.notes, crew_id: input.crew_id, duration_minutes: 0,
-        appointment: { project_key: input.project_key, start_time: input.start_time, crew_instructions: input.crew_instructions },
+        appointment: { sales_line: input.sales_line, project_key: input.project_key, start_time: input.start_time, crew_instructions: input.crew_instructions },
       },
       name, customer: customer.name, location: location === customer.name ? "" : location,
-      currency: "USD", terms_days: customer.payment_terms_days ?? 15,
-      lines: [{ description: name, quantity: "1", unit_price: price, amount: price }], issues: [],
+      currency: sale?.currency ?? "USD", terms_days: customer.payment_terms_days ?? 15,
+      lines: [{ description: name, quantity: sale?.quantity ?? "1", unit_price: sale?.rate ?? price, amount: price }], issues: [],
       subtotal: price, tax_amount: "0", total: price,
     };
     const dates = visitDates(input.visit_date, input.repeat);
@@ -107,29 +112,31 @@ export function browserWork() {
     if (linked(id).some(({ issue }) => issue.status_category !== "done")) throw new Error("Resolve the open tickets before completing this visit.");
     visit.status = "completed";
   };
-  const project = addProject(seed.project);
-  const visit = schedule({
-    source: "job", ...seed.visit, crew_id: seed.visit.crew, project_key: project.key, visit_date: today,
-  });
-  const blocker = addIssue({
-    project_key: project.key, ...seed.blocker, priority: "high", due_date: today,
-    initial_links: [{ kind: "domain_entity", entity_kind: "service_visit", entity_id: visit.visit_id, label: seed.visit.name }],
-  });
-  addComment(blocker, seed.blocker.reply, seed.blocker.contact);
-  for (const item of seed.issues) addIssue({ ...item, project_key: project.key }, item.status);
-  for (const { daysAgo, nextWeek, ...entry } of [
-    { name: "Weekly Residential Mow & Edge", customer: "Marcus & Elena Henderson", location: "418 Maple Creek Dr",
-      price: "75", daysAgo: 6, start_time: "10:30:00", nextWeek: true },
-    { name: "Weekly Commercial Grounds Maintenance", customer: "Oakridge Dental Plaza", location: "1250 Commerce Pkwy",
-      price: "220", daysAgo: 5, start_time: "11:30:00", nextWeek: true },
-    { name: "Biweekly Lawn & Bed Care", customer: "Priya Patel Residence", location: "882 Birchwood Ln",
-      price: "85", daysAgo: 2, start_time: "09:30:00" },
-    { name: "Weekly HOA Turf & Trim", customer: "Riverview HOA Commons", location: "200 Riverwalk Blvd",
-      price: "340", daysAgo: 1, start_time: "08:00:00" },
-  ]) {
-    const stop = schedule({ ...entry, source: "job", crew_id: "North crew", project_key: project.key,
-      visit_date: dayAfter(today, -daysAgo), repeat: nextWeek ? { cadence: "weekly", count: 2 } : undefined });
-    complete(stop.visit_id);
+  if (profile === "local_service") {
+    const project = addProject(seed.project);
+    const visit = schedule({
+      source: "job", ...seed.visit, crew_id: seed.visit.crew, project_key: project.key, visit_date: today,
+    });
+    const blocker = addIssue({
+      project_key: project.key, ...seed.blocker, priority: "high", due_date: today,
+      initial_links: [{ kind: "domain_entity", entity_kind: "service_visit", entity_id: visit.visit_id, label: seed.visit.name }],
+    });
+    addComment(blocker, seed.blocker.reply, seed.blocker.contact);
+    for (const item of seed.issues) addIssue({ ...item, project_key: project.key }, item.status);
+    for (const { daysAgo, nextWeek, ...entry } of [
+      { name: "Weekly Residential Mow & Edge", customer: "Marcus & Elena Henderson", location: "418 Maple Creek Dr",
+        price: "75", daysAgo: 6, start_time: "10:30:00", nextWeek: true },
+      { name: "Weekly Commercial Grounds Maintenance", customer: "Oakridge Dental Plaza", location: "1250 Commerce Pkwy",
+        price: "220", daysAgo: 5, start_time: "11:30:00", nextWeek: true },
+      { name: "Biweekly Lawn & Bed Care", customer: "Priya Patel Residence", location: "882 Birchwood Ln",
+        price: "85", daysAgo: 2, start_time: "09:30:00" },
+      { name: "Weekly HOA Turf & Trim", customer: "Riverview HOA Commons", location: "200 Riverwalk Blvd",
+        price: "340", daysAgo: 1, start_time: "08:00:00" },
+    ]) {
+      const stop = schedule({ ...entry, source: "job", crew_id: "North crew", project_key: project.key,
+        visit_date: dayAfter(today, -daysAgo), repeat: nextWeek ? { cadence: "weekly", count: 2 } : undefined });
+      complete(stop.visit_id);
+    }
   }
 
   return {
@@ -137,7 +144,7 @@ export function browserWork() {
     invoices: () => structuredClone([...bills.values()].reverse()),
     invoice(id: string, date: string) {
       const job = jobs.find(({ visit }) => visit.visit_id === id);
-      if (!job || job.visit.status !== "completed" || job.visit.billed_invoice_id || Number(job.total) <= 0) {
+      if (!job || job.visit.status !== "completed" || job.visit.appointment?.sales_line || job.visit.billed_invoice_id || Number(job.total) <= 0) {
         throw new Error("Choose a completed visit that hasn’t been invoiced.");
       }
       if (!date || date < job.visit.visit_date) throw new Error("Choose the visit date or later.");

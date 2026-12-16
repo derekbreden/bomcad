@@ -3,11 +3,11 @@ import { createPortal } from "react-dom";
 import { useId, useState, type FormEvent } from "react";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
-import { formatShortDate, todayIsoDate } from "../../lib/format";
+import { formatMoney, formatShortDate, todayIsoDate } from "../../lib/format";
 import { SearchSelect } from "../books/components/SearchSelect";
 import type { LiveServiceCustomer } from "../books/components/ServiceCrmPanel";
 import { CreateProjectModal } from "./IssueModals";
-import { sampleWork, serviceLocation, useServiceCustomers, type Job, type Visit, type useWork } from "./work";
+import { sampleWork, trialWork, serviceLocation, type SalesVisitLine, useServiceCustomers, type Job, type Visit, type useWork } from "./work";
 
 type Work = ReturnType<typeof useWork>;
 
@@ -35,7 +35,20 @@ export function ProjectField({ work, value, onChange, required = false }: {
   );
 }
 
+export interface VisitOrder {
+  line: SalesVisitLine;
+  customer: string;
+  customerId: string;
+  terms: number;
+  currency: string;
+  description: string;
+  quantity: string;
+  rate: string;
+  location?: string;
+}
+
 export type ScheduleInput = {
+  sales_line?: SalesVisitLine;
   source: "job" | "route";
   route_id?: string;
   name?: string;
@@ -60,10 +73,10 @@ function customerLabel(customer: LiveServiceCustomer) {
   return customer.email || customer.phone || customer.billing_address?.street || customer.properties[0]?.label;
 }
 
-export function ScheduleVisit({ work, previous, onClose, onSaved, date, crew, initialCadence, initialCustomerId, initialPropertyId }: {
+export function ScheduleVisit({ work, previous, sale, onClose, onSaved, date, crew, initialCadence, initialCustomerId, initialPropertyId }: {
   date?: string; crew?: string;
   initialCadence?: VisitSeries["cadence"]; initialCustomerId?: string; initialPropertyId?: string;
-  work: Work; previous?: Job; onClose: () => void; onSaved: (id: string, visit: Visit) => void;
+  work: Work; previous?: Job; sale?: VisitOrder; onClose: () => void; onSaved: (id: string, visit: Visit) => void;
 }) {
   const { tenant, refresh } = work;
   const [first, setFirst] = useState(() => date ?? (previous ? "" : todayIsoDate()));
@@ -83,7 +96,7 @@ export function ScheduleVisit({ work, previous, onClose, onSaved, date, crew, in
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const formId = useId();
-  const customers = useServiceCustomers(tenant, !previous);
+  const customers = useServiceCustomers(tenant, !previous && !sale);
   const choices = (customers.data ?? []).filter(c => c.active !== false).sort((a,b) => a.name.localeCompare(b.name));
   const newAccount = creating || choices.length === 0;
   const customer = newAccount ? undefined : choices.find(c => c.customer_id === customerId);
@@ -93,7 +106,8 @@ export function ScheduleVisit({ work, previous, onClose, onSaved, date, crew, in
   const address = customer?.billing_address;
   const billing = address && [address.street, address.street2, address.city, address.state, address.postal_code].filter(Boolean).join(", ");
   const sites = customer?.properties ?? [];
-  const customerReady = !!previous || (!customers.isError && !customers.isLoading && !matches.length && (!!customer || newAccount));
+  const sold = sale && (Number(sale.quantity) * Number(sale.rate)).toFixed(2);
+  const customerReady = !!sale || !!previous || (!customers.isError && !customers.isLoading && !matches.length && (!!customer || newAccount));
   const submit = async (e: FormEvent<HTMLFormElement>) => {
     if (e.target !== e.currentTarget) return;
     e.preventDefault();
@@ -102,7 +116,10 @@ export function ScheduleVisit({ work, previous, onClose, onSaved, date, crew, in
     const text = (name: string) => String(form.get(name) ?? "").trim();
     const time = text("time");
     const args: ScheduleInput = {
-      ...(previous ? { source: "route", route_id: previous.visit.route_id } : {
+      ...(sale ? {
+        source: "job", customer_id: sale.customerId, name: sale.description, price: sold,
+        location: text("location"), sales_line: sale.line,
+      } : previous ? { source: "route", route_id: previous.visit.route_id } : {
         source: "job", name: text("job"), price, taxable: !noCharge && !!text("taxable"),
         location: text("location") || undefined,
         ...(customer ? { customer_id: customerId, property_id: text("property") || undefined } :
@@ -114,7 +131,7 @@ export function ScheduleVisit({ work, previous, onClose, onSaved, date, crew, in
     };
     setBusy(true); setError("");
     try {
-      const visit = sampleWork ? (await sampleWork).schedule(args) : await bomcadApi.booksOp<Visit>(tenant, "books.service.visits.schedule", args);
+      const visit = sampleWork ? (await trialWork(tenant)).schedule(args, sale) : await bomcadApi.booksOp<Visit>(tenant, "books.service.visits.schedule", args);
       await refresh();
       onSaved(visit.visit_id, visit);
     } catch (err) {
@@ -123,14 +140,23 @@ export function ScheduleVisit({ work, previous, onClose, onSaved, date, crew, in
     }
   };
   return (
-    <DrawerModal open onClose={() => !busy && onClose()} title={previous ? "Schedule another visit" : initialCadence ? "Schedule visits" : "New job"}
-      subtitle={previous && `${previous.name} · ${previous.customer}`} variant="drawer" width="md" testId="schedule-visit"
+    <DrawerModal open onClose={() => !busy && onClose()} title={sale ? "Schedule work" : previous ? "Schedule another visit" : initialCadence ? "Schedule visits" : "New job"}
+      subtitle={sale ? sale.customer + " · " + sale.line.order_id : previous && `${previous.name} · ${previous.customer}`} variant="drawer" width="md" testId="schedule-visit"
       footer={<>
         <button className="btn btn-ghost" disabled={busy} onClick={onClose}>Cancel</button>
         <button className="btn btn-primary" form={formId} disabled={busy || !customerReady || !ready || !first}>{busy ? "Scheduling…" : repeat && ready ? `Schedule ${count} visits` : "Schedule visit"}</button>
       </>}>
       <form id={formId} className="work-form" onChange={() => setError("")} onSubmit={(e) => void submit(e)}>
-        {!previous && <>
+        {sale && <div className="work-form">
+          <div className="work-note">
+            <strong>{sale.description}</strong>
+            <p>{sale.quantity} {sale.line.unit} × {formatMoney(sale.rate, sale.currency)} · {formatMoney(sold!, sale.currency)} on this order</p>
+          </div>
+          <label className="field">Service location
+            <input className="input" name="location" defaultValue={sale.location} required pattern=".*\S.*" />
+          </label>
+        </div>}
+        {!previous && !sale && <>
           <label className="field">Job name<input className="input" name="job" autoFocus required maxLength={160} pattern=".*\S.*" /></label>
           {customers.isError ? <p role="alert">Couldn’t load customers. <button type="button" className="btn-link" onClick={() => void customers.refetch()}>Try again</button></p>
             : customers.isLoading ? <span className="cell-muted">Loading customers…</span> : <>
@@ -198,7 +224,7 @@ export function ScheduleVisit({ work, previous, onClose, onSaved, date, crew, in
           <label className="field">Visit date<input className="input" name="date" type="date" value={first} onChange={event => setFirst(event.target.value)} required /></label>
           <label className="field">Start time (optional)<input className="input" name="time" type="time" defaultValue={previous?.visit.appointment?.start_time?.slice(0,5)} /></label>
         </div>
-        <div className="form-grid">
+        {!sale && <div className="form-grid">
           <label className="field">Repeat<select className="select" value={cadence}
             onChange={event => setCadence(event.target.value as typeof cadence)}>
             <option value="">Just once</option>
@@ -208,7 +234,7 @@ export function ScheduleVisit({ work, previous, onClose, onSaved, date, crew, in
           </select></label>
           {cadence && <label className="field">Total visits<input type="number" min={2} max={52} step={1}
             className="input" value={count} onChange={event => setCount(event.target.value)} required /></label>}
-        </div>
+        </div>}
         {last && <span className="cell-muted">Last visit · {formatShortDate(last, true)}</span>}
         <label className="field">Assigned to<input className="input" name="crew" list={formId+"-crews"} placeholder="Person or crew"
           defaultValue={previous?.visit.crew_id ?? crew} /></label>

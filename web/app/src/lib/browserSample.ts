@@ -18,13 +18,13 @@ export function browserStart(params: URLSearchParams) {
 
 export function sampleAt(page: DestinationId, tenant?: string | null, project?: string) {
   if (tenant === sampleCompanies.smb_general.slug &&
-      ["ops.inventory", "ops.sales", "ops.quotes", "books.money-in"].includes(page)) {
+      ["ops.inventory", "ops.sales", "ops.quotes", "books.money-in", "work.jobs", "work.issues", "work.projects"].includes(page)) {
     return sampleCompany("smb_general");
   }
   const factory = tenant === sampleCompanies.enterprise_mfg.slug;
   const manufacturer = factory || tenant === sampleCompanies.hardware_d2c.slug;
   if ((page === "work.issues" && (project ? project === "ENG" : manufacturer)) ||
-      (manufacturer && ["eng.materials", "ops.inventory", "ops.sales", "ops.quotes"].includes(page))) {
+      (manufacturer && ["eng.materials", "ops.inventory", "ops.sales", "ops.quotes", "work.jobs", "work.projects"].includes(page))) {
     return sampleCompany(factory ? "enterprise_mfg" : "hardware_d2c");
   }
   const profile = sampleStart(page)?.sample ?? studioFor(page)?.sample;

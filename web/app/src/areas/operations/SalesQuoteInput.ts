@@ -6,6 +6,7 @@ export interface QuoteEntry {
   description: string;
   quantity: string;
   price: string | null;
+  cost?: string;
   unit: string;
 }
 

@@ -1,0 +1,17 @@
+.sales-service { display: grid; gap: 10px; margin-block: 12px; }
+.sales-service-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--line-default);
+  border-radius: var(--radius-md);
+  padding: 14px;
+}
+.sales-service-line > div { display: grid; gap: 5px; justify-items: start; min-width: 0; }
+.sales-service-line strong { font-size: 14px; overflow-wrap: anywhere; }
+.sales-service-line span, .sales-service-line small { font-size: 13px; line-height: 1.45; }
+.sales-service-line small { color: var(--ink-secondary); overflow-wrap: anywhere; }
+@media print { .sales-service { display: none !important; } }

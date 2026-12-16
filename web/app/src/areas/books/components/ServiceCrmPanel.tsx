@@ -25,7 +25,8 @@ import { visitTerms } from "../../issues/visitDates";
 import { emitNavHints } from "../../../lib/navHints";
 import { ScheduleVisit } from "../../issues/ScheduleVisit";
 import { VisitProof } from "../../issues/VisitProof";
-import { jobStatus, useWork, visitWhen, type Visit } from "../../issues/work";
+import { RecordLink } from "../../../components/RecordLink";
+import { jobStatus, readyToInvoice, useWork, visitWhen, type Visit } from "../../issues/work";
 import { useAppState } from "../../../state/AppStateContext";
 import "../../issues/work.css";
 
@@ -410,7 +411,9 @@ export function ServiceCrmPanel({ customers, onVisit }: ServiceCrmPanelProps) {
                     </div>}
                   </td>
                   <td data-label="Status">{jobStatus(job)}</td>
-                  <td data-label="Invoice">{v.status === "completed" ?
+                  <td data-label="Invoice">{v.appointment?.sales_line ?
+                    <RecordLink kind="sales_order" id={v.appointment.sales_line.order_id} />
+                    : v.billed_invoice_id || readyToInvoice(job) ?
                     <button type="button" className="btn-link" onClick={() => work.reviewInvoice(v)}>{v.billed_invoice_id ?? "Review draft"}</button> : "—"}</td>
                   <td data-label="Photo"><VisitProof job={job} />
                     {canLog && <label className="btn btn-ghost">

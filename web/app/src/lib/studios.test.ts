@@ -46,6 +46,14 @@ describe("Studio navigation", () => {
     expect(sampleAt("ops.inventory")).toEqual(sampleCompany("enterprise_mfg"));
   });
 
+  it.each(["smb_general", "enterprise_mfg", "hardware_d2c"] as const)("keeps %s sales visits with their order", profile => {
+    const seller = sampleCompany(profile);
+    for (const page of ["work.jobs", "work.projects", "work.issues", "ops.inventory", "ops.sales", "ops.quotes"] as const) {
+      expect(sampleAt(page, seller.slug)).toEqual(seller);
+    }
+    expect(sampleAt("work.jobs")).toEqual(sampleCompany("local_service"));
+  });
+
   it("keeps service invoices in the same company as the job, including a direct link", () => {
     const before = window.location.href;
     try {

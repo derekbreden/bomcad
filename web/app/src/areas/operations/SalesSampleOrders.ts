@@ -1,3 +1,4 @@
+import type { Job } from "../issues/work";
 import type { QueryClient } from "@tanstack/react-query";
 import { todayIsoDate } from "../../lib/format";
 import type {
@@ -104,6 +105,7 @@ export function refreshSampleSupply(client: QueryClient, tenant: string, company
     ?.items.filter(r => !r.archived).map(r => r.data) ?? [];
   const items = current<ItemRecord>("items");
   const boms = current<BomRecord>("boms");
+  const visits = client.getQueriesData<Job[]>({ queryKey: ["service-jobs", tenant] })[0]?.[1] ?? [];
   const builds: Record<string, BuildPart[]> = {};
   const initial = original<SalesOrdersReadinessSummaryResponse>(client, readyKey);
   const summary = { ...initial, by_order: { ...initial.by_order } };
@@ -130,6 +132,16 @@ export function refreshSampleSupply(client: QueryClient, tenant: string, company
       const kind = items.find(item => item.id === line.item_id)?.kind;
       const short = nonStock(kind) ? "0" : decimal(Math.max(0, qty - available));
       if (!nonStock(kind)) allocate(plant, qty);
+      const pending = qty > 0 && kind === "service" && visits.find(({visit}) => {
+        const sold = visit.appointment?.sales_line;
+        return sold?.order_id === id && sold.line_no === line.line_no && visit.status !== "completed";
+      });
+      if (pending) blockers.push({
+        line_no: line.line_no, code: "SERVICE_VISIT", department: "Operations", severity: "error",
+        title: `${line.description} · Job ${pending.visit.visit_id} is scheduled for ${pending.visit.visit_date}`,
+        detail: `Complete the visit before recording delivery of line ${line.line_no}.`,
+        suggested_action: "Open the job to check the appointment, crew and any open tickets.",
+      });
       if (short !== "0") blockers.push({
         line_no: line.line_no, code: "STOCK_PARTIAL_SHORTAGE", department: "Operations", severity: "error",
         title: `${line.item_id} · ${short} ${line.unit} short`,

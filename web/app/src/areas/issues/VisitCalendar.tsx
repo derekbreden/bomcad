@@ -5,7 +5,7 @@ import { bomcadApi, formatApiError } from "../../api/client";
 import { countOf, formatShortDate, todayIsoDate } from "../../lib/format";
 import { dayAfter, visitTime } from "./visitDates";
 import { CrewRoute, useCrewRoutes } from "./CrewRoute";
-import { jobStatus, sampleWork, type Job, type VisitAssignment, type useWork } from "./work";
+import { jobStatus, sampleWork, trialWork, type Job, type VisitAssignment, type useWork } from "./work";
 
 const weekday = new Intl.DateTimeFormat("en", { weekday: "short", timeZone: "UTC" });
 const weekOf = (date: string) => dayAfter(date, -((new Date(date + "T00:00:00Z").getUTCDay() + 6) % 7));
@@ -13,7 +13,7 @@ const weekOf = (date: string) => dayAfter(date, -((new Date(date + "T00:00:00Z")
 type Work = ReturnType<typeof useWork>;
 
 async function changeVisits(work: Work, ids: string[], from: string, to: string, assignment?: VisitAssignment) {
-  if (sampleWork) (await sampleWork).move(ids, from, to, assignment);
+  if (sampleWork) (await trialWork(work.tenant)).move(ids, from, to, assignment);
   else await bomcadApi.booksOp(work.tenant, "books.service.visits.move", { visit_ids: ids, from, to, assignment });
   await work.refresh();
 }

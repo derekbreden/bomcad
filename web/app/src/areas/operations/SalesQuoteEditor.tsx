@@ -72,7 +72,7 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, origin
     draft ? { part: draft.partId, quantity: String(draft.quantity), unit: draft.unit, description: draft.description, price: draft.unitPrice }
       : !live && source === "design" ? makeEntry(sampleValve ?? items[0], sampleValve ? "30" : "1") : makeEntry(),
     ...original?.lines.slice(1).map(l => ({ part: l.item_id || "", quantity: l.qty, unit: l.unit,
-      price: l.unit_price, description: l.description })) ?? [],
+      price: l.unit_price, description: l.description, cost: String(l.configuration_json?.estimated_unit_cost ?? "") })) ?? [],
   ]);
   const [importing, setImporting] = useState(source === "sheet" || source === "inquiry");
   const [paste, setPaste] = useState("");
@@ -121,13 +121,14 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, origin
     const chosen = entry.price ?? suggested;
     const unit = amount(chosen);
     const quantity = amount(entry.quantity);
-    const unitCost = amount(price?.unit_cost ?? item?.standard_unit_cost_6dp ?? null);
+    const unitCost = amount(item ? price?.unit_cost ?? item.standard_unit_cost_6dp ?? null : entry.cost ?? null);
+    const invalidCost = !item && !!entry.cost && (!/^\d+(?:\.\d{1,6})?$/.test(entry.cost) || !Number.isFinite(unitCost * quantity));
     const cost = i === 0 && study ? study.materialCost === null ? NaN : study.materialCost + Number(extra)
       : quantity * unitCost;
     const total = Number((unit * quantity).toFixed(2));
     const valid = !!entry.description.trim() && quantity > 0 && Number.isFinite(total)
       && /^\d+(\.\d{1,2})?$/.test(chosen) && !lookup.isFetching;
-    return { item, suggested, chosen, unit, total, valid, cost, unitCost, lookup };
+    return { item, suggested, chosen, unit, total, valid, cost, unitCost, lookup, invalidCost };
   });
   const subtotal = priced.reduce((sum, p) => sum + p.total, 0);
   const cost = priced.reduce((sum, p) => sum + p.cost, 0);
@@ -138,6 +139,7 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, origin
   const issue = problem || (!customer ? "Choose a customer." : validUntil < today ? "Choose a current or future date."
     : shipDate && shipDate < today ? "Choose today or a future ship date."
     : study && extra && (!/^\d+(\.\d{1,2})?$/.test(extra) || !Number.isFinite(Number(extra))) ? "Enter other costs in dollars and cents."
+    : priced.some(p => p.invalidCost) ? "Check the private cost per unit. Use a positive amount or zero, or leave it blank."
     : checking ? "Checking prices…" : !complete ? "Include a description, positive quantity and unit price on every line." : "");
   const update = (index: number, change: Partial<QuoteEntry>) => {
     setError("");
@@ -170,7 +172,7 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, origin
       line_total: priced[i].total.toFixed(2), taxable: true,
       ...(i === 0 && study ? revisionLine({
         ...study, description: entry.description.trim(), unitPrice: priced[i].unit.toFixed(2),
-      }, extra, shipDate) : !live && Number.isFinite(priced[i].unitCost)
+      }, extra, shipDate) : (!live || !entry.part) && Number.isFinite(priced[i].unitCost)
         ? { configuration_json: { estimated_unit_cost: priced[i].unitCost.toFixed(6) } } : {}),
     }));
     if (!study && shipDate) {
@@ -249,7 +251,7 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, origin
   return (
     <>
     {newItemFor !== null && <NewQuoteItem live={live} tenant={tenant} company={company}
-      name={entries[newItemFor].description} price={priced[newItemFor].chosen} unit={entries[newItemFor].unit}
+      name={entries[newItemFor].description} estimate={entries[newItemFor].cost} price={priced[newItemFor].chosen} unit={entries[newItemFor].unit}
       onClose={() => setNewItemFor(null)} onCreated={(item) => {
         const line = entries[newItemFor];
         setCreatedItems((current) => [...current, item]);
@@ -325,7 +327,7 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, origin
           const fromDrawing = item?.cad_file || item?.cad_part_id;
           return <div className="sq-line" role="group" aria-label={`Line ${i + 1}`} key={i}>
             <label className="sq-field sq-product">Item
-              <select className="input" data-testid={`quote-item-${i}`} disabled={!!revision && i === 0} value={entry.part} onChange={(e) => update(i, { ...makeEntry(items.find((it) => it.id === e.target.value), entry.quantity), previousLine: undefined })}>
+              <select className="input" data-testid={`quote-item-${i}`} disabled={!!revision && i === 0} value={entry.part} onChange={(e) => update(i, { ...makeEntry(items.find((it) => it.id === e.target.value), entry.quantity), cost: undefined, previousLine: undefined })}>
                 <option value="">Custom description</option>
                 {items.map((it) => <option key={it.id} value={it.id}>{it.sku || it.id} · {it.name}</option>)}
               </select>
@@ -347,11 +349,17 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, origin
               unitCost={lookup.isFetching ? NaN : priced[i].cost / amount(entry.quantity)}
               stock={stock.isError || stock.isFetching ? [] : (stock.data?.parts ?? []) as MultiPlantPartDto[]}
               useLast={price => update(i, {price})}/>}
-            {!item && <div className="sq-source">
+            {!item && <div className="sq-source sq-unlisted">
               <label>Unit <select aria-label={`Unit for line ${i + 1}`} value={entry.unit} className="select"
                 onChange={e => update(i, {unit: e.target.value})}>
                 {VALID_UNITS.map(unit => <option key={unit}>{unit}</option>)}
               </select></label>
+              <label className="sq-cost">
+                <LockKeyhole size={12} /> Cost per {entry.unit}
+                <input className="input" inputMode="decimal" placeholder="Unknown" value={entry.cost ?? ""}
+                  aria-label={`Private cost per ${entry.unit} for line ${i + 1}`} aria-invalid={priced[i].invalidCost}
+                  onChange={e => update(i, {cost: e.target.value})} />
+              </label>
               {(!live || canAddItems) && <button type="button" className="btn-link" onClick={() => setNewItemFor(i)}>+ New catalog item</button>}
             </div>}
             {item && (!revision || i > 0) && <div className="sq-source">
@@ -384,7 +392,7 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, origin
               </button>}
           </>}
           <dl>
-            <dt>{study ? "Known costs" : "Cost"}</dt><dd>{Number.isFinite(cost) && complete ? formatMoney(cost) : "—"}</dd>
+            <dt>{study ? "Known costs" : "Estimated cost"}</dt><dd>{Number.isFinite(cost) && complete ? formatMoney(cost) : "—"}</dd>
             <dt>{study ? "After costs" : "Gross profit"}</dt><dd>{Number.isFinite(cost) && complete ? formatMoney(subtotal - cost) : "—"}</dd>
             <dt>{study ? "Est. margin" : "Margin"}</dt><dd>{margin !== null && complete ? `${margin.toFixed(1)}%` : "—"}</dd>
           </dl>

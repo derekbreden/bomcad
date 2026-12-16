@@ -96,6 +96,7 @@ import { recordSampleQuote, sampleQuoteOrder, saveSampleOrder } from "./SalesSam
 import { SampleShipment } from "./SampleShipment";
 import { repeatOrderKey } from "./repeatOffer";
 import { OrderMargin } from "./OrderMargin";
+import { SalesService } from "./SalesService";
 import { SampleBuild } from "./SampleBuild";
 import { ProductionBuild } from "./ProductionBuild";
 import { SalesQuoteReview } from "./SalesQuoteReview";
@@ -1946,7 +1947,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   const tierAward = awardQuoteTarget?.mode === "mutually_exclusive_qty_breaks";
   const missingAwardItems = awardQuoteTarget?.source !== "sales_quote" ? [] :
     tierAward && !awardQuoteTarget.lines.length
-      ? [{ line_no: 10, unit: "ea", unit_price: awardQuoteTarget.qtyOptions[0]?.unitPrice, description: awardQuoteTarget.title }]
+      ? [{ line_no: 10, unit: "ea", unit_price: awardQuoteTarget.qtyOptions[0]?.unitPrice, description: awardQuoteTarget.title, configuration_json: null }]
       : awardQuoteTarget.lines.filter((line) => !line.item_id && !line.configured_sku);
   const newAwardItem = missingAwardItems.find(line => line.line_no === addAwardPart);
   const [awardSelectedQty, setAwardSelectedQty] = useState("50");
@@ -2424,6 +2425,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   }, [customersQuery.data, focusedAccount.data, liveAuthenticated]);
   const liveItems = useMemo(() => itemsQuery.data?.items ?? [], [itemsQuery.data]);
   const kinds = useMemo(() => new Map(liveItems.map(item => [item.id, item.data.kind])), [liveItems]);
+  const hasService = (order: ExtendedSalesOrderRecord) => order.lines.some(line => kinds.get(line.item_id) === "service");
   const includesWork = (order: ExtendedSalesOrderRecord) => order.lines.some(line => nonStock(kinds.get(line.item_id)));
   const livePlants = useMemo(() => plantsQuery.data?.items ?? [], [plantsQuery.data]);
   const orderLoading = salesOrdersQuery.isLoading || customersQuery.isLoading || itemsQuery.isLoading || plantsQuery.isLoading;
@@ -2685,8 +2687,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         dateInvalid);
     const ready = !closed && !blocked && !awaiting && (rowReadiness?.can_ship ?? !isLiveServerConnected);
     const sortBucket = blocked ? 0 : needsReview ? 1 : awaiting ? 2 : ready ? 3 : !closed ? 4 : 5;
-    const label = blocked ? "Blocked" : awaiting ? "Awaiting stock" : needsReview ? "Needs review"
-      : ready ? "Ready to ship" : humanOrderStatus(ord.status).label;
+    const label = blocked && rowReadiness?.top_blocker_code === "SERVICE_VISIT" ? "Visit scheduled" : blocked ? "Blocked" : awaiting ? "Awaiting stock" : needsReview ? "Needs review"
+      : ready ? (hasService(ord) ? "Service order" : "Ready to ship") : humanOrderStatus(ord.status).label;
     return {
       closed,
       rowReadiness,
@@ -5371,7 +5373,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             {
               label: cls.awaiting ? "Ship (awaiting stock)" : cls.blocked
                 ? `Ship (Blocked · ${cls.errorCount})`
-                : "Ship Order",
+                : includesWork(ord) ? "Record delivery" : "Ship Order",
               disabled: !cls.ready,
               title: cls.awaiting ? blockerSubline : cls.blocked ? rowBlockerTip : cls.ready ? "Post outbound shipment" : "Checking stock",
               onClick: () => openShipDrawerFor(ord),
@@ -5541,7 +5543,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                   ["blocked", "Blocked", orderFilterCounts.blocked],
                   ["awaiting", "Awaiting stock", orderFilterCounts.awaiting],
                   ["needs_review", "Needs review", orderFilterCounts.needsReview],
-                  ["ready", "Ready to ship", orderFilterCounts.ready],
+                  ["ready", salesOrderEntries.some(entry => hasService(entry.data)) ? "Ready for delivery" : "Ready to ship", orderFilterCounts.ready],
                   ["closed", "Shipped", orderFilterCounts.closed],
                 ] as const
               )
@@ -6264,11 +6266,14 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             const money = (amount: string) => formatMoney(amount, activeSelectedOrder.currency);
             const statusMeta = humanOrderStatus(activeSelectedOrder.status);
             const shipClosed = isOrderClosedStatus(activeSelectedOrder.status);
+            const service = hasService(activeSelectedOrder);
             const isPartiallyShippedOrder = isOrderPartiallyShipped(activeSelectedOrder);
             const expectedDate = activeDiagnostics?.awaiting_production_until;
             const receipts = activeDiagnostics?.line_availability?.flatMap((a) => a.expected_receipts ?? []) ?? [];
             const blockers = (activeDiagnostics?.blockers ?? []) as ExtendedSalesOrderBlocker[];
             const openErrors = blockers.filter((b) => b.severity === "error" && !b.scheduled_for);
+            const scheduled = openErrors.filter(b => b.code === "SERVICE_VISIT");
+            const onlyVisits = scheduled.length > 0 && scheduled.length === openErrors.length;
             const readiness = activeDiagnostics ?? readinessByOrder[activeSelectedOrder.id];
             const detailErrCount = activeDiagnostics?.blockers ? openErrors.length : (readiness?.error_count ?? 0);
             const detailWarnCount = activeDiagnostics
@@ -6290,7 +6295,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             const awaitingBuild = buildLine !== undefined && openErrors.some(
               b => b.code === "STOCK_PARTIAL_SHORTAGE" && b.line_no === buildLine,
             );
-            const displayBlockers = (() => {
+            const detailBlockers = (() => {
               if (awaitingBuild) return blockers.filter(
                 b => b.code !== "STOCK_PARTIAL_SHORTAGE" || b.line_no !== buildLine,
               );
@@ -6335,6 +6340,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               }
               return out;
             })();
+            const displayBlockers = detailBlockers.filter(b => b.code !== "SERVICE_VISIT");
             const canReleaseMto =
               caps.can_release_production || caps.can_edit_planning_params || caps.is_admin;
 
@@ -6412,7 +6418,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               testId: string;
               onClick: () => void;
             } | null => {
-              if (shipClosed || !shipBlocked) return null;
+              if (shipClosed || !shipBlocked || onlyVisits) return null;
               if (expectedDate && receipts.length) {
                 return {
                   kind: "production",
@@ -6596,7 +6602,9 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                         <div className="drawer-amount num" style={{ marginTop: 0 }}>
                           {formatMoney(orderTotal, activeSelectedOrder.currency)}
                         </div>
-                        {shipBlocked ? (
+                        {onlyVisits ? (
+                          <span className="status-signal neutral"><span className="dot" />Visit scheduled</span>
+                        ) : shipBlocked ? (
                           <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                             <span className={`status-signal ${expectedDate ? "warn" : "err"}`}>
                               <span className="dot" />
@@ -6617,6 +6625,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                               </span>
                             )}
                           </div>
+                        ) : !shipClosed && activeDiagnostics?.can_ship && service ? (
+                          <span className="status-signal neutral"><span className="dot" />Service order</span>
                         ) : !shipClosed && activeDiagnostics?.can_ship && detailWarnCount > 0 ? (
                           <span className="status-signal warn">
                             <span className="dot" />
@@ -6706,7 +6716,13 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                         </button>
                       )}
 
-                      {!shipClosed && shipBlocked && !primaryNextStep && (
+                      {!shipClosed && !inBrowserSample && onlyVisits && caps.can_post_stock && stockItem &&
+                        activeSelectedOrder.lines.some(line => !nonStock(kinds.get(line.item_id)) && Number(line.qty_ordered) > Number(line.qty_shipped ?? 0)) &&
+                        <button type="button" className="btn" onClick={() => openShipDrawerFor({
+                          ...activeSelectedOrder,
+                          lines: activeSelectedOrder.lines.filter(line => !nonStock(kinds.get(line.item_id))),
+                        })}><Truck size={13} /> Ship materials</button>}
+                      {!shipClosed && shipBlocked && !primaryNextStep && !onlyVisits && (
                         <span
                           className="status-signal err"
                           title={shipTooltip}
@@ -6852,6 +6868,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                     </div>
                     )}
 
+                    {service && <SalesService order={activeSelectedOrder} kinds={kinds} customer={custName}
+                      key={"service-" + activeSelectedOrder.id} location={formatPostalAddress(activeSelectedOrder.ship_to ?? custObj?.shipping_address)}/>}
                     {inBrowserSample ? <SampleBuild order={activeSelectedOrder}/> :
                       !shipClosed && !!activeSelectedOrder.lines[0]?.configuration_json?.study &&
                         <ProductionBuild key={"build-" + activeSelectedOrder.id} order={activeSelectedOrder}/>}
@@ -6994,7 +7012,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                     >
                       {diagnosticsQuery.isLoading ? null : activeDiagnostics ? (
                         <>
-                          {!shipClosed && !shipBlocked && activeDiagnostics.can_ship && (
+                          {!service && !shipClosed && !shipBlocked && activeDiagnostics.can_ship && (
                             <div
                               data-testid="so-ready-to-ship-banner"
                               style={{
@@ -10966,6 +10984,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
 
       {newAwardItem && <NewQuoteItem live={isLiveServerConnected} lockUnit tenant={activeTenant} company={activeCompany}
         name={newAwardItem.description} unit={newAwardItem.unit} price={newAwardItem.unit_price}
+        estimate={String(newAwardItem.configuration_json?.estimated_unit_cost ?? "")}
         onClose={() => setAddAwardPart(null)} onCreated={(item) => {
           setAwardParts(parts => ({ ...parts, [newAwardItem.line_no]: item.id }));
           setAddAwardPart(null);
@@ -11117,7 +11136,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
           setShipErrorBanner(null);
         }}
         title={`${shipOrderTarget && includesWork(shipOrderTarget) ? "Record delivery for" : "Ship order"} ${shipOrderTarget?.id ?? ""}`}
-        subtitle="Posting reduces stock on hand and records the cost of goods sold."
+        subtitle={shippingLines.some(line => line.work) ? "Confirm only the work completed and items delivered." : "Posting reduces stock on hand and records the cost of goods sold."}
         width="lg"
         testId="ship-sales-order-drawer"
         footer={

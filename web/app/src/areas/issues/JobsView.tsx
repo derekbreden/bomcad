@@ -7,7 +7,7 @@ import { useOpenRecord } from "../../components/RecordLink";
 import { formatMoney, todayIsoDate } from "../../lib/format";
 import { usePageAddress } from "../../lib/usePageAddress";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
-import { jobSearchText, jobStatus, readyToInvoice, sampleWork, workBoard, useWork, visitWhen, type Job } from "./work";
+import { jobSearchText, jobStatus, readyToInvoice, sampleWork, trialWork, workBoard, useWork, visitWhen, type Job } from "./work";
 import { visitTerms } from "./visitDates";
 import { ProjectField, ScheduleVisit } from "./ScheduleVisit";
 import "./work.css";
@@ -98,7 +98,7 @@ export function JobsView() {
             </div>
             {active && <div className="work-selection">
               <button className="btn-link work-back" onClick={() => setSelected("")}><ArrowLeft size={14} />Jobs</button>
-              <JobDetail key={active.visit.visit_id} work={work} job={active} onSchedule={() => setSchedule(active)} onComplete={() => { setSelected(active.visit.visit_id); setFilter(Number(active.total) > 0 ? "To invoice" : "All jobs"); }} />
+              <JobDetail key={active.visit.visit_id} work={work} job={active} onSchedule={() => setSchedule(active)} onComplete={() => { setSelected(active.visit.visit_id); setFilter(!active.visit.appointment?.sales_line && Number(active.total) > 0 ? "To invoice" : "All jobs"); }} />
             </div>}
           </div>
         )}
@@ -121,6 +121,7 @@ function JobDetail({ job, work, onComplete, onSchedule }: { onSchedule: () => vo
   const state = jobStatus(job);
   const blocker = issues.find((i) => i.open);
   const complete = visit.status === "completed";
+  const sale = visit.appointment?.sales_line;
   const scheduled = visit.status === "scheduled";
   const submit = async (operation: () => Promise<void>) => {
     setError(""); setSaving(true);
@@ -129,7 +130,7 @@ function JobDetail({ job, work, onComplete, onSchedule }: { onSchedule: () => vo
     finally { setSaving(false); }
   };
   const finish = () => submit(async () => {
-    if (sampleWork) (await sampleWork).complete(visit.visit_id);
+    if (sampleWork) (await trialWork(tenant)).complete(visit.visit_id);
     else await bomcadApi.booksOp(tenant, "books.service.visits.complete", { visit_id: visit.visit_id });
     await refresh();
     onComplete();
@@ -154,7 +155,9 @@ function JobDetail({ job, work, onComplete, onSchedule }: { onSchedule: () => vo
         <div><dt>Visit</dt><dd>{visitWhen(visit)}</dd></div>
         <div><dt>Assigned to</dt><dd>{visit.crew_id ?? "Unassigned"}</dd></div>
         <div><dt>Agreed price</dt><dd className="num">{Number(job.subtotal) === 0 ? "No charge" : formatMoney(job.subtotal, job.currency)}</dd></div>
-        {Number(job.total) > 0 && <div><dt>Payment</dt><dd>{visitTerms(job.terms_days)}</dd></div>}
+        {sale && job.lines[0] ? <div><dt>On order {sale.order_id}</dt>
+          <dd>{Number(job.lines[0].quantity)} {sale.unit} × {formatMoney(job.lines[0].unit_price, job.currency)}</dd></div>
+          : Number(job.total) > 0 && <div><dt>Payment</dt><dd>{visitTerms(job.terms_days)}</dd></div>}
       </dl>
       {scheduled && work.canSchedule && visit.appointment && <button type="button" className="btn-link"
         style={{ justifySelf: "start" }} onClick={() => setEditing(true)}>Edit visit</button>}
@@ -202,7 +205,13 @@ function JobDetail({ job, work, onComplete, onSchedule }: { onSchedule: () => vo
           {visit.billed_invoice_id ? "Open invoice" : "Review draft"} <ArrowRight size={14} />
         </button>
       </div>}
-      {work.canSchedule && !scheduled && <button className="btn-link" style={{justifySelf: "start"}} onClick={onSchedule}><Plus size={14} />Schedule another visit</button>}
+      {sale && <div className="work-line work-row">
+        <div><small>Bill with the order</small><h3>{sale.order_id} · Line {sale.line_no}</h3></div>
+        <button className={complete ? "btn btn-primary" : "btn-link"} onClick={() => openRecord("sales_order", sale.order_id)}>
+          Open order <ArrowRight size={14} />
+        </button>
+      </div>}
+      {work.canSchedule && !scheduled && !sale && <button className="btn-link" style={{justifySelf: "start"}} onClick={onSchedule}><Plus size={14} />Schedule another visit</button>}
       {project && <button className="work-related" onClick={() => openProject(project.key)}>
         <span><small>Project</small>{project.name}</span><ChevronRight size={16} />
       </button>}
