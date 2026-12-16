@@ -126,6 +126,8 @@ class Workflow(NamedTuple):
     keywords: str
     steps: tuple[tuple[str, str, str], ...]
     start: str = ""
+    tool: str = ""
+    image: str = ""
 
 
 WORKFLOWS = {
@@ -178,27 +180,16 @@ WORKFLOWS = {
         start="sales",
     ),
     "step-viewer": Workflow(
-        "cad", "STEP viewer", "Open a STEP file in your browser",
-        "Turn the assembly, isolate a part and read its size in inches or millimeters. Your file stays on this device.",
+        "cad", "Online STEP viewer", "STEP viewer",
+        "Turn parts and assemblies in 3D and measure them in inches or millimeters.",
         "3d cad viewer stp solidworks 3mf gltf obj stl dimensions measurement files AP214 AP242",
-        (
-            ("cad-step", "Check the whole assembly", "Choose Open model and select a .step or .stp file. The practice bracket has ten solids. Together they measure 120.0 × 80.0 × 59.8 mm."),
-            ("cad-step-cover", "Pick the orange cover", "Select the cover to measure it on its own. It’s 50 × 70 mm and 3 mm thick. Switch to inches to check it against a supplier’s drawing. Choose Show all to return to the assembly."),
-        ),
+        (), tool="step-viewer", image="cad-step",
     ),
     "mounting-plate": Workflow(
-        "cad", "Mounting plates", "Will the new mounting plate fit?",
-        "Design a rectangular plate in your browser. Start with a DXF or use the motor mount below. Check the hole pattern and download the solid, cut profile and shop drawing for free.",
+        "cad", "Mounting plate designer", "Mounting plate designer",
+        "Lay out the holes and download a DXF cut profile, STEP solid, or shop drawing.",
         "mounting plate CAD design maker generator DXF STEP plate hole pattern spacing edge distance bolt circle PCD adapter mating flange pins machine shop dimensions coordinate drilling",
-        (
-            ("cad-plate", "Start with the bolt pattern", "The 160 × 100 mm plate has four 6.6 mm holes over 6 mm pins. Choose Mating pins to see their positions. For your own DXF, use Open drawing and choose a rectangle with circles. Enter the thickness and check the material."),
-            ("cad-plate-pin", "Try moving H1", "Set X to 16.2. The bolt still enters, but the radial gap falls to 0.1 mm. The drawing calls for 0.15 mm, so the plate needs another adjustment. Set X back to 16."),
-            ("cad-plate-pattern", "Adapt the plate to a pump flange", "Choose Bolt pattern. Enter a pitch circle or open the pump flange DXF under Mating drawing. Rotate it 90° and set the pin diameter to 5 mm. Four holes line up with 0.25 mm of radial clearance. Choose Use pattern to keep them, or Back to plate to try the cable hole instead."),
-            ("cad-plate-revise", "Add a cable hole", "Choose Add hole, click the plate and set H6 to X 42, Y 40, diameter 9. Change Rev to B. Or open the revision B design file above. A teammate or agent can edit that same file, and you can check the changes before using it."),
-            ("cad-plate-solid", "Hand over the solid", "Choose 3D solid to turn the part over. STEP carries the plate and cylindrical through holes. DXF carries the flat cut profile in millimetres. Save design keeps the editable dimensions, pins and clearance rules."),
-            ("cad-plate-sheet", "Give the shop the coordinates", "Set the quantity to 12 and choose Shop drawing. Each center is measured from the lower left. Print the sheet or save it as a PDF. For production, choose Use with BOM, select the matching stock and submit your revision for review."),
-        ),
-        start="plate",
+        (), start="plate", tool="mounting-plate", image="cad-plate",
     ),
     "machining-quote": Workflow(
         "cad", "Machine shop quotes", "How much for one adapter, a dozen or fifty?",
@@ -321,6 +312,12 @@ WORKFLOWS = {
         ),
         start="billing",
     ),
+    "invoice-maker": Workflow(
+        "books", "Free printable invoice maker", "Invoice maker",
+        "Bill a finished job. Download a customer PDF and keep an editable invoice without an account.",
+        "free invoice maker no sign up printable PDF invoice template electrical electrician contractor labor materials billing finished job phone browser",
+        (), start="billing", tool="invoice", image="open-service-invoice",
+    ),
     "counter-sales": Workflow(
         "bom", "Counter sales", "Can I ring up a part right from the shelf?",
         "A rider wants a rear light. Take a cash payment, print a gift receipt and find the sale again in Books.",
@@ -378,15 +375,10 @@ WORKFLOWS = {
         ),
     ),
     "quoting-software": Workflow(
-        "sales", "Free printable electrical estimate template", "Write and track your estimates",
-        "Fill in your job and price labor, cable or outlets. Print or save a customer copy without signing up. See a finished estimate for a garage outlet.",
+        "sales", "Free printable electrical estimate template", "Electrical estimate",
+        "Price labor and materials. Print or download a customer PDF and keep the estimate to revise later.",
         "electrical electrician contractor printable estimate template quote labor materials price request follow up",
-        (
-            ("service-quote", "Price the job and print a copy", "Fill in an estimate with separate lines for labor and materials. On the customer copy, choose Print or save PDF."),
-            ("estimate-request", "Write down the request", "Open Willow Court’s request to replace two sprinkler heads. To try one of your own, choose Save a request. Add the date you promised if you gave the customer one."),
-            ("estimate-requests", "Pick it up when you’re ready to price", "Find it under Estimates to price. Start quote carries the customer and job into a draft. Add the price there and review the copy the customer will see."),
-        ),
-        start="service-estimates",
+        (), start="service-estimates", tool="estimate", image="service-quote",
     ),
     "capital-requests": Workflow(
         "tickets", "Capital requests", "Would you still approve the lift?",

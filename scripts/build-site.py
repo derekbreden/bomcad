@@ -86,7 +86,11 @@ def wordmark():
     return WORDMARK.format(paths=group.replace('fill="#1F2629"', 'fill="currentColor"').replace("\n", ""))
 
 
-def header(prefix, current, route=None):
+def header(prefix, current, route=None, tool=False):
+    brand = f'<a class="brand" href="{prefix or "./"}"><img src="{prefix}brand/mark.svg" width="28" height="28" alt="">{wordmark()}<span class="visually-hidden">Bomcad home</span></a>'
+    if tool:
+        return f'<header class="tool-site"><div class="bar">{brand}<a href="{prefix}erp/">All workflows</a></div></header>'
+
     def item(href, label, key):
         here = ' aria-current="page"' if key == current else ""
         return f'<a href="{prefix}{href}"{here}>{label}</a>'
@@ -99,8 +103,7 @@ def header(prefix, current, route=None):
         trial = f'<details class="trial"><summary class="button">Try in browser <span aria-hidden="true">⌄</span></summary>{studios.entrances(prefix)}</details>'
     return (
         '<header class="site">\n<div class="bar">\n'
-        f'<a class="brand" href="{prefix or "./"}"><img src="{prefix}brand/mark.svg" width="28" height="28" alt="">{wordmark()}<span class="visually-hidden">Bomcad home</span></a>\n'
-        '<nav aria-label="Site">'
+        + brand + '\n<nav aria-label="Site">'
         + item("#studios", "Studios", "studios")
         + item("erp/", "Workflows", "erp")
         + item("samples/", "Samples", "samples")
@@ -114,8 +117,16 @@ def header(prefix, current, route=None):
     )
 
 
-def footer(prefix, current, route=None):
+def footer(prefix, current, route=None, tool=False):
     get = studios.invitation(route or current) + "#get" if current in studios.STUDIOS else "#get"
+    if tool:
+        studio = studios.STUDIOS[current].name
+        return f"""<footer class="tool-site tool-footer"><nav class="bar" aria-label="Bomcad">
+  <a href="{prefix}{current}/">Bomcad {studio}</a>
+  <a href="{prefix}{get}">Download Bomcad</a>
+  <a href="{prefix}privacy/">Privacy</a>
+</nav></footer>"""
+
     return (
         '<footer class="site">\n<div class="bar">\n'
         f'<p>Made by Derek Bredensteiner · <a class="maker" href="{MAKER}">derekbreden.com</a>. Free software under the <a href="{REPO}/blob/main/LICENSE">MIT license</a>.</p>\n'
@@ -134,9 +145,10 @@ def footer(prefix, current, route=None):
     )
 
 
-def page(title, description, prefix, current, body, extra="", route=None):
+def page(title, description, prefix, current, body, extra="", route=None, tool=False):
+    tool_assets = f' data-tool-assets="{prefix}try/"' if tool else ""
     return f"""<!doctype html>
-<html lang="en">
+<html lang="en"{tool_assets}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -148,9 +160,9 @@ def page(title, description, prefix, current, body, extra="", route=None):
 </head>
 <body>
 <a class="skip" href="#content">Skip to content</a>
-{header(prefix, current, route)}
+{header(prefix, current, route, tool)}
 {body}
-{footer(prefix, current, route)}
+{footer(prefix, current, route, tool)}
 </body>
 </html>
 """

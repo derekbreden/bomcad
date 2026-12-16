@@ -310,6 +310,7 @@ pub fn record_customer_credit_v3(
         due_date: req.date,
         customer_id: req.customer_id.clone(),
         customer_name: req.customer_name.clone(),
+        customer_document: None,
         shipment_id: None,
         estimate_id: None,
         revenue_account: revenue,

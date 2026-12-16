@@ -1,0 +1,58 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createRoot } from "react-dom/client";
+import type { GuestSalesRecord } from "./areas/operations/guest/guestSalesRecord";
+import "./styles/tokens.css";
+import "./styles/app.css";
+
+function openSalesKind(target: HTMLElement, record: GuestSalesRecord, persisted: boolean) {
+  const otherTool = record.kind !== target.dataset.publicWorkflow;
+  if (persisted && otherTool) {
+    const url = new URL(record.kind === "invoice" ? "../invoice-maker/" : "../quoting-software/", window.location.href);
+    url.hash = new URLSearchParams({ open: record.id }).toString();
+    window.location.assign(url);
+    return;
+  }
+  const intro = target.previousElementSibling;
+  const heading = intro?.querySelector("h1");
+  const summary = intro?.querySelector("p");
+  if (heading) heading.textContent = record.kind === "invoice" ? "Invoice maker" : "Electrical estimate";
+  if (summary) summary.hidden = otherTool;
+}
+
+async function workflow(target: HTMLElement) {
+  const tool = target.dataset.publicWorkflow;
+  switch (tool) {
+    case "estimate":
+    case "invoice": {
+      const { GuestSales } = await import("./areas/operations/guest/GuestSales");
+      return <GuestSales kind={tool} onOpenKind={(record, persisted) => openSalesKind(target, record, persisted)}/>;
+    }
+    case "step-viewer":
+    case "mounting-plate": {
+      const { PublicCad } = await import("./areas/engineering/PublicCad");
+      return <PublicCad tool={tool}/>;
+    }
+    default:
+      throw new Error("Unknown public workflow");
+  }
+}
+
+const target = document.querySelector<HTMLElement>("[data-public-workflow]");
+if (target) {
+  const appearance = window.matchMedia("(prefers-color-scheme: dark)");
+  const applyAppearance = () => {
+    document.documentElement.dataset.theme = appearance.matches ? "dark" : "light";
+  };
+  applyAppearance();
+  appearance.addEventListener("change", applyAppearance);
+
+  void workflow(target)
+    .then(content => {
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      createRoot(target).render(<QueryClientProvider client={client}>{content}</QueryClientProvider>);
+    })
+    .catch(() => {
+      const status = target.querySelector("[role='status']");
+      if (status) status.textContent = "The tool couldn’t load. Reload the page to try again.";
+    });
+}

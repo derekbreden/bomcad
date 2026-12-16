@@ -244,8 +244,8 @@ pub fn render_books_estimate_by_id(
 ) -> DocsResult<PdfArtifact> {
     let company = resolve_and_enforce_read(db, caller, query.company.as_deref())?;
     let ws = open_books_workspace(db, tenant_dir, &company)?;
-    let bytes = render_estimate_pdf(&ws, estimate_id)?;
-    Ok(pdf_artifact(bytes, &format!("estimate-{}", estimate_id.trim())))
+    let (filename, bytes) = render_estimate_pdf(&ws, estimate_id)?;
+    Ok(pdf_artifact(bytes, &filename))
 }
 
 pub fn render_bank_reconciliation(

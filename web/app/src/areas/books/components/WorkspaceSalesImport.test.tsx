@@ -1,0 +1,104 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { guestSalesFile, newGuestSale, reviewGuestSale, type GuestSalesRecord } from "../../operations/guest/guestSalesRecord";
+import { workspaceSalesRequest } from "../workspaceSalesCopy";
+import { WorkspaceSalesImport } from "./WorkspaceSalesImport";
+
+vi.mock("../../../state/AppStateContext", () => ({ useAppState: () => ({
+  activeTenant: "shop",
+  activeTenantObj: { companies: ["EAST"] },
+  isLiveServerConnected: true,
+  liveAuthenticated: true,
+}) }));
+
+afterEach(() => vi.unstubAllGlobals());
+
+function sale() {
+  const record = newGuestSale("estimate");
+  return reviewGuestSale({ ...record, draft: {
+    ...record.draft,
+    seller: "Marigold Electric",
+    customer: "Hawthorn Homes",
+    job: "Garage outlet",
+    lines: [{ description: "Install outlet", unit: "hr", quantity: "2", unitPrice: "90" }],
+  } });
+}
+
+function renderImport(record: GuestSalesRecord, saved?: GuestSalesRecord) {
+  const savedPayload = saved && workspaceSalesRequest(saved, "WEST", {
+    id: "CUST-HAWTHORN-LLC", name: "Hawthorn Homes LLC",
+  }).payload;
+  const posted = vi.fn();
+  const fetch = vi.fn(async (url: string, options?: RequestInit) => {
+    const path = String(url).split("?")[0];
+    let data: unknown = {};
+    if (path.endsWith("/books.estimates.list")) {
+      data = saved?.kind === "estimate" ? [savedPayload] : [];
+    } else if (path.endsWith("/books.invoices.list")) {
+      data = { invoices: saved?.kind === "invoice" ? [savedPayload] : [] };
+    } else if (path.endsWith("/master/customers")) {
+      data = { items: [
+        { id: "CUST-HAWTHORN", data: { name: "Hawthorn Homes" } },
+        { id: "CUST-HAWTHORN-LLC", data: { name: "Hawthorn Homes LLC" } },
+      ] };
+    } else if (path.endsWith("/books.estimates.create") || path.endsWith("/books.invoices.create")) {
+      posted(JSON.parse(String(options?.body)));
+    }
+    return new Response(JSON.stringify({ ok: true, data }), { headers: { "Content-Type": "application/json" } });
+  });
+  vi.stubGlobal("fetch", fetch);
+  render(<QueryClientProvider client={new QueryClient()}>
+    <WorkspaceSalesImport open onOpenChange={vi.fn()} onSaved={vi.fn()}
+      tenant="shop" company="WEST" companyName="Marigold Electric" currency="USD"
+      canSaveEstimate canPostInvoice />
+  </QueryClientProvider>);
+  fireEvent.change(screen.getByLabelText("Bomcad editable copy"), {
+    target: { files: [{ text: async () => guestSalesFile(record) }] },
+  });
+  return { posted, fetch };
+}
+
+it("uses a saved customer only after selection and preserves the editable copy", async () => {
+  const estimate = sale();
+  const { posted, fetch } = renderImport(estimate);
+  await screen.findByRole("option", { name: "Hawthorn Homes" });
+  const picker = screen.getByLabelText("Customer in Books");
+  expect(picker).toHaveValue("");
+  const guestCustomer = workspaceSalesRequest(estimate, "WEST").payload.customer_id;
+  const invoice = reviewGuestSale(newGuestSale("invoice", estimate));
+  expect(workspaceSalesRequest(invoice, "WEST").payload.customer_id).toBe(guestCustomer);
+  expect(guestCustomer).not.toBe("CUST-HAWTHORN");
+  expect(fetch.mock.calls.some(([url]) => String(url).includes("/master/customers?company=WEST"))).toBe(true);
+
+  fireEvent.change(picker, { target: { value: "CUST-HAWTHORN-LLC" } });
+  fireEvent.change(picker, { target: { value: "" } });
+  expect(picker).toHaveValue("");
+  fireEvent.change(picker, { target: { value: "CUST-HAWTHORN-LLC" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save estimate" }));
+  await waitFor(() => expect(posted).toHaveBeenCalledWith(expect.objectContaining({
+    company: "WEST",
+    customer_id: "CUST-HAWTHORN-LLC",
+    customer_name: "Hawthorn Homes LLC",
+    customer_document: expect.objectContaining({ editable_copy: JSON.parse(guestSalesFile(estimate)) }),
+  })));
+});
+
+it.each(["estimate", "invoice"] as const)("keeps the customer from an earlier %s", async first => {
+  const estimate = sale();
+  const invoice = reviewGuestSale(newGuestSale("invoice", estimate));
+  const saved = first === "estimate" ? estimate : invoice;
+  const next = first === "estimate" ? invoice : estimate;
+  const { posted } = renderImport(next, saved);
+  await screen.findByText(`Customer from the saved ${first}`);
+  expect(screen.queryByLabelText("Customer in Books")).toBeNull();
+  const submit = screen.getByRole("button", { name: next.kind === "invoice" ? "Post invoice" : "Save estimate" });
+  expect(submit).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Use Hawthorn Homes LLC" }));
+  fireEvent.click(submit);
+  await waitFor(() => expect(posted).toHaveBeenCalledWith(expect.objectContaining({
+    customer_id: "CUST-HAWTHORN-LLC",
+    customer_name: "Hawthorn Homes LLC",
+    estimate_id: estimate.id,
+  })));
+});

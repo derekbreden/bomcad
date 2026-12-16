@@ -24,15 +24,19 @@ export function inventoryValue(quantity: bigint, unitCost: bigint, digits: numbe
   return rounded(quantity * unitCost, 10n ** BigInt(12 - digits));
 }
 
-export function saleTotals(quantity: string, price: string, rate: string, currency: string) {
-  const digits = currencyMinorUnits(currency);
+export function lineMinorUnits(quantity: string, price: string, digits: number) {
   const units = decimal(quantity, 6);
   const minor = decimal(price, digits);
+  return units && minor !== null ? rounded(units * minor, 1000000n) : null;
+}
+
+export function saleTotals(quantity: string, price: string, rate: string, currency: string) {
+  const digits = currencyMinorUnits(currency);
+  const subtotal = lineMinorUnits(quantity, price, digits);
   const percent = decimal(rate, 4);
-  if (!units || !minor || percent === null || percent > 1000000n) return;
-  const subtotal = rounded(units * minor, 1000000n);
+  if (!subtotal || percent === null || percent > 1000000n) return;
   const tax = rounded(subtotal * percent, 1000000n);
-  if (!subtotal || subtotal + tax > Number.MAX_SAFE_INTEGER) return;
+  if (subtotal + tax > Number.MAX_SAFE_INTEGER) return;
   return { subtotal: moneyString(subtotal, digits), tax: moneyString(tax, digits), paid: moneyString(subtotal + tax, digits) };
 }
 

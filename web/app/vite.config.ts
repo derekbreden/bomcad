@@ -65,7 +65,7 @@ function createViewerStaticMiddleware() {
       next();
       return;
     }
-    const ext = path.extname(candidate).toLowerCase();
+    const ext = path.extname(pathname).toLowerCase();
     res.statusCode = 200;
     res.setHeader("Content-Type", VIEWER_MIME_TYPES[ext] ?? "application/octet-stream");
     res.setHeader("Cache-Control", "no-cache");
@@ -122,11 +122,11 @@ function serveBomcadViewerPlugin(): Plugin {
   };
 }
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   base: basePath,
   plugins: [react(), serveBomcadViewerPlugin()],
   server: {
-    fs: { allow: [".", "../viewer", "../../docs/brand", "../../examples/ranch-monitor/cad", "../../crates/samples/src/bike_shop.json", "../../crates/samples/src/service_board.json", "../../crates/samples/src/software_project.json"] },
+    fs: { allow: [".", "../viewer", "../../docs/brand", "../../examples/ranch-monitor/cad", "../../crates/docs-pdf/fonts", "../../crates/samples/src/bike_shop.json", "../../crates/samples/src/service_board.json", "../../crates/samples/src/software_project.json"] },
     host: "127.0.0.1",
     port: 5173,
     strictPort: false,
@@ -151,6 +151,7 @@ export default defineConfig({
     sourcemap: false,
     target: "es2022",
     rollupOptions: {
+      input: mode === "site" ? ["index.html", "public-workflow.html"] : undefined,
       output: {
         manualChunks: {
           "vendor-react": ["react", "react-dom"],
@@ -160,4 +161,4 @@ export default defineConfig({
       },
     },
   },
-});
+}));

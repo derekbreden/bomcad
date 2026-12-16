@@ -29,16 +29,16 @@ jobs:
       - name: Refresh the model contributions from Git history
         run: python3 scripts/build-site.py --credits-only
 
-      - name: Build the desktop interface and its CAD examples
+      - name: Build the browser app and CAD reader
         working-directory: web/app
         run: |
           npm ci --no-audit --no-fund
-          npm exec -- vite build
+          npm exec -- vite build --mode site
 
-      - name: Stage the browser sample
+      - name: Stage the browser app
         run: |
           npm --prefix step ci --ignore-scripts --omit=dev --no-audit --no-fund
-          bash scripts/stage-browser-sample.sh
+          python3 scripts/stage-browser-app.py
 
       - name: Configure Pages
         uses: actions/configure-pages@v5

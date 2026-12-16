@@ -13,6 +13,7 @@ import { bomcadApi, formatApiError, getStoredBearerToken, setStoredBearerToken }
 import { BUSINESS_TYPES } from "../lib/businessTypes";
 import { slugifyTenant } from "../lib/format";
 import { returnPage } from "../lib/returnPage";
+import { salesWorkspaceTenant } from "../lib/salesWorkspaceTransfer";
 import { hasExplicitInitialRoute, useAppState } from "../state/AppStateContext";
 import { YourNameField } from "./YourNameField";
 import type { BusinessProfile, TenantSummary } from "../types/domain";
@@ -126,7 +127,8 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
     hydrateAuthSession(me);
     if (companies.length > 0) {
       setTenants(companies);
-      const chosen = companies.find((t) => t.slug === activeTenant) ?? companies[0];
+      const requested = salesWorkspaceTenant() ?? activeTenant;
+      const chosen = companies.find(t => t.slug === requested) ?? companies[0];
       setActiveTenant(chosen.slug);
       if (!hasExplicitInitialRoute()) {
         navigate(returnPage(chosen, me));

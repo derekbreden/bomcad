@@ -1,5 +1,6 @@
 import { stockUnit, unitOptions } from "../../lib/stockUnits";
 import type { CustomerRecord, ItemRecord, QuoteLineRecord } from "../../types/domain";
+import type { CustomerDocument } from "../books/workspaceSalesCopy";
 
 export type QuoteStart = "change" | "blank" | "sheet" | "inquiry" | "design" | "tiers";
 export type QuoteSeed = { customerId: string; title: string };
@@ -48,6 +49,7 @@ export interface UnifiedQuoteRow {
   paymentDays?: number;
   offerKey?: string;
   seller?: string;
+  customerDocument?: CustomerDocument;
   printableJob?: string;
   customerRequest?: string;
   buyerNote?: string;

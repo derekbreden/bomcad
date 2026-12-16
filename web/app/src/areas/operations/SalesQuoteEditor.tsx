@@ -1,11 +1,10 @@
 import { useState } from "react";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
-import { ArrowRight, FileUp, LockKeyhole, Plus, Trash2 } from "lucide-react";
+import { ArrowRight, FileUp, LockKeyhole, Plus } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { NewCustomer, NewQuoteItem } from "./SalesQuoteRecords";
 import { formatMoney, todayIsoDate } from "../../lib/format";
 import { inBrowserSample } from "../../lib/browserSample";
-import { unitOptions } from "../../lib/stockUnits";
 import type { ItemRecord, BomRecord, QuoteLineRecord, SalesOrderRecord, SalesPriceLookupResponse } from "../../types/domain";
 import { MachiningFields } from "../engineering/MachiningFields";
 import { machineCost, savedMachine, type MachineTime } from "../engineering/machineTime";
@@ -26,12 +25,7 @@ import { CorrectionTerms } from "./QuoteCorrection";
 import { normalizeOrderUnit, nonStock } from "./SalesQuoteModel";
 import { makeEntry, readInquiry, readQuoteSheet, type QuoteEntry } from "./SalesQuoteInput";
 import type { QuoteSeed, QuoteStart, SalesCustomer, SalesItem, UnifiedQuoteRow } from "./SalesQuoteModel";
-
-const commonQuoteUnits = new Set(["ea", "hr"]);
-const quoteUnitOptions = [
-  ...unitOptions.filter(unit => commonQuoteUnits.has(unit.value)),
-  ...unitOptions.filter(unit => !commonQuoteUnits.has(unit.value)),
-];
+import { QuoteLineDescription, QuoteLinePriceFields, QuoteLineUnit } from "./SalesLineFields";
 
 interface EditorProps {
   tenant: string;
@@ -416,8 +410,8 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
         {entries.map((entry, i) => {
           const { item, suggested, chosen, total, valid, lookup } = priced[i];
           const fromDrawing = item?.cad_file || item?.cad_part_id;
-          const description = <input aria-label={`Description ${i + 1}`} placeholder="Description shown on the quote" className="input sq-description" value={entry.description}
-            onChange={(e) => update(i, { description: e.target.value })} />;
+          const description = <QuoteLineDescription index={i} labeled={serviceEstimate} value={entry.description}
+            onChange={description => update(i, { description })} />;
           const catalog = <label className="sq-field sq-product">Item
             <select className="input" data-testid={`quote-item-${i}`} disabled={!!revision && i === 0} value={entry.part} onChange={(e) => update(i, { ...makeEntry(items.find((it) => it.id === e.target.value), entry.quantity), cost: undefined, previousLine: undefined, recorded: undefined })}>
               <option value="">Custom description</option>
@@ -434,17 +428,11 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
             {(!live || canAddItems) && <button type="button" className="btn-link" onClick={() => setNewItemFor(i)}>+ New catalog item</button>}
           </>;
           return <div className={serviceEstimate ? "sq-line sq-service-line" : "sq-line"} role="group" aria-label={`Line ${i + 1}`} key={i}>
-            {serviceEstimate ? <label className="sq-field sq-description">Description{description}</label> : catalog}
-            <label className="sq-field">Qty · {normalizeOrderUnit(entry.unit)}
-              <input className="input" inputMode="decimal" readOnly={!!draft && i === 0} value={entry.quantity} onChange={(e) => update(i, { quantity: e.target.value })} data-testid={`quote-qty-${i}`}/>
-            </label>
-            <label className="sq-field">Unit price
-              <input className="input" inputMode="decimal" data-testid={`quote-price-${i}`} placeholder={lookup.isFetching ? "Checking…" : "0.00"}
-                value={chosen} onChange={(e) => update(i, { price: e.target.value })}/>
-            </label>
-            <div className="sq-field sq-money">Amount<strong>{valid ? formatMoney(total) : "—"}</strong></div>
-            <button type="button" className="btn sq-remove" disabled={entries.length < 2 || (!!revision && i === 0)} aria-label={`Remove line ${i + 1}`}
-              onClick={() => setEntries(entries.filter((_, j) => i !== j))}><Trash2 size={14} /></button>
+            {serviceEstimate ? description : catalog}
+            <QuoteLinePriceFields index={i} quantity={entry.quantity} unit={entry.unit} unitPrice={chosen}
+              total={valid ? formatMoney(total) : "—"} checkingPrice={lookup.isFetching} quantityReadOnly={!!draft && i === 0}
+              onQuantity={quantity => update(i, { quantity })} onUnitPrice={price => update(i, { price })}
+              onRemove={entries.length < 2 || (!!revision && i === 0) ? undefined : () => setEntries(entries.filter((_, j) => i !== j))} />
             {!serviceEstimate && description}
             {repeat && <PriceComparison tracked={!nonStock(item?.kind)} order={repeat} entries={entries} entry={entry}
               current={lookup.isFetching ? NaN : priced[i].unit}
@@ -453,10 +441,7 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
               recorded={priced[i].recorded} onRate={recorded => update(i, {recorded})}
               useLast={price => update(i, {price})}/>}
             {!item && <div className="sq-source sq-unlisted">
-              <label>Unit <select aria-label={`Unit for line ${i + 1}`} value={entry.unit} className="select"
-                onChange={e => update(i, {unit: e.target.value})}>
-                {quoteUnitOptions.map(unit => <option key={unit.value} value={unit.value}>{unit.label}</option>)}
-              </select></label>
+              <QuoteLineUnit index={i} value={entry.unit} onChange={unit => update(i, { unit })} />
               {!serviceEstimate && costFields}
             </div>}
             {serviceEstimate && <details className="sq-inquiry sq-line-options" open={!!item || priced[i].invalidCost}>

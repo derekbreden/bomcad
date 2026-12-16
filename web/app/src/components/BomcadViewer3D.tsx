@@ -13,6 +13,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { bomcadApi } from "../api/client";
+import { workbenchAsset } from "../lib/workbenchAsset";
 import type { ThemeMode } from "../types/domain";
 
 export interface BomcadViewerBounds {
@@ -143,7 +144,8 @@ export interface BomcadViewer3DProps {
   onError?: (message: string, detail?: { message?: string; src?: string }) => void;
 }
 
-const VIEWER_SCRIPT_URLS = ["./viewer/bomcad-viewer.js", "/viewer/bomcad-viewer.js"];
+const VIEWER_SCRIPT = "viewer/bomcad-viewer.js";
+const VIEWER_SCRIPT_URLS = [workbenchAsset(VIEWER_SCRIPT), "/" + VIEWER_SCRIPT];
 let viewerModuleLoadPromise: Promise<void> | null = null;
 
 /** File picker accept list for user-facing 3D CAD model uploads. */

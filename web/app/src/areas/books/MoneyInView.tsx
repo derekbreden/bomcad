@@ -17,6 +17,8 @@ import { RecordPaymentModal } from "./components/RecordPaymentModal";
 import { ServiceBilling } from "./components/ServiceBilling";
 import { ServiceFieldVisits } from "./components/ServiceFieldVisits";
 import { ServiceDrafts } from "./components/ServiceDrafts";
+import { WorkspaceSalesImport } from "./components/WorkspaceSalesImport";
+import { downloadWorkspaceSalesCopy, readCustomerDocument, type CustomerDocument } from "./workspaceSalesCopy";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
@@ -96,6 +98,7 @@ interface RichInvoiceRow extends Omit<DemoInvoice, "status"> {
   activity?: { date: string; kind: keyof typeof activityLabels; reference: string; amount: string }[];
   payments?: { date: string; amount: string }[];
   customerId?: string;
+  customerDocument?: CustomerDocument;
   taxAmount?: string;
   paymentLinkUrl?: string;
 }
@@ -125,9 +128,11 @@ interface LiveEstimateRow {
   expiry_date?: string;
   customer_id: string;
   customer_name: string;
+  customerDocument?: CustomerDocument;
   total: string;
   estimated_tax: string;
   status: string;
+  converted_invoice_id?: string;
   converted_so_id?: string;
   converted_sales_order_id?: string;
   lines: Array<{
@@ -240,6 +245,7 @@ export function extractLiveInvoices(raw: unknown): RichInvoiceRow[] | null {
       id,
       customerId: typeof inv.customer_id === "string" ? inv.customer_id : undefined,
       customer: String(inv.customer_name ?? inv.customer_id ?? "Customer"),
+      customerDocument: readCustomerDocument(inv.customer_document),
       issueDate: String(inv.date ?? inv.issue_date ?? ""),
       dueDate: String(inv.due_date ?? ""),
       total,
@@ -276,9 +282,11 @@ function extractLiveEstimates(raw: unknown): LiveEstimateRow[] {
     expiry_date: pickText(e.expiry_date),
     customer_id: String(e.customer_id ?? "CUST-001"),
     customer_name: String(e.customer_name ?? e.customer_id ?? "Customer"),
+    customerDocument: readCustomerDocument(e.customer_document),
     total: String(e.total ?? e.subtotal ?? "0.00"),
     estimated_tax: String(e.estimated_tax ?? "0.00"),
     status: String(e.status ?? "open"),
+    converted_invoice_id: pickText(e.converted_invoice_id),
     converted_so_id: pickText(e.converted_so_id),
     converted_sales_order_id: pickText(e.converted_sales_order_id),
     lines: Array.isArray(e.lines)
@@ -359,6 +367,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
   const showPosting = (date: string, id: string) => { includePosting(date); setPostedInvoiceId(id); };
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [createEstimateOpen, setCreateEstimateOpen] = useState(false);
+  const [salesImportOpen, setSalesImportOpen] = useState(false);
 
   useNavHintListener(() => {
     const search = consumeNavHint(`bomcad.books.receipts.${activeTenant}`);
@@ -459,7 +468,8 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
     const rawCcy = active?.data?.currency ?? active?.data?.base_currency;
     const currency =
       typeof rawCcy === "string" && rawCcy.trim() ? rawCcy.trim().toUpperCase() : "USD";
-    return { code, currency };
+    const name = pickText(active?.data?.legal_name, activeTenantObj?.legal_name) ?? code;
+    return { code, currency, name };
   }, [masterCompaniesQuery.data, activeTenantObj]);
 
   const service = moneyInTabs.includes("visits");
@@ -582,6 +592,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
     const cash = inv.counterSale?.cash_tendered && cashChange(inv.paid ?? "", inv.counterSale.cash_tendered, inv.counterSale.currency);
     const takeReturn = returnAction(inv);
     const sold = receiptItems(inv.counterSale, inv.lines);
+    const document = inv.customerDocument;
     const kind = exchange ? "Warranty exchange" : memo ? "Credit memo" : inv.counterSale ? "Counter sale" : "Customer invoice";
     inspect({
       id: inv.id,
@@ -601,9 +612,13 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
             liveAuthenticated || shop ? [
               ...(replacement ? [{ label: "Choose a replacement", onClick: () => openShelf(inv.id) }] : []),
               { label: shop ? "Print credit memo" : "Download PDF", onClick: () => void handleDownloadInvoicePdf(inv) },
+              ...(document?.editable_copy ? [{
+                label: "Download editable copy", onClick: () => downloadWorkspaceSalesCopy(document),
+              }] : []),
             ] : undefined,
           items: [
             { label: "Issued", value: formatShortDate(inv.issueDate, true) },
+            ...(document?.job ? [{ label: "Job", value: document.job }] : []),
             { label: exchange ? "Customer charge" : memo ? "Credit issued" : inv.counterSale ? "Receipt total" : "Invoice total", value: amount(inv.total), mono: true },
             ...(inv.taxAmount && parseDecimal(inv.taxAmount)
               ? [{ label: "Tax included", value: amount(inv.taxAmount), mono: true }] : []),
@@ -634,6 +649,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
             ...(!exchange ? [{ label: memo ? "Credit available" : "Balance due", value: amount(inv.balanceDue), mono: true }] : []),
             ...(returned?.id === inv.id ? [{ label: "Returned stock", value: returned.stock }] : []),
             ...(inv.paymentLinkUrl ? [{ label: "Payment link", value: inv.paymentLinkUrl }] : []),
+            ...(document?.notes ? [{ label: "Notes for the customer", value: document.notes }] : []),
           ],
         },
         ...(inv.counterSale?.returns?.length ? [{
@@ -669,7 +685,9 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
           actions: takeReturn ? [takeReturn] : undefined,
           items: inv.lines.map((line, i) => ({
             label: sold[i]?.label ?? [!line.is_service && line.part_id, line.description].filter(Boolean).join(" · "),
-            value: (sold[i]?.quantityLabel ?? (inv.returnedUnit ? itemQuantity(line.quantity, inv.returnedUnit) : line.quantity)) + " × " + amount(line.unit_price),
+            value: (sold[i]?.quantityLabel ?? (inv.returnedUnit || document?.units[i] ?
+              itemQuantity(line.quantity, inv.returnedUnit || document?.units[i] || "ea") : line.quantity)) +
+              " × " + amount(line.unit_price),
           })),
         }] : []),
       ],
@@ -820,14 +838,14 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
       },
       {
         id: "customer",
-        accessorFn: inv => [inv.customer, ...inv.lines?.map(line => line.part_id + " " + line.description) ?? []].join(" "),
+        accessorFn: inv => [inv.customer, inv.customerDocument?.job, ...inv.lines?.map(line => line.part_id + " " + line.description) ?? []].join(" "),
         header: counter ? "Item" : "Customer or item",
         cell: ({ row: { original: inv } }) => inv.counterSale ? (
           <div>
             <div>{inv.lines?.slice(0, 2).map(line => line.description).join(", ")}{(inv.lines?.length ?? 0) > 2 && "…"}</div>
             <span className="cell-muted">{inv.counterSale.items ? quantitySummary(receiptItems(inv.counterSale, inv.lines)) : inv.counterSale.part_id} · {inv.customer}</span>
           </div>
-        ) : <span>{inv.customer}</span>,
+        ) : <div>{inv.customer}{inv.customerDocument?.job && <div className="cell-muted">{inv.customerDocument.job}</div>}</div>,
       },
       {
         accessorKey: "dueDate",
@@ -1095,6 +1113,9 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
                     ...(canWriteEstimates
                       ? [{ label: "New estimate", onClick: () => setCreateEstimateOpen(true), testId: "new-estimate-btn" }]
                       : []),
+                    ...(liveAuthenticated && canWriteEstimates
+                      ? [{ label: "Open editable copy", onClick: () => setSalesImportOpen(true) }]
+                      : []),
                     ...(canPostCashReceipt
                       ? [{ label: "Customer deposit", onClick: () => setDepositDrawerOpen(true), testId: "record-deposit-btn" }]
                       : []),
@@ -1146,14 +1167,40 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
                   </thead>
                   <tbody>
                     {liveEstimates.map((est) => {
+                      const document = est.customerDocument;
                       const { validUntil, blockReason, isConverted, statusLabel, tone } =
                         resolveEstimateConversionState(
                           est, masterQuoteById.get(est.estimate_id)?.data, convertedSoByEstimateId[est.estimate_id],
                         );
+                      const makeInvoice = {
+                        label: document ? "Make invoice" : "Convert → Invoice",
+                        disabled: !canPostAr,
+                        onClick: () => {
+                          setInvoicePrefill({
+                            estimateId: est.estimate_id,
+                            customerId: est.customer_id,
+                            customerName: est.customer_name,
+                            lines: est.lines,
+                            estimatedTax: est.estimated_tax,
+                          });
+                          setCreateInvoiceOpen(true);
+                        },
+                        testId: `convert-est-inv-${est.estimate_id}`,
+                      };
+                      const salesOrder = {
+                        label: convertingEstId === est.estimate_id ? "Creating…" : isConverted ? "Converted" : "Convert → Sales Order",
+                        disabled: convertingEstId === est.estimate_id || Boolean(blockReason) || !canWriteEstimates,
+                        title: blockReason ?? (!canWriteEstimates ? "Sales or AR write permission required to convert estimates" : undefined),
+                        onClick: () => { if (!blockReason && canWriteEstimates) void handleConvertEstimateToSalesOrder(est); },
+                        testId: `convert-est-so-${est.estimate_id}`,
+                      };
+                      const linkedInvoiceId = est.converted_invoice_id;
                       return (
                         <tr key={est.estimate_id}>
                           <td className="mono" style={{ fontWeight: 700 }}>{est.estimate_id}</td>
-                          <td data-label="Customer">{est.customer_name}</td>
+                          <td data-label="Customer">{est.customer_name}
+                            {document?.job && <div className="cell-muted">{document.job}</div>}
+                          </td>
                           <td data-label="Date" className="mono date-cell">{est.date}</td>
                           <td data-label="Valid Until" className="mono date-cell">{validUntil}</td>
                           <td data-label="Total" className="align-right money">{formatMoney(est.total, resolvedCompanyMeta.currency)}</td>
@@ -1166,34 +1213,22 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
                           <td className="align-right">
                             <RowActionMenu
                               menuLabel={`Actions for estimate ${est.estimate_id}`}
-                              primary={{
-                                label: convertingEstId === est.estimate_id ? "Creating…" : isConverted ? "Converted" : "Convert → Sales Order",
-                                disabled: convertingEstId === est.estimate_id || Boolean(blockReason) || !canWriteEstimates,
-                                title: blockReason ?? (!canWriteEstimates ? "Sales or AR write permission required to convert estimates" : undefined),
-                                onClick: () => { if (!blockReason && canWriteEstimates) void handleConvertEstimateToSalesOrder(est); },
-                                testId: `convert-est-so-${est.estimate_id}`,
-                              }}
-                              secondary={{
-                                label: "Convert → Invoice",
-                                disabled: !canPostAr,
-                                onClick: () => {
-                                  setInvoicePrefill({
-                                    estimateId: est.estimate_id,
-                                    customerId: est.customer_id,
-                                    customerName: est.customer_name,
-                                    lines: est.lines,
-                                    estimatedTax: est.estimated_tax,
-                                  });
-                                  setCreateInvoiceOpen(true);
-                                },
-                                testId: `convert-est-inv-${est.estimate_id}`,
-                              }}
+                              primary={document ? linkedInvoiceId ? {
+                                label: "View invoice", onClick: () => showPosting(todayIsoDate(), linkedInvoiceId),
+                              } : makeInvoice : salesOrder}
+                              secondary={document ? {
+                                label: "View estimate", onClick: () => openRecord("quote", est.estimate_id),
+                              } : makeInvoice}
                               overflow={[
                                 {
                                   label: "Download PDF",
                                   testId: `estimate-pdf-${est.estimate_id}`,
                                   onClick: () => void handleDownloadEstimatePdf(est.estimate_id),
                                 },
+                                ...(document?.editable_copy ? [{
+                                  label: "Download editable copy", onClick: () => downloadWorkspaceSalesCopy(document),
+                                }] : []),
+                                ...(document ? [salesOrder] : []),
                               ]}
                             />
                           </td>
@@ -1243,6 +1278,24 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
         onClose={() => setCreateEstimateOpen(false)}
         currency={resolvedCompanyMeta.currency}
       />
+      {liveAuthenticated && !inBrowserSample && !masterCompaniesQuery.isPending && <WorkspaceSalesImport
+        open={salesImportOpen}
+        onOpenChange={setSalesImportOpen}
+        tenant={activeTenant}
+        company={resolvedCompanyMeta.code}
+        companyName={resolvedCompanyMeta.name}
+        currency={resolvedCompanyMeta.currency}
+        canSaveEstimate={canWriteEstimates}
+        canPostInvoice={canPostAr}
+        onSaved={record => {
+          if (record.kind === "invoice") {
+            setSubtab("invoices");
+            showPosting(record.draft.date, record.id);
+          } else {
+            openRecord("quote", record.id);
+          }
+        }}
+      />}
 
       {receipt && <ReturnSale receipt={receipt} onClose={() => setReturnId(undefined)}
         onPosted={(day, id, stock) => { setReturned({ id, stock }); showPosting(day, id); }} />}

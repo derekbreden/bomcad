@@ -1,4 +1,5 @@
 import { isLocalDirectCadFormat } from "../../components/BomcadViewer3D";
+import { workbenchAsset } from "../../lib/workbenchAsset";
 
 export const previewFormats = ".step,.stp,.iges,.igs,.brep,.mesh,.stl,.glb";
 
@@ -17,7 +18,7 @@ export async function readModel(file: File, signal: AbortSignal): Promise<Opened
   }
   const unavailable = "The model reader couldn’t start. Check your connection and reopen the file.";
   signal.throwIfAborted();
-  const worker = new Worker("./step/browser.js");
+  const worker = new Worker(workbenchAsset("step/browser.js"));
   try {
     return await new Promise<OpenedModel>((resolve, reject) => {
       signal.addEventListener("abort", () => reject(signal.reason), { once: true });

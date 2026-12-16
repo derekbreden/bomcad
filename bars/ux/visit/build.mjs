@@ -102,7 +102,7 @@ export async function prepare(dir, mac = true, onSite, phone = false) {
   const frontend = [
     compile("python3", ["scripts/build-site.py", "--output", site])
       .then(() => { build.siteMs = elapsed(); }),
-    compile("node_modules/.bin/vite", ["build", "--minify", "false", "--logLevel", "error",
+    compile("node_modules/.bin/vite", ["build", "--mode", "site", "--minify", "false", "--logLevel", "error",
       "--outDir", app, "--emptyOutDir"], join(root, "web/app"))
       .then(() => { build.webMs = elapsed(); }),
   ];
@@ -117,7 +117,7 @@ export async function prepare(dir, mac = true, onSite, phone = false) {
   const builds = Promise.allSettled(tasks);
   try {
     await Promise.all(frontend);
-    run("bash", ["scripts/stage-browser-sample.sh", join(site, "try"), app]);
+    run("python3", ["scripts/stage-browser-app.py", join(site, "try"), app]);
     build.browseMs = elapsed();
     if (phone) {
       build.site = digest(site);

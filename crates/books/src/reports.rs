@@ -5700,6 +5700,7 @@ mod tests {
                     },
                 ],
                 estimated_tax: None,
+                customer_document: None,
                 sign_off: owner(),
             },
         )

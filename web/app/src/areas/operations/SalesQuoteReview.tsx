@@ -21,6 +21,9 @@ import type { QuoteStudy } from "../engineering/quoteStudy";
 import { approvedChange } from "../issues/engineeringReview";
 import type { Correction } from "./quoteCorrections";
 import { CorrectionTerms, QuoteCorrection } from "./QuoteCorrection";
+import { downloadWorkspaceSalesCopy, workspaceSalesCopy } from "../books/workspaceSalesCopy";
+import { WorkspaceEstimateEditor } from "./WorkspaceEstimateEditor";
+import type { GuestSalesRecord } from "./guest/guestSalesRecord";
 
 type RecordAction = "send" | "accept" | "expire";
 interface ReviewProps {
@@ -36,6 +39,7 @@ interface ReviewProps {
   live: boolean;
   canWrite: boolean;
   canRevise: boolean;
+  canReviseEstimate: boolean;
   canOrder: boolean;
   canCreateItem: boolean;
   kinds?: ReadonlyMap<string, string>;
@@ -51,7 +55,7 @@ interface ReviewProps {
   onReply?: (input: ReplyInput) => void;
 }
 
-export function SalesQuoteReview({ tenant, company, seller, quote, original, correction, onOpenQuote, onCorrect, email, live, canWrite, canRevise, canOrder, canCreateItem, kinds, busy, onRecord, onOrder, plants, onCheck, onOpenOrder, onRevise, onHistory, onReply }: ReviewProps) {
+export function SalesQuoteReview({ tenant, company, seller, quote, original, correction, onOpenQuote, onCorrect, email, live, canWrite, canRevise, canReviseEstimate, canOrder, canCreateItem, kinds, busy, onRecord, onOrder, plants, onCheck, onOpenOrder, onRevise, onHistory, onReply }: ReviewProps) {
   const [channel, setChannel] = useState("");
   const [recipient, setRecipient] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<RecordAction | null>(null);
@@ -75,30 +79,38 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
   const shipDate = requestedShipDate(quote);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
-  const [previewUrl, setPreviewUrl] = useState("");
+  const [previewLink, setPreviewLink] = useState<{ blob: Blob; url: string }>();
   const [preview, setPreview] = useState(false);
+  const [editingEstimate, setEditingEstimate] = useState<GuestSalesRecord>();
   const stage = quoteStage(quote);
   const estimate = quote.source === "books_estimate";
+  const customerDocument = quote.customerDocument;
+  const editable = customerDocument?.editable_copy;
+  const estimateRevision = editable?.record?.revisions?.at(-1)?.revision;
+  const mayEditEstimate = live && estimate && canReviseEstimate && quote.customerId
+    && editable?.record?.kind === "estimate" && editable.record.id === quote.id
+    && stage !== "converted" && ["open", "sent", "draft", "expired"].includes(quote.status.toLowerCase());
   const browserEstimate = !live && !!quote.seller;
   const customerEstimate = estimate || browserEstimate;
   const active = live && !estimate;
   const shareable = !correction && portable(quote) && (stage === "draft" || stage === "sent");
   const address = (recipient ?? email).trim();
   const doc = useQuery({
-    queryKey: ["sales-quote-document", tenant, company, quote.source, quote.id, quote.status, quote.offerKey],
+    queryKey: ["sales-quote-document", tenant, company, quote.source, quote.id, quote.status, quote.offerKey, estimateRevision],
     queryFn: async () => !live ? sampleQuoteDocument(quote, seller) : estimate
       ? bomcadApi.downloadBooksEstimatePdf(tenant, quote.id, { company })
       : bomcadApi.downloadSalesQuotePdf(tenant, quote.id, { company }),
     staleTime: Infinity, gcTime: 0, retry: false,
   });
   const saved = doc.data;
+  const previewUrl = saved && previewLink?.blob === saved.blob ? previewLink.url : "";
   const supportsPreview = typeof URL.createObjectURL === "function";
   const previewReady = Boolean(saved && previewUrl);
   const previewUnavailable = !previewReady && (!supportsPreview || doc.isError);
   useEffect(() => {
     if (!saved || !supportsPreview) return;
     const url = URL.createObjectURL(saved.blob);
-    setPreviewUrl(url);
+    setPreviewLink({ blob: saved.blob, url });
     return () => URL.revokeObjectURL(url);
   }, [saved, supportsPreview]);
   const file = active && saved && typeof navigator.canShare === "function"
@@ -143,6 +155,14 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
           {active && canRevise && !correction && stage !== "converted" && stage !== "accepted" && quote.status !== "superseded" && (
             <button type="button" className="btn-link" data-testid={`quote-revise-${quote.id}`} onClick={onRevise}>Revise quote</button>
           )}
+          {mayEditEstimate && <button type="button" className="btn-link" onClick={() => {
+            setError("");
+            try {
+              setEditingEstimate(workspaceSalesCopy(JSON.stringify(editable)));
+            } catch (problem) {
+              setError(formatApiError(problem).message);
+            }
+          }}>Revise estimate</button>}
           <button type="button" className="btn" disabled={!previewReady}
             style={previewUnavailable ? { visibility: "hidden" } : undefined} onClick={() => setPreview(!preview)}>
             <FileText size={14}/>{preview ? "View details" : live ? "Preview PDF" : "Preview document"}
@@ -161,7 +181,8 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
         ) : (
           <div className="sq-paper">
             <div className="sq-document-id">
-              <strong>{seller}</strong><span>{customerEstimate ? "Estimate" : "Quote"} {quote.id}</span>
+              <strong>{seller}</strong><span>{customerEstimate ? "Estimate" : "Quote"} {quote.id}
+                {estimateRevision && estimateRevision > 1 ? ` · Revision ${estimateRevision}` : ""}</span>
             </div>
             <div className="sq-address">
               <div><small>Prepared for</small><h2>{quote.customerName}</h2></div>
@@ -179,8 +200,11 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
                 {quote.lines.map((line) => <div key={line.line_no}>
                   <span>{line.description}<small>{line.configured_sku || line.item_id}{study && line === quote.lines[0] && " · Rev " + study.toRevision}</small></span>
                   <span>{line.qty} {line.unit} × {formatMoney(line.unit_price)}</span>
-                  <strong>{formatMoney(Number(line.qty) * Number(line.unit_price))}</strong>
+                  <strong>{formatMoney(line.line_total ?? Number(line.qty) * Number(line.unit_price))}</strong>
                 </div>)}
+                {customerDocument && Number(quote.tax) > 0 && <div>
+                  <span>Sales tax</span><span /><strong>{formatMoney(quote.tax)}</strong>
+                </div>}
                 <div className="sq-sum"><span>{estimate ? "Estimate" : "Total before tax"}</span><strong>{quote.totalDisplay}</strong></div>
               </div>
             )}
@@ -188,6 +212,9 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
           </div>
         )}
       </section>
+      {editingEstimate && <WorkspaceEstimateEditor tenant={tenant} company={company}
+        customerId={quote.customerId} customerName={quote.customerName} validUntil={quote.validUntil}
+        record={editingEstimate} onClose={() => setEditingEstimate(undefined)} />}
       <aside className="sq-summary">
         {!customerEstimate && steps.includes(stage) && (
           <ol className="sq-steps">
@@ -216,6 +243,10 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
               onClick={() => { if (saved) triggerBlobDownload(saved.blob, saved.filename); }}>
             <Download size={14} />{!saved ? "Preparing document…" : live ? "Download PDF" : browserEstimate ? "Download printable HTML" : "Download printable quote"}
           </button>}
+        {customerDocument?.editable_copy && <button type="button" className="btn"
+          onClick={() => downloadWorkspaceSalesCopy(customerDocument)}>
+          <Download size={14} /> Download editable copy
+        </button>}
         {!browserEstimate && shareable && !confirm && <BuyerCopy quote={quote} seller={seller} sample={!live} onMessage={() => setChannel("Message")}
           onReply={onReply && (content => onReply({content, quoteId:quote.id}))}/>}
         {active && !correction && stage === "draft" && !confirm && (

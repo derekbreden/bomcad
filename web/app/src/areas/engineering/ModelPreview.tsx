@@ -11,26 +11,35 @@ import { boundsDimensionsMm, formatStudioDims } from "./dimensions";
 import { ModelSpacing } from "./ModelSpacing";
 import { readModel, type OpenedModel } from "./modelFile";
 import type { ModelUnit } from "./geometryEngine";
+import "./localModel.css";
 
-interface PreviewProps {
+interface ModelProps {
   file: File;
-  theme: ThemeMode;
-  onClose: () => void;
-  onCompare: (unit?: ModelUnit) => void;
+  theme?: ThemeMode;
+  onCompare?: (unit?: ModelUnit) => void;
+  choosePart?: boolean;
 }
 
-export function ModelPreview({ file, theme, onClose, onCompare }: PreviewProps) {
-  const [model, setModel] = useState<OpenedModel>();
-  const [error, setError] = useState("");
+export function LocalModel({ file, ...props }: ModelProps) {
+  const [opened, setOpened] = useState<{ file: File; model: OpenedModel } | { file: File; error: string }>();
   useEffect(() => {
     const controller = new AbortController();
-    readModel(file, controller.signal).then(opened => {
-      if (!controller.signal.aborted) setModel(opened);
+    readModel(file, controller.signal).then(model => {
+      if (!controller.signal.aborted) setOpened({ file, model });
     }).catch(error => {
-      if (!controller.signal.aborted) setError(error instanceof Error ? error.message : "Couldn’t open this file.");
+      if (!controller.signal.aborted) {
+        setOpened({ file, error: error instanceof Error ? error.message : "Couldn’t open this file." });
+      }
     });
     return () => controller.abort();
   }, [file]);
+
+  if (opened?.file !== file) return <p role="status">Opening model…</p>;
+  if ("error" in opened) return <p role="alert">{opened.error}</p>;
+  return <MeasuredModel file={file} model={opened.model} {...props} />;
+}
+
+function MeasuredModel({ file, model, theme, onCompare, choosePart }: ModelProps & { model: OpenedModel }) {
   const [info, setInfo] = useState<BomcadViewerLoadDetail>();
   const [selection, setSelection] = useState<BomcadViewerSelectDetail>();
   const [unit, setUnit] = useState<"in" | "mm">("mm");
@@ -39,43 +48,53 @@ export function ModelPreview({ file, theme, onClose, onCompare }: PreviewProps) 
     /\.glb$/i.test(file.name) ? "m" : /\.stl$/i.test(file.name) ? "mm" : undefined,
   );
   const size = boundsDimensionsMm(selection?.solid ? selection.bounds : info?.bounds);
-  const loadCopy = useCallback(async () => {
-    if (!model) throw Error("Missing model");
-    return model.bytes.slice().buffer;
-  }, [model]);
+  const loadCopy = useCallback(async () => model.bytes.slice().buffer, [model]);
+  const solids = info?.solids ?? [];
 
+  return <>
+    <BomcadViewer3D bytes={model.bytes} fileName={model.name} height="clamp(230px, 55dvh, 640px)"
+      className="local-preview" inputUnit={inputUnit}
+      theme={theme} onLoad={setInfo} selectedSolid={selection?.solid} onSelectSolid={setSelection} />
+    {info && <div className="local-model-controls">
+      <div className="local-model-size" aria-live="polite">
+        <strong>{selection?.solid || (info.format === "glb" ? countOf(solids.length, "mesh", "meshes") : countOf(solids.length, "solid"))}</strong>
+        {size && <div>{formatStudioDims(size, unit)} {unit}</div>}
+      </div>
+      {onCompare && <button className="btn" onClick={() => onCompare(confirmedUnit ? inputUnit : undefined)}>Compare revisions</button>}
+      {choosePart && solids.length > 1 ? <label>Part
+        <select className="select" value={selection?.solid ?? ""} onChange={event => {
+          const solid = event.currentTarget.value;
+          setSelection(solid ? { solid } : undefined);
+        }}>
+          <option value="">Whole model</option>
+          {solids.map(solid => <option key={solid}>{solid}</option>)}
+        </select>
+      </label> : selection?.solid && <button className="btn" onClick={() => setSelection(undefined)}>Show all</button>}
+      {inputUnit && <label>File units
+        <select className="select" value={inputUnit}
+          onChange={event => {
+            setSelection(undefined);
+            setConfirmedUnit(true);
+            setInputUnit(event.target.value as ModelUnit);
+          }}>
+          <option value="m">m</option><option value="mm">mm</option><option value="in">in</option>
+        </select>
+      </label>}
+      <label>{inputUnit && "Display "}<select aria-label="Length unit" className="select" value={unit}
+        onChange={event => setUnit(event.target.value === "mm" ? "mm" : "in")}>
+        <option value="mm">mm</option><option value="in">in</option>
+      </select></label>
+    </div>}
+    {/\.mesh$/i.test(model.name) && solids.length > 1 &&
+      <ModelSpacing name={file.name} load={loadCopy} />}
+  </>;
+}
+
+export function ModelPreview({ onClose, ...props }: ModelProps & { onClose: () => void }) {
   return createPortal(
-    <DrawerModal open onClose={onClose} variant="modal" width="xl" title={file.name}
+    <DrawerModal open onClose={onClose} variant="modal" width="xl" title={props.file.name}
       subtitle="On this device only" ariaLabel="Local model">
-      {error ? <p role="alert">{error}</p> : !model ? <p role="status">Opening model…</p> : <>
-        <BomcadViewer3D bytes={model.bytes} fileName={model.name} height="clamp(230px, 55dvh, 640px)"
-          className="local-preview" inputUnit={inputUnit}
-          theme={theme} onLoad={setInfo} selectedSolid={selection?.solid} onSelectSolid={setSelection} />
-        {info && <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", paddingTop: 14 }}>
-          <div style={{ flex: "1 1 190px", minWidth: 0, overflowWrap: "anywhere" }} aria-live="polite">
-            <strong>{selection?.solid || (info.format === "glb" ? countOf(info.solids?.length ?? 0, "mesh", "meshes") : countOf(info.solids?.length ?? 0, "solid"))}</strong>
-            {size && <div>{formatStudioDims(size, unit)} {unit}</div>}
-          </div>
-          <button className="btn" onClick={() => onCompare(confirmedUnit ? inputUnit : undefined)}>Compare revisions</button>
-          {selection?.solid && <button className="btn" onClick={() => setSelection(undefined)}>Show all</button>}
-          {inputUnit && <label>File units{" "}
-            <select className="select" style={{ width: "auto" }} value={inputUnit}
-              onChange={event => {
-                setSelection(undefined);
-                setConfirmedUnit(true);
-                setInputUnit(event.target.value as "m" | "mm" | "in");
-              }}>
-              <option value="m">m</option><option value="mm">mm</option><option value="in">in</option>
-            </select>
-          </label>}
-          <label>{inputUnit && "Display "}<select aria-label="Length unit" className="select" style={{ width: "auto" }} value={unit}
-            onChange={event => setUnit(event.target.value === "mm" ? "mm" : "in")}>
-            <option value="mm">mm</option><option value="in">in</option>
-          </select></label>
-        </div>}
-        {/\.mesh$/i.test(model.name) && (info?.solids?.length ?? 0) > 1 &&
-          <ModelSpacing name={file.name} load={loadCopy} />}
-      </>}
+      <LocalModel {...props} />
     </DrawerModal>, document.body,
   );
 }

@@ -107,7 +107,7 @@ This `estimate-offer.json` file scopes a printable estimate offer.
 ```json
 {
   "title": "Free Printable Electrical Estimate",
-  "description": "Fill in labor and materials in your browser. Review a customer copy to print or save as PDF. No signup. Browser drafts are temporary.",
+  "description": "Fill in labor and materials in your browser. Print or download the customer PDF and reopen the estimate when the job changes. No signup.",
   "url": "https://bomcad.com/quoting-software/",
   "queryTerms": [
     ["electrical", "electrician", "electricians"],

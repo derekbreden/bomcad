@@ -7,6 +7,9 @@ import { SalesCpqView } from "./SalesCpqView";
 import { readInquiry, readQuoteSheet } from "./SalesQuoteInput";
 import { quoteDraft, sampleQuoteDocument } from "./SalesQuoteDocument";
 import type { SalesItem, UnifiedQuoteRow } from "./SalesQuoteModel";
+import { guestSaleTotals, newGuestSale, reviewGuestSale } from "./guest/guestSalesRecord";
+import { workspaceSalesRequest } from "../books/workspaceSalesCopy";
+import { moneyString } from "../books/receiptAmounts";
 
 const valve: SalesItem = {
   id: "VALVE", sku: "VA-10", name: "Valve", base_unit: "ea", default_sell_price: "590.00", standard_unit_cost_6dp: "245",
@@ -208,6 +211,98 @@ it("keeps a priced Sales estimate subtotal visible until the rest of the lines a
   expect(summary.getByText("2 items · before tax")).toBeVisible();
   expect(summary.queryByText("Priced lines subtotal · before tax")).not.toBeInTheDocument();
   expect(save).toBeEnabled();
+});
+
+it("revises an imported Books estimate in place and fetches its new PDF", async () => {
+  const draft = newGuestSale("estimate");
+  Object.assign(draft.draft, {
+    seller: "Blue Cable Electric", customer: "Morgan Ellis", job: "Garage outlet", notes: "Old note",
+    lines: [
+      { description: "Labor", quantity: "4", unit: "hr", unitPrice: "80" },
+      { description: "Outlet", quantity: "1", unit: "ea", unitPrice: "145" },
+    ],
+  });
+  const original = reviewGuestSale(draft);
+  const request = workspaceSalesRequest(original, "US01").payload;
+  const customerId = "CUST-WORKSPACE-123";
+  const customerName = "Ellis Workshop";
+  let estimate = { ...request, customer_id: customerId, customer_name: customerName, total: "465.00", status: "open" };
+  const writes: unknown[] = [];
+  const download = vi.spyOn(bomcadApi, "downloadBooksEstimatePdf").mockImplementation(async () => ({
+    filename: `Morgan Ellis - Garage outlet - Rev ${writes.length ? 2 : 1}.pdf`,
+    blob: new Blob(["%PDF"], {type: "application/pdf"}), sha256: null,
+  }));
+  const savedFiles = vi.spyOn(format, "triggerBlobDownload").mockImplementation(() => {});
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const path = new URL(String(input), "http://localhost").pathname;
+    const data = JSON.parse(String(init?.body ?? "{}"));
+    const ok = (value: unknown) => jsonResp({ ok: true, data: value });
+    if (path.endsWith("/books/op/books.estimates.list")) {
+      expect(data).toMatchObject({ company: "US01" });
+      return ok({ estimates: [estimate] });
+    }
+    if (path.endsWith("/books/op/books.estimates.create")) {
+      writes.push(data);
+      const updated = data.customer_document.editable_copy.record;
+      estimate = { ...estimate, ...data, total: moneyString(guestSaleTotals(updated.draft).total, 2) };
+      if (writes.length === 1) return jsonResp({ error: "Connection interrupted" }, 503);
+      return ok(estimate);
+    }
+    if (path.endsWith("/sales/quotes")) return ok({ quotes: [{
+      id: original.id, customer_id: customerId, title: "Garage outlet", status: "sent", notes: "Old note",
+    }] });
+    return ok({ items: [], quotes: [], follow_ups: [] });
+  });
+
+  const mount = (capabilities: { can_post_invoice?: boolean }) =>
+    renderLive("sparkline", "local_service", <SalesCpqView workspace="quotes" />, { capabilities });
+  const app = mount({ can_post_invoice: true });
+  fireEvent.click(await screen.findByTestId(`quote-row-${original.id}`));
+  expect(await screen.findByText("Old note")).toBeVisible();
+  const revise = await screen.findByRole("button", { name: "Revise estimate" });
+  await waitFor(() => expect(download).toHaveBeenCalled());
+  fireEvent.click(revise);
+  const editor = within(screen.getByRole("dialog", { name: "Revise estimate" }));
+  expect(editor.getByLabelText("Customer")).toHaveValue(customerName);
+  fireEvent.change(editor.getByLabelText("Qty · hr"), { target: { value: "5" } });
+  fireEvent.click(editor.getByText("Dates, tax and notes"));
+  fireEvent.change(editor.getByLabelText("Notes for the customer"), { target: { value: "Updated note" } });
+  fireEvent.click(editor.getByRole("button", { name: "Save revision" }));
+  expect(await editor.findByRole("alert")).toBeVisible();
+  expect(editor.getByLabelText("Qty · hr")).toHaveValue("5");
+  fireEvent.click(editor.getByRole("button", { name: "Save revision" }));
+  const review = within(screen.getByTestId(`quote-review-${original.id}`));
+  expect(await review.findByText(/Revision 2/)).toBeVisible();
+  expect(review.getByText("$545.00")).toBeVisible();
+  expect(review.getByText("Updated note")).toBeVisible();
+  expect(writes).toHaveLength(2);
+  expect(writes[0]).toEqual(writes[1]);
+  expect(writes[1]).toMatchObject({
+    company: "US01", customer_id: customerId, customer_name: customerName, estimate_id: original.id,
+    customer_document: { editable_copy: { record: {
+      id: original.id,
+      revisions: [
+        original.revisions[0],
+        { revision: 2, fields: { notes: "Updated note", lines: [{ quantity: "5" }, { quantity: "1" }] } },
+      ],
+    } } },
+  });
+  await waitFor(() => expect(review.getByRole("button", { name: "Download PDF" })).toBeEnabled());
+  fireEvent.click(review.getByRole("button", { name: "Download PDF" }));
+  expect(savedFiles).toHaveBeenCalledWith(expect.any(Blob), expect.stringContaining("Rev 2.pdf"));
+  app.unmount();
+
+  const readOnly = mount({});
+  fireEvent.click(await screen.findByTestId(`quote-row-${original.id}`));
+  expect(await screen.findByText(/Revision 2/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Revise estimate" })).not.toBeInTheDocument();
+  readOnly.unmount();
+
+  estimate.status = "converted";
+  mount({ can_post_invoice: true });
+  fireEvent.click(await screen.findByTestId(`quote-row-${original.id}`));
+  expect(await screen.findByText(/Revision 2/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Revise estimate" })).not.toBeInTheDocument();
 });
 
 it("uses the priced inquiry to create a saved document, then records delivery and acceptance only on confirmation", async () => {

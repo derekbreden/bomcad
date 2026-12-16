@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
 mod counter;
+mod customer_document;
+pub use customer_document::CustomerDocument;
 pub use counter::{
     CounterCheckout, CounterCredit, CounterItem, CounterLine, CounterPayment, CounterPickup,
     CounterSale, CounterSaleRequest,
@@ -368,6 +370,8 @@ pub struct BooksEstimate {
     pub total: Decimal,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer_document: Option<CustomerDocument>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub converted_invoice_id: Option<String>,
     #[serde(default)]
     pub mode: EstimateMode,
@@ -408,6 +412,8 @@ pub struct CreateEstimateV2Request {
     pub lines: Vec<InvoiceLineV2>,
     #[serde(default, deserialize_with = "de_opt_decimal_flex")]
     pub estimated_tax: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer_document: Option<CustomerDocument>,
     #[serde(default)]
     pub sign_off: ActionSignOff,
 }
@@ -423,6 +429,7 @@ impl From<CreateEstimateRequest> for CreateEstimateV2Request {
             mode: EstimateMode::Standard,
             lines: r.lines.into_iter().map(Into::into).collect(),
             estimated_tax: r.estimated_tax,
+            customer_document: None,
             sign_off: r.sign_off,
         }
     }
@@ -440,6 +447,8 @@ pub struct BooksInvoice {
     pub due_date: NaiveDate,
     pub customer_id: String,
     pub customer_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer_document: Option<CustomerDocument>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shipment_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -688,6 +697,8 @@ pub struct CreateInvoiceV4Request {
     #[serde(default = "default_customer_name")]
     pub customer_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer_document: Option<CustomerDocument>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shipment_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimate_id: Option<String>,
@@ -745,6 +756,7 @@ impl From<CreateInvoiceV3Request> for CreateInvoiceV4Request {
             due_date: r.due_date,
             customer_id: r.customer_id,
             customer_name: r.customer_name,
+            customer_document: None,
             shipment_id: r.shipment_id,
             estimate_id: r.estimate_id,
             selected_option_index: r.selected_option_index,
@@ -1977,14 +1989,19 @@ pub fn create_estimate(
             "estimate_id and at least one line are required".into(),
         ));
     }
-    if let Some(existing) = list_estimates(ws)?
-        .into_iter()
-        .find(|e| e.estimate_id == est_id)
+    if req.customer_document.is_none()
+        && let Some(existing) = list_estimates(ws)?.into_iter().find(|e| e.estimate_id == est_id)
     {
+        if existing.customer_document.is_some() {
+            return Err(estimate_changed(est_id));
+        }
         sync_estimate_to_master(ws, &existing);
         return Ok(existing);
     }
     let ccy = ws.currency();
+    if let Some(document) = &req.customer_document {
+        document.validate("estimate", est_id, ccy, req.lines.len())?;
+    }
     let basic_lines: Vec<InvoiceLineInput> = req.lines.iter().map(InvoiceLineV2::to_basic).collect();
     let (subtotal, est_tax, total, option_totals) = match req.mode {
         EstimateMode::Standard => {
@@ -2034,26 +2051,118 @@ pub fn create_estimate(
         estimated_tax: est_tax,
         total,
         status: "open".to_string(),
+        customer_document: req.customer_document,
         converted_invoice_id: None,
         mode: req.mode,
         converted_invoice_ids: Vec::new(),
         line_details: req.lines,
         option_totals,
     };
-    let ev = EventEnvelope::new(
-        ws.company().clone(),
-        None,
-        &actor.id,
-        BOOKS_WRITER_ID,
-        "books_estimate",
-        est_id,
-        "books.estimate_created",
-        serde_json::to_value(&est)?,
-    )
-    .with_occurred_at(date_to_utc(req.date));
-    ws.store().append(&[ev])?;
+    if let Some(document) = &est.customer_document {
+        return save_editable_estimate(ws, &actor.id, &est, document);
+    }
+    ws.store().append(&[estimate_event(ws, &actor.id, &est, "books.estimate_created")?])?;
     sync_estimate_to_master(ws, &est);
     Ok(est)
+}
+
+fn save_editable_estimate(
+    ws: &BooksWorkspace,
+    actor: &str,
+    estimate: &BooksEstimate,
+    document: &CustomerDocument,
+) -> ErpResult<BooksEstimate> {
+    let id = estimate.estimate_id.as_str();
+    let history = estimate_events(ws, id)?;
+    let current = project_estimates(&history)?.remove(id);
+    if let Some(current) = &current && same_estimate(current, estimate) {
+        sync_estimate_to_master(ws, current);
+        return Ok(current.clone());
+    }
+    let kind = if let Some(current) = &current {
+        if history.iter().any(|event| event.event_type == "books.estimate_converted") {
+            return Err(ErpError::Validation(format!("Estimate {id} has already been converted.")));
+        }
+        if current.status != "open" || current.customer_id != estimate.customer_id
+            || !current.customer_document.as_ref().is_some_and(|prior| document.follows(prior))
+        {
+            return Err(estimate_changed(id));
+        }
+        "books.estimate_revised"
+    } else {
+        if let Some(invoice) = history.iter().find(|event| {
+            event.event_type == "books.estimate_converted"
+                && event.payload["invoice_id"].is_string()
+                && event.payload["customer_id"].as_str()
+                    .is_some_and(|customer| customer != estimate.customer_id)
+        }) {
+            return Err(ErpError::Validation(format!(
+                "Use the customer on invoice {} to save this estimate.",
+                invoice.payload["invoice_id"].as_str().unwrap_or_default(),
+            )));
+        }
+        if let Some(db) = ws.tenant_db()
+            && db.with_reader(|conn| MasterStore::get::<QuoteEstimateRecord>(conn, id))?.is_some()
+        {
+            return finish_editable_estimate(ws, estimate);
+        }
+        "books.estimate_created"
+    };
+    let event = estimate_event(ws, actor, estimate, kind)?;
+    match ws.store().append_expected("books_estimate", id, history.len() as u64, &[event]) {
+        Ok(_) | Err(ErpError::ConcurrencyConflict { .. }) => finish_editable_estimate(ws, estimate),
+        Err(err) => Err(err),
+    }
+}
+
+fn finish_editable_estimate(ws: &BooksWorkspace, requested: &BooksEstimate) -> ErpResult<BooksEstimate> {
+    let id = requested.estimate_id.as_str();
+    let current = project_estimates(&estimate_events(ws, id)?)?.remove(id)
+        .filter(|existing| same_estimate(existing, requested))
+        .ok_or_else(|| estimate_changed(id))?;
+    sync_estimate_to_master(ws, &current);
+    Ok(current)
+}
+
+fn estimate_changed(id: &str) -> ErpError {
+    ErpError::Validation(format!(
+        "Estimate {id} already exists with different details. Reopen it to see the latest copy.",
+    ))
+}
+
+fn estimate_event(ws: &BooksWorkspace, actor: &str, estimate: &BooksEstimate, kind: &str) -> ErpResult<EventEnvelope> {
+    Ok(EventEnvelope::new(
+        ws.company().clone(), None, actor, BOOKS_WRITER_ID, "books_estimate",
+        &estimate.estimate_id, kind, serde_json::to_value(estimate)?,
+    ).with_occurred_at(date_to_utc(estimate.date)))
+}
+
+fn estimate_events(ws: &BooksWorkspace, id: &str) -> ErpResult<Vec<EventEnvelope>> {
+    ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("books_estimate".to_owned()),
+        aggregate_id: Some(id.to_owned()),
+        ..Default::default()
+    })
+}
+
+fn estimate_was_billed(estimate: &mut BooksEstimate, invoice_id: &str) {
+    estimate.status = "converted".to_owned();
+    estimate.converted_invoice_id = Some(invoice_id.to_owned());
+    if !estimate.converted_invoice_ids.iter().any(|id| id == invoice_id) {
+        estimate.converted_invoice_ids.push(invoice_id.to_owned());
+    }
+}
+
+fn same_estimate(existing: &BooksEstimate, requested: &BooksEstimate) -> bool {
+    existing.customer_document == requested.customer_document
+        && existing.customer_id == requested.customer_id
+        && existing.customer_name == requested.customer_name
+        && existing.date == requested.date
+        && existing.valid_until == requested.valid_until
+        && existing.mode == requested.mode
+        && existing.line_details == requested.line_details
+        && existing.estimated_tax == requested.estimated_tax
 }
 
 /// Mirrors a Books customer estimate into unified [`MasterStore`] (`QuoteEstimateRecord`)
@@ -2063,9 +2172,24 @@ fn sync_estimate_to_master(ws: &BooksWorkspace, est: &BooksEstimate) {
     let Some(tenant_db) = ws.tenant_db() else {
         return;
     };
+    if est.customer_document.is_some() {
+        let _: ErpResult<()> = tenant_db.commit_from_snapshot(
+            || Ok(project_estimates(&estimate_events(ws, &est.estimate_id)?)?.remove(&est.estimate_id)),
+            |tx, latest| update_master_estimate(ws, latest.as_ref().unwrap_or(est), tx),
+        );
+    } else {
+        let _ = tenant_db.with_writer_tx(|tx| update_master_estimate(ws, est, tx));
+    }
+}
+
+fn update_master_estimate(
+    ws: &BooksWorkspace,
+    est: &BooksEstimate,
+    tx: &rusqlite::Transaction<'_>,
+) -> ErpResult<()> {
     let est_id = est.estimate_id.trim();
     if est_id.is_empty() {
-        return;
+        return Ok(());
     }
 
     let ccy = ws.currency();
@@ -2077,7 +2201,11 @@ fn sync_estimate_to_master(ws: &BooksWorkspace, est: &BooksEstimate) {
         "WALK-IN".to_string()
     };
 
-    let title = if !est.customer_name.trim().is_empty() {
+    let title = if let Some(document) = &est.customer_document
+        && !document.job.trim().is_empty()
+    {
+        document.job.clone()
+    } else if !est.customer_name.trim().is_empty() {
         format!("Estimate {est_id} — {}", est.customer_name.trim())
     } else if let Some(first) = est.lines.first().filter(|l| !l.description.trim().is_empty()) {
         format!("Estimate {est_id} — {}", first.description.trim())
@@ -2089,6 +2217,7 @@ fn sync_estimate_to_master(ws: &BooksWorkspace, est: &BooksEstimate) {
         EstimateMode::Standard => QuoteMode::StandardLines,
         EstimateMode::QtyBreaks => QuoteMode::MutuallyExclusiveQtyBreaks,
     };
+    let unit_at = |index| est.customer_document.as_ref().map_or(Unit::Ea, |document| document.unit(index));
 
     let lines: Vec<QuoteLineRecord> = if !est.line_details.is_empty() {
         est.line_details
@@ -2106,7 +2235,7 @@ fn sync_estimate_to_master(ws: &BooksWorkspace, est: &BooksEstimate) {
                 },
                 description: l.description.clone(),
                 qty: l.quantity,
-                unit: Unit::Ea,
+                unit: unit_at(idx),
                 unit_price: l.unit_price,
                 line_total: round_ccy(l.quantity * l.unit_price, ccy),
                 taxable: !est.estimated_tax.is_zero(),
@@ -2134,7 +2263,7 @@ fn sync_estimate_to_master(ws: &BooksWorkspace, est: &BooksEstimate) {
                 },
                 description: l.description.clone(),
                 qty: l.quantity,
-                unit: Unit::Ea,
+                unit: unit_at(idx),
                 unit_price: l.unit_price,
                 line_total: round_ccy(l.quantity * l.unit_price, ccy),
                 taxable: !est.estimated_tax.is_zero(),
@@ -2183,79 +2312,79 @@ fn sync_estimate_to_master(ws: &BooksWorkspace, est: &BooksEstimate) {
         QuoteStatus::Sent
     };
 
-    let default_notes = if !est.customer_name.trim().is_empty() {
+    let default_notes = if let Some(document) = &est.customer_document {
+        Some(document.notes.clone()).filter(|notes| !notes.trim().is_empty())
+    } else if !est.customer_name.trim().is_empty() {
         Some(format!("Customer: {}", est.customer_name.trim()))
     } else {
         None
     };
 
-    let _ = tenant_db.with_writer_tx(|tx| {
-        let _ = MasterStore::init_schema(tx);
-        match MasterStore::get::<QuoteEstimateRecord>(tx, est_id)? {
-            Some(existing) => {
-                let mut merged_invoices = existing.data.converted_invoice_ids;
-                for inv_id in converted_invoice_ids {
-                    if !merged_invoices.iter().any(|id| id == &inv_id) {
-                        merged_invoices.push(inv_id);
-                    }
+    let _ = MasterStore::init_schema(tx);
+    match MasterStore::get::<QuoteEstimateRecord>(tx, est_id)? {
+        Some(existing) => {
+            let mut merged_invoices = existing.data.converted_invoice_ids;
+            for inv_id in converted_invoice_ids {
+                if !merged_invoices.iter().any(|id| id == &inv_id) {
+                    merged_invoices.push(inv_id);
                 }
-                let merged_status = if status == QuoteStatus::Converted
-                    || existing.data.status == QuoteStatus::Converted
-                    || !merged_invoices.is_empty()
-                    || existing.data.converted_so_id.is_some()
-                {
-                    QuoteStatus::Converted
+            }
+            let merged_status = if status == QuoteStatus::Converted
+                || existing.data.status == QuoteStatus::Converted
+                || !merged_invoices.is_empty()
+                || existing.data.converted_so_id.is_some()
+            {
+                QuoteStatus::Converted
+            } else {
+                status
+            };
+            let rec = QuoteEstimateRecord {
+                id: est_id.to_string(),
+                company: ws.company().clone(),
+                customer_id: CustomerId::new(customer_id_str),
+                quote_date: est.date,
+                valid_until: Some(est.valid_until),
+                title,
+                mode,
+                lines,
+                qty_options: if qty_options.is_empty() {
+                    existing.data.qty_options
                 } else {
-                    status
-                };
-                let rec = QuoteEstimateRecord {
-                    id: est_id.to_string(),
-                    company: ws.company().clone(),
-                    customer_id: CustomerId::new(customer_id_str),
-                    quote_date: est.date,
-                    valid_until: Some(est.valid_until),
-                    title,
-                    mode,
-                    lines,
-                    qty_options: if qty_options.is_empty() {
-                        existing.data.qty_options
-                    } else {
-                        qty_options
-                    },
-                    tax_amount: est.estimated_tax,
-                    status: merged_status,
-                    converted_invoice_ids: merged_invoices,
-                    converted_so_id: existing.data.converted_so_id,
-                    approval_token: existing.data.approval_token,
-                    approved_at: existing.data.approved_at,
-                    notes: existing.data.notes.or(default_notes),
-                };
-                let _ = MasterStore::update(tx, &rec, existing.version)?;
-            }
-            None => {
-                let rec = QuoteEstimateRecord {
-                    id: est_id.to_string(),
-                    company: ws.company().clone(),
-                    customer_id: CustomerId::new(customer_id_str),
-                    quote_date: est.date,
-                    valid_until: Some(est.valid_until),
-                    title,
-                    mode,
-                    lines,
-                    qty_options,
-                    tax_amount: est.estimated_tax,
-                    status,
-                    converted_invoice_ids,
-                    converted_so_id: None,
-                    approval_token: None,
-                    approved_at: None,
-                    notes: default_notes,
-                };
-                let _ = MasterStore::create(tx, &rec)?;
-            }
+                    qty_options
+                },
+                tax_amount: est.estimated_tax,
+                status: merged_status,
+                converted_invoice_ids: merged_invoices,
+                converted_so_id: existing.data.converted_so_id,
+                approval_token: existing.data.approval_token,
+                approved_at: existing.data.approved_at,
+                notes: if est.customer_document.is_some() { default_notes } else { existing.data.notes.or(default_notes) },
+            };
+            let _ = MasterStore::update(tx, &rec, existing.version)?;
         }
-        Ok(())
-    });
+        None => {
+            let rec = QuoteEstimateRecord {
+                id: est_id.to_string(),
+                company: ws.company().clone(),
+                customer_id: CustomerId::new(customer_id_str),
+                quote_date: est.date,
+                valid_until: Some(est.valid_until),
+                title,
+                mode,
+                lines,
+                qty_options,
+                tax_amount: est.estimated_tax,
+                status,
+                converted_invoice_ids,
+                converted_so_id: None,
+                approval_token: None,
+                approved_at: None,
+                notes: default_notes,
+            };
+            let _ = MasterStore::create(tx, &rec)?;
+        }
+    }
+    Ok(())
 }
 
 /// Updates the mirrored [`QuoteEstimateRecord`] in [`MasterStore`] when a Books estimate (or
@@ -2294,36 +2423,31 @@ fn sync_estimate_conversion_to_master(ws: &BooksWorkspace, estimate_id: &str, in
 }
 
 pub fn list_estimates(ws: &BooksWorkspace) -> ErpResult<Vec<BooksEstimate>> {
-    let mut events = ws.store().query(&EventFilter {
+    let events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
         aggregate_type: Some("books_estimate".to_string()),
         ..Default::default()
     })?;
-    events.sort_by_key(|ev| ev.seq);
+    Ok(project_estimates(&events)?.into_values().collect())
+}
+
+fn project_estimates(events: &[EventEnvelope]) -> ErpResult<BTreeMap<String, BooksEstimate>> {
+    let mut ordered: Vec<_> = events.iter().collect();
+    ordered.sort_by_key(|event| event.seq);
     let mut map: BTreeMap<String, BooksEstimate> = BTreeMap::new();
-    for ev in events {
-        match ev.event_type.as_str() {
-            "books.estimate_created" => {
-                let est: BooksEstimate = serde_json::from_value(ev.payload)?;
-                map.insert(est.estimate_id.clone(), est);
-            }
-            "books.estimate_converted" => {
-                if let (Some(est_id), Some(inv_id)) = (
-                    ev.payload.get("estimate_id").and_then(|v| v.as_str()),
-                    ev.payload.get("invoice_id").and_then(|v| v.as_str()),
-                ) && let Some(est) = map.get_mut(est_id)
-                {
-                    est.status = "converted".to_string();
-                    est.converted_invoice_id = Some(inv_id.to_string());
-                    if !est.converted_invoice_ids.iter().any(|id| id == inv_id) {
-                        est.converted_invoice_ids.push(inv_id.to_string());
-                    }
-                }
-            }
-            _ => {}
+    for event in ordered.iter().filter(|event| matches!(event.event_type.as_str(), "books.estimate_created" | "books.estimate_revised")) {
+        let estimate: BooksEstimate = serde_json::from_value(event.payload.clone())?;
+        map.insert(estimate.estimate_id.clone(), estimate);
+    }
+    for event in ordered.iter().filter(|event| event.event_type == "books.estimate_converted") {
+        if let (Some(estimate), Some(invoice_id)) = (
+            map.get_mut(event.payload["estimate_id"].as_str().unwrap_or(&event.aggregate_id)),
+            event.payload["invoice_id"].as_str(),
+        ) {
+            estimate_was_billed(estimate, invoice_id);
         }
     }
-    Ok(map.into_values().collect())
+    Ok(map)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2335,6 +2459,8 @@ struct InvoiceMetaPayload {
     due_date: NaiveDate,
     customer_id: String,
     customer_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    customer_document: Option<CustomerDocument>,
     shipment_id: Option<String>,
     estimate_id: Option<String>,
     revenue_account: AccountCode,
@@ -2401,22 +2527,41 @@ pub fn create_customer_invoice_v4(
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.invoices.create")?;
+    let guarded_estimate = guest_estimate_version(ws, &req)?;
     let (invoice, events) = prepare_customer_invoice(ws, &actor, req)?;
     if events.is_empty() {
         return Ok(invoice);
     }
-    ws.store().append_expected_all(
-        &[
-            ("books_invoice", invoice.invoice_id.as_str(), 0),
-            ("ar", invoice.invoice_id.as_str(), 0),
-            ("journal", &invoice.journal_entry_id, 0),
-        ],
-        &events,
-    )?;
+    let mut expected = vec![
+        ("books_invoice", invoice.invoice_id.as_str(), 0),
+        ("ar", invoice.invoice_id.as_str(), 0),
+        ("journal", invoice.journal_entry_id.as_str(), 0),
+    ];
+    if let Some((estimate_id, version)) = &guarded_estimate {
+        expected.push(("books_estimate", estimate_id.as_str(), *version));
+    }
+    ws.store().append_expected_all(&expected, &events)?;
     if let Some(ref est_id) = invoice.estimate_id {
         sync_estimate_conversion_to_master(ws, est_id, &invoice.invoice_id);
     }
     Ok(invoice)
+}
+
+fn guest_estimate_version(
+    ws: &BooksWorkspace,
+    req: &CreateInvoiceV4Request,
+) -> ErpResult<Option<(String, u64)>> {
+    let Some(id) = req.estimate_id.as_deref().map(str::trim).filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
+    let events = estimate_events(ws, id)?;
+    let linked_from_guest = req.customer_document.as_ref()
+        .and_then(CustomerDocument::source_estimate) == Some(id);
+    let imported_estimate = events.iter().any(|event| {
+        event.event_type == "books.estimate_created"
+            && event.payload["customer_document"]["editable_copy"]["format"] == "bomcad-sales"
+    });
+    Ok((linked_from_guest || imported_estimate).then(|| (id.to_owned(), events.len() as u64)))
 }
 
 /// Prepare the invoice and any deposit application for one commit with the originating delivery.
@@ -2491,13 +2636,33 @@ fn prepare_invoice(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    // Auto-copy lines (and customer metadata when defaulted) from `estimate_id` when `lines` is empty.
+    let source_estimate = if let Some(id) = &req.estimate_id {
+        list_estimates(ws)?.into_iter().find(|estimate| estimate.estimate_id == *id)
+    } else {
+        None
+    };
+    let imported_estimate = source_estimate.as_ref().and_then(|estimate| {
+        estimate.customer_document.as_ref()?.editable_copy.as_ref()
+    }).is_some();
+    let guest_link = req.customer_document.as_ref().and_then(CustomerDocument::source_estimate);
+    if let Some(id) = guest_link {
+        if req.estimate_id.as_deref() != Some(id) {
+            return Err(ErpError::Validation("The invoice copy refers to a different estimate.".into()));
+        }
+        if let Some(estimate) = &source_estimate
+            && (!imported_estimate || estimate.customer_id != req.customer_id.trim())
+        {
+            return Err(ErpError::Validation(format!(
+                "Estimate {id} already belongs to a different job in this workspace.",
+            )));
+        }
+    }
+    let keep_one_invoice = imported_estimate || guest_link.is_some();
+    // Auto-copy lines and customer defaults when the invoice supplies only the estimate.
     if req.lines.is_empty()
         && let Some(ref est_id) = req.estimate_id
     {
-        let est = list_estimates(ws)?
-            .into_iter()
-            .find(|e| e.estimate_id == *est_id)
+        let est = source_estimate.as_ref()
             .ok_or_else(|| ErpError::NotFound(format!("estimate '{est_id}' not found")))?;
         let source_lines: Vec<InvoiceLineV2> = if !est.line_details.is_empty() {
             est.line_details.clone()
@@ -2525,10 +2690,13 @@ fn prepare_invoice(
             req.lines = source_lines;
         }
         if req.customer_id == default_customer_id() && !est.customer_id.is_empty() {
-            req.customer_id = est.customer_id;
+            req.customer_id = est.customer_id.clone();
         }
         if req.customer_name == default_customer_name() && !est.customer_name.is_empty() {
-            req.customer_name = est.customer_name;
+            req.customer_name = est.customer_name.clone();
+        }
+        if req.tax_amount.is_none() && est.customer_document.is_some() {
+            req.tax_amount = Some(est.estimated_tax);
         }
     }
 
@@ -2539,6 +2707,23 @@ fn prepare_invoice(
     }
 
     let ccy = ws.currency();
+    if let Some(estimate) = &source_estimate
+        && imported_estimate && estimate.customer_id != req.customer_id.trim()
+    {
+        return Err(ErpError::Validation(format!(
+            "Use the customer on estimate {} to post this invoice.",
+            estimate.estimate_id,
+        )));
+    }
+    if req.customer_document.is_none()
+        && let Some(estimate) = &source_estimate
+        && let Some(document) = &estimate.customer_document
+    {
+        req.customer_document = Some(document.for_invoice(&estimate.lines, &req.lines));
+    }
+    if let Some(document) = &req.customer_document {
+        document.validate("invoice", &inv_id, ccy, req.lines.len())?;
+    }
     let catalog = load_accounts_catalog(ws)?;
     let header_rev_acct = match req
         .revenue_account
@@ -2650,7 +2835,7 @@ fn prepare_invoice(
             part_id: PartId::new(l.part_id.trim()),
             description: l.description.trim().to_string(),
             quantity: l.quantity,
-            unit: Unit::Ea,
+            unit: req.customer_document.as_ref().map_or(Unit::Ea, |document| document.unit(idx)),
             unit_price: round_ccy(l.unit_price, ccy),
             line_total: lt,
             commodity_code: None,
@@ -2841,6 +3026,8 @@ fn prepare_invoice(
     let tax_note = if req.tax_note.trim().is_empty() {
         if let Some(n) = auto_tax_note {
             n
+        } else if req.customer_document.is_some() {
+            String::new()
         } else if tax_amount > Decimal::ZERO {
             "Illustrative invoice tax amount (verify jurisdiction filing separately)".to_string()
         } else {
@@ -2857,6 +3044,7 @@ fn prepare_invoice(
             && existing.due_date == due_date
             && existing.customer_id == req.customer_id.trim()
             && existing.customer_name == req.customer_name.trim()
+            && existing.customer_document == req.customer_document
             && existing.shipment_id == req.shipment_id
             && existing.estimate_id == req.estimate_id
             && existing.revenue_account == rev_acct
@@ -2873,6 +3061,15 @@ fn prepare_invoice(
         }
         return Err(ErpError::Validation(format!(
             "invoice '{inv_id}' already exists with different billing details"
+        )));
+    }
+    if keep_one_invoice
+        && let Some(estimate_id) = &req.estimate_id
+        && let Some(billed) = prior.iter().find(|invoice| invoice.estimate_id.as_ref() == Some(estimate_id))
+    {
+        return Err(ErpError::Validation(format!(
+            "Estimate {estimate_id} is already on invoice {}.",
+            billed.invoice_id,
         )));
     }
     if let Some(id) = req.shipment_id.as_deref() {
@@ -2984,6 +3181,7 @@ fn prepare_invoice(
         due_date,
         customer_id: req.customer_id.trim().to_string(),
         customer_name: req.customer_name.trim().to_string(),
+        customer_document: req.customer_document.clone(),
         shipment_id: req.shipment_id.clone(),
         estimate_id: req.estimate_id.clone(),
         revenue_account: rev_acct.clone(),
@@ -3058,7 +3256,10 @@ fn prepare_invoice(
                 "books_estimate",
                 est_id.trim(),
                 "books.estimate_converted",
-                serde_json::json!({ "estimate_id": est_id.trim(), "invoice_id": inv_id }),
+                serde_json::json!({
+                    "estimate_id": est_id.trim(), "invoice_id": inv_id,
+                    "customer_id": req.customer_id.trim(),
+                }),
             )
             .with_occurred_at(date_to_utc(req.date)),
         );
@@ -3079,6 +3280,7 @@ fn prepare_invoice(
         due_date,
         customer_id: req.customer_id.trim().to_string(),
         customer_name: req.customer_name.trim().to_string(),
+        customer_document: req.customer_document,
         shipment_id: req.shipment_id,
         estimate_id: req.estimate_id,
         revenue_account: rev_acct,
@@ -4330,6 +4532,7 @@ pub fn list_customer_invoices(
             due_date: m.due_date,
             customer_id: m.customer_id,
             customer_name: m.customer_name,
+            customer_document: m.customer_document,
             shipment_id: m.shipment_id,
             estimate_id: m.estimate_id,
             revenue_account: m.revenue_account,
@@ -4382,6 +4585,7 @@ pub fn list_customer_invoices(
             due_date: it.due_date,
             customer_id: it.counterparty_tax_id,
             customer_name: it.counterparty_name,
+            customer_document: None,
             shipment_id: None,
             estimate_id: None,
             revenue_account: AccountCode::from(accounts::PRODUCT_REVENUE),

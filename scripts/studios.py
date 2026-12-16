@@ -9,9 +9,6 @@ from pathlib import Path
 from workflows import STARTS, STUDIOS, WORKFLOWS, company, invitation, trial
 
 
-SERVICE_ESTIMATE = json.loads(
-    (Path(__file__).resolve().parents[1] / "crates/samples/src/service_board.json").read_text()
-)["estimate"]["id"]
 ECO_REVIEW_COLUMNS = ("Jira issue", "Affected part", "Drawing revision", "Review owner")
 
 
@@ -39,22 +36,25 @@ def entrances(prefix=""):
 
 def first_jobs():
     jobs = [
-        ("service-estimates", "estimate-requests", "quoting-software", "Write and track estimates", "Price labor and materials, or save the request until you have the numbers.", "Try estimates"),
+        ("service-estimates", "service-quote", "quoting-software", "Write an electrical estimate", "Price labor and materials and take home a PDF.", "Write an estimate"),
         ("books", "books-checkbook", "checkbook", "Keep a checkbook", "See who you paid, what you spent and how it adds up.", "Try the checkbook"),
         ("inventory", "ops-inventory", "parts-inventory", "Look up stock", "Check how many are on the shelf and where to find them.", "Try inventory"),
-        ("cad", "cad-step", "step-viewer", "Open a 3D model", "Turn a part over and check its dimensions.", "Try the viewer"),
+        ("cad", "cad-step", "step-viewer", "Open a 3D model", "Turn a part over and check its dimensions.", "Open the viewer"),
         ("tickets", "jobs", "job-scheduling", "Plan service visits", "See who’s going where and which jobs still need an invoice.", "Try the schedule"),
         ("bom", "assembly", "assembly-costing", "Cost a build", "See what one assembly costs and which parts will run short.", "Try assembly costing"),
     ]
     cards = []
     for start, file, slug, title, detail, action in jobs:
         studio = STARTS[start]["studio"].lower()
+        tool = WORKFLOWS[slug].tool
+        destination = f"{slug}/" if tool else trial(start)
+        sample = "" if tool else f' data-trial="{start}"'
         screen = screenshot(file, company(start) + " · " + STARTS[start]["label"], prefix="")
         cards.append(f"""<li class="first-job tone-{studio}">
           <div>
             <h2><a href="{slug}/">{title}</a></h2>
             <p>{detail}</p>
-            <a class="text-link" href="{trial(start)}" data-trial="{start}">{action} →</a>
+            <a class="text-link" href="{destination}"{sample}>{action} →</a>
           </div>
           {screen}
         </li>""")
@@ -87,7 +87,7 @@ def home():
   <section class="wrap welcome" aria-labelledby="studios">
     <div class="welcome-intro">
       <h1 id="studios">Quotes, stock and books on your computer</h1>
-      <p class="lead">Try a task in your browser with sample records, or download Bomcad for your own.</p>
+      <p class="lead">Work with your own files in the browser, explore a sample company, or download Bomcad.</p>
       <p class="actions"><a class="button" href="#get">Download Bomcad</a><span>Free for Mac and Windows</span></p>
     </div>
     {first_jobs()}
@@ -142,7 +142,7 @@ def workflows_page():
     return f"""<main id="content" class="page-head">
   <div class="wrap">
     <h1>Workflows</h1>
-    <p class="lead">Follow a job, a bug or a payment through a sample company. Pick a task to see the screens and try it yourself.</p>
+    <p class="lead">Open a tool for your own work or follow a job through a sample company.</p>
     {directory("../", expanded=True)}
   </div>
   <div class="wrap band">
@@ -166,27 +166,21 @@ def record_options(paths):
     return f'<div class="actions record-options">{options}</div>'
 
 
-def try_it(key, *, bracket=False):
+def try_it(key):
     link = "../" + trial(key)
     action = STARTS[key]["action"]
     button = f'<a class="button" href="{link}">{escape(action)} <span aria-hidden="true">→</span></a>'
-    if key in ("billing", "service-estimates"):
+    if key == "billing":
         download = (f"../{invitation(key)}#get", "Get the desktop app", "Free to use on your computer. No account needed.")
-        example = ""
-        if key == "service-estimates":
-            example = f'<a class="text-link" href="{link}/{SERVICE_ESTIMATE}">See a finished estimate <span aria-hidden="true">→</span></a>'
-            paths = [(link + "?tab=new", "Fill in an estimate", "Print a copy. Drafts are temporary in the browser."), download]
-        else:
-            paths = [download, (link, "Try a sample", "Temporary records in your browser.")]
-        return example + record_options(paths)
+        return record_options([download, (link, "Try a sample", "Temporary records in your browser.")])
     if key == "plate":
         return f'''<div class="actions">{button}
           <a class="text-link" href="../mounting-plate/Motor-mount-A.dxf" download>Profile A (.dxf)</a>
           <a class="text-link" href="../mounting-plate/Motor-mount-B.plate.json" download>Design B (.json)</a>
           <a class="text-link" href="../mounting-plate/Pump-flange.dxf" download>Pump flange (.dxf)</a></div>
           <p class="free">No sign-up or installation · Files stay on this device</p>'''
-    if bracket or key == "compare":
-        files = bracket_link() if bracket else bracket_link("A") + bracket_link("B")
+    if key == "compare":
+        files = bracket_link("A") + bracket_link("B")
         return f'<div class="actions">{button}{files}</div><p class="free">No sign-up or installation</p>'
     return button + '<p class="free">Temporary sample · No sign-up</p>'
 
@@ -414,6 +408,18 @@ def tour_page(slug):
     studio = STUDIOS[key]
     start = tour.start or key
     lead = tour.summary
+    if tour.tool:
+        return f"""<main id="content" class="tool-page">
+  <header class="tool-intro">
+    <h1>{escape(tour.heading)}</h1>
+    <p>{escape(lead)}</p>
+  </header>
+  <div data-public-workflow="{escape(tour.tool)}">
+    <p class="tool-opening" role="status">Opening {escape(tour.heading.lower())}…</p>
+  </div>
+  <noscript><p>Turn on JavaScript to use this tool.</p></noscript>
+</main>"""
+
     if slug == "engineering-change-orders":
         entry = eco_review()
     elif slug == "checkbook":
@@ -428,7 +434,7 @@ def tour_page(slug):
             ("../" + trial("books"), "Open the sample checkbook", "Choose Write check to try a farm and household split."),
         ])
     else:
-        entry = try_it(start, bracket=slug == "step-viewer")
+        entry = try_it(start)
     intro = f"""<header class="tour-intro">
     <p class="crumbs"><a href="../{key}/">{icon(key, "../")}Bomcad {studio.name}</a><span>/</span>{escape(tour.title)}</p>
     <h1>{escape(tour.heading)}</h1>
@@ -511,7 +517,7 @@ def samples_page():
 def write_pages(docs, page):
     routes = []
 
-    def publish(path, title, description, body, current=None, image="eng-3d-studio", route=None):
+    def publish(path, title, description, body, current=None, image="eng-3d-studio", route=None, tool=False):
         out = docs / path
         out.mkdir(exist_ok=True)
         prefix = "../" if path else ""
@@ -520,9 +526,12 @@ def write_pages(docs, page):
 <meta property="og:title" content="{escape(title)}">
 <meta property="og:description" content="{escape(description)}">
 <meta property="og:image" content="https://bomcad.com/images/app/{image}-light.webp">
-<link rel="stylesheet" href="{prefix}studios.css">
-<script type="module" src="{prefix}studios.js"></script>"""
-        (out / "index.html").write_text(page(title, description, prefix, current, body, extra, route))
+"""
+        if tool:
+            extra += f'<!-- Public workflow assets -->\n<!-- End public workflow assets -->\n<link rel="stylesheet" href="{prefix}public-workflow.css">'
+        else:
+            extra += f'<link rel="stylesheet" href="{prefix}studios.css">\n<script type="module" src="{prefix}studios.js"></script>'
+        (out / "index.html").write_text(page(title, description, prefix, current, body, extra, route, tool))
         routes.append(path)
 
     publish("", "Bomcad · Free software for design, jobs, inventory, sales and bookkeeping",
@@ -532,7 +541,8 @@ def write_pages(docs, page):
     for key, studio in STUDIOS.items():
         publish(f"{key}/", f"{studio.title} · Bomcad {studio.name}", studio.pitch, studio_page(key), key, studio.scenes[0][0])
     for slug, tour in WORKFLOWS.items():
-        publish(f"{slug}/", f"{tour.title} · Bomcad {STUDIOS[tour.studio].name}", tour.summary, tour_page(slug), tour.studio, tour.steps[0][0], tour.start or tour.studio)
+        publish(f"{slug}/", f"{tour.title} · Bomcad {STUDIOS[tour.studio].name}", tour.summary, tour_page(slug), tour.studio,
+                tour.image or tour.steps[0][0], tour.start or tour.studio, tool=bool(tour.tool))
     with (docs / "engineering-change-orders" / "review-columns.csv").open("w", newline="") as file:
         csv.writer(file, lineterminator="\n").writerow(ECO_REVIEW_COLUMNS)
     flange = Path(__file__).resolve().parents[1] / "web/app/src/data/Pump-flange.dxf"

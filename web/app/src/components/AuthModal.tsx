@@ -10,6 +10,7 @@ import {
 } from "../api/client";
 import { useAppState } from "../state/AppStateContext";
 import { formatRoleLabel, memberAccess, memberRoles } from "../lib/memberRoles";
+import { salesWorkspaceTenant } from "../lib/salesWorkspaceTransfer";
 import { YourNameField } from "./YourNameField";
 
 interface ApiTokenRecord {
@@ -108,9 +109,9 @@ export function AuthModal() {
     setBackendLive(true);
     if (Array.isArray(tenantRes.tenants) && tenantRes.tenants.length > 0) {
       setTenants(tenantRes.tenants);
-      if (!tenantRes.tenants.some((t) => t.slug === activeTenant)) {
-        setActiveTenant(tenantRes.tenants[0].slug);
-      }
+      const requested = salesWorkspaceTenant() ?? activeTenant;
+      const company = tenantRes.tenants.find(t => t.slug === requested) ?? tenantRes.tenants[0];
+      if (company.slug !== activeTenant) setActiveTenant(company.slug);
     } else {
       setTenants([]);
       setActiveTenant("");

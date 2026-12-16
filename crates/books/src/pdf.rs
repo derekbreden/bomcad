@@ -16,7 +16,7 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
 use crate::builds_sales::{
-    BooksInvoice, BooksShipment, EstimateMode, InvoiceLineInput, InvoiceLineV2,
+    BooksInvoice, BooksShipment, CustomerDocument, EstimateMode, InvoiceLineInput, InvoiceLineV2,
     list_customer_invoices, list_estimates, list_shipments,
 };
 use crate::crm_service::{list_route_visits, list_service_customers, service_location};
@@ -333,7 +333,7 @@ fn render_receipt(ws: &BooksWorkspace, invoice: &BooksInvoice, gift: bool) -> Er
 
 /// Prints a customer estimate as the record holds it: its lines or quantity options, its
 /// estimated tax, and the customer's contact details and terms when Books has the customer on file.
-pub fn render_estimate_pdf(ws: &BooksWorkspace, estimate_id: &str) -> ErpResult<Vec<u8>> {
+pub fn render_estimate_pdf(ws: &BooksWorkspace, estimate_id: &str) -> ErpResult<(String, Vec<u8>)> {
     let est = list_estimates(ws)?
         .into_iter()
         .find(|e| e.estimate_id == estimate_id.trim())
@@ -356,7 +356,8 @@ pub fn render_estimate_pdf(ws: &BooksWorkspace, estimate_id: &str) -> ErpResult<
                     item_code: part_code(l),
                     description: l.description.clone(),
                     quantity: l.quantity,
-                    unit: String::new(),
+                    unit: est.customer_document.as_ref()
+                        .map_or_else(String::new, |document| document.unit(idx).to_string()),
                     unit_price: l.unit_price,
                     taxable: false,
                 })
@@ -387,24 +388,51 @@ pub fn render_estimate_pdf(ws: &BooksWorkspace, estimate_id: &str) -> ErpResult<
         },
     };
 
+    let revision = est.customer_document.as_ref().and_then(CustomerDocument::revision_number);
     let doc = QuotePdfDoc {
         kind: QuoteKind::Estimate,
-        quote_number: est.estimate_id.clone(),
+        quote_number: revision.map_or_else(|| est.estimate_id.clone(), |number| {
+            format!("{} · Revision {number}", est.estimate_id)
+        }),
         quote_date: est.date,
         valid_until: Some(est.valid_until),
         currency: ws.currency(),
-        branding: company_branding_from_workspace(ws),
+        branding: customer_document_branding(ws, est.customer_document.as_ref()),
         customer: party,
         service_or_property_address: None,
-        project_title: None,
+        project_title: est.customer_document.as_ref()
+            .map(|document| document.job.clone()).filter(|job| !job.trim().is_empty()),
         payment_terms: terms_days.map(bomcad_docs_pdf::payment_terms_label),
         pricing,
-        scope_notes: Vec::new(),
+        scope_notes: est.customer_document.as_ref()
+            .map(|document| document.notes.lines().map(str::to_owned).collect())
+            .unwrap_or_default(),
         terms_and_conditions: Vec::new(),
         include_acceptance_signature: true,
         page_size_a4: false,
     };
-    render_quote_pdf(&doc).map_err(|e| ErpError::Storage(format!("estimate PDF error: {e}")))
+    let filename = match &est.customer_document {
+        Some(document) => {
+            let customer: String = est.customer_name.chars().take(64).collect();
+            let job: String = document.job.chars().take(64).collect();
+            let version = revision.map_or_else(String::new, |number| format!("-revision-{number}"));
+            [customer, job, est.estimate_id + &version].into_iter()
+                .filter(|text| !text.is_empty()).collect::<Vec<_>>().join("-")
+        }
+        None => format!("estimate-{}", est.estimate_id),
+    };
+    let bytes = render_quote_pdf(&doc).map_err(|e| ErpError::Storage(format!("estimate PDF error: {e}")))?;
+    Ok((filename, bytes))
+}
+
+fn customer_document_branding(ws: &BooksWorkspace, document: Option<&CustomerDocument>) -> CompanyBranding {
+    let branding = company_branding_from_workspace(ws);
+    match document {
+        Some(document) if !document.seller.trim().eq_ignore_ascii_case(branding.legal_name.trim()) => {
+            CompanyBranding::minimal(document.seller.trim())
+        }
+        _ => branding,
+    }
 }
 
 /// The customer as the documents they receive address them: the name on the record, the billing
@@ -506,7 +534,7 @@ fn invoice_at(ws: &BooksWorkspace, id: &str, date: NaiveDate) -> ErpResult<Optio
 
 fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> {
     let ccy = ws.currency();
-    let branding = company_branding_from_workspace(ws);
+    let branding = customer_document_branding(ws, inv.customer_document.as_ref());
     let legal_name = if branding.legal_name.trim().is_empty() {
         ws.meta().legal_name.clone()
     } else {
@@ -592,6 +620,9 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
     if let Some(ref po) = customer_po {
         kv.push(("Your PO", po.clone()));
     }
+    if let Some(document) = &inv.customer_document && !document.job.trim().is_empty() {
+        kv.push(("Job", document.job.clone()));
+    }
     kv.push(("Currency", ccy.to_string()));
     if !exchange {
         kv.push((balance_label, money(inv.open_amount)));
@@ -662,7 +693,7 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
         (!l.is_service && !part.is_empty()).then(|| part.to_string())
     };
     let has_parts = inv.lines.iter().any(|l| part_of(l).is_some());
-    let qty_width = if inv.returned_unit.is_some() { 88.0 } else { 50.0 };
+    let qty_width = if inv.returned_unit.is_some() || inv.customer_document.is_some() { 88.0 } else { 50.0 };
     let mut columns = Vec::new();
     if has_parts {
         columns.push(TableColumn::new("Item", 96.0, Align::Left));
@@ -680,7 +711,8 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
     let rows: Vec<TableRow> = inv
         .lines
         .iter()
-        .map(|l| {
+        .enumerate()
+        .map(|(index, l)| {
             // A split return carries the receipt's price and its exact share of rounded cents.
             let line_total = if inv.returned_unit.is_some() {
                 inv.subtotal.abs()
@@ -713,7 +745,8 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
             if has_parts {
                 cells.push(CellContent::Monospace(part_of(l).unwrap_or_default()));
             }
-            let quantity = match inv.returned_unit {
+            let unit = inv.returned_unit.or_else(|| inv.customer_document.as_ref().map(|document| document.unit(index)));
+            let quantity = match unit {
                 Some(unit) => receipt_quantity(Qty::new(l.quantity, unit)),
                 None => l.quantity.normalize().to_string(),
             };
@@ -776,8 +809,14 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
         doc.draw_callout_box("Remit-To & Payment Instructions", &remit_lines);
     }
 
+    let mut notes: Vec<String> = inv.customer_document.as_ref()
+        .map(|document| document.notes.lines().map(str::to_owned).collect())
+        .unwrap_or_default();
     if !inv.tax_note.trim().is_empty() {
-        doc.draw_callout_box("Notes", &[inv.tax_note]);
+        notes.push(inv.tax_note);
+    }
+    if !notes.is_empty() {
+        doc.draw_callout_box("Notes", &notes);
     }
 
     doc.finish()
@@ -1308,12 +1347,14 @@ mod tests {
                 }
                 .into()],
                 estimated_tax: Some(dec("0.00")),
+                customer_document: None,
                 sign_off: ActionSignOff::owner_confirmed("dana"),
             },
         )
         .unwrap();
 
-        let text = extract_pdf_text(&render_estimate_pdf(&ws, "EST-1042").expect("render estimate"));
+        let (_, pdf) = render_estimate_pdf(&ws, "EST-1042").expect("render estimate");
+        let text = extract_pdf_text(&pdf);
         assert!(text.contains("ESTIMATE"), "{text}");
         assert!(!text.contains("QUOTATION"), "{text}");
         assert!(text.contains("EST-1042"), "{text}");

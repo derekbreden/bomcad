@@ -6334,6 +6334,7 @@ fn execute_bus_proposal_internal(
                         mode: estimate_mode,
                         lines: inv_lines_v2.clone(),
                         estimated_tax: parsed.estimated_tax,
+                        customer_document: None,
                         sign_off: elevated_books_sign_off(actor, &sign_off),
                     },
                 )?;
@@ -6369,6 +6370,7 @@ fn execute_bus_proposal_internal(
                     estimated_tax: round_ccy_2(parsed.estimated_tax.unwrap_or(Decimal::ZERO)),
                     total: standard_total.unwrap_or(Decimal::ZERO),
                     status: "open".to_string(),
+                    customer_document: None,
                     converted_invoice_id: None,
                     mode: estimate_mode,
                     converted_invoice_ids: Vec::new(),

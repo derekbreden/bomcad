@@ -1,0 +1,67 @@
+.public-step {
+  min-width: 0;
+}
+
+.public-step[data-open="false"] {
+  border: 1px dashed var(--line-strong);
+  border-radius: 12px;
+  background: var(--bg-subtle);
+  padding: clamp(24px, 8vw, 64px) clamp(16px, 5vw, 40px);
+  text-align: center;
+}
+
+.public-step[data-dragging="true"] {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.public-step-opening,
+.public-step-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.public-step-opening {
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+
+.public-step[data-open="false"] .public-step-opening {
+  flex-direction: column;
+  gap: 16px;
+  margin-bottom: 0;
+}
+
+.public-step[data-open="false"] .public-step-actions {
+  justify-content: center;
+}
+
+.public-step-opening h2 {
+  font-size: var(--fs-lg);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  margin: 0;
+}
+
+.public-step-opening p {
+  color: var(--text-secondary);
+  margin: 0;
+}
+
+.public-step-error {
+  color: var(--err-ink);
+}
+
+.public-step .local-preview {
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+}
+
+@media (pointer: coarse) {
+  .public-step .btn,
+  .public-step .local-model-controls .select {
+    min-height: 44px;
+  }
+}

@@ -1,0 +1,82 @@
+[data-tool-assets] {
+  --tool-width: 71rem;
+  scroll-padding-top: 1rem;
+}
+
+[data-tool-assets] body {
+  display: block;
+  height: auto;
+  min-height: 100dvh;
+}
+
+.tool-site {
+  border-bottom: 1px solid var(--line-default, var(--rule));
+}
+
+.tool-site .bar,
+.tool-page {
+  width: 100%;
+  max-width: var(--tool-width);
+  padding-inline: var(--gutter);
+  margin-inline: auto;
+}
+
+.tool-site .bar {
+  min-height: 3.75rem;
+  flex-wrap: wrap;
+}
+
+.tool-site .brand {
+  color: var(--ink-primary, var(--ink));
+}
+
+.tool-site .brand img { width: 24px; }
+.tool-site .brand .wordmark { width: 5rem; }
+
+.tool-site a:not(.brand) {
+  color: var(--ink-secondary, var(--soft));
+  text-decoration: none;
+}
+
+.tool-site a:hover { text-decoration: underline; }
+
+.tool-page {
+  padding-block: clamp(1.25rem, 4vw, 2.5rem) 2.5rem;
+}
+
+.tool-intro {
+  margin-bottom: 1.25rem;
+}
+
+.tool-intro h1 {
+  font-size: clamp(1.8rem, 3.5vw, 2.75rem);
+  line-height: 1.05;
+  text-wrap: pretty;
+}
+
+.tool-intro p {
+  color: var(--ink-secondary, var(--soft));
+  font-size: 0.95rem;
+  margin: 0.55rem 0 0;
+}
+
+.tool-opening { color: var(--ink-secondary, var(--soft)); }
+
+.tool-footer {
+  border-top: 1px solid var(--line-default, var(--rule));
+  border-bottom: 0;
+}
+
+.tool-footer .bar {
+  justify-content: flex-start;
+  column-gap: 1.5rem;
+  padding-block: 0.65rem;
+}
+
+@media (max-width: 580px) {
+  [data-tool-assets] input:is(.input, [type="text"], [type="number"]),
+  [data-tool-assets] select,
+  [data-tool-assets] textarea {
+    font-size: 16px;
+  }
+}

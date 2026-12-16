@@ -1,0 +1,75 @@
+.guest-sales {
+  min-width: 0;
+  max-width: 1120px;
+  color: var(--ink-primary);
+}
+
+.gs-toolbar, .gs-output-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+.gs-toolbar .btn, .gs-output-actions .btn { min-height: 36px; }
+.gs-parties {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.gs-parties > :last-child:nth-child(odd) { grid-column: 1 / -1; }
+.gs-editor .sq-field { font-size: 13px; }
+.gs-editor .sq-editor-summary { top: 12px; }
+.gs-editor .gs-amount { display: grid; gap: 7px; }
+.gs-editor .sq-line-heading { margin-block-start: 3px; }
+.gs-editor .gs-amount .sq-total { margin: 0; }
+.gs-details { justify-self: start; width: 100%; }
+.gs-details[open] { display: grid; gap: 13px; }
+.gs-editor-summary { align-self: start; }
+.gs-revision-select { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.gs-workspace { width: 100%; padding: 10px 0 0; border-top: 1px solid var(--line-default); border-radius: 0; }
+.gs-workspace[open] > summary { margin-bottom: 10px; }
+.gs-workspace .sq-fields { gap: 9px; }
+.gs-workspace .input { width: 100%; }
+.gs-issue { color: var(--err-ink); }
+.gs-storage { font-size: 13px; color: var(--ink-secondary); }
+.gs-storage .btn-link { white-space: normal; }
+.gs-saved { max-width: 700px; }
+.gs-saved h2 { font-size: 18px; margin-block: 0 16px; }
+.gs-saved .sq-field { max-width: 360px; }
+.gs-search { position: relative; }
+.gs-search svg { position: absolute; top: 50%; left: 10px; transform: translateY(-50%); }
+.gs-search .input { padding-left: 32px; }
+.gs-saved-list { list-style: none; margin: 13px 0 0; padding: 0; }
+.gs-saved-row {
+  appearance: none;
+  font: inherit;
+  color: inherit;
+  width: 100%;
+  padding: 13px 6px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) auto;
+  gap: 10px;
+  align-items: center;
+  border: 0;
+  border-bottom: 1px solid var(--line-default);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.gs-saved-row:hover, .gs-saved-row:focus-visible { background: var(--bg-subtle); }
+.gs-saved-state { color: var(--ink-secondary); font-size: 13px; }
+.guest-sales .sq-paper { min-width: 0; }
+
+@media (max-width: 680px) {
+  .gs-parties { gap: 10px; }
+  .guest-sales .sq-field .input, .guest-sales .sq-line .select {
+    min-height: 44px;
+    font-size: 16px;
+  }
+  .gs-toolbar .btn, .gs-output-actions .btn, .guest-sales .sq-line .sq-remove { min-height: 44px; }
+  .gs-saved-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .gs-saved-row > span:nth-child(2) { grid-row: 2; grid-column: 1; }
+  .gs-saved-state { grid-row: 1; grid-column: 2; }
+}

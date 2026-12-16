@@ -24,7 +24,7 @@ type Props = {
   quantity?: number;
   link?: Link;
   vault?: Vault;
-  onClose: (plate: Plate) => void;
+  onClose?: (plate: Plate) => void;
   onApply?: (plate: Plate) => void;
 };
 
@@ -82,7 +82,8 @@ function PlateJob({ plate, quantity, link }: { plate: Plate; quantity: number; l
 }
 
 export function PlateStudio({ initial, quantity, link, vault, onClose, onApply }: Props) {
-  const [saved, setSaved] = useState(initial ?? mountPlate());
+  const inline = !onClose;
+  const [saved, setSaved] = useState(() => initial ?? mountPlate(inline));
   const [drag, setDrag] = useState<Plate>();
   const plate = drag ?? saved;
   const [history, setHistory] = useState<{ past: Plate[]; next: Plate[] }>({ past: [], next: [] });
@@ -136,10 +137,17 @@ export function PlateStudio({ initial, quantity, link, vault, onClose, onApply }
     try { download(plate, "plate.json"); setNotice("Design file downloaded"); }
     catch (err) { setNotice(err instanceof Error ? err.message : "Check the drawing."); }
   };
+  const exports = <>
+    <button type="button" className={inline ? "btn btn-primary" : "btn"} disabled={!canOutput}
+      title="2D cut profile in mm" onClick={() => download(plate, "dxf")}>{inline ? "Download DXF" : "DXF"}</button>
+    <button type="button" className="btn" disabled={!canOutput}
+      title="3D solid in mm" onClick={() => download(plate, "step")}>{inline ? "Download STEP" : "STEP"}</button>
+  </>;
   const footer = <div className="plate-tools">
+    {inline && exports}
     <button type="button" className="btn" disabled={!!invalid} onClick={save}><Download size={14}/> Save design</button>
     <button type="button" className="btn" disabled={!canOutput || !qty} onClick={() => setShowDrawing(true)}>Shop drawing</button>
-    <span className="plate-push">{notice}</span>
+    <span className="plate-push" role="status">{notice}</span>
     {!onApply && <label>Quantity <input className="input" inputMode="numeric" aria-label="Plate quantity"
       value={batch} onChange={e => setBatch(e.target.value)} aria-invalid={!qty}/></label>}
     {link && <button className="btn btn-primary" type="button" disabled={!canOutput || !qty} onClick={() => setMode("job")}>
@@ -147,9 +155,15 @@ export function PlateStudio({ initial, quantity, link, vault, onClose, onApply }
     {onApply && <button type="button" className="btn btn-primary" disabled={!canAttach} onClick={() => onApply(readPlate(plate))}>Use this drawing</button>}
   </div>;
 
-  return createPortal(<DrawerModal open onClose={() => onClose(saved)} variant="modal" width="wide" title="Mounting plate"
-    subtitle={mode === "job" ? "Attach a working drawing to a proposed revision" : "Millimetres · Origin at bottom left"}
-    footer={design ? footer : undefined}>
+  const details = <>
+    <div className="plate-fields plate-name">
+      <label>Drawing<input className="input" maxLength={60} value={plate.name} onChange={e => set({ ...saved, name: e.target.value })}/></label>
+      <label>Rev<input className="input" maxLength={16} value={plate.revision} onChange={e => set({ ...saved, revision: e.target.value })}/></label>
+      <label>Material<input className="input" maxLength={60} value={plate.material} onChange={e => set({ ...saved, material: e.target.value })}/></label>
+    </div>
+    <PlateSize plate={plate} set={set}/>
+  </>;
+  const content =
     <MeasureErrors.Provider value={report}>
     <div className="plate-studio">
       {!!invalid && <p role="alert">Check the highlighted measurements. Use up to six decimal places. Escape cancels an entry.</p>}
@@ -167,18 +181,21 @@ export function PlateStudio({ initial, quantity, link, vault, onClose, onApply }
         </> : <>
         <div className="plate-line">
           <button type="button" className="btn" disabled={!!invalid} onClick={() => setMode("files")}><FolderOpen size={14}/> Open drawing</button>
-          <button type="button" className="btn" onClick={() => open(mountPlate(true))}><FilePlus2 size={14}/> New</button>
-          <button type="button" className="btn-link" disabled={!history.past.length || !!drag} title="Undo"
-            aria-label="Undo plate edit" onClick={() => undo(true)}><Undo2 size={16}/></button>
-          <button type="button" className="btn-link" disabled={!history.next.length || !!drag} title="Redo"
-            aria-label="Redo plate edit" onClick={() => undo(false)}><Redo2 size={16}/></button>
+          <button type="button" className="btn" onClick={() => open(mountPlate(true))}><FilePlus2 size={14}/> {inline ? "New plate" : "New"}</button>
+          {inline && <button type="button" className="btn-link" onClick={() => open(mountPlate())}>Try a motor mount</button>}
+          <span className="plate-history">
+            <button type="button" className="btn-link" disabled={!history.past.length || !!drag} title="Undo"
+              aria-label="Undo plate edit" onClick={() => undo(true)}><Undo2 size={16}/></button>
+            <button type="button" className="btn-link" disabled={!history.next.length || !!drag} title="Redo"
+              aria-label="Redo plate edit" onClick={() => undo(false)}><Redo2 size={16}/></button>
+          </span>
           <span className="plate-push" />
           <button type="button" className="btn" aria-pressed={solid && !problem} disabled={!!problem || !!invalid}
             onClick={() => { setSolid(!solid); add(false); }}><Box size={15}/>{solid && !problem ? "Plan" : "3D solid"}</button>
-          <button type="button" className="btn" disabled={!canOutput} title="2D cut profile in mm" onClick={() => download(plate, "dxf")}>DXF</button>
-          <button type="button" className="btn" disabled={!canOutput} title="3D solid in mm" onClick={() => download(plate, "step")}>STEP</button>
+          {!inline && exports}
         </div>
-        <div className="plate-work">
+        <div className={inline ? "plate-work plate-work-inline" : "plate-work"}>
+          {inline && <div className="plate-details">{details}</div>}
           <div className="plate-left">
             <div className="plate-stage">
               {solid && !problem ? <PlateSolid plate={plate}/> :
@@ -206,7 +223,8 @@ export function PlateStudio({ initial, quantity, link, vault, onClose, onApply }
                 {[.1, .5, 1, 5].map(v => <option key={v} value={v}>{mm(v)}</option>)}
               </select></label>
               <span className="plate-push"/>
-              <span>{adding ? "Choose the new center on the plate" : solid && !problem ? "Drag to orbit" : "Drag a hole or type its center"}</span>
+              <span>{adding ? "Choose the new center on the plate" : solid && !problem ? "Drag to orbit" :
+                plate.holes.length > 0 && "Drag a hole or type its center"}</span>
             </div>
             <div className="plate-marks">
               <span>Min edge <b>{Number.isFinite(edge) ? mm(edge, plate.minWall) : "—"}</b></span>
@@ -214,7 +232,7 @@ export function PlateStudio({ initial, quantity, link, vault, onClose, onApply }
               <span>Radial gap <b>{Number.isFinite(radial) ? mm(radial, plate.fixture?.minClearance) : plate.fixture ? "No match" : "No pins"}</b></span>
             </div>
             <div className="plate-line" aria-live="polite">
-              {problem ? <span role="alert">{problem} {errors.length > 1 && " +" + (errors.length - 1) + " more"}</span> :
+              {problem ? <span role={plate.holes.length || !inline ? "alert" : undefined}>{problem} {errors.length > 1 && " +" + (errors.length - 1) + " more"}</span> :
                 <span className="plate-ok"><Check size={15}/> {plate.fixture ? "Walls and pin clearances meet the drawing" : "Walls meet the drawing"}</span>}
               {first?.ids[0] && <button className="btn-link" type="button" onClick={() => { select(first.ids[0]); fit(false); }}>Select {first.ids[0]}</button>}
               {!qty && <span role="alert">Enter a whole quantity from 1 to 100,000.</span>}
@@ -222,12 +240,7 @@ export function PlateStudio({ initial, quantity, link, vault, onClose, onApply }
             </div>
           </div>
           <div className="plate-side">
-            <div className="plate-fields plate-name">
-              <label>Drawing<input className="input" maxLength={60} value={plate.name} onChange={e => set({ ...saved, name: e.target.value })}/></label>
-              <label>Rev<input className="input" maxLength={16} value={plate.revision} onChange={e => set({ ...saved, revision: e.target.value })}/></label>
-              <label>Material<input className="input" maxLength={60} value={plate.material} onChange={e => set({ ...saved, material: e.target.value })}/></label>
-            </div>
-            <PlateSize plate={plate} set={set}/>
+            {!inline && details}
             <div className="plate-tabs" role="group" aria-label="Drawing features">
               <button type="button" aria-pressed={!mating} onClick={() => fit(false)}>Holes · {plate.holes.length}</button>
               <button type="button" aria-pressed={mating} onClick={() => fit(true)}>Mating pins · {plate.fixture?.pins.length ?? 0}</button>
@@ -238,6 +251,15 @@ export function PlateStudio({ initial, quantity, link, vault, onClose, onApply }
       </>}
       {showDrawing && qty && <PlateOutput plate={plate} job={{ qty }} close={() => setShowDrawing(false)}/>}
     </div>
-    </MeasureErrors.Provider>
+    </MeasureErrors.Provider>;
+
+  if (!onClose) return <div className="plate-page">
+    {content}
+    {design && footer}
+  </div>;
+  return createPortal(<DrawerModal open onClose={() => onClose(saved)} variant="modal" width="wide" title="Mounting plate"
+    subtitle={mode === "job" ? "Attach a working drawing to a proposed revision" : "Millimetres · Origin at bottom left"}
+    footer={design ? footer : undefined}>
+    {content}
   </DrawerModal>, document.body);
 }

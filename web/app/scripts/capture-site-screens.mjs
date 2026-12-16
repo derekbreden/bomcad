@@ -54,7 +54,7 @@ async function startServer(workspace) {
   if (!only.size || [...only].some((name) => /^(builds-|cad-|cash-|farm-mixed-|eng-3d-studio|change|clearance|capital|season)/.test(name))) {
     web = path.join(workspace, "web");
     fs.cpSync(DIST, web, { recursive: true });
-    execFileSync("bash", ["scripts/stage-browser-sample.sh", path.join(web, "try"), DIST], { cwd: REPO });
+    execFileSync("python3", ["scripts/stage-browser-app.py", path.join(web, "try"), DIST], { cwd: REPO });
   }
   const proc = spawn(
     SERVER,

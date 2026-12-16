@@ -94,11 +94,11 @@ const PREVIEW_VENDORS: MasterContactItem[] = [
   },
 ];
 
-export function useMasterContacts(kind: "customers" | "vendors", enabled = true) {
+export function useMasterContacts(kind: "customers" | "vendors", enabled = true, company?: string) {
   const { activeTenant, activeTenantObj, liveAuthenticated } = useAppState();
-  const companyCode = activeTenantObj?.companies?.[0] ?? "US01";
+  const companyCode = company ?? activeTenantObj?.companies?.[0] ?? "US01";
   return useQuery({
-    queryKey: ["master-contacts", activeTenant, kind],
+    queryKey: company ? ["master-contacts", activeTenant, kind, company] : ["master-contacts", activeTenant, kind],
     queryFn: () => bomcadApi.listMaster(activeTenant, kind, { company: companyCode, limit: 500 }),
     enabled: liveAuthenticated && enabled,
     retry: false,
@@ -814,8 +814,12 @@ export function ContactsBookPanel({ kind, title }: ContactsBookPanelProps) {
 export interface ContactPickerFieldProps {
   kind: "customers" | "vendors";
   label?: string;
+  company?: string;
   selectedId?: string;
   selectedName?: string;
+  emptyOption?: string;
+  allowCreate?: boolean;
+  onClear?: () => void;
   onSelect: (contact: {
     id: string;
     name: string;
@@ -830,8 +834,12 @@ export interface ContactPickerFieldProps {
 export function ContactPickerField({
   kind,
   label,
+  company,
   selectedId,
   selectedName,
+  emptyOption,
+  allowCreate = true,
+  onClear,
   onSelect,
   testId,
 }: ContactPickerFieldProps) {
@@ -843,7 +851,7 @@ export function ContactPickerField({
     reportApiError,
   } = useAppState();
   const queryClient = useQueryClient();
-  const companyCode = activeTenantObj?.companies?.[0] ?? "US01";
+  const companyCode = company ?? activeTenantObj?.companies?.[0] ?? "US01";
   const isVendors = kind === "vendors";
   const singular = isVendors ? "Vendor" : "Customer";
 
@@ -854,7 +862,7 @@ export function ContactPickerField({
   const [quick1099, setQuick1099] = useState(false);
   const [creating, setCreating] = useState(false);
 
-  const listQuery = useMasterContacts(kind);
+  const listQuery = useMasterContacts(kind, true, company);
 
   const contacts = useMemo<MasterContactItem[]>(() => {
     if (isLiveServerConnected) return listQuery.data ?? [];
@@ -959,13 +967,15 @@ export function ContactPickerField({
                   track1099: found.track1099,
                   form1099Type: found.form1099Type,
                 });
+              } else if (!e.target.value) {
+                onClear?.();
               }
             }}
           >
             <option value="">
-              {contacts.length > 0
+              {emptyOption ?? (contacts.length > 0
                 ? `— Pick from ${countOf(contacts.length, `saved ${singular.toLowerCase()}`)} —`
-                : `— No saved ${kind} yet —`}
+                : `— No saved ${kind} yet —`)}
             </option>
             {contacts.map((c) => (
               <option key={c.id} value={c.id}>
@@ -976,7 +986,7 @@ export function ContactPickerField({
             ))}
           </select>
         </div>
-        <button
+        {allowCreate && <button
           type="button"
           className="btn"
           onClick={() => setAdding((v) => !v)}
@@ -984,10 +994,10 @@ export function ContactPickerField({
         >
           <Plus size={12} />
           <span>{adding ? "Close" : "Add New"}</span>
-        </button>
+        </button>}
       </div>
 
-      {adding && (
+      {allowCreate && adding && (
         <div
           style={{
             padding: 8,

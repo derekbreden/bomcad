@@ -14,6 +14,16 @@
 .plate-studio input.input[aria-invalid=true] { border-color: var(--err-ink); outline-color: var(--err-ink); }
 .plate-ok { color: var(--ok-ink, var(--accent-ink)); }
 .plate-work { min-width: 0; display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(331px, 1fr); gap: 24px; }
+.plate-work-inline { grid-template-areas: "plan details" "plan positions"; grid-template-rows: auto 1fr; row-gap: 12px; }
+.plate-work-inline > .plate-left { grid-area: plan; }
+.plate-work-inline > .plate-side { grid-area: positions; }
+.plate-details { grid-area: details; display: grid; gap: 12px; min-width: 0; }
+.plate-page .plate-tools {
+  justify-content: flex-start;
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border-hairline);
+}
 .plate-stage {
   position: relative; align-self: start; min-width: 0; background: radial-gradient(#a4b7c494 .8px, transparent 1px) 0 0/17px 17px #f7fafc;
   border-radius: 10px; overflow: hidden; border: 1px solid var(--border-hairline);
@@ -23,6 +33,7 @@
 .plate-line, .plate-tools, .plate-pin, .plate-brief {
   display: flex; flex-wrap: wrap; gap: 7px 11px; align-items: center; color: var(--text-secondary);
 }
+.plate-history { display: inline-flex; gap: 11px; }
 .plate-tools { width: 100%; justify-content: flex-end; }
 .plate-push { flex: 1; }
 .plate-line label, .plate-tools label, .plate-pin label { display: inline-flex; align-items: center; gap: 6px; }
@@ -86,6 +97,7 @@
 .plate-line .btn[aria-pressed=true] { color: var(--accent-ink); border-color: var(--accent-ink); }
 @media screen and (max-width: 840px) {
   .plate-work { grid-template-columns: minmax(0,1fr); gap: 12px; }
+  .plate-work-inline { grid-template-areas: "details" "plan" "positions"; grid-template-rows: auto; }
   .plate-line, .plate-tools { gap: 7px; font-size: 12px; }
   .plate-studio .btn, .plate-tools .btn { padding: 5px 7px; min-height: 32px; font-size: 12px; }
   .plate-marks b { font-size: 14px; }
@@ -93,6 +105,13 @@
   .plate-sheet { padding: 8px; font-size: 12px; }
   .plate-fields, .plate-marks { gap: 6px; }
   .plate-tools .plate-push { display: none; }
+  .plate-page .plate-tools .plate-push:not(:empty) { display: block; flex: 1 0 100%; order: 1; }
+}
+@media (pointer: coarse) {
+  .plate-page :is(.btn,.btn-link,.select,.input), .plate-page .plate-tabs button { min-height: 44px; }
+  .plate-page :is(.input,.select) { font-size: 16px; }
+  .plate-page .plate-history { gap: 0; }
+  .plate-page .plate-history button { min-width: 44px; }
 }
 @media print {
   html:has(.plate-print), body:has(> .plate-print) { background: white; height: auto; overflow: visible; margin: 0; color-scheme: light; }

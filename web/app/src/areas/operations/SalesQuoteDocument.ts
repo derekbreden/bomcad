@@ -1,9 +1,9 @@
 import { arrayBufferToBase64, formatMoney, formatShortDate } from "../../lib/format";
-import { escapeHtml as escape } from "../../lib/printDocument";
 import type { UnifiedQuoteRow } from "./SalesQuoteModel";
 import { buyerDocument, buyerMessage } from "./buyer/document";
 import { portable } from "./buyer/offer";
 import { requestedShipDate, studyOf } from "./SalesStudy";
+import { salesCopyHtml, salesCopyStem, type SalesCustomerCopy } from "./SalesCustomerCopy";
 
 const fold = (encoded: string) => encoded.match(/.{1,76}/g)?.join("\r\n") ?? "";
 const encodeText = (value: string) => arrayBufferToBase64(new TextEncoder().encode(value).buffer);
@@ -48,47 +48,31 @@ export async function quoteDraft(quote: UnifiedQuoteRow, recipient: string, sell
   return new Blob([lines.join("\r\n")], { type: "message/rfc822" });
 }
 
-function filenamePart(value: string) {
-  const clean = value.replace(/[<>:"/\\|?*\p{Cc}]/gu, " ").replace(/\s+/g, " ").trim();
-  const characters = [...clean].slice(0, 48);
-  const encoder = new TextEncoder();
-  while (encoder.encode(characters.join("")).length > 110) characters.pop();
-  return characters.join("").trim();
-}
-
 export function sampleQuoteDocument(quote: UnifiedQuoteRow, seller: string) {
-  const label = quote.seller ? "Estimate" : "Sample quote";
   const study = studyOf(quote);
-  const ship = requestedShipDate(quote);
-  const lines = quote.lines.map((line, index) => `<tr>
-    <td>${escape(line.description)}<br><small>${escape(line.item_id ?? "")}${index === 0 && study ? " · Rev " + escape(study.toRevision) : ""}</small></td>
-    <td>${escape(line.qty)} ${escape(line.unit)}</td>
-    <td>${formatMoney(line.unit_price)}</td><td>${formatMoney(Number(line.qty) * Number(line.unit_price))}</td>
-  </tr>`).join("");
-  const first = quote.qtyOptions[0]?.batch;
-  const choices = quote.qtyOptions.map(o => `<tr>
-    <td>${o.selected ? "Accepted" : "&#9633;"} ${escape(o.qty)} ${escape(o.batch?.unit ?? "ea")}</td>
-    <td>${formatMoney(o.unitPrice)}</td><td>${formatMoney(o.totalPrice)}</td>
-  </tr>`).join("");
-  const pricing = choices ? `<p>${escape(first?.description ?? "")}</p>
-    <h2>${quote.qtyOptions.some(o => o.selected) ? "Accepted quantity" : "Choose one quantity"}</h2>
-    <table><thead><tr><th>Quantity</th><th>Unit price</th><th>Total before tax</th></tr></thead><tbody>${choices}</tbody></table>` :
-    `<table><thead><tr><th>Item</th><th>Quantity</th><th>Price</th><th>Amount</th></tr></thead><tbody>${lines}</tbody>
-<tfoot><tr><td colspan="3">Total before tax</td><th>${escape(quote.totalDisplay)}</th></tr></tfoot></table>`;
-  const html = `<!doctype html>
-<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>${label} ${escape(quote.id)}</title><style>
-body {font:15px/1.55 system-ui,sans-serif;color:#102d43; max-width:740px; margin:6% auto;padding:0 4%}
-h1 {color:#095d56;font-size:25px}h2{font-size:17px} table{margin:34px 0;width:100%;border-collapse:collapse;}
-td,th{border-bottom:1px solid #d0d9e4;padding:10px 5px;text-align:right;}td:first-child,th:first-child{text-align:left;}
-@media print{body{margin:0}tr,footer{break-inside:avoid}}
-p{white-space:pre-line}small{color:#3c4d5e}footer{margin-top:48px;border-top:2px solid #095d56;padding-top:12px;}
-</style>
-<h1>${escape(seller)}</h1><small>${label} ${escape(quote.id)} · ${formatShortDate(quote.date, true)}</small>
-<h2>${escape(quote.title)}</h2><p>Prepared for ${escape(quote.customerName)}<br>Valid through ${formatShortDate(quote.validUntil, true)}${ship ? "<br>Requested ship date " + formatShortDate(ship, true) : ""}</p>
-${pricing}
-<p>${escape(quote.notes ?? "")}</p><footer>Customer signature ______________________　 Date ___________</footer></html>`;
-  const parts = quote.seller ? [filenamePart(quote.customerName), filenamePart(quote.printableJob ?? "")] : [];
-  const filename = [...parts.filter(Boolean), quote.id].join(" - ") + ".html";
+  const document: SalesCustomerCopy = {
+    label: quote.seller ? "Estimate" : "Sample quote", number: quote.id, seller, customer: quote.customerName,
+    date: quote.date, dueDate: quote.validUntil, job: quote.title, requestedShipDate: requestedShipDate(quote),
+    notes: quote.notes,
+    ...(quote.qtyOptions.length ? {
+      introduction: quote.qtyOptions[0].batch?.description,
+      section: quote.qtyOptions.some(option => option.selected) ? "Accepted quantity" : "Choose one quantity",
+      columns: ["Quantity", "Unit price", "Total before tax"],
+      rows: quote.qtyOptions.map(option => ({ cells: [
+        `${option.selected ? "Accepted" : "□"} ${option.qty} ${option.batch?.unit ?? "ea"}`,
+        formatMoney(option.unitPrice), formatMoney(option.totalPrice),
+      ] })),
+    } : {
+      columns: ["Item", "Quantity", "Price", "Amount"],
+      rows: quote.lines.map((line, index) => ({
+        cells: [line.description, `${line.qty} ${line.unit}`, formatMoney(line.unit_price),
+          formatMoney(line.line_total ?? Number(line.qty) * Number(line.unit_price))],
+        detail: (line.item_id ?? "") + (index === 0 && study ? " · Rev " + study.toRevision : ""),
+      })),
+      totals: [{ label: "Total before tax", amount: quote.totalDisplay }],
+    }),
+  };
+  const html = salesCopyHtml(document);
+  const filename = (quote.seller ? salesCopyStem(quote.customerName, quote.printableJob ?? "", quote.id) : quote.id) + ".html";
   return { html, blob: new Blob([html], {type: "text/html;charset=utf-8"}), filename };
 }

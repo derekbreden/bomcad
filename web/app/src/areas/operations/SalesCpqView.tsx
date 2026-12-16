@@ -111,6 +111,8 @@ import { SalesService } from "./SalesService";
 import { SampleBuild } from "./SampleBuild";
 import { ProductionBuild } from "./ProductionBuild";
 import { SalesQuoteReview } from "./SalesQuoteReview";
+import { readCustomerDocument } from "../books/workspaceSalesCopy";
+import { lineMinorUnits, moneyString } from "../books/receiptAmounts";
 import { inBrowserSample } from "../../lib/browserSample";
 import "./SalesQuotes.css";
 import "./SalesOrders.css";
@@ -2379,10 +2381,10 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   });
 
   const booksEstimatesQuery = useQuery({
-    queryKey: ["books-estimates", activeTenant],
+    queryKey: ["books-estimates", activeTenant, activeCompany],
     queryFn: async () => {
       try {
-        return await bomcadApi.booksOp<unknown>(activeTenant, "books.estimates.list", {});
+        return await bomcadApi.booksOp<unknown>(activeTenant, "books.estimates.list", { company: activeCompany });
       } catch {
         return { estimates: [] };
       }
@@ -4724,40 +4726,54 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     for (let i = 0; i < estList.length; i++) {
       const est = estList[i];
       const estId = String(est.estimate_id ?? est.id ?? `EST-${i + 1}`);
-      if (byId.has(estId)) continue;
       const cid = String(est.customer_id ?? "");
       const cname = String(est.customer_name ?? resolveCustomerName(cid));
+      const document = readCustomerDocument(est.customer_document);
+      const mirrored = byId.get(estId);
+      if (mirrored && !document) continue;
       const rawEstLines = Array.isArray(est.lines)
         ? (est.lines as Array<Record<string, unknown>>)
         : [];
-      const lines = rawEstLines.map((l, idx) => ({
-        line_no: (idx + 1) * 10,
-        item_id: l.part_id ? String(l.part_id) : undefined,
-        description: String(l.description ?? ""),
-        qty: String(l.quantity ?? "1"),
-        unit: "ea",
-        unit_price: String(l.unit_price ?? "0.00"),
-      }));
+      const lines = rawEstLines.map((line, index) => {
+        const quantity = String(line.quantity ?? "1");
+        const unitPrice = String(line.unit_price ?? "0.00");
+        const subtotal = document ? lineMinorUnits(quantity, unitPrice, 2) : null;
+        return {
+          line_no: (index + 1) * 10,
+          item_id: line.part_id ? String(line.part_id) : undefined,
+          description: String(line.description ?? ""),
+          qty: quantity,
+          unit: document?.units[index] ?? "ea",
+          unit_price: unitPrice,
+          line_total: subtotal === null ? undefined : moneyString(subtotal, 2),
+        };
+      });
       const estRawStatus = String(est.status ?? "open").trim() || "open";
       const estLower = estRawStatus.toLowerCase();
       const estValidUntil = est.valid_until ? String(est.valid_until).trim() : undefined;
-      const estConverted = estLower === "converted";
+      const estConverted = estLower === "converted" || mirrored?.status === "converted"
+        || Boolean(est.converted_invoice_id || mirrored?.convertedSoId);
       const estExpired =
         !estConverted &&
         estLower !== "superseded" &&
         estLower !== "declined" &&
         (estLower === "expired" || isIsoDateStrictlyBefore(estValidUntil, todayIso));
       byId.set(estId, {
+        ...mirrored,
         id: estId,
         source: "books_estimate",
         customerId: cid,
         customerName: cname,
-        title: lines[0]?.description || `Books Estimate ${estId}`,
+        title: document?.job || lines[0]?.description || `Books Estimate ${estId}`,
         date: String(est.date ?? ""),
         validUntil: estValidUntil,
         mode: "standard_lines",
-        status: estExpired ? "expired" : estRawStatus,
+        status: estConverted ? "converted" : estExpired ? "expired" : estRawStatus,
         totalDisplay: formatMoney(String(est.total ?? est.subtotal ?? "0")),
+        notes: document?.notes,
+        tax: est.estimated_tax != null ? String(est.estimated_tax) : mirrored?.tax,
+        seller: document?.seller,
+        customerDocument: document,
         qtyOptions: [],
         lines,
       });
@@ -8415,7 +8431,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             />
           ) : focusedQuote ? (
             <SalesQuoteReview
-              key={focusedQuote.id}
+              key={JSON.stringify([activeTenant, activeCompany, focusedQuote.id])}
               quote={focusedQuote}
               correction={corrections.get(focusedQuote.id)}
               original={unifiedQuotes.find(q => q.id === follows(focusedQuote) && q.customerId === focusedQuote.customerId && studyOf(q))}
@@ -8427,12 +8443,14 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               }}
               tenant={activeTenant}
               company={activeCompany}
-              seller={(inBrowserSample && focusedQuote.seller) || activeTenantObj?.legal_name || activeCompany}
+              seller={focusedQuote.customerDocument?.seller || (inBrowserSample && focusedQuote.seller) || activeTenantObj?.legal_name || activeCompany}
               email={customerMap.get(focusedQuote.customerId)?.email ?? ""}
               live={isLiveServerConnected}
               canWrite={mayReply}
               onReply={mayReply ? setReplyInput : undefined}
               canRevise={!caps.is_agent && (caps.can_write_sales || caps.can_configure_quote || caps.is_admin)}
+              canReviseEstimate={liveAuthenticated && !caps.is_agent &&
+                (caps.can_write_sales || caps.can_post_invoice || caps.can_post_journal)}
               canOrder={canStartSale && (isLiveServerConnected || inBrowserSample) && !getQuoteAwardBlockReason(focusedQuote, todayIsoDate())}
               canCreateItem={inBrowserSample || canEditCatalog}
               kinds={kinds}
