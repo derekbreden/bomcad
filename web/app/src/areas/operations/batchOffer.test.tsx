@@ -3,8 +3,9 @@ import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { bomcadApi } from "../../api/client";
 import { jsonResp, renderLive } from "../../test/liveView";
-import type { QuoteLineRecord, QuoteQtyBreakOption } from "../../types/domain";
+import type { QuoteLineRecord, QuoteQtyBreakOption, SalesOrderRecord } from "../../types/domain";
 import type { QuoteStudy } from "../engineering/quoteStudy";
+import { bidBatch, comparisons } from "./marginFacts";
 import { SalesQuoteEditor } from "./SalesQuoteEditor";
 import { sampleQuoteDocument } from "./SalesQuoteDocument";
 import { recordSampleQuote, sampleQuoteOrder } from "./SalesSampleOrders";
@@ -79,6 +80,17 @@ it("prints one offer, requires an explicit choice and rejects switched terms bef
       qty:o.qty, unitPrice:o.unit_price, setupFee:o.setup_fee ?? "0", totalPrice:o.total_price, selected:o.selected, batch:o.batch,
     })),
   };
+  const order: SalesOrderRecord = {
+    id:"SO1", company, plant_id:"A1", order_date:accepted.date, customer_id:"C1", currency:"USD", lines:[],
+  };
+  const history = comparisons(order, {orders:[], quotes:[accepted], onOrder:vi.fn(), onQuote:vi.fn()});
+  expect(history.quotes.map(r => [r.tier?.qty, r.status])).toEqual([
+    ["20", "Accepted"], ["12", "Not chosen"], ["50", "Not chosen"],
+  ]);
+  const bids = history.quotes.map(row => bidBatch(accepted, row.tier));
+  expect(bids[0]).toMatchObject({count:20, sale:160, cost:120, estimate:40, item:"METER · Rev B"});
+  expect(bids[2]).toMatchObject({count:50, sale:240, cost:180, estimate:60, item:"METER · Rev B"});
+  expect(bids[2].result).toBeUndefined();
   const copy = sampleQuoteDocument(accepted,"Main Street");
   const html = await new Promise<string>(resolve => {
     const reader = new FileReader();

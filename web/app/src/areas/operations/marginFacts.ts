@@ -121,17 +121,18 @@ export function orderBatch(order: SalesOrderRecord, view: Margin, sample: boolea
 }
 
 export function bidBatch(quote: UnifiedQuoteRow, tier?: UnifiedQuoteRow["qtyOptions"][number]): Batch {
-  const study = studyOf(quote);
-  const single = quote.lines.length === 1 ? quote.lines[0] : undefined;
+  const lines = tier?.batch ? [tier.batch] : quote.lines;
+  const study = studyOf({...quote, lines});
+  const single = lines.length === 1 ? lines[0] : undefined;
   const result: Batch = {
     id: quote.id, date: quote.date, sale: 0, item: single && (study ? study.partId + " · Rev " + study.toRevision : single.item_id),
     unit: single?.unit, count: single && Number(single.qty), price: single && Number(single.unit_price),
     status: "Quote only",
   };
-  if (tier) return { ...result, sale: Number(tier.totalPrice), count: Number(tier.qty),
+  if (tier && !tier.batch) return { ...result, sale: Number(tier.totalPrice), count: Number(tier.qty),
     price: Number(tier.unitPrice), setup: Number(tier.setupFee) };
   let cost: number | undefined = 0;
-  for (const line of quote.lines) {
+  for (const line of lines) {
     const basis = line.configuration_json;
     const unit = basis?.estimated_unit_cost;
     result.sale += Number((Number(line.qty) * Number(line.unit_price)).toFixed(2));
@@ -139,7 +140,7 @@ export function bidBatch(quote: UnifiedQuoteRow, tier?: UnifiedQuoteRow["qtyOpti
     else if (cost != null) cost += Number((Number(line.qty) * Number(unit)).toFixed(2));
     if (basis?.study && !basis.additional_batch_cost) result.materialsOnly = true;
   }
-  if (cost !== undefined && quote.lines.length) {
+  if (cost !== undefined && lines.length) {
     result.cost = cost;
     result.estimate = result.sale - cost;
   }
@@ -166,7 +167,13 @@ export function comparisons(order: SalesOrderRecord, history: History) {
   const quotes = history.quotes.filter(q => q.customerId === order.customer_id && q.source === "sales_quote" &&
     order.currency === "USD" && (q.lines.length || q.qtyOptions.length))
     .sort((a, b) => Number(b.id === quoteId) - Number(a.id === quoteId) || b.date.localeCompare(a.date) || b.id.localeCompare(a.id))
-    .flatMap(quote => (quote.qtyOptions.length ? quote.qtyOptions : [undefined]).map((tier, i) =>
-      ({ key: "bid/" + quote.id + "/" + i, quote, tier })));
+    .flatMap(quote => {
+      const selected = quote.qtyOptions.find(o => o.selected);
+      const tiers = quote.qtyOptions.length ? quote.qtyOptions : [undefined];
+      return tiers.map((tier, i) => ({
+        key: "bid/" + quote.id + "/" + i, quote, tier,
+        status: selected ? (tier === selected ? "Accepted" : "Not chosen") : quote.status,
+      })).sort((a, b) => Number(!!b.tier?.selected) - Number(!!a.tier?.selected));
+    });
   return { orders, quotes };
 }

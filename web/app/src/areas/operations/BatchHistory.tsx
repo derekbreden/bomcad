@@ -54,8 +54,8 @@ export function BatchHistory({ order, view, history }: Props) {
             </option>)}
           </optgroup>}
           {!!quotes.length && <optgroup label="Quotes">
-            {quotes.map(({quote: q, tier, key}) => <option key={key} value={key}>
-              {q.id} · {tier ? tier.qty + " units · " : ""}{date(q.date)} · {q.status} · {q.title}
+            {quotes.map(({quote: q, tier, key, status}) => <option key={key} value={key}>
+              {q.id} · {tier ? tier.qty + " " + (tier.batch?.unit ?? "units") + " · " : ""}{date(q.date)} · {status} · {q.title}
             </option>)}
           </optgroup>}
         </select>
