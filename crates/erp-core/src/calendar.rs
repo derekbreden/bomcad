@@ -6,6 +6,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ErpError, ErpResult};
 
+/// Calendar day at the desk that recorded the action. Offsets are minutes east of UTC.
+pub fn business_date(instant: chrono::DateTime<chrono::Utc>, utc_offset_minutes: Option<i16>) -> NaiveDate {
+    match utc_offset_minutes.filter(|n| (-720..=840).contains(n)) {
+        Some(offset) => (instant + Duration::minutes(i64::from(offset))).date_naive(),
+        None => instant.with_timezone(&chrono::Local).date_naive(),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FiscalPeriod {
     pub year: i32,
@@ -253,6 +261,16 @@ impl BusinessCalendar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn business_dates_follow_the_recording_desk_across_midnight() {
+        let instant = "2026-12-16T01:30:00Z".parse().unwrap();
+        assert_eq!(business_date(instant, Some(-360)).to_string(), "2026-12-15");
+        assert_eq!(business_date(instant, Some(0)).to_string(), "2026-12-16");
+        let last = "2026-12-31T18:30:00Z".parse().unwrap();
+        assert_eq!(business_date(last, Some(330)).to_string(), "2027-01-01");
+        assert_eq!(business_date(last, Some(900)), business_date(last, None));
+    }
 
     #[test]
     fn fiscal_period_new_and_extended_bounds() {
