@@ -16,7 +16,10 @@ import {
 import { DataTable } from "../../components/DataTable";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { bomcadApi } from "../../api/client";
-import { DEMO_BILLS, type DemoVendorBill } from "../../data/demoWorkspace";
+import { DEMO_BILLS } from "../../data/demoWorkspace";
+import {
+  billKey, billSearchText, billStatus, billVendorKey, extractLiveBills, vendorBillQuery, type RichBillRow,
+} from "./vendorBills";
 import { formatStatusLabel } from "../../lib/enumLabels";
 import {
   countOf,
@@ -27,6 +30,7 @@ import {
   triggerBlobDownload,
 } from "../../lib/format";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
+import { usePageAddress } from "../../lib/usePageAddress";
 import { getProfileConfig } from "../../lib/profiles";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
@@ -59,13 +63,6 @@ import {
   PurchaseOrderModal,
   VendorTaxProfileModal,
 } from "./components/VendorBillCheckModals";
-
-interface RichBillRow extends DemoVendorBill {
-  vendorId?: string;
-  openAmount: string;
-  form1099Type?: string;
-  lineAccounts?: string[];
-}
 
 interface Vendor1099Row {
   id: string;
@@ -134,33 +131,6 @@ function extractArrayField(raw: unknown, key: string): Array<Record<string, unkn
     return (raw as Record<string, unknown>)[key] as Array<Record<string, unknown>>;
   }
   return null;
-}
-
-function extractLiveBills(raw: unknown): RichBillRow[] | null {
-  const list = extractArrayField(raw, "bills");
-  if (!list) return null;
-  return list.map((b, idx) => {
-    const st = String(b.status ?? "open").toLowerCase();
-    const amount = String(b.amount ?? "0.00");
-    const lineAccounts = Array.isArray(b.lines)
-      ? (b.lines as Array<Record<string, unknown>>).map((l) => String(l.account_code ?? l.account ?? "").trim()).filter(Boolean)
-      : undefined;
-    return {
-      id: String(b.bill_id ?? b.internal_bill_id ?? `BILL-${idx + 1}`),
-      vendorId: typeof b.vendor_id === "string" ? b.vendor_id : undefined,
-      vendor: String(b.vendor_name ?? b.vendor_id ?? "Vendor"),
-      billDate: String(b.date ?? ""),
-      dueDate: String(b.due_date ?? ""),
-      amount,
-      openAmount: String(b.open_amount ?? (st.includes("paid") ? "0.00" : amount)),
-      status: st.includes("paid") ? "Paid" : "Open",
-      poRef: String(b.printed_reference || b.po_id || "—"),
-      category: String(b.offset_account ?? "5000"),
-      is1099: Boolean(b.is_1099 ?? false),
-      form1099Type: typeof b.form_1099_type === "string" ? b.form_1099_type : undefined,
-      lineAccounts,
-    };
-  });
 }
 
 function mapVendor1099List(
@@ -274,10 +244,6 @@ function formatBill1099Label(raw?: string): string | null {
   return null;
 }
 
-function billVendorKey(b: RichBillRow): string {
-  return (b.vendorId?.trim() || b.vendor.trim()).toLowerCase();
-}
-
 function billSelectionKey(b: RichBillRow): string {
   return JSON.stringify([billVendorKey(b), b.id, b.openAmount]);
 }
@@ -302,11 +268,14 @@ export function MoneyOutView() {
   const {
     activeTenant,
     activeTenantObj,
+    authUser,
     activeTenantProfile,
     hanaMeta,
     showAllWorkspaces,
     isLiveServerConnected,
     liveAuthenticated,
+    inspected,
+    inspectorOpen,
     inspect,
     pushToast,
     reportApiError,
@@ -328,6 +297,7 @@ export function MoneyOutView() {
 
   const [subtab, setSubtab] = useState<"bills" | "checks" | "vendors" | "landed" | "1099">("bills");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [requestedBill, setRequestedBill] = useState("");
   const [taxYear1099, setTaxYear1099] = useState<number>(() => defaultTaxYear());
   const [companyTaxModalOpen, setCompanyTaxModalOpen] = useState(false);
 
@@ -338,8 +308,14 @@ export function MoneyOutView() {
   }, [showLandedCostTab, subtab]);
 
   useNavHintListener(() => {
+    const bill = consumeNavHint("bomcad.books.focusBill");
+    if (bill) {
+      setRequestedBill(bill);
+      setSubtab("bills");
+      return;
+    }
     const requested = consumeNavHint("bomcad.books.moneyOutTab");
-    if (requested === "bills" || requested === "checks" || requested === "vendors" || requested === "1099") {
+    if (requested === "bills" || requested === "checks" || requested === "vendors" || requested === "landed" || requested === "1099") {
       setSubtab(requested);
     }
   });
@@ -390,11 +366,11 @@ export function MoneyOutView() {
   const [postingLanded, setPostingLanded] = useState(false);
   const [exportingIris, setExportingIris] = useState(false);
 
+  const today = todayIsoDate();
   const billsQuery = useQuery({
-    queryKey: ["books-bills", activeTenant],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.bills.list", { as_of: todayIsoDate() }),
+    ...vendorBillQuery(activeTenant, authUser?.email, today),
     enabled: liveAuthenticated,
-    retry: false,
+    select: extractLiveBills,
   });
   const summary1099Query = useQuery({
     queryKey: ["books-1099", activeTenant, taxYear1099],
@@ -474,8 +450,7 @@ export function MoneyOutView() {
   }, [liveAuthenticated, nextCheckNumQuery.data]);
 
   const bills = useMemo<RichBillRow[]>(() => {
-    const live = extractLiveBills(billsQuery.data);
-    if (live) return live;
+    if (billsQuery.data) return billsQuery.data;
     return liveAuthenticated
       ? []
       : DEMO_BILLS.map((b) => ({
@@ -989,10 +964,52 @@ export function MoneyOutView() {
     }
   };
 
+  function openBill(bill: RichBillRow) {
+    setSelectedId(billKey(bill));
+    inspect({
+      id: bill.id,
+      kind: "Vendor Bill",
+      area: "books",
+      title: bill.vendor,
+      status: {
+        label: billStatus(bill, today),
+        tone: bill.status === "Paid" ? "green" : "orange",
+      },
+      deepLink: `bomcad://${activeTenant}/books/bills/${encodeURIComponent(billKey(bill))}`,
+      sections: [
+        {
+          title: "Payable Details",
+          items: [
+            { label: "Amount", value: formatMoney(bill.amount), mono: true },
+            { label: "Open Balance", value: formatMoney(bill.openAmount), mono: true },
+            { label: "GL Expense / Asset", value: formatGlLabel(bill.category), mono: true },
+            { label: "Reference", value: bill.poRef, mono: true },
+            { label: "1099 Form", value: resolveBill1099Badge(bill) ?? "Not reportable" },
+            { label: "Due date", value: formatShortDate(bill.dueDate, true) },
+          ],
+        },
+      ],
+    });
+  }
+
+  useEffect(() => {
+    if (!requestedBill || !liveAuthenticated || billsQuery.isLoading || accountsQuery.isLoading || summary1099Query.isLoading) return;
+    const bill = bills.find((b) => billKey(b) === requestedBill);
+    if (bill) openBill(bill);
+    else pushToast({ tone: "warn", title: billsQuery.isError ? "Couldn’t load vendor bills" : "Bill not found" });
+    setRequestedBill("");
+  }, [requestedBill, liveAuthenticated, bills, billsQuery.isLoading, billsQuery.isError, accountsQuery.isLoading, summary1099Query.isLoading]);
+
+  const viewingBill = subtab === "bills" && inspectorOpen && inspected?.kind === "Vendor Bill";
+  usePageAddress(activeTenant, !liveAuthenticated || requestedBill ? undefined
+    : viewingBill && selectedId ? "#books/bills/" + encodeURIComponent(selectedId)
+    : "#books/money-out" + (subtab === "bills" ? "" : "?tab=" + subtab));
+
   const billColumns = useMemo<ColumnDef<RichBillRow, unknown>[]>(
     () => [
       {
-        accessorKey: "vendor",
+        id: "vendor",
+        accessorFn: billSearchText,
         header: "Vendor",
         cell: ({ row }) => {
           const form1099 = resolveBill1099Badge(row.original);
@@ -1029,11 +1046,11 @@ export function MoneyOutView() {
         header: "Status",
         cell: ({ row }) => {
           const b = row.original;
-          const pastDue = b.status !== "Paid" && Boolean(b.dueDate) && b.dueDate < todayIsoDate();
+          const status = billStatus(b, today);
           return (
-            <span className={`status-signal ${b.status === "Paid" ? "ok" : pastDue ? "err" : "neutral"}`}>
+            <span className={`status-signal ${b.status === "Paid" ? "ok" : status === "Past due" ? "err" : "neutral"}`}>
               <span className="dot" />
-              <span>{b.status === "Paid" ? "Paid" : pastDue ? "Past due" : "Open"}</span>
+              <span>{status}</span>
             </span>
           );
         },
@@ -1064,7 +1081,7 @@ export function MoneyOutView() {
         },
       },
     ],
-    [caps.can_post_journal, coaNameByCode, resolveBill1099Badge],
+    [caps.can_post_journal, coaNameByCode, resolveBill1099Badge, today],
   );
 
   return (
@@ -1165,35 +1182,9 @@ export function MoneyOutView() {
             <DataTable
               data={bills}
               columns={billColumns}
-              getRowId={(r) => r.id}
+              getRowId={billKey}
               selectedId={selectedId}
-              onSelectRow={(bill) => {
-                setSelectedId(bill.id);
-                inspect({
-                  id: bill.id,
-                  kind: "Vendor Bill",
-                  area: "books",
-                  title: bill.vendor,
-                  status: {
-                    label: bill.status,
-                    tone: bill.status === "Paid" ? "green" : "orange",
-                  },
-                  deepLink: `bomcad://${activeTenant}/books/bills/${bill.id}`,
-                  sections: [
-                    {
-                      title: "Payable Details",
-                      items: [
-                        { label: "Amount", value: formatMoney(bill.amount), mono: true },
-                        { label: "Open Balance", value: formatMoney(bill.openAmount), mono: true },
-                        { label: "GL Expense / Asset", value: formatGlLabel(bill.category), mono: true },
-                        { label: "PO Reference", value: bill.poRef, mono: true },
-                        { label: "1099 Form", value: resolveBill1099Badge(bill) ?? "Not reportable" },
-                        { label: "Due Date", value: bill.dueDate, mono: true },
-                      ],
-                    },
-                  ],
-                });
-              }}
+              onSelectRow={openBill}
               searchPlaceholder="Search vendor bills…"
             />
           </div>

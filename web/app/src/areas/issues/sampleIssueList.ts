@@ -1,8 +1,13 @@
-import type { IssueDetail, IssueFilterParams, IssueRecord, IssueSprint } from "../../api/issuesClient";
+import type { IssueDetail, IssueFilterParams, IssuePage, IssueRecord, IssueSprint } from "../../api/issuesClient";
 import { PRIORITY_OPTIONS } from "./issueLabels";
 
-function searchText({ issue }: IssueDetail) {
-  return [issue.key, issue.title, issue.description, ...issue.labels, ...issue.components].join(" ").toLowerCase();
+function searchSource({ issue, comments, attachments, links }: IssueDetail, text: string) {
+  const has = (value: string) => value.toLowerCase().includes(text);
+  if (has([issue.key, issue.title, issue.description, ...issue.labels, ...issue.components].join(" "))) return "ticket";
+  if (attachments.some((file) => has(file.filename))) return "attachment";
+  if (comments.some((comment) => has(comment.body))) return "comment";
+  if (links.some(({ target }) => target.kind === "domain_entity" &&
+    (has(target.entity_id) || has(target.label ?? "")))) return "link";
 }
 
 function linked({ links }: IssueDetail, kind?: string, id?: string) {
@@ -20,8 +25,7 @@ function matches(detail: IssueDetail, f: IssueFilterParams, today: string) {
     && (!f.sprint_id || i.sprint_id === f.sprint_id) && (!f.backlog_only || !i.sprint_id)
     && (!f.label || i.labels.includes(f.label)) && (!f.component || i.components.includes(f.component))
     && (!f.parent_key || i.parent_key === f.parent_key) && (!f.reporter_id || i.reporter_id === f.reporter_id)
-    && (!f.linked_entity_kind && !f.linked_entity_id || linked(detail, f.linked_entity_kind, f.linked_entity_id))
-    && (!f.text || searchText(detail).includes(f.text.toLowerCase()));
+    && (!f.linked_entity_kind && !f.linked_entity_id || linked(detail, f.linked_entity_kind, f.linked_entity_id));
 }
 
 const rank = (priority: string) => PRIORITY_OPTIONS.findIndex((option) => option === priority);
@@ -50,7 +54,7 @@ function condition(raw: string, sprints: IssueSprint[]) {
     reporter: ({ issue }) => issue.reporter_id === value,
     parent: ({ issue }) => issue.parent_key === value.toUpperCase(),
     linked_entity: (d) => linked(d, ...value.split(":", 2)),
-    text: (d) => searchText(d).includes(match),
+    text: (d) => !!searchSource(d, match),
   };
   checks.status_category = checks.category;
   checks.issue_type = checks.type;
@@ -96,10 +100,24 @@ function parseQuery(query: string, sprints: IssueSprint[]) {
 export function listSampleIssues(details: IssueDetail[], sprints: IssueSprint[], today: string, filter: IssueFilterParams = {}) {
   const { query = "", offset = 0, limit = 100 } = filter;
   const { checks, order } = parseQuery(query.trim(), sprints);
-  const items = details.filter((detail) => matches(detail, filter, today) && checks.every((test) => test(detail))).map((d) => d.issue);
+  const text = filter.text?.trim().toLowerCase();
+  const sources: NonNullable<IssuePage["match_sources"]> = {};
+  const items = details.filter((detail) => {
+    if (!matches(detail, filter, filter.as_of ?? today) || !checks.every((test) => test(detail))) return false;
+    if (!text) return true;
+    const source = searchSource(detail, text);
+    if (!source) return false;
+    if (source !== "ticket") sources[detail.issue.key] = source;
+    return true;
+  }).map((d) => d.issue);
   if (order) {
     const sorters = order.split(",").map(sorter);
     items.sort((a, b) => sorters.reduce((result, compare) => result || compare(a, b), 0));
+  } else if (text) {
+    const score = (i: IssueRecord) => i.key.toLowerCase() === text ? 2 : i.title.toLowerCase().includes(text) ? 1 : 0;
+    items.sort((a, b) => score(b) - score(a));
   }
-  return structuredClone({ total: items.length, limit, offset, items: items.slice(offset, offset + limit) });
+  const page = items.slice(offset, offset + limit);
+  const match_sources = Object.fromEntries(page.filter((i) => sources[i.key]).map((i) => [i.key, sources[i.key]]));
+  return structuredClone({ total: items.length, limit, offset, items: page, match_sources });
 }

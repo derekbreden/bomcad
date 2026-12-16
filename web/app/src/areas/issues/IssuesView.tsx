@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowRightLeft, ArrowUp, Check, CheckSquare, GripVertical, HelpCircle, Plus, Search, Settings2 } from "lucide-react";
 import {
   type BoardColumn, type BoardView, type IssueFilterParams, type IssuePriority,
@@ -13,7 +13,8 @@ import { projectMembers, workBoard } from "./work";
 import { issueHash } from "./ticketAddress";
 import { usePageAddress } from "../../lib/usePageAddress";
 import { blockerText, needsBlockerCleared, startsHere } from "./ticketActions";
-import { countOf } from "../../lib/format";
+import { countOf, todayIsoDate } from "../../lib/format";
+import { ticketMatch } from "./ticketSearch";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import { IssueDetailDrawer } from "./IssueDetailDrawer";
@@ -71,7 +72,8 @@ const S: Record<string, CSSProperties> = {
   scrollCue: { position: "absolute", right: 0, top: 0, bottom: 8, width: 44, pointerEvents: "none", background: "linear-gradient(to right, transparent, var(--bg-ground))", display: "flex", alignItems: "flex-start", justifyContent: "flex-end", paddingTop: 10, paddingRight: 4 },
 };
 
-const isStructuredIssueQuery = (raw: string) => /(!?=|>=|<=|~|\bAND\b)/.test(raw) || /\bORDER\s+BY\b/i.test(raw);
+const isStructuredIssueQuery = (raw: string) =>
+  /^(?:(?:project|blocked|status|category|status_category|type|issue_type|priority|assignee|reporter|sprint|label|component|parent|linked_entity|text)\s*(?:!?=|>=|<=|~)|order\s+by\b)/i.test(raw);
 const formatDateRange = (start?: string | null, end?: string | null) => {
   const s = formatShortIssueDate(start);
   const e = formatShortIssueDate(end);
@@ -718,23 +720,42 @@ function TicketBoard() {
   const [filterEntityKind, setFilterEntityKind] = useState<LinkedEntityKind | "">("");
   const [filterOverdue, setFilterOverdue] = useState(false);
   const [filterUnassigned, setFilterUnassigned] = useState(false);
+  const [allProjects, setAllProjects] = useState(false);
   const [listSort, setListSort] = useState<{ key: ListSortKey; dir: "asc" | "desc" } | null>(null);
+
+  const clearListFilters = () => {
+    setSearchInput(""); setFilterType(""); setFilterPriority(""); setFilterStatus("");
+    setFilterEntityKind(""); setFilterOverdue(false); setFilterUnassigned(false); setListSort(null);
+    setAllProjects(false);
+  };
 
   useNavHintListener(() => {
     const start = consumeNavHint("bomcad.issues.firstProjectStart");
     if (start) setFirstWorkflow(firstPreset(start));
     const project = consumeNavHint("bomcad.issues.focusProjectKey");
     if (project) { setPendingProjectFromHint(project); setSelectedIssueKey(null); setSelectedSprintId(""); setActiveTab("board"); }
+    const search = consumeNavHint("bomcad.issues.search");
+    if (search) {
+      clearListFilters();
+      setSelectedIssueKey(null);
+      setAllProjects(true);
+      setSearchInput(search);
+      setActiveTab("list");
+    }
     const focusKey = consumeNavHint("bomcad.issues.focusIssueKey");
     if (!focusKey?.trim()) return;
     const normalized = focusKey.trim().toUpperCase();
     setSelectedIssueKey(normalized);
     const dashIdx = normalized.indexOf("-");
-    if (dashIdx > 0) setPendingProjectFromHint(normalized.slice(0, dashIdx));
+    if (dashIdx > 0) {
+      const projectKey = normalized.slice(0, dashIdx);
+      if (projectKey !== activeProjectKey) setSelectedSprintId("");
+      setPendingProjectFromHint(projectKey);
+    }
   });
 
-  const queriesEnabled = (liveAuthenticated || inBrowserSample) && Boolean(activeTenant);
-  const projectsQuery = useQuery({ queryKey: ["issues", activeTenant, "projects"], queryFn: () => workBoard.listProjects(activeTenant), enabled: queriesEnabled, retry: false });
+  const queriesEnabled = (liveAuthenticated && caps.can_read_all || inBrowserSample) && Boolean(activeTenant);
+  const projectsQuery = useQuery({ queryKey: ["issues", activeTenant, "projects", authUser?.email, "all"], queryFn: () => workBoard.listProjects(activeTenant, true), enabled: queriesEnabled, retry: false });
   const membersQuery = useQuery({ queryKey: ["tenant-members", activeTenant], queryFn: () => projectMembers(activeTenant), enabled: queriesEnabled, retry: false });
 
   const projects = projectsQuery.data ?? [];
@@ -785,28 +806,36 @@ function TicketBoard() {
   });
 
   const trimmedSearch = searchInput.trim();
+  const asOf = todayIsoDate();
   const structuredMode = trimmedSearch.length > 0 && isStructuredIssueQuery(trimmedSearch);
   const listFilterParams = useMemo<IssueFilterParams>(() => {
     if (activeTab === "backlog") return { project_key: activeProjectKey, limit: 200 };
     const queryHasProject = structuredMode && /\bproject\s*(!?=)/i.test(trimmedSearch);
     return {
-      project_key: queryHasProject ? undefined : activeProjectKey,
+      project_key: queryHasProject || allProjects ? undefined : activeProjectKey,
       issue_type: filterType || undefined, priority: filterPriority || undefined,
       status: filterStatus || undefined, linked_entity_kind: filterEntityKind || undefined,
-      overdue_only: filterOverdue || undefined, unassigned_only: filterUnassigned || undefined,
+      overdue_only: filterOverdue || undefined, as_of: filterOverdue ? asOf : undefined,
+      unassigned_only: filterUnassigned || undefined,
       query: structuredMode ? trimmedSearch : undefined,
       text: !structuredMode && trimmedSearch ? trimmedSearch : undefined, limit: 200,
     };
-  }, [activeTab, activeProjectKey, filterType, filterPriority, filterStatus, filterEntityKind, filterOverdue, filterUnassigned, structuredMode, trimmedSearch]);
+  }, [activeTab, activeProjectKey, allProjects, asOf, filterType, filterPriority, filterStatus, filterEntityKind, filterOverdue, filterUnassigned, structuredMode, trimmedSearch]);
 
-  const issuesQuery = useQuery({
-    queryKey: ["issues", activeTenant, "list", activeTab, listFilterParams],
-    queryFn: () => workBoard.listIssues(activeTenant, listFilterParams),
+  const issuesQuery = useInfiniteQuery({
+    queryKey: ["issues", activeTenant, "list", authUser?.email, activeTab, listFilterParams],
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) => workBoard.listIssues(activeTenant, { ...listFilterParams, offset: pageParam }),
+    getNextPageParam: ({ offset, items, total }) => items.length && offset + items.length < total ? offset + items.length : undefined,
+    select: ({ pages }) => ({
+      ...pages[0], items: pages.flatMap((page) => page.items),
+      match_sources: Object.assign({}, ...pages.map((page) => page.match_sources)),
+    }),
     enabled: queriesEnabled && Boolean(activeProjectKey) && (activeTab === "backlog" || activeTab === "list"), retry: false,
   });
   const metricsQuery = useQuery({
-    queryKey: ["issues", activeTenant, "metrics", activeProjectKey],
-    queryFn: () => workBoard.getMetrics(activeTenant, activeProjectKey),
+    queryKey: ["issues", activeTenant, "metrics", activeProjectKey, asOf],
+    queryFn: () => workBoard.getMetrics(activeTenant, activeProjectKey, asOf),
     enabled: queriesEnabled && Boolean(activeProjectKey) && activeTab === "metrics", retry: false,
   });
 
@@ -911,11 +940,7 @@ function TicketBoard() {
     return { open: source.length - done, done };
   }, [completeSprintTarget, issuesQuery.data, board]);
 
-  const hasActiveListFilters = Boolean(trimmedSearch || filterType || filterPriority || filterStatus || filterEntityKind || filterOverdue || filterUnassigned);
-  const clearListFilters = () => {
-    setSearchInput(""); setFilterType(""); setFilterPriority(""); setFilterStatus("");
-    setFilterEntityKind(""); setFilterOverdue(false); setFilterUnassigned(false); setListSort(null);
-  };
+  const hasActiveListFilters = Boolean(trimmedSearch || allProjects || filterType || filterPriority || filterStatus || filterEntityKind || filterOverdue || filterUnassigned);
 
   const toggleListSort = (key: ListSortKey) => {
     setListSort((cur) => {
@@ -925,6 +950,11 @@ function TicketBoard() {
   };
 
   const allLoadedIssues = issuesQuery.data?.items ?? [];
+  const total = issuesQuery.data?.total ?? allLoadedIssues.length;
+  const loadMore = issuesQuery.hasNextPage && <button className="btn-link" type="button"
+    disabled={issuesQuery.isFetchingNextPage} onClick={() => void issuesQuery.fetchNextPage()}>
+    {issuesQuery.isFetchingNextPage ? "Loading…" : "Show more tickets"}
+  </button>;
   const sortedListIssues = useMemo(() => {
     if (!listSort) return allLoadedIssues;
     const mul = listSort.dir === "asc" ? 1 : -1;
@@ -1014,8 +1044,8 @@ function TicketBoard() {
       <div className="view-header">
         <div className="page-header-left" style={{ alignItems: "center" }}>
           <h1 className="view-title">Ticket board</h1>
-          <select className="select inline-select" aria-label="Select ticket project" data-testid="issues-project-select" value={activeProjectKey} onChange={(e) => { setSelectedProjectKey(e.target.value); setSelectedSprintId(""); setFilterStatus(""); }}>
-            {projects.map((p) => <option key={p.key} value={p.key}>{p.key} · {p.name}</option>)}
+          <select className="select inline-select" aria-label="Select ticket project" data-testid="issues-project-select" value={activeProjectKey} onChange={(e) => { setSelectedProjectKey(e.target.value); setSelectedSprintId(""); setFilterStatus(""); setAllProjects(false); }}>
+            {projects.map((p) => <option key={p.key} value={p.key}>{p.key} · {p.name}{p.archived ? " (archived)" : ""}</option>)}
           </select>
           {activeTab === "board" && board && (
             <span className="num" style={{ fontSize: "var(--fs-sm)", color: "var(--ink-muted)", minWidth: 0 }}>
@@ -1097,6 +1127,7 @@ function TicketBoard() {
             movableSprints={movableSprints} onSelectIssue={setSelectedIssueKey} onMoveSprint={handleMoveSprint}
             onCreateIssueInGroup={() => { setCreateIssueSprintId(null); setCreateIssueOpen(true); }}
           />
+          {loadMore}
         </div>
       )}
 
@@ -1108,7 +1139,7 @@ function TicketBoard() {
                 <Search size={14} style={{ position: "absolute", left: 10, color: "var(--ink-faint)", pointerEvents: "none" }} />
                 <input
                   type="search" className="input" data-testid="issues-query-input" aria-label="Search or filter tickets"
-                  placeholder="Search text or query: e.g. priority >= high AND status != done ORDER BY priority DESC"
+                  placeholder="Search tickets, comments, files and links"
                   value={searchInput} onChange={(e) => setSearchInput(e.target.value)}
                   style={{ width: "100%", paddingLeft: 30 }}
                 />
@@ -1127,6 +1158,9 @@ function TicketBoard() {
             )}
             <div className="filter-bar">
               <div className="chip-group">
+                {projects.length > 1 && <button type="button" aria-pressed={allProjects}
+                  className={allProjects ? "filter-chip active" : "filter-chip"}
+                  onClick={() => setAllProjects(!allProjects)}>All projects</button>}
                 <select className="select inline-select" style={{ width: "auto" }} aria-label="Filter by type" value={filterType} onChange={(e) => setFilterType(e.target.value as IssueType | "")}>
                   <option value="">{queryHints.type ? `Type: ${queryHints.type}` : "All types"}</option>
                   {ISSUE_TYPE_OPTIONS.map((t) => <option key={t} value={t}>{ISSUE_TYPE_LABELS[t]}</option>)}
@@ -1188,11 +1222,22 @@ function TicketBoard() {
                 ) : (
                   sortedListIssues.map((issue) => {
                     const overdue = isIssueOverdue(issue.due_date, issue.status_category);
+                    const match = structuredMode ? "" : ticketMatch(issue, issuesQuery.data, trimmedSearch);
                     const fullSprintName = issue.sprint_id ? (sprintNames.get(issue.sprint_id) ?? "Sprint") : "Backlog";
+                    const open = () => {
+                      if (issue.project_key !== activeProjectKey) {
+                        setSelectedProjectKey(issue.project_key);
+                        setSelectedSprintId("");
+                      }
+                      setSelectedIssueKey(issue.key);
+                    };
                     return (
-                      <tr key={issue.key} onClick={() => setSelectedIssueKey(issue.key)}>
-                        <td className="mono nowrap" style={{ color: "var(--ink-muted)", fontSize: "var(--fs-xs)", verticalAlign: "middle" }}>{issue.key}</td>
-                        <td className="cell-focal cell-clip" title={issue.title} style={{ verticalAlign: "middle" }}>{issue.title}<Decision issue={issue} /></td>
+                      <tr key={issue.key} onClick={open}>
+                        <td className="mono nowrap" style={{ verticalAlign: "middle" }}><button type="button" className="record-link">{issue.key}</button></td>
+                        <td className="cell-focal cell-clip" title={issue.title} style={{ verticalAlign: "middle" }}>
+                          {issue.title}<Decision issue={issue} />
+                          {match && <div className="cell-muted" style={{ fontWeight: 400 }}>{match}</div>}
+                        </td>
                         <td className="cell-muted nowrap" data-label="Type" style={{ verticalAlign: "middle" }}>{ISSUE_TYPE_SHORT_LABELS[issue.issue_type]}</td>
                         <td className="nowrap" data-label="Priority" style={{ verticalAlign: "middle" }}><PriorityLabel priority={issue.priority} /></td>
                         <td className="nowrap" data-label="Status" style={{ verticalAlign: "middle" }}><StatusLabel statusKey={issue.status} category={issue.status_category} statusNames={statusNames} /></td>
@@ -1209,10 +1254,11 @@ function TicketBoard() {
           </div>
           <div className="table-footer">
             <span>
-              {hasActiveListFilters
+              {hasActiveListFilters && sortedListIssues.length === total
                 ? `${sortedListIssues.length} matching ${sortedListIssues.length === 1 ? "ticket" : "tickets"}`
-                : `Showing ${sortedListIssues.length} of ${countOf(issuesQuery.data?.total ?? sortedListIssues.length, "ticket")}`}
+                : `Showing ${sortedListIssues.length} of ${countOf(total, "ticket")}`}
             </span>
+            {loadMore}
           </div></>}
 
         </div>

@@ -4,6 +4,8 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { AppStateProvider, useAppState } from "../../state/AppStateContext";
 import { ToastStack } from "../../components/ToastStack";
+import { CommandPalette } from "../../components/CommandPalette";
+import { todayIsoDate } from "../../lib/format";
 import type { AuthMeResponse } from "../../api/client";
 import type {
   BoardView,
@@ -193,6 +195,42 @@ describe("Ticket board", () => {
     vi.restoreAllMocks();
     localStorage.clear();
     sessionStorage.clear();
+  });
+
+  it("keeps company records out of global search without read access", async () => {
+    const requests = mockIssuesFetch(() => jsonResp({}));
+    const capabilities = { ...READ_ONLY_CAPABILITIES, can_read_all: false };
+    renderLiveIssues({
+      email: "assigned@acme.test", display_name: "Restricted account",
+      memberships: [{ tenant_slug: TENANT, roles: [], capabilities }],
+      default_capabilities: capabilities,
+    }, <CommandPalette />);
+    fireEvent.keyDown(window, { ctrlKey: true, key: "k" });
+    fireEvent.change(await screen.findByRole("textbox", { name: "Search" }), { target: { value: "ENG-1" } });
+    expect(await screen.findByText("No matching views or records.")).toBeInTheDocument();
+    expect(requests.filter((req) => req.path.includes("/tenants/"))).toHaveLength(0);
+  });
+
+  it("distinguishes an interrupted ticket search from no matches and dates bills and invoices on the local day", async () => {
+    let attempts = 0;
+    const requests = mockIssuesFetch(({ path }) => {
+      if (path.endsWith("/issues/projects")) return jsonResp([PROJECT_ENG]);
+      if (path.endsWith("/issues")) {
+        if (!attempts++) return jsonResp({}, 503);
+        return jsonResp({ items: [makeIssue({ key: "ENG-3", title: "Verify pressure" })], total: 1, match_sources: { "ENG-3": "comment" } });
+      }
+      return jsonResp([]);
+    });
+    renderLiveIssues(undefined, <CommandPalette />);
+    fireEvent.keyDown(window, { ctrlKey: true, key: "k" });
+    fireEvent.change(await screen.findByRole("textbox", { name: "Search" }), { target: { value: "Atlas" } });
+    expect(await screen.findByText("Couldn’t search tickets.")).toBeInTheDocument();
+    expect(screen.queryByText("No matching views or records.")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("button", { name: /ENG-3.*Verify pressure.*Comment/ })).toBeInTheDocument();
+    for (const op of ["books.invoices.list", "books.bills.list"]) {
+      expect(requests.find((req) => req.path.endsWith(op))?.body).toEqual({ as_of: todayIsoDate() });
+    }
   });
 
   it("holds a linked visit, then opens the completed visit in Books without posting an invoice", async () => {

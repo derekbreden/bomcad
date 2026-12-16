@@ -5,6 +5,21 @@ import { browserWork } from "./sampleWork";
 const tenant = "sparkline-exterior";
 
 describe("Tickets trial", () => {
+  it("finds the original report ahead of references and keeps evidence search current", async () => {
+    const { issues } = sampleIssues("2026-12-15");
+    const search = (text: string) => issues.listIssues(tenant, { text });
+    await issues.addComment(tenant, "APP-3", { body: "Fjord Foods reported the same as APP-4." });
+    expect((await search("app-4")).items[0].key).toBe("APP-4");
+    expect((await search("FJORD")).match_sources).toEqual({ "APP-3": "comment" });
+    const link = await issues.addLink(tenant, "APP-3", {
+      target: { kind: "domain_entity", entity_kind: "url", entity_id: "https://example.test/trace?case=55" },
+    });
+    expect((await search("case=55")).match_sources).toEqual({ "APP-3": "link" });
+    expect((await issues.listIssues(tenant, { query: 'text ~ "case=55"' })).total).toBe(1);
+    await issues.removeLink(tenant, "APP-3", link.id);
+    expect((await search("case=55")).total).toBe(0);
+  });
+
   it("uses one board for both reports, the owner’s investigation and the Friday release", async () => {
     const { issues } = sampleIssues("2026-12-15");
     const board = await issues.getBoard(tenant, "APP");

@@ -136,7 +136,7 @@ mod tests {
         assert_eq!(lead.links.len(), 2);
         assert_eq!(duplicate.links.len(), 1);
         assert_eq!(
-            IssueEngine::project_metrics(&db, &actor, "APP")
+            IssueEngine::project_metrics(&db, &actor, "APP", None)
                 .unwrap()
                 .open_issues,
             9

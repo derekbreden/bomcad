@@ -268,6 +268,7 @@ function hintsForRouteAlias(aliasKey: string, recordId?: string): Record<string,
   const route = ROUTE_ALIAS_MAP[aliasKey] ?? aliasKey;
   if (recordId && route === "work.issues") return { "bomcad.issues.focusIssueKey": recordId };
   if (recordId && route === "books.money-in") return { "bomcad.books.focusInvoiceId": recordId };
+  if (recordId && route === "books.money-out") return { "bomcad.books.focusBill": recordId };
   if (recordId && route === "work.jobs") return { "bomcad.work.focusVisitId": recordId };
   if (recordId && route === "work.projects") return { "bomcad.work.focusProjectKey": recordId };
   if (aliasKey === "configurator" || aliasKey === "cpq") return { "bomcad.sales.tab": "configurator" };
@@ -355,6 +356,10 @@ export function resolveRouteTarget(
   if (sales === "books.money-in" && tab && ["visits", "customers", "invoices", "farm", "batch", "crm"].includes(tab)) {
     return { destination: "books.money-in", area: "books", tenant: queryTenant, rawPath: cleaned,
       navHints: { "bomcad.books.moneyInTab": tab } };
+  }
+  if (sales === "books.money-out" && tab && ["bills", "checks", "vendors", "landed", "1099"].includes(tab)) {
+    return { destination: "books.money-out", area: "books", tenant: queryTenant, rawPath: cleaned,
+      navHints: { "bomcad.books.moneyOutTab": tab } };
   }
   if (sales === "eng.materials" && tab === "change") {
     return { destination: "eng.materials", area: "engineering", tenant: queryTenant, rawPath: cleaned,

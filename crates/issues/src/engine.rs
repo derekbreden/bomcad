@@ -1,11 +1,16 @@
 use std::collections::BTreeSet;
 
 use bomcad_erp_core::{Actor, CompanyCode, ErpError, ErpResult, Role};
+use chrono::{Local, NaiveDate};
 
 use crate::workflow::validate_slug;
 
 /// Stateless domain engine for issue tracking backed by a tenant's [`bomcad_platform_db::TenantDb`].
 pub struct IssueEngine;
+
+pub(crate) fn report_day(as_of: Option<NaiveDate>) -> NaiveDate {
+    as_of.unwrap_or_else(|| Local::now().date_naive())
+}
 
 pub(crate) fn ensure_company_scope(
     actor: &Actor,

@@ -1,3 +1,4 @@
+import { emptyReference, linkedTicket, TicketPicker, type TicketReference } from "./TicketPicker";
 import { inBrowserSample } from "../../lib/browserSample";
 import { useJobs, visitWhen, workBoard } from "./work";
 import React, { useEffect, useMemo, useState } from "react";
@@ -353,6 +354,8 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
     linkKind: "part" as LinkedEntityKind, linkEntityId: "", linkLabel: "",
   });
   const { busy, error, setError, run } = useModalSubmit("Create ticket");
+  const [ticket, setTicket] = useState<TicketReference | null>(null);
+  const reference = ticket && linkedTicket(ticket);
 
   const defaultLinkKind = defaultLink?.kind ?? (inBrowserSample ? "service_visit" : "part");
   const jobs = useJobs(open && form.linkKind === "service_visit");
@@ -360,6 +363,7 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
   const defaultLinkLabel = defaultLink?.label ?? "";
   useEffect(() => {
     if (!open) return;
+    setTicket(null);
     setForm({
       projectKey: defaultProjectKey || projects[0]?.key || "", issueType: defaultParentKey ? "subtask" : "task", title: "", description: "", priority: "medium",
       assigneeId: "", sprintId: defaultSprintId ?? "", parentKey: defaultParentKey ?? "", storyPoints: "", dueDate: "", labelsInput: "",
@@ -369,7 +373,8 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
   }, [open, defaultProjectKey, defaultSprintId, defaultParentKey, defaultLinkKind, defaultLinkId, defaultLinkLabel, projects, setError]);
 
   const activeSprints = useMemo(() => sprints.filter((s) => s.project_key === form.projectKey && s.state !== "completed"), [sprints, form.projectKey]);
-  const canSubmit = !busy && Boolean(form.projectKey) && form.title.trim().length > 0;
+  const canSubmit = !busy && Boolean(form.projectKey) && form.title.trim().length > 0 &&
+    (!ticket || !!reference);
 
   const handleProjectChange = (nextKey: string) => {
     setForm((f) => ({
@@ -387,6 +392,7 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
       const initialLinks: IssueLinkTarget[] = form.linkEntityId.trim()
         ? [{ kind: "domain_entity", entity_kind: form.linkKind, entity_id: form.linkEntityId.trim(), label: form.linkLabel.trim() || null }]
         : [];
+      if (reference) initialLinks.push(reference);
       const detail = await workBoard.createIssue(tenant, {
         project_key: form.projectKey,
         issue_type: form.issueType,
@@ -429,6 +435,13 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
       <Field label="Title" htmlFor="issue-title-input">
         <input id="issue-title-input" data-testid="issue-title-input" className="input" value={form.title} onChange={(ev) => setForm((f) => ({ ...f, title: ev.target.value }))} placeholder="Summarize the work or defect" maxLength={240} required />
       </Field>
+      <div style={FORM_STACK}>
+        <button type="button" className="btn-link" style={{ alignSelf: "flex-start" }}
+          onClick={() => setTicket(ticket ? null : emptyReference)} aria-expanded={!!ticket}>
+          <Link2 size={13} /> {ticket ? "Remove ticket link" : "Link another ticket"}
+        </button>
+        {ticket && <TicketPicker tenant={tenant} value={ticket} suggestion={form.title} onChange={setTicket} />}
+      </div>
       <Field label="Description" htmlFor="issue-desc-input">
         <textarea id="issue-desc-input" className="textarea" rows={3} value={form.description} onChange={(ev) => setForm((f) => ({ ...f, description: ev.target.value }))} placeholder="Context, acceptance criteria, or reproduction notes" />
       </Field>
@@ -445,7 +458,7 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
           </select>
         </Field>
         <Field label="Parent key" htmlFor="issue-parent-input">
-          <input id="issue-parent-input" className="input mono" value={form.parentKey} onChange={(ev) => setForm((f) => ({ ...f, parentKey: ev.target.value.toUpperCase() }))} placeholder="ENG-12" />
+          <input id="issue-parent-input" className="input mono" value={form.parentKey} onChange={(ev) => setForm((f) => ({ ...f, parentKey: ev.target.value.toUpperCase() }))} placeholder={form.projectKey + "-12"} />
         </Field>
       </div>
       <div className="form-grid">
@@ -456,7 +469,7 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
           <input id="issue-due-input" type="date" className="input" value={form.dueDate} onChange={(ev) => setForm((f) => ({ ...f, dueDate: ev.target.value }))} />
         </Field>
         <Field label="Labels" htmlFor="issue-labels-input">
-          <input id="issue-labels-input" className="input" value={form.labelsInput} onChange={(ev) => setForm((f) => ({ ...f, labelsInput: ev.target.value }))} placeholder="tooling, rev-b" />
+          <input id="issue-labels-input" className="input" value={form.labelsInput} onChange={(ev) => setForm((f) => ({ ...f, labelsInput: ev.target.value }))} placeholder="Separate labels with commas" />
         </Field>
       </div>
       <details open={Boolean(defaultLink) || projects.find((p) => p.key === form.projectKey)?.board_kind !== "scrum"} style={DIVIDER_TOP}>
@@ -486,7 +499,7 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
             <input id="issue-link-id-input" data-testid="issue-link-id-input" className="input mono" value={form.linkEntityId} onChange={(ev) => setForm((f) => ({ ...f, linkEntityId: ev.target.value }))} placeholder={form.linkKind === "url" ? "https://..." : "PRT-1001"} />
           </Field>
           <Field label="Label (optional)" htmlFor="issue-link-label-input">
-            <input id="issue-link-label-input" className="input" value={form.linkLabel} onChange={(ev) => setForm((f) => ({ ...f, linkLabel: ev.target.value }))} placeholder="Spindle housing rev B" />
+            <input id="issue-link-label-input" className="input" value={form.linkLabel} onChange={(ev) => setForm((f) => ({ ...f, linkLabel: ev.target.value }))} placeholder={form.linkKind === "url" ? "Link title" : "Record name"} />
           </Field>
           </>}
         </div>

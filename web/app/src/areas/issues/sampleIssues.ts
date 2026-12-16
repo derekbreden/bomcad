@@ -285,7 +285,7 @@ export function sampleIssues(today: string, profile: "hardware_d2c" | "local_ser
         }),
       });
     },
-    getMetrics: async (_, key) => {
+    getMetrics: async (_, key, asOf = today) => {
       const all = projectIssues(key);
       const remaining = all.filter(open);
       const done = all.filter((i) => !open(i));
@@ -298,7 +298,7 @@ export function sampleIssues(today: string, profile: "hardware_d2c" | "local_ser
       const duration = done.reduce((sum, i) => sum + Date.parse(i.resolved_at!) - Date.parse(i.created_at), 0);
       return {
         project_key: key, total_issues: all.length, open_issues: remaining.length, done_issues: done.length,
-        overdue_open: remaining.filter((i) => i.due_date && i.due_date < today).length,
+        overdue_open: remaining.filter((i) => i.due_date && i.due_date < asOf).length,
         unassigned_open: remaining.filter((i) => !i.assignee_id).length, avg_cycle_hours: done.length ? duration / 3600000 / done.length : null,
         by_category: counts("status_category"), by_priority: counts("priority"), by_type: counts("issue_type"),
         wip_violations: projectFor(key).workflow.statuses.filter((s) => s.wip_limit && statuses[s.key] > s.wip_limit).map((s) => s.key),

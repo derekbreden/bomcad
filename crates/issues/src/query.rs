@@ -1,8 +1,7 @@
 use bomcad_erp_core::{ErpError, ErpResult};
-use chrono::Utc;
 use rusqlite::types::Value as SqlValue;
 
-use crate::engine::trimmed;
+use crate::engine::{report_day, trimmed};
 use crate::model::{IssueFilter, IssueType, LinkedEntityKind, Priority, StatusCategory};
 use crate::store::{OPEN_BLOCKERS, format_date};
 
@@ -12,6 +11,7 @@ const MAX_LIMIT: usize = 500;
 /// Parameterized SQL WHERE / ORDER BY fragments generated from an [`IssueFilter`].
 pub struct CompiledIssueQuery {
     pub where_sql: String,
+    pub match_sql: String,
     pub order_by_sql: String,
     pub params: Vec<SqlValue>,
     pub limit: usize,
@@ -44,6 +44,18 @@ pub fn compile_filter(
 ) -> ErpResult<CompiledIssueQuery> {
     let mut clauses: Vec<String> = Vec::new();
     let mut params: Vec<SqlValue> = Vec::new();
+    let mut order_by_sql = "i.rank ASC, i.created_at DESC".to_string();
+    // The SELECT and WHERE both refer to the same first parameter.
+    let match_sql = if let Some(text) = trimmed(filter.text.as_deref()) {
+        let source = text_match(text, &mut params);
+        clauses.push(format!("({source}) IS NOT NULL"));
+        order_by_sql = format!(
+            "lower(i.issue_key) = ?1 DESC, instr(lower(i.title), ?1) > 0 DESC, {order_by_sql}"
+        );
+        source
+    } else {
+        "NULL".to_string()
+    };
 
     if !allowed_companies.is_empty() {
         let placeholders = vec!["?"; allowed_companies.len()].join(", ");
@@ -95,15 +107,10 @@ pub fn compile_filter(
         push_linked_entity_clause("=", ek, eid, &mut clauses, &mut params);
     }
     if filter.overdue_only {
-        let today = format_date(Utc::now().date_naive());
+        let today = format_date(report_day(filter.as_of));
         clauses.push("i.due_date IS NOT NULL AND i.due_date < ? AND i.status_category != 'done'".into());
         params.push(SqlValue::Text(today));
     }
-    if let Some(text) = trimmed(filter.text.as_deref()) {
-        push_text_search(text, &mut clauses, &mut params);
-    }
-
-    let mut order_by_sql = "i.rank ASC, i.created_at DESC".to_string();
     if let Some(raw_q) = trimmed(filter.query.as_deref())
         && let Some(custom_order) = parse_query_language(raw_q, &mut clauses, &mut params)?
     {
@@ -119,6 +126,7 @@ pub fn compile_filter(
 
     Ok(CompiledIssueQuery {
         where_sql,
+        match_sql,
         order_by_sql,
         params,
         limit,
@@ -175,22 +183,21 @@ fn push_linked_entity_clause(
     }
 }
 
-fn push_text_search(raw: &str, clauses: &mut Vec<String>, params: &mut Vec<SqlValue>) {
-    clauses.push(r"i.search_text LIKE ? ESCAPE '\'".into());
-    params.push(SqlValue::Text(escape_like_pattern(raw)));
-}
-
-fn escape_like_pattern(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 2);
-    out.push('%');
-    for ch in raw.to_ascii_lowercase().chars() {
-        if matches!(ch, '\\' | '%' | '_') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out.push('%');
-    out
+fn text_match(raw: &str, params: &mut Vec<SqlValue>) -> String {
+    params.push(SqlValue::Text(raw.to_ascii_lowercase()));
+    let n = params.len();
+    format!(
+        "CASE
+            WHEN instr(i.search_text, ?{n}) THEN 'ticket'
+            WHEN EXISTS (SELECT 1 FROM issues_attachments a WHERE a.issue_key = i.issue_key
+                         AND instr(lower(a.filename), ?{n})) THEN 'attachment'
+            WHEN EXISTS (SELECT 1 FROM issues_comments c WHERE c.issue_key = i.issue_key
+                         AND instr(lower(c.body), ?{n})) THEN 'comment'
+            WHEN EXISTS (SELECT 1 FROM issues_links l WHERE l.issue_key = i.issue_key
+                         AND l.target_kind = 'domain_entity'
+                         AND (instr(lower(l.entity_id), ?{n}) OR instr(lower(l.label), ?{n}))) THEN 'link'
+         END"
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -454,7 +461,7 @@ fn compile_clause(
                     "field 'text' only supports '~' or '='".into(),
                 ));
             }
-            push_text_search(raw_value, clauses, params);
+            clauses.push(format!("({}) IS NOT NULL", text_match(raw_value, params)));
         }
         other => {
             return Err(ErpError::Validation(format!(

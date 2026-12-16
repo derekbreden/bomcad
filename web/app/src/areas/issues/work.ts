@@ -104,10 +104,18 @@ export function jobStatus({ visit, issues }: Job) {
   return visit.status === "rescheduled" ? "Rescheduled" : "Skipped";
 }
 
+export function jobSearchText({ visit, name, customer, location, issues }: Job) {
+  return [
+    visit.visit_id, name, customer, location, visit.crew_id, visit.visit_date, visitWhen(visit),
+    visit.appointment?.crew_instructions, visit.notes, visit.billed_invoice_id,
+    ...issues.flatMap((ticket) => [ticket.key, ticket.title, ticket.description, ticket.note]),
+  ].join(" ").toLowerCase();
+}
+
 export function useJobs(enabled = true) {
-  const { activeTenant, liveAuthenticated } = useAppState();
+  const { activeTenant, liveAuthenticated, authUser } = useAppState();
   return useQuery({
-    queryKey: ["service-jobs", activeTenant],
+    queryKey: ["service-jobs", activeTenant, authUser?.email],
     queryFn: async () => sampleWork ? (await sampleWork).jobs() : bomcadApi.booksOp<Job[]>(activeTenant, "books.service.jobs.list", {}),
     enabled: (inBrowserSample || liveAuthenticated) && enabled,
     retry: false,

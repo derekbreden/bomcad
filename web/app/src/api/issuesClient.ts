@@ -194,6 +194,7 @@ export interface IssueDetail {
 
 export interface IssuePage {
   items: IssueRecord[];
+  match_sources?: Record<string, "comment" | "attachment" | "link">;
   total: number;
   limit: number;
   offset: number;
@@ -359,6 +360,7 @@ export interface IssueFilterParams {
   linked_entity_kind?: LinkedEntityKind;
   linked_entity_id?: string;
   overdue_only?: boolean;
+  as_of?: string;
   text?: string;
   query?: string;
   limit?: number;
@@ -393,9 +395,10 @@ export const issuesApi = {
       query: sprintId ? { sprint_id: sprintId } : undefined,
     }),
 
-  getMetrics: (tenant: string, projectKey: string) =>
+  getMetrics: (tenant: string, projectKey: string, asOf?: string) =>
     apiRequest<ProjectMetrics>(
       `/tenants/${enc(tenant)}/issues/projects/${enc(projectKey)}/metrics`,
+      { query: { as_of: asOf } },
     ),
 
   listSprints: (tenant: string, projectKey: string) =>
@@ -445,6 +448,7 @@ export const issuesApi = {
         linked_entity_kind: filter.linked_entity_kind,
         linked_entity_id: filter.linked_entity_id,
         overdue_only: filter.overdue_only ? true : undefined,
+        as_of: filter.as_of,
         text: filter.text,
         query: filter.query,
         limit: filter.limit,

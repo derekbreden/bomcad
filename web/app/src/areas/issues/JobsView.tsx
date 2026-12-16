@@ -6,7 +6,7 @@ import { useOpenRecord } from "../../components/RecordLink";
 import { formatMoney, todayIsoDate } from "../../lib/format";
 import { usePageAddress } from "../../lib/usePageAddress";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
-import { jobStatus, sampleWork, workBoard, useWork, visitWhen, type Job } from "./work";
+import { jobSearchText, jobStatus, sampleWork, workBoard, useWork, visitWhen, type Job } from "./work";
 import { visitTerms } from "./visitDates";
 import { ProjectField, ScheduleVisit } from "./ScheduleVisit";
 import "./work.css";
@@ -36,7 +36,7 @@ export function JobsView() {
     const { visit } = job;
     if (filter === "Upcoming" && visit.status !== "scheduled") return false;
     if (filter === "To invoice" && (visit.status !== "completed" || visit.billed_invoice_id)) return false;
-    return [visit.visit_id, job.name, job.customer, job.location, visit.crew_id].join(" ").toLowerCase().includes(search.trim().toLowerCase());
+    return !search.trim() || jobSearchText(job).includes(search.trim().toLowerCase());
   });
   const active = selected ? all.find((job) => job.visit.visit_id === selected) : shown[0];
   const missing = selected && jobs.isSuccess && !active;

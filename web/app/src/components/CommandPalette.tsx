@@ -1,16 +1,15 @@
 import { DEST_SAP_TCODE, studioFor } from "../lib/studios";
 import { useServerStatus } from "../api/useServerStatus";
-/**
- * Command Palette (⌘K)
- * Searches workspace views, shortcut aliases, workspace records (items, customers, quotes,
- * sales orders, work orders, purchase orders, ECOs, invoices, and pending reviews),
- * and quick actions.
- */
-
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowRight, HardDrive, Plus, Search, SlidersHorizontal, SunMoon, Terminal } from "lucide-react";
 import { bomcadApi } from "../api/client";
+import { formatMoney, todayIsoDate } from "../lib/format";
+import { formatStatusLabel } from "../lib/enumLabels";
+import { billKey, billSearchText, billStatus, extractLiveBills, vendorBillQuery } from "../areas/books/vendorBills";
+import { formatIssueStatusLabel } from "../areas/issues/issueLabels";
+import { jobSearchText, jobStatus, useJobs, visitWhen, workBoard } from "../areas/issues/work";
+import { ticketMatch, useTicketSearch } from "../areas/issues/ticketSearch";
 import { useAppState, useCapabilities } from "../state/AppStateContext";
 import { DESTINATIONS, type DestinationId } from "../types/domain";
 import { recordRoute, type RecordKind } from "../lib/records";
@@ -355,6 +354,7 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
     inspect,
     activeTenant,
     activeTenantObj,
+    authUser,
     activeTenantProfile,
     isLiveServerConnected,
     liveAuthenticated,
@@ -367,94 +367,71 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
 
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [pendingEnter, setPendingEnter] = useState("");
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const resultsRef = useRef<HTMLDivElement | null>(null);
 
-  const liveSearchEnabled =
-    commandPaletteOpen && isLiveServerConnected && liveAuthenticated && Boolean(activeTenant);
-
-  const liveItemsQuery = useQuery({
-    queryKey: ["cmd-items", activeTenant],
-    queryFn: () => bomcadApi.listMaster(activeTenant, "items", { limit: 50 }),
-    enabled: liveSearchEnabled,
-    staleTime: 15_000,
-    retry: false,
+  const liveSearchEnabled = commandPaletteOpen && liveAuthenticated && caps.can_read_all;
+  const viewer = authUser?.email;
+  const asOf = todayIsoDate();
+  const tickets = useTicketSearch(activeTenant, liveSearchEnabled ? query : "", 12);
+  const search = tickets.term.toLowerCase();
+  const scope = [activeTenant, viewer];
+  const liveOptions = { enabled: liveSearchEnabled, retry: false, gcTime: 0 };
+  const masterSearch = (kind: "items" | "customers" | "sales-orders" | "purchase-orders", prefix: RegExp) => {
+    const text = search.replace(prefix, "");
+    return {
+      queryKey: ["cmd-master", kind, ...scope, text],
+      queryFn: () => bomcadApi.listMaster(activeTenant, kind, { search: text, limit: 50 }),
+      ...liveOptions,
+      enabled: liveSearchEnabled && (!query.trim() || !!search),
+    };
+  };
+  const projects = useQuery({
+    queryKey: ["issues", activeTenant, "projects", viewer],
+    queryFn: () => workBoard.listProjects(activeTenant),
+    ...liveOptions,
   });
-
-  const liveCustomersQuery = useQuery({
-    queryKey: ["cmd-customers", activeTenant],
-    queryFn: () => bomcadApi.listMaster(activeTenant, "customers", { limit: 50 }),
-    enabled: liveSearchEnabled,
-    staleTime: 15_000,
-    retry: false,
-  });
-
+  const jobs = useJobs(liveSearchEnabled);
+  const liveItemsQuery = useQuery(masterSearch("items", /^(?:item|part|master|mm02)(?:\s+|$)/));
+  const liveCustomersQuery = useQuery(masterSearch("customers", /^(?:customer|account|xd03)(?:\s+|$)/));
   const liveQuotesQuery = useQuery({
-    queryKey: ["cmd-quotes", activeTenant],
+    queryKey: ["cmd-quotes", ...scope],
     queryFn: () => bomcadApi.listSalesQuotes(activeTenant),
-    enabled: liveSearchEnabled,
-    staleTime: 15_000,
-    retry: false,
+    ...liveOptions,
   });
-
-  const liveSalesOrdersQuery = useQuery({
-    queryKey: ["cmd-sales-orders", activeTenant],
-    queryFn: () => bomcadApi.listMaster(activeTenant, "sales-orders", { limit: 50 }),
-    enabled: liveSearchEnabled,
-    staleTime: 15_000,
-    retry: false,
-  });
-
+  const liveSalesOrdersQuery = useQuery(masterSearch("sales-orders", /^(?:sales order|so|va01|va02)(?:\s+|$)/));
   const liveWorkOrdersQuery = useQuery({
-    queryKey: ["cmd-work-orders", activeTenant],
+    queryKey: ["cmd-work-orders", ...scope],
     queryFn: () => bomcadApi.listWorkOrders(activeTenant),
-    enabled: liveSearchEnabled,
-    staleTime: 15_000,
-    retry: false,
+    ...liveOptions,
   });
-
-  const livePurchaseOrdersQuery = useQuery({
-    queryKey: ["cmd-purchase-orders", activeTenant],
-    queryFn: () => bomcadApi.listMaster(activeTenant, "purchase-orders", { limit: 50 }),
-    enabled: liveSearchEnabled,
-    staleTime: 15_000,
-    retry: false,
-  });
-
+  const livePurchaseOrdersQuery = useQuery(masterSearch("purchase-orders", /^(?:purchase order|po|me21n|vendor)(?:\s+|$)/));
   const liveEcosQuery = useQuery({
-    queryKey: ["cmd-ecos", activeTenant],
+    queryKey: ["cmd-ecos", ...scope],
     queryFn: () => bomcadApi.listEcos(activeTenant),
-    enabled: liveSearchEnabled,
-    staleTime: 15_000,
-    retry: false,
+    ...liveOptions,
   });
-
   const liveInvoicesQuery = useQuery({
-    queryKey: ["cmd-invoices", activeTenant],
-    queryFn: () => bomcadApi.booksOp(activeTenant, "books.invoices.list", {}),
-    enabled: liveSearchEnabled,
-    staleTime: 15_000,
-    retry: false,
+    queryKey: ["cmd-invoices", ...scope, asOf],
+    queryFn: () => bomcadApi.booksOp(activeTenant, "books.invoices.list", { as_of: asOf }),
+    ...liveOptions,
   });
-
+  const liveBillsQuery = useQuery({
+    ...vendorBillQuery(activeTenant, viewer, asOf),
+    enabled: liveSearchEnabled,
+    select: extractLiveBills,
+  });
   const liveProposalsQuery = useQuery({
-    queryKey: ["cmd-proposals", activeTenant],
+    queryKey: ["cmd-proposals", ...scope],
     queryFn: () => bomcadApi.listProposals(activeTenant),
-    enabled: liveSearchEnabled,
-    staleTime: 15_000,
-    retry: false,
+    ...liveOptions,
   });
 
-  const isLoadingLiveRecords =
-    liveSearchEnabled &&
-    (liveItemsQuery.isFetching ||
-      liveCustomersQuery.isFetching ||
-      liveQuotesQuery.isFetching ||
-      liveSalesOrdersQuery.isFetching ||
-      liveWorkOrdersQuery.isFetching ||
-      livePurchaseOrdersQuery.isFetching ||
-      liveEcosQuery.isFetching ||
-      liveInvoicesQuery.isFetching ||
-      liveProposalsQuery.isFetching);
+  const sources = [projects, jobs, liveItemsQuery, liveCustomersQuery, liveQuotesQuery, liveSalesOrdersQuery,
+    liveWorkOrdersQuery, livePurchaseOrdersQuery, liveEcosQuery, liveInvoicesQuery, liveBillsQuery, liveProposalsQuery];
+  const isLoadingLiveRecords = liveSearchEnabled && (tickets.loading || sources.some((source) => source.isFetching));
+  const failed = liveSearchEnabled ? sources.filter((source) => source.isError) : [];
 
   const isOfflineHana = !isLiveServerConnected && isHanaSandboxTenant(activeTenant);
   const profileConfig = useMemo(
@@ -564,6 +541,7 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
       };
     });
 
+    const workEntries: CommandEntry[] = [];
     let itemEntries: CommandEntry[] = [];
     let customerEntries: CommandEntry[] = [];
     let quoteEntries: CommandEntry[] = [];
@@ -572,10 +550,48 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
     let purchaseOrderEntries: CommandEntry[] = [];
     let ecoEntries: CommandEntry[] = [];
     let invoiceEntries: CommandEntry[] = [];
+    let billEntries: CommandEntry[] = [];
     let proposalEntries: CommandEntry[] = [];
 
-    if (isLiveServerConnected) {
-      // Use live workspace records when connected to the backend.
+    if (liveSearchEnabled) {
+      const byProject = new Map(projects.data?.map((project) => [project.key, project]));
+      for (const issue of tickets.data?.items ?? []) {
+        const project = byProject.get(issue.project_key);
+        const status = project?.workflow.statuses.find((step) => step.key === issue.status)?.name
+          ?? formatIssueStatusLabel(issue.status);
+        const source = ticketMatch(issue, tickets.data, search);
+        workEntries.push({
+          id: "live-ticket-" + issue.key,
+          group: "TICKET",
+          label: issue.key + " · " + issue.title,
+          detail: [source, project?.name, status].filter(Boolean).join(" · "),
+          keywords: search,
+          showWhenEmpty: false,
+          run: () => openRecordFromPalette("issue", issue.key),
+        });
+      }
+      for (const project of byProject.values()) {
+        workEntries.push({
+          id: "live-project-" + project.key,
+          group: "PROJECT",
+          label: project.key + " · " + project.name,
+          detail: project.description || "Ticket board",
+          keywords: (project.description + " project").toLowerCase(),
+          showWhenEmpty: false,
+          run: () => navigateClean("work.projects", { "bomcad.work.focusProjectKey": project.key }),
+        });
+      }
+      for (const job of jobs.data ?? []) {
+        workEntries.push({
+          id: "live-job-" + job.visit.visit_id,
+          group: "JOB",
+          label: job.name + " · " + job.customer,
+          detail: [visitWhen(job.visit), job.visit.crew_id, jobStatus(job)].filter(Boolean).join(" · "),
+          keywords: jobSearchText(job),
+          showWhenEmpty: false,
+          run: () => openRecordFromPalette("service_visit", job.visit.visit_id),
+        });
+      }
       const rawItems = Array.isArray(liveItemsQuery.data?.items) ? liveItemsQuery.data.items : [];
       const jumpToMm02 =
         activeTenantProfile === "hardware_d2c" ||
@@ -946,49 +962,38 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
         : Array.isArray(invPayload)
           ? (invPayload as Array<Record<string, unknown>>)
           : [];
-      invoiceEntries = rawInvoices.map((inv, idx) => {
-        const id = asStr(inv.id ?? inv.invoice_id ?? inv.invoice_number, `INV-${idx + 1}`);
+      invoiceEntries = rawInvoices.map((inv) => {
+        const id = asStr(inv.invoice_id ?? inv.id);
         const customer = asStr(inv.customer_name ?? inv.customer_id, "Customer");
         const total = asStr(inv.grand_total ?? inv.total ?? inv.subtotal, "0.00");
-        const balance = asStr(inv.balance_due ?? inv.open_balance, total);
-        const status = asStr(inv.status, "Open");
-        const dueDate = asStr(inv.due_date, "—");
+        const kind = inv.counter_sale ? "Receipt" : Number(total) < 0 ? "Credit memo" : "Invoice";
+        const status = formatStatusLabel(asStr(inv.status, "Open"));
+        const date = asStr(inv.date ?? inv.issue_date);
         return {
           id: `live-inv-${id}`,
-          group: "BOOKS · INVOICES",
+          group: kind.toUpperCase(),
           label: `${id} · ${customer}`,
-          detail: `$${total} · ${status}`,
-          keywords: `${id} ${customer} ${status} ${total} invoice ar fbl5n`.toLowerCase(),
+          detail: `${formatMoney(total)} · ${status}`,
+          keywords: `${id} ${customer} ${kind} ${status} ${total} ${date} invoice ar fbl5n`.toLowerCase(),
           showWhenEmpty: true,
-          run: () => {
-            inspect({
-              id,
-              kind: "Customer Invoice",
-              area: "books",
-              title: customer,
-              status: {
-                label: status,
-                tone:
-                  status.toLowerCase() === "paid"
-                    ? "green"
-                    : status.toLowerCase() === "overdue"
-                      ? "red"
-                      : "teal",
-              },
-              deepLink: `bomcad://${activeTenant}/books/invoices/${id}`,
-              sections: [
-                {
-                  title: "Amounts & Terms",
-                  items: [
-                    { label: "Invoice Total", value: `$${total}`, mono: true },
-                    { label: "Balance Due", value: `$${balance}`, mono: true },
-                    { label: "Due Date", value: dueDate, mono: true },
-                  ],
-                },
-              ],
-            });
-            navigateClean("books.money-in");
-          },
+          run: () => navigateClean("books.money-in", {
+            "bomcad.books.focusInvoiceId": id,
+            "bomcad.books.invoiceDate": date,
+          }),
+        };
+      });
+
+      billEntries = (liveBillsQuery.data ?? []).map((bill) => {
+        const status = billStatus(bill, asOf);
+        const ref = bill.poRef !== "—" ? bill.poRef : "";
+        return {
+          id: "live-bill-" + billKey(bill),
+          group: "VENDOR BILL",
+          label: [bill.vendor, ref].filter(Boolean).join(" · "),
+          detail: [formatMoney(bill.amount), status, bill.description].filter(Boolean).join(" · "),
+          keywords: [billSearchText(bill), status, bill.amount, bill.billDate, "vendor bill ap fbl1n"].join(" ").toLowerCase(),
+          showWhenEmpty: false,
+          run: () => navigateClean("books.money-out", { "bomcad.books.focusBill": billKey(bill) }),
         };
       });
 
@@ -1039,8 +1044,7 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
           },
         };
       });
-    } else {
-      // Preview records when running offline.
+    } else if (!isLiveServerConnected) {
       itemEntries = DEMO_ENGINEERING_PARTS.map((p) => ({
         id: `part-${p.id}`,
         group: "PARTS",
@@ -1226,6 +1230,7 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
       ...destEntries,
       ...tcodeEntries,
       ...actions,
+      ...workEntries,
       ...salesOrderEntries,
       ...customerEntries,
       ...quoteEntries,
@@ -1234,6 +1239,7 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
       ...ecoEntries,
       ...itemEntries,
       ...invoiceEntries,
+      ...billEntries,
       ...proposalEntries,
     ];
   }, [
@@ -1247,9 +1253,17 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
     inspect,
     hosted,
     isLiveServerConnected,
+    jobs.data,
+    projects.data,
+    tickets.data,
+    search,
+    liveSearchEnabled,
+    openRecordFromPalette,
     liveCustomersQuery.data,
     liveEcosQuery.data,
     liveInvoicesQuery.data,
+    liveBillsQuery.data,
+    asOf,
     liveItemsQuery.data,
     liveProposalsQuery.data,
     livePurchaseOrdersQuery.data,
@@ -1290,39 +1304,57 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
       } else if (entry.tcodeAliases?.some((code) => code.startsWith(q))) {
         score += 75;
       }
-      if (lowerLabel === q) score += 80;
+      if (lowerLabel === q || lowerLabel.startsWith(q + " · ")) score += 80;
       else if (lowerLabel.startsWith(q)) score += 50;
       else if (lowerLabel.includes(q)) score += 25;
       if (entry.id.startsWith("live-")) score += 15;
       scored.push({ entry, score });
     }
     scored.sort((a, b) => b.score - a.score);
-    return scored.slice(0, 18).map((s) => s.entry);
-  }, [entries, query]);
+    const results = scored.slice(0, 18).map((s) => s.entry);
+    if (tickets.data && tickets.data.total > results.filter((item) => item.id.startsWith("live-ticket-")).length) {
+      results.push({
+        id: "more-tickets", group: "TICKETS", label: `See all ${tickets.data.total} matching tickets`,
+        detail: "All projects", keywords: "",
+        run: () => navigateClean("work.issues", { "bomcad.issues.search": tickets.term }),
+      });
+    }
+    return results;
+  }, [entries, query, tickets.data, tickets.term, navigateClean]);
 
   useEffect(() => {
     if (commandPaletteOpen) {
       setQuery("");
       setSelectedIndex(0);
-      window.setTimeout(() => inputRef.current?.focus(), 20);
+      inputRef.current?.focus();
     }
-  }, [commandPaletteOpen]);
+    setPendingEnter("");
+  }, [commandPaletteOpen, activeTenant, viewer]);
 
   useEffect(() => {
     setSelectedIndex(0);
   }, [query]);
+
+  useEffect(() => {
+    if (pendingEnter && commandPaletteOpen && pendingEnter === query && !isLoadingLiveRecords) {
+      setPendingEnter("");
+      filtered[0]?.run();
+    }
+  }, [pendingEnter, commandPaletteOpen, query, isLoadingLiveRecords, filtered]);
+
+  useEffect(() => {
+    resultsRef.current?.querySelector(".cmd-item.active")?.scrollIntoView?.({ block: "nearest" });
+  }, [selectedIndex, query]);
 
   if (!commandPaletteOpen) return null;
 
   return (
     <div
       className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Command Palette"
       onClick={() => setCommandPaletteOpen(false)}
     >
-      <div className="modal-card cmd-modal" onClick={(e) => e.stopPropagation()}>
+      <div className="modal-card cmd-modal" role="dialog" aria-modal="true"
+        aria-label="Command Palette" onClick={(e) => e.stopPropagation()}>
         <div
           style={{
             display: "flex",
@@ -1335,11 +1367,14 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
           <Search size={15} style={{ color: "var(--accent-ink)", flexShrink: 0 }} />
           <input
             ref={inputRef}
+            aria-label="Search"
+            autoComplete="off"
             type="text"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => { setPendingEnter(""); setQuery(e.target.value); }}
             onKeyDown={(e) => {
               if (e.key === "Escape") {
+                e.preventDefault();
                 setCommandPaletteOpen(false);
               } else if (e.key === "ArrowDown") {
                 e.preventDefault();
@@ -1347,16 +1382,17 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
               } else if (e.key === "ArrowUp") {
                 e.preventDefault();
                 setSelectedIndex((i) => Math.max(0, i - 1));
-              } else if (e.key === "Enter" && filtered[selectedIndex]) {
+              } else if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                 e.preventDefault();
-                filtered[selectedIndex].run();
+                if (isLoadingLiveRecords && query.trim() && selectedIndex === 0) setPendingEnter(query);
+                else filtered[selectedIndex]?.run();
               }
             }}
             placeholder={
               showSapCodes
                 ? `Search ${activeTenantObj?.legal_name || activeTenant} views, SAP codes (VA01, MD04, CC01), orders, or records…`
                 : isLiveServerConnected
-                  ? `Search ${activeTenantObj?.legal_name || activeTenant} views, orders, customers, parts, or invoices…`
+                  ? `Search ${activeTenantObj?.legal_name || activeTenant}…`
                   : "Search views, parts, invoices, customers, or actions…"
             }
             style={{
@@ -1364,6 +1400,7 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
               outline: "none",
               background: "transparent",
               width: "100%",
+              minWidth: 0,
               fontSize: "var(--text-md)",
             }}
           />
@@ -1372,21 +1409,25 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
               Searching…
             </span>
           )}
-          <span className="kbd">ESC</span>
+          <button type="button" className="kbd" aria-label="Close search" onClick={() => setCommandPaletteOpen(false)}>ESC</button>
         </div>
 
-        <div className="cmd-list">
-          {filtered.length === 0 ? (
-            <div style={{ padding: "20px 14px", textAlign: "center", color: "var(--text-muted)" }}>
-              No matching views or records.
-            </div>
-          ) : (
-            filtered.map((item, idx) => (
+        <div className="cmd-list" ref={resultsRef} aria-busy={isLoadingLiveRecords}>
+          {(tickets.failed || failed.length > 0) && <div className="cmd-status" role="alert">
+            {tickets.failed ? "Couldn’t search tickets." : "Some records couldn’t be searched."}{" "}
+            <button type="button" className="btn-link" onClick={() => {
+              if (tickets.failed) void tickets.retry();
+              for (const source of failed) void source.refetch();
+            }}>Try again</button>
+          </div>}
+          {!filtered.length && !isLoadingLiveRecords && !tickets.failed && !failed.length &&
+            <div role="status" className="cmd-status">No matching views or records.</div>}
+          {filtered.map((item, idx) => (
               <button
                 key={item.id}
                 type="button"
                 className={`cmd-item${idx === selectedIndex ? " active" : ""}`}
-                onMouseEnter={() => setSelectedIndex(idx)}
+                onMouseMove={() => setSelectedIndex(idx)}
                 onClick={item.run}
               >
                 <div style={{ minWidth: 0 }}>
@@ -1431,8 +1472,7 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
                   )}
                 </span>
               </button>
-            ))
-          )}
+            ))}
         </div>
       </div>
     </div>

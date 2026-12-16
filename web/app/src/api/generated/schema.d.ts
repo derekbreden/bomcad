@@ -6264,6 +6264,9 @@ export type components = {
         IssuePage: {
             items: components["schemas"]["Issue"][];
             limit: number;
+            match_sources?: {
+                [key: string]: string;
+            };
             offset: number;
             /** Format: uint64 */
             total: number;
@@ -13954,6 +13957,7 @@ export interface operations {
     list_issues: {
         parameters: {
             query?: {
+                as_of?: string;
                 assignee_id?: string;
                 backlog_only?: boolean;
                 component?: string;
@@ -14551,7 +14555,9 @@ export interface operations {
     };
     get_issue_metrics: {
         parameters: {
-            query?: never;
+            query?: {
+                as_of?: string;
+            };
             header?: never;
             path: {
                 project_key: string;

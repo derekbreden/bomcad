@@ -42,6 +42,7 @@ impl IssueEngine {
             if !has_issues_schema(conn)? {
                 return Ok(IssuePage {
                     items: Vec::new(),
+                    match_sources: Default::default(),
                     total: 0,
                     limit: compiled.limit,
                     offset: compiled.offset,
@@ -55,20 +56,31 @@ impl IssueEngine {
             )?;
 
             let list_sql = format!(
-                "SELECT {ISSUE_SELECT_COLUMNS} FROM issues_items i {} ORDER BY {} LIMIT ? OFFSET ?",
-                compiled.where_sql, compiled.order_by_sql
+                "SELECT {ISSUE_SELECT_COLUMNS}, {} AS match_source \
+                 FROM issues_items i {} ORDER BY {} LIMIT ? OFFSET ?",
+                compiled.match_sql, compiled.where_sql, compiled.order_by_sql
             );
             let mut full_params = compiled.params.clone();
             full_params.push(rusqlite::types::Value::Integer(compiled.limit as i64));
             full_params.push(rusqlite::types::Value::Integer(compiled.offset as i64));
 
             let mut stmt = conn.prepare(&list_sql)?;
-            let items = stmt
-                .query_map(params_from_iter(full_params.iter()), read_issue_row)?
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut rows = stmt.query(params_from_iter(full_params.iter()))?;
+            let mut items = Vec::new();
+            let mut match_sources = std::collections::BTreeMap::new();
+            while let Some(row) = rows.next()? {
+                let item = read_issue_row(row)?;
+                if let Some(source) = row.get::<_, Option<String>>("match_source")?
+                    && source != "ticket"
+                {
+                    match_sources.insert(item.key.clone(), source);
+                }
+                items.push(item);
+            }
 
             Ok(IssuePage {
                 items,
+                match_sources,
                 total: total.max(0) as u64,
                 limit: compiled.limit,
                 offset: compiled.offset,

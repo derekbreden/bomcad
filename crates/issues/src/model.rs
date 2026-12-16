@@ -560,6 +560,8 @@ pub struct IssueDetail {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IssuePage {
     pub items: Vec<Issue>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub match_sources: BTreeMap<String, String>,
     pub total: u64,
     pub limit: usize,
     pub offset: usize,
@@ -880,6 +882,8 @@ pub struct IssueFilter {
     pub linked_entity_id: Option<String>,
     #[serde(default)]
     pub overdue_only: bool,
+    #[serde(default)]
+    pub as_of: Option<NaiveDate>,
     #[serde(default)]
     pub text: Option<String>,
     /// Optional structured query string (e.g. `project = ENG AND priority >= high`).

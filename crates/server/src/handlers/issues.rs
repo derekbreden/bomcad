@@ -38,6 +38,11 @@ pub struct BoardQuery {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct MetricsQuery {
+    pub as_of: Option<NaiveDate>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ProjectPath {
     pub project_key: String,
 }
@@ -111,8 +116,9 @@ pub async fn board_view(
 pub async fn project_metrics(
     ctx: TenantContext,
     PathParams(path): PathParams<ProjectPath>,
+    QueryParams(q): QueryParams<MetricsQuery>,
 ) -> ApiResult<ProjectMetrics> {
-    let metrics = IssueEngine::project_metrics(&ctx.db, ctx.actor(), &path.project_key)?;
+    let metrics = IssueEngine::project_metrics(&ctx.db, ctx.actor(), &path.project_key, q.as_of)?;
     Ok(ApiOk::ok(metrics).with_tenant(ctx.tenant()))
 }
 
@@ -449,6 +455,7 @@ impl_object_schema!(IssueDetail, "IssueDetail", {
 
 impl_object_schema!(IssuePage, "IssuePage", {
     "items": Vec<Issue>,
+    "match_sources": BTreeMap<String, String> => opt,
     "total": u64,
     "limit": usize,
     "offset": usize,
@@ -599,6 +606,12 @@ impl QuerySchema for BoardQuery {
     }
 }
 
+impl QuerySchema for MetricsQuery {
+    fn query_params(reg: &mut SchemaRegistry) -> Vec<QueryParamSpec> {
+        vec![qparam("as_of", NaiveDate::schema(reg))]
+    }
+}
+
 impl QuerySchema for IssueFilter {
     fn query_params(reg: &mut SchemaRegistry) -> Vec<QueryParamSpec> {
         vec![
@@ -618,6 +631,7 @@ impl QuerySchema for IssueFilter {
             qparam("linked_entity_kind", LinkedEntityKind::schema(reg)),
             qparam("linked_entity_id", String::schema(reg)),
             qparam("overdue_only", bool::schema(reg)),
+            qparam("as_of", NaiveDate::schema(reg)),
             qparam("text", String::schema(reg)),
             qparam("query", String::schema(reg)),
             qparam("limit", usize::schema(reg)),

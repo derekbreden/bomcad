@@ -1,4 +1,5 @@
 import presets from "../../../../../crates/issues/workflows.json";
+import { formatShortDate, todayIsoDate } from "../../lib/format";
 import type {
   BoardKind,
   IssuePriority,
@@ -185,6 +186,7 @@ export function actionEvidence(action: string) {
 export function formatIssueStatusLabel(statusKey: string, statusNames?: Map<string, string>): string {
   const mapped = statusNames?.get(statusKey);
   if (mapped) return mapped;
+  if (statusKey === "todo") return "To do";
   return statusKey
     .split(/[_\s-]+/)
     .filter(Boolean)
@@ -211,21 +213,16 @@ export function statusCategoryColor(category: StatusCategory, statusKey?: string
 
 export function formatShortIssueDate(iso?: string | null): string {
   if (!iso) return "";
-  const datePart = iso.slice(0, 10);
-  const parts = datePart.split("-").map(Number);
-  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return iso;
-  const d = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
-  return d.toLocaleDateString("en-US", {
-    month: "short",
-    day: "numeric",
-    timeZone: "UTC",
-  });
+  if (!iso.includes("T")) return formatShortDate(iso);
+  const time = new Date(iso);
+  return Number.isFinite(time.getTime())
+    ? time.toLocaleDateString("en-US", { month: "short", day: "numeric" })
+    : iso;
 }
 
 export function isIssueOverdue(dueDate?: string | null, category?: StatusCategory): boolean {
   if (!dueDate || category === "done") return false;
-  const today = new Date().toISOString().slice(0, 10);
-  return dueDate.slice(0, 10) < today;
+  return dueDate.slice(0, 10) < todayIsoDate();
 }
 
 export function formatDurationMinutes(minutes?: number | null): string {

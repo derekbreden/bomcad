@@ -2,6 +2,7 @@ import { ArrowRight, Check } from "lucide-react";
 import { inBrowserSample } from "../../lib/browserSample";
 import { useJobs, workBoard } from "./work";
 import { issueLink } from "./ticketAddress";
+import { emptyReference, linkedTicket, TicketPicker } from "./TicketPicker";
 import { EngineeringDecision } from "./EngineeringDecision";
 import { affectedOrders, reviewedStudy, reviewEntries, reviewStatus } from "./engineeringReview";
 import { startsHere } from "./ticketActions";
@@ -10,14 +11,14 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, Clock, Copy, Download, ExternalLink, Link2, Lock, Paperclip, Plus, Trash2, Upload, X } from "lucide-react";
 import { formatApiError } from "../../api/client";
-import { issuesApi, type IssueDetail, type IssueLink, type IssuePriority, type IssueProject, type IssueRecord, type IssueRelation, type IssueResolution, type IssueSprint, type IssueType, type LinkedEntityKind, type UpdateIssueRequest, type WorkflowTransition } from "../../api/issuesClient";
+import { issuesApi, type IssueDetail, type IssueLink, type IssuePriority, type IssueProject, type IssueRecord, type IssueResolution, type IssueSprint, type IssueType, type LinkedEntityKind, type UpdateIssueRequest, type WorkflowTransition } from "../../api/issuesClient";
 import { DrawerModal } from "../../components/DrawerModal";
 import { triggerBlobDownload } from "../../lib/format";
 import { recordRoute } from "../../lib/records";
 import { useOpenRecord } from "../../components/RecordLink";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { TenantMemberDto } from "../../types/domain";
-import { actionEvidence, ISSUE_TYPE_LABELS, ISSUE_TYPE_OPTIONS, LINKED_ENTITY_LABELS, LINKED_ENTITY_OPTIONS, PRIORITY_LABELS, PRIORITY_OPTIONS, RELATION_LABELS, RELATION_OPTIONS, RESOLUTION_LABELS, RESOLUTION_OPTIONS, fileToBase64Payload, formatActivityAction, formatAttachmentBytes, formatDurationMinutes, formatIssueStatusLabel, formatShortIssueDate, isIssueOverdue, memberInitials, parseDurationToMinutes, priorityTone, resolveIssueMemberName, statusCategoryColor } from "./issueLabels";
+import { actionEvidence, ISSUE_TYPE_LABELS, ISSUE_TYPE_OPTIONS, LINKED_ENTITY_LABELS, LINKED_ENTITY_OPTIONS, PRIORITY_LABELS, PRIORITY_OPTIONS, RELATION_LABELS, RESOLUTION_LABELS, RESOLUTION_OPTIONS, fileToBase64Payload, formatActivityAction, formatAttachmentBytes, formatDurationMinutes, formatIssueStatusLabel, formatShortIssueDate, isIssueOverdue, memberInitials, parseDurationToMinutes, priorityTone, resolveIssueMemberName, statusCategoryColor } from "./issueLabels";
 
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const BORDER = "1px solid var(--border-subtle, var(--line-default))";
@@ -28,7 +29,7 @@ const META_LABEL: React.CSSProperties = { fontSize: "11px", fontWeight: 550, col
 const ROW_BETWEEN: React.CSSProperties = { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" };
 const LIST_ROW: React.CSSProperties = { ...ROW_BETWEEN, padding: "6px 9px", borderRadius: "var(--radius-sm)", background: "var(--bg-subtle)", border: BORDER };
 const SUBTLE_BOX: React.CSSProperties = { padding: "10px", borderRadius: "var(--radius-md)", background: "var(--bg-subtle)", border: BORDER };
-const ELLIPSIS: React.CSSProperties = { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" };
+const LINK_TEXT: React.CSSProperties = { overflowWrap: "anywhere", whiteSpace: "normal", textAlign: "left" };
 const AVATAR_BASE: React.CSSProperties = { borderRadius: "50%", fontWeight: 600, display: "inline-flex", alignItems: "center", justifyContent: "center", flexShrink: 0 };
 
 const INITIAL_LINK_FORM = {
@@ -37,8 +38,7 @@ const INITIAL_LINK_FORM = {
   entityKind: "part" as LinkedEntityKind,
   entityId: "",
   entityLabel: "",
-  targetKey: "",
-  relation: "relates_to" as IssueRelation,
+  ticket: emptyReference,
 };
 
 function dotStyle(color: string): React.CSSProperties {
@@ -111,13 +111,13 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
   const [copyAddress, setCopyAddress] = useState("");
   const [transitionPrompt, setTransitionPrompt] = useState<{ version: number; transition: WorkflowTransition; order?: string; resolution: IssueResolution; comment: string } | null>(null);
   const [linkForm, setLinkForm] = useState(INITIAL_LINK_FORM);
-  const linkText = linkForm.targetKey.trim();
-  const searchIssues = useQuery({
-    queryKey: ["issues", tenant, "link", linkText],
-    queryFn: () => workBoard.listIssues(tenant, { text: linkText, limit: 8 }),
-    enabled: linkForm.open && linkForm.mode === "issue" && linkText.length > 1 && !/^[a-z][a-z0-9]+-\d+$/i.test(linkText),
-    retry: false,
-  });
+  const linkTarget = linkForm.mode === "issue"
+    ? linkedTicket(linkForm.ticket)
+    : linkForm.entityId.trim() ? {
+      kind: "domain_entity" as const, entity_kind: linkForm.entityKind,
+      entity_id: linkForm.entityId.trim(), label: linkForm.entityLabel.trim() || null,
+    } : undefined;
+  const validTarget = linkTarget && (linkTarget.kind !== "issue" || linkTarget.target_key !== issueKey);
   const [subtaskForm, setSubtaskForm] = useState({ open: false, title: "" });
   const [logTime, setLogTime] = useState({ open: false, minutes: "" });
   const [newLabel, setNewLabel] = useState("");
@@ -229,15 +229,9 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
 
   const handleAddLink = (ev: React.FormEvent) => {
     ev.preventDefault();
-    if (!issue || !canWrite) return;
-    if (linkForm.mode === "domain_entity" ? !linkForm.entityId.trim() : !linkForm.targetKey.trim()) return;
+    if (!issue || !canWrite || !validTarget) return;
     void runAction("Add link", async () => {
-      await workBoard.addLink(tenant, issue.key, {
-        target:
-          linkForm.mode === "domain_entity"
-            ? { kind: "domain_entity", entity_kind: linkForm.entityKind, entity_id: linkForm.entityId.trim(), label: linkForm.entityLabel.trim() || null }
-            : { kind: "issue", target_key: linkForm.targetKey.trim().toUpperCase(), relation: linkForm.relation },
-      });
+      await workBoard.addLink(tenant, issue.key, { target: linkTarget });
       setLinkForm(INITIAL_LINK_FORM);
     });
   };
@@ -601,27 +595,11 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
                         <input className="input" value={linkForm.entityLabel} onChange={(ev) => setLinkForm((f) => ({ ...f, entityLabel: ev.target.value }))} placeholder="Label (optional)" />
                       </div>
                     ) : (
-                      <div className="form-grid">
-                        <select className="select" aria-label="Ticket link relation" value={linkForm.relation} onChange={(ev) => setLinkForm((f) => ({ ...f, relation: ev.target.value as IssueRelation }))}>
-                          {RELATION_OPTIONS.map((r) => <option key={r} value={r}>{RELATION_LABELS[r]}</option>)}
-                        </select>
-                        <div style={{ minWidth: 0 }}>
-                          <input className="input" aria-label="Ticket key or title" value={linkForm.targetKey}
-                            onChange={(ev) => setLinkForm((f) => ({ ...f, targetKey: ev.target.value }))}
-                            placeholder="Ticket key or title" required />
-                          {searchIssues.data?.items.filter((item) => item.key !== issue.key).map((item) => (
-                            <button type="button" key={item.key} className="btn-link" style={{ display: "block", textAlign: "left", marginTop: 6 }}
-                              onClick={() => setLinkForm((f) => ({ ...f, targetKey: item.key }))}>
-                              {item.key} · {item.title}
-                            </button>
-                          ))}
-                          {searchIssues.isError && <span role="alert">Search failed. Enter the ticket key.</span>}
-                          {searchIssues.data?.total === 0 && <span className="cell-muted">No matching ticket</span>}
-                        </div>
-                      </div>
+                      <TicketPicker tenant={tenant} current={issue.key} value={linkForm.ticket}
+                        onChange={(ticket) => setLinkForm((f) => ({ ...f, ticket }))} />
                     )}
                     <div style={{ display: "flex", gap: "6px" }}>
-                      <button type="submit" className="btn btn-primary btn-xs" disabled={Boolean(busyAction) || (linkForm.mode === "issue" && !/^[a-z][a-z0-9]+-\d+$/i.test(linkText))}>Add link</button>
+                      <button type="submit" className="btn btn-primary btn-xs" disabled={Boolean(busyAction) || !validTarget}>Add link</button>
                       <button type="button" className="btn btn-ghost btn-xs" onClick={() => setLinkForm(INITIAL_LINK_FORM)}>Cancel</button>
                     </div>
                   </form>
@@ -656,7 +634,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
                                 {related && <div style={{ fontSize: "12.5px", overflowWrap: "anywhere" }}>{related.title}</div>}
                               </div>
                             ) : (
-                              <>
+                              <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 3, minWidth: 0 }}>
                                 <span style={{ fontSize: "12px", color: "var(--text-muted)" }}>{LINKED_ENTITY_LABELS[target.entity_kind]}</span>
                                 {externalUrl ? (
                                   <a
@@ -664,21 +642,21 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
                                     target="_blank"
                                     rel="noopener noreferrer"
                                     className="btn-link mono"
-                                    style={ELLIPSIS}
+                                    style={{ ...LINK_TEXT, display: "block" }}
                                   >
                                     {target.entity_id}
                                     <ExternalLink size={11} />
                                   </a>
                                 ) : domainRoute ? (
-                                  <button type="button" className="btn-link mono" style={ELLIPSIS} onClick={() => handleOpenDomainLink(target.entity_kind, target.entity_id)}>
+                                  <button type="button" className="btn-link mono" style={{ ...LINK_TEXT, display: "block" }} onClick={() => handleOpenDomainLink(target.entity_kind, target.entity_id)}>
                                     {target.entity_id}
                                     <ArrowUpRight size={12} />
                                   </button>
                                 ) : (
-                                  <span className="mono" style={{ fontSize: "12px", color: "var(--text-primary)" }}>{target.entity_id}</span>
+                                  <span className="mono" style={{ ...LINK_TEXT, fontSize: "12px", color: "var(--text-primary)" }}>{target.entity_id}</span>
                                 )}
-                                {target.label && <span style={{ ...ELLIPSIS, fontSize: "12px", color: "var(--text-secondary)" }}>{target.label}</span>}
-                              </>
+                                {target.label && <span style={{ ...LINK_TEXT, fontSize: "12px", color: "var(--text-secondary)" }}>{target.label}</span>}
+                              </div>
                             )}
                           </div>
                           {canWrite && !(study && target.kind === "domain_entity" && target.entity_kind === "part" && target.entity_id === study.partId) && (
@@ -721,8 +699,8 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
                       <button key={child.key} type="button" onClick={() => onSelectIssue(child.key)} style={{ ...LIST_ROW, background: "var(--bg-surface, var(--bg-elevated))", cursor: "pointer", textAlign: "left", width: "100%" }}>
                         <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
                           <span style={dotStyle(statusCategoryColor(child.status_category))} />
-                          <span className="mono" style={{ fontSize: "12px", color: "var(--text-muted)" }}>{child.key}</span>
-                          <span style={{ ...ELLIPSIS, fontSize: "12.5px", color: "var(--text-primary)" }}>{child.title}</span>
+                          <span className="mono nowrap" style={{ fontSize: "12px", color: "var(--text-muted)" }}>{child.key}</span>
+                          <span style={{ ...LINK_TEXT, fontSize: "12.5px", color: "var(--text-primary)" }}>{child.title}</span>
                         </div>
                         <span style={{ fontSize: "11.5px", color: "var(--text-muted)", flexShrink: 0 }}>{formatIssueStatusLabel(child.status, statusNames)}</span>
                       </button>
@@ -749,7 +727,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
                         <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
                           <Paperclip size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
                           <div style={{ minWidth: 0 }}>
-                            <div style={{ ...ELLIPSIS, fontSize: "12.5px", fontWeight: 500, color: "var(--text-primary)" }}>{att.filename}</div>
+                            <div style={{ ...LINK_TEXT, fontSize: "12.5px", fontWeight: 500, color: "var(--text-primary)" }}>{att.filename}</div>
                             <div style={{ fontSize: "11px", color: "var(--text-muted)" }}>
                               {formatAttachmentBytes(att.size_bytes)} · {resolveIssueMemberName(att.uploaded_by, memberNames, att.uploaded_by_name)} · {formatShortIssueDate(att.created_at)}
                             </div>

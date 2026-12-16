@@ -2,10 +2,10 @@ use std::collections::BTreeMap;
 
 use bomcad_erp_core::{Actor, ErpResult};
 use bomcad_platform_db::TenantDb;
-use chrono::Utc;
+use chrono::NaiveDate;
 use rusqlite::params;
 
-use crate::engine::{IssueEngine, clean_optional, ensure_company_scope};
+use crate::engine::{IssueEngine, clean_optional, ensure_company_scope, report_day};
 use crate::model::{
     BoardColumn, BoardKind, BoardView, Issue, ProjectMetrics, Sprint, SprintState,
     SprintVelocityEntry, StatusCategory,
@@ -116,8 +116,9 @@ impl IssueEngine {
         db: &TenantDb,
         actor: &Actor,
         project_key: &str,
+        as_of: Option<NaiveDate>,
     ) -> ErpResult<ProjectMetrics> {
-        let today = Utc::now().date_naive();
+        let today = report_day(as_of);
 
         db.with_reader(|conn| {
             let project = load_project(conn, project_key)?;

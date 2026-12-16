@@ -2967,6 +2967,10 @@ components:
         limit:
           minimum: 0
           type: integer
+        match_sources:
+          additionalProperties:
+            type: string
+          type: object
         offset:
           minimum: 0
           type: integer
@@ -14619,6 +14623,12 @@ paths:
           schema:
             type: boolean
         - in: query
+          name: as_of
+          required: false
+          schema:
+            format: date
+            type: string
+        - in: query
           name: text
           required: false
           schema:
@@ -14952,6 +14962,12 @@ paths:
           name: project_key
           required: true
           schema:
+            type: string
+        - in: query
+          name: as_of
+          required: false
+          schema:
+            format: date
             type: string
       responses:
         "200":

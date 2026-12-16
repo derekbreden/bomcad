@@ -19,5 +19,9 @@ describe("page addresses", () => {
       .toEqual({ "bomcad.books.moneyInTab": "batch" });
     expect(resolveRouteTarget("#books/invoices/B%2F17%20%23A").navHints)
       .toEqual({ "bomcad.books.focusInvoiceId": "B/17 #A" });
+    expect(resolveRouteTarget("#books/bills/Harbor%3A%3AB%2F17%20%23A").navHints)
+      .toEqual({ "bomcad.books.focusBill": "Harbor::B/17 #A" });
+    expect(resolveRouteTarget("#books/money-out?tab=checks").navHints)
+      .toEqual({ "bomcad.books.moneyOutTab": "checks" });
   });
 });

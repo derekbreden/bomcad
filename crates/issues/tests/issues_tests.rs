@@ -99,7 +99,7 @@ fn project_workflows_enforce_transitions_comments_resolutions_and_human_only_clo
             "ENG-1",
             TransitionIssueRequest {
                 expected_version: 1,
-                action: "Approve and close".into(),
+                action: "Approve revision".into(),
                 resolution: Some(Resolution::Fixed),
                 comment: None,
             },
@@ -107,7 +107,6 @@ fn project_workflows_enforce_transitions_comments_resolutions_and_human_only_clo
         Err(ErpError::Validation(_))
     ));
 
-    // Agent can move triage -> investigating -> verification.
     let v2 = IssueEngine::transition_issue(
         &db,
         &bot,
@@ -124,19 +123,19 @@ fn project_workflows_enforce_transitions_comments_resolutions_and_human_only_clo
 
     let v3 = IssueEngine::transition_issue(
         &db,
-        &bot,
+        &kelly,
         "ENG-1",
         TransitionIssueRequest {
             expected_version: 2,
-            action: "Submit for verification".into(),
+            action: "Record verification".into(),
             resolution: None,
-            comment: None,
+            comment: Some("Checked the interference on a bench fixture".into()),
         },
     )
     .expect("verification");
     assert_eq!(v3.issue.version, 3);
 
-    // Agent is blocked from human-only "Approve and Close" transition.
+    // Agent is blocked from human-only "Approve revision" transition.
     assert!(matches!(
         IssueEngine::transition_issue(
             &db,
@@ -144,7 +143,7 @@ fn project_workflows_enforce_transitions_comments_resolutions_and_human_only_clo
             "ENG-1",
             TransitionIssueRequest {
                 expected_version: 3,
-                action: "Approve and close".into(),
+                action: "Approve revision".into(),
                 resolution: Some(Resolution::Fixed),
                 comment: Some("Looks good".into()),
             },
@@ -152,9 +151,10 @@ fn project_workflows_enforce_transitions_comments_resolutions_and_human_only_clo
         Err(ErpError::Unauthorized { .. })
     ));
     // Allowed transitions list for agent omits human-only transitions.
-    assert!(!v3.allowed_transitions.iter().any(|t| t.to == "closed"));
+    let agent_view = IssueEngine::get_issue(&db, &bot, "ENG-1").unwrap();
+    assert!(!agent_view.allowed_transitions.iter().any(|t| t.to == "closed"));
 
-    // Closing without required resolution fails validation.
+    // Approving without a signed note fails validation.
     assert!(matches!(
         IssueEngine::transition_issue(
             &db,
@@ -162,7 +162,7 @@ fn project_workflows_enforce_transitions_comments_resolutions_and_human_only_clo
             "ENG-1",
             TransitionIssueRequest {
                 expected_version: 3,
-                action: "Approve and close".into(),
+                action: "Approve revision".into(),
                 resolution: None,
                 comment: None,
             },
@@ -170,24 +170,24 @@ fn project_workflows_enforce_transitions_comments_resolutions_and_human_only_clo
         Err(ErpError::Validation(_))
     ));
 
-    // Human engineer closes with resolution and comment.
+    // The signed action sets the resolution.
     let closed = IssueEngine::transition_issue(
         &db,
         &kelly,
         "ENG-1",
         TransitionIssueRequest {
             expected_version: 3,
-            action: "Approve and close".into(),
-            resolution: Some(Resolution::Fixed),
+            action: "Approve revision".into(),
+            resolution: None,
             comment: Some("Verified 1.5mm clearance on Rev C print".into()),
         },
     )
     .expect("human closes issue");
     assert_eq!(closed.issue.status, "closed");
     assert_eq!(closed.issue.status_category, StatusCategory::Done);
-    assert_eq!(closed.issue.resolution, Some(Resolution::Fixed));
+    assert_eq!(closed.issue.resolution, Some(Resolution::Approved));
     assert!(closed.issue.resolved_at.is_some());
-    assert_eq!(closed.comments.len(), 1);
+    assert_eq!(closed.comments.len(), 2);
 
     // Removing a status still used by an issue is rejected when updating workflow.
     let bad_wf = Workflow {
@@ -586,7 +586,7 @@ fn sprint_lifecycle_rollover_hierarchy_cas_links_attachments_and_query_language(
     let board = IssueEngine::board_view(&db, &admin, "OPS", Some(&s2.id)).expect("board");
     assert_eq!(board.total_story_points, 5);
 
-    let metrics = IssueEngine::project_metrics(&db, &admin, "OPS").expect("metrics");
+    let metrics = IssueEngine::project_metrics(&db, &admin, "OPS", None).expect("metrics");
     assert_eq!(metrics.total_issues, 3);
     assert_eq!(metrics.done_issues, 1);
     assert_eq!(metrics.open_issues, 2);
@@ -633,7 +633,7 @@ fn reads_on_fresh_database_stay_read_only_without_creating_tables() {
         Err(ErpError::NotFound(_))
     ));
     assert!(matches!(
-        IssueEngine::project_metrics(&db, &admin, "ENG"),
+        IssueEngine::project_metrics(&db, &admin, "ENG", None),
         Err(ErpError::NotFound(_))
     ));
     assert!(matches!(
@@ -1046,4 +1046,103 @@ fn company_scope_blocks_cross_company_links_parents_and_child_visibility() {
     assert_eq!(admin_view.children.len(), 1);
     assert_eq!(admin_view.links.len(), 2);
     assert!(IssueEngine::remove_link(&db, &admin, &us_epic.issue.key, &inv_cross_link.id).expect("admin unlink"));
+}
+
+#[test]
+fn ticket_search_finds_the_report_from_its_evidence_and_respects_company_scope() {
+    use serde_json::{from_value, json};
+
+    let db = TenantDb::open_in_memory().unwrap();
+    let owner = human("admin", Role::Admin, &[]);
+    let reader = human("nia", Role::Engineer, &["US01"]);
+    for (project, company) in [("MOB", "US01"), ("WEB", "US01"), ("EU", "DE01")] {
+        IssueEngine::create_project(
+            &db,
+            &owner,
+            from_value(json!({
+                "key": project, "name": project, "company": company, "workflow_preset": "software"
+            })).unwrap(),
+        ).unwrap();
+        IssueEngine::create_issue(
+            &db,
+            &owner,
+            from_value(json!({
+                "project_key": project, "title": "Retry exports twice", "issue_type": "bug",
+                "due_date": "2026-12-15", "description": "Northstar export report"
+            })).unwrap(),
+        ).unwrap();
+    }
+    for key in ["MOB-1", "EU-1"] {
+        IssueEngine::add_comment(
+            &db, &owner, key,
+            AddCommentRequest { body: "Atlas saw a 5% increase".into(), internal_only: true },
+        ).unwrap();
+    }
+    let file = IssueEngine::add_attachment(
+        &db, &owner, "MOB-1",
+        AddAttachmentRequest {
+            filename: "trace_atlas.csv".into(),
+            content_type: "text/csv".into(),
+            content_base64: BASE64.encode(b"not searchable"),
+        },
+    ).unwrap();
+    let reference = IssueEngine::add_link(
+        &db, &owner, "MOB-1",
+        AddLinkRequest {
+            target: LinkTarget::DomainEntity {
+                entity_kind: LinkedEntityKind::Url,
+                entity_id: "https://logs.example.test/?case=955".into(),
+                label: Some("iOS reproduction".into()),
+            },
+        },
+    ).unwrap();
+    for _ in 0..6 {
+        IssueEngine::create_issue(
+            &db, &owner,
+            from_value(json!({ "project_key": "WEB", "title": "Follow up on MOB-1" })).unwrap(),
+        ).unwrap();
+    }
+    let list = |filter: IssueFilter| IssueEngine::list_issues(&db, &reader, &filter).unwrap();
+    let search = |text: &str| list(IssueFilter {
+        text: Some(text.into()), limit: Some(1), ..Default::default()
+    });
+    let exact = search(" mob-1 ");
+    assert_eq!(exact.total, 7);
+    assert_eq!(exact.items[0].key, "MOB-1");
+    assert_eq!(search("Northstar").total, 2);
+    assert_eq!(search("Retry exports").total, 2);
+    assert_eq!(search("EU-1").total, 0);
+    assert_eq!(search("not searchable").total, 0);
+    assert_eq!(search("traceXatlas").total, 0);
+    for (text, source) in [
+        ("ATLAS", "attachment"), ("5%", "comment"), ("trace_atlas", "attachment"),
+        ("iOS reproduction", "link"), ("case=955", "link")
+    ] {
+        let page = search(text);
+        assert_eq!(page.total, 1);
+        assert_eq!(page.match_sources["MOB-1"], source);
+    }
+    assert_eq!(list(IssueFilter {
+        project_key: Some("WEB".into()), text: Some("Atlas".into()), ..Default::default()
+    }).total, 0);
+    assert_eq!(list(IssueFilter {
+        query: Some(r#"type = bug AND text ~ "Atlas" AND text ~ "iOS" ORDER BY key"#.into()),
+        ..Default::default()
+    }).total, 1);
+    IssueEngine::delete_attachment(&db, &owner, "MOB-1", &file.id).unwrap();
+    IssueEngine::remove_link(&db, &owner, "MOB-1", &reference.id).unwrap();
+    assert_eq!(search("trace_atlas.csv").total, 0);
+    assert_eq!(search("reproduction").total, 0);
+    assert_eq!(search("Atlas").match_sources["MOB-1"], "comment");
+
+    for (day, count) in [("2026-12-15", 0), ("2026-12-16", 1)] {
+        let as_of = Some(day.parse().unwrap());
+        let metrics = IssueEngine::project_metrics(&db, &reader, "MOB", as_of).unwrap();
+        let overdue = list(IssueFilter {
+            project_key: Some("MOB".into()), overdue_only: true, as_of,
+            text: Some("Atlas".into()), ..Default::default()
+        });
+        assert_eq!(metrics.overdue_open, count);
+        assert_eq!(overdue.total, count);
+    }
 }

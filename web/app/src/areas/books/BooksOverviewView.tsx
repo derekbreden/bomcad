@@ -21,6 +21,7 @@ import {
 } from "../../lib/format";
 import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
 import { getProfileConfig } from "../../lib/profiles";
+import { vendorBillQuery } from "./vendorBills";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { DestinationId, JournalEntryView } from "../../types/domain";
 import { PREVIEW_CHECKBOOK_ENTRIES } from "./components/CheckbookActionModals";
@@ -324,10 +325,8 @@ export function BooksOverviewView({ offlineQueuedCount }: { offlineQueuedCount: 
     retry: false,
   });
   const billsQuery = useQuery({
-    queryKey: ["books-bills", activeTenant],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.bills.list", { as_of: today }),
+    ...vendorBillQuery(activeTenant, authUser?.email, today),
     enabled: liveAuthenticated,
-    retry: false,
   });
   const bankLinesQuery = useQuery({
     queryKey: ["books-statements", activeTenant, CHECKING],

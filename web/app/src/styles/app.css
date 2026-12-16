@@ -4321,8 +4321,14 @@ bomcad-viewer.local-preview::part(info),
   max-width: 600px;
 }
 
+.cmd-status {
+  padding: 20px 14px;
+  text-align: center;
+  color: var(--ink-muted);
+}
+
 .cmd-list {
-  max-height: 360px;
+  max-height: min(440px, 60dvh);
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -4331,6 +4337,8 @@ bomcad-viewer.local-preview::part(info),
 }
 
 .cmd-item {
+  flex-shrink: 0;
+  overflow-wrap: anywhere;
   width: 100%;
   border: none;
   background: transparent;
@@ -4348,6 +4356,14 @@ bomcad-viewer.local-preview::part(info),
 .cmd-item.active {
   background: var(--accent-tint);
   color: var(--accent-ink);
+}
+
+@media (max-width: 550px) {
+  .cmd-modal { margin-top: 2vh; }
+  .cmd-item { flex-wrap: wrap; row-gap: 4px; }
+  .cmd-item > div { flex: 1 1 175px; }
+  .cmd-item > span { margin-left: auto; }
+  .cmd-item > span svg { display: none; }
 }
 
 .stmt-section-row td {
