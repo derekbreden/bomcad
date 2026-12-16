@@ -286,8 +286,14 @@ editing the estimate to $660 left the $660 record in Saved estimates.
 On the repaired form, a fresh reader chose the nearby opener and selected his $565
 garage estimate. The same two lines returned without the warning. Since the form looked
 the same on both sides of the file choice, he still looked for confirmation that it had
-opened. He kept the file for the evening. A return with the original tab closed remains
-to be observed with a fresh reader.
+opened. He kept the file for the evening.
+
+In a separate return, the original tab was closed and a fresh reader had Pat’s callback
+about a fifth outlet. He found the $565 estimate by name in Saved estimates. He changed
+the labor to 4½ hours, added $25 in parts and kept the $637.50 editable draft. Both draft
+downloads had the same filename. The study list showed the latest copy. The original
+download was archived separately. The same estimate ID retained the changed draft and
+the note about the fifth outlet. The return started on the normal form in a fresh tab.
 
 A reader who expected to revise his price chose the PDF offer but downloaded the editable
 $1,185 draft and found it again by job name. In a separate visit, the customer needed a
