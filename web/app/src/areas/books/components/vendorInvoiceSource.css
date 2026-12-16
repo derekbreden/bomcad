@@ -1,0 +1,133 @@
+.vendor-bill-entry {
+  display: grid;
+  gap: 12px;
+  align-items: start;
+}
+
+.vendor-bill-entry.has-original {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.13fr);
+}
+
+.vendor-bill-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.vendor-bill-distribution {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(90px, .55fr) auto;
+  gap: 6px;
+  align-items: end;
+}
+
+.vendor-bill-distribution-memo {
+  grid-column: 1;
+}
+
+.vendor-invoice-source {
+  min-width: 0;
+  border: 1px solid var(--line-default);
+  border-radius: var(--radius-sm);
+}
+
+.vendor-invoice-source-header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 7px 10px;
+}
+
+.vendor-invoice-source-header strong {
+  flex: 1;
+  min-width: 135px;
+  overflow-wrap: anywhere;
+}
+
+.vendor-invoice-choose {
+  position: relative;
+}
+
+.vendor-invoice-choose input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.vendor-invoice-choose:focus-within .btn {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+
+.vendor-invoice-choose:has(input:disabled) {
+  opacity: .6;
+}
+
+.vendor-invoice-document, .vendor-invoice-photo {
+  max-height: min(66vh, 680px);
+  border-radius: var(--radius-sm);
+  background: var(--bg-panel);
+}
+
+.vendor-invoice-document {
+  overflow: auto;
+}
+
+.vendor-invoice-photo {
+  display: block;
+  width: 100%;
+  object-fit: contain;
+}
+
+.vendor-invoice-pages, .vendor-invoice-details {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+}
+
+.vendor-invoice-pages {
+  align-items: center;
+  justify-content: center;
+  padding: 7px;
+}
+
+.vendor-invoice-details {
+  margin: 0 0 14px;
+}
+
+.vendor-invoice-details dt {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.vendor-invoice-details dd {
+  margin: 2px 0 0;
+  font-weight: 650;
+}
+
+.vendor-invoice-message {
+  margin: 7px 10px;
+}
+
+@media (max-width: 750px) {
+  .vendor-bill-entry.has-original {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .vendor-invoice-document, .vendor-invoice-photo {
+    max-height: 380px;
+  }
+}
+
+@media (max-width: 480px) {
+  .vendor-bill-distribution > :first-child {
+    grid-column: 1 / -1;
+  }
+}

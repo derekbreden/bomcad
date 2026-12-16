@@ -15,7 +15,8 @@ import {
 import { getProfileConfig } from "../../../lib/profiles";
 import { useAppState } from "../../../state/AppStateContext";
 import { ContactPickerField, contactIdForName } from "./ContactsBookPanel";
-import { SearchSelect, pickDefaultAccount, type SearchSelectOption } from "./SearchSelect";
+import { AccountSearchSelect, SearchSelect, pickDefaultAccount, type SearchSelectOption } from "./SearchSelect";
+import { encodeVendorInvoice, VendorInvoiceFileField } from "./VendorInvoiceSource";
 
 interface BillDraftLine {
   id: string;
@@ -99,6 +100,8 @@ export function NewVendorBillModal({
   const [receiptId, setReceiptId] = useState("");
   const [description, setDescription] = useState("");
   const [finalReceiptMatch, setFinalReceiptMatch] = useState(false);
+  const [invoiceFile, setInvoiceFile] = useState<File | null>(null);
+  const [datesEdited, setDatesEdited] = useState({date: false, due: false});
   const [lines, setLines] = useState<BillDraftLine[]>([
     { id: "bl-1", account_code: defaultExpenseAccount, amount: "0.00", memo: "", enterprise: "" },
   ]);
@@ -110,6 +113,11 @@ export function NewVendorBillModal({
     setBillId(`BILL-${nowIso.replace(/-/g, "")}-${Math.floor(10 + Math.random() * 89)}`);
     setDate(nowIso);
     setDueDate(addDaysIso(nowIso, 30));
+    setDatesEdited({date: false, due: false});
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
     setLines((prev) =>
       prev.length === 1 && parseDecimal(prev[0].amount) === 0
         ? [{ ...prev[0], account_code: defaultExpenseAccount }]
@@ -122,8 +130,35 @@ export function NewVendorBillModal({
     [lines],
   );
 
+  const closeBill = () => {
+    if (invoiceFile) {
+      setInvoiceFile(null);
+      setVendorId("");
+      setVendorName("");
+      setPrintedRef("");
+      setReceiptId("");
+      setDescription("");
+      setFinalReceiptMatch(false);
+      setLines([{id: "bl-1", account_code: defaultExpenseAccount, amount: "0.00", memo: "", enterprise: ""}]);
+    }
+    onClose();
+  };
+
+  const chooseInvoice = (file: File | null) => {
+    if (file && !invoiceFile) {
+      if (!datesEdited.date) setDate("");
+      if (!datesEdited.due) setDueDate("");
+    } else if (!file) {
+      const defaultDate = todayIsoDate();
+      if (!datesEdited.date) setDate(defaultDate);
+      if (!datesEdited.due) setDueDate(addDaysIso(datesEdited.date ? date : defaultDate, 30));
+    }
+    setInvoiceFile(file);
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     const cleanedLines = lines
       .filter((l) => l.account_code.trim() && parseDecimal(l.amount) !== 0)
       .map((l) => ({
@@ -157,12 +192,13 @@ export function NewVendorBillModal({
 
     if (!isLiveServerConnected) {
       pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
-      onClose();
+      closeBill();
       return;
     }
 
     setSubmitting(true);
     try {
+      if (invoiceFile) payload.original_invoice = await encodeVendorInvoice(invoiceFile, payload);
       await bomcadApi.booksOp(activeTenant, "books.bills.record", payload);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["books-bills", activeTenant] }),
@@ -174,7 +210,7 @@ export function NewVendorBillModal({
         title: `Posted the ${vendorName.trim() || "vendor"} bill (${formatMoney(totalAmount)})`,
         detail: countOf(cleanedLines.length, "line"),
       });
-      onClose();
+      closeBill();
     } catch (err) {
       reportApiError(`Record the ${vendorName.trim() || "vendor"} bill`, err);
     } finally {
@@ -185,18 +221,18 @@ export function NewVendorBillModal({
   return (
     <DrawerModal
       open={open}
-      onClose={onClose}
+      onClose={() => { if (!submitting) closeBill(); }}
       title="New bill"
       subtitle={
         isAgFarm
           ? "Multi-line farm supplier bill supporting Schedule F categories and enterprise tags"
           : "Multi-line supplier bill supporting GR/IR 2110 clearing, rebates, and enterprise tags"
       }
-      width="lg"
+      width={invoiceFile ? "wide" : "lg"}
       testId="new-vendor-bill-drawer"
       footer={
         <>
-          <button type="button" className="btn" onClick={onClose}>
+          <button type="button" className="btn" onClick={closeBill} disabled={submitting}>
             Cancel
           </button>
           <button
@@ -214,222 +250,218 @@ export function NewVendorBillModal({
       <form
         id="new-vendor-bill-form"
         onSubmit={(e) => void handleSubmit(e)}
-        style={{ display: "flex", flexDirection: "column", gap: 10 }}
+        className={`vendor-bill-entry${invoiceFile ? " has-original" : ""}`}
       >
-        <datalist id="bill-coa-options">
-          {coaAccounts.map((a) => (
-            <option key={a.code} value={a.code}>
-              {a.code} — {a.name}
-            </option>
-          ))}
-        </datalist>
-
-        <div className="form-grid">
-          <div className="field">
-            <label htmlFor="vb-ref">Vendor Invoice #</label>
-            <input
-              id="vb-ref"
-              className="input mono"
-              placeholder="e.g. INV-88412"
-              value={printedRef}
-              onChange={(e) => setPrintedRef(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="vb-date">Bill Date</label>
-            <input
-              id="vb-date"
-              type="date"
-              className="input mono"
-              value={date}
-              onChange={(e) => setDate(e.target.value)}
-              required
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="vb-due">Due Date</label>
-            <input
-              id="vb-due"
-              type="date"
-              className="input mono"
-              value={dueDate}
-              onChange={(e) => setDueDate(e.target.value)}
-            />
-          </div>
-        </div>
-
-        <ContactPickerField
-          kind="vendors"
-          label="Saved Vendor (Optional)"
-          selectedId={vendorId}
-          selectedName={vendorName}
-          testId="bill-vendor-picker"
-          onSelect={(vendor) => {
-            setVendorId(vendor.id);
-            setVendorName(vendor.name);
-            if (vendor.defaultExpenseAccount && lines.length === 1) {
-              setLines((prev) =>
-                prev.map((row, idx) =>
-                  idx === 0 ? { ...row, account_code: vendor.defaultExpenseAccount! } : row,
-                ),
-              );
-            }
-          }}
-        />
-
-        <div className="form-grid">
-          <div className="field">
-            <label htmlFor="vb-vendor-name">Vendor Name</label>
-            <input
-              id="vb-vendor-name"
-              className="input"
-              placeholder={defaultPayeePlaceholder}
-              value={vendorName}
-              onChange={(e) => setVendorName(e.target.value)}
-              required
-            />
-          </div>
-          {!isAgFarm && (
+        <VendorInvoiceFileField file={invoiceFile} disabled={submitting} onChange={chooseInvoice}/>
+        <fieldset className="vendor-bill-fields" disabled={submitting}>
+          <div className="form-grid">
             <div className="field">
-              <label htmlFor="vb-gr-id">Goods received on this bill (optional)</label>
-              <SearchSelect
-                id="vb-gr-id"
-                value={receiptId}
-                onChange={setReceiptId}
-                options={goodsReceiptOptions}
-                placeholder="Search by PO, part or date…"
-                emptyText="No goods receipts waiting for a bill"
-                testId="vendor-bill-goods-receipt"
+              <label htmlFor="vb-ref">Vendor Invoice #</label>
+              <input
+                id="vb-ref"
+                className="input mono"
+                placeholder="e.g. INV-88412"
+                value={printedRef}
+                onChange={(e) => setPrintedRef(e.target.value)}
               />
             </div>
-          )}
-          <div className="field">
-            <label htmlFor="vb-desc">Summary Memo</label>
-            <input
-              id="vb-desc"
-              className="input"
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-            />
-          </div>
-        </div>
-
-        {!isAgFarm && receiptId.trim() && (
-          <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <input
-              type="checkbox"
-              checked={finalReceiptMatch}
-              onChange={(e) => setFinalReceiptMatch(e.target.checked)}
-            />
-            <span>Final Receipt Match (sweep remaining 2110 GR/IR residual to 5100 PPV)</span>
-          </label>
-        )}
-
-        <div className="card" style={{ margin: 0 }}>
-          <div className="card-header">
-            <span className="card-title">GL Distribution Lines</span>
-            <button
-              type="button"
-              className="btn"
-              onClick={() =>
-                setLines((prev) => [
-                  ...prev,
-                  {
-                    id: `bl-${Date.now()}-${prev.length + 1}`,
-                    account_code: defaultExpenseAccount,
-                    amount: "0.00",
-                    memo: "",
-                    enterprise: "",
-                  },
-                ])
-              }
-            >
-              <Plus size={12} />
-              <span>Add Line</span>
-            </button>
-          </div>
-          <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            {lines.map((line, idx) => (
-              <div
-                key={line.id}
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))",
-                  gap: 6,
-                  alignItems: "end",
+            <div className="field">
+              <label htmlFor="vb-date">Bill Date</label>
+              <input
+                id="vb-date"
+                type="date"
+                className="input mono"
+                value={date}
+                onChange={(e) => {
+                  setDate(e.target.value);
+                  setDatesEdited(previous => ({...previous, date: true}));
                 }}
-              >
-                <div className="field">
-                  <label htmlFor={`vb-acct-${idx}`}>GL Account</label>
-                  <input
-                    id={`vb-acct-${idx}`}
-                    list="bill-coa-options"
-                    className="input mono"
-                    value={line.account_code}
-                    onChange={(e) =>
-                      setLines((prev) =>
-                        prev.map((r) =>
-                          r.id === line.id ? { ...r, account_code: e.target.value } : r,
-                        ),
-                      )
-                    }
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor={`vb-amt-${idx}`}>Amount ($)</label>
-                  <input
-                    id={`vb-amt-${idx}`}
-                    className="input mono num"
-                    value={line.amount}
-                    onChange={(e) =>
-                      setLines((prev) =>
-                        prev.map((r) => (r.id === line.id ? { ...r, amount: e.target.value } : r)),
-                      )
-                    }
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor={`vb-memo-${idx}`}>Line Memo</label>
-                  <input
-                    id={`vb-memo-${idx}`}
-                    className="input"
-                    value={line.memo}
-                    onChange={(e) =>
-                      setLines((prev) =>
-                        prev.map((r) => (r.id === line.id ? { ...r, memo: e.target.value } : r)),
-                      )
-                    }
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor={`vb-ent-${idx}`}>Enterprise</label>
-                  <input
-                    id={`vb-ent-${idx}`}
-                    className="input"
-                    placeholder="Optional"
-                    value={line.enterprise}
-                    onChange={(e) =>
-                      setLines((prev) =>
-                        prev.map((r) =>
-                          r.id === line.id ? { ...r, enterprise: e.target.value } : r,
-                        ),
-                      )
-                    }
-                  />
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-icon btn-ghost"
-                  aria-label="Remove bill line"
-                  disabled={lines.length <= 1}
-                  onClick={() => setLines((prev) => prev.filter((r) => r.id !== line.id))}
-                >
-                  <Trash2 size={13} />
-                </button>
-              </div>
-            ))}
+                required
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="vb-due">Due Date</label>
+              <input
+                id="vb-due"
+                type="date"
+                className="input mono"
+                value={dueDate}
+                onChange={(e) => {
+                  setDueDate(e.target.value);
+                  setDatesEdited(previous => ({...previous, due: true}));
+                }}
+              />
+            </div>
           </div>
-        </div>
+
+          <ContactPickerField
+            kind="vendors"
+            label="Saved Vendor (Optional)"
+            selectedId={vendorId}
+            selectedName={vendorName}
+            testId="bill-vendor-picker"
+            onSelect={(vendor) => {
+              setVendorId(vendor.id);
+              setVendorName(vendor.name);
+              if (vendor.defaultExpenseAccount && lines.length === 1) {
+                setLines((prev) =>
+                  prev.map((row, idx) =>
+                    idx === 0 ? { ...row, account_code: vendor.defaultExpenseAccount! } : row,
+                  ),
+                );
+              }
+            }}
+          />
+
+          <div className="form-grid">
+            <div className="field">
+              <label htmlFor="vb-vendor-name">Vendor Name</label>
+              <input
+                id="vb-vendor-name"
+                className="input"
+                placeholder={defaultPayeePlaceholder}
+                value={vendorName}
+                onChange={(e) => setVendorName(e.target.value)}
+                required
+              />
+            </div>
+            {!isAgFarm && (
+              <div className="field">
+                <label htmlFor="vb-gr-id">Goods received on this bill (optional)</label>
+                <SearchSelect
+                  id="vb-gr-id"
+                  value={receiptId}
+                  onChange={setReceiptId}
+                  options={goodsReceiptOptions}
+                  placeholder="Search by PO, part or date…"
+                  emptyText="No goods receipts waiting for a bill"
+                  testId="vendor-bill-goods-receipt"
+                />
+              </div>
+            )}
+            <div className="field">
+              <label htmlFor="vb-desc">Summary Memo</label>
+              <input
+                id="vb-desc"
+                className="input"
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+              />
+            </div>
+          </div>
+
+          {!isAgFarm && receiptId.trim() && (
+            <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <input
+                type="checkbox"
+                checked={finalReceiptMatch}
+                onChange={(e) => setFinalReceiptMatch(e.target.checked)}
+              />
+              <span>Final Receipt Match (sweep remaining 2110 GR/IR residual to 5100 PPV)</span>
+            </label>
+          )}
+
+          <div className="card" style={{ margin: 0 }}>
+            <div className="card-header">
+              <span className="card-title">GL Distribution Lines</span>
+              <button
+                type="button"
+                className="btn"
+                onClick={() =>
+                  setLines((prev) => [
+                    ...prev,
+                    {
+                      id: `bl-${Date.now()}-${prev.length + 1}`,
+                      account_code: defaultExpenseAccount,
+                      amount: "0.00",
+                      memo: "",
+                      enterprise: "",
+                    },
+                  ])
+                }
+              >
+                <Plus size={12} />
+                <span>Add Line</span>
+              </button>
+            </div>
+            <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {lines.map((line, idx) => (
+                <div
+                  key={line.id}
+                  className="vendor-bill-distribution"
+                >
+                  <div className="field">
+                    <label htmlFor={`vb-acct-${idx}`}>GL Account</label>
+                    <AccountSearchSelect
+                      id={`vb-acct-${idx}`}
+                      accounts={coaAccounts}
+                      value={line.account_code}
+                      required={parseDecimal(line.amount) !== 0}
+                      onChange={(code) =>
+                        setLines((prev) =>
+                          prev.map((r) =>
+                            r.id === line.id ? { ...r, account_code: code } : r,
+                          ),
+                        )
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor={`vb-amt-${idx}`}>Amount ($)</label>
+                    <input
+                      id={`vb-amt-${idx}`}
+                      className="input mono num"
+                      value={line.amount}
+                      onChange={(e) =>
+                        setLines((prev) =>
+                          prev.map((r) => (r.id === line.id ? { ...r, amount: e.target.value } : r)),
+                        )
+                      }
+                    />
+                  </div>
+                  <div className="field vendor-bill-distribution-memo">
+                    <label htmlFor={`vb-memo-${idx}`}>Line Memo</label>
+                    <input
+                      id={`vb-memo-${idx}`}
+                      className="input"
+                      value={line.memo}
+                      onChange={(e) =>
+                        setLines((prev) =>
+                          prev.map((r) => (r.id === line.id ? { ...r, memo: e.target.value } : r)),
+                        )
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor={`vb-ent-${idx}`}>Enterprise</label>
+                    <input
+                      id={`vb-ent-${idx}`}
+                      className="input"
+                      placeholder="Optional"
+                      value={line.enterprise}
+                      onChange={(e) =>
+                        setLines((prev) =>
+                          prev.map((r) =>
+                            r.id === line.id ? { ...r, enterprise: e.target.value } : r,
+                          ),
+                        )
+                      }
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-icon btn-ghost"
+                    aria-label="Remove bill line"
+                    disabled={lines.length <= 1}
+                    onClick={() => setLines((prev) => prev.filter((r) => r.id !== line.id))}
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        </fieldset>
       </form>
     </DrawerModal>
   );

@@ -8,6 +8,7 @@ export interface RichBillRow extends DemoVendorBill {
   openAmount: string;
   form1099Type?: string;
   lineAccounts?: string[];
+  attachmentId?: string;
 }
 
 export function vendorBillQuery(tenant: string, viewer: string | undefined, day: string) {
@@ -44,6 +45,7 @@ export function extractLiveBills(raw: unknown): RichBillRow[] | null {
       is1099: Boolean(b.is_1099 ?? false),
       form1099Type: typeof b.form_1099_type === "string" ? b.form_1099_type : undefined,
       lineAccounts,
+      attachmentId: typeof b.attachment_id === "string" ? b.attachment_id : undefined,
     };
   });
 }

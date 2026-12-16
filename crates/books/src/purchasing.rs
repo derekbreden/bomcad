@@ -1,13 +1,15 @@
 use std::collections::BTreeMap;
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use bomcad_erp_core::{
-    AccountCode, AccountType, DimensionTags, ErpError, ErpResult, EventEnvelope, EventFilter,
-    EventStore, FiscalPeriod, InvoiceKind, JournalEntry, JournalLine, LotId, PartId, PartyTaxInfo,
-    PlantId, Qty, StorageLocation, TaxInvoice, TaxInvoiceLine, Unit, UnitCost, VendorId, accounts,
+    AccountCode, AccountType, Actor, DimensionTags, ErpError, ErpResult, EventEnvelope,
+    EventFilter, EventStore, FiscalPeriod, InvoiceKind, JournalEntry, JournalLine, LotId, PartId,
+    PartyTaxInfo, PlantId, Qty, StorageLocation, TaxInvoice, TaxInvoiceLine, Unit, UnitCost,
+    VendorId, accounts,
 };
 use bomcad_finance::{
     AgingBucket, ApPaymentRequest, SubledgerDistributionLine, SubledgerKind,
@@ -21,6 +23,7 @@ use bomcad_master::{
     ItemRecord, ListQuery, MasterStore, PlantRecord, PoLineRecord, PurchaseOrderRecord,
     PurchaseOrderStatus, VendorRecord,
 };
+use bomcad_platform_db::TenantDb;
 
 use crate::accounts::{
     AccountRole, BooksAccount, build_finance_engine, load_accounts_catalog, require_active_account,
@@ -30,7 +33,7 @@ use crate::types::{
     ActionSignOff, BOOKS_WRITER_ID, DEFAULT_PLANT, DEFAULT_STORAGE_LOCATION, date_to_utc,
     de_decimal_flex, de_opt_decimal_flex, de_opt_unit_flex, de_unit_flex, round_ccy,
 };
-use crate::vault::BooksWorkspace;
+use crate::vault::{BooksWorkspace, attachment_id_from_sha256, sha256_hex};
 
 fn default_unit_ea() -> Unit {
     Unit::Ea
@@ -476,6 +479,88 @@ impl From<RecordBillRequest> for RecordBillV2Request {
             sign_off: r.sign_off,
         }
     }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct VendorBillSubmission {
+    #[serde(flatten)]
+    bill: RecordBillV2Request,
+    original_invoice: Option<OriginalInvoiceUpload>,
+}
+
+#[derive(Deserialize)]
+struct OriginalInvoiceUpload {
+    filename: String,
+    content_base64: String,
+}
+
+struct OriginalInvoice {
+    filename: String,
+    media_type: &'static str,
+    bytes: Vec<u8>,
+    attachment_id: String,
+}
+
+impl OriginalInvoice {
+    fn decode(upload: OriginalInvoiceUpload) -> ErpResult<Self> {
+        const MAX_BOOKS_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+        let encoded = upload.content_base64.trim();
+        if encoded.len() >= MAX_BOOKS_REQUEST_BYTES {
+            return Err(ErpError::Validation(
+                "The invoice file is too large. Choose a smaller PDF or photo.".into(),
+            ));
+        }
+        let bytes = STANDARD
+            .decode(encoded)
+            .map_err(|_| ErpError::Validation("The invoice file could not be read.".into()))?;
+        let media_type = invoice_media_type(&bytes).ok_or_else(|| {
+            ErpError::Validation("Choose a PDF or a supported photo of the invoice.".into())
+        })?;
+        let attachment_id = attachment_id_from_sha256(&sha256_hex(&bytes));
+        Ok(Self {
+            filename: upload.filename,
+            media_type,
+            bytes,
+            attachment_id,
+        })
+    }
+
+    fn store(&self, ws: &BooksWorkspace) -> ErpResult<()> {
+        ws.store_attachment(&self.filename, self.media_type, &self.bytes)?;
+        Ok(())
+    }
+}
+
+fn invoice_media_type(bytes: &[u8]) -> Option<&'static str> {
+    let head = &bytes[..bytes.len().min(32)];
+    let media_type = if head.starts_with(b"%PDF-") {
+        "application/pdf"
+    } else if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if head.starts_with(b"\xff\xd8\xff") {
+        "image/jpeg"
+    } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP") {
+        "image/webp"
+    } else if head.starts_with(b"BM") {
+        "image/bmp"
+    } else if [b"II*\0", b"MM\0*", b"II+\0", b"MM\0+"]
+        .iter()
+        .any(|magic| head.starts_with(*magic))
+    {
+        "image/tiff"
+    } else if head.get(4..8) == Some(b"ftyp") {
+        match head.get(8..12) {
+            Some(b"avif" | b"avis") => "image/avif",
+            Some(b"heic" | b"heix" | b"hevc" | b"hevx") => "image/heic",
+            Some(b"mif1" | b"msf1" | b"heif") => "image/heif",
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    Some(media_type)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1777,10 +1862,61 @@ pub fn record_vendor_bill(
     ws: &BooksWorkspace,
     req: impl Into<RecordBillV2Request>,
 ) -> ErpResult<BooksBill> {
-    let req = req.into();
+    submit_vendor_bill(ws, req.into(), None)
+}
+
+pub(crate) fn record_vendor_bill_submission(
+    ws: &BooksWorkspace,
+    submission: VendorBillSubmission,
+) -> ErpResult<BooksBill> {
+    submit_vendor_bill(ws, submission.bill, submission.original_invoice)
+}
+
+fn submit_vendor_bill(
+    ws: &BooksWorkspace,
+    req: RecordBillV2Request,
+    upload: Option<OriginalInvoiceUpload>,
+) -> ErpResult<BooksBill> {
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.bills.record")?;
+    if upload.is_some() && req.attachment_id.is_some() {
+        return Err(ErpError::Validation(
+            "Choose one original invoice for this bill.".into(),
+        ));
+    }
+    let original = upload.map(OriginalInvoice::decode).transpose()?;
+    let prepare = || prepare_vendor_bill(ws, &req, &actor, original.as_ref());
+
+    if let Some(db) = ws.store().as_tenant_db() {
+        return db.commit_from_snapshot(prepare, |tx, (bill, events)| {
+            if !events.is_empty() {
+                TenantDb::append_expected_in_tx(tx, &[("ap", &bill.internal_bill_id, 0)], &events)?;
+                if let Some(file) = &original {
+                    file.store(ws)?;
+                }
+            }
+            Ok(bill)
+        });
+    }
+
+    let (bill, events) = prepare()?;
+    if !events.is_empty() {
+        if let Some(file) = &original {
+            file.store(ws)?;
+        }
+        ws.store()
+            .append_expected("ap", &bill.internal_bill_id, 0, &events)?;
+    }
+    Ok(bill)
+}
+
+fn prepare_vendor_bill(
+    ws: &BooksWorkspace,
+    req: &RecordBillV2Request,
+    actor: &Actor,
+    original: Option<&OriginalInvoice>,
+) -> ErpResult<(BooksBill, Vec<EventEnvelope>)> {
     let bill_id = req.bill_id.trim();
     if bill_id.is_empty() {
         return Err(ErpError::Validation("bill_id must not be empty".into()));
@@ -1845,6 +1981,12 @@ pub fn record_vendor_bill(
     } else {
         req.printed_reference.trim().to_string()
     };
+    let due_date = req
+        .due_date
+        .unwrap_or_else(|| req.date + chrono::Duration::days(30));
+    let attachment_id = original
+        .map(|file| file.attachment_id.clone())
+        .or_else(|| req.attachment_id.clone());
 
     let existing_bills = list_vendor_bills(ws, NaiveDate::MAX)?.bills;
     if let Some(existing) = existing_bills
@@ -1857,7 +1999,18 @@ pub fn record_vendor_bill(
                 bill_id, vendor_id, existing.amount, existing.date, amt, req.date
             )));
         }
-        return Ok(existing.clone());
+        if original.is_some()
+            && (existing.attachment_id != attachment_id
+                || existing.printed_reference != printed_ref
+                || existing.due_date != due_date
+                || existing.lines != normalized_lines
+                || existing.receipt_id != req.receipt_id)
+        {
+            return Err(ErpError::Validation(
+                "This bill was already recorded with different details or a different file. Open the saved bill to check it.".into(),
+            ));
+        }
+        return Ok((existing.clone(), Vec::new()));
     }
 
     // Prevent manually keying a duplicate bill for an obligation already posted via Copilot 3-way match.
@@ -1894,14 +2047,18 @@ pub fn record_vendor_bill(
     let offset_code = if is_multiline {
         AccountCode::from(normalized_lines[0].account_code.as_str())
     } else {
-        match req.offset_account.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        match req
+            .offset_account
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(c) => require_active_account(&catalog, c)?.code,
             None if req.receipt_id.is_some() => AccountCode::from(accounts::GR_IR_CLEARING),
             None => resolve_default_bill_expense_account(ws, &catalog),
         }
     };
 
-    let due_date = req.due_date.unwrap_or_else(|| req.date + chrono::Duration::days(30));
     let desc = if req.description.trim().is_empty() {
         format!("Supplier bill {} ({})", printed_ref, resolved_vendor_name)
     } else {
@@ -1992,7 +2149,7 @@ pub fn record_vendor_bill(
     };
 
     let engine = build_finance_engine(ws)?;
-    let posted = if is_multiline {
+    let (posted, mut events) = if is_multiline {
         let dist: Vec<SubledgerDistributionLine> = normalized_lines
             .iter()
             .map(|l| SubledgerDistributionLine {
@@ -2009,7 +2166,7 @@ pub fn record_vendor_bill(
                 lot_id: None,
             })
             .collect();
-        engine.post_ap_invoice_with_lines(ws.store(), &actor, &tax_invoice, ccy, dist)?
+        engine.prepare_ap_invoice_with_lines(ws.store(), actor, &tax_invoice, ccy, dist)?
     } else if let Some(ref rec) = matched_receipt
         && offset_code.as_str() == accounts::GR_IR_CLEARING
     {
@@ -2039,12 +2196,15 @@ pub fn record_vendor_bill(
                 account: AccountCode::from(accounts::PURCHASE_PRICE_VARIANCE),
                 is_debit: true,
                 amount: ppv,
-                memo: format!("Purchase price / rounding variance on receipt {}", rec.receipt_id),
+                memo: format!(
+                    "Purchase price / rounding variance on receipt {}",
+                    rec.receipt_id
+                ),
                 dimensions: req.dimensions.clone(),
                 part_id: None,
                 lot_id: None,
             });
-            engine.post_ap_invoice_with_lines(ws.store(), &actor, &tax_invoice, ccy, dist)?
+            engine.prepare_ap_invoice_with_lines(ws.store(), actor, &tax_invoice, ccy, dist)?
         } else if amt < remaining_gr_ir
             && (req.final_receipt_match || (remaining_gr_ir - amt) <= Decimal::new(5, 2))
         {
@@ -2070,7 +2230,7 @@ pub fn record_vendor_bill(
                 part_id: None,
                 lot_id: None,
             });
-            engine.post_ap_invoice_with_lines(ws.store(), &actor, &tax_invoice, ccy, dist)?
+            engine.prepare_ap_invoice_with_lines(ws.store(), actor, &tax_invoice, ccy, dist)?
         } else if req.dimensions.is_some() {
             dist.push(SubledgerDistributionLine {
                 account: offset_code.clone(),
@@ -2081,20 +2241,20 @@ pub fn record_vendor_bill(
                 part_id: None,
                 lot_id: None,
             });
-            engine.post_ap_invoice_with_lines(ws.store(), &actor, &tax_invoice, ccy, dist)?
+            engine.prepare_ap_invoice_with_lines(ws.store(), actor, &tax_invoice, ccy, dist)?
         } else {
-            engine.post_ap_invoice(
+            engine.prepare_ap_invoice(
                 ws.store(),
-                &actor,
+                actor,
                 &tax_invoice,
                 ccy,
                 Some(offset_code.clone()),
             )?
         }
     } else if req.dimensions.is_some() {
-        engine.post_ap_invoice_with_lines(
+        engine.prepare_ap_invoice_with_lines(
             ws.store(),
-            &actor,
+            actor,
             &tax_invoice,
             ccy,
             vec![SubledgerDistributionLine {
@@ -2108,9 +2268,9 @@ pub fn record_vendor_bill(
             }],
         )?
     } else {
-        engine.post_ap_invoice(
+        engine.prepare_ap_invoice(
             ws.store(),
-            &actor,
+            actor,
             &tax_invoice,
             ccy,
             Some(offset_code.clone()),
@@ -2130,7 +2290,7 @@ pub fn record_vendor_bill(
         description: desc.clone(),
         amount: amt,
         journal_entry_id: posted.journal.entry.id.clone(),
-        attachment_id: req.attachment_id.clone(),
+        attachment_id: attachment_id.clone(),
         lines: normalized_lines.clone(),
     };
     let meta_ev = EventEnvelope::new(
@@ -2144,9 +2304,9 @@ pub fn record_vendor_bill(
         serde_json::to_value(&meta_payload)?,
     )
     .with_occurred_at(date_to_utc(req.date));
-    ws.store().append(&[meta_ev])?;
+    events.push(meta_ev);
 
-    Ok(BooksBill {
+    let bill = BooksBill {
         internal_bill_id: internal_id,
         bill_id: bill_id.to_string(),
         vendor_id: vendor_id.to_string(),
@@ -2154,7 +2314,7 @@ pub fn record_vendor_bill(
         printed_reference: printed_ref,
         date: req.date,
         due_date,
-        receipt_id: req.receipt_id,
+        receipt_id: req.receipt_id.clone(),
         offset_account: offset_code,
         description: desc,
         amount: amt,
@@ -2163,9 +2323,10 @@ pub fn record_vendor_bill(
         days_past_due: 0,
         aging_bucket: AgingBucket::Current,
         journal_entry_id: posted.journal.entry.id,
-        attachment_id: req.attachment_id,
+        attachment_id,
         lines: normalized_lines,
-    })
+    };
+    Ok((bill, events))
 }
 
 /// Pays all or part of an open vendor bill from any Bank or Business Credit Card account.
@@ -2714,6 +2875,112 @@ mod tests {
 
     fn owner() -> ActionSignOff {
         ActionSignOff::owner_confirmed("austin")
+    }
+
+    fn scanned_bill_payload(bill_id: &str, bytes: &[u8]) -> serde_json::Value {
+        serde_json::json!({
+            "bill_id": bill_id,
+            "vendor_id": "MILL-CREEK",
+            "vendor_name": "Mill Creek Print & Mail",
+            "printed_reference": "MCP-2131",
+            "date": "2026-12-10",
+            "due_date": "2026-12-31",
+            "lines": [{ "account_code": "6340", "amount": "114.49" }],
+            "original_invoice": {
+                "filename": "mill-creek.pdf",
+                "content_base64": STANDARD.encode(bytes)
+            },
+            "sign_off": owner()
+        })
+    }
+
+    #[test]
+    fn scanned_bill_rolls_back_on_file_error_and_retries_with_the_same_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
+        let ws = BooksWorkspace::open_on_tenant_db(
+            db,
+            CompanyCode::new("US01"),
+            dir.path().join("attachments"),
+            Some(BusinessProfile::LocalService),
+        )
+        .unwrap();
+        let record = |payload| crate::dispatch::dispatch_json_with_workspace(&ws, "books.bills.record", payload);
+        let original = b"%PDF-1.7\nFictional supplier invoice\n%%EOF";
+        let blocked = ws
+            .attachments_dir()
+            .join(format!("{}.bin", sha256_hex(original)));
+        std::fs::create_dir(&blocked).unwrap();
+        let payload = scanned_bill_payload("BILL-2131", original);
+        assert!(record(payload.clone()).is_err());
+        assert!(list_vendor_bills(&ws, d(2026, 12, 16)).unwrap().bills.is_empty());
+        assert!(ws.store().query(&EventFilter {
+            event_type: Some("journal.posted".into()),
+            ..Default::default()
+        }).unwrap().is_empty());
+        std::fs::remove_dir(blocked).unwrap();
+
+        let invalid = scanned_bill_payload("BILL-2131", b"<svg>not a scan</svg>");
+        assert!(record(invalid).is_err());
+        assert_eq!(std::fs::read_dir(ws.attachments_dir()).unwrap().count(), 0);
+
+        let saved = record(payload.clone()).unwrap();
+        let attachment_id = saved["attachment_id"].as_str().unwrap();
+        assert_eq!(saved["printed_reference"], "MCP-2131");
+        assert_eq!(saved["due_date"], "2026-12-31");
+        assert_eq!(saved["open_amount"], "114.49");
+        let (meta, saved_bytes) = ws.read_attachment(attachment_id).unwrap();
+        assert_eq!(meta.filename, "mill-creek.pdf");
+        assert_eq!(meta.mime_type, "application/pdf");
+        assert_eq!(saved_bytes, original);
+        assert_eq!(record(payload).unwrap()["attachment_id"], attachment_id);
+        let conflicting = scanned_bill_payload("BILL-2131", b"%PDF-1.7\nDifferent original\n%%EOF");
+        assert!(record(conflicting).is_err());
+        assert!(record(scanned_bill_payload("BILL-duplicate", original)).is_err());
+        assert_eq!(std::fs::read_dir(ws.attachments_dir()).unwrap().count(), 2);
+        assert_eq!(list_vendor_bills(&ws, d(2026, 12, 16)).unwrap().bills.len(), 1);
+        let events = ws.store().query(&EventFilter {
+            aggregate_id: Some(saved["journal_entry_id"].as_str().unwrap().into()),
+            event_type: Some("journal.posted".into()),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(events.len(), 1);
+    }
+
+    #[test]
+    fn concurrent_scans_cannot_record_the_same_vendor_invoice_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
+        let ws = BooksWorkspace::open_on_tenant_db(
+            db,
+            CompanyCode::new("US01"),
+            dir.path().join("attachments"),
+            Some(BusinessProfile::LocalService),
+        )
+        .unwrap();
+        let start = std::sync::Barrier::new(2);
+        let replies = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                start.wait();
+                crate::dispatch::dispatch_json_with_workspace(
+                    &ws,
+                    "books.bills.record",
+                    scanned_bill_payload("BILL-1", b"%PDF-1.7\nFirst scan\n%%EOF"),
+                )
+            });
+            let second = scope.spawn(|| {
+                start.wait();
+                crate::dispatch::dispatch_json_with_workspace(
+                    &ws,
+                    "books.bills.record",
+                    scanned_bill_payload("BILL-2", b"%PDF-1.7\nSecond scan\n%%EOF"),
+                )
+            });
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        assert_eq!(replies.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(list_vendor_bills(&ws, d(2026, 12, 16)).unwrap().bills.len(), 1);
+        assert_eq!(std::fs::read_dir(ws.attachments_dir()).unwrap().count(), 2);
     }
 
     #[test]

@@ -596,13 +596,17 @@ impl BooksWorkspace {
         fs::create_dir_all(&att_dir)?;
         set_private_dir_perms(&att_dir)?;
 
-        if !full.exists() {
-            fs::write(&full, bytes)?;
-            set_private_file_perms(&full)?;
+        match fs::read(&full) {
+            Ok(existing) if existing == bytes => {}
+            Ok(_) => write_attachment_file(&full, bytes)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                write_attachment_file(&full, bytes)?;
+            }
+            Err(err) => return Err(err.into()),
         }
 
         let meta = AttachmentMeta {
-            attachment_id: format!("att-{}", &sha256[..16]),
+            attachment_id: attachment_id_from_sha256(&sha256),
             sha256: sha256.clone(),
             filename: clean_name,
             mime_type: if mime_type.trim().is_empty() {
@@ -614,10 +618,20 @@ impl BooksWorkspace {
             relative_path: rel,
             stored_at: Utc::now(),
         };
-        if !meta_sidecar.exists() {
-            fs::write(&meta_sidecar, serde_json::to_vec_pretty(&meta)?)?;
-            set_private_file_perms(&meta_sidecar)?;
+        match fs::read(&meta_sidecar) {
+            Ok(existing) => {
+                if let Ok(stored) = serde_json::from_slice::<AttachmentMeta>(&existing)
+                    && stored.attachment_id == meta.attachment_id
+                    && stored.sha256 == meta.sha256
+                    && stored.size_bytes == meta.size_bytes
+                {
+                    return Ok(meta);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
+        write_attachment_file(&meta_sidecar, &serde_json::to_vec_pretty(&meta)?)?;
         Ok(meta)
     }
 
@@ -858,6 +872,30 @@ impl BooksWorkspace {
         };
         Ok((restored, report))
     }
+}
+
+fn write_attachment_file(path: &Path, bytes: &[u8]) -> ErpResult<()> {
+    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        set_private_file_perms(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+pub(crate) fn attachment_id_from_sha256(sha256: &str) -> String {
+    format!("att-{}", &sha256[..16])
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {

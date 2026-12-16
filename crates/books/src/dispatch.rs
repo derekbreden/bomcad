@@ -63,9 +63,9 @@ use crate::export_zip::{
 };
 use crate::pdf::render_invoice_pdf;
 use crate::purchasing::{
-    CreatePoV3Request, PayBillV2Request, ReceivePoV2Request, RecordBillV2Request,
-    create_purchase_order_v3, list_goods_receipts, list_purchase_orders, list_vendor_bills,
-    pay_vendor_bill_v2, receive_purchase_order, record_vendor_bill, record_vendor_credit,
+    CreatePoV3Request, PayBillV2Request, ReceivePoV2Request, create_purchase_order_v3,
+    list_goods_receipts, list_purchase_orders, list_vendor_bills, pay_vendor_bill_v2,
+    receive_purchase_order, record_vendor_bill_submission, record_vendor_credit,
 };
 use crate::receipts::{approve_receipt, ingest_receipt, list_receipts};
 use crate::reports::{
@@ -261,9 +261,7 @@ pub fn dispatch_json_with_workspace(
             receive_purchase_order(ws, r)
         }),
         "books.receipts_po.list" => to_val(list_goods_receipts(ws)?),
-        "books.bills.record" => post_ws(ws, &params, |ws, r: RecordBillV2Request| {
-            record_vendor_bill(ws, r)
-        }),
+        "books.bills.record" => post_ws(ws, &params, record_vendor_bill_submission),
         "books.bills.pay" => post_ws::<PayBillV2Request, _>(ws, &params, pay_vendor_bill_v2),
         "books.bills.credit" => post_ws(ws, &params, record_vendor_credit),
         "books.bills.list" => {

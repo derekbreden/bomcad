@@ -149,6 +149,64 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     URL.revokeObjectURL = origRevokeObjectUrl;
   });
 
+  it("posts a bill's original and reviewed terms with the chosen account code", async () => {
+    const posts: unknown[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (String(input).endsWith("/books/op/books.bills.record")) {
+        posts.push(JSON.parse(String(init?.body)));
+        if (posts.length === 1) {
+          return jsonResp({ok: false, error: {message: "Try again"}}, 422);
+        }
+      }
+      return jsonResp({ok: true, data: []});
+    });
+    const onClose = vi.fn();
+    renderLiveView("cedar-ledger", "local_service", (
+      <NewVendorBillModal open onClose={onClose} defaultPayeePlaceholder="Supplier"
+        coaAccounts={[
+          {code: "6320", name: "Office Supplies"},
+          {code: "6340", name: "Marketing & Advertising"},
+        ]}/>
+    ));
+    const drawer = within(await screen.findByTestId("new-vendor-bill-drawer"));
+    const bytes = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]);
+    const file = new File([bytes], "mill-creek.png", {type: "image/png"});
+    file.arrayBuffer = async () => bytes.buffer;
+    fireEvent.change(drawer.getByLabelText("Choose invoice file"), {target: {files: [file]}});
+    expect(drawer.getByText("mill-creek.png")).toBeInTheDocument();
+    expect(posts).toHaveLength(0);
+    expect(drawer.getByLabelText("Due Date")).toHaveValue("");
+    fireEvent.change(drawer.getByLabelText("Vendor Invoice #"), {target: {value: "MCP-2131"}});
+    fireEvent.change(drawer.getByLabelText("Bill Date"), {target: {value: "2026-12-10"}});
+    fireEvent.change(drawer.getByLabelText("Due Date"), {target: {value: "2026-12-31"}});
+    fireEvent.change(drawer.getByLabelText("Vendor Name"), {target: {value: "Mill Creek Print & Mail"}});
+    const account = drawer.getByRole("combobox", {name: "GL Account"});
+    expect(account).toHaveValue("6320 — Office Supplies");
+    fireEvent.focus(account);
+    fireEvent.change(account, {target: {value: "advertising"}});
+    expect(drawer.getByRole("option", {name: /6340.*Marketing & Advertising/})).toBeInTheDocument();
+    fireEvent.keyDown(account, {key: "Enter"});
+    expect(account).toHaveValue("6340 — Marketing & Advertising");
+    fireEvent.change(drawer.getByLabelText("Amount ($)"), {target: {value: "114.49"}});
+
+    const post = drawer.getByRole("button", {name: "Post Bill ($114.49)"});
+    fireEvent.click(post);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    await waitFor(() => expect(post).toBeEnabled());
+    expect(drawer.getByText("mill-creek.png")).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.click(post);
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(posts[1]).toEqual(posts[0]);
+    expect(posts[0]).toMatchObject({
+      date: "2026-12-10",
+      due_date: "2026-12-31",
+      printed_reference: "MCP-2131",
+      lines: [{account_code: "6340", amount: "114.49"}],
+      original_invoice: {filename: "mill-creek.png", content_base64: btoa(String.fromCharCode(...bytes))},
+    });
+  });
+
   it("totals priced estimate lines and keeps quantity-break pricing separate", async () => {
     const posted: unknown[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -2770,7 +2828,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       />,
     );
     expect(screen.queryByLabelText(/Goods received/i)).not.toBeInTheDocument();
-    expect((screen.getByLabelText(/GL Account/i) as HTMLInputElement).value).toBe("6280");
+    expect(screen.getByRole("combobox", { name: "GL Account" })).toHaveValue("6280 — Farm Supplies");
     billModal.unmount();
 
     // 6. MoneyOutView 1099-IRIS fail-closed EIN disables CSV & XML + renders below-threshold/excluded/W-9 badges

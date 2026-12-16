@@ -382,6 +382,13 @@ January 14 with Original invoice available. She stopped there. A separate script
 with MCP-2131 preserved December 31 and retrieved the exact original PDF after relaunch.
 Both checks used the real bill recorder with a fixture-only file transfer.
 
+The New bill form now sends its chosen PDF or photo with the bill. The expense account
+search shows the selected name, and the saved bill opens Original invoice from Payable
+Details. A disposable check of the built app and engine searched for advertising, kept
+6340 visible, and saved one $114.49 bill for MCP-2131 due December 31. The original PDF
+downloaded unchanged after relaunch. Canceling a file selection left the company records
+alone.
+
 ## Kelly needs to spot gaps before an ECO review
 
 QA asked again which drawing revision went with a special order. Kelly searched for an

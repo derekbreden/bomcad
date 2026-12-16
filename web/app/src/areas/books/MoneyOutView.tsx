@@ -67,6 +67,7 @@ import {
   PurchaseOrderModal,
   VendorTaxProfileModal,
 } from "./components/VendorBillCheckModals";
+import { VendorInvoiceOriginal } from "./components/VendorInvoiceSource";
 
 interface Vendor1099Row {
   id: string;
@@ -287,6 +288,7 @@ export function MoneyOutView() {
 
   // Transactional drawers
   const [newBillOpen, setNewBillOpen] = useState(false);
+  const [originalBill, setOriginalBill] = useState<{tenant: string; bill: RichBillRow} | null>(null);
   const [payBillTarget, setPayBillTarget] = useState<{
     id: string;
     vendor: string;
@@ -871,6 +873,10 @@ export function MoneyOutView() {
             { label: "1099 Form", value: resolveBill1099Badge(bill) ?? "Not reportable" },
             { label: "Due date", value: formatShortDate(bill.dueDate, true) },
           ],
+          actions: bill.attachmentId ? [{
+            label: "Original invoice",
+            onClick: () => setOriginalBill({tenant: activeTenant, bill}),
+          }] : undefined,
         },
       ],
     });
@@ -1641,7 +1647,18 @@ export function MoneyOutView() {
       )}
 
       {/* Transactional Drawers */}
-      <NewVendorBillModal open={newBillOpen} onClose={() => setNewBillOpen(false)} coaAccounts={checkbookCoaOptions} defaultPayeePlaceholder={profileCfg.copy.moneyOutDefaultPayeePlaceholder} />
+      <NewVendorBillModal key={activeTenant} open={newBillOpen} onClose={() => setNewBillOpen(false)} coaAccounts={checkbookCoaOptions} defaultPayeePlaceholder={profileCfg.copy.moneyOutDefaultPayeePlaceholder} />
+      {originalBill?.tenant === activeTenant && originalBill.bill.attachmentId && (
+        <VendorInvoiceOriginal
+          tenant={activeTenant}
+          attachmentId={originalBill.bill.attachmentId}
+          reference={billReference(originalBill.bill)}
+          vendor={originalBill.bill.vendor}
+          dueDate={originalBill.bill.dueDate}
+          amount={originalBill.bill.amount}
+          onClose={() => setOriginalBill(null)}
+        />
+      )}
       <PayBillModal open={Boolean(payBillTarget)} onClose={() => setPayBillTarget(null)} bill={payBillTarget} />
       <PurchaseOrderModal open={Boolean(poModalMode)} onClose={() => setPoModalMode(null)} mode={poModalMode ?? "create"} defaultPoId={landedPo} />
       <VendorTaxProfileModal open={w9ModalOpen} onClose={() => setW9ModalOpen(false)} />

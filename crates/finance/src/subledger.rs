@@ -562,6 +562,21 @@ impl FinanceEngine {
         functional_currency: Currency,
         offset_account: Option<AccountCode>,
     ) -> ErpResult<SubledgerInvoicePosting> {
+        let (posting, batch) =
+            self.prepare_ap_invoice(store, actor, invoice, functional_currency, offset_account)?;
+        store.append(&batch)?;
+        Ok(posting)
+    }
+
+    /// Prepares the AP and journal events for a caller that commits them with its bill record.
+    pub fn prepare_ap_invoice(
+        &self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        invoice: &TaxInvoice,
+        functional_currency: Currency,
+        offset_account: Option<AccountCode>,
+    ) -> ErpResult<(SubledgerInvoicePosting, Vec<EventEnvelope>)> {
         Authorizer::check(actor, Permission::PostInvoice, &invoice.company, None)?;
         validate_invoice(invoice, functional_currency)?;
 
@@ -768,9 +783,7 @@ impl FinanceEngine {
             grand_total: invoice.grand_total,
             functional_grand_total: fn_grand,
         };
-        let (posting, batch) = self.prepare_payable(store, actor, entry, sub_payload)?;
-        store.append(&batch)?;
-        Ok(posting)
+        self.prepare_payable(store, actor, entry, sub_payload)
     }
 
     /// Stages a multi-line AP vendor bill (or vendor credit note) with explicit per-line accounts,
