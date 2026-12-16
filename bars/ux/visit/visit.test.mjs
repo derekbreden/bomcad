@@ -90,7 +90,7 @@ test("Trial and preview downloads open the actual HTML in the isolated document 
     server: { address: () => ({ port: 31211 }) },
     context: { newPage: () => ({ goto: url => { destination = url; } }) },
   });
-  const download = url => ({ url: () => url, suggestedFilename: () => "Garage estimate.html", path: async () => path });
+  const download = url => ({ url: () => url, cancel: async () => {}, suggestedFilename: () => "Garage estimate.html", path: async () => path });
   const page = new EventEmitter();
   const preview = new EventEmitter();
   const previewOrigin = "http://127.0.0.1:41121";
@@ -119,6 +119,19 @@ test("Trial and preview downloads open the actual HTML in the isolated document 
   assert.match(response.headers["Content-Security-Policy"], /^sandbox; default-src 'none'/);
 });
 
+test("A direct network download cannot stand in for a staged site file", async () => {
+  const room = Object.assign(Object.create(Room.prototype), { documents: new Map() });
+  const site = new URL(origin).origin;
+  const canceled = [];
+  for (const url of [origin + "engineering-change-orders/review-columns.csv", "http://127.0.0.1:9187/other.csv"]) {
+    await room.keepDownload({ url: () => url, cancel: async () => canceled.push(url),
+      path: () => assert.fail("Unstaged bytes must not be opened") }, site);
+  }
+  assert.equal(canceled.length, 2);
+  assert.equal(room.documents.size, 0);
+  assert.match(room.documentLimit, /did not use the staged site/);
+});
+
 test("Only an explicitly opened study download supplies PDF bytes to the viewer", async () => {
   let intercept;
   let destination;
@@ -131,7 +144,7 @@ test("Only an explicitly opened study download supplies PDF bytes to the viewer"
   });
   const name = "Garage & workshop.pdf";
   const path = "/isolated/actual-download";
-  const download = url => ({ url: () => url, suggestedFilename: () => name, path: async () => path });
+  const download = url => ({ url: () => url, cancel: async () => {}, suggestedFilename: () => name, path: async () => path });
   await room.keepDownload(download("blob:https://another.example/estimate"), new URL(origin).origin);
   await assert.rejects(room.act("open " + name), /No such download/);
   await room.keepDownload(download("blob:https://bomcad.com/estimate"), new URL(origin).origin);
@@ -176,7 +189,8 @@ test("A same-site chooser can receive only a selected working copy from this vis
     } },
   });
   const name = "Garage & workshop.bomcad.json";
-  const download = (name, base) => ({ url: () => "blob:" + base + "/estimate", suggestedFilename: () => name, path: async () => path });
+  const download = (name, base) => ({ url: () => "blob:" + base + "/estimate", cancel: async () => {},
+    suggestedFilename: () => name, path: async () => path });
   const site = new URL(origin).origin;
   const preview = "http://127.0.0.1:41121";
   await room.keepDownload(download(name, site), site);

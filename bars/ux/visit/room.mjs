@@ -6,6 +6,7 @@ import { basename, join, resolve, sep } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { once } from "node:events";
 import { Desktop, Preview } from "./desktop.mjs";
+import { saveStaticDownload, watchStaticLinks } from "./downloads.mjs";
 import { isPdfViewer, openPdf, pdfReady } from "./pdf.mjs";
 import { canChooseCopy, editableCopy, showDownloads } from "./picker.mjs";
 import { search, searchPage, origin, results, download, hasProposedAd, matchesSponsoredOffer } from "./search.mjs";
@@ -89,6 +90,18 @@ export class Room {
           Number(link.dataset.searchPosition));
       });
     }, search);
+    await this.context.exposeBinding("saveVisitLink", ({ page, frame }, href, filename) => {
+      if (page !== this.page || frame !== page.mainFrame() || new URL(page.url()).origin !== siteOrigin) return;
+      const url = typeof href === "string" && URL.parse(href);
+      if (!url || url.origin !== siteOrigin || url.protocol !== "https:") {
+        this.notice = this.documentLimit = "This download is outside the study.";
+        return;
+      }
+      this.pendingStatic = saveStaticDownload(page, url, typeof filename === "string" ? filename : "").catch(() => {
+        this.notice = this.documentLimit = "The staged site could not supply this download.";
+      });
+    });
+    await this.context.addInitScript(watchStaticLinks, siteOrigin);
     await this.context.route("**/*", route => this.route(route).catch(error => {
       this.state.problems.push(error.message);
       return route.abort().catch(() => {});
@@ -127,7 +140,12 @@ export class Room {
       this.notice = "Downloaded " + this.build.filename;
       return;
     }
-    if (new URL(downloaded.url()).origin !== sourceOrigin) return;
+    const url = new URL(downloaded.url());
+    if (url.origin !== sourceOrigin || (sourceOrigin === siteOrigin && url.protocol !== "blob:")) {
+      await downloaded.cancel();
+      this.notice = this.documentLimit = "This download did not use the staged site.";
+      return;
+    }
     const name = downloaded.suggestedFilename();
     const path = await downloaded.path();
     this.documents.set(name, { path, sourceOrigin });
@@ -389,11 +407,15 @@ export class Room {
     for (const action of actions) {
       await this.act(action);
       used.push(action.startsWith("type ") ? "type" : action);
-      if (this.left || this.pending || this.documentLimit || this.fileRequest || this.filePicker?.choice !== undefined ||
+      if (this.left || this.pending || this.pendingStatic || this.documentLimit || this.fileRequest || this.filePicker?.choice !== undefined ||
         this.page.url() !== initial || /^(open |switch|relaunch|back|search )/.test(action)) break;
     }
     const changedPage = this.page.url() !== previous?.url;
     await wait(this.inApp ? 300 : changedPage && this.page.url().startsWith(origin + "try/") ? 540 : 170);
+    if (this.pendingStatic) {
+      await this.pendingStatic;
+      this.pendingStatic = null;
+    }
     if (this.pending) {
       await this.pending;
       this.pending = null;
