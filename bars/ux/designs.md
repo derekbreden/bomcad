@@ -78,7 +78,14 @@ transactions.” She chose the result that named both files and offered spreadsh
 In a matched sponsored replay, a reader pasted her own fictional exports into a local
 prototype. She verified check 402 by its reference and found 401 and 403 left on opposite
 sides. She would finish in the client's Excel register. In a scripted repeat with references
-removed, the repeated amounts stayed unresolved in the exported CSV.
+removed, the repeated amounts stayed unresolved in the exported CSV. A reader offered an
+Excel guide at the same position took the formula for both sheets and planned to filter
+unmatched rows. She stopped before running it.
+
+An independent check found the example CSV still available after the inputs changed. The
+prototype now leaves the paste fields empty during an example and removes its report and
+download when either input changes. A fresh reader pasted invented checks and verified
+one match and the two leftovers on the corrected page.
 
 ## Kelly needs to spot gaps before an ECO review
 
@@ -101,7 +108,8 @@ had identical totals and different quantities by row. In a follow-up she saw the
 filenames on example output before picking either file and withheld her decision. A
 repeat went directly to file choice. A fresh reader selected both files unaided and
 used the source rows to distinguish the quantity change from the shim rows she still
-needed to verify in SAP.
+needed to verify in SAP. Readers starting by name also went looking for an ECO log and a
+corrective action tracker. Their queries fell outside the two-export offer.
 
 ## Jerry wants to trace a feed receipt before recommending a switch
 
