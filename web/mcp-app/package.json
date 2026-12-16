@@ -1,6 +1,6 @@
 {
   "name": "bomcad-mcp-app",
-  "version": "2.4.18",
+  "version": "2.4.19",
   "private": true,
   "description": "Self-contained MCP App 3D viewer bundle for Bomcad.",
   "license": "MIT",
