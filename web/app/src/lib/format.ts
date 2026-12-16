@@ -5,6 +5,10 @@
  * - Dual inch / millimetre dimension display helpers.
  */
 
+export function paymentTermsLabel(days: number) {
+  return days === 0 ? "Due on receipt" : `Net ${countOf(days, "day")}`;
+}
+
 export function parseDecimal(value: string | number | null | undefined): number {
   if (value === null || value === undefined || value === "") return 0;
   if (typeof value === "number") return Number.isFinite(value) ? value : 0;

@@ -9,7 +9,7 @@ import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
-import { countOf, formatMoney, formatShortDate, parseDecimal, todayIsoDate } from "../../lib/format";
+import { countOf, formatMoney, formatShortDate, parseDecimal, paymentTermsLabel, todayIsoDate } from "../../lib/format";
 import { useCapabilities } from "../../state/AppStateContext";
 import { CUSTOMER_TIER_OPTIONS } from "../../types/domain";
 import type { CustomerContactRecord, CustomerRecord, InspectedRecord, ItemRecord, PostalAddress } from "../../types/domain";
@@ -337,7 +337,7 @@ export function SalesCustomer360Panel({
           items: [
             { label: "Customer Tier", value: cust.customer_tier || "Standard" },
             { label: "Price List", value: cust.price_list_id || "Default", mono: true },
-            { label: "Payment Terms", value: `Net ${cust.payment_terms_days ?? 30} days` },
+            { label: "Payment Terms", value: paymentTermsLabel(cust.payment_terms_days ?? 30) },
             { label: "Tax Status", value: cust.tax_exempt ? `Exempt (${cust.exemption_cert_no || "Missing Cert"})` : "Taxable" },
             { label: "Contacts", value: String(c360.contacts.length), mono: true },
           ],
@@ -386,7 +386,7 @@ export function SalesCustomer360Panel({
       ...(editingEntry?.data ?? {}),
       id: cForm.id.trim(), company, code: cForm.code.trim() || cForm.id.trim(), name: cForm.name.trim(),
       email: cForm.email.trim() || undefined, phone: cForm.phone.trim() || undefined,
-      payment_terms_days: Math.max(0, Math.min(365, Math.round(parseDecimal(cForm.terms) || 30))),
+      payment_terms_days: Number(cForm.terms),
       credit_limit: caps.can_manage_credit_and_blocks ? (cForm.creditLimit.trim() ? parseDecimal(cForm.creditLimit).toFixed(2) : undefined) : editingEntry?.data.credit_limit,
       credit_hold: caps.can_manage_credit_and_blocks ? cForm.creditHold : Boolean(editingEntry?.data.credit_hold),
       delivery_block: caps.can_manage_credit_and_blocks ? cForm.deliveryBlock.trim() || null : editingEntry?.data.delivery_block ?? null,
@@ -401,6 +401,8 @@ export function SalesCustomer360Panel({
       else await bomcadApi.createMaster(tenant, "customers", payload as unknown as Record<string, unknown>);
       await invalidate(
         ["master-customers-cpq", tenant],
+        ["master-contacts", tenant, "customers"],
+        ["books-service-customers", tenant],
         ["master-sales-orders", tenant],
         ["sales-customer-360", tenant],
         ["sales-orders-readiness", tenant],
@@ -786,7 +788,7 @@ export function SalesCustomer360Panel({
                 {[
                   c360?.customer.customer_tier,
                   c360?.customer.price_list_id ? `price list ${c360.customer.price_list_id}` : "",
-                  selectedEntry?.data.payment_terms_days != null ? `net ${selectedEntry.data.payment_terms_days} days` : "",
+                  selectedEntry?.data.payment_terms_days != null ? paymentTermsLabel(selectedEntry.data.payment_terms_days) : "",
                   c360?.customer.tax_exempt
                     ? c360.customer.exemption_cert_no
                       ? `tax exempt (${c360.customer.exemption_cert_no})`
@@ -1834,7 +1836,7 @@ export function SalesCustomer360Panel({
             <div className="field"><label htmlFor="cust-ed-name">Company / Legal Name</label><input id="cust-ed-name" data-testid="customer-editor-name" className="input" value={cForm.name} onChange={(e) => setCForm((p) => ({ ...p, name: e.target.value }))} required /></div>
             <div className="field"><label htmlFor="cust-ed-email">Primary Email</label><input id="cust-ed-email" type="email" className="input" value={cForm.email} onChange={(e) => setCForm((p) => ({ ...p, email: e.target.value }))} /></div>
             <div className="field"><label htmlFor="cust-ed-phone">Phone</label><input id="cust-ed-phone" className="input" value={cForm.phone} onChange={(e) => setCForm((p) => ({ ...p, phone: e.target.value }))} /></div>
-            <div className="field"><label htmlFor="cust-ed-terms">Payment Terms (Days)</label><input id="cust-ed-terms" type="number" min={0} max={365} className="input mono num" value={cForm.terms} onChange={(e) => setCForm((p) => ({ ...p, terms: e.target.value }))} /></div>
+            <div className="field"><label htmlFor="cust-ed-terms">Payment Terms (Days)</label><input id="cust-ed-terms" type="number" min={0} max={365} required className="input mono num" value={cForm.terms} onChange={(e) => setCForm((p) => ({ ...p, terms: e.target.value }))} /></div>
             <div className="field">
               <label htmlFor="cust-ed-tier">Customer Tier</label>
               <select id="cust-ed-tier" data-testid="customer-editor-tier" className="select" value={cForm.tier || "Standard"} onChange={(e) => setCForm((p) => ({ ...p, tier: e.target.value }))}>

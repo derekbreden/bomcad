@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Edit3, Plus, Search, UserCheck, Users } from "lucide-react";
 import { bomcadApi } from "../../../api/client";
 import { DrawerModal } from "../../../components/DrawerModal";
-import { countOf } from "../../../lib/format";
+import { countOf, paymentTermsLabel } from "../../../lib/format";
 import { getProfileConfig } from "../../../lib/profiles";
 import { useAppState } from "../../../state/AppStateContext";
 import type { CustomerRecord, Form1099Type, VendorRecord } from "../../../types/domain";
@@ -93,6 +93,18 @@ const PREVIEW_VENDORS: MasterContactItem[] = [
     raw: {},
   },
 ];
+
+export function useMasterContacts(kind: "customers" | "vendors", enabled = true) {
+  const { activeTenant, activeTenantObj, liveAuthenticated } = useAppState();
+  const companyCode = activeTenantObj?.companies?.[0] ?? "US01";
+  return useQuery({
+    queryKey: ["master-contacts", activeTenant, kind],
+    queryFn: () => bomcadApi.listMaster(activeTenant, kind, { company: companyCode, limit: 500 }),
+    enabled: liveAuthenticated && enabled,
+    retry: false,
+    select: extractMasterContacts,
+  });
+}
 
 export function extractMasterContacts(
   raw: { items?: Array<{ id: string; version: number; archived: boolean; data: Record<string, unknown> }> } | undefined,
@@ -190,16 +202,11 @@ export function ContactsBookPanel({ kind, title }: ContactsBookPanelProps) {
   const [postalCode, setPostalCode] = useState("");
   const [saving, setSaving] = useState(false);
 
-  const listQuery = useQuery({
-    queryKey: ["master-contacts", activeTenant, kind],
-    queryFn: () => bomcadApi.listMaster(activeTenant, kind, { company: companyCode, limit: 500 }),
-    enabled: liveAuthenticated,
-    retry: false,
-  });
+  const listQuery = useMasterContacts(kind);
 
   const contacts = useMemo<MasterContactItem[]>(() => {
     if (isLiveServerConnected) {
-      return extractMasterContacts(listQuery.data);
+      return listQuery.data ?? [];
     }
     return previewItems;
   }, [isLiveServerConnected, listQuery.data, previewItems]);
@@ -240,7 +247,7 @@ export function ContactsBookPanel({ kind, title }: ContactsBookPanelProps) {
     setName(item.name);
     setEmail(item.email);
     setPhone(item.phone);
-    setTermsDays(item.paymentTermsDays ? String(item.paymentTermsDays) : "");
+    setTermsDays(item.paymentTermsDays?.toString() ?? "");
     setTaxExempt(Boolean(item.taxExempt));
     setTrack1099(Boolean(item.track1099));
     setForm1099Type(item.form1099Type && item.form1099Type !== "none" ? item.form1099Type : "nec");
@@ -263,8 +270,7 @@ export function ContactsBookPanel({ kind, title }: ContactsBookPanelProps) {
     }
     const resolvedId = editing?.id ?? (code.trim() || makeSlugId(isVendors ? "V" : "CUST", cleanName));
     const resolvedCode = code.trim() || resolvedId;
-    const parsedTerms = Number.parseInt(termsDays, 10);
-    const terms = Number.isFinite(parsedTerms) && parsedTerms > 0 ? parsedTerms : undefined;
+    const terms = termsDays === "" ? undefined : Number(termsDays);
     const addressObj =
       street.trim() || city.trim() || stateCode.trim() || postalCode.trim()
         ? {
@@ -287,7 +293,7 @@ export function ContactsBookPanel({ kind, title }: ContactsBookPanelProps) {
           ...(email.trim() ? { email: email.trim() } : {}),
           ...(phone.trim() ? { phone: phone.trim() } : {}),
           ...(addressObj ? { address: addressObj } : {}),
-          ...(terms ? { payment_terms_days: terms } : {}),
+          payment_terms_days: terms,
           track_1099: track1099,
           form_1099_type: track1099 ? form1099Type : "none",
           ...(taxIdTin.trim() ? { tax_id_tin: taxIdTin.trim() } : {}),
@@ -303,11 +309,10 @@ export function ContactsBookPanel({ kind, title }: ContactsBookPanelProps) {
           ...(email.trim() ? { email: email.trim() } : {}),
           ...(phone.trim() ? { phone: phone.trim() } : {}),
           ...(addressObj ? { billing_address: addressObj } : {}),
-          ...(terms ? { payment_terms_days: terms } : {}),
+          payment_terms_days: terms,
           tax_exempt: taxExempt,
         } satisfies Partial<CustomerRecord> & Record<string, unknown>);
 
-    if (!terms) delete payload.payment_terms_days;
 
     if (!isLiveServerConnected) {
       const nextItem: MasterContactItem = {
@@ -370,6 +375,11 @@ export function ContactsBookPanel({ kind, title }: ContactsBookPanelProps) {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["master-contacts", activeTenant, kind] }),
         queryClient.invalidateQueries({ queryKey: ["books-1099", activeTenant] }),
+        ...(!isVendors ? [
+          queryClient.invalidateQueries({ queryKey: ["master-customers-cpq", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["books-service-customers", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["sales-customer-360", activeTenant] }),
+        ] : []),
       ]);
       pushToast({
         tone: "ok",
@@ -530,7 +540,7 @@ export function ContactsBookPanel({ kind, title }: ContactsBookPanelProps) {
                       </div>
                     )}
                   </td>
-                  <td className="num">{c.paymentTermsDays ? `Net ${c.paymentTermsDays}` : "—"}</td>
+                  <td className="num">{c.paymentTermsDays == null ? "—" : paymentTermsLabel(c.paymentTermsDays)}</td>
                   <td>
                     {isVendors ? (
                       c.track1099 ? (
@@ -829,7 +839,6 @@ export function ContactPickerField({
     activeTenant,
     activeTenantObj,
     isLiveServerConnected,
-    liveAuthenticated,
     pushToast,
     reportApiError,
   } = useAppState();
@@ -845,15 +854,10 @@ export function ContactPickerField({
   const [quick1099, setQuick1099] = useState(false);
   const [creating, setCreating] = useState(false);
 
-  const listQuery = useQuery({
-    queryKey: ["master-contacts", activeTenant, kind],
-    queryFn: () => bomcadApi.listMaster(activeTenant, kind, { company: companyCode, limit: 500 }),
-    enabled: liveAuthenticated,
-    retry: false,
-  });
+  const listQuery = useMasterContacts(kind);
 
   const contacts = useMemo<MasterContactItem[]>(() => {
-    if (isLiveServerConnected) return extractMasterContacts(listQuery.data);
+    if (isLiveServerConnected) return listQuery.data ?? [];
     return isVendors ? PREVIEW_VENDORS : PREVIEW_CUSTOMERS;
   }, [isLiveServerConnected, listQuery.data, isVendors]);
 

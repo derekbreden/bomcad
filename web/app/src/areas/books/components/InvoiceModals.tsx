@@ -10,7 +10,7 @@ import { DrawerModal } from "../../../components/DrawerModal";
 import { bomcadApi, formatApiError } from "../../../api/client";
 import type { CounterSale } from "../invoicePdf";
 import type { ItemRecord, PostalAddress } from "../../../types/domain";
-import { currencyMinorUnits, formatMoney, formatShortDate, parseDecimal, todayIsoDate } from "../../../lib/format";
+import { currencyMinorUnits, formatMoney, formatShortDate, parseDecimal, paymentTermsLabel, todayIsoDate } from "../../../lib/format";
 import {
   LOCAL_JURISDICTION_PRESETS,
   US_STATES_TAX_TABLE,
@@ -18,7 +18,7 @@ import {
 } from "../../../lib/states";
 import { getProfileConfig } from "../../../lib/profiles";
 import { useAppState } from "../../../state/AppStateContext";
-import { ContactPickerField, contactIdForName } from "./ContactsBookPanel";
+import { ContactPickerField, contactIdForName, useMasterContacts } from "./ContactsBookPanel";
 import { SearchSelect, pickDefaultAccount, type SearchSelectOption } from "./SearchSelect";
 
 /** Chooses an open invoice by customer, invoice number, due date and balance. */
@@ -229,10 +229,14 @@ export function CreateInvoiceModal({
   const today = useMemo(() => todayIsoDate(), []);
   const [invoiceId, setInvoiceId] = useState(() => `INV-${today.replace(/-/g, "")}-01`);
   const [date, setDate] = useState(today);
-  const [dueDate, setDueDate] = useState(() => addDaysIso(today, 30));
+  const [dueOverride, setDueOverride] = useState<string>();
   const [customerId, setCustomerId] = useState("");
   const [customerName, setCustomerName] = useState("");
   const [customerPo, setCustomerPo] = useState("");
+  const customers = useMasterContacts("customers", open && !order);
+  const savedCustomer = customers.data?.find(contact => contact.id === customerId);
+  const days = order ? order.termsDays ?? 30 : savedCustomer?.paymentTermsDays ?? 30;
+  const dueDate = dueOverride ?? addDaysIso(date, days);
   const [estimateId, setEstimateId] = useState("");
   const [revenueAccount, setRevenueAccount] = useState(booksDefaults.revenueAccounts[0] ?? "");
   const [revenueAccountTouched, setRevenueAccountTouched] = useState(false);
@@ -264,7 +268,7 @@ export function CreateInvoiceModal({
     const nowIso = todayIsoDate();
     setInvoiceId(order?.invoiceId ?? `INV-${nowIso.replace(/-/g, "")}-${Math.floor(10 + Math.random() * 89)}`);
     setDate(nowIso);
-    setDueDate(addDaysIso(nowIso, order?.termsDays ?? 30));
+    setDueOverride(undefined);
     if (order) {
       setCustomerPo(order.customerPo ?? "");
       setShipToState(order.shipTo?.state ?? "");
@@ -518,7 +522,7 @@ export function CreateInvoiceModal({
       onClose={onClose}
       title={order ? `Invoice ${order.id}` : "New Customer Invoice"}
       subtitle={
-        order ? `Delivered items · ${order.termsDays === 0 ? "Due on receipt" : `Net ${order.termsDays ?? 30} days`}` : isAgFarm
+        order ? `Delivered items · ${paymentTermsLabel(days)}` : isAgFarm
           ? "Multi-line farm sales invoice with grain deductions, enterprise tags, and 2400 deposit application"
           : "Multi-line AR invoice with 50-state destination tax, grain deductions, and 2400 deposit application"
       }
@@ -565,10 +569,7 @@ export function CreateInvoiceModal({
               type="date"
               className="input mono"
               value={date}
-              onChange={(e) => {
-                setDate(e.target.value);
-                if (order) setDueDate(addDaysIso(e.target.value, order.termsDays ?? 30));
-              }}
+              onChange={(e) => setDate(e.target.value)}
               required
             />
           </div>
@@ -579,7 +580,7 @@ export function CreateInvoiceModal({
               type="date"
               className="input mono"
               value={dueDate}
-              onChange={(e) => setDueDate(e.target.value)}
+              onChange={(e) => setDueOverride(e.target.value)}
             />
           </div>
           {!order && revenueField}
@@ -592,6 +593,7 @@ export function CreateInvoiceModal({
           selectedName={customerName}
           testId="invoice-customer-picker"
           onSelect={(cust) => {
+            setDueOverride(undefined);
             setCustomerId(cust.id);
             setCustomerName(cust.name);
           }}
@@ -606,7 +608,10 @@ export function CreateInvoiceModal({
               placeholder="e.g. Cargill Grain Elevator / Acme Robotics"
               value={customerName}
               readOnly={Boolean(order && prefill?.customerName)}
-              onChange={(e) => setCustomerName(e.target.value)}
+              onChange={(e) => {
+                setCustomerId("");
+                setCustomerName(e.target.value);
+              }}
               required
             />
           </div>
