@@ -906,20 +906,23 @@ async fn end_to_end_local_session_cors_envelopes_and_issue_tracking_workflow() {
     assert_eq!(eng2_patched["data"]["issue"]["story_points"], 3);
     assert_eq!(eng2_patched["data"]["issue"]["version"], 2);
 
-    // Agent moves ENG-1 triage -> investigating -> verification, then gets 403 trying to close.
-    for (ver, action) in [(1, "Investigate"), (2, "Submit for verification")] {
+    for (ver, action, agent, status) in [
+        (1, "Investigate", true, StatusCode::OK),
+        (2, "Record verification", true, StatusCode::FORBIDDEN),
+        (2, "Record verification", false, StatusCode::OK),
+    ] {
         let (st, _, _) = send_json(
             &router,
             json_req(
                 Method::POST,
                 "/api/tenants/volttrack/issues/ENG-1/transition",
-                Some(&agent_bearer),
-                None,
-                Some(json!({ "expected_version": ver, "action": action })),
+                agent.then_some(agent_bearer.as_str()),
+                (!agent).then_some(cookie_pair.as_str()),
+                Some(json!({ "expected_version": ver, "action": action, "comment": "Checked the fit on Rev C" })),
             ),
         )
         .await;
-        assert_eq!(st, StatusCode::OK);
+        assert_eq!(st, status);
     }
 
     let (st, _, err_close) = send_json(
@@ -931,8 +934,7 @@ async fn end_to_end_local_session_cors_envelopes_and_issue_tracking_workflow() {
             None,
             Some(json!({
                 "expected_version": 3,
-                "action": "Approve and close",
-                "resolution": "fixed"
+                "action": "Approve revision"
             })),
         ),
     )
@@ -1001,8 +1003,7 @@ async fn end_to_end_local_session_cors_envelopes_and_issue_tracking_workflow() {
             Some(&cookie_pair),
             Some(json!({
                 "expected_version": 3,
-                "action": "Approve and close",
-                "resolution": "fixed",
+                "action": "Approve revision",
                 "comment": "Signed off on Rev C print"
             })),
         ),
@@ -1010,6 +1011,7 @@ async fn end_to_end_local_session_cors_envelopes_and_issue_tracking_workflow() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(closed["data"]["issue"]["status"], "closed");
+    assert_eq!(closed["data"]["issue"]["resolution"], "approved");
 
     // Stale CAS version on PATCH returns 409 CONCURRENCY_CONFLICT.
     let (st, _, conflict) = send_json(

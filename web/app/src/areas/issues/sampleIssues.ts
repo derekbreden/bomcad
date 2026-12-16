@@ -3,12 +3,14 @@ import type {
   IssueProject, IssueRecord, IssueRelation, IssueSprint, IssueWorkflow, SprintVelocityEntry, TransitionIssueRequest, issuesApi,
 } from "../../api/issuesClient";
 import { sampleCompanies } from "../../lib/studios";
+import type { QuoteStudy } from "../engineering/quoteStudy";
 import type { TenantMemberDto } from "../../types/domain";
 import { listSampleIssues } from "./sampleIssueList";
 import seed from "../../../../../crates/samples/src/software_project.json";
 
 import decisions from "../../../../../crates/samples/src/decision_projects.json";
 import presets from "../../../../../crates/issues/workflows.json";
+import { affectedOrders, isReviewWorkflow, reviewEntries, reviewMatches, reviewSnapshot, reviewedStudy } from "./engineeringReview";
 import { blockerText, needsBlockerCleared, startsHere } from "./ticketActions";
 
 type BoardActions = Pick<typeof issuesApi,
@@ -35,18 +37,18 @@ function activity(detail: IssueDetail, action: string, field?: string, before?: 
   });
 }
 
-function addComment(detail: IssueDetail, body: string, author: string, internal = false) {
+function addComment(detail: IssueDetail, body: string, author: string, internal = false, at = now()) {
   const comment: IssueComment = {
     id: String(detail.comments.length + 1), issue_key: detail.issue.key, author_id: author, author_name: author,
-    body, internal_only: internal, created_at: now(), updated_at: now(),
+    body, internal_only: internal, created_at: at, updated_at: at,
   };
   detail.comments.push(comment);
   activity(detail, "commented", undefined, null, null, author);
   return comment;
 }
 
-export function sampleIssues(today: string) {
-  const company = sampleCompanies.local_service.code;
+export function sampleIssues(today: string, profile: "hardware_d2c" | "local_service" = "local_service") {
+  const company = sampleCompanies[profile].code;
   const projects: IssueProject[] = [];
   const sprints: IssueSprint[] = [];
   const velocity = new Map<string, SprintVelocityEntry[]>();
@@ -144,7 +146,7 @@ export function sampleIssues(today: string) {
   const addIssue = (input: CreateIssueRequest, status?: string) => {
     const project = projectFor(input.project_key);
     const key = project.key + "-" + project.next_issue_number;
-    const { initial_links = [], ...fields } = input;
+    const { initial_links = [], ...fields } = structuredClone(input);
     const detail: IssueDetail = {
       issue: {
         description: "", priority: "medium", issue_type: "task", logged_minutes: 0, labels: [], components: [], custom_fields: {},
@@ -159,6 +161,21 @@ export function sampleIssues(today: string) {
       detail.issue.sprint_id = projectSprints(project.key).find((s) => s.id === parent.sprint_id && s.state !== "completed")?.id ?? null;
     }
     validate(detail.issue);
+    if ("review_log" in detail.issue.custom_fields) throw new Error("Only a review action can record a decision.");
+    const study = detail.issue.custom_fields.change_study as QuoteStudy | undefined;
+    if (study) {
+      if (!isReviewWorkflow(project.workflow) || detail.issue.issue_type !== "change_request" || study.company !== company ||
+          study.ticketId || !detail.issue.description.trim() || !study.components.length || !study.change.trim() ||
+          !study.toRevision.trim() || study.toRevision === study.fromRevision) {
+        throw new Error("Submit a complete change study to an engineering changes project.");
+      }
+      detail.issue.custom_fields.change_study = reviewSnapshot(study);
+      if (!initial_links.some(link => link.kind === "domain_entity" && link.entity_kind === "part" && link.entity_id === study.partId)) {
+        initial_links.push({ kind: "domain_entity", entity_kind: "part", entity_id: study.partId, label: study.partName });
+      }
+      const existing = details.find(item => reviewMatches(item.issue, study));
+      if (existing) throw new Error("This change is already on " + existing.issue.key + ".");
+    }
     activity(detail, "created");
     setStatus(detail, status ?? project.workflow.statuses.find((s) => s.is_initial)!.key);
     if (!open(detail.issue)) detail.issue.resolution = status === "resolved" ? "done" : "fixed";
@@ -186,11 +203,23 @@ export function sampleIssues(today: string) {
     }
     if (step.require_comment && !request.comment?.trim()) throw new Error("Add a note for this action.");
     if (request.comment && new TextEncoder().encode(request.comment.trim()).length > 16000) throw new Error("Shorten the note to 16,000 bytes or fewer.");
+    const at = now();
+    const study = reviewedStudy(issue);
+    if (study) {
+      const note = request.comment?.trim() ?? "";
+      if (step.name === "Approve one order") {
+        const [order, ...reason] = note.split("\n");
+        if (!affectedOrders(study).includes(order) || !reason.join("").trim()) {
+          throw new Error("Choose one affected order and explain the exception.");
+        }
+      }
+      issue.custom_fields.review_log = [...reviewEntries(issue), { action: step.name, by: "You", actorId: "You", at, note }];
+    }
     activity(detail, "transitioned", step.name, issue.status, step.to);
     setStatus(detail, step.to);
     issue.resolution = open(issue) ? null : step.outcome ?? request.resolution ?? "done";
     issue.version++;
-    if (request.comment?.trim()) addComment(detail, request.comment.trim(), "You");
+    if (request.comment?.trim()) addComment(detail, request.comment.trim(), "You", false, at);
     refreshActions();
     return read(detail);
   };
@@ -202,6 +231,9 @@ export function sampleIssues(today: string) {
       checkVersion(project, expected_version);
       if ((patch.workflow ?? project.workflow).transitions.some((step) => step.lead_only) && patch.lead_id === null) {
         throw new Error("Choose a project lead to sign off decisions.");
+      }
+      if (patch.workflow && !isReviewWorkflow(patch.workflow) && projectIssues(key).some(reviewedStudy)) {
+        throw new Error("Keep the engineering review actions on this project.");
       }
       Object.assign(project, patch, { version: project.version + 1, updated_at: now() });
       refreshActions();
@@ -281,6 +313,11 @@ export function sampleIssues(today: string) {
       const issue = detail.issue;
       checkVersion(issue, expected_version);
       const updated = { ...issue, ...patch, logged_minutes: issue.logged_minutes + add_logged_minutes, version: issue.version + 1, updated_at: now() };
+      if ((patch.custom_fields && (patch.custom_fields.change_study !== issue.custom_fields.change_study ||
+          patch.custom_fields.review_log !== issue.custom_fields.review_log)) || (reviewedStudy(issue) &&
+          (issue.title !== updated.title || issue.description !== updated.description || issue.issue_type !== updated.issue_type))) {
+        throw new Error("Return the study for revision to request a new proposal.");
+      }
       validate(updated);
       for (const field of Object.keys(patch) as (keyof IssueRecord)[]) {
         if (issue[field] !== updated[field]) activity(detail, "updated", field, issue[field], updated[field]);
@@ -298,7 +335,11 @@ export function sampleIssues(today: string) {
     },
     removeLink: async (_, key, id) => {
       const detail = find(key);
-      if (!detail.links.some((link) => link.id === id)) return { deleted: false };
+      const target = detail.links.find(link => link.id === id)?.target;
+      if (!target) return { deleted: false };
+      if (target.kind === "domain_entity" && target.entity_kind === "part" && reviewedStudy(detail.issue)?.partId === target.entity_id) {
+        throw new Error("The assembly link belongs to this change study.");
+      }
       for (const d of details) d.links = d.links.filter((link) => link.id !== id);
       activity(detail, "unlinked");
       refreshActions();
@@ -306,31 +347,35 @@ export function sampleIssues(today: string) {
     },
   };
 
-  const project = addProject(seed.project as Omit<CreateProjectRequest, "company">);
-  const date = (offset: number) => {
-    const day = new Date(today);
-    day.setUTCDate(day.getUTCDate() + (5 - day.getUTCDay() + 7) % 7 + offset);
-    return day.toISOString().slice(0, 10);
-  };
-  seed.sprints.forEach((item, n) => {
-    const sprint = addSprint(project.key, { ...item, start_date: date(n * 7 - 4), end_date: date(n * 7) });
-    if (!n) Object.assign(sprint, { state: "active", started_at: now() });
-  });
   const names = new Set(["You"]);
-  for (const { status, sprint, comment, ...fields } of seed.issues) {
-    const planned = sprint != null ? sprints[sprint] : undefined;
-    const detail = addIssue({
-      ...fields, labels: fields.labels.map((label) => label.toLowerCase()),
-      project_key: project.key, sprint_id: planned?.id, due_date: planned?.end_date,
-    } as CreateIssueRequest, status);
-    if (fields.assignee_id) names.add(fields.assignee_id);
-    if (comment) addComment(detail, comment, fields.assignee_id ?? "You");
-  }
-  for (const board of decisions) {
-    const project = addProject(board.project as Omit<CreateProjectRequest, "company">);
-    for (const { steps, ...ticket } of board.tickets) {
-      const detail = addIssue({ ...ticket, project_key: project.key });
-      for (const step of steps) transition(detail, { ...step, expected_version: detail.issue.version });
+  if (profile === "hardware_d2c") {
+    addProject({ key: "ENG", name: "Engineering changes", workflow_preset: "engineering_quality" });
+  } else {
+    const project = addProject(seed.project as Omit<CreateProjectRequest, "company">);
+    const date = (offset: number) => {
+      const day = new Date(today);
+      day.setUTCDate(day.getUTCDate() + (5 - day.getUTCDay() + 7) % 7 + offset);
+      return day.toISOString().slice(0, 10);
+    };
+    seed.sprints.forEach((item, n) => {
+      const sprint = addSprint(project.key, { ...item, start_date: date(n * 7 - 4), end_date: date(n * 7) });
+      if (!n) Object.assign(sprint, { state: "active", started_at: now() });
+    });
+    for (const { status, sprint, comment, ...fields } of seed.issues) {
+      const planned = sprint != null ? sprints[sprint] : undefined;
+      const detail = addIssue({
+        ...fields, labels: fields.labels.map((label) => label.toLowerCase()),
+        project_key: project.key, sprint_id: planned?.id, due_date: planned?.end_date,
+      } as CreateIssueRequest, status);
+      if (fields.assignee_id) names.add(fields.assignee_id);
+      if (comment) addComment(detail, comment, fields.assignee_id ?? "You");
+    }
+    for (const board of decisions) {
+      const project = addProject(board.project as Omit<CreateProjectRequest, "company">);
+      for (const { steps, ...ticket } of board.tickets) {
+        const detail = addIssue({ ...ticket, project_key: project.key });
+        for (const step of steps) transition(detail, { ...step, expected_version: detail.issue.version });
+      }
     }
   }
   const members: TenantMemberDto[] = [...names].map((name) => ({

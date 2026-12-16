@@ -2,6 +2,8 @@ import { ArrowRight, Check } from "lucide-react";
 import { inBrowserSample } from "../../lib/browserSample";
 import { useJobs, workBoard } from "./work";
 import { issueLink } from "./ticketAddress";
+import { EngineeringDecision } from "./EngineeringDecision";
+import { affectedOrders, reviewedStudy, reviewEntries, reviewStatus } from "./engineeringReview";
 import { startsHere } from "./ticketActions";
 import "./work.css";
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -100,13 +102,14 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
   const jobs = useJobs(visitLinks.length > 0);
   const [expanded, setExpanded] = useState(false);
   const [commenting, setCommenting] = useState(false);
-  const compact = visitLinks.length > 0 || project?.workflow.statuses.some(({ key }) =>
+  const study = issue && reviewedStudy(issue);
+  const compact = !!study || visitLinks.length > 0 || project?.workflow.statuses.some(({ key }) =>
     key === "resolved" || key === "follow_up" || key === "decision");
 
   const [drafts, setDrafts] = useState({ title: "", description: "", parent: "", points: "", estimate: "" });
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [copyAddress, setCopyAddress] = useState("");
-  const [transitionPrompt, setTransitionPrompt] = useState<{ version: number; transition: WorkflowTransition; resolution: IssueResolution; comment: string } | null>(null);
+  const [transitionPrompt, setTransitionPrompt] = useState<{ version: number; transition: WorkflowTransition; order?: string; resolution: IssueResolution; comment: string } | null>(null);
   const [linkForm, setLinkForm] = useState(INITIAL_LINK_FORM);
   const linkText = linkForm.targetKey.trim();
   const searchIssues = useQuery({
@@ -195,7 +198,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
       });
       setTransitionPrompt(null);
       const outcome = updated.issue.resolution;
-      const result = outcome && outcome !== "done" ? RESOLUTION_LABELS[outcome] : formatIssueStatusLabel(updated.issue.status, statusNames);
+      const result = study ? reviewStatus(updated.issue) : outcome && outcome !== "done" ? RESOLUTION_LABELS[outcome] : formatIssueStatusLabel(updated.issue.status, statusNames);
       pushToast({ tone: "ok", title: `${updated.issue.key} · ${result}` });
       return updated;
     });
@@ -211,7 +214,8 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
   };
 
   const staleDecision = transitionPrompt && transitionPrompt.version !== issue?.version;
-  const canConfirm = transitionPrompt && !busyAction && !staleDecision &&
+  const limited = !!study && transitionPrompt?.transition.outcome === "limited_approval";
+  const canConfirm = transitionPrompt && (!limited || !!transitionPrompt.order) && !busyAction && !staleDecision &&
     (!transitionPrompt.transition.require_comment || Boolean(transitionPrompt.comment.trim()));
   const handleConfirmTransition = (ev: React.FormEvent) => {
     ev.preventDefault();
@@ -219,7 +223,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
     executeTransition(
       transitionPrompt.transition,
       transitionPrompt.transition.require_resolution ? transitionPrompt.resolution : null,
-      transitionPrompt.comment.trim() || null,
+      limited ? transitionPrompt.order + "\n" + transitionPrompt.comment.trim() : transitionPrompt.comment.trim() || null,
     );
   };
 
@@ -370,7 +374,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
     {Array.from(new Set(issue?.blocked_by)).map((key) => /^[A-Z][A-Z0-9]+-\d+$/.test(key)
       ? <button className="btn-link work-hold" key={key} onClick={() => onSelectIssue(key)}>Waiting on {key}</button>
       : <span className="work-hold" key={key}>Waiting on {key}</span>)}
-    {leadDecision && <span className="cell-muted">Decision by {resolveIssueMemberName(project?.lead_id, memberNames, "project lead")}</span>}
+    {leadDecision && !study && <span className="cell-muted">Decision by {resolveIssueMemberName(project?.lead_id, memberNames, "project lead")}</span>}
   </>;
   const concise = compact && !expanded;
   const resolutions = visibleTransitions.filter((tr) => tr.to === "resolved");
@@ -380,8 +384,9 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
         const quickResolve = concise && tr.name === "Resolve ticket" && tr.to === "resolved" && resolutions.length === 1 &&
           tr.require_resolution && !tr.require_comment && !tr.lead_only && !tr.human_only;
         const active = transitionPrompt?.transition.name === tr.name;
+        const recommended = study && !transitionPrompt && (tr.name === "Record verification" || tr.name === "Approve revision");
         return (
-          <button type="button" key={tr.name} className={active || quickResolve ? "btn btn-primary" : "btn"}
+          <button type="button" key={tr.name} className={active || quickResolve || recommended ? "btn btn-primary" : "btn"}
             disabled={Boolean(busyAction)}
             onClick={() => quickResolve ? executeTransition(tr, "done") : handleTransitionClick(tr)}>
             {quickResolve && <Check size={14} />}{tr.name}
@@ -393,9 +398,18 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
     {transitionPrompt && visibleTransitions.some((tr) => tr.name === transitionPrompt.transition.name) && (
       <form onSubmit={handleConfirmTransition} style={{ ...SUBTLE_BOX, display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px" }}>
         <span style={{ fontSize: "13px", fontWeight: 600, color: "var(--text-primary)" }}>
-          {transitionPrompt.transition.name} → {formatIssueStatusLabel(transitionPrompt.transition.to, statusNames)}
-          {transitionPrompt.transition.outcome && " · " + RESOLUTION_LABELS[transitionPrompt.transition.outcome]}
+          {transitionPrompt.transition.name} · {study
+            ? study.partId + " · Rev " + study.toRevision + " · " + study.quantity + " " + study.unit
+            : formatIssueStatusLabel(transitionPrompt.transition.to, statusNames)}
+          {!study && transitionPrompt.transition.outcome && " · " + RESOLUTION_LABELS[transitionPrompt.transition.outcome]}
         </span>
+        {limited && study && <label style={{ ...COL, flexBasis: "100%" }}>Exception applies to
+          <select className="select" value={transitionPrompt.order ?? ""} required
+            onChange={ev => setTransitionPrompt(p => p && { ...p, order: ev.target.value })}>
+            <option value="">Choose an affected order</option>
+            {affectedOrders(study).map(id => <option key={id} value={id}>{id}</option>)}
+          </select>
+        </label>}
         {transitionPrompt.transition.require_resolution && (
           <select className="select inline-select" aria-label="Resolution" value={transitionPrompt.resolution} onChange={(ev) => setTransitionPrompt((p) => (p ? { ...p, resolution: ev.target.value as IssueResolution } : p))}>
             {RESOLUTION_OPTIONS.map((res) => <option key={res} value={res}>{RESOLUTION_LABELS[res]}</option>)}
@@ -403,13 +417,15 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
         )}
         {transitionPrompt.transition.require_comment && (
           <label style={{ ...COL, flexBasis: "100%", fontSize: "13px" }}>
-            {actionEvidence(transitionPrompt.transition.name)}
+            {limited ? "Reason for this exception" : actionEvidence(transitionPrompt.transition.name)}
             <textarea className="textarea" autoFocus rows={2} value={transitionPrompt.comment} required
               onChange={(ev) => setTransitionPrompt((p) => (p ? { ...p, comment: ev.target.value } : p))} />
           </label>
         )}
         {staleDecision && <span className="work-hold" role="alert">This ticket changed. Review it and choose an action again.</span>}
-        <button type="submit" className="btn btn-primary btn-xs" data-testid="issue-transition-confirm-btn" disabled={!canConfirm}>Confirm</button>
+        <button type="submit" className="btn btn-primary btn-xs" data-testid="issue-transition-confirm-btn" disabled={!canConfirm}>
+          {study && transitionPrompt.transition.outcome === "approved" ? "Approve Rev " + study.toRevision : "Confirm"}
+        </button>
         <button type="button" className="btn btn-ghost btn-xs" onClick={() => setTransitionPrompt(null)}>Cancel</button>
       </form>
     )}
@@ -419,9 +435,11 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
     const done = issue.status_category === "done";
     const linkedJobs = visitLinks.map((link) => jobs.data?.find((job) => job.visit.visit_id === link.entity_id));
     return (
-      <DrawerModal open onClose={onClose} title={issue.title} subtitle={`${issue.key} · ${project?.name ?? issue.project_key}`}
-        variant="drawer" width="md" testId="issue-detail-drawer">
-        <article className="work-detail">
+      <DrawerModal open onClose={onClose} title={study ? study.partId + " · Rev " + (study.fromRevision || "—") + " → " + study.toRevision : issue.title} subtitle={`${issue.key} · ${project?.name ?? issue.project_key}`}
+        variant="drawer" width={study ? "lg" : "md"} testId="issue-detail-drawer">
+        <article className={study ? "work-detail study-ticket" : "work-detail"}>
+          {study ? <EngineeringDecision detail={detail} study={study} onSelect={onSelectIssue}
+            lead={resolveIssueMemberName(project?.lead_id, memberNames, "Project lead")} /> : <>
           <div className="work-row">
             <strong className={done ? "work-state" : "work-hold"}>
               {linkedJobs[0]?.customer && linkedJobs[0].customer + " · "}
@@ -432,7 +450,14 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
             {linkButton}
           </div>
           {issue.description && <p>{issue.description}</p>}
-          {detail.comments.map((c) => (
+          </>}
+          {study && issue.blocked_by.length > 0 && <div className="work-row">{requirements}</div>}
+          {study && detail.attachments.map(file => <button type="button" key={file.id} className="btn-link"
+            onClick={() => void handleDownloadAttachment(file.id, file.filename)}>
+            <Download size={14} /> {file.filename} · {formatAttachmentBytes(file.size_bytes)}
+          </button>)}
+          {detail.comments.filter(c => !study || !reviewEntries(issue).some(e =>
+            e.note === c.body && e.actorId === c.author_id && e.at === c.created_at)).map((c) => (
             <div className="work-note" key={c.id}>
               <small>{c.author_name} · {formatShortIssueDate(c.created_at)}{c.internal_only ? " · Internal" : ""}</small>
               <p>{c.body}</p>
@@ -460,7 +485,15 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
               <button className="btn btn-primary" disabled={Boolean(busyAction) || !comment.body.trim()}>Post comment</button>
             </div>
           </form>}
-          <button className="btn-link" style={{ justifySelf: "start" }} onClick={() => setExpanded(true)}>All ticket details <ArrowRight size={14} /></button>
+          <div className="work-row">
+            <button className="btn-link" onClick={() => setExpanded(true)}>All ticket details <ArrowRight size={14} /></button>
+            {study && canWrite && !inBrowserSample && <>
+              <input ref={fileInputRef} type="file" hidden onChange={(ev) => void handleUploadAttachment(ev.target.files?.[0])} />
+              <button className="btn-link" disabled={Boolean(busyAction)} onClick={() => fileInputRef.current?.click()}>
+                <Paperclip size={13} /> Attach evidence</button>
+            </>}
+            {study && linkButton}
+          </div>
         </article>
       </DrawerModal>
     );
@@ -497,14 +530,15 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
               </div>
               {linkButton}
             </div>
-            {actions}
+            {study ? <button type="button" className="btn-link" style={{ alignSelf: "start" }}
+              onClick={() => setExpanded(false)}>Review the change <ArrowRight size={14} /></button> : actions}
           </div>
 
           <div style={{ display: "flex", flexWrap: "wrap", gap: "18px", alignItems: "flex-start" }}>
             <div style={{ flex: "999 1 400px", minWidth: 0, display: "flex", flexDirection: "column", gap: "14px" }}>
               {/* Title and description */}
               <div style={{ ...COL, gap: "6px" }}>
-                {canWrite ? (
+                {canWrite && !study ? (
                   <>
                     <input
                       className="input"
@@ -647,7 +681,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
                               </>
                             )}
                           </div>
-                          {canWrite && (
+                          {canWrite && !(study && target.kind === "domain_entity" && target.entity_kind === "part" && target.entity_id === study.partId) && (
                             <button type="button" className="btn btn-icon btn-ghost" style={{ opacity: 0.45 }} aria-label="Remove link" title="Remove link" disabled={Boolean(busyAction)} onClick={() => void runAction("Remove link", async () => { await workBoard.removeLink(tenant, issue.key, link.id); })}>
                               <X size={13} />
                             </button>
@@ -844,7 +878,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
               </MetaRow>
 
               <MetaRow label="Type">
-                {canWrite ? (
+                {canWrite && !study ? (
                   <select className="select" aria-label="Ticket type" value={issue.issue_type} disabled={Boolean(busyAction)} onChange={(ev) => void patchIssue({ issue_type: ev.target.value as IssueType }, "Update type")}>
                     {ISSUE_TYPE_OPTIONS.map((t) => <option key={t} value={t}>{ISSUE_TYPE_LABELS[t]}</option>)}
                   </select>

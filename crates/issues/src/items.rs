@@ -120,7 +120,7 @@ impl IssueEngine {
     pub fn create_issue(
         db: &TenantDb,
         actor: &Actor,
-        req: CreateIssueRequest,
+        mut req: CreateIssueRequest,
     ) -> ErpResult<IssueDetail> {
         let title = validate_non_empty(&req.title, "issue title", 240)?;
         validate_optional_points(req.story_points)?;
@@ -139,6 +139,8 @@ impl IssueEngine {
                 )));
             }
 
+            crate::review::check_submission(tx, &project, &mut req)?;
+            let assembly = crate::review::assembly_link(&req);
             let initial = initial_status(&project.workflow)?;
             let parent_key = clean_optional(req.parent_key.as_deref())
                 .map(|s| s.to_ascii_uppercase());
@@ -231,7 +233,7 @@ impl IssueEngine {
                 now,
             )?;
 
-            for target in &req.initial_links {
+            for target in req.initial_links.iter().chain(assembly.iter()) {
                 insert_link_in_tx(tx, &issue_key, target, actor, now)?;
             }
 
@@ -276,6 +278,7 @@ impl IssueEngine {
                 });
             }
 
+            crate::review::check_edit(&issue, &req)?;
             let mut changed = false;
             let mut issue_type_changed = false;
 
@@ -607,7 +610,7 @@ impl IssueEngine {
         let now = Utc::now();
         let transitioned_key = db.with_writer_tx(|tx| {
             ensure_issues_schema(tx)?;
-            let issue = load_issue(tx, issue_key)?;
+            let mut issue = load_issue(tx, issue_key)?;
             ensure_company_scope(actor, &issue.company, "transition_issue")?;
             if issue.version != req.expected_version {
                 return Err(ErpError::ConcurrencyConflict {
@@ -619,6 +622,7 @@ impl IssueEngine {
 
             let project = load_project(tx, &issue.project_key)?;
             let validated = validate_transition(&project, &issue, actor, &req)?;
+            crate::review::record_review(&mut issue, actor, &req, now)?;
 
             let next_version = issue.version + 1;
             let resolved_at = if validated.target_status.category == StatusCategory::Done {
@@ -631,7 +635,7 @@ impl IssueEngine {
             tx.execute(
                 "UPDATE issues_items \
                  SET status = ?1, status_category = ?2, resolution = ?3, \
-                     resolved_at = ?4, version = ?5, updated_at = ?6 \
+                     resolved_at = ?4, version = ?5, updated_at = ?6, custom_fields_json = ?8 \
                  WHERE issue_key = ?7",
                 params![
                     &validated.target_status.key,
@@ -641,6 +645,7 @@ impl IssueEngine {
                     next_version as i64,
                     format_utc(now),
                     &issue.key,
+                    serde_json::to_string(&issue.custom_fields)?,
                 ],
             )?;
 

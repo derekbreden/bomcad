@@ -12,12 +12,14 @@ pub mod model;
 mod projects;
 pub mod query;
 mod relations;
+mod review;
 pub mod schema;
 mod store;
 pub mod workflow;
 
 pub use engine::IssueEngine;
 pub use relations::LinkedIssue;
+pub use review::require_study_approval;
 pub use model::{
     AddAttachmentRequest, AddCommentRequest, AddLinkRequest, BoardColumn, BoardKind, BoardView,
     CompleteSprintRequest, CreateIssueRequest, CreateProjectRequest, CreateSprintRequest, Issue,

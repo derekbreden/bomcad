@@ -1,0 +1,127 @@
+import { useQueryClient } from "@tanstack/react-query";
+import { ArrowRight, ArrowUpRight, CheckCircle2, RotateCcw, XCircle } from "lucide-react";
+import type { IssueDetail } from "../../api/issuesClient";
+import { formatMoney, formatShortDate, formatSignedMoney } from "../../lib/format";
+import { emitNavHints } from "../../lib/navHints";
+import { useAppState } from "../../state/AppStateContext";
+import type { QuoteStudy } from "../engineering/quoteStudy";
+import { restoreKey } from "./StudyReview";
+import { useReviewQuotes } from "./reviewQuotes";
+import { affectedOrders, reviewEntries, reviewStatus } from "./engineeringReview";
+
+const recorded = (at: string) => new Date(at).toLocaleString(undefined, {
+  month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit",
+});
+const cost = (value: number | null) => value == null ? "Pending" : formatMoney(value);
+
+function decisionLabel(action: string, revision: string) {
+  switch (action) {
+    case "Investigate": return "Investigation started";
+    case "Record verification": return "Verification recorded";
+    case "Approve revision": return "Approved Rev " + revision;
+    case "Approve one order": return "Exception for one order";
+    case "Reject revision": return "Rejected Rev " + revision;
+    case "Return for revision": return "Changes requested";
+    case "Reopen": return "Reopened for verification";
+    default: return action;
+  }
+}
+
+interface Props {
+  detail: IssueDetail;
+  study: QuoteStudy;
+  lead: string;
+  onSelect: (key: string) => void;
+}
+
+export function EngineeringDecision({ detail, study, lead, onSelect }: Props) {
+  const { issue, links, activity } = detail;
+  const client = useQueryClient();
+  const { activeTenant, navigate } = useAppState();
+  const { id: quote, ids, select, restored } = useReviewQuotes(issue.key, study);
+  const {
+    bomId, company, currentMaterialCost, materialCost, partId, fromRevision, toRevision, quantity, evidence: e,
+  } = study;
+  const signed = reviewEntries(issue);
+  const returned = issue.status === "returned";
+  const author = activity.find(entry => entry.action === "created")?.actor_name;
+  const goToStudy = () => {
+    if (!e) return;
+    client.setQueryData(restoreKey(activeTenant, company, bomId), { ...restored, ticketId: issue.key });
+    emitNavHints({ "bomcad.materials.tab": "change", "bomcad.materials.assembly": bomId, "bomcad.materials.component": e.currentPart });
+    navigate("eng.materials");
+  };
+  const goToQuote = () => {
+    if (!quote) return;
+    emitNavHints({ "bomcad.sales.focusQuoteId": quote });
+    navigate("ops.quotes");
+  };
+  return <section className="engineering-decision" aria-label="Engineering review">
+    <div className="work-row">
+      <strong className={issue.resolution === "approved" ? "work-state" : "work-hold"}>{reviewStatus(issue)}</strong>
+      {issue.status_category !== "done" && <span>Approving lead · {lead}</span>}
+      {quote && <span className="drawer-actions-row">
+        {ids.length > 1 && <select className="select inline-select" aria-label="Linked quote" value={quote}
+          onChange={ev => select(ev.target.value)}>{ids.map(id => <option key={id}>{id}</option>)}</select>}
+        <button type="button" className="btn" onClick={goToQuote}>Return to quote <ArrowRight size={14} /></button>
+      </span>}
+    </div>
+    <div>
+      <h3>{study.partName || partId}</h3>
+      <p>{e?.reason || issue.description.split("\n")[0]}</p>
+      <small>Submitted {author && "by " + author} · {recorded(issue.created_at)}</small>
+    </div>
+    <section className="review-comparison" aria-label="Current and proposed revisions">
+      <div>
+        <small>Current · Rev {fromRevision || "—"}</small>
+        {e && <><strong>{e.currentPart}</strong><span>{e.currentQty} {e.unit} {e.basis}</span></>}
+        <span>{cost(currentMaterialCost)} in materials</span>
+      </div>
+      <ArrowRight size={17} aria-hidden />
+      <div>
+        <small>Proposed · Rev {toRevision}</small>
+        {e && <><strong>{e.proposedPart}</strong><span>{e.proposedQty} {e.unit} {e.basis}</span></>}
+        <span>{cost(materialCost)} in materials</span>
+      </div>
+    </section>
+    <div className="work-row">
+      <div>Batch of {quantity} {study.unit} · {formatShortDate(study.effectiveDate, true)}
+        {study.plant && " · " + study.plant}</div>
+      {currentMaterialCost !== null && materialCost !== null &&
+        <strong>{formatSignedMoney(materialCost - currentMaterialCost)} per batch</strong>}
+    </div>
+    {!e && <p>{study.change}</p>}
+    {e?.measurement && <div className="work-note"><strong>Model check</strong><p>{e.measurement}</p></div>}
+    {e?.shortages && <p><strong className="work-hold">Supply to check</strong> · {e.shortages}</p>}
+    {e && <p>{[e.orderImpact, ...affectedOrders(study)].filter(Boolean).join(" · ")}</p>}
+    <div className="work-row">
+      <details>
+        <summary>{study.components.length} {study.components.length === 1 ? "component" : "components"} for this batch</summary>
+        <dl>{study.components.map(c => <div key={c.part_id + c.unit}>
+          <dt>{c.part_id}</dt><dd>{c.qty_required} {c.unit}</dd>
+        </div>)}</dl>
+      </details>
+      {e && <button type="button" className={returned ? "btn btn-primary" : "btn-link"} onClick={goToStudy}>
+        {returned ? "Revise in BOM" : "Open change study"} <ArrowUpRight size={13} />
+      </button>}
+    </div>
+    {links.map(({ id, target }) => target.kind === "issue" && ["causes", "caused_by"].includes(target.relation)
+      ? <button type="button" key={id} className="btn-link" onClick={() => onSelect(target.target_key)}>
+        {target.relation === "causes" ? "Revised proposal" : "Previous proposal"} · {target.target_key}
+      </button> : null)}
+    {signed.length > 0 && <ol className="review-signatures" aria-label="Verification and decision history">
+      {signed.map(entry => {
+        const Icon = entry.action === "Reject revision" ? XCircle :
+          ["Return for revision", "Reopen"].includes(entry.action) ? RotateCcw : CheckCircle2;
+        return <li key={entry.at + entry.action}>
+          <Icon size={16} aria-hidden />
+          <div>
+            <strong>{decisionLabel(entry.action, toRevision)} · {entry.by || entry.actorId}</strong>
+            <small> {recorded(entry.at)}</small>
+            <p>{entry.note}</p>
+          </div>
+        </li>;
+      })}
+    </ol>}
+  </section>;
+}

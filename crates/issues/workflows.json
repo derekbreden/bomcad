@@ -48,23 +48,21 @@
   },
   "engineering_quality": {
     "statuses": [
-      { "key": "triage", "name": "Triage", "category": "todo", "is_initial": true },
+      { "key": "triage", "name": "Submitted", "category": "todo", "is_initial": true },
       { "key": "investigating", "name": "Investigating", "category": "in_progress", "wip_limit": 6 },
-      { "key": "in_design", "name": "In design", "category": "in_progress", "wip_limit": 6 },
-      { "key": "verification", "name": "Verification", "category": "in_progress", "wip_limit": 5 },
-      { "key": "mrb_review", "name": "MRB / CCB review", "category": "in_progress" },
-      { "key": "closed", "name": "Closed", "category": "done" },
+      { "key": "verification", "name": "Lead decision", "category": "in_progress", "wip_limit": 5 },
+      { "key": "returned", "name": "Revision requested", "category": "done" },
+      { "key": "closed", "name": "Approved", "category": "done" },
       { "key": "rejected", "name": "Rejected", "category": "done" }
     ],
     "transitions": [
-      { "name": "Investigate", "from": ["triage", "in_design", "verification"], "to": "investigating" },
-      { "name": "Start design", "from": ["triage", "investigating", "verification", "mrb_review"], "to": "in_design" },
-      { "name": "Submit for verification", "from": ["investigating", "in_design"], "to": "verification" },
-      { "name": "Send to MRB / CCB", "from": ["investigating", "verification"], "to": "mrb_review" },
-      { "name": "Approve and close", "from": ["verification", "mrb_review"], "to": "closed", "require_resolution": true, "human_only": true, "require_comment": true, "lead_only": true },
-      { "name": "Approve one order", "from": ["verification", "mrb_review"], "to": "closed", "outcome": "limited_approval", "human_only": true, "require_comment": true, "lead_only": true },
-      { "name": "Reject", "from": ["triage", "investigating", "mrb_review"], "to": "rejected", "outcome": "declined", "require_comment": true, "human_only": true, "lead_only": true },
-      { "name": "Reopen", "from": ["closed", "rejected"], "to": "triage", "require_comment": true, "human_only": true }
+      { "name": "Record verification", "from": ["triage", "investigating"], "to": "verification", "require_clear": true, "require_comment": true, "human_only": true },
+      { "name": "Investigate", "from": ["triage"], "to": "investigating" },
+      { "name": "Approve revision", "from": ["verification"], "to": "closed", "outcome": "approved", "human_only": true, "require_comment": true, "lead_only": true },
+      { "name": "Approve one order", "from": ["verification"], "to": "closed", "outcome": "limited_approval", "human_only": true, "require_comment": true, "lead_only": true },
+      { "name": "Return for revision", "from": ["triage", "investigating", "verification"], "to": "returned", "require_comment": true, "human_only": true },
+      { "name": "Reject revision", "from": ["triage", "investigating", "verification"], "to": "rejected", "outcome": "declined", "require_comment": true, "human_only": true, "lead_only": true },
+      { "name": "Reopen", "from": ["closed", "rejected"], "to": "triage", "require_comment": true, "human_only": true, "lead_only": true }
     ]
   },
   "software": {

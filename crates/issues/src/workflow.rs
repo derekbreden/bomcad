@@ -201,6 +201,7 @@ pub fn allowed_transitions(
         .iter()
         .filter(|tr| {
             tr.starts_from(&issue.status)
+                && crate::review::action_applies(issue, &tr.name)
                 && tr.permits(project, actor)
                 && !tr.blocked(project, issue)
         })
@@ -224,7 +225,7 @@ pub fn validate_transition<'a>(
         .workflow
         .transitions
         .iter()
-        .filter(|tr| tr.name == request.action && tr.starts_from(&issue.status));
+        .filter(|tr| tr.name == request.action && tr.starts_from(&issue.status) && crate::review::action_applies(issue, &tr.name));
     let Some(chosen) = matches.next().filter(|_| matches.next().is_none()) else {
         return Err(ErpError::Validation(format!(
             "Choose an available action for {}.",

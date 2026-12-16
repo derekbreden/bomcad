@@ -166,7 +166,10 @@ export function actionEvidence(action: string) {
     case "Verify budget": return "Budget and amount available";
     case "Approve purchase": return "Approved amount, currency and conditions";
     case "Decline purchase": return "Reason for declining";
-    case "Approve and close": return "Revision and verification results";
+    case "Record verification": return "What did you check, and what did you find?";
+    case "Approve revision": return "Basis for approving this revision";
+    case "Return for revision": return "What must change before the next review?";
+    case "Reject revision": return "Reason for rejecting this revision";
     case "Approve one order": return "Order number and exception approved";
     case "Record release": return "Version and changes";
     case "Verify delivery": return "Version received and how you verified it";

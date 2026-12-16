@@ -222,6 +222,7 @@ impl IssueEngine {
                             )));
                         }
                     }
+                    crate::review::check_workflow(tx, &project.key, &wf)?;
                     project.workflow = wf;
                     changed = true;
                 }

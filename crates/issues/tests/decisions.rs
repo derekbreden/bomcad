@@ -366,3 +366,208 @@ fn subtask_scheduling_and_name_queries_follow_the_project_board() {
     Tickets::complete_sprint(&db, &user, "APP", &friday.id, Default::default()).unwrap();
     assert!(create(child("Late finding")).sprint_id.is_none());
 }
+
+fn change_study() -> Value {
+    json!({
+        "tenant": "fabrication", "company": "US01", "plant": "A1", "effectiveDate": "2026-12-15",
+        "bomId": "ASSEMBLY-001", "partId": "SENSOR", "partName": "Rain gauge", "unit": "ea",
+        "fromRevision": "B", "toRevision": "C", "change": "Double the bracket count", "quantity": 10,
+        "currentMaterialCost": 50, "materialCost": 75, "unitPrice": "12.00", "targetMargin": 30,
+        "components": [{"part_id": "BRACKET", "qty_required": "20", "unit": "ea"}],
+        "evidence": {
+            "effectiveDate": "2026-12-15", "currentPart": "BRACKET", "proposedPart": "BRACKET",
+            "currentQty": "1", "proposedQty": "2", "unit": "ea", "basis": "per assembly",
+            "reason": "Spread the load", "measurement": "2 mm clearance", "shortages": "",
+            "orderImpact": "1 work order", "workOrders": ["WO-250"], "salesOrders": []
+        }
+    })
+}
+
+fn review_request(study: &Value) -> Value {
+    json!({
+        "project_key": "ENG", "issue_type": "change_request", "title": "Rain gauge B to C",
+        "description": "Spread the load", "custom_fields": { "change_study": study },
+        "initial_links": [{"kind": "domain_entity", "entity_kind": "part", "entity_id": "SENSOR"}]
+    })
+}
+
+fn approval(db: &TenantDb, study: &Value) -> ErpResult<()> {
+    db.with_reader(|conn| {
+        bomcad_issues::require_study_approval(
+            conn,
+            &bomcad_erp_core::CompanyCode::new("US01"),
+            study,
+        )
+    })
+}
+
+#[test]
+fn only_a_recorded_human_verification_and_lead_decision_authorize_the_exact_build() {
+    let db = TenantDb::open_in_memory().unwrap();
+    let lead = actor("Pat", Role::Engineer);
+    let engineer = actor("Mia", Role::Engineer);
+    let agent = actor("Pat", Role::Agent);
+    let study = change_study();
+    assert!(approval(&db, &study).is_err());
+    project(&db, &lead, "ENG", "engineering_quality");
+    let submit = |body| Tickets::create_issue(&db, &engineer, request(body));
+    let mut forged = review_request(&study);
+    forged["custom_fields"]["review_log"] = json!([{"action":"Approve revision","by":"Pat"}]);
+    assert!(submit(forged).is_err());
+
+    let submitted = submit(review_request(&study)).unwrap();
+    let saved = &submitted.issue.custom_fields["change_study"];
+    for field in ["unitPrice", "targetMargin", "description"] {
+        assert!(saved.get(field).is_none());
+    }
+    assert!(
+        Tickets::remove_link(&db, &lead, &submitted.issue.key, &submitted.links[0].id).is_err()
+    );
+    assert!(submit(review_request(&study)).is_err());
+    assert!(take(&db, &lead, &submitted, "Approve revision", "Yes").is_err());
+    assert!(take(&db, &agent, &submitted, "Record verification", "Yes").is_err());
+    assert!(take(&db, &engineer, &submitted, "Record verification", " ").is_err());
+    let verified = take(
+        &db,
+        &engineer,
+        &submitted,
+        "Record verification",
+        "2 mm on the jig",
+    )
+    .unwrap();
+    assert!(take(&db, &agent, &verified, "Approve revision", "Yes").is_err());
+    assert!(take(&db, &engineer, &verified, "Approve revision", "Yes").is_err());
+    assert!(approval(&db, &study).is_err());
+    let approved = take(
+        &db,
+        &lead,
+        &verified,
+        "Approve revision",
+        "Clear for ten units",
+    )
+    .unwrap();
+    let entries = &approved.issue.custom_fields["review_log"];
+    assert_eq!(entries[0]["by"], "Mia");
+    assert_eq!(entries[0]["action"], "Record verification");
+    assert_eq!(entries[1]["actorId"], "Pat");
+    assert_eq!(entries[1]["note"], "Clear for ten units");
+    assert_eq!(entries[1]["action"], "Approve revision");
+    assert_eq!(approved.issue.resolution, Some(Resolution::Approved));
+    approval(&db, &study).unwrap();
+
+    let mut linked = study.clone();
+    linked["ticketId"] = json!("ENG-1");
+    linked["unitPrice"] = json!("15.00");
+    linked["targetMargin"] = json!(50);
+    linked["description"] = json!("Customer wording");
+    approval(&db, &linked).unwrap();
+    for (key, value) in [
+        ("tenant", json!("another")),
+        ("company", json!("US02")),
+        ("ticketId", json!("ENG-8")),
+        ("bomId", json!("NEW")),
+        ("toRevision", json!("D")),
+        ("quantity", json!(20)),
+        ("materialCost", json!(85)),
+        ("plant", json!("B2")),
+        (
+            "components",
+            json!([{"part_id": "BRACKET", "qty_required": "10", "unit": "ea"}]),
+        ),
+    ] {
+        let mut altered = linked.clone();
+        altered[key] = value;
+        assert!(approval(&db, &altered).is_err(), "changed {key}");
+    }
+    let mut different_check = study.clone();
+    different_check["evidence"]["measurement"] = json!("3 mm clearance");
+    assert!(approval(&db, &different_check).is_err());
+    for patch in [
+        json!({"expected_version": 3, "custom_fields": {}}),
+        json!({"expected_version": 3, "custom_fields": {"change_study": different_check, "review_log": entries}}),
+        json!({"expected_version": 3, "issue_type": "task"}),
+        json!({"expected_version": 3, "title": "Different proposal"}),
+    ] {
+        assert!(Tickets::update_issue(&db, &lead, "ENG-1", request(patch)).is_err());
+    }
+    let mut rules = preset_workflow(WorkflowPreset::EngineeringQuality);
+    rules
+        .transitions
+        .iter_mut()
+        .find(|t| t.name == "Approve revision")
+        .unwrap()
+        .lead_only = false;
+    assert!(
+        Tickets::update_project(
+            &db,
+            &lead,
+            "ENG",
+            request(json!({
+                "expected_version":1, "workflow": rules
+            }))
+        )
+        .is_err()
+    );
+    approval(&db, &linked).unwrap();
+    let reopened = take(&db, &lead, &approved, "Reopen", "New vibration report").unwrap();
+    assert!(approval(&db, &study).is_err());
+    assert!(approval(&db, &linked).is_err());
+    let rejected = take(
+        &db,
+        &lead,
+        &reopened,
+        "Reject revision",
+        "Failed the new test",
+    )
+    .unwrap();
+    assert_eq!(rejected.issue.resolution, Some(Resolution::Declined));
+    assert!(approval(&db, &linked).is_err());
+}
+
+#[test]
+fn returned_changes_keep_the_evidence_and_one_order_exceptions_cannot_authorize_a_batch() {
+    let db = TenantDb::open_in_memory().unwrap();
+    let lead = actor("Pat", Role::Engineer);
+    project(&db, &lead, "ENG", "engineering_quality");
+    let mut study = change_study();
+    let original = Tickets::create_issue(&db, &lead, request(review_request(&study))).unwrap();
+    let returned = take(&db, &lead, &original, "Return for revision", "Check stock").unwrap();
+    assert_eq!(returned.issue.status, "returned");
+    assert!(returned.allowed_transitions.is_empty());
+    assert!(approval(&db, &study).is_err());
+    study["evidence"]["reason"] = json!("Spare brackets are in stock");
+    let mut next = review_request(&study);
+    next["initial_links"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"kind":"issue","target_key":"ENG-1","relation":"caused_by"}));
+    let revised = Tickets::create_issue(&db, &lead, request(next)).unwrap();
+    assert_eq!(revised.issue.key, "ENG-2");
+    let first = Tickets::get_issue(&db, &lead, "ENG-1").unwrap();
+    assert_eq!(
+        first.issue.custom_fields["change_study"]["evidence"]["reason"],
+        "Spread the load"
+    );
+    assert_eq!(first.links.len(), 2);
+    let verified = take(
+        &db,
+        &lead,
+        &revised,
+        "Record verification",
+        "2 mm confirmed",
+    )
+    .unwrap();
+    for wrong in ["WO-111\nTest run", "WO-250", "Only for the first unit"] {
+        assert!(take(&db, &lead, &verified, "Approve one order", wrong).is_err());
+    }
+    let limited = take(
+        &db,
+        &lead,
+        &verified,
+        "Approve one order",
+        "WO-250\nOne test run",
+    )
+    .unwrap();
+    assert_eq!(limited.issue.resolution, Some(Resolution::LimitedApproval));
+    assert!(approval(&db, &study).is_err());
+}

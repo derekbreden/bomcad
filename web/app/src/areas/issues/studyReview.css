@@ -1,0 +1,65 @@
+.study-review {
+  border: 1px solid var(--line-default);
+  border-radius: 8px;
+  padding: 12px;
+  display: grid;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+.study-review h3, .study-review-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin: 0;
+}
+.study-review h3 {
+  font-size: 14px;
+  color: var(--ink-primary);
+  font-weight: 600;
+}
+.study-review-row { justify-content: space-between; flex-wrap: wrap; }
+.study-review label { display: grid; gap: 4px; }
+.study-review .btn { justify-self: start; }
+.study-review [role="alert"] { color: var(--err-ink); }
+
+.work-detail.study-ticket {
+  gap: 14px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.engineering-decision {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr);
+  font-variant-numeric: tabular-nums;
+}
+.engineering-decision > .btn-link { justify-self: start; }
+.engineering-decision :is(button,summary) { display: inline-flex; align-items: center; gap: 4px; }
+.engineering-decision summary { display: list-item; color: var(--accent-ink); font-weight: 550; cursor: pointer; }
+.engineering-decision details[open] { flex: 1 0 100%; }
+.engineering-decision dl > div { display: flex; justify-content: space-between; border-bottom: 1px solid var(--line-subtle); padding: 6px 0; }
+.engineering-decision dd { font-weight: 550; text-align: right; }
+.review-comparison {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  gap: 12px;
+  align-items: center;
+  border: 1px solid var(--line-default);
+  border-radius: var(--radius-md);
+  background: linear-gradient(to right, var(--bg-subtle) 50%, var(--accent-tint) 50%);
+  padding: 14px;
+}
+.review-comparison > div { display: grid; gap: 5px; }
+.review-comparison > svg { color: var(--accent-ink); }
+.review-comparison > div:last-child > :is(small,strong) { color: var(--accent-ink); }
+.review-comparison strong { font-size: 15px; }
+.review-comparison small { font-weight: 540; }
+.review-signatures { display: grid; gap: 12px; border-top: 1px solid var(--line-default); margin: 0; padding: 12px 0 0; }
+.review-signatures li { display: flex; align-items: flex-start; gap: 8px; }
+.review-signatures svg { flex-shrink: 0; margin-top: 2px; color: var(--accent-ink); }
+.review-signatures li:last-child strong { color: var(--accent-ink); }
+.review-signatures small { display: inline-block; margin-left: 4px; }
+.study-ticket .drawer-actions-row { flex-wrap: wrap; }

@@ -137,7 +137,7 @@ impl IssueEngine {
 
             let link_row: Option<(String, String, String)> = tx
                 .query_row(
-                    "SELECT issue_key, target_kind, target_key \
+                    "SELECT issue_key, COALESCE(entity_kind, target_kind), COALESCE(target_key, entity_id) \
                      FROM issues_links \
                      WHERE id = ?1 AND (issue_key = ?2 OR target_key = ?2)",
                     params![link_id, &issue.key],
@@ -150,6 +150,7 @@ impl IssueEngine {
                     issue.key
                 )));
             };
+            crate::review::protect_assembly_link(&issue, &target_kind, &target_key)?;
             if target_kind == "issue" {
                 let other_key = if src_key == issue.key {
                     target_key.as_str()

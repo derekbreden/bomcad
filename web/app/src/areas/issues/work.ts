@@ -4,36 +4,44 @@ import { issuesApi } from "../../api/issuesClient";
 import { inBrowserSample } from "../../lib/browserSample";
 import { formatShortDate, todayIsoDate } from "../../lib/format";
 import { getProfileConfig } from "../../lib/profiles";
+import { sampleCompanies } from "../../lib/studios";
 import { emitNavHints } from "../../lib/navHints";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { LiveServiceCustomer } from "../books/components/ServiceCrmPanel";
 
 export const sampleWork = inBrowserSample ? import("./sampleWork").then(({ browserWork }) => browserWork()) : undefined;
 
+const trialEngineering = inBrowserSample
+  ? import("./sampleIssues").then(({ sampleIssues }) => sampleIssues(todayIsoDate(), "hardware_d2c"))
+  : undefined;
+function trialBoard(tenant: string) {
+  return tenant === sampleCompanies.hardware_d2c.slug ? trialEngineering! : sampleWork!;
+}
+
 type Board = Awaited<NonNullable<typeof sampleWork>>["issues"];
 export const workBoard: Board = sampleWork ? {
-  listProjects: async (...args) => (await sampleWork).issues.listProjects(...args),
-  createProject: async (...args) => (await sampleWork).issues.createProject(...args),
-  getBoard: async (...args) => (await sampleWork).issues.getBoard(...args),
-  createIssue: async (...args) => (await sampleWork).issues.createIssue(...args),
-  getIssue: async (...args) => (await sampleWork).issues.getIssue(...args),
-  transitionIssue: async (...args) => (await sampleWork).issues.transitionIssue(...args),
-  addComment: async (...args) => (await sampleWork).issues.addComment(...args),
-  updateProject: async (...args) => (await sampleWork).issues.updateProject(...args),
-  listIssues: async (...args) => (await sampleWork).issues.listIssues(...args),
-  updateIssue: async (...args) => (await sampleWork).issues.updateIssue(...args),
-  listSprints: async (...args) => (await sampleWork).issues.listSprints(...args),
-  createSprint: async (...args) => (await sampleWork).issues.createSprint(...args),
-  startSprint: async (...args) => (await sampleWork).issues.startSprint(...args),
-  completeSprint: async (...args) => (await sampleWork).issues.completeSprint(...args),
-  getMetrics: async (...args) => (await sampleWork).issues.getMetrics(...args),
-  addLink: async (...args) => (await sampleWork).issues.addLink(...args),
-  removeLink: async (...args) => (await sampleWork).issues.removeLink(...args),
+  listProjects: async (...args) => (await trialBoard(args[0])).issues.listProjects(...args),
+  createProject: async (...args) => (await trialBoard(args[0])).issues.createProject(...args),
+  getBoard: async (...args) => (await trialBoard(args[0])).issues.getBoard(...args),
+  createIssue: async (...args) => (await trialBoard(args[0])).issues.createIssue(...args),
+  getIssue: async (...args) => (await trialBoard(args[0])).issues.getIssue(...args),
+  transitionIssue: async (...args) => (await trialBoard(args[0])).issues.transitionIssue(...args),
+  addComment: async (...args) => (await trialBoard(args[0])).issues.addComment(...args),
+  updateProject: async (...args) => (await trialBoard(args[0])).issues.updateProject(...args),
+  listIssues: async (...args) => (await trialBoard(args[0])).issues.listIssues(...args),
+  updateIssue: async (...args) => (await trialBoard(args[0])).issues.updateIssue(...args),
+  listSprints: async (...args) => (await trialBoard(args[0])).issues.listSprints(...args),
+  createSprint: async (...args) => (await trialBoard(args[0])).issues.createSprint(...args),
+  startSprint: async (...args) => (await trialBoard(args[0])).issues.startSprint(...args),
+  completeSprint: async (...args) => (await trialBoard(args[0])).issues.completeSprint(...args),
+  getMetrics: async (...args) => (await trialBoard(args[0])).issues.getMetrics(...args),
+  addLink: async (...args) => (await trialBoard(args[0])).issues.addLink(...args),
+  removeLink: async (...args) => (await trialBoard(args[0])).issues.removeLink(...args),
 } : issuesApi;
 
 export async function projectMembers(tenant: string) {
   if (!sampleWork) return bomcadApi.listTenantMembers(tenant);
-  return { tenant, members: (await sampleWork).members, available_roles: [] };
+  return { tenant, members: (await trialBoard(tenant)).members, available_roles: [] };
 }
 
 export interface VisitAssignment {
