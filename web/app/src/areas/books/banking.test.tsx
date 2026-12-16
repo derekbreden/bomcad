@@ -22,6 +22,9 @@ it("one statement follows the account through the register, feed and check-off f
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = new URL(String(input), location.origin);
     const reply = (data: unknown) => jsonResp({ ok: true, data });
+    if (url.pathname.endsWith("books.accounts.list")) {
+      return reply([{ code: "1100", name: "Orchard Checking", role: "bank", active: true }]);
+    }
     if (url.pathname.endsWith("/finance/journal")) {
       return reply({
         account: "1100", opening_balance: "1000", closing_balance: "950", total: 2,
@@ -52,6 +55,8 @@ it("one statement follows the account through the register, feed and check-off f
   renderLive("orchard", "ag_farm", <BankingReconView />);
   const register = () => screen.getByTestId("checkbook-register-table");
   await waitFor(() => expect(register()).toHaveTextContent("Print shop"));
+  const accounts = within(screen.getByTestId("banking-account-select")).getAllByRole("option");
+  expect(accounts.map(o => o.textContent)).toEqual(["Orchard Checking (1100)"]);
   fireEvent.click(screen.getByText("Uncleared"));
   expect(register()).not.toHaveTextContent("Print shop");
   expect(register()).toHaveTextContent("Valve repair");

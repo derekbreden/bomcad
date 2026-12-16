@@ -1,3 +1,4 @@
+import { PostingAccountSelect, usePostingAccounts, accountLabel, depositRoles } from "./PostingAccountSelect";
 import React, { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { CreditCard, ExternalLink, Link2 } from "lucide-react";
@@ -37,6 +38,7 @@ export function RecordPaymentModal({
   const [paymentId, setPaymentId] = useState("");
   const [date, setDate] = useState(todayIsoDate);
   const [amount, setAmount] = useState("0.00");
+  const accounts = usePostingAccounts(open && !sampleWork);
   const [depositAccount, setDepositAccount] = useState("1100");
   const [tipAmount, setTipAmount] = useState("0.00");
   const [reference, setReference] = useState("");
@@ -61,6 +63,8 @@ export function RecordPaymentModal({
   const handleRecordPayment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!invoice) return;
+    const deposit = accounts.find(a => a.code === depositAccount && depositRoles.includes(a.role));
+    if (!sampleWork && isLiveServerConnected && !deposit) return;
     const amtNum = parseDecimal(amount);
     if (amtNum <= 0) {
       pushToast({ tone: "warn", title: "Payment amount must be positive" });
@@ -93,7 +97,7 @@ export function RecordPaymentModal({
         pushToast({
           tone: "ok",
           title: `Recorded ${formatMoney(amtNum)} on ${invoice.id}`,
-          detail: sampleWork ? "Sample payment" : `Deposited to account ${depositAccount}.`,
+          detail: deposit ? `Deposited into ${accountLabel(deposit)}.` : "Sample payment",
         });
         onPosted(date);
         onClose();
@@ -227,17 +231,9 @@ export function RecordPaymentModal({
               </div>
               {!sampleWork && <>
               <div className="field">
-                <label htmlFor="pay-acct">Deposit To GL</label>
-                <select
-                  id="pay-acct"
-                  className="select mono"
-                  value={depositAccount}
-                  onChange={(e) => setDepositAccount(e.target.value)}
-                >
-                  <option value="1100">1100 — Operating Checking</option>
-                  <option value="1120">1120 — Undeposited Funds (Batch)</option>
-                  <option value="1150">1150 — Processor Clearing (Stripe/Square)</option>
-                </select>
+                <label htmlFor="pay-acct">Deposit into</label>
+                <PostingAccountSelect id="pay-acct" accounts={accounts} roles={depositRoles}
+                  value={depositAccount} onChange={(e) => setDepositAccount(e.target.value)} />
               </div>
               <div className="field">
                 <label htmlFor="pay-tip">Crew Tip (GL 2250, Optional)</label>

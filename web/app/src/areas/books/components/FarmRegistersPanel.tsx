@@ -1,3 +1,4 @@
+import { PostingAccountSelect, usePostingAccounts } from "./PostingAccountSelect";
 import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -126,7 +127,7 @@ interface DeferredInvoiceCandidate {
 export function FarmRegistersPanel() {
   const {
     activeTenant,
-    activeTenantObj,
+    activeCompany: companyCode,
     isLiveServerConnected,
     liveAuthenticated,
     inspect,
@@ -134,7 +135,6 @@ export function FarmRegistersPanel() {
     reportApiError,
   } = useAppState();
   const queryClient = useQueryClient();
-  const companyCode = activeTenantObj?.companies?.[0];
 
   const [tab, setTab] = useState<FarmRegisterTab>("tickets");
   useNavHintListener(() => {
@@ -248,29 +248,7 @@ export function FarmRegistersPanel() {
     retry: false,
   });
 
-  const coaQuery = useQuery({
-    queryKey: ["books-accounts", activeTenant],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.accounts.list", {}),
-    enabled: liveAuthenticated,
-    retry: false,
-  });
-
-  const liveCoaAccounts = useMemo<Array<{ code: string; name: string; accountType: string; role: string }>>(() => {
-    const raw = coaQuery.data;
-    const list = Array.isArray(raw)
-      ? raw
-      : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).accounts)
-        ? ((raw as Record<string, unknown>).accounts as unknown[])
-        : [];
-    return (list as Array<Record<string, unknown>>)
-      .filter((a) => a && typeof a.code === "string" && a.active !== false)
-      .map((a) => ({
-        code: String(a.code),
-        name: String(a.name ?? `GL ${String(a.code)}`),
-        accountType: String(a.account_type ?? "").toLowerCase(),
-        role: String(a.role ?? "").toLowerCase(),
-      }));
-  }, [coaQuery.data]);
+  const liveCoaAccounts = usePostingAccounts();
 
   const defaultCropRevenueAcct = useMemo(() => {
     for (const code of ["4120", "4000", "4125"]) {
@@ -1961,11 +1939,8 @@ export function FarmRegistersPanel() {
             </div>
             <div className="field">
               <label htmlFor="ft-dep">Deposit Into Account</label>
-              <select id="ft-dep" className="select mono" value={tktDepositAcct} onChange={(e) => setTktDepositAcct(e.target.value)}>
-                <option value="1100">1100 — Operating Checking</option>
-                <option value="1120">1120 — Undeposited Funds</option>
-                <option value="1200">1200 — Accounts Receivable</option>
-              </select>
+              <PostingAccountSelect id="ft-dep" accounts={liveCoaAccounts} roles={["bank", "undeposited_funds", "receivable"]}
+                value={tktDepositAcct} onChange={(e) => setTktDepositAcct(e.target.value)} />
             </div>
           </div>
           <div className="form-grid">
@@ -2203,10 +2178,8 @@ export function FarmRegistersPanel() {
           <div className="form-grid">
             <div className="field">
               <label htmlFor="fp-dep">Deposit Cash Into</label>
-              <select id="fp-dep" className="select mono" value={patrDepositAcct} onChange={(e) => setPatrDepositAcct(e.target.value)}>
-                <option value="1100">1100 — Operating Checking</option>
-                <option value="1120">1120 — Undeposited Funds</option>
-              </select>
+              <PostingAccountSelect id="fp-dep" accounts={liveCoaAccounts} roles={["bank", "undeposited_funds"]}
+                value={patrDepositAcct} onChange={(e) => setPatrDepositAcct(e.target.value)} />
             </div>
             <div className="field">
               <label htmlFor="fp-ent">Enterprise (Optional)</label>
@@ -2245,10 +2218,8 @@ export function FarmRegistersPanel() {
             </div>
             <div className="field">
               <label htmlFor="fr-dep">Deposit Account</label>
-              <select id="fr-dep" className="select mono" value={redDepositAcct} onChange={(e) => setRedDepositAcct(e.target.value)}>
-                <option value="1100">1100 — Operating Checking</option>
-                <option value="1120">1120 — Undeposited Funds</option>
-              </select>
+              <PostingAccountSelect id="fr-dep" accounts={liveCoaAccounts} roles={["bank", "undeposited_funds"]}
+                value={redDepositAcct} onChange={(e) => setRedDepositAcct(e.target.value)} />
             </div>
           </div>
           <div className="form-grid">
@@ -2384,10 +2355,8 @@ export function FarmRegistersPanel() {
             </div>
             <div className="field">
               <label htmlFor="fcs-bank">Bank Account</label>
-              <select id="fcs-bank" className="select mono" value={settleBank} onChange={(e) => setSettleBank(e.target.value)}>
-                <option value="1100">1100 — Operating Checking</option>
-                <option value="1110">1110 — Reserve / Savings</option>
-              </select>
+              <PostingAccountSelect id="fcs-bank" accounts={liveCoaAccounts} roles={["bank"]}
+                value={settleBank} onChange={(e) => setSettleBank(e.target.value)} />
             </div>
           </div>
           <div className="form-grid">
@@ -2555,10 +2524,8 @@ export function FarmRegistersPanel() {
             </div>
             <div className="field">
               <label htmlFor="fsp-bank">Bank / Settlement Account</label>
-              <select id="fsp-bank" className="select mono" value={splitSettleAcct} onChange={(e) => setSplitSettleAcct(e.target.value)}>
-                <option value="1100">1100 — Operating Checking</option>
-                <option value="2100">2100 — Accounts Payable</option>
-              </select>
+              <PostingAccountSelect id="fsp-bank" accounts={liveCoaAccounts} roles={["bank", "payable"]}
+                value={splitSettleAcct} onChange={(e) => setSplitSettleAcct(e.target.value)} />
             </div>
             <div className="field">
               <label htmlFor="fsp-ent">Enterprise</label>
@@ -2634,16 +2601,8 @@ export function FarmRegistersPanel() {
             </div>
             <div className="field">
               <label htmlFor="fdp-bank">Deposit Account</label>
-              <select
-                id="fdp-bank"
-                className="select mono"
-                value={deferredPayBank}
-                onChange={(e) => setDeferredPayBank(e.target.value)}
-              >
-                <option value="1100">1100 — Operating Checking</option>
-                <option value="1110">1110 — Reserve / Savings</option>
-                <option value="1120">1120 — Undeposited Funds</option>
-              </select>
+              <PostingAccountSelect id="fdp-bank" accounts={liveCoaAccounts} roles={["bank", "undeposited_funds"]}
+                value={deferredPayBank} onChange={(e) => setDeferredPayBank(e.target.value)} />
             </div>
             <div className="field">
               <label htmlFor="fdp-inv">Deferred delivery this pays</label>

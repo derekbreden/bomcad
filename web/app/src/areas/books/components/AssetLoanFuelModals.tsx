@@ -1,3 +1,4 @@
+import { PostingAccountSelect, usePostingAccounts, accountLabel, type ChartAccount, paymentRoles } from "./PostingAccountSelect";
 import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Fuel, Landmark, Scale } from "lucide-react";
@@ -43,49 +44,16 @@ function defaultTaxRegimeForYear(year: number): "obbba_2025" | "tcja_phase_down"
   return year >= 2025 ? "obbba_2025" : "tcja_phase_down";
 }
 
-interface LiveCoaAccount {
-  code: string;
-  name: string;
-  role: string;
-  type: string;
-}
-
-export function useLiveActiveAccounts(activeTenant: string, enabled: boolean): LiveCoaAccount[] {
-  const { activeCompany } = useAppState();
-  const coaQuery = useQuery({
-    queryKey: ["books-accounts", activeTenant, activeCompany],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.accounts.list", { company: activeCompany }),
-    enabled,
-    retry: false,
-  });
-  return useMemo(() => {
-    const raw = coaQuery.data;
-    const list = Array.isArray(raw)
-      ? raw
-      : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).accounts)
-        ? ((raw as Record<string, unknown>).accounts as unknown[])
-        : [];
-    return (list as Array<Record<string, unknown>>)
-      .filter((a) => a && typeof a.code === "string" && a.active !== false)
-      .map((a) => ({
-        code: String(a.code),
-        name: String(a.name ?? `GL ${String(a.code)}`),
-        role: String(a.role ?? "").toLowerCase(),
-        type: String(a.account_type ?? "").toLowerCase(),
-      }));
-  }, [coaQuery.data]);
-}
-
 export function RegisterFixedAssetModal({
   open,
   onClose,
   existingAssets,
   isAgFarm,
 }: RegisterFixedAssetModalProps) {
-  const { activeTenant, isLiveServerConnected, liveAuthenticated, pushToast, reportApiError } =
+  const { activeTenant, isLiveServerConnected, pushToast, reportApiError } =
     useAppState();
   const queryClient = useQueryClient();
-  const liveActiveAccounts = useLiveActiveAccounts(activeTenant, liveAuthenticated && open);
+  const liveActiveAccounts = usePostingAccounts(open);
 
   const liveFixedAssetAccounts = useMemo<Array<{ code: string; name: string }>>(
     () =>
@@ -93,55 +61,13 @@ export function RegisterFixedAssetModal({
         .filter(
           (a) =>
             a.role === "fixed_asset" ||
-            (a.type.includes("asset") && (a.code.startsWith("15") || a.code.startsWith("16"))),
+            (a.accountType.includes("asset") && (a.code.startsWith("15") || a.code.startsWith("16"))),
         )
         .map((a) => ({ code: a.code, name: a.name })),
     [liveActiveAccounts],
   );
 
-  const fundingAccountOptions = useMemo<Array<{ code: string; label: string }>>(() => {
-    const liveByCode = new Map(liveActiveAccounts.map((a) => [a.code, a]));
-    const defaults: Array<{ code: string; fallbackLabel: string }> = [
-      { code: "1100", fallbackLabel: "1100 — Paid Cash from Checking" },
-      { code: "1110", fallbackLabel: isAgFarm ? "1110 — Farm Savings" : "1110 — Reserve / Savings" },
-      {
-        code: "2050",
-        fallbackLabel: isAgFarm ? "2050 — Farm Credit Card" : "2050 — Business Credit Card",
-      },
-      { code: "2500", fallbackLabel: "2500 — Financed via Equipment Loan" },
-      ...(isAgFarm
-        ? [
-            { code: "2510", fallbackLabel: "2510 — Farm Credit Operating LOC" },
-            { code: "2520", fallbackLabel: "2520 — Combine & Machinery Term Loan" },
-            { code: "2530", fallbackLabel: "2530 — Farmland Mortgage Payable" },
-          ]
-        : []),
-    ];
-    const seen = new Set<string>();
-    const options: Array<{ code: string; label: string }> = [];
-    for (const def of defaults) {
-      seen.add(def.code);
-      const live = liveByCode.get(def.code);
-      options.push({
-        code: def.code,
-        label: live ? `${live.code} — ${live.name}` : def.fallbackLabel,
-      });
-    }
-    const fundingRoles = new Set(["bank", "credit_card", "loan", "term_loan", "operating_loc"]);
-    for (const acct of liveActiveAccounts) {
-      if (seen.has(acct.code)) continue;
-      const isFundingCode =
-        (acct.code.startsWith("11") && acct.code !== "1120" && acct.code !== "1150") ||
-        acct.code.startsWith("25") ||
-        acct.code === "2310" ||
-        acct.code === "2050";
-      if (fundingRoles.has(acct.role) || isFundingCode) {
-        seen.add(acct.code);
-        options.push({ code: acct.code, label: `${acct.code} — ${acct.name}` });
-      }
-    }
-    return options;
-  }, [liveActiveAccounts, isAgFarm]);
+  const fundingAccounts = liveActiveAccounts.filter(a => paymentRoles.includes(a.role) || a.role === "loan_payable");
 
   const resolveDefaultAssetAccount = (cat: string): string => {
     const preferredOrder =
@@ -259,7 +185,7 @@ export function RegisterFixedAssetModal({
       livestock_class: livestockClass,
       ...(headCount.trim() ? { head_count: Math.max(1, Number(headCount) || 1) } : {}),
       asset_account: assetAccount.trim() || resolveDefaultAssetAccount(category),
-      ...(fundingAccount.trim() && basisNum > 0
+      ...(fundingAccounts.some(a => a.code === fundingAccount) && basisNum > 0
         ? { funding_account: fundingAccount.trim() }
         : {}),
       ...(enterpriseTag.trim() ? { enterprise_tag: enterpriseTag.trim() } : {}),
@@ -597,14 +523,10 @@ export function RegisterFixedAssetModal({
             <select
               id="fa-funding"
               className="select mono"
-              value={fundingAccount}
+              value={fundingAccounts.some(a => a.code === fundingAccount) ? fundingAccount : ""}
               onChange={(e) => setFundingAccount(e.target.value)}
             >
-              {fundingAccountOptions.map((opt) => (
-                <option key={opt.code} value={opt.code}>
-                  {opt.label}
-                </option>
-              ))}
+              {fundingAccounts.map(a => <option key={a.code} value={a.code}>{accountLabel(a)}</option>)}
               <option value="">Register Only (Already Booked in GL)</option>
             </select>
           </div>
@@ -858,6 +780,7 @@ export function DisposeAssetModal({ open, onClose, asset }: DisposeAssetModalPro
   const [disposalDate, setDisposalDate] = useState(todayIsoDate);
   const [saleProceeds, setSaleProceeds] = useState("0.00");
   const [disposalCosts, setDisposalCosts] = useState("0.00");
+  const accounts = usePostingAccounts(open);
   const [proceedsAccount, setProceedsAccount] = useState("1100");
   const [headCountDisposed, setHeadCountDisposed] = useState("");
   const [isCattleOrHorse, setIsCattleOrHorse] = useState(true);
@@ -991,15 +914,9 @@ export function DisposeAssetModal({ open, onClose, asset }: DisposeAssetModalPro
           </div>
           <div className="field">
             <label htmlFor="disp-acct">Proceeds GL Account</label>
-            <select
-              id="disp-acct"
-              className="select mono"
-              value={proceedsAccount}
-              onChange={(e) => setProceedsAccount(e.target.value)}
-            >
-              <option value="1100">1100 — Cash Deposited to Checking</option>
-              <option value="1500">1500 — Trade-In Credit Toward Replacement</option>
-            </select>
+            <PostingAccountSelect id="disp-acct" accounts={accounts} roles={["bank", "fixed_asset"]}
+              value={proceedsAccount} onChange={(e) => setProceedsAccount(e.target.value)}
+              label={a => a.role === "fixed_asset" ? `${accountLabel(a)} (trade-in credit)` : accountLabel(a)} />
           </div>
           <div className="field">
             <label htmlFor="disp-head">Partial Herd Cull Head Count (Optional)</label>
@@ -1048,52 +965,29 @@ export function DisposeAssetModal({ open, onClose, asset }: DisposeAssetModalPro
 const NON_LOAN_LIAB_ROLES = new Set(["payable", "tax_payable", "payroll_liability", "deferred_revenue", "credit_card", "receipt_clearing"]);
 const LOAN_LIAB_ROLES = new Set(["loan_payable", "loan", "term_loan", "operating_loc"]);
 
-const FALLBACK_LOAN_LIABILITY_ACCOUNTS = [
-  { code: "2500", label: "2500 — Term / Equipment Loans Payable", role: "loan_payable" },
-  { code: "2510", label: "2510 — Operating Line of Credit", role: "operating_loc" },
-  { code: "2520", label: "2520 — Machinery & Equipment Term Loan", role: "loan_payable" },
-  { code: "2530", label: "2530 — Farmland / Real Estate Mortgage Payable", role: "loan_payable" },
-  { code: "2310", label: "2310 — Revolving Line of Credit", role: "operating_loc" },
-];
-
-const FALLBACK_LOAN_PROCEEDS_ACCOUNTS = [
-  { code: "1100", label: "1100 — Checking (Deposit Proceeds)" },
-  { code: "1110", label: "1110 — Savings / Reserve" },
-  { code: "1500", label: "1500 — Machinery & Equipment" },
-  { code: "1510", label: "1510 — Buildings & Structures" },
-  { code: "1520", label: "1520 — Breeding Livestock / Other Fixed Assets" },
-  { code: "1530", label: "1530 — Land / Real Estate" },
-];
-
 function isMortgageAccountOption(code: string, options: Array<{ code: string; label: string }>): boolean {
   return code.trim() === "2530" || Boolean(options.find((o) => o.code === code)?.label.toLowerCase().includes("mortgage"));
 }
 
-function buildLoanLiabilityOptions(accounts: LiveCoaAccount[]) {
-  const live = accounts
-    .filter((a) => LOAN_LIAB_ROLES.has(a.role) || (a.type === "liability" && a.code !== "2000" && !NON_LOAN_LIAB_ROLES.has(a.role)))
+function buildLoanLiabilityOptions(accounts: ChartAccount[]) {
+  return accounts
+    .filter((a) => LOAN_LIAB_ROLES.has(a.role) || (a.accountType === "liability" && a.code !== "2000" && !NON_LOAN_LIAB_ROLES.has(a.role)))
     .sort((a, b) => a.code.localeCompare(b.code))
     .map((a) => ({ code: a.code, label: `${a.code} — ${a.name}`, role: a.role }));
-  if (live.length === 0) return FALLBACK_LOAN_LIABILITY_ACCOUNTS;
-  if (!live.some((o) => o.role === "operating_loc" || o.code === "2310" || o.code === "2510")) {
-    live.push({ code: "2310", label: "2310 — Operating Line of Credit", role: "operating_loc" });
-  }
-  return live;
 }
 
-function buildLoanProceedsOptions(accounts: LiveCoaAccount[]) {
-  const live = accounts
+function buildLoanProceedsOptions(accounts: ChartAccount[]) {
+  return accounts
     .filter(
       (a) =>
         a.role === "bank" ||
         a.role === "fixed_asset" ||
-        (a.type === "asset" &&
+        (a.accountType === "asset" &&
           ((a.code.startsWith("11") && a.role !== "undeposited_funds" && a.role !== "receivable" && a.code !== "1120" && a.code !== "1150") ||
             ((a.code.startsWith("15") || a.code.startsWith("16")) && a.role !== "contra_asset"))),
     )
     .sort((a, b) => a.code.localeCompare(b.code))
     .map((a) => ({ code: a.code, label: `${a.code} — ${a.name}` }));
-  return live.length > 0 ? live : FALLBACK_LOAN_PROCEEDS_ACCOUNTS;
 }
 
 export interface RegisterLoanModalProps {
@@ -1103,28 +997,23 @@ export interface RegisterLoanModalProps {
 }
 
 export function RegisterLoanModal({ open, onClose, onRegistered }: RegisterLoanModalProps) {
-  const { activeTenant, activeCompany, isLiveServerConnected, liveAuthenticated, pushToast, reportApiError } = useAppState();
+  const { activeTenant, activeCompany, isLiveServerConnected, pushToast, reportApiError } = useAppState();
   const queryClient = useQueryClient();
-  const liveActiveAccounts = useLiveActiveAccounts(activeTenant, liveAuthenticated && open);
+  const liveActiveAccounts = usePostingAccounts(open);
   const liabilityAccountOptions = useMemo(() => buildLoanLiabilityOptions(liveActiveAccounts), [liveActiveAccounts]);
   const proceedsAccountOptions = useMemo(() => buildLoanProceedsOptions(liveActiveAccounts), [liveActiveAccounts]);
 
   const resolveDefaultLiability = (kind: "term_loan" | "operating_loc"): string =>
     kind === "operating_loc"
-      ? (liabilityAccountOptions.find((o) => o.role === "operating_loc")?.code ??
-          liabilityAccountOptions.find((o) => o.code === "2510" || o.code === "2310")?.code ??
-          liabilityAccountOptions[0]?.code ??
-          "2310")
-      : (liabilityAccountOptions.find((o) => o.code === "2500")?.code ??
-          liabilityAccountOptions.find((o) => o.role !== "operating_loc")?.code ??
-          liabilityAccountOptions[0]?.code ??
-          "2500");
+      ? liabilityAccountOptions.find(o => o.role === "operating_loc")?.code ?? ""
+      : liabilityAccountOptions.find(o => o.code === "2500")?.code ??
+        liabilityAccountOptions.find(o => o.role !== "operating_loc")?.code ?? "";
 
   const today = useMemo(() => todayIsoDate(), []);
   const [loanId, setLoanId] = useState(() => `LN-${today.replace(/-/g, "")}-01`);
   const [loanKind, setLoanKind] = useState<"term_loan" | "operating_loc">("term_loan");
   const [lenderName, setLenderName] = useState("");
-  const [liabilityAccount, setLiabilityAccount] = useState("2500");
+  const [liabilityAccount, setLiabilityAccount] = useState("");
   const [liabilityAccountTouched, setLiabilityAccountTouched] = useState(false);
   const [originalPrincipal, setOriginalPrincipal] = useState("");
   const [creditLimit, setCreditLimit] = useState("");
@@ -1167,7 +1056,7 @@ export function RegisterLoanModal({ open, onClose, onRegistered }: RegisterLoanM
 
   useEffect(() => {
     if (open && proceedsAccount && !proceedsAccountOptions.some((o) => o.code === proceedsAccount)) {
-      setProceedsAccount(proceedsAccountOptions[0]?.code ?? "");
+      setProceedsAccount("");
     }
   }, [open, proceedsAccount, proceedsAccountOptions]);
 
@@ -1352,6 +1241,7 @@ export function RegisterLoanModal({ open, onClose, onRegistered }: RegisterLoanM
             id="ln-gl"
             className="select"
             value={liabilityAccount}
+            required
             onChange={(e) => {
               const nextCode = e.target.value;
               setLiabilityAccount(nextCode);
@@ -1360,6 +1250,7 @@ export function RegisterLoanModal({ open, onClose, onRegistered }: RegisterLoanM
               setIsMortgage(isMortgageAccountOption(nextCode, liabilityAccountOptions));
             }}
           >
+            {!liabilityAccount && <option value="" disabled>Choose a loan account</option>}
             {liabilityAccountOptions.map((opt) => (
               <option key={opt.code} value={opt.code}>{opt.label}</option>
             ))}
@@ -1422,6 +1313,7 @@ export function RecordFuelPurchaseModal({
   const [totalCost, setTotalCost] = useState("1575.00");
   const [farmingUse, setFarmingUse] = useState(defaultFarmingUse);
   const [postToLedger, setPostToLedger] = useState(true);
+  const accounts = usePostingAccounts(open);
   const [paidFromAccount, setPaidFromAccount] = useState("1100");
   const [enterpriseTag, setEnterpriseTag] = useState("");
   const [notes, setNotes] = useState("");
@@ -1580,17 +1472,9 @@ export function RecordFuelPurchaseModal({
             />
           </div>
           <div className="field">
-            <label htmlFor="fuel-acct">Paid From GL</label>
-            <select
-              id="fuel-acct"
-              className="select mono"
-              value={paidFromAccount}
-              onChange={(e) => setPaidFromAccount(e.target.value)}
-              disabled={!postToLedger}
-            >
-              <option value="1100">1100 — Operating Checking</option>
-              <option value="2050">2050 — Business Credit Card</option>
-            </select>
+            <label htmlFor="fuel-acct">Paid from</label>
+            <PostingAccountSelect id="fuel-acct" accounts={accounts} roles={paymentRoles}
+              value={paidFromAccount} onChange={(e) => setPaidFromAccount(e.target.value)} disabled={!postToLedger} />
           </div>
           <div className="field">
             <label htmlFor="fuel-ent">Enterprise Tag</label>
@@ -1629,7 +1513,7 @@ export function RecordFuelPurchaseModal({
               onChange={(e) => setPostToLedger(e.target.checked)}
               data-testid="fuel-post-to-ledger-checkbox"
             />
-            <span>Also post expense to General Ledger (Dr Fuel &amp; Oil / Cr Paid From GL)</span>
+            <span>Also record this fuel expense in the general ledger</span>
           </label>
           <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-muted)", paddingLeft: 20 }}>
             {postToLedger

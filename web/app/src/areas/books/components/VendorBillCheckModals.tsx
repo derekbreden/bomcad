@@ -1,3 +1,4 @@
+import { PostingAccountSelect, usePostingAccounts, accountLabel, paymentRoles } from "./PostingAccountSelect";
 import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Download, Plus, Trash2 } from "lucide-react";
@@ -446,6 +447,7 @@ export function PayBillModal({ open, onClose, bill }: PayBillModalProps) {
   const [paymentId, setPaymentId] = useState("");
   const [date, setDate] = useState(todayIsoDate);
   const [amount, setAmount] = useState("0.00");
+  const accounts = usePostingAccounts(open);
   const [payFromAccount, setPayFromAccount] = useState("1100");
   const [reference, setReference] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -461,6 +463,8 @@ export function PayBillModal({ open, onClose, bill }: PayBillModalProps) {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!bill) return;
+    const payment = accounts.find(a => a.code === payFromAccount && paymentRoles.includes(a.role));
+    if (isLiveServerConnected && !payment) return;
     const amtNum = parseDecimal(amount);
     if (amtNum <= 0) {
       pushToast({ tone: "warn", title: "Payment amount must be positive" });
@@ -493,7 +497,7 @@ export function PayBillModal({ open, onClose, bill }: PayBillModalProps) {
       pushToast({
         tone: "ok",
         title: `Paid the ${bill.vendor} bill (${formatMoney(amtNum)})`,
-        detail: `Paid from ${payFromAccount}`,
+        detail: payment && `Paid from ${accountLabel(payment)}.`,
       });
       onClose();
     } catch (err) {
@@ -554,18 +558,9 @@ export function PayBillModal({ open, onClose, bill }: PayBillModalProps) {
           />
         </div>
         <div className="field">
-          <label htmlFor="pb-acct">Pay From GL Account</label>
-          <select
-            id="pb-acct"
-            className="select mono"
-            value={payFromAccount}
-            onChange={(e) => setPayFromAccount(e.target.value)}
-          >
-            <option value="1100">1100 — Operating Checking</option>
-            <option value="2050">2050 — Business Credit Card</option>
-            <option value="2310">2310 — Operating Line of Credit</option>
-            <option value="2510">2510 — Revolving Line of Credit</option>
-          </select>
+          <label htmlFor="pb-acct">Pay from</label>
+          <PostingAccountSelect id="pb-acct" accounts={accounts} roles={paymentRoles}
+            value={payFromAccount} onChange={(e) => setPayFromAccount(e.target.value)} />
         </div>
         <div className="field">
           <label htmlFor="pb-ref">Reference / ACH / Check #</label>

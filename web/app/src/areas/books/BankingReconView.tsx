@@ -1,3 +1,5 @@
+import { chartAccount, paymentRoles } from "./components/PostingAccountSelect";
+import { useRegisterAccounts } from "./components/useRegisterAccounts";
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
@@ -120,7 +122,7 @@ function extractPayeeRules(raw: unknown): PayeeRuleView[] {
     }));
 }
 
-const DEFAULT_RECONCILABLE_ACCOUNTS: CoaAccountOption[] = [
+const PREVIEW_BANK_ACCOUNTS: CoaAccountOption[] = [
   { code: "1100", name: "Operating Checking", role: "bank", accountType: "Asset", balance: "148250.00", active: true },
   { code: "1110", name: "Reserve / Savings", role: "bank", accountType: "Asset", balance: "62000.00", active: true },
   { code: "1120", name: "Undeposited Funds", role: "undeposited_funds", accountType: "Asset", balance: "6420.00", active: true },
@@ -129,17 +131,7 @@ const DEFAULT_RECONCILABLE_ACCOUNTS: CoaAccountOption[] = [
   { code: "2510", name: "Revolving Line of Credit (LOC)", role: "operating_loc", accountType: "Liability", balance: "0.00", active: true },
 ];
 
-const RECONCILABLE_ROLES = new Set([
-  "bank",
-  "undeposited_funds",
-  "credit_card",
-  "operating_loc",
-  "loc",
-  "line_of_credit",
-  "processor_clearing",
-]);
-
-const RECONCILABLE_CODES = new Set(["1100", "1105", "1110", "1120", "1150", "2050", "2310", "2510"]);
+const REGISTER_ROLES = new Set([...paymentRoles, "undeposited_funds", "processor_clearing"]);
 
 function detectStatementFormat(filename: string, rawContent: string): "ofx" | "csv" | "json_lines" {
   const lower = filename.trim().toLowerCase();
@@ -154,25 +146,6 @@ function detectStatementFormat(filename: string, rawContent: string): "ofx" | "c
     return "ofx";
   }
   return "csv";
-}
-
-function extractCoaAccounts(raw: unknown): CoaAccountOption[] {
-  const list = Array.isArray(raw)
-    ? raw
-    : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).accounts)
-      ? ((raw as Record<string, unknown>).accounts as unknown[])
-      : [];
-  return (list as Array<Record<string, unknown>>)
-    .filter((a) => a && typeof a.code === "string" && a.code.trim().length > 0)
-    .map((a) => ({
-      code: String(a.code),
-      name: String(a.name ?? `GL ${String(a.code)}`),
-      role: String(a.role ?? "other").toLowerCase(),
-      accountType: String(a.account_type ?? ""),
-      balance: String(a.balance ?? "0.00"),
-      active: a.active !== false,
-    }))
-    .filter((a) => a.active);
 }
 
 function extractUndepositedReceipts(raw: unknown): UndepositedReceiptItem[] {
@@ -196,6 +169,7 @@ function extractUndepositedReceipts(raw: unknown): UndepositedReceiptItem[] {
 export function BankingReconView() {
   const {
     activeTenant,
+    activeCompany,
     activeTenantObj,
     activeTenantProfile,
     isLiveServerConnected,
@@ -329,23 +303,10 @@ export function BankingReconView() {
   const [reconcileDrawerOpen, setReconcileDrawerOpen] = useState(false);
   const [syncingPlaid, setSyncingPlaid] = useState(false);
 
-  // Keep account selector valid when switching between preview and connected workspace
-  useEffect(() => {
-    if (isLiveServerConnected && selectedAccount === "ALL") {
-      setSelectedAccount("1100");
-    }
-  }, [isLiveServerConnected, selectedAccount]);
-
-  const accountsQuery = useQuery({
-    queryKey: ["books-accounts", activeTenant],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.accounts.list", {}),
-    enabled: liveAuthenticated,
-    retry: false,
-  });
-
-  const allCoaAccounts = useMemo<CoaAccountOption[]>(() => {
-    return extractCoaAccounts(sample?.accounts ?? accountsQuery.data);
-  }, [accountsQuery.data, sample?.accounts]);
+  const accountsQuery = useRegisterAccounts();
+  const allCoaAccounts = useMemo(() =>
+    (sample?.accounts ?? accountsQuery.data ?? []).map(chartAccount).filter(a => a.active),
+  [accountsQuery.data, sample?.accounts]);
 
   const defaultExpenseCode = useMemo(
     () => pickDefaultAccount(booksDefaults.expenseAccounts, allCoaAccounts, "6"),
@@ -364,25 +325,14 @@ export function BankingReconView() {
   }, [allCoaAccounts, qeCategory]);
 
   const reconcilableAccounts = useMemo<CoaAccountOption[]>(() => {
-    if (inBrowserSample) return allCoaAccounts.filter((account) => account.role === "bank");
-    const byCode = new Map<string, CoaAccountOption>();
-    for (const def of DEFAULT_RECONCILABLE_ACCOUNTS) {
-      byCode.set(def.code, def);
-    }
-    for (const acct of allCoaAccounts) {
-      const isCashAsset =
-        acct.accountType.toLowerCase().includes("asset") && acct.code.startsWith("11");
-      if (RECONCILABLE_ROLES.has(acct.role) || RECONCILABLE_CODES.has(acct.code) || isCashAsset) {
-        byCode.set(acct.code, acct);
-      }
-    }
-    return Array.from(byCode.values()).sort((a, b) => a.code.localeCompare(b.code));
-  }, [allCoaAccounts]);
+    if (inBrowserSample) return allCoaAccounts.filter(a => a.role === "bank");
+    if (!isLiveServerConnected) return PREVIEW_BANK_ACCOUNTS;
+    return allCoaAccounts.filter(a => REGISTER_ROLES.has(a.role)).sort((a, b) => a.code.localeCompare(b.code));
+  }, [allCoaAccounts, isLiveServerConnected]);
 
-  const activeAccountCode =
-    isLiveServerConnected && selectedAccount === "ALL"
-      ? reconcilableAccounts[0]?.code ?? "1100"
-      : selectedAccount;
+  const activeAccountCode = isLiveServerConnected && !reconcilableAccounts.some(a => a.code === selectedAccount)
+    ? reconcilableAccounts[0]?.code ?? ""
+    : selectedAccount;
 
   const registerAccountCode = activeAccountCode === "ALL" ? "1100" : activeAccountCode;
 
@@ -410,7 +360,7 @@ export function BankingReconView() {
         order: "desc",
         limit: 200,
       }),
-    enabled: liveAuthenticated,
+    enabled: liveAuthenticated && Boolean(registerAccountCode),
     retry: false,
   });
 
@@ -473,12 +423,13 @@ export function BankingReconView() {
   );
 
   const statementsQuery = useQuery({
-    queryKey: ["books-statements", activeTenant, activeAccountCode],
+    queryKey: ["books-statements", activeTenant, activeCompany, activeAccountCode],
     queryFn: () =>
       bomcadApi.booksOp<unknown>(activeTenant, "books.statements.list", {
+        company: activeCompany,
         account_code: activeAccountCode,
       }),
-    enabled: liveAuthenticated && activeAccountCode !== "ALL",
+    enabled: liveAuthenticated && Boolean(activeAccountCode) && activeAccountCode !== "ALL",
     retry: false,
   });
 
@@ -497,12 +448,13 @@ export function BankingReconView() {
   });
 
   const suggestQuery = useQuery({
-    queryKey: ["books-statement-suggest", activeTenant, activeAccountCode],
+    queryKey: ["books-statement-suggest", activeTenant, activeCompany, activeAccountCode],
     queryFn: () =>
       bomcadApi.booksOp<unknown>(activeTenant, "books.statements.suggest", {
+        company: activeCompany,
         account_code: activeAccountCode,
       }),
-    enabled: liveAuthenticated && activeAccountCode !== "ALL",
+    enabled: liveAuthenticated && Boolean(activeAccountCode) && activeAccountCode !== "ALL",
     retry: false,
   });
 
@@ -1854,7 +1806,7 @@ export function BankingReconView() {
 
   const quickEntryCategoryOptions = useMemo(() => {
     const base =
-      allCoaAccounts.length > 0
+      isLiveServerConnected || allCoaAccounts.length > 0
         ? allCoaAccounts
             .filter((a) => a.code !== registerAccountCode)
             .map((a) => ({ code: a.code, name: a.name }))
@@ -1871,11 +1823,11 @@ export function BankingReconView() {
           ...base.filter((o) => isExpenseAccountCode(o.code)),
         ]
       : base;
-    if (qeCategory && !list.some((o) => o.code === qeCategory)) {
+    if (!isLiveServerConnected && qeCategory && !list.some((o) => o.code === qeCategory)) {
       return [{ code: qeCategory, name: `Account ${qeCategory}` }, ...list];
     }
     return list;
-  }, [allCoaAccounts, registerAccountCode, qeCategory, qeDepositEntered]);
+  }, [allCoaAccounts, registerAccountCode, qeCategory, qeDepositEntered, isLiveServerConnected]);
 
   const registerIncludeYear = useMemo(() => {
     const years = new Set<string>();
@@ -2852,7 +2804,7 @@ export function BankingReconView() {
       {/* ===================================================================
        * SCREEN 2: PAPER STATEMENT RECONCILE
        * =================================================================== */}
-      {activeTab === "paper" && (
+      {activeTab === "paper" && registerAccountCode && (
         <PaperReconcilePanel
           key={`paper:${activeTenant}:${registerAccountCode}`}
           accountCode={registerAccountCode}
@@ -3120,7 +3072,7 @@ export function BankingReconView() {
         </div>
       )}
 
-      {liveAuthenticated && activeAccountCode !== "ALL" && (
+      {liveAuthenticated && activeAccountCode && activeAccountCode !== "ALL" && (
         <FeedReconciliation
           key={`feed:${activeTenant}:${activeAccountCode}`}
           accountCode={activeAccountCode}

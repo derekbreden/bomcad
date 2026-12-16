@@ -1,0 +1,39 @@
+.receipt-review {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.receipt-review form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.receipt-split-amount,
+.receipt-split-details {
+  display: grid;
+  grid-template-columns: minmax(0, 1.7fr) minmax(115px, 0.9fr) auto;
+  gap: 8px;
+  align-items: end;
+}
+
+.receipt-split-details {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+@media (max-width: 720px) {
+  .receipt-review,
+  .receipt-split-details {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .receipt-split-amount {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .receipt-split-amount > :first-child {
+    grid-column: 1 / -1;
+  }
+}

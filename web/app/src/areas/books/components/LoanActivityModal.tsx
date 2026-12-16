@@ -5,7 +5,7 @@ import { DrawerModal } from "../../../components/DrawerModal";
 import type { DemoLoan } from "../../../data/demoWorkspace";
 import { countOf, formatMoney, formatShortDate, parseDecimal, todayIsoDate } from "../../../lib/format";
 import { useAppState } from "../../../state/AppStateContext";
-import { useLiveActiveAccounts } from "./AssetLoanFuelModals";
+import { usePostingAccounts } from "./PostingAccountSelect";
 import { LoadErrorBanner } from "./LoadErrorBanner";
 import "./LoanActivityModal.css";
 
@@ -71,7 +71,7 @@ export function LoanActivityModal({ loan, onClose, onSaved }: {
 }) {
   const { activeTenant, activeCompany, liveAuthenticated, pushToast, reportApiError } = useAppState();
   const queryClient = useQueryClient();
-  const banks = useLiveActiveAccounts(activeTenant, liveAuthenticated).filter((a) => a.role === "bank");
+  const banks = usePostingAccounts().filter((a) => a.role === "bank");
   const line = loan.kind === "Line of Credit";
   const [tab, setTab] = useState<Tab>(loan.availablePayments.length ? "existing" : "pay");
   const [selected, setSelected] = useState<string[]>([]);

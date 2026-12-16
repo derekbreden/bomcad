@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { PostingAccountSelect, chartAccount, type ChartAccount } from "./components/PostingAccountSelect";
+import { useRegisterAccounts } from "./components/useRegisterAccounts";
 import type { ColumnDef } from "@tanstack/react-table";
 import {
   AlertTriangle,
@@ -218,22 +220,6 @@ function extractLivePos(raw: unknown): LivePoRow[] {
   }));
 }
 
-type CoaOptionWithMeta = CheckbookAccountOption & { taxLineHint?: string };
-
-function extractCoaOptions(raw: unknown): CoaOptionWithMeta[] {
-  return (extractArrayField(raw, "accounts") ?? [])
-    .filter((a) => typeof a?.code === "string")
-    .map((a) => ({
-      code: String(a.code),
-      name: String(a.name ?? a.code),
-      role: String(a.role ?? "other").toLowerCase(),
-      accountType: String(a.account_type ?? ""),
-      balance: String(a.balance ?? "0.00"),
-      active: a.active !== false,
-      taxLineHint: typeof a.tax_line_hint === "string" ? a.tax_line_hint : undefined,
-    }));
-}
-
 function formatBill1099Label(raw?: string): string | null {
   if (!raw) return null;
   const k = raw.trim().toLowerCase();
@@ -406,19 +392,28 @@ export function MoneyOutView() {
     enabled: liveAuthenticated,
     retry: false,
   });
+  const accountsQuery = useRegisterAccounts();
+  const coaOptions = useMemo(() => (accountsQuery.data ?? []).map(chartAccount), [accountsQuery.data]);
+  const checkbookCoaOptions = useMemo<CheckbookAccountOption[]>(
+    () => coaOptions.filter((a) => a.active),
+    [coaOptions],
+  );
+
+  const checkCategories = useMemo(
+    () => checkbookCoaOptions.filter((a) => a.code !== checkBankAccount),
+    [checkbookCoaOptions, checkBankAccount],
+  );
+  const bankAccountOptions = useMemo(
+    () => checkbookCoaOptions.filter(a => a.role === "bank"),
+    [checkbookCoaOptions],
+  );
   const nextCheckNumQuery = useQuery({
     queryKey: ["books-checks-next-number", activeTenant, checkBankAccount],
     queryFn: () =>
       bomcadApi.booksOp<Record<string, unknown>>(activeTenant, "books.checks.next_number", {
         bank_account_code: checkBankAccount,
       }),
-    enabled: liveAuthenticated,
-    retry: false,
-  });
-  const accountsQuery = useQuery({
-    queryKey: ["books-accounts", activeTenant],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.accounts.list", {}),
-    enabled: liveAuthenticated,
+    enabled: liveAuthenticated && bankAccountOptions.some(a => a.code === checkBankAccount),
     retry: false,
   });
   const vendorsQuery = useQuery({
@@ -461,7 +456,6 @@ export function MoneyOutView() {
 
   const openBills = useMemo(() => bills.filter((b) => b.status !== "Paid"), [bills]);
   const liveChecks = useMemo(() => extractLiveChecks(checksQuery.data), [checksQuery.data]);
-  const coaOptions = useMemo(() => extractCoaOptions(accountsQuery.data), [accountsQuery.data]);
   useEffect(() => {
     setCheckExpenseAccount("");
   }, [activeTenant]);
@@ -500,7 +494,7 @@ export function MoneyOutView() {
     [summary1099Query.data, threshold1099Label, irisMissingW9Ids],
   );
   const coaMetaByCode = useMemo(() => {
-    const map = new Map<string, CoaOptionWithMeta>();
+    const map = new Map<string, ChartAccount>();
     for (const a of coaOptions) map.set(a.code, a);
     return map;
   }, [coaOptions]);
@@ -596,32 +590,6 @@ export function MoneyOutView() {
       return null;
     };
   }, [coaMetaByCode, isAgFarm, vendor1099Lookup]);
-
-  const checkbookCoaOptions = useMemo<CheckbookAccountOption[]>(
-    () => coaOptions.filter((a) => a.active),
-    [coaOptions],
-  );
-
-  const checkCategories = useMemo(
-    () => checkbookCoaOptions.filter((a) => a.code !== checkBankAccount),
-    [checkbookCoaOptions, checkBankAccount],
-  );
-  const bankAccountOptions = useMemo<CheckbookAccountOption[]>(() => {
-    const filtered = checkbookCoaOptions.filter(
-      (a) =>
-        a.role === "bank" ||
-        (a.accountType.toLowerCase().includes("asset") && a.code.startsWith("11")),
-    );
-    return filtered.length > 0
-      ? filtered
-      : [{ code: "1100", name: "Operating Checking", role: "bank", accountType: "Asset", balance: "0.00", active: true }];
-  }, [checkbookCoaOptions]);
-
-  useEffect(() => {
-    if (bankAccountOptions.length > 0 && !bankAccountOptions.some((a) => a.code === checkBankAccount)) {
-      setCheckBankAccount(bankAccountOptions[0].code);
-    }
-  }, [bankAccountOptions, checkBankAccount]);
 
   const selectedBillsForCheck = payingBills
     ? openBills.filter((b) => billsToPay.includes(billSelectionKey(b)))
@@ -725,6 +693,7 @@ export function MoneyOutView() {
   const handleWriteAndPrintCheck = async (e: React.FormEvent) => {
     e.preventDefault();
     if (writingCheck || billsChanged || (payingBills && !vendorBill)) return;
+    if (!bankAccountOptions.some(a => a.code === checkBankAccount)) return;
     if (new Set(selectedBillsForCheck.map(billVendorKey)).size > 1) {
       pushToast({ tone: "warn", title: "One vendor per check", detail: "Select open bills for a single vendor per check." });
       return;
@@ -1209,11 +1178,8 @@ export function MoneyOutView() {
               <div className="form-grid">
                 <div className="field">
                   <label htmlFor="chk-bank">Pay from</label>
-                  <select id="chk-bank" className="select mono" value={checkBankAccount} onChange={(e) => setCheckBankAccount(e.target.value)} data-testid="money-out-check-bank-select">
-                    {bankAccountOptions.map((acct) => (
-                      <option key={acct.code} value={acct.code}>{acct.code} — {acct.name}</option>
-                    ))}
-                  </select>
+                  <PostingAccountSelect id="chk-bank" accounts={bankAccountOptions} value={checkBankAccount}
+                    onChange={(e) => setCheckBankAccount(e.target.value)} data-testid="money-out-check-bank-select" />
                 </div>
                 <div className="field">
                   <label htmlFor="chk-num">Check number</label>
@@ -1782,7 +1748,7 @@ export function MoneyOutView() {
       )}
 
       {/* Transactional Drawers */}
-      <NewVendorBillModal open={newBillOpen} onClose={() => setNewBillOpen(false)} coaAccounts={coaOptions} defaultPayeePlaceholder={profileCfg.copy.moneyOutDefaultPayeePlaceholder} />
+      <NewVendorBillModal open={newBillOpen} onClose={() => setNewBillOpen(false)} coaAccounts={checkbookCoaOptions} defaultPayeePlaceholder={profileCfg.copy.moneyOutDefaultPayeePlaceholder} />
       <PayBillModal open={Boolean(payBillTarget)} onClose={() => setPayBillTarget(null)} bill={payBillTarget} />
       <PurchaseOrderModal open={Boolean(poModalMode)} onClose={() => setPoModalMode(null)} mode={poModalMode ?? "create"} defaultPoId={landedPo} />
       <VendorTaxProfileModal open={w9ModalOpen} onClose={() => setW9ModalOpen(false)} />

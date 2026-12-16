@@ -1,3 +1,4 @@
+import { PostingAccountSelect, usePostingAccounts, depositRoles } from "./PostingAccountSelect";
 import { creditNumber } from "../receiptAmounts";
 import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -183,7 +184,6 @@ export function CreateInvoiceModal({
     activeTenant,
     activeTenantProfile,
     isLiveServerConnected,
-    liveAuthenticated,
     pushToast,
     reportApiError,
   } = useAppState();
@@ -197,29 +197,10 @@ export function CreateInvoiceModal({
   const shipCountry = order?.shipTo?.country_iso2 || "US";
   const showStateTax = !isAgFarm && shipCountry === "US";
 
-  const coaQuery = useQuery({
-    queryKey: ["books-accounts", activeTenant],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.accounts.list", {}),
-    enabled: liveAuthenticated && open,
-    retry: false,
-  });
-
-  const liveRevenueAccounts = useMemo<Array<{ code: string; name: string }>>(() => {
-    const raw = coaQuery.data;
-    const list = Array.isArray(raw)
-      ? raw
-      : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).accounts)
-        ? ((raw as Record<string, unknown>).accounts as unknown[])
-        : [];
-    return (list as Array<Record<string, unknown>>)
-      .filter((a) => {
-        if (!a || typeof a.code !== "string" || a.active === false) return false;
-        const type = String(a.account_type ?? "").toLowerCase();
-        const role = String(a.role ?? "").toLowerCase();
-        return type.includes("revenue") || role === "revenue" || a.code.startsWith("4");
-      })
-      .map((a) => ({ code: String(a.code), name: String(a.name ?? `GL ${String(a.code)}`) }));
-  }, [coaQuery.data]);
+  const accounts = usePostingAccounts(open);
+  const liveRevenueAccounts = useMemo(() => accounts.filter(a =>
+    a.accountType === "revenue" || a.role === "revenue" || a.code.startsWith("4"),
+  ), [accounts]);
 
   const resolvedDefaultRevenueAccount = useMemo(
     () => pickDefaultAccount(booksDefaults.revenueAccounts, liveRevenueAccounts, "4"),
@@ -1156,6 +1137,7 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
   const [customerId, setCustomerId] = useState("");
   const [customerName, setCustomerName] = useState("");
   const [amount, setAmount] = useState("1500.00");
+  const accounts = usePostingAccounts(open && mode === "record");
   const [depositAccount, setDepositAccount] = useState("1100");
   const [invoiceId, setInvoiceId] = useState("");
   const [revenueAccount, setRevenueAccount] = useState(booksDefaults.revenueAccounts[0] ?? "");
@@ -1360,17 +1342,9 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
           </div>
           {mode === "record" ? (
             <div className="field">
-              <label htmlFor="dep-bank">Cash / Clearing GL</label>
-              <select
-                id="dep-bank"
-                className="select mono"
-                value={depositAccount}
-                onChange={(e) => setDepositAccount(e.target.value)}
-              >
-                <option value="1100">1100 — Operating Checking</option>
-                <option value="1150">1150 — Processor Clearing</option>
-                <option value="1120">1120 — Undeposited Funds</option>
-              </select>
+              <label htmlFor="dep-bank">Deposit into</label>
+              <PostingAccountSelect id="dep-bank" accounts={accounts} roles={depositRoles}
+                value={depositAccount} onChange={(e) => setDepositAccount(e.target.value)} />
             </div>
           ) : (
             <div className="field">
@@ -1442,7 +1416,7 @@ export interface CreditMemoRmaModalProps {
   defaultInvoice?: InvoiceModalInvoiceSummary | null;
 }
 
-type CreditAction = "account" | "apply" | "checking" | "processor" | "exchange";
+type CreditAction = "account" | "apply" | "refund" | "exchange";
 
 interface ReturnShelf {
   part_id: string;
@@ -1493,7 +1467,10 @@ function CreditForm({ defaultInvoice, onClose, onPosted }: CreditMemoRmaModalPro
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const exchange = action === "exchange";
-  const refund = action === "checking" || action === "processor";
+  const refund = action === "refund";
+  const [refundAccount, setRefundAccount] = useState("");
+  const refundAccounts = usePostingAccounts(refund)
+    .filter(a => a.role === "bank" || a.role === "processor_clearing");
   const applying = action === "apply";
   const restock = exchange || returned;
   const target = applying ? invoice : null;
@@ -1526,6 +1503,7 @@ function CreditForm({ defaultInvoice, onClose, onPosted }: CreditMemoRmaModalPro
   const remaining = parseDecimal(target?.balanceDue) - total;
   const needShelf = locations.length > 1 && !shelf;
   const valid = creditId.trim() && customerName.trim() && date && (exchange || (total > 0 && included >= 0 && included <= total))
+    && (!refund || refundAccounts.some(a => a.code === refundAccount))
     && (!applying || (target && remaining >= 0))
     && (!restock || (part.trim() && parseDecimal(qty) > 0 && !needShelf && (parseDecimal(unitCost) > 0 || (!unitCost && shipment))))
     && (!exchange || replacement.trim());
@@ -1561,7 +1539,7 @@ function CreditForm({ defaultInvoice, onClose, onPosted }: CreditMemoRmaModalPro
         tax_amount: included.toFixed(2),
         description: description.trim(),
         ...(target && { apply_to_invoice_id: target.id }),
-        ...(refund && { refund_from_account: action === "checking" ? "1100" : "1150" }),
+        ...(refund && { refund_from_account: refundAccount }),
         ...(restock && {
           rma_restock: {
             part_id: part.trim(),
@@ -1628,11 +1606,15 @@ function CreditForm({ defaultInvoice, onClose, onPosted }: CreditMemoRmaModalPro
             onChange={e => setAction(e.target.value as CreditAction)}>
             <option value="account">Leave a credit on the customer’s account</option>
             <option value="apply">Issue a new credit against an invoice</option>
-            <option value="checking">Record a refund from checking</option>
-            <option value="processor">Record a refund through the payment processor</option>
+            <option value="refund">Record a refund</option>
             <option value="exchange">Exchange under warranty at no charge</option>
           </select>
         </div>
+        {refund && <div className="field">
+          <label htmlFor="cm-refund-account">Refund from</label>
+          <PostingAccountSelect id="cm-refund-account" accounts={refundAccounts} value={refundAccount}
+            onChange={e => setRefundAccount(e.target.value)} />
+        </div>}
         {applying ? <>
           <div className="field">
             <label htmlFor="cm-apply-inv">Invoice</label>

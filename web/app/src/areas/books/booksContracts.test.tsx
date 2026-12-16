@@ -46,6 +46,14 @@ function jsonResp(data: unknown, status = 200) {
   });
 }
 
+function farmAccounts() {
+  return jsonResp({ ok: true, data: [
+    { code: "1100", name: "Farm Checking", role: "bank", account_type: "asset", active: true },
+    { code: "2050", name: "Farm Card", role: "credit_card", account_type: "liability", active: true },
+    { code: "3000", name: "Farm Capital", role: "equity", account_type: "equity", active: true },
+  ] });
+}
+
 function makeTenant(slug: string, profile: BusinessProfile, company = "US01"): TenantSummary {
   return {
     slug,
@@ -302,6 +310,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
   it("shows the saved statement and keeps unmatched items open even if their amounts cancel", async () => {
     const requests: Record<string, unknown>[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (String(input).endsWith("/books/op/books.accounts.list")) return farmAccounts();
       if (!String(input).endsWith("/books/op/books.reconcile.status")) return jsonResp({ ok: true, data: {} });
       const params = JSON.parse(String(init?.body));
       requests.push(params);
@@ -335,6 +344,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
   it("requires real balances and keeps a rejected close inside the statement drawer", async () => {
     const closes: Record<string, unknown>[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (String(input).endsWith("/books/op/books.accounts.list")) return farmAccounts();
       if (String(input).endsWith("/books/op/books.reconcile.complete")) {
         closes.push(JSON.parse(String(init?.body)));
         return jsonResp({ error: { message: "An entry changed. Check your matches." } }, 422);
@@ -532,6 +542,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
   it("keeps a typed expense separate from a check paying multiple bills and records the landed cost", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (String(input).endsWith("/books/op/books.accounts.list")) return farmAccounts();
       const url = new URL(String(input), "http://localhost");
       const method = init?.method ?? "GET";
       const parsedBody =
@@ -1316,6 +1327,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
   it("a farm's Money In opens on Farm Registers and records tickets, contracts, patronage and CCC loans; DisposeAssetModal sends culled_head_count; MoneyOutView 1099 IRIS", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (String(input).endsWith("/books/op/books.accounts.list")) return farmAccounts();
       const url = new URL(String(input), "http://localhost");
       const method = init?.method ?? "GET";
       const parsedBody =
@@ -1364,6 +1376,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
 
     // 1a. Grain Scale Ticket -> books.ag.grain.ticket.record
     fireEvent.click(screen.getByTestId("farm-add-ticket-btn"));
+    await waitFor(() => expect(screen.getByLabelText("Deposit Into Account")).toHaveValue("1100"));
     fireEvent.click(await screen.findByRole("button", { name: "Post Scale Ticket" }));
     await waitFor(() => {
       expect(requests.some((r) => r.path.endsWith("/books/op/books.ag.grain.ticket.record"))).toBe(true);
@@ -1439,6 +1452,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
         asset={{ id: "HERD-01", name: "Angus Cows (50 head)", costBasis: "75000.00", netBookValue: "50000.00" }}
       />,
     );
+    await waitFor(() => expect(screen.getByLabelText("Proceeds GL Account")).toHaveValue("1100"));
     fireEvent.change(screen.getByLabelText(/Cull Head Count/i), { target: { value: "12" } });
     fireEvent.click(screen.getByRole("button", { name: /Post Form 4797 Disposal/i }));
     await waitFor(() => {
@@ -1486,6 +1500,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
   it("a farm's Books open on cash basis and its import opens on PcMars; two-step PcMars migration, Company Tax Info & Opening Balances", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (String(input).endsWith("/books/op/books.accounts.list")) return farmAccounts();
       const url = new URL(String(input), "http://localhost");
       const method = init?.method ?? "GET";
       const parsedBody =
@@ -1595,7 +1610,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     const obModal = await screen.findByTestId("opening-balances-modal");
     const amtInputs = within(obModal).getAllByLabelText(/Amount/i);
     fireEvent.change(amtInputs[0], { target: { value: "45000.00" } });
-    fireEvent.click(within(obModal).getByTestId("opening-auto-balance-btn"));
+    fireEvent.click(await within(obModal).findByTestId("opening-auto-balance-btn"));
     fireEvent.click(within(obModal).getByTestId("opening-balances-submit-btn"));
     await waitFor(() => {
       expect(requests.some((r) => r.path.endsWith("/books/op/books.opening.record"))).toBe(true);
@@ -1810,6 +1825,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
   it("deposits post, estimates become sales orders, farm screens stay uncluttered, herd and loan history show, enterprise P&L shows quantities, and receipts preview", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (String(input).endsWith("/books/op/books.accounts.list")) return farmAccounts();
       const url = new URL(String(input), "http://localhost");
       const method = init?.method ?? "GET";
       const parsedBody =
@@ -2005,6 +2021,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       <CustomerDepositModal open={true} onClose={() => {}} />,
     );
     fireEvent.change(screen.getByLabelText(/Customer Name/i), { target: { value: "Cargill" } });
+    await waitFor(() => expect(screen.getByLabelText("Deposit into")).toHaveValue("1100"));
     fireEvent.click(screen.getByRole("button", { name: /^Record deposit$/i }));
     await waitFor(() => {
       expect(requests.some((r) => r.path.endsWith("/books/op/books.deposits.record"))).toBe(true);
@@ -2739,9 +2756,9 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
           data: {
             accounts: [
               { code: "1100", name: "Operating Checking", account_type: "Asset", role: "bank", balance: "54000.00", active: true },
-              { code: "2100", name: "Accounts Payable", account_type: "Liability", role: "accounts_payable", balance: "0.00", active: true },
+              { code: "2100", name: "Accounts Payable", account_type: "Liability", role: "payable", balance: "0.00", active: true },
               { code: "2510", name: "Operating Line of Credit", account_type: "Liability", role: "operating_loc", balance: "25000.00", active: true },
-              { code: "3000", name: "Owner Capital", account_type: "Equity", role: "owner_equity", balance: "100000.00", active: true },
+              { code: "3000", name: "Owner Capital", account_type: "Equity", role: "equity", balance: "100000.00", active: true },
               { code: "6280", name: "Machinery Repairs", account_type: "Expense", role: "expense", balance: "4200.00", active: true },
             ],
           },
@@ -3012,14 +3029,14 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     expect(screen.getByTestId("bs-current-period-net-income").className).not.toContain("money-pos");
     repView.unmount();
 
-    // 3. MoneyOutView / ReceiptInboxPanel: payment source options include 2100, 2510, 3000, 1100
+    // Receipts can only be paid from this farm’s accounts.
     const moView = renderLiveView("callahan-farm", "ag_farm", <MoneyOutView />);
     expect(moView.container.querySelector(".view-subtitle")).toBeNull();
     const approveBtn = await screen.findByTestId("approve-receipt-btn-RCP-W1-1");
     fireEvent.click(approveBtn);
     const paidFromSelect = await screen.findByTestId("receipt-paid-from-select");
     const optValues = Array.from(paidFromSelect.querySelectorAll("option")).map((o) => o.value);
-    expect(optValues).toEqual(expect.arrayContaining(["2100", "2510", "3000", "1100", "2050"]));
+    expect(optValues.sort()).toEqual(["1100", "2100", "2510", "3000"]);
     moView.unmount();
 
     // 4. Assets read in words, zero is never -$0.00, and a farm's new asset starts on 200% declining balance
@@ -3237,6 +3254,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
           data: {
             accounts: [
               { code: "1100", name: "Prairie Farm Checking", role: "bank", account_type: "Asset", balance: "50000.00", active: true },
+              { code: "2100", name: "Co-op Bills", role: "payable", account_type: "Liability", active: true },
               { code: "1125", name: "Grain Operating Checking", role: "bank", account_type: "Asset", balance: "12000.00", active: true },
               { code: "4120", name: "Grain Sales", role: "revenue", account_type: "Revenue", balance: "90000.00", active: true },
               { code: "6260", name: "Seeds & Plants", role: "expense", account_type: "Expense", balance: "24274.00", active: true },
@@ -3480,6 +3498,10 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     fireEvent.click(screen.getByTestId("approve-receipt-btn-RCP-COOP-1"));
     const paidFrom = await screen.findByTestId("receipt-paid-from-select");
     expect(paidFrom).toHaveValue("2100");
+    expect(paidFrom).toHaveTextContent("2100 — Co-op Bills (unpaid bill)");
+    expect(paidFrom).toHaveTextContent("1100 — Prairie Farm Checking");
+    expect(paidFrom).toHaveTextContent("1125 — Grain Operating Checking");
+    expect(paidFrom).not.toHaveTextContent("2510");
     fireEvent.change(screen.getByLabelText(/^Amount \(\$\)$/i), { target: { value: "24594.00" } });
     fireEvent.click(screen.getByTestId("receipt-add-split-btn"));
     const amtInputs = screen.getAllByLabelText(/^Amount \(\$\)$/i);
@@ -3925,8 +3947,8 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     });
 
     const coa = [
-      { code: "6280", name: "Farm Supplies" },
-      { code: "6170", name: "Fertilizers & Lime" },
+      { code: "6280", name: "Farm Supplies", role: "expense" },
+      { code: "6170", name: "Fertilizers & Lime", role: "expense" },
     ];
 
     renderLiveView("callahan-farm", "ag_farm", <ReceiptInboxPanel coaAccounts={coa} />);

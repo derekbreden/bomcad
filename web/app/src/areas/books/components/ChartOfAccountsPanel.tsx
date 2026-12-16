@@ -914,7 +914,7 @@ export function ChartOfAccountsPanel({
       <OpeningBalancesModal
         open={openingBalOpen}
         onClose={() => setOpeningBalOpen(false)}
-        accounts={allRows.map((a) => ({
+        accounts={allRows.filter(a => a.active).map((a) => ({
           code: a.code,
           name: a.name,
           accountType: a.accountType,

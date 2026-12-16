@@ -1,3 +1,4 @@
+import { PostingAccountSelect, accountLabel, paymentRoles, type ChartAccount } from "./PostingAccountSelect";
 import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -32,6 +33,7 @@ import type { JournalEntryView } from "../../../types/domain";
 import { AccountSearchSelect, pickDefaultAccount } from "./SearchSelect";
 import { getHumanEntryDescription, type JournalEntryWithHumanDesc } from "./booksExportUtils";
 import { JournalEntrySelect } from "./JournalEntrySelect";
+import "./receiptReview.css";
 
 export interface ApprovedReceiptSplit {
   category_account: string;
@@ -80,7 +82,7 @@ interface ReceiptSplitDraft {
 }
 
 export interface ReceiptInboxPanelProps {
-  coaAccounts?: Array<{ code: string; name: string }>;
+  coaAccounts: Array<Pick<ChartAccount, "code" | "name" | "role"> & { active?: boolean }>;
 }
 
 function base64ToBlobUrl(base64: string, mimeType: string): string {
@@ -100,13 +102,12 @@ function hasOcrExtraction(rec: LiveReceiptRecord): boolean {
   );
 }
 
-const CORE_PAID_FROM_OPTIONS: Array<{ code: string; label: string }> = [
-  { code: "2100", label: "2100 — AP Bill (Unpaid)" },
-  { code: "2510", label: "2510 — Operating Line of Credit" },
-  { code: "3000", label: "3000 — Owner Paid Personally" },
-  { code: "1100", label: "1100 — Operating Checking" },
-  { code: "2050", label: "2050 — Business Credit Card" },
-];
+function sourceLabel(account: ReceiptInboxPanelProps["coaAccounts"][number]) {
+  const name = accountLabel(account);
+  if (account.role === "payable") return `${name} (unpaid bill)`;
+  if (account.role === "equity") return `${name} (paid personally)`;
+  return name;
+}
 
 function isSettlementCreditAccount(accountCode: string, memo: string): boolean {
   const code = accountCode.trim();
@@ -498,9 +499,10 @@ interface InspectedReceiptEntry {
   postedTotal: string | null;
 }
 
-export function ReceiptInboxPanel({ coaAccounts = [] }: ReceiptInboxPanelProps) {
+export function ReceiptInboxPanel({ coaAccounts }: ReceiptInboxPanelProps) {
   const {
     activeTenant,
+    activeCompany,
     activeTenantProfile,
     isLiveServerConnected,
     liveAuthenticated,
@@ -513,17 +515,10 @@ export function ReceiptInboxPanel({ coaAccounts = [] }: ReceiptInboxPanelProps) 
   const booksDefaults = getProfileConfig(activeTenantProfile).books;
   const isAgFarm = booksDefaults.scheduleF;
 
-  const paidFromOptions = useMemo(() => {
-    const seen = new Set(CORE_PAID_FROM_OPTIONS.map((o) => o.code));
-    const extras = coaAccounts
-      .filter(
-        (a) =>
-          !seen.has(a.code) &&
-          (a.code.startsWith("11") || a.code === "2310" || a.code === "2055"),
-      )
-      .map((a) => ({ code: a.code, label: `${a.code} — ${a.name}` }));
-    return [...CORE_PAID_FROM_OPTIONS, ...extras];
-  }, [coaAccounts]);
+  const activeAccounts = useMemo(() => coaAccounts.filter(a => a.active !== false), [coaAccounts]);
+  const paidFromOptions = useMemo(() => activeAccounts.filter(a =>
+    paymentRoles.includes(a.role) || (a.role === "payable" && a.code === "2100") || (a.role === "equity" && a.code === "3000"),
+  ), [activeAccounts]);
 
   const coaNameByCode = useMemo(() => {
     const map = new Map<string, string>();
@@ -539,8 +534,8 @@ export function ReceiptInboxPanel({ coaAccounts = [] }: ReceiptInboxPanelProps) 
   };
 
   const defaultExpenseAccount = useMemo(
-    () => pickDefaultAccount(booksDefaults.expenseAccounts, coaAccounts, "6"),
-    [coaAccounts, booksDefaults.expenseAccounts],
+    () => pickDefaultAccount(booksDefaults.expenseAccounts, activeAccounts, "6"),
+    [activeAccounts, booksDefaults.expenseAccounts],
   );
 
   const receiptsQuery = useQuery({
@@ -606,7 +601,9 @@ export function ReceiptInboxPanel({ coaAccounts = [] }: ReceiptInboxPanelProps) 
   const [inspectedEntry, setInspectedEntry] = useState<InspectedReceiptEntry | null>(null);
   const [approveVendor, setApproveVendor] = useState("");
   const [approveDate, setApproveDate] = useState(todayIsoDate);
-  const [paidFromAccount, setPaidFromAccount] = useState("2100");
+  const [sourceCode, setSourceCode] = useState("");
+  const source = paidFromOptions.find(a => sourceCode ? a.code === sourceCode : a.role === "payable");
+  const paidFromAccount = source?.code ?? "";
   const [attachOnlyJournalId, setAttachOnlyJournalId] = useState("");
   const [linkStatementLineId, setLinkStatementLineId] = useState("");
   const [splits, setSplits] = useState<ReceiptSplitDraft[]>([]);
@@ -615,16 +612,16 @@ export function ReceiptInboxPanel({ coaAccounts = [] }: ReceiptInboxPanelProps) 
   const nativeCameraAvailable = hasNativeReceiptCamera();
 
   const statementLinesQuery = useQuery({
-    queryKey: ["books-statements", activeTenant, paidFromAccount],
+    queryKey: ["books-statements", activeTenant, activeCompany, paidFromAccount],
     queryFn: () =>
       bomcadApi.booksOp<unknown>(activeTenant, "books.statements.list", {
+        company: activeCompany,
         account_code: paidFromAccount,
       }),
     enabled:
       liveAuthenticated &&
       Boolean(reviewReceipt?.extracted.candidate_statement_line_ids?.length) &&
-      paidFromAccount !== "2100" &&
-      paidFromAccount !== "3000",
+      paymentRoles.includes(source?.role ?? ""),
     retry: false,
   });
 
@@ -690,9 +687,9 @@ export function ReceiptInboxPanel({ coaAccounts = [] }: ReceiptInboxPanelProps) 
     setReviewReceipt(rec);
     setApproveVendor(rec.extracted.vendor ?? rec.filename.replace(/\.[^.]+$/, ""));
     setApproveDate(rec.extracted.date ?? todayIsoDate());
-    setPaidFromAccount("2100");
+    setSourceCode("");
     setAttachOnlyJournalId("");
-    setLinkStatementLineId(rec.extracted.candidate_statement_line_ids?.[0] ?? "");
+    setLinkStatementLineId("");
     const amt = rec.extracted.total ? parseDecimal(rec.extracted.total).toFixed(2) : "0.00";
     setSplits([
       {
@@ -729,7 +726,7 @@ export function ReceiptInboxPanel({ coaAccounts = [] }: ReceiptInboxPanelProps) 
 
   const handleConfirmApprove = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!reviewReceipt) return;
+    if (!reviewReceipt || (!attachOnlyJournalId && !source)) return;
 
     const cleanedSplits = splits
       .filter((s) => s.category_account.trim() && normalizeZero(parseDecimal(s.amount)) !== 0)
@@ -766,7 +763,7 @@ export function ReceiptInboxPanel({ coaAccounts = [] }: ReceiptInboxPanelProps) 
           ...(attachOnlyJournalId.trim()
             ? { attach_only_to_journal_id: attachOnlyJournalId.trim() }
             : {}),
-          ...(linkedStatementLineId ? { link_statement_line_id: linkedStatementLineId } : {}),
+          ...(!attachOnlyJournalId && linkedStatementLineId ? { link_statement_line_id: linkedStatementLineId } : {}),
           splits: attachOnlyJournalId.trim() ? [] : cleanedSplits,
         },
       );
@@ -805,20 +802,23 @@ export function ReceiptInboxPanel({ coaAccounts = [] }: ReceiptInboxPanelProps) 
         queryClient.invalidateQueries({ queryKey: ["receipt-posted-journals", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["finance-journal", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["books-bills", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["books-accounts", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["books-statements", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
       ]);
-      const paidFromLabel =
-        paidFromOptions.find((o) => o.code === paidFromAccount)?.label ?? paidFromAccount;
       pushToast({
         tone: "ok",
         title: attachOnlyJournalId.trim()
           ? `Attached the ${approveVendor.trim() || "receipt"} receipt to its entry`
-          : `Posted the ${approveVendor.trim() || "receipt"} receipt`,
-        detail: attachOnlyJournalId.trim()
+          : source?.role === "payable"
+            ? `Saved the ${approveVendor.trim() || "vendor"} bill`
+            : `Posted the ${approveVendor.trim() || "receipt"} receipt`,
+        detail: attachOnlyJournalId.trim() || !source
           ? undefined
-          : `${countOf(cleanedSplits.length, "expense line")} paid from ${paidFromLabel}.`,
+          : source.role === "payable"
+            ? `${formatMoney(netSplitTotal)} unpaid in ${accountLabel(source)}.`
+            : `${countOf(cleanedSplits.length, "expense line")} paid from ${sourceLabel(source)}.`,
       });
       setReviewReceipt(null);
     } catch (err) {
@@ -1202,24 +1202,17 @@ export function ReceiptInboxPanel({ coaAccounts = [] }: ReceiptInboxPanelProps) 
               type="submit"
               form="approve-receipt-form"
               className="btn btn-primary"
-              disabled={approving}
+              disabled={approving || (!attachOnlyJournalId && !source)}
               data-testid="confirm-approve-receipt-btn"
             >
-              {approving ? "Posting…" : "Post receipt"}
+              {approving ? "Saving…" : attachOnlyJournalId ? "Attach receipt"
+                : source?.role === "payable" ? "Save unpaid bill" : "Post receipt"}
             </button>
           </>
         }
       >
         {reviewReceipt && (
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "minmax(260px, 1fr) minmax(320px, 1.25fr)",
-              gap: 14,
-              alignItems: "start",
-            }}
-          >
-            {/* Left Pane: Side-by-Side Receipt Image / PDF Preview */}
+          <div className="receipt-review">
             <ReceiptAttachmentPreview
               tenant={activeTenant}
               liveAuthenticated={liveAuthenticated}
@@ -1231,11 +1224,9 @@ export function ReceiptInboxPanel({ coaAccounts = [] }: ReceiptInboxPanelProps) 
               maxHeight={520}
             />
 
-            {/* Right Pane: Coding & Approval Form */}
             <form
               id="approve-receipt-form"
               onSubmit={(e) => void handleConfirmApprove(e)}
-              style={{ display: "flex", flexDirection: "column", gap: 12 }}
             >
               <div
                 className="banner banner-info"
@@ -1299,7 +1290,7 @@ export function ReceiptInboxPanel({ coaAccounts = [] }: ReceiptInboxPanelProps) 
 
               <div className="form-grid">
                 <div className="field">
-                  <label htmlFor="rcp-vendor">Vendor Name</label>
+                  <label htmlFor="rcp-vendor">Vendor name</label>
                   <input
                     id="rcp-vendor"
                     className="input"
@@ -1309,7 +1300,7 @@ export function ReceiptInboxPanel({ coaAccounts = [] }: ReceiptInboxPanelProps) 
                   />
                 </div>
                 <div className="field">
-                  <label htmlFor="rcp-date">Receipt Date</label>
+                  <label htmlFor="rcp-date">Receipt date</label>
                   <input
                     id="rcp-date"
                     type="date"
@@ -1319,36 +1310,35 @@ export function ReceiptInboxPanel({ coaAccounts = [] }: ReceiptInboxPanelProps) 
                     required
                   />
                 </div>
-                <div className="field">
-                  <label htmlFor="rcp-paid-from">Payment Source</label>
-                  <select
-                    id="rcp-paid-from"
-                    className="select mono"
-                    value={paidFromAccount}
-                    onChange={(e) => setPaidFromAccount(e.target.value)}
-                    data-testid="receipt-paid-from-select"
-                  >
-                    {paidFromOptions.map((opt) => (
-                      <option key={opt.code} value={opt.code}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="field">
-                  <label htmlFor="rcp-attach-only">Attach to an entry already posted (optional)</label>
-                  <JournalEntrySelect
-                    id="rcp-attach-only"
-                    value={attachOnlyJournalId}
-                    onChange={setAttachOnlyJournalId}
-                    nearDate={approveDate}
-                    nearAmount={reviewReceipt.extracted.total}
-                    testId="receipt-attach-entry"
-                  />
-                </div>
+              </div>
+              <div className="field">
+                <label htmlFor="rcp-paid-from">Payment source</label>
+                <PostingAccountSelect
+                  id="rcp-paid-from"
+                  accounts={paidFromOptions}
+                  value={paidFromAccount}
+                  label={sourceLabel}
+                  disabled={Boolean(attachOnlyJournalId)}
+                  onChange={(e) => {
+                    setSourceCode(e.target.value);
+                    setLinkStatementLineId("");
+                  }}
+                  data-testid="receipt-paid-from-select"
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="rcp-attach-only">Attach to an entry already posted (optional)</label>
+                <JournalEntrySelect
+                  id="rcp-attach-only"
+                  value={attachOnlyJournalId}
+                  onChange={setAttachOnlyJournalId}
+                  nearDate={approveDate}
+                  nearAmount={reviewReceipt.extracted.total}
+                  testId="receipt-attach-entry"
+                />
               </div>
 
-              {statementLineOptions.length > 0 && (
+              {!attachOnlyJournalId && statementLineOptions.length > 0 && (
                 <div className="field">
                   <label htmlFor="rcp-stmt-line">Matching bank transaction</label>
                   <select
@@ -1371,7 +1361,7 @@ export function ReceiptInboxPanel({ coaAccounts = [] }: ReceiptInboxPanelProps) 
                 <div className="card" style={{ margin: 0 }}>
                   <div className="card-header">
                     <span className="card-title">
-                      Expense Distribution Lines · Net{" "}
+                      Expense total{" "}
                       <span className="money" data-testid="receipt-splits-net-total">
                         {formatMoney(splits.reduce((sum, r) => sum + parseDecimal(r.amount), 0))}
                       </span>
@@ -1394,7 +1384,7 @@ export function ReceiptInboxPanel({ coaAccounts = [] }: ReceiptInboxPanelProps) 
                       }
                     >
                       <Plus size={12} />
-                      <span>Add Split</span>
+                      <span>Add split</span>
                     </button>
                   </div>
                   <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -1409,19 +1399,12 @@ export function ReceiptInboxPanel({ coaAccounts = [] }: ReceiptInboxPanelProps) 
                           borderTop: idx > 0 ? "1px solid var(--line-subtle)" : undefined,
                         }}
                       >
-                        <div
-                          style={{
-                            display: "grid",
-                            gridTemplateColumns: "minmax(0, 1.7fr) minmax(115px, 0.9fr) auto",
-                            gap: 8,
-                            alignItems: "end",
-                          }}
-                        >
+                        <div className="receipt-split-amount">
                           <div className="field">
-                            <label htmlFor={`rcp-acct-${idx}`}>Category Account</label>
+                            <label htmlFor={`rcp-acct-${idx}`}>Category</label>
                             <AccountSearchSelect
                               id={`rcp-acct-${idx}`}
-                              accounts={coaAccounts}
+                              accounts={activeAccounts}
                               value={s.category_account}
                               placeholder="Search account code or name…"
                               testId={`receipt-split-account-${idx}`}
@@ -1458,13 +1441,7 @@ export function ReceiptInboxPanel({ coaAccounts = [] }: ReceiptInboxPanelProps) 
                             <Trash2 size={13} />
                           </button>
                         </div>
-                        <div
-                          style={{
-                            display: "grid",
-                            gridTemplateColumns: "1fr 1fr",
-                            gap: 8,
-                          }}
-                        >
+                        <div className="receipt-split-details">
                           <div className="field">
                             <label htmlFor={`rcp-job-${idx}`}>
                               {isAgFarm ? "Enterprise / Field" : "Job / WBS"}
@@ -1694,7 +1671,7 @@ export function ReceiptInboxPanel({ coaAccounts = [] }: ReceiptInboxPanelProps) 
                       const dr = parseDecimal(line.debit);
                       const cr = parseDecimal(line.credit);
                       const amt = dr > 0 ? `Dr ${formatMoney(dr)}` : `Cr ${formatMoney(cr)}`;
-                      const acctName = line.account_name || coaNameByCode.get(line.account) || "";
+                      const acctName = coaNameByCode.get(line.account) || line.account_name || "";
                       return (
                         <React.Fragment key={`${line.account}-${i}`}>
                           <span className="kv-k">

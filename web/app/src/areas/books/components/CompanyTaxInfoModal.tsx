@@ -1,3 +1,4 @@
+import { usePostingAccounts } from "./PostingAccountSelect";
 import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Building2, CheckCircle2, Plus, Scale, Trash2 } from "lucide-react";
@@ -476,7 +477,7 @@ export interface OpeningBalancesModalProps {
   accounts?: Array<{ code: string; name: string; accountType?: string }>;
 }
 
-const DEFAULT_BS_ACCOUNTS = [
+const PREVIEW_BS_ACCOUNTS = [
   { code: "1100", name: "Operating Checking", accountType: "asset" },
   { code: "1110", name: "Reserve / Savings", accountType: "asset" },
   { code: "1200", name: "Accounts Receivable", accountType: "asset" },
@@ -489,43 +490,20 @@ const DEFAULT_BS_ACCOUNTS = [
 ];
 
 export function OpeningBalancesModal({ open, onClose, accounts }: OpeningBalancesModalProps) {
-  const { activeTenant, isLiveServerConnected, liveAuthenticated, pushToast, reportApiError } =
+  const { activeTenant, isLiveServerConnected, pushToast, reportApiError } =
     useAppState();
   const queryClient = useQueryClient();
 
-  const accountsQuery = useQuery({
-    queryKey: ["books-accounts", activeTenant],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.accounts.list", {}),
-    enabled: open && liveAuthenticated && (!accounts || accounts.length === 0),
-    retry: false,
-  });
-
+  const chart = usePostingAccounts(open && !accounts?.length);
   const bsAccounts = useMemo(() => {
-    const source =
-      accounts && accounts.length > 0
-        ? accounts
-        : (() => {
-            const raw = accountsQuery.data;
-            const list = Array.isArray(raw)
-              ? raw
-              : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).accounts)
-                ? ((raw as Record<string, unknown>).accounts as unknown[])
-                : [];
-            return (list as Array<Record<string, unknown>>)
-              .filter((a) => typeof a?.code === "string")
-              .map((a) => ({
-                code: String(a.code),
-                name: String(a.name ?? a.code),
-                accountType: String(a.account_type ?? ""),
-              }));
-          })();
+    const source = accounts?.length ? accounts : chart;
     const filtered = source.filter((a) => {
       const t = (a.accountType ?? "").toLowerCase();
       if (t) return t.includes("asset") || t.includes("liab") || t.includes("equity");
       return a.code.startsWith("1") || a.code.startsWith("2") || a.code.startsWith("3");
     });
-    return filtered.length > 0 ? filtered : DEFAULT_BS_ACCOUNTS;
-  }, [accounts, accountsQuery.data]);
+    return isLiveServerConnected || filtered.length ? filtered : PREVIEW_BS_ACCOUNTS;
+  }, [accounts, chart, isLiveServerConnected]);
 
   const [entryId, setEntryId] = useState(() => `OB-${todayIsoDate().slice(0, 4)}-01`);
   const [date, setDate] = useState(() => `${new Date().getFullYear()}-01-01`);
@@ -559,14 +537,12 @@ export function OpeningBalancesModal({ open, onClose, accounts }: OpeningBalance
     };
   }, [lines]);
 
+  const equity = bsAccounts.find(a => a.code === "3000");
   const handleAutoBalanceEquity = () => {
-    if (Math.abs(totals.diff) < 0.005) return;
+    if (!equity || Math.abs(totals.diff) < 0.005) return;
     const neededSide: "debit" | "credit" = totals.diff > 0 ? "credit" : "debit";
     const neededAmt = Math.abs(totals.diff).toFixed(2);
-    const equityAcct =
-      bsAccounts.find((a) => a.code === "3000")?.code ??
-      bsAccounts.find((a) => a.code.startsWith("3"))?.code ??
-      "3000";
+    const equityAcct = equity.code;
 
     setLines((prev) => {
       const emptyEq = prev.find(
@@ -605,8 +581,8 @@ export function OpeningBalancesModal({ open, onClose, accounts }: OpeningBalance
     if (!totals.balanced) {
       pushToast({
         tone: "warn",
-        title: "Opening balances must balance (Debits = Credits)",
-        detail: `Current difference is ${formatMoney(Math.abs(totals.diff))}. Use Balance to Equity (3000) to finish.`,
+        title: `Debits and credits differ by ${formatMoney(Math.abs(totals.diff))}`,
+        detail: equity ? `Check the amounts or balance to ${equity.name} (${equity.code}).` : "Check the amounts on each line.",
       });
       return;
     }
@@ -705,14 +681,14 @@ export function OpeningBalancesModal({ open, onClose, accounts }: OpeningBalance
           <div className="card-header">
             <span className="card-title">Balance Sheet Accounts</span>
             <div style={{ display: "flex", gap: 6 }}>
-              {Math.abs(totals.diff) >= 0.005 && (
+              {equity && Math.abs(totals.diff) >= 0.005 && (
                 <button
                   type="button"
                   className="btn"
                   onClick={handleAutoBalanceEquity}
                   data-testid="opening-auto-balance-btn"
                 >
-                  Balance to Equity (3000)
+                  Balance to {equity.name} ({equity.code})
                 </button>
               )}
               <button
