@@ -27,6 +27,19 @@ report](evidence/farm-search/feed-on-schedule-f.png). He would show this to a ca
 keep their books in place until he could verify their own records on a Mac. Discovery in
 live search and recovery of personal records remain open.
 
+A reader starting by name added “no subscription” to his query. In the recorded results,
+Bomcad was absent. He chose Michigan State Extension to check costs and Mac compatibility.
+The replay ended at that choice. Two controlled repeats earned the click from the second
+position. Both readers checked their own sample feed amount against line 16 and the change
+in total expenses. The invitation to try the sample left one reader wanting to verify the
+subscription terms. The reader shown the desktop price stopped after checking the sample.
+He still wanted to verify permanent records on a Mac.
+
+The [farm guide](../../docs/farm-bookkeeping/index.html) gives the price before offering the
+sample. A fresh reader with only the persona traced his $187.43 feed check to line 16 and
+recommended the sample for the caller. Organic discovery and personal records on a Mac
+remain open.
+
 ## Which earlier fix applies to Shari’s blocked order?
 
 Shari remembers the rep’s symptom and needs the workaround, department and CRM ticket.

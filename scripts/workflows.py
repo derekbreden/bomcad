@@ -252,8 +252,8 @@ WORKFLOWS = {
         ),
     ),
     "farm-bookkeeping": Workflow(
-        "books", "Farm bookkeeping and Schedule F", "From the farm checkbook to Schedule F",
-        "Track farm income and expenses on your Mac or Windows PC. Record a check in the browser sample and see where it lands on Schedule F.",
+        "books", "Free farm bookkeeping for Mac with Schedule F", "From the farm checkbook to Schedule F",
+        "Free on your Mac or Windows PC, with no subscription. Try a feed check in the browser and see where it lands on Schedule F.",
         "pcmars quickbooks farm accounting tax return diesel feed fuel interest agriculture loans crop livestock schedule f accountant cpa",
         (
             ("books-checkbook", "Record a check from your desk", "Open Farm Checking and choose Write check. Try $125 for a feed bill under Feed Purchased. The sample keeps the entry while you try it."),
