@@ -15,6 +15,10 @@ use bomcad_master::{
     CompanyRecord, CustomerRecord, ItemKind, ItemRecord, MasterEngine, MasterStore,
     SalesOrderRecord, SalesOrderStatus,
 };
+use bomcad_ops::service::{
+    OpsCaller, OpsOutcome, OpsServiceResult,
+    transfers::{expedite_transfer, receive_transfer, ship_transfer},
+};
 use bomcad_platform_db::TenantDb;
 use bomcad_sales::{
     SalesOrder,
@@ -125,6 +129,64 @@ impl Shop {
         .unwrap();
         open_books_workspace(&db, dir.path(), &company).unwrap();
         Self { db, dir, clerk }
+    }
+
+    fn two_plants(qty: i64) -> Self {
+        let shop = Self::stocked(qty);
+        shop.db
+            .with_writer_tx(|tx| {
+                for id in ["SHOP", "BACK"] {
+                    MasterStore::create(
+                        tx,
+                        &from_value::<bomcad_master::PlantRecord>(json!({
+                            "plant_id":id,"name":id,"company":"BIKES","country_iso2":"US",
+                            "timezone":"America/Chicago","calendar_code":"US"
+                        }))?,
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        shop
+    }
+
+    fn warehouse(&self) -> OpsCaller<'_> {
+        OpsCaller {
+            actor: &self.clerk,
+            is_agent: false,
+        }
+    }
+
+    fn transfer(&self, dispatch: bool) -> OpsServiceResult<OpsOutcome> {
+        expedite_transfer(
+            &self.db,
+            self.warehouse(),
+            from_value(json!({
+                "company":"BIKES", "from_plant_id":"SHOP", "to_plant_id":"BACK", "part_id":"LIGHT",
+                "qty":"1","storage_location":"Counter","dest_storage_location":"Dock",
+                "posting_date":date(),"dispatch_now":dispatch
+            }))
+            .unwrap(),
+        )
+    }
+
+    fn ship(&self, id: &str) -> OpsServiceResult<OpsOutcome> {
+        ship_transfer(&self.db,self.warehouse(),id,from_value(json!({
+            "company":"BIKES","posting_date":date(),"qty":"1","source_storage_location":"Counter",
+            "dest_storage_location":"Dock"
+        })).unwrap())
+    }
+
+    fn receive(&self, id: &str) -> OpsServiceResult<OpsOutcome> {
+        receive_transfer(
+            &self.db,
+            self.warehouse(),
+            id,
+            from_value(json!({
+                "company":"BIKES","posting_date":date(),"qty":"1","storage_location":"Dock"
+            }))
+            .unwrap(),
+        )
     }
 
     fn hold(&self, id: &str) {
@@ -818,7 +880,9 @@ fn releasing_a_hold_returns_the_light_to_sale_without_a_stock_adjustment() {
     assert!(
         from_value::<bomcad_sales::orders_service::pickup::PickupRequest>(without_tax).is_err()
     );
-    assert!(MasterEngine::archive_entity(&shop.db, &shop.clerk, "sales-orders", "SO-1", 1).is_err());
+    assert!(
+        MasterEngine::archive_entity(&shop.db, &shop.clerk, "sales-orders", "SO-1", 1).is_err()
+    );
     let released = shop.release().unwrap();
     assert_eq!(released.data["sales_order"]["status"], "cancelled");
     assert!(shop.set_aside(order).is_err());
@@ -1090,4 +1154,106 @@ fn holds_require_sellable_stock_through_the_pickup_day_after_reserves() {
     second.id = "SO-2".into();
     assert!(shop.set_aside(second).is_err());
     assert_eq!(shop.count("so.created"), 1);
+}
+
+#[test]
+fn simultaneous_transfer_and_pickup_hold_cannot_promise_the_same_light() {
+    for dispatch in [true, false] {
+        let shop = Shop::two_plants(1);
+        let barrier = Barrier::new(2);
+        let (transfer, hold) = std::thread::scope(|s| {
+            let transfer = s.spawn(|| {
+                barrier.wait();
+                shop.transfer(dispatch)
+            });
+            barrier.wait();
+            let hold = shop.set_aside(hold_request());
+            (transfer.join().unwrap(), hold)
+        });
+        assert_ne!(transfer.is_ok(), hold.is_ok(), "{transfer:?} {hold:?}");
+        assert_eq!(
+            shop.count("ops.transfer_expedited") + shop.count("so.created"),
+            1
+        );
+        if hold.is_ok() {
+            assert!(shop.transfer(dispatch).is_err());
+            shop.pickup(sale()).unwrap();
+        } else {
+            assert!(shop.set_aside(hold_request()).is_err());
+        }
+    }
+}
+
+#[test]
+fn a_transfer_posting_failure_leaves_neither_partial_movements_nor_a_changed_document() {
+    let shop = Shop::two_plants(2);
+    shop.set_aside(hold_request()).unwrap();
+    let attempt = |kind: &str, submit: &dyn Fn() -> OpsServiceResult<OpsOutcome>| {
+        let before = shop.db.latest_seq().unwrap();
+        let rows = || json!(shop.db.list_stos(&"BIKES".into(), None, None).unwrap());
+        let original = rows();
+        shop.db.with_writer_tx(|tx| {
+            tx.execute_batch(&format!("CREATE TRIGGER reject_transfer BEFORE INSERT ON events WHEN NEW.event_type = '{kind}' BEGIN SELECT RAISE(ABORT, 'transfer refused'); END"))?;
+            Ok(())
+        }).unwrap();
+        let error = submit().unwrap_err();
+        assert!(error.to_string().contains("transfer refused"), "{error}");
+        assert_eq!(shop.db.latest_seq().unwrap(), before);
+        assert_eq!(rows(), original);
+        shop.db
+            .with_writer_tx(|tx| {
+                tx.execute_batch("DROP TRIGGER reject_transfer")?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    attempt("ops.transfer_expedited", &|| shop.transfer(true));
+    let request = shop.transfer(false).unwrap();
+    let id = request.data["transfer_id"].as_str().unwrap();
+    attempt("ops.transfer_shipped", &|| shop.ship(id));
+    let sent = shop.ship(id).unwrap();
+    assert_eq!(sent.data["sto"], sent.data["transfer"]);
+    assert_eq!(
+        sent.data["sto"]["updated_seq"],
+        shop.db.latest_seq().unwrap()
+    );
+    attempt("ops.transfer_received", &|| shop.receive(id));
+    let received = shop.receive(id).unwrap();
+    assert_eq!(received.data["sto"], received.data["transfer"]);
+    assert_eq!(
+        received.data["sto"]["updated_seq"],
+        shop.db.latest_seq().unwrap()
+    );
+    shop.pickup(sale()).unwrap();
+}
+
+#[test]
+fn two_operators_cannot_ship_a_held_light_or_receive_another_transfers_stock() {
+    let shop = Shop::two_plants(3);
+    shop.set_aside(hold_request()).unwrap();
+    let other = shop.transfer(true).unwrap();
+    let request = shop.transfer(false).unwrap();
+    let id = request.data["transfer_id"].as_str().unwrap();
+    let together = |operation: &(dyn Fn() -> OpsServiceResult<OpsOutcome> + Sync)| {
+        let barrier = Barrier::new(2);
+        std::thread::scope(|s| {
+            let first = s.spawn(|| {
+                barrier.wait();
+                operation()
+            });
+            barrier.wait();
+            let second = operation();
+            let first = first.join().unwrap();
+            assert_ne!(first.is_ok(), second.is_ok(), "{first:?} {second:?}");
+        });
+    };
+    together(&|| shop.ship(id));
+    assert_eq!(shop.count("ops.transfer_shipped"), 1);
+    together(&|| shop.receive(id));
+    assert_eq!(shop.count("ops.transfer_received"), 1);
+    shop.receive(other.data["transfer_id"].as_str().unwrap())
+        .unwrap();
+    shop.pickup(sale()).unwrap();
+    assert_eq!(shop.count("ops.transfer_received"), 2);
+    assert_eq!(shop.count("so.shipped"), 1);
 }
