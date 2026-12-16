@@ -8,6 +8,7 @@ import { Desktop, Preview } from "./desktop.mjs";
 import { search, searchPage, origin, results, download, hasProposedAd, matchesSponsoredOffer } from "./search.mjs";
 
 const chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const siteOrigin = new URL(origin).origin;
 const documents = "https://downloads.test/";
 
 function asset(base, url) {
@@ -67,28 +68,33 @@ export class Room {
 
   watch(page) {
     this.page = page;
-    page.on("download", d => {
-      this.pending = this.keepDownload(d).catch(() => this.fault("Download transfer failed."));
-    });
+    this.watchDownloads(page, siteOrigin);
     page.on("dialog", async dialog => {
       this.notice = "Dialog dismissed · " + dialog.message();
       await dialog.dismiss();
     });
   }
 
-  async keepDownload(downloaded) {
-    if (downloaded.url() === this.localDownload) {
+  watchDownloads(page, sourceOrigin) {
+    page.on("download", downloaded => {
+      this.pending = this.keepDownload(downloaded, sourceOrigin).catch(() => this.fault("Download transfer failed."));
+    });
+  }
+
+  async keepDownload(downloaded, sourceOrigin) {
+    if (sourceOrigin === siteOrigin && downloaded.url() === this.localDownload) {
       const file = join(this.home, "download");
       await downloaded.saveAs(file);
       this.downloaded = file;
       this.notice = "Downloaded " + this.build.filename;
       return;
     }
+    if (new URL(downloaded.url()).origin !== sourceOrigin) return;
     const name = downloaded.suggestedFilename();
-    if (new URL(downloaded.url()).origin + "/" === origin && /\.html?$/i.test(name)) {
-      this.documents.set(name, await downloaded.path());
-    }
-    this.notice = "Downloaded " + name;
+    const path = await downloaded.path();
+    const readable = /\.html?$/i.test(name);
+    this.documents.set(name, readable ? path : null);
+    this.notice = "Downloaded " + name + (readable ? "" : " · Opening this file is outside the study.");
   }
 
   get localDownload() {
@@ -165,6 +171,11 @@ export class Room {
     const [op, ...rest] = action.split(" ");
     const value = rest.join(" ");
     if (op === "open" && this.documents.has(value)) {
+      if (!this.documents.get(value)) {
+        this.documentLimit = "Opening " + value + " is outside the study.";
+        this.notice = this.documentLimit;
+        return;
+      }
       this.inApp = false;
       this.page = await this.context.newPage();
       await this.page.goto(documents + encodeURIComponent(value), { waitUntil: "domcontentloaded" });
@@ -181,7 +192,7 @@ export class Room {
       if (op === "relaunch") await this.desktop.close();
       if (!this.desktop.child) {
         try {
-          await this.desktop.launch(this.context.browser());
+          await this.desktop.launch(this.context.browser(), (page, source) => this.watchDownloads(page, source));
         } catch (error) {
           await this.desktop.close();
           this.inApp = false;
@@ -251,6 +262,7 @@ export class Room {
       this.save();
     }
     this.notice = "";
+    this.documentLimit = undefined;
     const used = [];
     const initial = this.page.url();
     for (const action of actions) {
@@ -271,7 +283,7 @@ export class Room {
       : await (this.inApp ? this.desktop.page : this.page).screenshot({ type: "png", timeout: 5000 });
     if (data.toString("ascii", 1, 4) !== "PNG") throw Error("No screenshot returned.");
     const id = this.state.frames.length + 1;
-    const frame = { id, surface, url, file: id + ".png", notice: this.notice, left: !!this.left,
+    const frame = { id, surface, url, file: id + ".png", notice: this.notice, documentLimit: this.documentLimit, left: !!this.left,
       downloaded: !!this.downloaded, actions: used,
       elapsedMs: Math.round(performance.now() - this.started), ms: Math.round(performance.now() - start) };
     writeFileSync(join(this.dir, frame.file), data);

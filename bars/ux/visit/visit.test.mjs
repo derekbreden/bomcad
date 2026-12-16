@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -45,7 +46,7 @@ test("An old or changed download cannot start an app", t => {
   assert.throws(() => new Preview(dir).install(file, expected), /differs/);
 });
 
-test("Opening an HTML download uses the saved document without treating it as an installer", async t => {
+test("Trial and preview downloads open the actual HTML in the isolated document viewer", async t => {
   const path = join(folder(t), "estimate");
   writeFileSync(path, "<h1>Customer estimate</h1>");
   let destination;
@@ -56,9 +57,20 @@ test("Opening an HTML download uses the saved document without treating it as an
     context: { newPage: () => ({ goto: url => { destination = url; } }) },
   });
   const download = url => ({ url: () => url, suggestedFilename: () => "Garage estimate.html", path: async () => path });
-  await room.keepDownload(download("blob:https://elsewhere.example/estimate"));
+  const page = new EventEmitter();
+  const preview = new EventEmitter();
+  const previewOrigin = "http://127.0.0.1:41121";
+  room.watch(page);
+  room.watchDownloads(preview, previewOrigin);
+  preview.emit("download", download("blob:http://127.0.0.1:41122/estimate"));
+  await room.pending;
   await assert.rejects(room.act("open Garage estimate.html"), /No such download/);
-  await room.keepDownload(download("blob:https://bomcad.com/estimate"));
+  page.emit("download", download("blob:https://bomcad.com/estimate"));
+  await room.pending;
+  assert.equal(room.notice, "Downloaded Garage estimate.html");
+  room.documents.clear();
+  preview.emit("download", download("blob:" + previewOrigin + "/estimate"));
+  await room.pending;
   assert.equal(room.notice, "Downloaded Garage estimate.html");
   assert.equal(room.downloaded, undefined);
   await room.act("open Garage estimate.html");
@@ -70,7 +82,7 @@ test("Opening an HTML download uses the saved document without treating it as an
     fulfill: fulfilled => { response = fulfilled; },
   });
   assert.equal(response.path, path);
-  assert.match(response.headers["Content-Security-Policy"], /default-src 'none'/);
+  assert.match(response.headers["Content-Security-Policy"], /^sandbox; default-src 'none'/);
 });
 
 test("Captured searches preserve a refinement and the choice to leave", async t => {
@@ -255,6 +267,24 @@ test("Exits, samples, assisted work, broken controls and scripts stay distinct",
   assert.equal(finding({ ...visit, problems: ["Control failed"] }), "Study limitation");
   assert.equal(finding({ ...visit, kind: "script" }), "Scripted check");
   assert.equal(finding({ ...visit, report: null }), "Incomplete visit");
+});
+
+test("A saved PDF can be observed but an attempt to read it is a study limitation", async () => {
+  const room = Object.assign(Object.create(Room.prototype), { documents: new Map(), inApp: true });
+  const source = "http://127.0.0.1:41121";
+  await room.keepDownload({ url: () => "blob:" + source + "/estimate",
+    suggestedFilename: () => "Garage estimate.pdf", path: async () => "downloaded-pdf" }, source);
+  assert.match(room.notice, /^Downloaded Garage estimate\.pdf/);
+  assert.equal(room.documentLimit, undefined);
+  await room.act("open Garage estimate.pdf");
+  assert.match(room.notice, /^Opening Garage estimate\.pdf is outside the study\.$/);
+  assert.equal(room.inApp, true);
+  const preview = reader(["Search", "Site", "Preview", "Preview"], "stuck");
+  preview.frames.at(-1).documentLimit = room.documentLimit;
+  assert.equal(finding(preview), "Study limitation");
+  assert.equal(handoff(preview, "preview").first, undefined);
+  assert.equal(handoff(preview, "preview").next, "Check the test computer");
+  assert(handoff(preview, "preview").gaps.includes(room.notice));
 });
 
 function reader(surfaces, outcome) {

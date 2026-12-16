@@ -15,6 +15,7 @@ export function lost(visit) {
   if (frames.at(-1)?.left) return true;
   if (!["left", "stuck"].includes(report?.outcome)) return false;
   const frame = decisionFrame(visit);
+  if (frame?.documentLimit) return false;
   if (frame?.surface !== "Search" || !frame.url) return true;
   const query = new URL(frame.url).searchParams.get("q")?.trim();
   return !searches?.some(item => item.query === query && item.unavailable);
@@ -90,6 +91,8 @@ function limits({ frames, entry, supplied, build, report, problems }) {
     list.push(build.launch === "browser"
       ? "The ZIP opened in Chrome. Mac installation and desktop launch are untested."
       : "The preview signed in automatically. Mac installation and sign-in are untested.");
+  const documentLimit = frames.findLast(frame => frame.documentLimit)?.documentLimit;
+  if (documentLimit) list.push(documentLimit);
   if (report?.outcome === "sample only") list.push("Only the sample was tried. Personal records are untested.");
   if (problems.length || (report?.outcome === "study limit" && !frames.at(-1)?.left))
     list.push("Check the test computer before attributing a problem to the product.");
@@ -109,7 +112,7 @@ export function handoff(visit, dir, earlier) {
   if (first && first.visit !== basename(dir)) gaps.push("The earlier stop still needs an unaided check.");
   const next = first ? "Resolve first · " + first.step
     : !visit.report ? "Incomplete visit"
-    : visit.problems.length || visit.report.outcome === "study limit" ? "Check the test computer"
+    : visit.problems.length || visit.report.outcome === "study limit" || decisionFrame(visit)?.documentLimit ? "Check the test computer"
     : visit.report.outcome === "sample only" ? "Check whether the sample answered the need"
     : gaps.length ? "Verify without help" : "Check with a fresh reader";
   return { next, first, conditional: gaps.length > 0, gaps };

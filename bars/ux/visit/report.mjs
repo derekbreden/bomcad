@@ -18,7 +18,7 @@ export function finding(visit) {
   if (outsidePaidPlacement(visit)) return "Query outside the tested placement";
   if (frames.at(-1)?.left) return "Chose another result";
   if (!report) return "Incomplete visit";
-  if (report.outcome === "study limit" || (problems.length && !lost(visit))) return "Study limitation";
+  if (report.outcome === "study limit" || decisionFrame(visit)?.documentLimit || (problems.length && !lost(visit))) return "Study limitation";
   const surface = frames[report.evidence - 1].surface;
   if (report.outcome === "done") {
     if (surface === "Trial") return "Result in the sample";

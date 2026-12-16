@@ -49,8 +49,9 @@ side by side and link to the earlier pictures, so keep the evidence directories 
 - **The computer** exposes viewport images and actions. It withholds source, screen contents
   outside the viewport, arbitrary navigation, inspection tools and prior reports. The reader
   can reconsider, go back, search again or stop. External destinations and unsupported actions
-  can stop the study. A browser HTML download opens from its saved bytes in a separate tab
-  for reading. Scripts in that document and system print dialogs are outside the visit.
+  can stop the study. An HTML download from the trial or the Chrome preview opens from
+  its saved bytes in a separate tab for reading. The viewer blocks document scripts.
+  Opening a PDF, reopening a file in Finder and using a system print dialog require a separate check.
   Check the pictures and the recorded limitations before attributing any
   failure to the product. A sample, a guided continuation and a verified personal record answer
   different questions.

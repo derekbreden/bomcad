@@ -88,7 +88,7 @@ export class Preview {
     mkdirSync(this.workspace);
   }
 
-  async launch(browser) {
+  async launch(browser, watchDownloads) {
     if (!this.port) {
       const socket = createServer().listen(0, "127.0.0.1");
       await once(socket, "listening");
@@ -115,11 +115,14 @@ export class Preview {
     });
     const origin = new URL(start).origin;
     if (!this.context) {
-      this.context = await browser.newContext({ viewport: { width: 1440, height: 920 }, serviceWorkers: "block" });
+      this.context = await browser.newContext({
+        viewport: { width: 1440, height: 920 }, acceptDownloads: true, serviceWorkers: "block",
+      });
       await this.context.route("**/*", route => new URL(route.request().url()).origin === origin
         ? route.continue() : route.abort());
     }
     this.page = await this.context.newPage();
+    watchDownloads?.(this.page, origin);
     try {
       await this.page.goto(start, { waitUntil: "domcontentloaded", timeout: 10000 });
     } catch {
