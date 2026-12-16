@@ -51,7 +51,7 @@ print(sys.argv[2], im.size)
 
 async function startServer(workspace) {
   let web = DIST;
-  if (!only.size || [...only].some((name) => /^(cad-|cash-|eng-3d-studio|change|clearance|capital)/.test(name))) {
+  if (!only.size || [...only].some((name) => /^(cad-|cash-|eng-3d-studio|change|clearance|capital|season)/.test(name))) {
     web = path.join(workspace, "web");
     fs.cpSync(DIST, web, { recursive: true });
     execFileSync("bash", ["scripts/stage-browser-sample.sh", path.join(web, "try"), DIST], { cwd: REPO });
@@ -180,6 +180,39 @@ try {
     before: (page) => page.getByRole("button", { name: "To invoice" }).click(),
     settle: 300,
   });
+  await sequence(["season", "season-pause", "season-move", "season-route", "season-customer"],
+    "work/jobs?tab=recurring", null, "tickets", async (page, record) => {
+      const click = name => page.getByRole("button", { name, exact: true }).click();
+      const openSeason = () => page.locator(".work-queue .work-entry").filter({ hasText: "Henderson" }).click();
+      const stops = page.locator(".season-stop");
+      const drawer = page.getByRole("dialog");
+      await openSeason();
+      await stops.first().waitFor();
+      await record("season");
+      await click("Change visits");
+      await drawer.locator("select").selectOption("skip");
+      await drawer.getByRole("checkbox").nth(2).check();
+      await drawer.getByLabel(/Reason/).fill("Family away that week");
+      await record("season-pause");
+      await click("Skip 1 visit");
+      await drawer.waitFor({state:"hidden"});
+      await stops.first().click();
+      await click("Calendar");
+      await page.getByLabel("Filter by crew").selectOption("North crew");
+      await click("Select scheduled visits");
+      await record("season-move");
+      await click("Move 1 visit");
+      await page.getByText(/Moved 1 visit to/).waitFor();
+      await click("Weekly route");
+      await drawer.getByText(/Moved from/).first().waitFor();
+      await record("season-route");
+      await drawer.getByRole("button", {name:"Close",exact:true}).click();
+      await click("Recurring visits");
+      await openSeason();
+      await click("Customer copy");
+      await drawer.getByText(/Moved from/).first().waitFor();
+      await record("season-customer");
+    });
   const fieldService = "work/issues?project=SITE";
   await pair("work-issues", fieldService, sparkline);
   await pair("work-project", "work/projects/SITE", sparkline);

@@ -92,6 +92,7 @@ STUDIOS = {
         "Tickets for service calls, software releases, purchase approvals and support",
         (
             ("jobs", "Crew schedule", "Check the next visit, who’s going and the price the customer agreed to."),
+            ("season", "Recurring visits", "The Hendersons need twelve weekly visits. Skip a week, move a rain day and print a fresh schedule for the family."),
             ("work-issues", "Field issues", "Find the locked gate holding up a visit and see who’s following up."),
             ("software-board", "Software bugs", "Two customers reported the same bug. Check who owns the fix and which tests depend on it."),
             ("capital-decision", "Capital requests", "Decide whether to spend $4,800 on a truck lift. After approval, see what the supplier’s new warranty would cost."),
@@ -244,6 +245,19 @@ WORKFLOWS = {
             ("work-ticket", "Get the crew back in", "Follow the ticket from the visit. The customer has replied about the locked gate. Confirm access before resolving the ticket, then return to the job."),
             ("jobs-ready", "Review completed work", "When the crew finishes, complete the visit. Open To invoice and check the customer, visit and price before reviewing the draft."),
         ),
+    ),
+    "recurring-service": Workflow(
+        "tickets", "Recurring visits", "Can the crew come a day later?",
+        "Plan a season of work. Move a rain day, skip a family vacation and give the customer and crew their own schedules.",
+        "recurring visits service agreements contracts recurring jobs route planning dispatch crew lawn care landscaping mowing window cleaning maintenance appointments seasonal scheduling weather rain",
+        (
+            ("season", "Start with the Hendersons", "Open their weekly mowing agreement. Each visit is $75. Site history shows the work already done at this address. Next week opens the calendar with the upcoming stops."),
+            ("season-pause", "Take a week off", "Choose Change visits, then Skip visits. Enter a private reason and select the third visit. It stays in the agreement without putting the crew on the road. If plans change, choose Restore visits."),
+            ("season-move", "Move the first stop out of the rain", "Open the first visit and choose Calendar. Filter by North crew. Choose Select scheduled visits and move the stop to the following day. The rest of the season keeps its dates."),
+            ("season-route", "Take the route to work", "Choose Weekly route. Check the new day, time and address. The original date travels with the moved stop. Print the route or copy it for the crew."),
+            ("season-customer", "Give the family their dates", "Return to Recurring visits and open the Hendersons’ Customer copy. They can see the move and the skipped week. The private reason stays in the office. To continue next season, choose Renew agreement and set the new rate and end date."),
+        ),
+        start="recurring",
     ),
     "software-issues": Workflow(
         "tickets", "Software issue tracking", "Two customer reports. One bug?",

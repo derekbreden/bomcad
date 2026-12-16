@@ -29,7 +29,7 @@ def entrances():
 
 def first_jobs():
     jobs = [
-        ("tickets", "work-calendar", "job-scheduling", "Rain on Tuesday morning?", "Move a visit to Thursday. Check the crew’s new schedule and leave next week’s visits in place."),
+        ("recurring", "season", "recurring-service", "Rain on Tuesday morning?", "Move one stop and keep the rest of the season in place. Print a route for the crew and a schedule for the customer."),
         ("quotes", "quote-review", "quoting-software", "What will the customer see?", "Price 30 valves for Northstar. Compare your margin with the copy you’ll hand the customer."),
         ("plate", "cad-plate", "mounting-plate", "Does the new plate fit the original pins?", "Move a mounting hole, check its clearance and take a STEP solid and dimensioned drawing to the shop."),
         ("compare", "cad-compare", "compare-revisions", "Will the carriage still fit?", "Overlay two revisions of a motor bracket. Find the part that moved and see what happened to its 1 mm gap."),
@@ -211,6 +211,11 @@ CROPS = {
     "work-issues": (283, 58, 1300, 435),
     "work-ticket": (900, 0, 700, 558),
     "work-calendar": (283, 58, 1300, 512),
+    "season": (283, 58, 1300, 668),
+    "season-pause": (900, 0, 700, 754),
+    "season-move": (283, 58, 1300, 650),
+    "season-route": (900, 0, 700, 517),
+    "season-customer": (900, 0, 700, 804),
     "software-board": (283, 58, 1300, 790),
     "capital": (283, 58, 1300, 452),
     "capital-decision": (701, 0, 899, 756),
@@ -268,7 +273,7 @@ SCENE_START = {
     "cash-late": "cash",
     "shop-counter": "counter",
     "ops-inventory": "inventory", "ops-purchasing": "inventory", "ops-planning": "planning", "ops-supply": "planning",
-    "work-issues": "field", "software-board": "software", "capital-decision": "capex", "support": "support",
+    "season": "recurring", "work-issues": "field", "software-board": "software", "capital-decision": "capex", "support": "support",
     "books-reports": "reports", "example-sparkline": "billing", "jobs": "tickets", "jobs-ready": "tickets",
     "quotes": "quotes", "quote-draft": "quotes", "quote-review": "quotes", "sales-configurator": "quotes",
     "cad-plate": "plate", "cad-compare": "compare", "cad-bom": "bom", "change": "change", "clearance": "change",
