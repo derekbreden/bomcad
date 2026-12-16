@@ -80,3 +80,12 @@
     font-size: 16px;
   }
 }
+.bank-file-review { display: grid; gap: 1rem; max-width: 56rem; margin: 0 auto; }
+.bank-file-review form { display: flex; flex-wrap: wrap; align-items: start; gap: 1rem; }
+.bank-file-review form label { display: grid; gap: .4rem; min-width: 0; }
+.bank-file-review form input { max-width: 100%; }
+.bank-file-review form p { flex: 1 1 100%; color: var(--soft); margin: 0; }
+.bank-file-review > button { justify-self: start; }
+.bank-file-result { border-top: 1px solid var(--rule); padding-top: .8rem; overflow-wrap: anywhere; }
+.bank-file-result h2 { font-size: 1.1rem; }
+.plate-page > .workspace-entry { margin: 1rem 0; }

@@ -82,5 +82,14 @@ function StepViewer() {
 }
 
 export function PublicCad({ tool }: { tool: "step-viewer" | "mounting-plate" }) {
-  return tool === "step-viewer" ? <StepViewer /> : <PlateStudio />;
+  if (tool === "step-viewer") return <StepViewer />;
+  return <PlateStudio workspaceEntry={<details className="workspace-entry">
+    <summary>Use this design with a BOM</summary>
+    <p>Save the editable design, then open that file in your workspace to choose an assembly and price the build.</p>
+    <form data-workspace-route="engineering/parts?tab=plate&open=design" data-workspace-start="plate" data-workspace-studio="cad">
+      <label>Workspace address<input name="address" type="text" inputMode="url" placeholder="shop.example.com" required/></label>
+      <button type="submit" className="btn btn-primary">Open drawing in workspace</button>
+      <span role="status"/>
+    </form>
+  </details>}/>;
 }

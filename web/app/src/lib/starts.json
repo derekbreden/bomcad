@@ -18,9 +18,8 @@
   {"id":"recurring","studio":"Tickets","label":"Recurring visits","page":"work.jobs","sample":"local_service","route":"work/jobs?tab=recurring","action":"Plan the season"},
   {"id":"software","studio":"Tickets","label":"Software bugs","page":"work.issues","sample":"local_service","route":"work/issues?project=APP","action":"Open the software board"},
   {"id":"field","studio":"Tickets","label":"Field issues","page":"work.issues","sample":"local_service","route":"work/issues?project=SITE","action":"Open the crew board"},
-  {"id":"capex","studio":"Tickets","label":"Capital requests","page":"work.issues","sample":"local_service","route":"work/issues/CAP-1?project=CAP","action":"Review the lift request"},
+  {"id":"capex","studio":"Tickets","label":"Capital requests","page":"work.issues","sample":"local_service","route":"work/issues/CAP-1?project=CAP","workspaceRoute":"work/issues?project=CAP","action":"Review the lift request"},
   {"id":"support","studio":"Tickets","label":"Customer support","page":"work.issues","sample":"local_service","route":"work/issues?project=SUP","action":"Open support tickets"},
   {"id":"sales","studio":"Sales","label":"Orders","page":"ops.sales","sample":"enterprise_mfg","route":"operations/orders","action":"Check an order"},
-  {"id":"quotes","studio":"Sales","label":"Quotes","page":"ops.quotes","sample":"enterprise_mfg","route":"operations/quotes","action":"Price a job"},
-  {"id":"service-estimates","studio":"Sales","label":"Service estimates","page":"ops.quotes","sample":"local_service","route":"operations/quotes","action":"Write and revise an estimate"}
+  {"id":"quotes","studio":"Sales","label":"Quotes","page":"ops.quotes","sample":"enterprise_mfg","route":"operations/quotes","action":"Price a quote"}
 ]

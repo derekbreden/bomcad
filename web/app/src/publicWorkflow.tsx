@@ -34,6 +34,10 @@ async function workflow(target: HTMLElement) {
       const { PublicCad } = await import("./areas/engineering/PublicCad");
       return <PublicCad tool={tool}/>;
     }
+    case "bank-file-check": {
+      const { BankFileReview } = await import("./areas/books/BankFileReview");
+      return <BankFileReview/>;
+    }
     default:
       throw new Error("Unknown public workflow");
   }

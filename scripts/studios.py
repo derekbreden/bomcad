@@ -22,13 +22,15 @@ def entrances(prefix=""):
         "cad": [("cad", "3D viewer"), ("change", "Change study")],
         "books": [("books", "Checkbook"), ("billing", "Unpaid invoices"), ("reports", "Farm reports")],
         "tickets": [("tickets", "Crew schedule"), ("software", "Software bugs")],
-        "sales": [("service-estimates", "Estimates"), ("sales", "Orders"), ("counter", "Counter sales")],
+        "sales": [("estimate-billing", "Estimates"), ("sales", "Orders"), ("counter", "Counter sales")],
     }
+    tools = {"cad": "step-viewer", "estimate-billing": "quoting-software"}
     rows = []
     for key, tasks in groups.items():
         name = STUDIOS[key].name
         heading = f'<span>{icon(key, prefix)}<strong>{name}</strong></span>'
-        options = ''.join(f'<a href="{prefix}{trial(start)}" data-trial="{start}">{label}</a>' for start, label in tasks)
+        options = ''.join(f'<a href="{prefix}{tools[start]}/">{label}</a>' if start in tools else
+                          f'<a href="{prefix}{trial(start)}" data-trial="{start}">{label} sample</a>' for start, label in tasks)
         rows.append(f'<div>{heading}<div>{options}</div></div>')
     links = ''.join(rows)
     return f'<div class="trial-menu">{links}<a href="{prefix}erp/">All workflows →</a></div>'
@@ -36,29 +38,21 @@ def entrances(prefix=""):
 
 def first_jobs():
     jobs = [
-        ("service-estimates", "service-quote", "quoting-software", "Write an electrical estimate", "Price labor and materials and take home a PDF.", "Write an estimate"),
-        ("books", "books-checkbook", "checkbook", "Keep a checkbook", "See who you paid, what you spent and how it adds up.", "Try the checkbook"),
-        ("inventory", "ops-inventory", "parts-inventory", "Look up stock", "Check how many are on the shelf and where to find them.", "Try inventory"),
-        ("cad", "cad-step", "step-viewer", "Open a 3D model", "Turn a part over and check its dimensions.", "Open the viewer"),
-        ("tickets", "jobs", "job-scheduling", "Plan service visits", "See who’s going where and which jobs still need an invoice.", "Try the schedule"),
-        ("bom", "assembly", "assembly-costing", "Cost a build", "See what one assembly costs and which parts will run short.", "Try assembly costing"),
+        ("quoting-software", "Write an electrical estimate", "Price labor and materials. Keep the PDF and reopen the estimate when the job changes."),
+        ("invoice-maker", "Make an invoice", "Bill a finished job by labor and materials. Download a customer PDF."),
+        ("step-viewer", "Open a STEP file", "Turn the part over and check dimensions with your own file."),
+        ("mounting-plate", "Design a mounting plate", "Lay out the holes, take the DXF to the shop and keep the editable drawing."),
     ]
     cards = []
-    for start, file, slug, title, detail, action in jobs:
-        studio = STARTS[start]["studio"].lower()
-        tool = WORKFLOWS[slug].tool
-        destination = f"{slug}/" if tool else trial(start)
-        sample = "" if tool else f' data-trial="{start}"'
-        screen = screenshot(file, company(start) + " · " + STARTS[start]["label"], prefix="")
+    for slug, title, detail in jobs:
+        studio = WORKFLOWS[slug].studio
         cards.append(f"""<li class="first-job tone-{studio}">
-          <div>
-            <h2><a href="{slug}/">{title}</a></h2>
-            <p>{detail}</p>
-            <a class="text-link" href="{destination}"{sample}>{action} →</a>
-          </div>
-          {screen}
+          <a href="{slug}/">
+            {icon(studio)}<span><strong>{title}</strong><span>{detail}</span></span>
+            <span aria-hidden="true">↗</span>
+          </a>
         </li>""")
-    return f'<ul class="first-jobs" aria-label="Try a task">{"".join(cards)}</ul>'
+    return f'<ul class="first-jobs" aria-label="Tools you can open in your browser">{"".join(cards)}</ul>'
 
 
 def model(prefix=""):
@@ -86,11 +80,11 @@ def home():
   <script id="starts" type="application/json">{json.dumps(names)}</script>
   <section class="wrap welcome" aria-labelledby="studios">
     <div class="welcome-intro">
-      <h1 id="studios">Quotes, stock and books on your computer</h1>
-      <p class="lead">Work with your own files in the browser, explore a sample company, or download Bomcad.</p>
-      <p class="actions"><a class="button" href="#get">Download Bomcad</a><span>Free for Mac and Windows</span></p>
+      <h1 id="studios">Quotes, drawings, stock and books</h1>
+      <p class="lead">Use your own files and job details in the browser. These tools open without an account.</p>
     </div>
     {first_jobs()}
+    <p class="actions workspace-links"><a href="erp/" class="text-link">Find more jobs</a><a href="#get" class="text-link">Get Bomcad for your company</a><a href="samples/" class="text-link">Explore a sample company</a></p>
   </section>
   <section class="wrap band" aria-labelledby="home-tasks">
     <div class="section-row"><h2 id="home-tasks">Find a task</h2><a href="erp/" class="text-link">All workflows →</a></div>
@@ -142,7 +136,7 @@ def workflows_page():
     return f"""<main id="content" class="page-head">
   <div class="wrap">
     <h1>Workflows</h1>
-    <p class="lead">Open a tool for your own work or follow a job through a sample company.</p>
+    <p class="lead">Start with your own files, open the job in your company workspace, or explore it with sample records.</p>
     {directory("../", expanded=True)}
   </div>
   <div class="wrap band">
@@ -166,13 +160,28 @@ def record_options(paths):
     return f'<div class="actions record-options">{options}</div>'
 
 
+def workspace_entry(key, route=""):
+    task = STARTS[key]
+    destination = route or task.get("workspaceRoute", task["route"])
+    start = "" if route else (f' data-workspace-start="{escape(key)}"'
+                             f' data-workspace-studio="{task["studio"].lower()}"')
+    return f"""<details class="workspace-entry">
+      <summary>Open in your workspace</summary>
+      <form data-workspace-route="{escape(destination)}"{start}>
+        <label>Workspace address <input name="address" type="text" inputmode="url" placeholder="shop.example.com" required></label>
+        <button type="submit" class="button">Open workspace</button>
+        <span role="status"></span>
+      </form>
+    </details>"""
+
+
 def try_it(key):
     link = "../" + trial(key)
     action = STARTS[key]["action"]
     button = f'<a class="button" href="{link}">{escape(action)} <span aria-hidden="true">→</span></a>'
     if key == "billing":
         download = (f"../{invitation(key)}#get", "Get the desktop app", "Free to use on your computer. No account needed.")
-        return record_options([download, (link, "Try a sample", "Temporary records in your browser.")])
+        return f'<div class="actions">{workspace_entry(key)}</div>' + record_options([download, (link, "Try a sample", "Temporary records in your browser.")])
     if key == "plate":
         return f'''<div class="actions">{button}
           <a class="text-link" href="../mounting-plate/Motor-mount-A.dxf" download>Profile A (.dxf)</a>
@@ -182,7 +191,11 @@ def try_it(key):
     if key == "compare":
         files = bracket_link("A") + bracket_link("B")
         return f'<div class="actions">{button}{files}</div><p class="free">No sign-up or installation</p>'
-    return button + '<p class="free">Temporary sample · No sign-up</p>'
+    return f"""<div class="actions">
+      {workspace_entry(key)}
+      <a class="text-link" href="{link}">Try the sample →</a>
+      <a class="text-link" href="../{invitation(key)}#get">Set up Bomcad</a>
+    </div>"""
 
 
 # The desktop image is 1600 by 1000. Drawers and dialogs start at their own edge.
@@ -421,15 +434,18 @@ def tour_page(slug):
 </main>"""
 
     if slug == "engineering-change-orders":
-        entry = eco_review()
+        entry = eco_review() + f'<div class="actions">{workspace_entry(start, tour.workspace)}</div>'
+    elif slug == "supplier-bills":
+        entry = f'<div class="actions">{workspace_entry(start, tour.workspace)} <a class="text-link" href="../{invitation(start)}#get">Set up Bomcad</a></div>'
     elif slug == "checkbook":
-        entry = record_options([
+        entry = f'<div class="actions">{workspace_entry(start)}</div>' + record_options([
+            ("../bank-file-check/", "Compare two CSVs", "Keep the bank and register files on this device."),
             (f"../{invitation(start)}#get", "Get the desktop app", "Your register stays on your computer."),
             ("#bank-matching", "See the worked example", "Two equal checks and one bank debit."),
         ])
     elif slug == "farm-bookkeeping":
         lead = "Free on your Mac or Windows PC, with no subscription. See how an existing tractor payment appears on Schedule F."
-        entry = record_options([
+        entry = f'<div class="actions">{workspace_entry(start)}</div>' + record_options([
             ("../" + trial(start), "Open sample Schedule F", "On line 21b, open the interest account. See the whole payment under Journal lines."),
             ("../" + trial("books"), "Open the sample checkbook", "Choose Write check to try a farm and household split."),
         ])

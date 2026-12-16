@@ -59,7 +59,7 @@ const SAMPLES: Array<{ profile: SampleProfile; detail: string; icon: React.React
 ];
 
 const starts = studios.flatMap(startsFor);
-const firstTasks = ["estimate-billing", "service-estimates", "billing", "books", "inventory", "cad", "tickets", "bom"]
+const firstTasks = ["estimate-billing", "billing", "books", "inventory", "cad", "tickets", "bom"]
   .flatMap(id => starts.filter(start => start.id === id));
 
 export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
@@ -90,7 +90,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
   const [invoiceSetup, setInvoiceSetup] = useState<"short" | "full">();
   const [chosenProfile, setProfile] = useState<BusinessProfile>();
   const serviceStart = first?.page === "work.jobs" || first?.id === "field" ||
-    first?.id === "service-estimates" || first?.id === "estimate-billing" || hasSalesWorkspaceCopy();
+    first?.id === "estimate-billing" || hasSalesWorkspaceCopy();
   const profile = chosenProfile ?? (serviceStart ? "local_service" : "smb_general");
   const [openingStudio, setOpeningStudio] = useState<string>();
   const [creating, setCreating] = useState(false);
@@ -192,11 +192,13 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
         country_iso2: "US",
       });
       const entry = { ...created.health, slug: created.slug, legal_name: name, business_profile: profile } as TenantSummary;
-      const hints = first?.page === "work.issues"
+      const explicit = resolveRouteTarget(new URLSearchParams(window.location.search).get("route"));
+      const resume = explicit.destination && (!first || explicit.destination === first.page);
+      const hints = resume ? explicit.navHints : first?.page === "work.issues"
         ? { "bomcad.issues.firstProjectStart": first.id }
         : first && resolveRouteTarget(first.route).navHints;
       if (hints) emitNavHints(hints);
-      await openCompany(entry, first?.page);
+      await openCompany(entry, resume ? explicit.destination : first?.page);
     } catch (err) {
       setStartError(formatApiError(err).message || `Bomcad couldn't create ${name}.`);
     } finally {

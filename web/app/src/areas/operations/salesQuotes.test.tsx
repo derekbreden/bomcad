@@ -12,6 +12,8 @@ import { workspaceSalesRequest } from "../books/workspaceSalesCopy";
 import { moneyString } from "../books/receiptAmounts";
 import * as customerPdf from "./guest/GuestSalesPdf";
 
+vi.mock("./guest/GuestSalesPdf", () => ({ customerCopyPdf: vi.fn() }));
+
 const valve: SalesItem = {
   id: "VALVE", sku: "VA-10", name: "Valve", base_unit: "ea", default_sell_price: "590.00", standard_unit_cost_6dp: "245",
 };

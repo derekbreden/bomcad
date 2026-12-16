@@ -113,9 +113,9 @@ describe("Studio navigation", () => {
 
   it("opens service estimates at the service company and keeps its download invitation", () => {
     const service = sampleCompany("local_service");
-    const address = new URLSearchParams("studio=sales&start=service-estimates");
-    expect(sampleAt("ops.quotes", linkedSample("ops.quotes", address))).toEqual(service);
-    expect(sampleDownload("ops.quotes", service.slug, "#operations/quotes", address)).toBe("?studio=sales&start=service-estimates");
+    const address = new URLSearchParams("studio=books&start=estimate-billing");
+    expect(sampleAt("books.money-in", linkedSample("books.money-in", address))).toEqual(service);
+    expect(sampleDownload("books.money-in", service.slug, "#books/money-in?tab=invoices&new=estimate", address)).toBe("?studio=books&start=estimate-billing");
   });
 
   it("keeps the same engineering company through review, quotation and order", () => {

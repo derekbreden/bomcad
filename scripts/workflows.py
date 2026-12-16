@@ -128,6 +128,7 @@ class Workflow(NamedTuple):
     start: str = ""
     tool: str = ""
     image: str = ""
+    workspace: str = ""
 
 
 WORKFLOWS = {
@@ -178,6 +179,7 @@ WORKFLOWS = {
             ("ops-shop", "Find work already under way", "The order already has 12 units in production. Follow the work order to the shop and settle how to handle those units before releasing a new revision."),
         ),
         start="sales",
+        workspace="engineering/ecos",
     ),
     "step-viewer": Workflow(
         "cad", "Online STEP viewer", "STEP viewer",
@@ -241,6 +243,18 @@ WORKFLOWS = {
             ("books-matched-check", "Which check still needs to clear?", "After you confirm the match, the register marks check 1425 cleared. Check 1426 stays uncleared until its own bank line arrives."),
             ("books-deposit", "Record a $425 deposit", "Choose Deposit and enter Oak Valley Grain as the payer. Use Grain & Crop Sales, enter $425 and tag the sale to corn. Record the deposit and check that the balance reaches $59,179.05."),
         ),
+    ),
+    "bank-file-check": Workflow(
+        "books", "Compare bank and register CSVs", "Which bank and register rows need a look?",
+        "Compare two exports on this device. Pair unique references with matching amounts and download the rows you still need to review.",
+        "compare bank statement check register csv excel unmatched transactions check number reconciliation two files",
+        (), tool="bank-file-check", image="books-reconcile",
+    ),
+    "supplier-bills": Workflow(
+        "books", "Record a supplier bill", "Keep the supplier’s invoice with the bill",
+        "Open New bill in your company. Record the supplier’s invoice number, due date and amount. Attach the PDF or photo so you can open it from the saved bill.",
+        "supplier invoice vendor bill bill pdf original scan accounts payable expense due date original document",
+        (), image="books-checkbook", workspace="books/money-out?tab=bills&new=bill",
     ),
     "farm-bookkeeping": Workflow(
         "books", "Free farm bookkeeping with Schedule F", "From the farm checkbook to Schedule F",
@@ -378,7 +392,7 @@ WORKFLOWS = {
         "sales", "Free printable electrical estimate template", "Electrical estimate",
         "Price labor and materials. Print or download a customer PDF and keep the estimate to revise later.",
         "electrical electrician contractor printable estimate template quote labor materials price request follow up",
-        (), start="service-estimates", tool="estimate", image="service-quote",
+        (), start="estimate-billing", tool="estimate", image="service-quote",
     ),
     "capital-requests": Workflow(
         "tickets", "Capital requests", "Would you still approve the lift?",

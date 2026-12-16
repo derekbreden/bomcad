@@ -4,17 +4,18 @@
 .welcome h1 { max-width: 24ch; letter-spacing: -.04em; font-size: clamp(2.25rem,4.8vw,3.9rem); font-weight: 630; line-height: 1.06; text-wrap: pretty; }
 .welcome .lead { margin: 1rem 0 1.15rem; max-width: 50ch; text-wrap: pretty; }
 .welcome .actions { margin: 0; gap: .7rem 1rem; }
-.welcome .actions span { color: var(--soft); font-size: .88rem; }
-.first-jobs { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 1.75rem clamp(1rem,3vw,2.25rem); }
-.first-job { border-top: 1px solid var(--rule-strong); padding-top: 1rem; display: grid; grid-template-rows: 1fr auto; gap: .9rem; min-width: 0; }
-.first-job h2 { font-size: clamp(1.25rem,2vw,1.6rem); text-wrap: pretty; }
-.first-job h2 a { color: var(--ink); text-decoration: none; }
-.first-job h2 a:hover { color: var(--link); text-decoration: underline; }
-.first-job p { color: var(--soft); margin: .35rem 0 .7rem; font-size: .93rem; line-height: 1.45; }
-.first-job .screen { aspect-ratio: 1.9; background: var(--sunk); }
-@media (max-width: 52rem) {
-  .first-jobs { grid-template-columns: repeat(2,minmax(0,1fr)); }
+.first-jobs { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: .8rem; }
+.first-job { min-width: 0; }
+.first-job a {
+  display: grid; grid-template-columns: auto 1fr auto; align-items: start; gap: .85rem;
+  height: 100%; padding: 1.15rem; border: 1px solid var(--rule); border-radius: .75rem;
+  background: var(--panel); color: var(--ink); text-decoration: none;
 }
+.first-job a:hover { border-color: var(--link); }
+.first-job .mini { width: 1.65rem; height: 1.65rem; }
+.first-job strong { display: block; font-size: 1.08rem; }
+.first-job strong + span { display: block; color: var(--soft); font-size: .91rem; margin-top: .25rem; }
+.welcome .workspace-links { margin-top: 1.3rem; }
 @media (max-width: 37rem) {
   .first-jobs { grid-template-columns: 1fr; gap: 1rem; }
   .first-job { grid-template: auto / minmax(0,1fr) minmax(6rem,30%); align-items: center; }

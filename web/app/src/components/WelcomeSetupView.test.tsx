@@ -142,23 +142,6 @@ describe("first run", () => {
     });
   });
 
-  it("starts a service estimate from the first screen and opens Quotes for the new company", async () => {
-    const requests: CapturedRequest[] = [];
-    serve({ auth_mode: "local_single_owner" }, requests);
-    renderWelcome("onboarding");
-    fireEvent.click(screen.getByRole("button", { name: "Write and revise an estimate" }));
-    expect(screen.getByRole("heading", { name: "Write and revise an estimate" })).toBeInTheDocument();
-    expect(screen.getByLabelText("Open in")).toHaveValue("service-estimates");
-    expect(screen.getByLabelText("Business type")).toHaveValue("local_service");
-    fireEvent.change(screen.getByLabelText("Company name"), { target: { value: "Fernridge Electric" } });
-    fireEvent.click(screen.getByRole("button", { name: "Create company" }));
-    await waitFor(() => expect(window.location.hash).toBe("#operations/quotes"));
-    expect(requests.find(r => r.path === "/api/tenants" && r.method === "POST")?.body).toMatchObject({
-      legal_name: "Fernridge Electric",
-      business_profile: "local_service",
-    });
-  });
-
   it("opens the new Books estimate for the company created from Estimate and bill a job", async () => {
     window.history.replaceState({}, "", "/");
     const requests: CapturedRequest[] = [];
@@ -176,6 +159,23 @@ describe("first run", () => {
     });
     expect(sessionStorage.getItem("bomcad.books.moneyInTab")).toBe("invoices");
     expect(sessionStorage.getItem("bomcad.books.newEstimate")).toBe("1");
+  });
+
+  it("continues the invited owner's saved estimate after creating a company", async () => {
+    window.history.replaceState({}, "", "/?route=books%2Fmoney-in%3Ftab%3Dinvoices&studio=books&start=billing&sales-copy=copy");
+    const requests: CapturedRequest[] = [];
+    serve({ hosted: true, auth_mode: "multi_user" }, requests);
+    renderWelcome("onboarding");
+    fireEvent.change(await screen.findByLabelText("Company name"), { target: { value: "Fernridge Electric" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create company" }));
+    await waitFor(() => expect(window.location.hash).toBe("#books/money-in"));
+    expect(requests.find(r => r.path === "/api/tenants" && r.method === "POST")?.body).toMatchObject({
+      legal_name: "Fernridge Electric", business_profile: "local_service",
+    });
+    expect(sessionStorage.getItem("bomcad.books.moneyInTab")).toBe("invoices");
+    expect(sessionStorage.getItem("bomcad.books.newEstimate")).toBeNull();
+    expect(new URLSearchParams(window.location.search).get("sales-copy")).toBe("copy");
+    window.history.replaceState({}, "", "/");
   });
 
   it("opens local invoices with the company name and the usual company defaults", async () => {
@@ -220,7 +220,7 @@ describe("first run", () => {
     expect(screen.getByLabelText("Business type")).toHaveValue("smb_general");
 
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
-    expect(screen.getByRole("button", { name: "Write and revise an estimate" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Estimate and bill a job" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Set up a company" }));
     expect(screen.getByLabelText("Company name")).toHaveFocus();
     fireEvent.change(screen.getByLabelText("Business type"), { target: { value: "local_service" } });

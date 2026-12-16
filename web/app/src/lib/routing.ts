@@ -413,7 +413,10 @@ export function resolveRouteTarget(
   }
   if (sales === "books.money-out" && tab && ["bills", "checks", "vendors", "landed", "1099"].includes(tab)) {
     return { destination: "books.money-out", area: "books", tenant, rawPath: cleaned,
-      navHints: { "bomcad.books.moneyOutTab": tab } };
+      navHints: {
+        "bomcad.books.moneyOutTab": tab,
+        ...(tab === "bills" && queryParams.get("new") === "bill" && { "bomcad.books.newBill": "1" }),
+      } };
   }
   if (sales === "ops.inventory" && tab === "opening") {
     return { destination: "ops.inventory", area: "operations", tenant, rawPath: cleaned,
@@ -421,7 +424,7 @@ export function resolveRouteTarget(
   }
   if (sales === "eng.parts" && (tab === "compare" || tab === "plate")) {
     return { destination: "eng.parts", area: "engineering", tenant, rawPath: cleaned,
-      navHints: { ["bomcad.parts." + tab]: "1" } };
+      navHints: { ["bomcad.parts." + tab]: tab === "plate" && queryParams.get("open") === "design" ? "file" : "1" } };
   }
   if (sales === "eng.materials" && (tab === "change" || tab === "builds")) {
     return { destination: "eng.materials", area: "engineering", tenant, rawPath: cleaned,

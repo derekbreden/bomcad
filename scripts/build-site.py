@@ -98,7 +98,7 @@ def header(prefix, current, route=None, tool=False):
     get = studios.invitation(route or current) + "#get" if current in studios.STUDIOS else "#get"
     if current in studios.STUDIOS:
         start = route or current
-        trial = f'<a class="button" href="{prefix}{studios.trial(start)}">Try in browser <span aria-hidden="true">→</span></a>'
+        trial = "" if route else f'<a class="button" href="{prefix}{studios.trial(start)}">Open sample <span aria-hidden="true">→</span></a>'
     else:
         trial = f'<details class="trial"><summary class="button">Try in browser <span aria-hidden="true">⌄</span></summary>{studios.entrances(prefix)}</details>'
     return (
@@ -125,7 +125,7 @@ def footer(prefix, current, route=None, tool=False):
   <a href="{prefix}{current}/">Bomcad {studio}</a>
   <a href="{prefix}{get}">Download Bomcad</a>
   <a href="{prefix}privacy/">Privacy</a>
-</nav></footer>"""
+</nav><script type="module" src="{prefix}site.js"></script></footer>"""
 
     return (
         '<footer class="site">\n<div class="bar">\n'

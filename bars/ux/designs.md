@@ -299,6 +299,14 @@ Study Downloads lists repeated filenames by save order and time. In a phone-widt
 the two rows opened the $565 and $637.50 drafts with their original names and bytes. The
 phone’s Files app remains to be observed.
 
+In a scripted visit to the built site at phone width, the Morgan Ellis garage outlet PDF
+read $477.34. After closing the tab, the saved estimate opened from a new one. Five hours
+of labor took revision 2 to $557.34. The editable file reopened in a clean browser using a
+hosted invitation for a first company. After company setup, closing the source tab and
+refreshing the workspace still left revision 2 ready to save. The workspace downloaded
+the same named PDF with the same document text. Repeating the post left one linked
+invoice and a $557.34 open balance. This check used a disposable hosted server.
+
 Asked which figure covered the workbench outlet, a reader returned to Saved estimates.
 He opened the $637.50 draft and pressed Right Arrow 15 times in the materials description
 to read the scope. In a separate empty browser, another reader chose the second of two
@@ -359,6 +367,11 @@ An independent check found the example CSV still available after the inputs chan
 prototype now leaves the paste fields empty during an example and removes its report and
 download when either input changes. A fresh reader pasted invented checks and verified
 one match and the two leftovers on the corrected page.
+
+In a scripted visit to Compare bank and register CSVs, two downloaded test exports
+each contained two $127.40 entries. Check 402 paired by reference. The bank row with no
+reference and the register's check 401 appeared in the downloaded review CSV. From the
+supplier-bills guide a signed-in owner opened New bill in the company workspace.
 
 A reader starting by name searched “Excel bank reconciliation template free outstanding
 checks deposits in transit.” She chose Coraa for its separate timing lists, book
@@ -823,6 +836,12 @@ five-hole example and offered New. The script put the same two holes in a 120 ×
 plate on both routes. Each exported the same DXF bytes, with millimetres, the closed
 outline and both hole coordinates and diameters. These were scripted entry and output
 checks. The fresh coupler and ECO searches led to their own results outside the CAD offers.
+
+A scripted visit saved the DXF and editable Motor mount drawing from the public tool.
+Use this design with a BOM opened the workspace's file picker. The saved file reopened
+as revision C with the same dimensions and material. It used the 6061-T6 stock blank
+in the pump adapter BOM. Twelve blanks cost $120, machining cost $48 and the quote
+preview showed $240 for twelve.
 
 ## Can Jo tell a caller to make the drive?
 

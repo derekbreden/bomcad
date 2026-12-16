@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ArrowRight, Box, Check, Download, FilePlus2, FolderOpen, Plus, Redo2, Undo2 } from "lucide-react";
 import { DrawerModal } from "../../../components/DrawerModal";
@@ -24,6 +24,8 @@ type Props = {
   quantity?: number;
   link?: Link;
   vault?: Vault;
+  openDrawing?: boolean;
+  workspaceEntry?: ReactNode;
   onClose?: (plate: Plate) => void;
   onApply?: (plate: Plate) => void;
 };
@@ -81,13 +83,13 @@ function PlateJob({ plate, quantity, link }: { plate: Plate; quantity: number; l
   </div>;
 }
 
-export function PlateStudio({ initial, quantity, link, vault, onClose, onApply }: Props) {
+export function PlateStudio({ initial, quantity, link, vault, openDrawing, workspaceEntry, onClose, onApply }: Props) {
   const inline = !onClose;
   const [saved, setSaved] = useState(() => initial ?? mountPlate(inline));
   const [drag, setDrag] = useState<Plate>();
   const plate = drag ?? saved;
   const [history, setHistory] = useState<{ past: Plate[]; next: Plate[] }>({ past: [], next: [] });
-  const [mode, setMode] = useState<"design" | "files" | "job" | "pattern">("design");
+  const [mode, setMode] = useState<"design" | "files" | "job" | "pattern">(openDrawing ? "files" : "design");
   const [showDrawing, setShowDrawing] = useState(false);
   const [solid, setSolid] = useState(false);
   const [selected, select] = useState(saved.holes[0]?.id ?? "");
@@ -145,7 +147,9 @@ export function PlateStudio({ initial, quantity, link, vault, onClose, onApply }
   </>;
   const footer = <div className="plate-tools">
     {inline && exports}
-    <button type="button" className="btn" disabled={!!invalid} onClick={save}><Download size={14}/> Save design</button>
+    <button type="button" className="btn" disabled={!!invalid} onClick={save}>
+      <Download size={14}/> {inline ? "Save editable design" : "Save design"}
+    </button>
     <button type="button" className="btn" disabled={!canOutput || !qty} onClick={() => setShowDrawing(true)}>Shop drawing</button>
     <span className="plate-push" role="status">{notice}</span>
     {!onApply && <label>Quantity <input className="input" inputMode="numeric" aria-label="Plate quantity"
@@ -256,6 +260,7 @@ export function PlateStudio({ initial, quantity, link, vault, onClose, onApply }
   if (!onClose) return <div className="plate-page">
     {content}
     {design && footer}
+    {design && canOutput && plate.material && workspaceEntry}
   </div>;
   return createPortal(<DrawerModal open onClose={() => onClose(saved)} variant="modal" width="wide" title="Mounting plate"
     subtitle={mode === "job" ? "Attach a working drawing to a proposed revision" : "Millimetres · Origin at bottom left"}

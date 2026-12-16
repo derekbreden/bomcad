@@ -264,6 +264,7 @@ export function MoneyOutView() {
   const [subtab, setSubtab] = useState<"bills" | "checks" | "vendors" | "landed" | "1099">("bills");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [requestedBill, setRequestedBill] = useState("");
+  const [newBillOpen, setNewBillOpen] = useState(false);
   const [taxYear1099, setTaxYear1099] = useState<number>(() => defaultTaxYear());
   const [companyTaxModalOpen, setCompanyTaxModalOpen] = useState(false);
 
@@ -284,10 +285,12 @@ export function MoneyOutView() {
     if (requested === "bills" || requested === "checks" || requested === "vendors" || requested === "landed" || requested === "1099") {
       setSubtab(requested);
     }
+    if (consumeNavHint("bomcad.books.newBill") === "1" && liveAuthenticated && caps.can_post_journal) {
+      setNewBillOpen(true);
+    }
   });
 
   // Transactional drawers
-  const [newBillOpen, setNewBillOpen] = useState(false);
   const [originalBill, setOriginalBill] = useState<{tenant: string; bill: RichBillRow} | null>(null);
   const [payBillTarget, setPayBillTarget] = useState<{
     id: string;

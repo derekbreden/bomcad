@@ -65,6 +65,7 @@ export function openSalesWorkspace(address: string, file: string) {
     resolveRouteTarget(url.pathname).tenant;
   url.search = "";
   url.searchParams.set("route", "books/money-in?tab=invoices");
+  url.searchParams.set("studio", "books");
   url.searchParams.set("start", "billing");
   url.searchParams.set(transferParam, nonce);
   url.searchParams.set(originParam, window.location.origin);

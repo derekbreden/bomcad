@@ -908,7 +908,7 @@ export function PartsStageView() {
   const [frameSignal, setFrameSignal] = useState(0);
   const [preview, setPreview] = useState<File | null>(null);
   const [comparison, setComparison] = useState<{ earlier?: RevisionFile } | null>();
-  const [plateOpen, setPlateOpen] = useState<boolean>();
+  const [plateOpen, setPlateOpen] = useState<boolean | "file">();
   const [draftPlate, setDraftPlate] = useState<{ tenant: string; company: string; value: Plate }>();
   usePageAddress(activeTenant, comparison === undefined && plateOpen === undefined ? undefined
     : "#engineering/parts" + (comparison ? "?tab=compare" : plateOpen ? "?tab=plate" : ""));
@@ -954,7 +954,8 @@ export function PartsStageView() {
 
   useNavHintListener(() => {
     if (consumeNavHint("bomcad.parts.compare") === "1") { setPlateOpen(false); setComparison({}); }
-    if (consumeNavHint("bomcad.parts.plate") === "1") { setComparison(null); setPlateOpen(true); }
+    const plate = consumeNavHint("bomcad.parts.plate");
+    if (plate === "1" || plate === "file") { setComparison(null); setPlateOpen(plate === "file" ? "file" : true); }
     if (consumeNavHint("bomcad.parts.focusPdm") === "1") {
       setStudioSubView("vault");
     }
@@ -2518,7 +2519,8 @@ export function PartsStageView() {
               onClick={() => setPlateOpen(true)}>
               <DraftingCompass size={14} /><span className="studio-action-label">Design plate</span>
             </button>
-            {plateOpen && <PlateStudio key={activeTenant + ":" + activeCompany}
+            {plateOpen && <PlateStudio key={activeTenant + ":" + activeCompany + ":" + plateOpen}
+              openDrawing={plateOpen === "file"}
               initial={draftPlate?.tenant === activeTenant && draftPlate.company === activeCompany ? draftPlate.value : undefined}
               onClose={value => {
                 setDraftPlate({ tenant: activeTenant, company: activeCompany, value });
