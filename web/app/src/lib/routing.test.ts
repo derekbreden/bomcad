@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { renderHook } from "@testing-library/react";
+import { usePageAddress } from "./usePageAddress";
 import { DESTINATIONS } from "../types/domain";
 import { addressOf, bankingRecordPath, parseBomcadDeepLink, resolveRouteTarget } from "./routing";
 import { rememberPage, returnPage } from "./returnPage";
@@ -8,6 +10,23 @@ describe("page addresses", () => {
   it("leads every page's address back to that page", () => {
     for (const dest of DESTINATIONS) {
       expect(resolveRouteTarget(addressOf(dest.id)).destination, addressOf(dest.id)).toBe(dest.id);
+    }
+  });
+
+  it("keeps a linked credit memo while loading and drops it immediately on close", async () => {
+    const before = location.href;
+    const list = "#books/money-in?tab=invoices";
+    const memo = "#books/invoices/CM%2F34";
+    history.replaceState(null, "", "?tenant=bike" + memo);
+    try {
+      const { rerender } = renderHook((hash: string) => usePageAddress("bike", hash), {initialProps: list});
+      await Promise.resolve();
+      expect(location.hash).toBe(memo);
+      rerender(memo);
+      rerender(list);
+      expect(location.hash).toBe(list);
+    } finally {
+      history.replaceState(null, "", before);
     }
   });
 

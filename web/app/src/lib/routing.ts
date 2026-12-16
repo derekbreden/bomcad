@@ -264,13 +264,18 @@ const ECO_FOCUS_ALIASES = new Set([
   "ecos",
 ]);
 
+const recordFocus = new Map([
+  ["ops.quotes", "bomcad.sales.focusQuoteId"],
+  ["ops.sales", "bomcad.sales.focusOrderId"],
+  ["books.money-in", "bomcad.books.focusInvoiceId"],
+  ["books.money-out", "bomcad.books.focusBill"],
+  ["work.issues", "bomcad.issues.focusIssueKey"],
+  ["work.jobs", "bomcad.work.focusVisitId"],
+  ["work.projects", "bomcad.work.focusProjectKey"],
+]);
+
 function hintsForRouteAlias(aliasKey: string, recordId?: string): Record<string, string> | undefined {
   const route = ROUTE_ALIAS_MAP[aliasKey] ?? aliasKey;
-  if (recordId && route === "work.issues") return { "bomcad.issues.focusIssueKey": recordId };
-  if (recordId && route === "books.money-in") return { "bomcad.books.focusInvoiceId": recordId };
-  if (recordId && route === "books.money-out") return { "bomcad.books.focusBill": recordId };
-  if (recordId && route === "work.jobs") return { "bomcad.work.focusVisitId": recordId };
-  if (recordId && route === "work.projects") return { "bomcad.work.focusProjectKey": recordId };
   if (recordId && route === "ops.mes") {
     return { "bomcad.mes.focusWorkOrderId": recordId, "bomcad.mes.viewMode": "table" };
   }
@@ -278,8 +283,8 @@ function hintsForRouteAlias(aliasKey: string, recordId?: string): Record<string,
   if (aliasKey === "operations/sales/customers") {
     return { "bomcad.sales.tab": "customers", ...(recordId && { "bomcad.sales.focusCustomerId": recordId }) };
   }
-  if (recordId && route === "ops.quotes") return { "bomcad.sales.focusQuoteId": recordId };
-  if (recordId && route === "ops.sales") return { "bomcad.sales.focusOrderId": recordId.split("/")[0] };
+  const focus = recordFocus.get(route);
+  if (recordId && focus) return { [focus]: route === "ops.sales" ? recordId.split("/")[0] : recordId };
   const base = ROUTE_NAV_HINTS[aliasKey];
   if (!base) return undefined;
   const destination = ROUTE_ALIAS_MAP[aliasKey];
@@ -601,6 +606,9 @@ export function parseBomcadDeepLink(rawUrl: string): ResolvedNavigation | null {
 }
 
 /** The address a page is reached at, as the app writes it while a person moves around. */
-export function addressOf(destination: DestinationId): string {
-  return "#" + DESTINATIONS.find(d => d.id === destination)!.route.slice(1);
+export function addressOf(destination: DestinationId, readHint?: (key: string) => string | undefined): string {
+  const route = "#" + DESTINATIONS.find(d => d.id === destination)!.route.slice(1);
+  const focus = recordFocus.get(destination);
+  const id = focus && readHint?.(focus);
+  return id ? route + "/" + encodeURIComponent(id) : route;
 }

@@ -58,6 +58,8 @@ export function QuoteCorrection({ quote, change, onCorrect, onOpen }: {
 }) {
   const { navigate } = useAppState();
   const { latest, original, replacement, draft } = change;
+  const revision = draft ?? studyOf(replacement);
+  const first = studyOf(quote);
   const note = reviewEntries(needsRevision(latest) ? latest : original).at(-1);
   const open = () => {
     emitNavHints({ "bomcad.issues.focusProjectKey": latest.project_key, "bomcad.issues.focusIssueKey": latest.key });
@@ -68,8 +70,10 @@ export function QuoteCorrection({ quote, change, onCorrect, onOpen }: {
       <h2>{replacement ? "Revised quote" : draft ? "Correction approved" : "Order on hold"}</h2>
       <button type="button" className="btn-link" onClick={open}>{latest.key} · {reviewStatus(latest)}</button>
     </div>
+    {revision && <strong>{["Rev " + revision.toRevision, geometry(revision)].filter(Boolean).join(" · ")}</strong>}
     {note && <p><strong>{note.by}</strong> · {note.note}</p>}
-    {quoteStage(quote) === "accepted" && <small>Customer accepted {quote.id}{quote.customerPo && " · " + quote.customerPo} · {quote.totalDisplay}</small>}
+    {quoteStage(quote) === "accepted" && <small>Customer accepted {quote.id}{first && " · Rev " + first.toRevision}
+      {quote.customerPo && " · " + quote.customerPo} · {quote.totalDisplay}</small>}
     {replacement ? <button type="button" className="btn" onClick={() => onOpen(replacement.id)}>
       Open {replacement.id} · {salesQuoteLabel(replacement)} <ArrowRight size={14}/></button> :
       draft && onCorrect ? <button type="button" className="btn btn-primary" onClick={() => onCorrect(draft)}>

@@ -130,6 +130,7 @@ it("recovers exact saved quotes on a fresh client and returns to the selected Sa
   expect(screen.getAllByRole("option").map(o => o.textContent)).toEqual(["Q-10", "Q-11"]);
   fireEvent.change(choice, { target: { value: "Q-11" } });
   fireEvent.click(screen.getByRole("button", { name: "Return to quote" }));
+  expect(window.location.hash).toBe("#operations/quotes/Q-11");
   await waitFor(() => expect(peekNavHint("bomcad.sales.focusQuoteId")).toBe("Q-11"));
 });
 

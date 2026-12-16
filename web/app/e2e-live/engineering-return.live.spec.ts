@@ -1,4 +1,6 @@
+import { readFile } from "node:fs/promises";
 import { test, expect } from "@playwright/test";
+import type { SalesOrderRecord } from "../src/types/domain";
 import { startLiveBomcadServer } from "./helpers/liveServer";
 import type { QuoteStudy } from "../src/areas/engineering/quoteStudy";
 
@@ -10,8 +12,22 @@ interface Offer {
   lines: { unit_price: string; configuration_json: { study: QuoteStudy; replaces_quote_id?: string } }[];
 }
 
+async function quoteText(path: string) {
+  const { getDocument } = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  const task = getDocument({ data: new Uint8Array(await readFile(path)) });
+  try {
+    const pdf = await task.promise;
+    expect(pdf.numPages).toBe(1);
+    const page = await pdf.getPage(1);
+    const content = await page.getTextContent();
+    return content.items.map(item => "str" in item ? item.str : "").join(" ").replace(/\s+/g, " ");
+  } finally {
+    await task.destroy();
+  }
+}
+
 test("return a failed fit to the salesperson and keep customer acceptance on its own revision", async ({ page }, info) => {
-  const server = await startLiveBomcadServer({ webDir: process.env.BOMCAD_TEST_WEB });
+  const server = await startLiveBomcadServer();
   const quotes = "/tenants/telemetry/sales/quotes";
   const offers = async () => (await server.apiFetch<{ quotes: Offer[] }>(quotes + "?company=SP01")).quotes;
   const award = (id: string) => server.apiFetch(quotes + "/" + id + "/award", {
@@ -80,9 +96,17 @@ test("return a failed fit to the salesperson and keep customer acceptance on its
     await record("Approve revision", "Clear for twenty.");
     await click("Return to quote");
     await page.reload();
+    await expect(page).toHaveURL(server.url + "/?tenant=telemetry#operations/quotes/" + original.id);
+    const followUp = page.getByRole("region", {name: "Engineering follow-up"});
+    for (const value of [original.id, "HPR-834", "Rev B", "ENG-2", "Correction approved", "Rev C · 80 mm centers · 4 mm clear", response]) {
+      await expect(followUp).toContainText(value);
+    }
     await expect(button("Create order")).toHaveCount(0);
+    await page.screenshot({path: info.outputPath("returned.png")});
     await click("Review corrected quote");
-    await page.getByTestId("quote-price-0").fill("164.00");
+    const price = page.getByTestId("quote-price-0");
+    expect(Number(await price.inputValue())).toBe(150);
+    await price.fill("164.00");
     const terms = page.getByRole("region", {name:"Compare quote terms"});
     for (const value of ["74 mm centers", "80 mm centers", "$3,000.00", "$3,280.00", "HPR-834"]) {
       await expect(terms).toContainText(value);
@@ -96,6 +120,24 @@ test("return a failed fit to the salesperson and keep customer acceptance on its
     expect(revised.lines[0].configuration_json).toMatchObject({
       replaces_quote_id: original.id, study: {ticketId: "ENG-2", toRevision: "C", unitPrice: "164.00"},
     });
+    await click("Quotes (2)");
+    expect(new URL(page.url()).hash).toBe("#operations/quotes");
+    await page.reload();
+    await page.getByTestId("quote-row-" + original.id).click();
+    await click("Open " + revised.id + " · Draft");
+    await expect(terms).toContainText(revised.id);
+    const download = page.waitForEvent("download");
+    await click("Download PDF");
+    const document = await download;
+    expect(document.suggestedFilename()).toContain(revised.id);
+    const path = info.outputPath("corrected.pdf");
+    await document.saveAs(path);
+    const printed = await quoteText(path);
+    for (const value of [revised.id, "Update to " + original.id, "High Plains Ranch Supply", "SP-UNIT-01 · Rev C",
+      "Monitor with two sealed cores", "20 ea 164.00 3,280.00", "ESTIMATED TOTAL 3,280.00 USD"]) {
+      expect(printed).toContain(value);
+    }
+    expect(printed).not.toMatch(/Rev B|HPR-834|ENG-\d|3,000\.00|2,055\.00|second enclosure/);
     await expect(award(revised.id)).rejects.toThrow(/acceptance/);
     await accept("HPR-836");
     await expect(button("Create order")).toBeVisible();
@@ -105,10 +147,32 @@ test("return a failed fit to the salesperson and keep customer acceptance on its
     expect(saved.find(q => q.id === revised.id)).toMatchObject({customer_po: "HPR-836", lifecycle_status: "accepted"});
     await click("Create order");
     await expect(page.getByLabel("Customer PO Number")).toHaveValue("HPR-836");
+    const awarded = page.waitForResponse(r => r.url().endsWith("/quotes/" + revised.id + "/award"));
     await click("Create sales and work orders");
+    const result = await awarded;
+    expect(result.ok()).toBe(true);
+    const { sales_order_record: order, work_order: job }: {
+      sales_order_record: SalesOrderRecord; work_order: { id: string; item_id: string; sales_order_id: string; revision: string };
+    } = (await result.json()).data;
+    const [line] = order.lines;
+    expect(order.customer_po).toBe("HPR-836");
+    expect(line.item_id).not.toBe("SP-UNIT-01");
+    expect(Number(line.qty_ordered)).toBe(20);
+    expect(Number(line.unit_price)).toBe(164);
+    expect(line.configuration_json).toMatchObject({ study: { ticketId: "ENG-2", toRevision: "C" } });
+    expect(job).toMatchObject({ item_id: line.item_id, sales_order_id: order.id, revision: "C" });
+    await expect(page.getByTestId("sales-order-detail-panel")).toContainText(order.id);
+    await page.reload();
     await click("Open approved layout");
     await expect(button("Approved Rev C")).toBeVisible();
     await page.screenshot({path: info.outputPath("build.png")});
+    await click("Shop drawing");
+    const sheet = page.getByRole("dialog").getByRole("article");
+    for (const value of ["Revision C", job.id, "ENG-2", "80 mm centers", "4 mm clear"]) {
+      await expect(sheet).toContainText(value);
+    }
+    await expect(sheet).not.toContainText(/ENG-1|74 mm centers|HPR-|3,280/);
+    await page.screenshot({path: info.outputPath("drawing.png")});
   } finally {
     await server.stop();
   }

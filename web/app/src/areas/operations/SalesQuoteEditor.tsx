@@ -62,7 +62,9 @@ export function SalesQuoteEditor({ tenant, company, source, study: draft, origin
   const previousExtra = Number(repeat?.lines[0]?.configuration_json?.additional_batch_cost);
   const revision = draft ?? prior;
   const [customerId, setCustomerId] = useState(original?.customerId ?? repeat?.customer_id ?? (!live && (draft || source === "design") ? customers[0]?.id ?? "" : ""));
-  const [title, setTitle] = useState(revision ? revision.partName + " · Rev " + revision.toRevision : "");
+  const [title, setTitle] = useState(() => revision ? [
+    revision.partName, "Rev " + revision.toRevision, original && original.status !== "draft" && "Update to " + original.id,
+  ].filter(Boolean).join(" · ") : "");
   const [extra, setExtra] = useState(String(original?.lines[0]?.configuration_json?.additional_batch_cost ?? ""));
   const [shipDate, setShipDate] = useState(original && requestedShipDate(original) || "");
   const [reference, setReference] = useState("");

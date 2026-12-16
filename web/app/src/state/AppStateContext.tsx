@@ -1,6 +1,6 @@
 import { rememberPage, pageOwner, returnPage } from "../lib/returnPage";
 import { PAGE_ADDRESS } from "../lib/usePageAddress";
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   formatApiError,
   listenTauriEvent,
@@ -987,7 +987,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   }, [liveAuthenticated, activeTenant, authUser?.email, destination]);
 
   const writtenDestinationRef = useRef<DestinationId | null>(null);
-  useEffect(() => {
+  // Include a requested record in the first history entry, before the page consumes its navigation hint.
+  useLayoutEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const previousCompany = params.get("tenant");
     if (inBrowserSample) {
@@ -1004,7 +1005,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     const keepDetail = detail.destination === destination && !detail.tenant && !current.includes("access=")
       && (inBrowserSample || !previousCompany || previousCompany === activeTenant);
     const first = inBrowserSample && writtenDestinationRef.current === null ? requestedStart(params) : undefined;
-    const address = first?.page === destination ? "#" + first.route : addressOf(destination);
+    const address = first?.page === destination ? "#" + first.route : addressOf(destination, peekNavHint);
     const url = window.location.pathname + (query ? "?" + query : "") + (keepDetail ? current : address);
     if (url === `${window.location.pathname}${window.location.search}${window.location.hash}`) {
       writtenDestinationRef.current = destination;
