@@ -101,6 +101,7 @@ def header(prefix, current, route=None, tool=False):
         trial = "" if route else f'<a class="button" href="{prefix}{studios.trial(start)}">Open sample <span aria-hidden="true">→</span></a>'
     else:
         trial = f'<details class="trial"><summary class="button">Try in browser <span aria-hidden="true">⌄</span></summary>{studios.entrances(prefix)}</details>'
+    install = "" if route == "inventory" else f'<div class="install"><a href="{prefix}{get}">Download</a>{trial}</div>\n'
     return (
         '<header class="site">\n<div class="bar">\n'
         + brand + '\n<nav aria-label="Site">'
@@ -110,10 +111,7 @@ def header(prefix, current, route=None, tool=False):
         + item(get, "Pricing", "pricing")
         + item("reference/", "Guides", "reference")
         + item("support/", "Support", "support")
-        + '</nav>\n<div class="install">'
-        + f'<a href="{prefix}{get}">Download</a>'
-        + trial
-        + '</div>\n</div>\n</header>'
+        + '</nav>\n' + install + '</div>\n</header>'
     )
 
 

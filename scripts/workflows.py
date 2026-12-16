@@ -357,9 +357,9 @@ WORKFLOWS = {
         start="opening",
     ),
     "parts-inventory": Workflow(
-        "bom", "Parts inventory", "Which shelf has the parts?",
-        "Compare stock across two plants and decide whether an existing order or a transfer will cover the gap.",
-        "warehouse inventory management available stock check bin receipt parts movement material shelf transfer stock MMBE",
+        "bom", "Parts inventory", "See how many parts you can sell",
+        "Add a part, count what’s on the shelf, and set some aside on a sales order. See how many you can still promise the next customer.",
+        "parts inventory spreadsheet replacement count reserve available stock bin receipt material shelf transfer stock MMBE",
         (
             ("ops-inventory", "Find the spool cores", "Midwest has 46 spool cores across two plants. Milwaukee holds 18 and Stuttgart holds 28. Look at what Stuttgart can spare after its own commitments."),
             ("ops-purchasing", "Check what’s coming in", "The stock list also shows 40 valve body castings on order. In the installed app, open Purchasing to check the order with Great Lakes Forgings before buying more."),

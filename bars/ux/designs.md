@@ -1,7 +1,32 @@
 # First-visit design experiments
 
-Acquisition studies begin with a sponsored offer on the reader’s own query. The
-captured results give that offer real alternatives to compete with.
+The [paid-search scenarios](scenarios.json) name the exact query and the task a person
+expects to complete. Each visit places a simulated sponsored offer among the results
+captured for that query. The result is what the person actually did.
+
+## Paid-search scenario visits
+
+### Parts inventory spreadsheet replacement
+
+Jo took “How many can you sell today?” at the same position in both visits. The
+[two-plant page](evidence/inventory-search/two-plants.png) sent her to desktop Download
+before she found the browser sample. On the [stock-first page](evidence/inventory-search/stock-sample.png),
+she opened the same sample directly. Both readers added a part, counted twelve and
+reserved seven on an order. The [saved order](evidence/inventory-search/order-availability.png)
+said twelve were available now. Both readers went back to Inventory and verified
+[five available with seven held](evidence/inventory-search/shelf-availability.png).
+Use the stock sample as the first action on the parts page. Next, trace what the order
+count measures and let a fresh reader check the remaining shelf count after saving.
+
+| Search | First useful result the reader reached | Next check |
+| --- | --- | --- |
+| `free electrician estimate template printable` | Ray filled in a garage job at phone width and opened Nell Testwood’s $1,100 PDF by name in the study viewer. | Observe the named download in Files on a phone. |
+| `recurring lawn care scheduling` | Mateo moved Dec 17 to South crew at 10:30. He reopened it on the calendar and checked that all eleven later Thursdays stayed at 10:30 with North crew. | The sample worked. On the phone his own scheduling path ended at desktop downloads and invitation-only hosting. |
+| `bug tracking with dependencies` | Nia followed waiting QA task APP-4 to APP-1. The bug offered Request review and Resolve while its fix was still being tested. She chose to leave QA waiting. | Check whether a fresh reader can tell what the product allows on the QA task itself. |
+| `farm checkbook schedule f` | Jerry traced $354.17 interest on line 21b to the orchard’s $1,322.55 check. He found $968.38 principal in the same payment and verified it in Farm Checking. | The sample answered his question. Repeat on the PC he would use, starting with the existing Schedule F offer. |
+| `bill of materials cost calculator` | Austin changed the sample to fifty and found $2,812.50 total materials. He verified the plan to buy 10 enclosures, 47 boards and five clamps, and make 50 cores. | The sample answered his question. He paused at “1 to make” because it could mean one unit. Check that readers can distinguish a line count from the actual quantity. |
+| `open step file locally` | Max tried opening a local STEP file first and the room could not show the picker. He found a separate browser assembly and read its lid at 110 × 76 × 4 mm with the case ghosted. The landing’s own motor bracket opens offline and measures 50 × 70 × 3 mm at its cover in a scripted check. | Keep the ad and search results fixed. Make the practice model recognizable and check whether the reader can isolate the cover and trust the measurement. |
+| `invoice recurring service visits` | Mateo detoured to desktop Download, recovered into the browser sample and found the completed Oakridge visit with $220 due on December 31. After Print draft he stayed in the editor and left without seeing a customer copy. | Bring the browser sample forward. Check where Print draft displays the customer copy, including whether the study can show that surface. |
 
 ## Paid search for two jobs from Ray’s van
 
@@ -297,7 +322,9 @@ the note about the fifth outlet. The return started on the normal form in a fres
 
 Study Downloads lists repeated filenames by save order and time. In a phone-width check
 the two rows opened the $565 and $637.50 drafts with their original names and bytes. The
-phone’s Files app remains to be observed.
+same two exports saved separately with the default download behavior in a disposable Mac
+Chrome profile. Chrome appended `(1)` to the later file, and Download History shortened
+both displayed names before the suffix. The phone’s Files app remains to be observed.
 
 In a scripted visit to the built site at phone width, the Morgan Ellis garage outlet PDF
 read $477.34. After closing the tab, the saved estimate opened from a new one. Five hours
@@ -318,6 +345,11 @@ With the editable description wrapping on the phone, another reader opened the s
 $637.50 draft and saw the workbench outlet in the materials line. He scrolled down for
 the total and could answer Pat from the draft. He made no edit and left both downloads
 available.
+
+When there were two reviewed customer copies, a fresh reader opened the one saved job
+and found both in its Revision selector. The latest copy showed the fifth outlet above
+the workbench and $637.50. Revision 1 showed four outlets and $565. Those were the two
+prices he needed for the callback.
 
 A reader who expected to revise his price chose the PDF offer but downloaded the editable
 $1,185 draft and found it again by job name. In a separate visit, the customer needed a
