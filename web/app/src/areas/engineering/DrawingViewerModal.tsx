@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeftRight,
@@ -18,6 +18,8 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import { DrawingPage } from "./DrawingPage";
+import "./drawingViewer.css";
 import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { formatEnumLabel, formatPdmState, formatStatusLabel } from "../../lib/enumLabels";
@@ -217,7 +219,10 @@ export function DrawingViewerModal({
   const [compareBeforeId, setCompareBeforeId] = useState("");
   const [compareAfterId, setCompareAfterId] = useState("");
 
-  const canvasRef = useRef<HTMLDivElement | null>(null);
+  const [pageCounts, setPageCounts] = useState<Record<string, number>>({});
+  const recordPages = useCallback((url: string, pages: number) => {
+    setPageCounts(prev => prev[url] === pages ? prev : { ...prev, [url]: pages });
+  }, []);
 
   const balloonsQuery = useQuery({
     queryKey: ["drawing-balloons", activeTenant, file?.file_id],
@@ -455,11 +460,19 @@ export function DrawingViewerModal({
     return maxNo + 1;
   }, [balloons]);
 
-  const isOverlayClickActive = interactionMode === "balloon" || interactionMode === "redline";
+  const isOverlayClickActive = interactionMode !== "scroll";
+  const beforeUrl = compareBeforeId === file?.file_id ? pdfBlobUrl : compareBeforeBlobUrl;
+  const afterUrl = compareAfterId === file?.file_id ? pdfBlobUrl : compareAfterBlobUrl;
+  const visiblePages = (isSideBySideCompare ? [beforeUrl, afterUrl] : [pdfBlobUrl])
+    .map(url => url ? pageCounts[url] ?? 0 : 0);
+  const lastPage = Math.max(...visiblePages);
+  const loaded = visiblePages.every(count => count > 0);
+  useEffect(() => {
+    if (loaded) setPage(current => Math.min(current, lastPage));
+  }, [lastPage, loaded]);
 
   const handleCanvasClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!isOverlayClickActive || !canEditBalloons || !canvasRef.current) return;
-    const rect = canvasRef.current.getBoundingClientRect();
+    const rect = e.currentTarget.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
     const normX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     const normY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
@@ -689,8 +702,7 @@ export function DrawingViewerModal({
       }
     >
       <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        {/* Viewer Toolbar */}
-        <div
+        <div className="drawing-tools"
           style={{
             display: "flex",
             justifyContent: "space-between",
@@ -715,12 +727,13 @@ export function DrawingViewerModal({
               <ChevronLeft size={13} />
             </button>
             <span className="mono" style={{ fontSize: "var(--text-xs)" }}>
-              Page {page}
+              Page {page}{lastPage ? " of " + lastPage : ""}
             </span>
             <button
               type="button"
               className="btn"
               style={{ padding: "3px 7px" }}
+              disabled={page >= lastPage}
               onClick={() => setPage((p) => p + 1)}
               aria-label="Next page"
             >
@@ -787,7 +800,7 @@ export function DrawingViewerModal({
                 data-testid="drawing-place-balloon-mode-btn"
               >
                 <Crosshair size={12} />
-                <span>Place Balloons</span>
+                <span>Place balloon</span>
               </button>
               <button
                 type="button"
@@ -799,7 +812,7 @@ export function DrawingViewerModal({
                 data-testid="drawing-add-redline-mode-btn"
               >
                 <MessageSquarePlus size={12} />
-                <span>Add Redline</span>
+                <span>Add redline</span>
               </button>
               <button
                 type="button"
@@ -807,24 +820,13 @@ export function DrawingViewerModal({
                 onClick={() => setInteractionMode("scroll")}
               >
                 <MousePointerClick size={12} />
-                <span>Scroll PDF</span>
+                <span>View</span>
               </button>
             </div>
           )}
         </div>
 
-        {/* Split Layout: PDF + Overlays (or Side-by-Side Compare) on Left, Tabbed Sidebar on Right */}
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: isSideBySideCompare
-              ? "minmax(460px, 2fr) minmax(260px, 1fr)"
-              : "minmax(340px, 1.4fr) minmax(270px, 1fr)",
-            gap: 14,
-            alignItems: "start",
-          }}
-        >
-          {/* Left: Side-by-Side Revision PDF Compare OR Interactive Single-Sheet Canvas */}
+        <div className={isSideBySideCompare ? "drawing-view drawing-compare" : "drawing-view"}>
           {isSideBySideCompare ? (
             <div
               data-testid="drawing-compare-side-by-side"
@@ -840,14 +842,14 @@ export function DrawingViewerModal({
                   key: "before",
                   roleLabel: "Baseline Rev",
                   meta: compareBeforeFile,
-                  url: compareBeforeId === file?.file_id ? pdfBlobUrl : compareBeforeBlobUrl,
+                  url: beforeUrl,
                   accent: "var(--text-primary)",
                 },
                 {
                   key: "after",
                   roleLabel: "Proposed Rev",
                   meta: compareAfterFile,
-                  url: compareAfterId === file?.file_id ? pdfBlobUrl : compareAfterBlobUrl,
+                  url: afterUrl,
                   accent: "var(--accent)",
                 },
               ].map((pane) => (
@@ -922,21 +924,9 @@ export function DrawingViewerModal({
                         Loading {pane.meta.filename}…
                       </div>
                     ) : pane.url ? (
-                      <div
-                        style={{
-                          width: `${zoomPct}%`,
-                          minWidth: "100%",
-                          height: Math.round(452 * (zoomPct / 100)),
-                        }}
-                      >
-                        <iframe
-                          key={`${pane.key}-${pane.url}#page=${page}`}
-                          src={`${pane.url}#page=${page}&toolbar=0&navpanes=0`}
-                          title={`${pane.roleLabel} ${pane.meta.filename}`}
-                          style={{ width: "100%", height: "100%", border: "none", display: "block" }}
-                        />
-                      </div>
-                    ) : (
+                    <DrawingPage key={pane.url} url={pane.url} page={page} zoom={zoomPct}
+                      name={pane.roleLabel + " " + pane.meta.filename} onPages={recordPages} />
+                  ) : (
                       <div
                         style={{
                           height: "100%",
@@ -962,7 +952,7 @@ export function DrawingViewerModal({
               border: "1px solid var(--border-strong)",
               borderRadius: "var(--radius-sm)",
               overflow: "auto",
-              height: 490,
+              maxHeight: 490,
               background: "var(--bg-elevated)",
               position: "relative",
             }}
@@ -978,52 +968,16 @@ export function DrawingViewerModal({
                   color: "var(--text-secondary)",
                 }}
               >
-                Loading authenticated PDF drawing…
+                Loading drawing…
               </div>
             ) : pdfError ? (
               <div style={{ padding: 16 }}>
                 <div className="banner banner-error">{pdfError}</div>
               </div>
             ) : (
-              <div
-                ref={canvasRef}
-                data-testid="drawing-balloon-canvas"
-                onClick={handleCanvasClick}
-                style={{
-                  position: "relative",
-                  width: `${zoomPct}%`,
-                  minWidth: "100%",
-                  height: Math.round(486 * (zoomPct / 100)),
-                  cursor: isOverlayClickActive && canEditBalloons ? "crosshair" : "default",
-                }}
-              >
-                {pdfBlobUrl && (
-                  <iframe
-                    key={`${pdfBlobUrl}#page=${page}`}
-                    src={`${pdfBlobUrl}#page=${page}&toolbar=0&navpanes=0`}
-                    title={file?.filename ?? "Drawing PDF"}
-                    style={{
-                      width: "100%",
-                      height: "100%",
-                      border: "none",
-                      display: "block",
-                      pointerEvents: isOverlayClickActive ? "none" : "auto",
-                    }}
-                  />
-                )}
-
-                {/* Transparent click catcher when placing balloons or redlines */}
-                {isOverlayClickActive && (
-                  <div
-                    style={{
-                      position: "absolute",
-                      inset: 0,
-                      zIndex: 5,
-                      background: "transparent",
-                    }}
-                  />
-                )}
-
+              pdfBlobUrl && <DrawingPage key={pdfBlobUrl} url={pdfBlobUrl} page={page}
+                zoom={zoomPct} name={file?.filename ?? "Drawing"} onPages={recordPages}
+                onClick={isOverlayClickActive && canEditBalloons ? handleCanvasClick : undefined}>
                 {/* Rendered Persisted Redlines on Current Page */}
                 {pageRedlines.map((r) => {
                   const isSel = selectedRedlineId === r.redline_id;
@@ -1222,7 +1176,7 @@ export function DrawingViewerModal({
                     {draftRedlineLabel.trim() || redlineKindShortTag(draftRedlineKind)}
                   </div>
                 )}
-              </div>
+              </DrawingPage>
             )}
           </div>
           )}

@@ -1,0 +1,19 @@
+.drawing-view {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(270px, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.drawing-view.drawing-compare {
+  grid-template-columns: minmax(0, 2fr) minmax(260px, 1fr);
+}
+
+.drawing-view > * { min-width: 0; }
+
+@media (max-width: 760px) {
+  .drawing-view, .drawing-view.drawing-compare { grid-template-columns: minmax(0, 1fr); }
+  .drawing-tools .segmented, .drawing-view [role="tablist"] { max-width: 100%; flex-wrap: wrap; }
+  .drawing-tools .segmented button, .drawing-view [role="tablist"] button { flex: 1; }
+  .drawing-tools .segmented svg, .drawing-view [role="tablist"] svg { display: none; }
+}
