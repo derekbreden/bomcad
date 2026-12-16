@@ -64,6 +64,20 @@ components:
       required:
         - body
       type: object
+    AdjustPurchaseBudgetRequest:
+      properties:
+        limit_cents:
+          format: int64
+          type: integer
+        reason:
+          type: string
+        stamp:
+          type: string
+      required:
+        - stamp
+        - limit_cents
+        - reason
+      type: object
     ApiErrorBody:
       properties:
         code:
@@ -390,6 +404,61 @@ components:
         - columns
         - backlog_count
         - total_story_points
+      type: object
+    BudgetEntry:
+      properties:
+        action:
+          type: string
+        actor_id:
+          type: string
+        amount_cents:
+          format: int64
+          type: integer
+        at:
+          format: date-time
+          type: string
+        by:
+          type: string
+        key:
+          type: string
+        quote:
+          type: string
+        reason:
+          type: string
+        revision:
+          format: uint64
+          minimum: 0
+          type: integer
+      required:
+        - action
+        - key
+        - quote
+        - revision
+        - amount_cents
+        - by
+        - actor_id
+        - at
+        - reason
+      type: object
+    BudgetPurchase:
+      properties:
+        amount_cents:
+          format: int64
+          type: integer
+        key:
+          type: string
+        quote:
+          type: string
+        status:
+          type: string
+        title:
+          type: string
+      required:
+        - key
+        - title
+        - quote
+        - amount_cents
+        - status
       type: object
     BusinessProfile:
       enum:
@@ -4584,6 +4653,52 @@ components:
         - wip_violations
         - sprint_velocity
       type: object
+    PurchaseBudget:
+      properties:
+        account:
+          type: string
+        available_cents:
+          anyOf:
+            - format: int64
+              type: integer
+            - type: "null"
+        can_adjust:
+          type: boolean
+        committed_cents:
+          format: int64
+          type: integer
+        currency:
+          type: string
+        elsewhere_cents:
+          format: int64
+          type: integer
+        history:
+          items:
+            $ref: "#/components/schemas/BudgetEntry"
+          type: array
+        limit_cents:
+          anyOf:
+            - format: int64
+              type: integer
+            - type: "null"
+        requests:
+          items:
+            $ref: "#/components/schemas/BudgetPurchase"
+          type: array
+        stamp:
+          type: string
+      required:
+        - account
+        - currency
+        - limit_cents
+        - committed_cents
+        - available_cents
+        - elsewhere_cents
+        - requests
+        - history
+        - stamp
+        - can_adjust
+      type: object
     PurchaseOrderPdfRequest:
       properties:
         company:
@@ -4671,6 +4786,10 @@ components:
           anyOf:
             - type: string
             - type: "null"
+        customer_po:
+          anyOf:
+            - type: string
+            - type: "null"
         notes:
           anyOf:
             - type: string
@@ -4682,6 +4801,12 @@ components:
         recipient_email:
           anyOf:
             - type: string
+            - type: "null"
+        selected_qty:
+          anyOf:
+            - oneOf:
+                - type: string
+                - type: number
             - type: "null"
       type: object
     QuoteLineOverrideInput:
@@ -15814,6 +15939,101 @@ paths:
         kind: tenant
         permissions:
           - read_all
+  /api/tenants/{tenant}/issues/projects/{project_key}/budgets:
+    get:
+      operationId: purchase_budgets
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: project_key
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data:
+                        items:
+                          $ref: "#/components/schemas/PurchaseBudget"
+                        type: array
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: "Review capital requests, commitments and remaining funds"
+      tags:
+        - issues
+      x-bomcad-access:
+        allow_agent: true
+        kind: tenant
+        permissions:
+          - read_all
+    post:
+      operationId: adjust_purchase_budget
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: project_key
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/AdjustPurchaseBudgetRequest"
+        required: true
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data:
+                        items:
+                          $ref: "#/components/schemas/PurchaseBudget"
+                        type: array
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Sign a change to a shared capital budget
+      tags:
+        - issues
+      x-bomcad-access:
+        allow_agent: false
+        kind: tenant
+        permissions:
+          - write_draft
   /api/tenants/{tenant}/issues/projects/{project_key}/follow-ups:
     get:
       operationId: release_follow_ups

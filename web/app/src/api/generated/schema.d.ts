@@ -2723,6 +2723,24 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/tenants/{tenant}/issues/projects/{project_key}/budgets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Review capital requests, commitments and remaining funds */
+        get: operations["purchase_budgets"];
+        put?: never;
+        /** Sign a change to a shared capital budget */
+        post: operations["adjust_purchase_budget"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tenants/{tenant}/issues/projects/{project_key}/follow-ups": {
         parameters: {
             query?: never;
@@ -5244,6 +5262,12 @@ export type components = {
             status?: string;
             workaround_summary?: string;
         };
+        AdjustPurchaseBudgetRequest: {
+            /** Format: int64 */
+            limit_cents: number;
+            reason: string;
+            stamp: string;
+        };
         ApiErrorBody: {
             code: string;
             details?: unknown;
@@ -5375,6 +5399,28 @@ export type components = {
             project: components["schemas"]["IssueProject"];
             /** Format: uint64 */
             total_story_points: number;
+        };
+        BudgetEntry: {
+            action: string;
+            actor_id: string;
+            /** Format: int64 */
+            amount_cents: number;
+            /** Format: date-time */
+            at: string;
+            by: string;
+            key: string;
+            quote: string;
+            reason: string;
+            /** Format: uint64 */
+            revision: number;
+        };
+        BudgetPurchase: {
+            /** Format: int64 */
+            amount_cents: number;
+            key: string;
+            quote: string;
+            status: string;
+            title: string;
         };
         /** @enum {string} */
         BusinessProfile: "ag_farm" | "local_service" | "smb_general" | "hardware_d2c" | "cnc_job_shop" | "enterprise_mfg";
@@ -7057,6 +7103,20 @@ export type components = {
             unassigned_open: number;
             wip_violations: string[];
         };
+        PurchaseBudget: {
+            account: string;
+            available_cents: number | null;
+            can_adjust: boolean;
+            /** Format: int64 */
+            committed_cents: number;
+            currency: string;
+            /** Format: int64 */
+            elsewhere_cents: number;
+            history: components["schemas"]["BudgetEntry"][];
+            limit_cents: number | null;
+            requests: components["schemas"]["BudgetPurchase"][];
+            stamp: string;
+        };
         PurchaseOrderPdfRequest: {
             company?: string;
             drawing_file_ids?: string[];
@@ -7090,9 +7150,11 @@ export type components = {
         };
         QuoteActionRequest: {
             company?: string | null;
+            customer_po?: string | null;
             notes?: string | null;
             reason?: string | null;
             recipient_email?: string | null;
+            selected_qty?: (string | number) | null;
         };
         QuoteLineOverrideInput: {
             description: string;
@@ -15031,6 +15093,78 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["BoardView"];
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    purchase_budgets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_key: string;
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: components["schemas"]["PurchaseBudget"][];
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    adjust_purchase_budget: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_key: string;
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdjustPurchaseBudgetRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: components["schemas"]["PurchaseBudget"][];
                     };
                 };
             };
