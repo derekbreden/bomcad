@@ -6,7 +6,7 @@ import { downloadInvoicePdf, type CounterSale } from "./invoicePdf";
 import { ReturnSale, remainingOnReceipt } from "./components/ReturnSale";
 import { CounterTotals } from "./components/CounterTotals";
 import { counterDays } from "./counterDays";
-import { cashChange } from "./receiptAmounts";
+import { cashChange, creditAmounts } from "./receiptAmounts";
 import { ApplyCredit, creditAccounts } from "./components/ApplyCredit";
 import { RecordPaymentModal } from "./components/RecordPaymentModal";
 import { ServiceBilling } from "./components/ServiceBilling";
@@ -199,7 +199,7 @@ function formatInvoiceSource(inv: Record<string, unknown>, invoiceId: string): s
   return "Sales";
 }
 
-function extractLiveInvoices(raw: unknown): RichInvoiceRow[] | null {
+export function extractLiveInvoices(raw: unknown): RichInvoiceRow[] | null {
   if (!raw || typeof raw !== "object") return null;
   const list = Array.isArray(raw)
     ? raw
@@ -514,7 +514,9 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
     const exchange = inv.status === "Exchanged";
     const activity = inv.activity?.filter(entry => !inv.counterSale || entry.kind !== "payment");
     const amount = (value: string) => formatMoney(Math.abs(parseDecimal(value)), inv.counterSale?.currency);
-    const cash = inv.counterSale?.cash_tendered && cashChange(inv.total, inv.counterSale.cash_tendered, inv.counterSale.currency);
+    const credit = inv.counterSale?.credit;
+    const applied = inv.counterSale && credit && creditAmounts(credit.amount, credit.available, inv.counterSale.currency);
+    const cash = inv.counterSale?.cash_tendered && cashChange(inv.paid ?? "", inv.counterSale.cash_tendered, inv.counterSale.currency);
     const kind = exchange ? "Warranty exchange" : memo ? "Credit memo" : inv.counterSale ? "Counter sale" : "Customer invoice";
     inspect({
       id: inv.id,
@@ -539,8 +541,15 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
             ...(inv.taxAmount && parseDecimal(inv.taxAmount)
               ? [{ label: "Tax included", value: amount(inv.taxAmount), mono: true }] : []),
             ...(inv.counterSale ? [
-              { label: inv.counterSale.payment === "cash" ? "Cash received" : "Paid by card",
-                value: amount(cash ? cash.received : inv.paid ?? "0"), mono: true },
+              ...(credit ? [
+                { label: credit.customer_name, value: credit.credit_id },
+                { label: "Store credit used", value: amount(credit.amount), mono: true },
+                ...(applied ? [{ label: "Credit left at sale", value: amount(applied.remaining), mono: true }] : []),
+              ] : []),
+              ...(inv.counterSale.payment === "credit" ? [] : [{
+                label: inv.counterSale.payment === "cash" ? "Cash received" : "Paid by card",
+                value: amount(cash ? cash.received : inv.paid ?? "0"), mono: true,
+              }]),
               ...(cash ? [{ label: "Change given", value: amount(cash.change), mono: true }] : []),
               { label: "Sold from", value: inv.counterSale.storage_location },
             ] : !memo && !exchange ? [
@@ -734,7 +743,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
       {
         id: "customer",
         accessorFn: inv => [inv.customer, ...inv.lines?.map(line => line.part_id + " " + line.description) ?? []].join(" "),
-        header: "Customer",
+        header: shop ? "Item" : "Customer",
         cell: ({ row: { original: inv } }) => inv.counterSale ? (
           <div>
             <div>{inv.lines?.[0]?.description}</div>
@@ -744,7 +753,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
       },
       {
         accessorKey: "dueDate",
-        header: "Due",
+        header: shop ? "Date" : "Due",
         cell: ({ row }) => (
           <div className="date-cell">
             {!row.original.counterSale && parseDecimal(row.original.total) > 0 &&
@@ -757,11 +766,14 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
       },
       {
         accessorKey: "balanceDue",
-        header: "Balance",
+        header: shop ? "Total" : "Balance",
         meta: { align: "right" },
         cell: ({ row }) => {
           const bal = parseDecimal(row.original.balanceDue);
           const tot = parseDecimal(row.original.total);
+          if (shop && row.original.counterSale) return (
+            <div className="money">{formatMoney(tot, row.original.counterSale.currency)}</div>
+          );
           const showTotal = Math.abs(bal - tot) > 0.005;
           return (
             <div style={{ whiteSpace: "nowrap" }}>

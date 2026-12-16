@@ -34,8 +34,9 @@ export function ReturnSale({ receipt, onClose, onPosted }: Props) {
   const { activeTenant, pushToast } = useAppState();
   const client = useQueryClient();
   const [id] = useState(creditNumber);
-  const [customerId, setCustomerId] = useState("");
-  const [name, setName] = useState("");
+  const credit = receipt.counterSale?.credit;
+  const [customerId, setCustomerId] = useState(credit?.customer_id ?? "");
+  const [name, setName] = useState(credit?.customer_name ?? "");
   const [day, setDay] = useState(() => [todayIsoDate(), receipt.issueDate].sort()[1]);
   const [destination, setDestination] = useState("fg");
   const remaining = remainingOnReceipt(receipt);
@@ -103,13 +104,18 @@ export function ReturnSale({ receipt, onClose, onPosted }: Props) {
           <option value="quarantine">Hold for inspection · {shelf}</option>
         </select>
       </div>
-      <ContactPickerField kind="customers" label="Saved customer" selectedId={customerId} selectedName={name}
-        onSelect={c => { setCustomerId(c.id); setName(c.name); }} />
-      <div className="field">
-        <label htmlFor="back-name">Name for the credit</label>
-        <input id="back-name" className="input" value={name} required
-          onChange={e => { setName(e.target.value); setCustomerId(""); }} />
-      </div>
+      {credit ? <dl>
+        <dt>Credit to</dt><dd>{credit.customer_name}</dd>
+        <dt>Original credit</dt><dd>{credit.credit_id}</dd>
+      </dl> : <>
+        <ContactPickerField kind="customers" label="Saved customer" selectedId={customerId} selectedName={name}
+          onSelect={c => { setCustomerId(c.id); setName(c.name); }} />
+        <div className="field">
+          <label htmlFor="back-name">Name for the credit</label>
+          <input id="back-name" className="input" value={name} required
+            onChange={e => { setName(e.target.value); setCustomerId(""); }} />
+        </div>
+      </>}
       {totals ? <dl aria-live="polite">
         <dt>Item</dt><dd className="money">{formatMoney(totals.subtotal, currency)}</dd>
         <dt>Sales tax</dt><dd className="money">{formatMoney(totals.tax, currency)}</dd>

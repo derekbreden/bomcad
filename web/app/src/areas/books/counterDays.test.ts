@@ -48,3 +48,23 @@ it("separates companies, locations and currencies down to each currency’s mino
   expect(days.find(row => row.currency === "KWD")?.cash).toBe(1005n);
   expect(days.find(row => row.currency === "JPY")?.cash).toBe(501n);
 });
+
+it("counts the cash and card portions of split sales once and keeps used credit out of the drawer", () => {
+  const credit = { credit_id: "CM-1", customer_id: "P", customer_name: "Pat", available: "25.98", amount: "12.45" };
+  const [day] = counterDays([
+    { ...light, total: "12.45", credited: "12.45", paid: "0", taxAmount: "0.95", counterSale: { ...sale, payment: "credit", credit } },
+    { ...light, id: "RC-2", total: "15", credited: "13.53", paid: "1.47",
+      counterSale: { ...sale, credit: { ...credit, available: "13.53", amount: "13.53" } } },
+    { ...light, id: "RC-3", credited: "25", paid: "0.80",
+      counterSale: { ...sale, payment: "card", credit: { ...credit, credit_id: "CM-2", available: "25", amount: "25" } } },
+  ]);
+  expect(day).toMatchObject({ creditUsed: 5098n, cash: 147n, card: 80n, tax: 455n, unresolved: [] });
+  expect(day.entries).toHaveLength(3);
+  expect(countCash(day, "25", "0", "26.47").variance).toBe(0n);
+});
+
+it("keeps an unmatched credit or missing tender out of a finished count", () => {
+  const [day] = counterDays([{ ...light, paid: "0", credited: "25.80", counterSale: { ...sale, payment: "credit" } }]);
+  expect(day.unresolved).toEqual(["RC-1"]);
+  expect(countCash(day, "10", "0", "10").variance).toBeNull();
+});

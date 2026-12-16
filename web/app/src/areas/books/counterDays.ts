@@ -7,8 +7,9 @@ interface Invoice {
   issueDate: string;
   total: string;
   paid?: string;
+  credited?: string;
   taxAmount?: string;
-  counterSale?: Pick<CounterSale, "company" | "plant" | "currency" | "payment" | "returns">;
+  counterSale?: Pick<CounterSale, "company" | "plant" | "currency" | "payment" | "returns" | "credit">;
 }
 
 export interface CounterDay {
@@ -22,7 +23,8 @@ export interface CounterDay {
   card: bigint;
   tax: bigint;
   credit: bigint;
-  entries: { id: string; kind: "Cash" | "Card" | "Store credit"; amount: bigint; source?: string }[];
+  creditUsed: bigint;
+  entries: { id: string; kind: "Cash" | "Card" | "Store credit"; amount: bigint; source?: string; used?: bigint; memo?: string }[];
   unresolved: string[];
 }
 
@@ -31,12 +33,12 @@ export function counterDays(invoices: Invoice[]) {
   const days = new Map<string, CounterDay>();
   for (const row of invoices) {
     if (!row.counterSale) continue;
-    const { company, currency, plant, returns, payment } = row.counterSale;
+    const { company, currency, plant, returns, payment, credit: applied } = row.counterSale;
     const digits = currencyMinorUnits(currency);
     function forDate(date: string): CounterDay {
       const key = JSON.stringify([date, company, plant, currency]);
       if (!days.has(key)) days.set(key, {
-        key, date, company, plant, currency, digits, cash: 0n, card: 0n, tax: 0n, credit: 0n,
+        key, date, company, plant, currency, digits, cash: 0n, card: 0n, tax: 0n, credit: 0n, creditUsed: 0n,
         entries: [], unresolved: [],
       });
       return days.get(key)!;
@@ -44,13 +46,21 @@ export function counterDays(invoices: Invoice[]) {
     const day = forDate(row.issueDate);
     const amount = decimal(row.paid ?? "", digits);
     const tax = decimal(row.taxAmount ?? "", digits);
-    if (!amount || amount !== decimal(row.total, digits) || tax === null || tax > amount ||
-        (payment !== "cash" && payment !== "card")) {
+    const total = decimal(row.total, digits);
+    const used = applied ? decimal(applied.amount, digits) : 0n;
+    const credited = decimal(row.credited ?? "0", digits);
+    if (!total || amount === null || used === null || credited !== used || total !== amount + used ||
+        tax === null || tax > total || (applied && !used) ||
+        (payment === "credit" ? amount !== 0n : !amount || (payment !== "cash" && payment !== "card"))) {
       day.unresolved.push(row.id);
     } else {
-      day[payment] += amount;
+      if (payment !== "credit") day[payment] += amount;
+      day.creditUsed += used;
       day.tax += tax;
-      day.entries.push({ id: row.id, kind: payment === "cash" ? "Cash" : "Card", amount });
+      day.entries.push({
+        id: row.id, kind: payment === "cash" ? "Cash" : payment === "card" ? "Card" : "Store credit",
+        amount: total, used, memo: applied?.credit_id,
+      });
     }
     for (const { credit_id: id, date } of returns ?? []) {
       const memo = documents.get(id);
