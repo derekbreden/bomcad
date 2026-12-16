@@ -22,6 +22,13 @@ That reader went through the service invoice guide and the desktop preview to Op
 invoices, then reopened invoice 1842 for Finch Hollow Cottage with $185 still Open. He
 kept the pad for the van and would use this list to track unpaid jobs.
 
+A staged landing for the same offer put an Open and a Paid invoice side by side and
+linked straight to the Mac download. The next reader took that link after recognizing
+the example. He paused at Create company, then entered and reopened a $215 Open
+invoice for Clover Bend Cottage. The two invoice visits used the desktop preview.
+The [Mac invoice guide](../../docs/unpaid-invoices-for-mac/index.html) uses the shorter
+path and keeps the example next to the download and browser sample.
+
 For a garage workshop quote, Ray searched “free printable electrical estimate template
 Mac.” The same sponsored offer promised labor and materials, a printable customer copy and
 no account. The [quoting guide](../../docs/quoting-software/index.html) showed the way to a
@@ -32,6 +39,12 @@ printable file. The printable-estimate test uses the guide as its destination.
 A repeat for “free electrician estimate template Mac” reopened the $447 customer copy.
 A reader starting by name searched “simple electrician estimate template Mac free,”
 outside the exact placements supplied in that visit.
+
+Another reader starting by name needed two garage quotes and searched “free electrician
+estimate template for Mac.” He chose a result that offered electrical labor, materials
+and a PDF. A matched sponsored offer to fill in and save a browser estimate earned the
+click. That reader entered $145 in parts and three hours at $90. He reopened the $415
+customer copy from Downloads. Starting the second quote from the first remains open.
 
 The next study targeted Mac estimate searches that named an electrician or electrical
 work and asked for a template or printable copy. A name-only reader searched “free
@@ -223,6 +236,19 @@ with the same circumstances and results, the platform-neutral breadcrumb let Jer
 straight to the sample. He traced $120 of feed back to his check, then looked up the
 Windows download for his own records at home. He stopped at the installer offer.
 
+A reader starting by name on a phone searched “simple farm bookkeeping software Schedule
+F” for a neighbor transcribing checks from a shoebox. He chose the sponsored result,
+checked for Windows and returned to the browser sample. He expected the guide’s $150
+example in Write check and found a blank form. He skipped typing and found $354.17 of
+interest on Schedule F line 21b. He would keep PcMars until he could check on a PC. The
+household split and source-check trace were open at the end of that visit.
+
+On the same phone search and sponsored placement, a reader opened the report directly
+from a staged farm landing. He recognized the expense lines and stopped at screen 4.
+The earlier reader reached the report on screen 9 after Download and the blank check.
+A separate check followed line 21b from $354.17 of interest to the $1,322.55 payment,
+including $968.38 of principal. The $150 split remains an exercise he would enter himself.
+
 ## Which earlier fix applies to Shari’s blocked order?
 
 Shari remembers the rep’s symptom and needs the workaround, department and CRM ticket.
@@ -274,6 +300,12 @@ follow-up could be sorted separately. He copied the row and planned to ask the s
 for an earlier date for two units and a first date for the other two. The browser check
 verified the copied fields. The visit ended before he edited his existing sheet.
 
+Another reader starting by name chased the same rush PO twice and searched “simple
+expedite tracker purchase orders follow up dates.” He chose an Excel worksheet and would
+keep a next-call date beside the supplier promise for each PO line in his own sheet.
+Bomcad’s purchasing guide and Expedite drawer give him delivery and promise dates. The
+separate call date that decides who to contact today remains open.
+
 ## Which export report belongs on Ada’s issue?
 
 When Nia already believed both reports belonged together, she found Linear’s command for
@@ -305,6 +337,11 @@ visit.
 The prototypes helped when the review needed to expose a difference or a missing fact.
 They used fictional records, and the study stopped before changes to Slack or Linear.
 
+A reader starting by name needed to cover a sick teammate’s work before Friday. She
+searched “Linear filter issues by assignee and cycle.” Linear’s first result gave her
+the filter she needed in the current cycle. She finished at search with the same
+workspace and planned to check the linked pull requests there.
+
 ## Mateo needs to recover a rained-out morning
 
 Mateo starts by looking for a way to move missed visits in Jobber. The [captured
@@ -312,6 +349,11 @@ results](evidence/rain/captured-results.png) already link to [Jobber’s new sch
 instructions](https://help.getjobber.com/en/articles/schedule-overview-new-schedule/),
 which cover moving selected visits together. The reader chose Jobber and the replay
 ended at that choice.
+
+A reader starting by name independently searched “Jobber reschedule multiple visits rain
+day.” He picked the current schedule guide to filter a crew and verify the selected
+visit count before moving it. The replay stopped at his choice. Visit history after an
+actual move remains open.
 
 Juniper Cafe needs 45 minutes and opens at 08:00. North’s first opening is 08:40. The
 other two missed stops fit Wednesday. Each prototype result was inserted at the same
@@ -383,6 +425,13 @@ file. He already had print settings in PrusaSlicer. He refined to “maker proje
 Mac offline project notes measurements revisions” and chose Project Notebook + for specs
 and photos. The settings-led offer stayed out of both searches. His fallback was a text
 file beside each model with the pivot-hole measurement, fit result and next change.
+
+At that same notebook search, an offer pairing caliper readings with a numbered 3MF
+earned the click. The reader recorded a fictional change from 2.00 to 2.20 mm against
+coupler r2 and noted the left-curve snag. He wanted to know where the note would live.
+He downloaded the notebook and reopened the measurement and note in the portable copy.
+He skipped the optional photo. A separate check attached one and reopened it offline
+with the measurement.
 
 ## Can Jo tell a caller to make the drive?
 
