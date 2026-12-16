@@ -259,6 +259,15 @@ pub fn format_unit_price(amount: Decimal, currency: Currency) -> String {
     format_decimal_grouped(rounded, dp as usize)
 }
 
+pub fn payment_terms_label(days: impl Into<i64>) -> String {
+    let days = days.into();
+    if days <= 0 {
+        "Due on receipt".to_owned()
+    } else {
+        format!("Net {days}")
+    }
+}
+
 /// Formats `Money` as `1,234.56 EUR`.
 pub(crate) fn format_money(money: Money) -> String {
     format!("{} {}", format_amount(money.amount, money.currency), money.currency)
@@ -310,6 +319,12 @@ pub(crate) fn format_fixed(val: Decimal, dp: u32) -> String {
 
 #[cfg(test)]
 mod w1_1d_tests {
+    #[test]
+    fn immediate_terms_are_explicit_on_the_customer_copy() {
+        assert_eq!(super::payment_terms_label(0_u16), "Due on receipt");
+        assert_eq!(super::payment_terms_label(15_u16), "Net 15");
+    }
+
     use std::collections::BTreeMap;
     use std::io::Read;
 
