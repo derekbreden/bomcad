@@ -232,7 +232,7 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
   const name = data.itemById.get(target)?.name?.trim() || target;
   const qtyLabel = original.unit?.toLowerCase() === "ea" ? qty : qty + " " + original.unit;
   const suggested = [partName, "Proposed revision " + revision.trim(),
-    plate && [title(plate), size(plate), plate.material].join(" · "),
+    plate && ["Drawing " + title(plate), size(plate), plate.material].join(" · "),
     changed && name + " (" + qtyLabel + " " + basis + ")"].filter(Boolean).join(" · ");
   const [wording, setWording] = useState(() => restored?.description === suggested ? undefined : restored?.description);
   const terms = batchPrice(revisedCost, requested, canQuote ? allowance : "", canQuote ? assembly?.default_sell_price : undefined, price, canQuote ? time : undefined);

@@ -1,5 +1,7 @@
 import { expect, it } from "vitest";
 import { mountPlate, plateChecks, readPlate } from "./drawing";
+import pumpFlange from "../../../data/Pump-flange.dxf?raw";
+import { readDxf } from "./dxf";
 import { alignedPins, fitPattern, type Pattern } from "./mount";
 
 const base = mountPlate();
@@ -7,18 +9,9 @@ const boltCircle: Pattern = {
   style: "circle", pin: 6, bore: 6.6, minGap: .15, drill: true, count: 4, pitch: 70,
   centerX: 80, centerY: 50, angle: 0,
 };
-const flange = readPlate({
-  ...mountPlate(true), width: 80, height: 60,
-  holes: [
-    { id: "F1", x: 15, y: 12, diameter: 5.5 },
-    { id: "F2", x: 65, y: 12, diameter: 5.5 },
-    { id: "F3", x: 65, y: 48, diameter: 5.5 },
-    { id: "F4", x: 15, y: 48, diameter: 5.5 },
-    { id: "S", x: 40, y: 30, diameter: 25 },
-  ],
-});
+const { plate: flange } = readDxf(pumpFlange, "Pump-flange.dxf");
 const pattern: Pattern = {
-  ...boltCircle, style: "drawing", drawing: flange, ids: ["F1", "F2", "F3", "F4"], pin: 5, bore: 5.5,
+  ...boltCircle, style: "drawing", drawing: flange, ids: ["H1", "H2", "H3", "H4"], pin: 5, bore: 5.5,
 };
 
 it("fits a second motor in a separate bolt circle without altering the current frame or center bore", () => {
@@ -60,7 +53,7 @@ it("keeps a usable offset hole and rejects a barely undersized source hole", () 
   const fitted = fitPattern(existing, pattern);
   expect(fitted.failure).toBeUndefined();
   expect(fitted.added).toHaveLength(3);
-  expect(fitted.offsets[0]).toMatchObject({ source: "F1", id: "Offset" });
+  expect(fitted.offsets[0]).toMatchObject({ source: "H1", id: "Offset" });
   expect(fitted.offsets[0].gap).toBeCloseTo(.15, 8);
   expect(fitted.gapText).toBe("0.15 mm");
   existing.holes[5].x = 55.1001;
@@ -69,9 +62,9 @@ it("keeps a usable offset hole and rejects a barely undersized source hole", () 
   drawing.holes[0].diameter = 5.2998;
   const restricted = fitPattern(base, { ...pattern, drawing });
   expect(restricted.gapText).toBe("<0.15 mm");
-  expect(restricted.failure).toContain("F1 on the mating part");
+  expect(restricted.failure).toContain("H1 on the mating part");
   drawing.holes[0].x = 0;
-  expect(fitPattern(base, { ...pattern, drawing }).failure).toContain("Mating drawing · F1 reaches the plate edge");
+  expect(fitPattern(base, { ...pattern, drawing }).failure).toContain("Mating drawing · H1 reaches the plate edge");
   const missing = fitPattern(base, { ...pattern, drill: false });
   expect(missing.failure).toContain("needs a matching hole");
   expect(missing.offsets.every(slot => slot.id === undefined)).toBe(true);

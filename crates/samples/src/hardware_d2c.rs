@@ -169,7 +169,47 @@ pub(crate) fn seed_hardware_d2c_workspace(
         },
     );
 
+    let adapter = ItemRecord {
+        id: PartId::new("SP-WP-MOUNT"),
+        company: company.clone(),
+        sku: "SP-WP-MOUNT".to_string(),
+        name: "Pump adapter plate".to_string(),
+        description: "Through-drilled mounting plate for a water pump".to_string(),
+        kind: ItemKind::Manufactured,
+        base_unit: Unit::Ea,
+        uom_conversions: Vec::new(),
+        standard_unit_cost_6dp: dec("14.000000"),
+        default_sell_price: dec("22.00"),
+        revenue_account: Some(AccountCode::new("4000")),
+        cogs_account: Some(AccountCode::new("5000")),
+        inventory_account: Some(AccountCode::new("1320")),
+        service_tax_category: None,
+        cad_part_id: None,
+        cad_file: None,
+        cad_digest: None,
+        min_remaining_shelf_life_days: None,
+        total_shelf_life_days: None,
+        valuation_method: Some("fifo".to_string()),
+        plant_mrp: BTreeMap::new(),
+        revision: Some(Revision::new("A")),
+        material_status: None,
+        purchasing_group: None,
+        procurement_type: None,
+    };
     let items = vec![
+        ItemRecord {
+            id: PartId::new("SP-WP-BLANK"),
+            sku: "SP-WP-BLANK".to_string(),
+            name: "6061-T6 blank, 160 × 100 × 8 mm".to_string(),
+            description: "Aluminum plate stock for the pump adapter".to_string(),
+            kind: ItemKind::Purchased,
+            standard_unit_cost_6dp: dec("10.000000"),
+            default_sell_price: dec("14.00"),
+            inventory_account: Some(AccountCode::new("1300")),
+            revision: None,
+            ..adapter.clone()
+        },
+        adapter,
         ItemRecord {
             id: PartId::new("SP-ENC-01"),
             company: company.clone(),
@@ -328,6 +368,18 @@ pub(crate) fn seed_hardware_d2c_workspace(
 
     let boms = vec![
         BomRecord {
+            id: "BOM-SP-WP-MOUNT".to_string(),
+            company: company.clone(),
+            plant_id: plant.clone(),
+            parent_item_id: PartId::new("SP-WP-MOUNT"),
+            revision: Revision::new("A"),
+            alt_bom: "01".to_string(),
+            valid_from: Some(open_date),
+            valid_to: None,
+            base_qty: Decimal::ONE,
+            lines: vec![bom_line("SP-WP-BLANK", "1")],
+        },
+        BomRecord {
             id: "BOM-SP-UNIT-01".to_string(),
             company: company.clone(),
             plant_id: plant.clone(),
@@ -375,6 +427,7 @@ pub(crate) fn seed_hardware_d2c_workspace(
         ("SP-PCBA-01", "18", "28.50", "LOT-PCBA-2601", "PO-INIT-PCBA"),
         ("SP-CLAMP-01", "45", "9.75", "LOT-CLAMP-2601", "PO-INIT-CLAMP"),
         ("SP-UNIT-01", "12", "64.00", "LOT-UNIT-2601", "PO-INIT-UNIT"),
+        ("SP-WP-BLANK", "12", "10.00", "LOT-WP-2601", "PO-INIT-WP"),
     ];
     for (part, qty, cost, lot, po_ref) in initial_receipts {
         let mut mv = MovementRequest::goods_receipt_po(

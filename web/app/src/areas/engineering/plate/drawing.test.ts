@@ -1,7 +1,17 @@
 import { expect, it } from "vitest";
-import { cuttingProblem, mm, mountPlate, plateChecks, plateIdentity, readPlate, revisions } from "./drawing";
+import { cuttingProblem, matchesBlank, mm, mountPlate, plateChecks, plateIdentity, readPlate, revisions } from "./drawing";
 import { missingUnits, plateDxf, readDxf } from "./dxf";
 import { solidStep } from "./step";
+
+it("suggests stock only for the same grade and one complete set of metric dimensions", () => {
+  const plate = mountPlate();
+  expect(matchesBlank(plate, "6061-T6 blank, 160 × 100 × 8 mm")).toBe(true);
+  expect(matchesBlank(plate, "Al 6061-t6, 100x160x8.0mm")).toBe(true);
+  for (const name of ["6061-T61, 160x100x8mm", "6061-T6 160x100x8", "6061-T6 160x100x8 in",
+    "6061-T6 160x100x8.1mm", "6061-T6 1160x100x8mm", "6061-T6 160x100x8mm / 10x10x2mm"]) {
+    expect(matchesBlank(plate, name)).toBe(false);
+  }
+});
 
 it("checks true radial offset and protects a limit that would look equal after rounding", () => {
   const plate = mountPlate();

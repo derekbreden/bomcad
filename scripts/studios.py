@@ -1,6 +1,7 @@
 """The public introductions to Bomcad and its studios."""
 
 import json
+import shutil
 from html import escape
 from pathlib import Path
 
@@ -446,3 +447,5 @@ def write_pages(docs, page):
         publish(f"{key}/", f"{studio.title} · Bomcad {studio.name}", studio.pitch, studio_page(key), key, studio.scenes[0][0])
     for slug, tour in WORKFLOWS.items():
         publish(f"{slug}/", f"{tour.title} · Bomcad {STUDIOS[tour.studio].name}", tour.summary, tour_page(slug), tour.studio, tour.steps[0][0], tour.start or tour.studio)
+    flange = Path(__file__).resolve().parents[1] / "web/app/src/data/Pump-flange.dxf"
+    shutil.copyfile(flange, docs / "mounting-plate" / flange.name)

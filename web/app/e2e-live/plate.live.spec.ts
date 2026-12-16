@@ -3,7 +3,6 @@ import { createRequire } from "node:module";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { startLiveBomcadServer } from "./helpers/liveServer";
-import { todayIsoDate } from "../src/lib/format";
 import type { ItemRecord } from "../src/types/domain";
 import type { Plate } from "../src/areas/engineering/plate/drawing";
 
@@ -54,20 +53,8 @@ test("a shop offers three quantities, makes twelve reviewed plates and prices ei
   try {
     await server.apiFetch("/tenants/seed-sample", { method: "POST", body: { sample: "hardware_d2c", slug: "shop" } });
     const api = "/tenants/shop/";
-    const { data } = await server.apiFetch<{data: ItemRecord}>(api + "master/items/SP-UNIT-01");
-    const company = data.company, plant = "SP-US01";
-    const assembly = { ...data, id: "MOTOR-160", sku: "MOTOR-160", name: "Motor plate",
-      cad_file: null, cad_part_id: null, revision: "A" };
-    await server.apiFetch(api + "master/items", { method: "POST", body: assembly });
-    await server.apiFetch(api + "ledger/opening-stock", { method: "POST", body: {
-      company, plant, posting_date: todayIsoDate(), rows: [{
-        part_id: "AL-160", name: "6061-T6 blank, 160 × 100 × 8 mm", storage_location: "MAIN", unit: "ea", qty: "12", unit_cost: "10",
-      }],
-    }});
-    await server.apiFetch(api + "master/boms", { method: "POST", body: {
-      id: "BOM-MOTOR", company, plant_id: plant, parent_item_id: assembly.id, revision: "A", alt_bom: "01",
-      base_qty: "1", lines: [{ component_item_id: "AL-160", qty_per: "1", unit: "ea" }],
-    }});
+    const { data: assembly } = await server.apiFetch<{data: ItemRecord}>(api + "master/items/SP-WP-MOUNT");
+    expect(assembly.revision).toBe("A");
     await server.authenticatePage(page, "#shop/engineering/parts");
     await page.goto(server.url + "/?tenant=shop#engineering/parts?tab=plate");
     const button = (name: string) => page.getByRole("button", {name, exact: true});
@@ -109,7 +96,8 @@ test("a shop offers three quantities, makes twelve reviewed plates and prices ei
     await expect(plate).toContainText("as a working drawing");
     await button("Back to plate").click();
     await button("Use with BOM").click();
-    await field("Plate assembly").selectOption("BOM-MOTOR");
+    await expect(field("Plate assembly")).toHaveValue("BOM-SP-WP-MOUNT");
+    await expect(field("Component to machine")).toHaveValue("SP-WP-BLANK");
     await plate.getByRole("button", {name:"Preview change"}).click();
     const preview = page.getByRole("dialog", {name: "Preview change"});
     await expect(preview.getByLabel("Study batch")).toHaveValue("12");
@@ -154,7 +142,7 @@ test("a shop offers three quantities, makes twelve reviewed plates and prices ei
     const confirm = page.getByTestId("issue-transition-confirm-btn");
     await expect(page.getByRole("region", {name:"Plate proposal"})).toContainText("Rev C");
     for (const [action, note] of [["Record verification", "Matched pin locations and through diameters."],
-      ["Approve revision", "Machine from stock AL-160."]]) {
+      ["Approve revision", "Machine from stock SP-WP-BLANK."]]) {
       await button(action).click();
       await page.locator("form:has([data-testid=issue-transition-confirm-btn]) textarea").fill(note);
       await confirm.click();
@@ -176,7 +164,7 @@ test("a shop offers three quantities, makes twelve reviewed plates and prices ei
     expect(configuration.study).not.toHaveProperty("machineTime");
     expect(configuration.machine_time).toEqual({setupMinutes:"24", cycleMinutes:"2", hourlyRate:"60.00", fixedCost:"0.00"});
     expect(configuration.additional_batch_cost).toBe("48.00");
-    expect(order.lines[0].item_id).not.toBe("MOTOR-160");
+    expect(order.lines[0].item_id).not.toBe(assembly.id);
     await button("Open approved plate").click();
     const sheet = page.getByRole("article");
     await expect(sheet).toContainText(work.id);

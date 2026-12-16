@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
 import { Check, FolderOpen } from "lucide-react";
+import pumpFlange from "../../../data/Pump-flange.dxf?raw";
 import { countOf } from "../../../lib/format";
 import { mm, roundMm, title, type Plate } from "./drawing";
 import { missingUnits, openDrawing } from "./dxf";
@@ -24,7 +25,7 @@ export function PatternEditor({ plate, apply, cancel, invalid }: {
   const { targets, offsets, added, failure } = result;
   const fromFile = pattern.style === "drawing";
   const changed = result.newPins > 0 || added.length > 0 || pattern.minGap !== plate.fixture?.minClearance;
-  async function load(file: File, unit?: "mm" | "in") {
+  async function load(file: File, unit?: "mm" | "in", setup?: { angle: number; pin: number }) {
     setAmbiguous(undefined);
     setError("");
     busy(true);
@@ -36,7 +37,7 @@ export function PatternEditor({ plate, apply, cancel, invalid }: {
         drawing.holes.filter(h => h.diameter === d));
       const frequent = groups.sort((a, b) => b.length - a.length)[0];
       setSource(file.name);
-      set({ ...pattern, style: "drawing", drawing, angle: 0, ids: frequent.map(h => h.id), bore: frequent[0].diameter });
+      set({ ...pattern, style: "drawing", drawing, angle: 0, ...setup, ids: frequent.map(h => h.id), bore: frequent[0].diameter });
     } catch (e) {
       if (e instanceof Error && e.message === missingUnits) setAmbiguous(file);
       else setError(e instanceof Error && !(e instanceof SyntaxError) ? e.message : "Open a DXF or plate design.");
@@ -100,7 +101,11 @@ export function PatternEditor({ plate, apply, cancel, invalid }: {
             </label>)}
           </div>
         </> : <>
-          <p>Measure the angle of the first pin counterclockwise from +X. Or choose a DXF or design file to match a second part.</p>
+          <p>Angles run counterclockwise from +X. Open a mating drawing to match a second part.</p>
+          <button type="button" className="btn-link" disabled={reading} onClick={() =>
+            void load(new File([pumpFlange], "Pump-flange.dxf"), undefined, { angle: 90, pin: 5 })}>
+            Try a pump flange · Ø5 pins at 90°
+          </button>
           <div className="plate-fields">
             <label>Pins<Measure label="Bolt count" minimum={2} value={pattern.count} change={count => set({ ...pattern, count })}/></label>
             <label>Pitch circle Ø<Measure label="Pitch circle diameter" value={pattern.pitch} change={pitch => set({ ...pattern, pitch })}/></label>

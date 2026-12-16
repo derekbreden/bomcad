@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import sunpulse from "../../data/sunpulse.json";
 import { loadBrowserRecords } from "../../data/browserRecords";
 import { sampleCompanies } from "../../lib/studios";
 import { AppStateProvider } from "../../state/AppStateContext";
@@ -20,6 +21,7 @@ const { slug, code } = sampleCompanies.hardware_d2c;
 const plant = "SP-US01";
 const variant = "SP-UNIT-01-B-1001";
 const board = "SP-PCBA-01";
+const startingValue = Number(sunpulse.ledger.total_value);
 const ledgerKey = ["ledger-stock", slug];
 const historyKey = ["ledger-movements", slug, ""];
 const readyKey = ["sales-order-diagnostics", slug, "SO-1001", code];
@@ -99,7 +101,8 @@ it("confirms one shipment against actual cost, preserving the unmodified revisio
   expect(screen.queryByRole("button", { name: "Build 1 unit" })).not.toBeInTheDocument();
   expect(balance(variant)).toBe(0);
   expect(balance("SP-UNIT-01")).toBe(12);
-  expect(client.getQueryData(ledgerKey)).toMatchObject({total_value: "2194.50"});
+  expect(balance("SP-WP-BLANK")).toBe(12);
+  expect(client.getQueryData(ledgerKey)).toMatchObject({total_value: (startingValue - 95.25).toFixed(2)});
   expect(ship).toThrow(/availability/);
   expect(movements().filter(m => m.sap_code === "601")).toHaveLength(1);
 });
@@ -141,7 +144,7 @@ it("receives a priced shortage, consumes raw lots, and makes only the revised or
   expect(trace).toHaveTextContent("−$150.00");
   expect(trace).toHaveTextContent("+$33.00");
   expect(trace).toHaveTextContent("−$117.00");
-  expect(client.getQueryData(ledgerKey)).toMatchObject({ total_value: "3399.75" });
+  expect(client.getQueryData(ledgerKey)).toMatchObject({ total_value: (startingValue + 37 * 30).toFixed(2) });
   expect(client.getQueryData(readyKey)).toMatchObject({ can_ship: true });
   cleanup();
   mount();
@@ -170,7 +173,7 @@ it("can build a small batch entirely from available material and leaves original
   expect(balance("SP-UNIT-01")).toBe(12);
   expect(balance(variant)).toBe(1);
   expect(movements()[0]).toMatchObject({ part_id: variant, total_value: "95.25" });
-  expect(client.getQueryData(ledgerKey)).toMatchObject({ total_value: "2289.75" });
+  expect(client.getQueryData(ledgerKey)).toMatchObject({ total_value: startingValue.toFixed(2) });
 });
 
 it("uses completed subassemblies first and issues boards only for the missing cores", async () => {

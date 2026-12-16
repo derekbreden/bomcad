@@ -6,7 +6,7 @@ import { todayIsoDate } from "../../../lib/format";
 import type { BomLineRecord, BomRecord } from "../../../types/domain";
 import { effectiveOn } from "../buildPlan";
 import { batchSize } from "../quoteStudy";
-import { cuttingProblem, holeLimit, mm, mountPlate, nextId, plateChecks, readPlate, size, title, type Plate, type PlateProposal } from "./drawing";
+import { cuttingProblem, holeLimit, matchesBlank, mm, mountPlate, nextId, plateChecks, readPlate, size, title, type Plate, type PlateProposal } from "./drawing";
 import { PatternEditor } from "./PatternEditor";
 import { PlatePlan } from "./PlatePlan";
 import { MeasureErrors, PlateSize, Positions } from "./PlateFields";
@@ -37,11 +37,16 @@ export function plateLine(bom: BomRecord, line: BomLineRecord, date: string) {
 function PlateJob({ plate, quantity, link }: { plate: Plate; quantity: number; link: Link }) {
   const today = todayIsoDate();
   const boms = link.boms.filter(b => effectiveOn(b, today) && b.lines.some(l => plateLine(b, l, today)));
-  const [bomId, choose] = useState(link.preferred);
-  const [component, select] = useState("");
-  const bom = boms.find(b => b.id === bomId) ?? boms[0];
+  const [bomId, choose] = useState<string>();
+  const [component, select] = useState<string>();
+  const matches = boms.flatMap(b => b.lines.filter(l => plateLine(b, l, today) && matchesBlank(plate, link.name(l.component_item_id)))
+    .map(line => ({ bom: b, line })));
+  const preferred = matches.length === 1 ? matches[0].bom.id : link.preferred;
+  const bom = boms.find(b => b.id === (bomId ?? preferred)) ?? boms[0];
   const parts = bom?.lines.filter(l => plateLine(bom, l, today)) ?? [];
-  const blank = parts.find(l => l.component_item_id === component) ?? (parts.length === 1 ? parts[0] : undefined);
+  const stock = matches.filter(m => m.bom === bom);
+  const suggested = stock.length === 1 ? stock[0].line : undefined;
+  const blank = component === undefined ? suggested : parts.find(l => l.component_item_id === component);
   return <div className="plate-work">
     <div className="plate-stage"><PlatePlan plate={plate}/></div>
     <div className="plate-side">
@@ -50,7 +55,7 @@ function PlateJob({ plate, quantity, link }: { plate: Plate; quantity: number; l
       {!bom ? <p>Choose or create a bill of materials with one stock blank per finished unit. Save the design file to use it with your BOM.</p> : <>
         <label>Assembly
           <select className="select" aria-label="Plate assembly" value={bom.id}
-            onChange={event => { choose(event.target.value); select(""); }}>
+            onChange={event => { choose(event.target.value); select(undefined); }}>
             {boms.map(b => <option value={b.id} key={b.id}>
               {link.name(b.parent_item_id)} · {b.parent_item_id} · Rev {b.revision} · {b.plant_id}
             </option>)}
@@ -65,7 +70,8 @@ function PlateJob({ plate, quantity, link }: { plate: Plate; quantity: number; l
             </option>)}
           </select>
         </label>
-        <p>Check the stock size and material match this drawing. The preview prices the existing BOM. Add setup and machining costs there.</p>
+        <p>{suggested && suggested === blank ? "The stock name matches this material and size. Confirm the actual blank before cutting." :
+          "Choose a blank with the same material and dimensions as your drawing."} Add setup and machining costs in the preview.</p>
         {!plate.material && <p role="alert">Enter the plate material before attaching this drawing.</p>}
         <button type="button" className="btn btn-primary" disabled={!blank || !plate.material} onClick={() => {
           if (blank) link.attach({ plate, component: blank.component_item_id, quantity }, bom);

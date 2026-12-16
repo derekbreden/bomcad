@@ -124,6 +124,16 @@ export function size(plate: Plate) {
   return plate.width + " × " + plate.height + " × " + plate.thickness + " mm";
 }
 
+export function matchesBlank(plate: Plate, name: string) {
+  const stock = name.toLowerCase();
+  const grade = plate.material.trim().toLowerCase();
+  if (!grade || !stock.split(/[^a-z0-9.+-]+/).includes(grade)) return false;
+  const sizes = [...stock.matchAll(/(?:^|[^\d.])(\d+(?:\.\d+)?)\s*[x×]\s*(\d+(?:\.\d+)?)\s*[x×]\s*(\d+(?:\.\d+)?)\s*mm\b/g)];
+  if (sizes.length !== 1) return false;
+  const [w, h, t] = sizes[0].slice(1).map(Number);
+  return t === plate.thickness && ((w === plate.width && h === plate.height) || (w === plate.height && h === plate.width));
+}
+
 export function drawingName(plate: Plate) {
   return (plate.name + "-" + plate.revision).replace(/[^a-zA-Z0-9_-]+/g, "-");
 }
