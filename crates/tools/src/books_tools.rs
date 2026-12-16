@@ -1059,6 +1059,7 @@ pub(crate) fn books_stock(tools: &Tools, arguments: &Map<String, Value>) -> Out<
         "bar_stock_remnants_count": bar_stock_remnants.len(),
         "bar_stock_remnants": bar_stock_remnants,
         "total_units": report.total_units.to_string(),
+        "measured_quantities": report.measured_quantities,
         "total_stock_value": total_stock_value.to_string(),
         "total_wip_value": report.total_wip_value.to_string(),
         "gl_inventory_balance": report.gl_inventory_balance.to_string(),

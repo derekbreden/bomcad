@@ -1174,6 +1174,10 @@ fn books_master_and_proposal_read_tools_work_end_to_end() {
     assert!(stock["position_count"].as_u64().unwrap() >= 1);
     assert!(stock["bar_stock_remnants_count"].as_u64().unwrap() >= 1);
     assert_eq!(stock["bar_stock_remnants"][0]["part_id"], "6061-BAR-12FT");
+    assert_eq!(stock["positions"][0]["base_unit"], "in");
+    assert_eq!(stock["positions"][0]["average_unit_cost"], "1.333333");
+    assert_eq!(stock["measured_quantities"]["in"], "144");
+    assert_eq!(stock["total_units"], "0");
 
     // 5. `books_invoices` — customer invoices + Qty-Break estimate (open as of Apr 30, overdue as of Jun 1)
     let invs = kit.ok(
