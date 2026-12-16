@@ -6,7 +6,7 @@ import { root } from "./build.mjs";
 
 const [dir, home] = process.argv.slice(2);
 const study = JSON.parse(readFileSync(join(home, "study.json")));
-const room = new Room(dir, home, study.entry, study.searchCapture);
+const room = new Room(dir, home, study.entry, study.searchCaptures);
 Object.assign(room.state, { person: study.person, kind: "reader", supplied: Boolean(study.intent) });
 const elapsed = () => Date.now() - study.started;
 const text = value => ({ type: "text", text: value });

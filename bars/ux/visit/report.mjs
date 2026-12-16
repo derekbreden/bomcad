@@ -36,9 +36,15 @@ const badge = (label, value) => `<div><dt>${label}</dt><dd>${html(value)}</dd></
 
 function column(v, title, path, priority) {
   const { frames, report: r, build } = v;
-  const capture = v.searches?.find(s => s.capturedAt);
-  const searchLabel = capture?.proposedPosition
-    ? `Search replay · Proposed result at position ${capture.proposedPosition}` : "Captured search";
+  const searches = [...new Map(v.searches?.map(s => [s.query, s])).values()];
+  const searchLabels = searches.some(s => s.capturedAt) ? searches.map(({ query, proposedPosition, capturedAt }) => {
+    const label = proposedPosition ? `Search replay · Proposed result at position ${proposedPosition}`
+      : capturedAt ? "Captured search" : "Study results";
+    const parts = [label];
+    if (searches.length > 1 || query !== v.intent?.query) parts.push(query);
+    if (capturedAt) parts.push(capturedAt.replace("T", " ").slice(0, 16) + " UTC");
+    return `<aside>${html(parts.join(" · "))}</aside>`;
+  }) : [];
   const pathTo = f => html([path, f.file].filter(Boolean).join("/"));
   const first = frames.find(f => f.downloaded);
   const app = frames.find(f => f.surface === build.mode);
@@ -68,7 +74,7 @@ function column(v, title, path, priority) {
     <div>
       <div class="caption">${html(title)} · ${assisted ? "Assisted preview" : app ? build.mode : "Browser"}</div>
       <h2>${html(finding(v))}</h2>
-      ${capture ? `<aside>${html(searchLabel)} · ${html(capture.capturedAt.replace("T", " ").slice(0, 16))} UTC</aside>` : ""}
+      ${searchLabels.join("")}
       ${conditional ? `<aside><strong>Conditional</strong> · ${html(priority.gaps.join(" "))}</aside>` : ""}
     </div>
     <nav>${points.map(f => button(f, label(f))).join('<span>›</span>')}</nav>

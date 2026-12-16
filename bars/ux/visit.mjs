@@ -11,7 +11,7 @@ import { readSearchCapture } from "./visit/search.mjs";
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   again: { type: "string" }, out: { type: "string" }, home: { type: "boolean" },
   preview: { type: "boolean" }, check: { type: "boolean" }, build: { type: "boolean" },
-  "search-results": { type: "string" },
+  "search-results": { type: "string", multiple: true },
   help: { type: "boolean", short: "h" },
 } });
 const usage = `node bars/ux/visit.mjs PERSON [--home] [--preview] [--out DIRECTORY]
@@ -20,7 +20,7 @@ node bars/ux/visit.mjs --check | --build [--preview]
 
 Choose ${names.join(", ")}. Omit --home to use the closest matching page.
 --again supplies the earlier situation and query. Subsequent choices are conditional.
---search-results replays a captured search when the query matches.
+Repeat --search-results for queries the reader might try. Each capture appears when its query matches.
 --preview opens the downloaded interface in Chrome against a fresh local server.
 --check drives a scripted route. --build keeps a fresh build without a reader.`;
 
@@ -42,12 +42,14 @@ async function main() {
   const person = previous?.person ?? positionals[0];
   const entry = previous?.entry ?? (values.home ? "home" : "match");
   const { intent, series, priority } = previous ? repeat(previous, values.again, out) : {};
-  const searchCapture = values["search-results"] && readSearchCapture(resolve(values["search-results"]));
-  if (intent && searchCapture && searchCapture.query !== intent.query.trim()) {
-    throw Error("The captured query differs from the visit’s original search.");
+  const searchCaptures = (values["search-results"] ?? []).map(path => readSearchCapture(resolve(path)));
+  const capturedQueries = new Set(searchCaptures.map(capture => capture.query));
+  if (capturedQueries.size !== searchCaptures.length) throw Error("Supply one capture for each query.");
+  if (intent && capturedQueries.size && !capturedQueries.has(intent.query.trim())) {
+    throw Error("Supply a capture for the visit’s original search.");
   }
   if (priority) console.log(brief(priority));
-  const dir = await visit(person, { out, mac, entry, intent, series, searchCapture, earlier: priority?.first, fixture: values.check && check });
+  const dir = await visit(person, { out, mac, entry, intent, series, searchCaptures, earlier: priority?.first, fixture: values.check && check });
   const sources = [{ dir, label: previous ? "Repeated start" : values.check ? "Script" : person }];
   if (previous) sources.unshift({ dir: resolve(values.again), label: "Earlier visit" });
   console.log(report(dir, sources));

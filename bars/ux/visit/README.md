@@ -67,8 +67,10 @@ node bars/ux/visit.mjs --again .local/visits/Jo-XXXXXX --search-results /path/to
 ```
 
 The replay preserves which results appeared and their order. A Bomcad result opens the
-prepared checkout. Choosing another result ends the visit at that choice, as a controlled
-visit does. A different query uses the controlled search. The report shows the capture time.
+prepared checkout. Choosing another result ends the visit at that choice. Repeat
+`--search-results` for any captured refinements. The reader decides whether to search again.
+A query without a capture uses the controlled search. The report shows the queries and
+capture times used during the visit.
 
 To try an offer among those same results, insert it in a copy of the capture and set
 `proposedPosition` to its one-based position in the list. Keep the original capture for
