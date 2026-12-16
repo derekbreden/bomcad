@@ -5,6 +5,7 @@ import { bomcadApi, formatApiError } from "../../api/client";
 import { NewCustomer, NewQuoteItem } from "./SalesQuoteRecords";
 import { formatMoney, todayIsoDate } from "../../lib/format";
 import { inBrowserSample } from "../../lib/browserSample";
+import { unitOptions } from "../../lib/stockUnits";
 import type { ItemRecord, BomRecord, QuoteLineRecord, SalesOrderRecord, SalesPriceLookupResponse } from "../../types/domain";
 import { MachiningFields } from "../engineering/MachiningFields";
 import { machineCost, savedMachine, type MachineTime } from "../engineering/machineTime";
@@ -22,9 +23,15 @@ import { DeliveryCheck } from "./DeliveryCheck";
 import { requestedShipDate, revisionLine, studyOf } from "./SalesStudy";
 import { checkCorrection } from "./quoteCorrections";
 import { CorrectionTerms } from "./QuoteCorrection";
-import { normalizeOrderUnit, VALID_UNITS, nonStock } from "./SalesQuoteModel";
+import { normalizeOrderUnit, nonStock } from "./SalesQuoteModel";
 import { makeEntry, readInquiry, readQuoteSheet, type QuoteEntry } from "./SalesQuoteInput";
 import type { QuoteSeed, QuoteStart, SalesCustomer, SalesItem, UnifiedQuoteRow } from "./SalesQuoteModel";
+
+const commonQuoteUnits = new Set(["ea", "hr"]);
+const quoteUnitOptions = [
+  ...unitOptions.filter(unit => commonQuoteUnits.has(unit.value)),
+  ...unitOptions.filter(unit => !commonQuoteUnits.has(unit.value)),
+];
 
 interface EditorProps {
   tenant: string;
@@ -442,7 +449,7 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
             {!item && <div className="sq-source sq-unlisted">
               <label>Unit <select aria-label={`Unit for line ${i + 1}`} value={entry.unit} className="select"
                 onChange={e => update(i, {unit: e.target.value})}>
-                {VALID_UNITS.map(unit => <option key={unit}>{unit}</option>)}
+                {quoteUnitOptions.map(unit => <option key={unit.value} value={unit.value}>{unit.label}</option>)}
               </select></label>
               {!serviceEstimate && costFields}
             </div>}
