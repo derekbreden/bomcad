@@ -22,18 +22,20 @@ have a separate trial when that's the question. Keep the first decision intact.
 
 ## Running a visit
 
-On the Mac, choose a name from `node bars/ux/visit.mjs --help`. To see what
-brings Ray out looking, run
+Paid search is the first step of an acquisition visit. Choose a person from
+`node bars/ux/visit.mjs --help` and a [sponsored offer](visit/README.md#replaying-a-live-search)
+that fits a reason they might search today. Give the reader their name and let
+them choose their reason and query. For example, on the Mac run
 
 ```sh
-node bars/ux/visit.mjs Ray
+node bars/ux/visit.mjs Ray --live-search BROWSER --sponsored-offer estimate-offer.json
 ```
 
-The reader sees a controlled search with local results from the current checkout.
-The result itself may answer their question. For acquisition, capture the reader’s exact
-live search and offer a clearly labeled [sponsored result](visit/README.md#replaying-a-live-search)
-among the real alternatives. Compare offers in the same placement. Follow the click to
-see whether the page and the first use deliver what the ad promised.
+The exact query supplies the real alternatives. Eligible queries also show the sponsored
+offer, clearly labeled. Compare offers at the same position against the same capture.
+Follow the click to see whether the page and first use deliver what the ad promised.
+A query outside the placement can suggest a different promise, or a reason to let the
+person keep doing what works for them.
 
 For a quick design trial, add `--preview`. A reader who chooses to download gets
 the current interface in Chrome with a fresh local server. Use the default Mac
@@ -60,6 +62,7 @@ Keep the visits that led elsewhere.
 
 Use at least one fresh reader for each person. Apply the [UX bar](README.md#how-it-is-judged)
 to the reason each gave before seeing a result. Pass the report as written to the builders
-and the person holding the bar. Lead with the earliest unresolved stop across those visits.
-A decision to leave is a completed visit. A failure of the test computer leaves an open
-question about the product.
+and the person holding the bar. Lead with the earliest unresolved stop on each offer.
+A reader can get enough at search, on the page, in the sample or in their own saved record.
+Record where they got it and what they kept. A decision to leave is a completed visit.
+A failure of the test computer leaves an open question about the product.
