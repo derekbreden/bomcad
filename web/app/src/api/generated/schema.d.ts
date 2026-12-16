@@ -2723,6 +2723,23 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/tenants/{tenant}/issues/projects/{project_key}/follow-ups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Find unfinished report follow-ups across releases */
+        get: operations["release_follow_ups"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tenants/{tenant}/issues/projects/{project_key}/metrics": {
         parameters: {
             query?: never;
@@ -2787,6 +2804,40 @@ export type paths = {
         put?: never;
         /** Record a release decision against the reviewed sprint */
         post: operations["decide_release"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tenants/{tenant}/issues/projects/{project_key}/sprints/{sprint_id}/release/deployments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Record a deployment against an approved release */
+        post: operations["record_deployment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tenants/{tenant}/issues/projects/{project_key}/sprints/{sprint_id}/release/replies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Record a completed reply to one report */
+        post: operations["record_release_reply"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4683,6 +4734,23 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/tenants/{tenant}/sales/orders/{id}/hold": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Set aside stock for a customer to collect and pay for at the counter */
+        post: operations["hold_sales_order"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tenants/{tenant}/sales/orders/{id}/invoice": {
         parameters: {
             query?: never;
@@ -5969,6 +6037,21 @@ export type components = {
             quantity: string;
             unit_price: string;
         };
+        Deployment: {
+            actor_id: string;
+            /** Format: date-time */
+            at: string;
+            by: string;
+            /** Format: date */
+            date: string;
+            /** Format: uint64 */
+            decision: number;
+            evidence: string;
+            outcome: string;
+            reports: string[];
+            scope: string;
+            version: string;
+        };
         DispatchCm25Request: {
             company?: string;
             due_date?: string;
@@ -6294,6 +6377,38 @@ export type components = {
             status: string;
             storage_backend: string;
             version: string;
+        };
+        HoldRequest: {
+            company: string;
+            currency: string;
+            customer_id: string;
+            id: string;
+            lines: {
+                configuration_json: {
+                    pickup_hold: {
+                        tax_rate?: string;
+                    };
+                };
+                description: string;
+                item_id: string;
+                /** Format: uint32 */
+                line_no: number;
+                qty_ordered: string;
+                qty_shipped?: string;
+                /** Format: date */
+                requested_date?: string;
+                unit: string;
+                unit_price: string;
+            }[];
+            /** Format: date */
+            order_date: string;
+            /** @enum {integer} */
+            payment_terms_days?: 0;
+            plant_id: string;
+            /** Format: date */
+            requested_date: string;
+            /** @enum {string} */
+            status: "confirmed";
         };
         ImplementEcoRequest: {
             bom_changes?: unknown[];
@@ -6725,6 +6840,7 @@ export type components = {
         };
         OrderMarginLine: {
             billing?: components["schemas"]["OrderLineBilling"];
+            delivered_cost?: string;
             estimated_unit_cost?: string;
             /** Format: uint32 */
             line_no: number;
@@ -7026,6 +7142,25 @@ export type components = {
             reason?: string;
             selections?: unknown;
         };
+        RecordDeploymentRequest: {
+            /** Format: date */
+            date: string;
+            evidence: string;
+            outcome: string;
+            reports: string[];
+            scope: string;
+            stamp: string;
+            version: string;
+        };
+        RecordReplyRequest: {
+            channel: string;
+            confirmed: boolean;
+            /** Format: date */
+            date: string;
+            note: string;
+            report: string;
+            stamp: string;
+        };
         RegisteredUserView: {
             display_name: string;
             email: string;
@@ -7062,6 +7197,22 @@ export type components = {
             reason: string;
             tickets: components["schemas"]["ReleaseTicket"][];
         };
+        ReleaseDelivery: {
+            can_record: boolean;
+            can_reply: boolean;
+            deployments: components["schemas"]["Deployment"][];
+            replies: components["schemas"]["ReportReply"][];
+            reports: components["schemas"]["ReportFollowUp"][];
+        };
+        ReleaseFollowUps: {
+            /** Format: uint32 */
+            corrections: number;
+            /** Format: uint32 */
+            ready: number;
+            sprint_id: string;
+            /** Format: uint32 */
+            waiting: number;
+        };
         ReleaseMtoWoBody: {
             company?: string;
             due_date?: string;
@@ -7076,6 +7227,7 @@ export type components = {
             can_decide: boolean;
             can_go: boolean;
             decisions: components["schemas"]["ReleaseDecision"][];
+            delivery: components["schemas"]["ReleaseDelivery"];
             stamp: string;
             tickets: components["schemas"]["ReleaseTicket"][];
         };
@@ -7092,6 +7244,7 @@ export type components = {
             resolution: components["schemas"]["Resolution"] | null;
             status: string;
             story_points: number | null;
+            support: boolean;
             title: string;
             verified_at: string | null;
             verified_by: string | null;
@@ -7122,6 +7275,27 @@ export type components = {
             reported_date?: string;
             waiting_for_parts?: boolean;
             work_center_id: string;
+        };
+        ReportFollowUp: {
+            eligible: boolean;
+            fix: string;
+            report: string;
+            state: string;
+        };
+        ReportReply: {
+            actor_id: string;
+            /** Format: date-time */
+            at: string;
+            by: string;
+            channel: string;
+            correction: boolean;
+            /** Format: date */
+            date: string;
+            /** Format: uint64 */
+            deployment: number;
+            fix: string;
+            note: string;
+            report: string;
         };
         RequestChangesEcoRequest: {
             company?: string;
@@ -14870,6 +15044,40 @@ export interface operations {
             };
         };
     };
+    release_follow_ups: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_key: string;
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: components["schemas"]["ReleaseFollowUps"][];
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
     get_issue_metrics: {
         parameters: {
             query?: {
@@ -15066,6 +15274,84 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["DecideReleaseRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: components["schemas"]["ReleaseReview"];
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    record_deployment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_key: string;
+                sprint_id: string;
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecordDeploymentRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: components["schemas"]["ReleaseReview"];
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    record_release_reply: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_key: string;
+                sprint_id: string;
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecordReplyRequest"];
             };
         };
         responses: {
@@ -19967,6 +20253,44 @@ export interface operations {
         responses: {
             /** @description Success */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    hold_sales_order: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HoldRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
                 headers: {
                     [name: string]: unknown;
                 };

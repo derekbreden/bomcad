@@ -1960,6 +1960,46 @@ components:
         - unit_price
         - is_service
       type: object
+    Deployment:
+      properties:
+        actor_id:
+          type: string
+        at:
+          format: date-time
+          type: string
+        by:
+          type: string
+        date:
+          format: date
+          type: string
+        decision:
+          format: uint64
+          minimum: 0
+          type: integer
+        evidence:
+          type: string
+        outcome:
+          type: string
+        reports:
+          items:
+            type: string
+          type: array
+        scope:
+          type: string
+        version:
+          type: string
+      required:
+        - decision
+        - actor_id
+        - by
+        - at
+        - date
+        - version
+        - outcome
+        - scope
+        - evidence
+        - reports
+      type: object
     DispatchCm25Request:
       properties:
         company:
@@ -2807,6 +2847,87 @@ components:
         - storage_backend
         - loopback_enabled
         - needs_setup
+      type: object
+    HoldRequest:
+      properties:
+        company:
+          type: string
+        currency:
+          type: string
+        customer_id:
+          type: string
+        id:
+          type: string
+        lines:
+          items:
+            properties:
+              configuration_json:
+                properties:
+                  pickup_hold:
+                    properties:
+                      tax_rate:
+                        type: string
+                    type: object
+                required:
+                  - pickup_hold
+                type: object
+              description:
+                type: string
+              item_id:
+                type: string
+              line_no:
+                format: uint32
+                minimum: 0
+                type: integer
+              qty_ordered:
+                type: string
+              qty_shipped:
+                type: string
+              requested_date:
+                format: date
+                type: string
+              unit:
+                type: string
+              unit_price:
+                type: string
+            required:
+              - line_no
+              - item_id
+              - description
+              - qty_ordered
+              - unit
+              - unit_price
+              - configuration_json
+            type: object
+          maxItems: 1
+          minItems: 1
+          type: array
+        order_date:
+          format: date
+          type: string
+        payment_terms_days:
+          enum:
+            - 0
+          type: integer
+        plant_id:
+          type: string
+        requested_date:
+          format: date
+          type: string
+        status:
+          enum:
+            - confirmed
+          type: string
+      required:
+        - id
+        - company
+        - plant_id
+        - customer_id
+        - order_date
+        - requested_date
+        - currency
+        - status
+        - lines
       type: object
     ImplementEcoRequest:
       properties:
@@ -3970,6 +4091,8 @@ components:
       properties:
         billing:
           $ref: "#/components/schemas/OrderLineBilling"
+        delivered_cost:
+          type: string
         estimated_unit_cost:
           type: string
         line_no:
@@ -4685,6 +4808,57 @@ components:
           type: string
         selections: {}
       type: object
+    RecordDeploymentRequest:
+      properties:
+        date:
+          format: date
+          type: string
+        evidence:
+          type: string
+        outcome:
+          type: string
+        reports:
+          items:
+            type: string
+          type: array
+        scope:
+          type: string
+        stamp:
+          type: string
+        version:
+          type: string
+      required:
+        - stamp
+        - date
+        - version
+        - outcome
+        - scope
+        - evidence
+        - reports
+      type: object
+    RecordReplyRequest:
+      properties:
+        channel:
+          type: string
+        confirmed:
+          type: boolean
+        date:
+          format: date
+          type: string
+        note:
+          type: string
+        report:
+          type: string
+        stamp:
+          type: string
+      required:
+        - stamp
+        - report
+        - channel
+        - date
+        - note
+        - confirmed
+      type: object
     RegisterReply:
       properties:
         expires_at:
@@ -4777,6 +4951,53 @@ components:
         - reason
         - tickets
       type: object
+    ReleaseDelivery:
+      properties:
+        can_record:
+          type: boolean
+        can_reply:
+          type: boolean
+        deployments:
+          items:
+            $ref: "#/components/schemas/Deployment"
+          type: array
+        replies:
+          items:
+            $ref: "#/components/schemas/ReportReply"
+          type: array
+        reports:
+          items:
+            $ref: "#/components/schemas/ReportFollowUp"
+          type: array
+      required:
+        - can_record
+        - can_reply
+        - deployments
+        - replies
+        - reports
+      type: object
+    ReleaseFollowUps:
+      properties:
+        corrections:
+          format: uint32
+          minimum: 0
+          type: integer
+        ready:
+          format: uint32
+          minimum: 0
+          type: integer
+        sprint_id:
+          type: string
+        waiting:
+          format: uint32
+          minimum: 0
+          type: integer
+      required:
+        - sprint_id
+        - ready
+        - corrections
+        - waiting
+      type: object
     ReleaseMtoWoBody:
       properties:
         company:
@@ -4806,6 +5027,8 @@ components:
           items:
             $ref: "#/components/schemas/ReleaseDecision"
           type: array
+        delivery:
+          $ref: "#/components/schemas/ReleaseDelivery"
         stamp:
           type: string
         tickets:
@@ -4818,6 +5041,7 @@ components:
         - can_go
         - tickets
         - decisions
+        - delivery
       type: object
     ReleaseTicket:
       properties:
@@ -4864,6 +5088,8 @@ components:
               minimum: 0
               type: integer
             - type: "null"
+        support:
+          type: boolean
         title:
           type: string
         verified_at:
@@ -4890,6 +5116,7 @@ components:
         - status
         - resolution
         - check
+        - support
         - verified_by
         - verified_at
         - requires
@@ -4947,6 +5174,60 @@ components:
       required:
         - work_center_id
         - description
+      type: object
+    ReportFollowUp:
+      properties:
+        eligible:
+          type: boolean
+        fix:
+          type: string
+        report:
+          type: string
+        state:
+          type: string
+      required:
+        - report
+        - fix
+        - eligible
+        - state
+      type: object
+    ReportReply:
+      properties:
+        actor_id:
+          type: string
+        at:
+          format: date-time
+          type: string
+        by:
+          type: string
+        channel:
+          type: string
+        correction:
+          type: boolean
+        date:
+          format: date
+          type: string
+        deployment:
+          format: uint64
+          minimum: 0
+          type: integer
+        fix:
+          type: string
+        note:
+          type: string
+        report:
+          type: string
+      required:
+        - actor_id
+        - by
+        - at
+        - date
+        - deployment
+        - report
+        - fix
+        - correction
+        - channel
+        - note
       type: object
     RequestChangesEcoRequest:
       properties:
@@ -15528,6 +15809,51 @@ paths:
         kind: tenant
         permissions:
           - read_all
+  /api/tenants/{tenant}/issues/projects/{project_key}/follow-ups:
+    get:
+      operationId: release_follow_ups
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: project_key
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data:
+                        items:
+                          $ref: "#/components/schemas/ReleaseFollowUps"
+                        type: array
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Find unfinished report follow-ups across releases
+      tags:
+        - issues
+      x-bomcad-access:
+        allow_agent: true
+        kind: tenant
+        permissions:
+          - read_all
   /api/tenants/{tenant}/issues/projects/{project_key}/metrics:
     get:
       operationId: get_issue_metrics
@@ -15818,6 +16144,114 @@ paths:
         - cookieAuth: []
         - bearerAuth: []
       summary: Record a release decision against the reviewed sprint
+      tags:
+        - issues
+      x-bomcad-access:
+        allow_agent: false
+        kind: tenant
+        permissions:
+          - write_draft
+  /api/tenants/{tenant}/issues/projects/{project_key}/sprints/{sprint_id}/release/deployments:
+    post:
+      operationId: record_deployment
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: project_key
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: sprint_id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/RecordDeploymentRequest"
+        required: true
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data:
+                        $ref: "#/components/schemas/ReleaseReview"
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Record a deployment against an approved release
+      tags:
+        - issues
+      x-bomcad-access:
+        allow_agent: false
+        kind: tenant
+        permissions:
+          - write_draft
+  /api/tenants/{tenant}/issues/projects/{project_key}/sprints/{sprint_id}/release/replies:
+    post:
+      operationId: record_release_reply
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: project_key
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: sprint_id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/RecordReplyRequest"
+        required: true
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data:
+                        $ref: "#/components/schemas/ReleaseReview"
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Record a completed reply to one report
       tags:
         - issues
       x-bomcad-access:
@@ -22901,6 +23335,56 @@ paths:
         kind: tenant
         permissions:
           - read_all
+  /api/tenants/{tenant}/sales/orders/{id}/hold:
+    post:
+      operationId: hold_sales_order
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/HoldRequest"
+        required: true
+      responses:
+        "201":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Created
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Set aside stock for a customer to collect and pay for at the counter
+      tags:
+        - sales
+      x-bomcad-access:
+        allow_agent: false
+        kind: tenant
+        permissions:
+          - write_sales
+          - manage_finance_master
+          - manage_master_data
   /api/tenants/{tenant}/sales/orders/{id}/invoice:
     post:
       operationId: post_sales_delivery_invoice
