@@ -28,6 +28,7 @@ export function guestCustomerCopy(record: GuestSalesRecord, revision: GuestSales
 }
 
 export function downloadEditableSale(record: GuestSalesRecord) {
-  const name = salesCopyStem(record.draft.customer, record.draft.job, record.id, record.revisions.length);
-  triggerBlobDownload(new Blob([guestSalesFile(record)], { type: "application/json" }), name + ".bomcad.json");
+  const name = salesCopyStem(record.draft.customer, record.draft.job, record.id, record.revisions.length) + ".bomcad.json";
+  triggerBlobDownload(new Blob([guestSalesFile(record)], { type: "application/json" }), name);
+  return name;
 }

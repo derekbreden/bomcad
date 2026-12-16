@@ -260,6 +260,20 @@ In a scripted visit that rejected device storage writes, the form offered the ed
 download as soon as typing began. It still produced a PDF and editable file for the
 $286.50 estimate. A clean browser imported the file and reopened it from Saved estimates.
 
+A fresh phone reader searched “free electrician estimate template phone” after a
+customer chased the price for a garage workshop. He chose the sponsored editable-copy
+offer and downloaded his $895 estimate from the published form before reviewing it.
+He found Cedar Finch and both lines again in Saved estimates. He recognized the job in
+the filename but could not tell what opened the `.bomcad.json` file.
+
+On the same phone search and sponsored offer, a reader downloaded a $545 working copy.
+The filename was visible, and Open editable file sat at the bottom edge of the screen.
+The study could not open that filename. He returned to Saved estimates and reopened
+the draft with both lines. With Open editable file above the
+filename, a 375-pixel browser check kept the whole control in view and reopened the
+actual downloaded draft through it. A clean browser opened the reviewed $895 copy
+with the same job and line items. A fresh phone visit still has to make that choice.
+
 ## Ruth needs to distinguish two checks for the same amount
 
 Ruth was checking a bank CSV against a client's Excel register. She chose
@@ -389,6 +403,11 @@ Details. A disposable check of the built app and engine searched for advertising
 downloaded unchanged after relaunch. Canceling a file selection left the company records
 alone.
 
+A fresh reader chose New bill, carried the January 14 date from MCP-2106 and searched
+for the expense as she filled it in. “Print” yielded no match. “Advert” brought up
+6340 Marketing & Advertising in the same drawer, and she posted one $89.88 bill. She
+stopped at Bills. The captured attachment matched the supplier’s original image.
+
 ## Kelly needs to spot gaps before an ECO review
 
 QA asked again which drawing revision went with a special order. Kelly searched for an
@@ -430,6 +449,13 @@ A reader starting by name searched “manufacturing corrective action tracker te
 after another QA meeting chasing overdue fixes. She chose 8Dflow for the separate fields
 for implementation evidence, verification, and closure. The visit ended at the click.
 She would take those fields back to Jira. The current ECO and CAD offers stayed out.
+
+After QA asked whether a special order could go to assembly, another phone reader
+changed “engineering change order tracking template Excel” to “manufacturing ECO
+tracker part revision approval template.” She chose Netray for effectivity and stock
+disposition and wanted to confirm it would open in Excel. She would keep Jira and PDM
+and wanted part, revision, reviewer and due date in one view. The visit ended at the
+click. The direct tool offers stayed out of her searches.
 
 In a separate scripted check, Field issues opened the grounds maintenance board. An
 Engineering changes project let the checker add fictional implementation measurements
@@ -796,6 +822,12 @@ to set a warning in her current register, so the replay kept those results as sh
 The separate [inventory guide](../../docs/parts-inventory/index.html) opens a stock
 sample. Its desktop download page offers the browser trial on a first visit and offers
 a return to the sample company when opened from the sample itself.
+
+Another phone reader needed two clerks to look up tube size and valve before promising a
+pickup. She changed “bike shop inventory app track tube sizes on phone” to “small shop
+shared inventory app download” and chose Itemlist for search and team sharing. She wanted
+to check the phone download and the cost for two. The cash receipt offer stayed out of both
+searches. She would keep Square, the shared sheet and a shelf check in the meantime.
 
 ## A written price for a customer tomorrow
 

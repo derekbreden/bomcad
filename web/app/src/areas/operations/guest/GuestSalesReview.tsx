@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { ArrowRight, Download, Printer } from "lucide-react";
 import { salesCopyBody, salesCopyHtml, salesCopyStem, type SalesCustomerCopy } from "../SalesCustomerCopy";
 import { printDocument } from "../../../lib/printDocument";
 import { openSalesWorkspace } from "../../../lib/salesWorkspaceTransfer";
-import { downloadEditableSale, guestCustomerCopy } from "./guestSalesCopy";
+import { guestCustomerCopy } from "./guestSalesCopy";
 import { guestSalesFile, salesFieldsEqual, type GuestSalesRecord, type GuestSalesRevision } from "./guestSalesRecord";
 
 function useDownloadPdf(copy: SalesCustomerCopy) {
@@ -28,9 +28,11 @@ function useDownloadPdf(copy: SalesCustomerCopy) {
   return download?.copy === copy ? download : undefined;
 }
 
-export function GuestSalesReview({ record, revision, onRevise, onConvert, onSelectRevision }: {
+export function GuestSalesReview({ record, revision, onDownload, afterDownload, onRevise, onConvert, onSelectRevision }: {
   record: GuestSalesRecord;
   revision: GuestSalesRevision;
+  onDownload: () => void;
+  afterDownload: ReactNode;
   onRevise: () => void;
   onConvert?: () => void;
   onSelectRevision: (revision: number) => void;
@@ -68,9 +70,10 @@ export function GuestSalesReview({ record, revision, onRevise, onConvert, onSele
         </button>
         {currentRevision && <>
           {onConvert && <button type="button" className="btn" onClick={onConvert}>Make invoice <ArrowRight size={14} /></button>}
-          <button type="button" className="btn" onClick={() => downloadEditableSale(record)}>
+          <button type="button" className="btn" onClick={onDownload}>
             <Download size={14} /> Download editable copy
           </button>
+          {afterDownload}
           {!editing && <details className="sq-inquiry gs-workspace">
             <summary>Save to a workspace</summary>
             <form className="sq-fields" onSubmit={event => {

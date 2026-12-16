@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { FileUp, Plus, Search } from "lucide-react";
 import "../SalesQuotes.css";
 import "../SalesCustomerCopy.css";
@@ -29,6 +29,8 @@ export function GuestSales({ kind, onOpenKind }: {
   const [issue, setIssue] = useState("");
   const [search, setSearch] = useState("");
   const [saved, setSaved] = useState<GuestSalesRecord[]>([]);
+  const [lastDownload, setLastDownload] = useState<{ recordId: string; name: string; from: "record" | "storage" }>();
+  const editablePicker = useRef<HTMLInputElement>(null);
   const originatingEstimate = record.sourceEstimate && readGuestSale(record.sourceEstimate);
   const matching = saved.filter(entry => [entry.draft.customer, entry.draft.job, entry.id]
     .some(value => value.toLowerCase().includes(search.trim().toLowerCase())));
@@ -42,6 +44,7 @@ export function GuestSales({ kind, onOpenKind }: {
   const open = (next: GuestSalesRecord) => {
     setIssue("");
     setStorageIssue(false);
+    setLastDownload(undefined);
     setRecord(next);
     setView(recordView(next));
     rememberOpenGuestSale(next);
@@ -58,10 +61,14 @@ export function GuestSales({ kind, onOpenKind }: {
     try {
       const imported = parseGuestSalesFile(await file.text());
       persist(imported);
+      setLastDownload(undefined);
       setView(recordView(imported));
     } catch (error) {
       setIssue(error instanceof Error ? error.message : "Couldn’t open this file. Try another copy.");
     }
+  };
+  const downloadCopy = (from: "record" | "storage") => {
+    setLastDownload({ recordId: record.id, name: downloadEditableSale(record), from });
   };
   const convert = () => {
     const existing = savedGuestSales("invoice").find(invoice => invoice.sourceEstimate === record.id);
@@ -75,6 +82,13 @@ export function GuestSales({ kind, onOpenKind }: {
   };
 
   const revision = typeof view === "number" ? record.revisions[view - 1] : undefined;
+  const copyDetails = lastDownload?.recordId === record.id ? <div className="gs-copy-details">
+    <button type="button" className="btn" onClick={() => editablePicker.current?.click()}>
+      <FileUp size={15} /> Open editable file
+    </button>
+    <span role="status">Look in Downloads for <strong>{lastDownload.name}</strong></span>
+  </div> : null;
+  const recordCopyDetails = lastDownload?.from === "record" ? copyDetails : null;
   return <section className="guest-sales" aria-label={record.kind === "estimate" ? "Electrical estimate" : "Invoice maker"}>
     <div className="gs-toolbar">
       {originatingEstimate && <button className="btn btn-ghost" type="button" onClick={() => open(originatingEstimate)}>
@@ -90,7 +104,7 @@ export function GuestSales({ kind, onOpenKind }: {
         onClick={() => setView(record.revisions.length)}>Last customer copy</button>}
       <label className="btn btn-ghost sq-file">
         <FileUp size={15} /> Open editable file
-        <input type="file" accept=".bomcad.json,.json,application/json" aria-label="Open editable file"
+        <input ref={editablePicker} type="file" accept=".bomcad.json,.json,application/json" aria-label="Open editable file"
           onChange={event => {
             const file = event.currentTarget.files?.[0];
             event.currentTarget.value = "";
@@ -98,10 +112,12 @@ export function GuestSales({ kind, onOpenKind }: {
           }} />
       </label>
     </div>
-    {storageIssue && <p className="gs-storage" role="status">
-      This copy couldn’t be saved to the device.{" "}
-      <button type="button" className="btn-link" onClick={() => downloadEditableSale(record)}>Download an editable copy</button>
-    </p>}
+    {storageIssue && <div className="gs-storage">
+      <p><span role="status">This copy couldn’t be saved to the device.</span>{" "}
+        <button type="button" className="btn-link" onClick={() => downloadCopy("storage")}>Download an editable copy</button>
+      </p>
+      {lastDownload?.from === "storage" && copyDetails}
+    </div>}
     {issue && <p className="gs-issue" role="alert">{issue}</p>}
     {view === "saved" ? <section className="gs-saved" aria-labelledby="gs-saved-heading">
       <h2 id="gs-saved-heading">Saved {record.kind}s</h2>
@@ -128,10 +144,11 @@ export function GuestSales({ kind, onOpenKind }: {
         </ul>
       </> : <p>{`Your ${record.kind}s will appear here as you write them.`}</p>}
     </section> : revision ? <GuestSalesReview record={record} revision={revision}
+      onDownload={() => downloadCopy("record")} afterDownload={recordCopyDetails}
       onRevise={() => setView("edit")}
       onConvert={record.kind === "estimate" && revision.revision === record.revisions.length ? convert : undefined}
       onSelectRevision={setView} /> :
-      <GuestSalesEditor record={record} key={record.id} onDownload={() => downloadEditableSale(record)} onChange={draft => {
+      <GuestSalesEditor record={record} key={record.id} onDownload={() => downloadCopy("record")} afterDownload={recordCopyDetails} onChange={draft => {
         persist({ ...record, draft, updatedAt: new Date().toISOString() }, record);
       }} onReview={() => {
         try {

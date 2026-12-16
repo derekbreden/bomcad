@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { ArrowRight, Plus } from "lucide-react";
 import { QuoteLineDescription, QuoteLinePriceFields, QuoteLineUnit } from "../SalesLineFields";
 import {
@@ -6,11 +6,12 @@ import {
   type GuestSalesFields, type GuestSalesLine, type GuestSalesRecord,
 } from "./guestSalesRecord";
 
-export function GuestSalesEditor({ record, onChange, onReview, onDownload, submitLabel, busy = false }: {
+export function GuestSalesEditor({ record, onChange, onReview, onDownload, afterDownload, submitLabel, busy = false }: {
   record: GuestSalesRecord;
   onChange: (fields: GuestSalesFields) => void;
   onReview: () => void;
   onDownload?: () => void;
+  afterDownload?: ReactNode;
   submitLabel?: string;
   busy?: boolean;
 }) {
@@ -96,6 +97,7 @@ export function GuestSalesEditor({ record, onChange, onReview, onDownload, submi
       </button>
       {onDownload && (draft.customer.trim() || draft.job.trim()) && <button type="button" className="btn-link" disabled={busy}
         onClick={onDownload}>Download editable draft</button>}
+      {afterDownload}
     </aside>
   </form>;
 }

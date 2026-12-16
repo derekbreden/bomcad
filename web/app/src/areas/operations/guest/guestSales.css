@@ -34,6 +34,17 @@
 .gs-issue { color: var(--err-ink); }
 .gs-storage { font-size: 13px; color: var(--ink-secondary); }
 .gs-storage .btn-link { white-space: normal; }
+.gs-copy-details {
+  display: grid;
+  justify-items: start;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 13px;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+.gs-copy-details .btn { min-height: 44px; }
 .gs-saved { max-width: 700px; }
 .gs-saved h2 { font-size: 18px; margin-block: 0 16px; }
 .gs-saved .sq-field { max-width: 360px; }
