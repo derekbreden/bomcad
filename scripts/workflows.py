@@ -313,7 +313,7 @@ WORKFLOWS = {
     ),
     "service-invoices": Workflow(
         "books", "Service invoices and unpaid balances", "See which invoices still need paying",
-        "Record an invoice from a finished job. Look up the balance by customer on your Mac or Windows PC.",
+        "Keep invoices on your computer and find unpaid balances by customer. Free to use on Mac and Windows.",
         "jobber lawn care electrician contractor unpaid invoice outstanding balance billing service jobs field service payment visits",
         (
             ("open-service-invoice", "Find the balance for one job", "Open Priya Patel’s visit in the sample and post its $85 invoice. Under Posted invoices you can find it by customer and see the balance and due date."),

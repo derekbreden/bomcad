@@ -171,7 +171,7 @@ def try_it(key, *, bracket=False):
     action = STARTS[key]["action"]
     button = f'<a class="button" href="{link}">{escape(action)} <span aria-hidden="true">→</span></a>'
     if key in ("billing", "service-estimates"):
-        download = (f"../{invitation(key)}#get", "Download free", "No account needed.")
+        download = (f"../{invitation(key)}#get", "Get the desktop app", "Free to use on your computer. No account needed.")
         example = ""
         if key == "service-estimates":
             example = f'<a class="text-link" href="{link}/{SERVICE_ESTIMATE}">See a finished estimate <span aria-hidden="true">→</span></a>'
