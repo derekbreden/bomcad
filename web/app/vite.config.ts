@@ -35,12 +35,13 @@ function createViewerStaticMiddleware() {
     next: () => void,
   ) => {
     const rawUrl = req.url ?? "";
-    if (!rawUrl.startsWith("/viewer/")) {
+    const prefix = rawUrl.startsWith("/try/") ? "/try/viewer/" : "/viewer/";
+    if (!rawUrl.startsWith(prefix)) {
       next();
       return;
     }
     const pathname = decodeURIComponent(rawUrl.split("?")[0] ?? "");
-    const relPath = pathname.slice("/viewer/".length);
+    const relPath = pathname.slice(prefix.length);
     if (!relPath || relPath.includes("\0")) {
       next();
       return;
