@@ -6,7 +6,7 @@ export function escapeHtml(text: string): string {
     .replace(/"/g, "&quot;");
 }
 
-export function printDocument(docHtml: string): boolean {
+export function printDocument(docHtml: string, title?: string): boolean {
   if (typeof window === "undefined" || typeof document === "undefined") return false;
   const iframe = document.createElement("iframe");
   try {
@@ -16,13 +16,21 @@ export function printDocument(docHtml: string): boolean {
     iframe.style.border = "0";
     iframe.style.visibility = "hidden";
     document.body.appendChild(iframe);
-    const frameDoc = iframe.contentWindow?.document;
-    if (frameDoc) {
+    const frame = iframe.contentWindow;
+    if (frame) {
+      const frameDoc = frame.document;
       frameDoc.open();
       frameDoc.write(docHtml);
       frameDoc.close();
-      iframe.contentWindow?.focus();
-      iframe.contentWindow?.print();
+      frame.focus();
+      const previousTitle = document.title;
+      try {
+        // Chrome suggests the containing tab's title when saving a frame as PDF.
+        if (title) document.title = title;
+        frame.print();
+      } finally {
+        if (title && document.title === title) document.title = previousTitle;
+      }
       window.setTimeout(() => iframe.remove(), 1500);
       return true;
     }
@@ -36,6 +44,7 @@ export function printDocument(docHtml: string): boolean {
   win.document.open();
   win.document.write(docHtml);
   win.document.close();
+  if (title) win.document.title = title;
   win.focus();
   win.print();
   return true;

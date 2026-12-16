@@ -122,9 +122,10 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
   };
   const label = stage === "sent" ? "Awaiting reply" : salesQuoteLabel(quote);
   const steps = ["draft", "sent", "accepted", "converted"];
-  const printHtml = !live && saved && "html" in saved ? saved.html : undefined;
-  const printCopy = printHtml && <button type="button" className={browserEstimate ? "btn btn-primary" : "btn"} onClick={() => {
-    setError(printDocument(printHtml) ? "" : "Download the printable file to save a copy.");
+  const printable = !live && saved && "html" in saved ? saved : undefined;
+  const printCopy = printable && <button type="button" className={browserEstimate ? "btn btn-primary" : "btn"} onClick={() => {
+    const title = browserEstimate ? printable.filename.replace(/\.html$/, "") : undefined;
+    setError(printDocument(printable.html, title) ? "" : "Download the printable file to save a copy.");
   }}><Printer size={14}/> Print or save PDF</button>;
   return (
     <div className="sq-review" data-testid={`quote-review-${quote.id}`}>
@@ -222,7 +223,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
             <small role="status">{notice || (shareable ? "Includes the PDF and buyer copy. You send it from your mail app." : "Open the draft in your mail app to send it.")}</small>
           </>
         )}
-        {printHtml && <>
+        {printable && <>
           {!browserEstimate && printCopy}
           <small>{browserEstimate ? "Keep a copy before closing the browser. The draft is temporary."
             : shareable && stage === "draft" ? "Mark the sample sent to try both sides of the reply." : "This quote stays in the sample."}</small>
