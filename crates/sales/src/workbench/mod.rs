@@ -714,9 +714,8 @@ pub(crate) fn customer_master_adapter(
             exemption_certificate: customer.and_then(|c| c.exemption_cert_no.clone()),
         },
         currency,
-        payment_terms: format!(
-            "Net {}",
-            customer.map(|c| c.payment_terms_days).unwrap_or(30)
+        payment_terms: bomcad_docs_pdf::payment_terms_label(
+            customer.map(|c| c.payment_terms_days).unwrap_or(30),
         ),
         payment_days: i64::from(customer.map(|c| c.payment_terms_days).unwrap_or(30)),
         payment_method: "PPD".to_string(),

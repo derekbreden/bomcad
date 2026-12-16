@@ -482,9 +482,7 @@ pub fn render_purchase_order(
 
     let payment_terms = vendor_rec
         .as_ref()
-        .map(|v| v.payment_terms_days)
-        .filter(|days| *days > 0)
-        .map(|days| format!("Net {days}"));
+        .map(|v| bomcad_docs_pdf::payment_terms_label(v.payment_terms_days));
     let (recorded_creator, recorded_approver, recorded_approved_at) =
         resolve_po_audit_signers(caller, db, &company, &rec.id, rec.status);
     buyer.attention = resolve_buyer_attention_from_signer(recorded_creator.as_deref(), &branding);
@@ -887,8 +885,7 @@ fn build_sales_order_ack_doc(
                 .map(|c| c.payment_terms_days)
                 .filter(|days| *days > 0)
                 .map(|days| format!("Net {days}")),
-            0 => Some("Due on receipt".to_owned()),
-            days => Some(format!("Net {days}")),
+            days => Some(bomcad_docs_pdf::payment_terms_label(days)),
         },
         bill_to,
         ship_to,

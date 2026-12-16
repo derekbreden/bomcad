@@ -342,7 +342,7 @@ pub fn render_estimate_pdf(ws: &BooksWorkspace, estimate_id: &str) -> ErpResult<
         customer: party,
         service_or_property_address: None,
         project_title: None,
-        payment_terms: terms_days.map(|days| format!("Net {days}")),
+        payment_terms: terms_days.map(bomcad_docs_pdf::payment_terms_label),
         pricing,
         scope_notes: Vec::new(),
         terms_and_conditions: Vec::new(),
@@ -408,8 +408,7 @@ fn customer_on_file(
     let terms_days = record
         .as_ref()
         .map(|c| c.payment_terms_days)
-        .or_else(|| service.as_ref().map(|c| c.payment_terms_days))
-        .filter(|days| *days > 0);
+        .or_else(|| service.as_ref().map(|c| c.payment_terms_days));
     let party = PartyAddress {
         name: name.to_string(),
         attention: None,
@@ -496,7 +495,7 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
         other => other.to_ascii_uppercase(),
     };
 
-    let terms_label = derive_payment_terms(inv.date, inv.due_date);
+    let terms_label = bomcad_docs_pdf::payment_terms_label((inv.due_date - inv.date).num_days());
     let customer_po = inv
         .customer_po
         .as_deref()
@@ -718,15 +717,6 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
 
     doc.finish()
         .map_err(|e| ErpError::Storage(format!("PDF render error: {e}")))
-}
-
-fn derive_payment_terms(issue_date: NaiveDate, due_date: NaiveDate) -> String {
-    let days = (due_date - issue_date).num_days();
-    if days <= 0 {
-        "Due on Receipt".to_string()
-    } else {
-        format!("Net {days}")
-    }
 }
 
 fn build_from_lines(branding: &CompanyBranding, legal_name: &str) -> Vec<String> {
