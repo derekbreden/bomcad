@@ -8,6 +8,13 @@
       "balance": "58754.05"
     },
     {
+      "code": "3300",
+      "name": "Owner's Draw / Household",
+      "account_type": "equity",
+      "role": "equity",
+      "balance": "0"
+    },
+    {
       "code": "4120",
       "name": "Grain & Crop Sales",
       "account_type": "revenue",

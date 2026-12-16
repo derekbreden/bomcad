@@ -51,7 +51,7 @@ print(sys.argv[2], im.size)
 
 async function startServer(workspace) {
   let web = DIST;
-  if (!only.size || [...only].some((name) => /^(builds-|cad-|cash-|eng-3d-studio|change|clearance|capital|season)/.test(name))) {
+  if (!only.size || [...only].some((name) => /^(builds-|cad-|cash-|farm-mixed-|eng-3d-studio|change|clearance|capital|season)/.test(name))) {
     web = path.join(workspace, "web");
     fs.cpSync(DIST, web, { recursive: true });
     execFileSync("bash", ["scripts/stage-browser-sample.sh", path.join(web, "try"), DIST], { cwd: REPO });
@@ -691,6 +691,29 @@ try {
     });
 
   await pair("books-checkbook", "books/banking", cedarRidge);
+  await sequence(["farm-mixed-check", "farm-mixed-report"], "books/banking", null, "books", async (page, record) => {
+    await page.getByTestId("checkbook-write-check-btn").click();
+    const drawer = page.getByTestId("checkbook-write-check-drawer");
+    await drawer.getByLabel("Pay to the order of").fill("Pine Creek Farm Supply");
+    await drawer.locator("#cb-chk-amt-0").fill("150.00");
+    await drawer.getByTestId("checkbook-check-add-split-btn").click();
+    for (const [index, code, amount] of [[0, "6160", "125.00"], [1, "3300", "25.00"]]) {
+      const category = drawer.getByTestId(`checkbook-check-account-${index}`);
+      await category.fill(code);
+      await category.press("Enter");
+      await drawer.locator(`#cb-chk-line-amt-${index}`).fill(amount);
+    }
+    await drawer.getByText("Amounts add up", { exact: true }).waitFor();
+    await record("farm-mixed-check");
+    await drawer.getByRole("button", { name: "Record check in sample" }).click();
+    await page.getByText("$58,604.05", { exact: true }).first().waitFor();
+    await page.evaluate(() => { location.hash = "books/reports"; });
+    const emptyLines = page.getByTestId("schedule-f-hide-empty-btn");
+    if ((await emptyLines.innerText()).trim() === "Hide empty lines") await emptyLines.click();
+    const feed = page.getByRole("row", { name: /16.*Feed.*\$125\.00/ });
+    await feed.scrollIntoViewIfNeeded();
+    await record("farm-mixed-report");
+  });
   await sequence(["cash-dates", "cash-late", "cash-parts", "cash-weeks"],
     "books/banking?tab=cash", null, "books", async (page, record) => {
       await page.getByText("$58,754.05", { exact: true }).first().waitFor();

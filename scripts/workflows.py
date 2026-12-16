@@ -253,11 +253,11 @@ WORKFLOWS = {
     ),
     "farm-bookkeeping": Workflow(
         "books", "Free farm bookkeeping for Mac with Schedule F", "From the farm checkbook to Schedule F",
-        "Free on your Mac or Windows PC, with no subscription. Try a feed check in the browser and see where it lands on Schedule F.",
+        "Free on your Mac or Windows PC, with no subscription. Try a check for farm and household purchases and see what reaches Schedule F.",
         "pcmars quickbooks farm accounting tax return diesel feed fuel interest agriculture loans crop livestock schedule f accountant cpa",
         (
-            ("books-checkbook", "Record a check from your desk", "Open Farm Checking and choose Write check. Try $125 for a feed bill under Feed Purchased. The sample keeps the entry while you try it."),
-            ("books-reports", "Find the check on Schedule F", "Open Schedule F under Reports. Feed is on line 16. Select the amount to find the check behind it."),
+            ("farm-mixed-check", "Split a farm-store check", "In Farm Checking, write a $150 check. Split $125 into Feed Purchased and $25 into Owner’s Draw for the household item. Farm Checking drops by the full $150."),
+            ("farm-mixed-report", "Find the feed expense on Schedule F", "Open Schedule F under Reports & CPA. The feed line shows $125. Open Feed Purchased to see the check behind it."),
             ("books-loan", "Read both sides of the split", "Of the $1,322.55 that left checking, $968.38 went to principal and $354.17 to interest. Both entries belong to the same payment."),
             ("books-interest", "Check the interest on the report", "Open the interest account on line 21b. The entry shows the full payment and the two amounts it covered. Print or export the report for your accountant."),
         ),

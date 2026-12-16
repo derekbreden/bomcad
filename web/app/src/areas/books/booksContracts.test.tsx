@@ -3859,7 +3859,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     expect(total).toHaveTextContent("Use dollars and cents");
     expect(save).toBeDisabled();
     line(1, "320");
-    expect(total).toHaveTextContent("Categories match");
+    expect(total).toHaveTextContent("Amounts add up");
     expect(print).toBeEnabled();
     line(0, "1,350.05");
     line(1, "-30.05");

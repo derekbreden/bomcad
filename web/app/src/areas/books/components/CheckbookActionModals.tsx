@@ -16,6 +16,7 @@ import { getProfileConfig } from "../../../lib/profiles";
 import { useAppState } from "../../../state/AppStateContext";
 import type { RegisterEntryWithPayee } from "./checkbookRecords";
 import type { JournalEntryView } from "../../../types/domain";
+import { orchardOwnerDrawAccount } from "../sampleBooks";
 import { AccountSearchSelect, pickDefaultAccount } from "./SearchSelect";
 import "./checkbookDeposit.css";
 import { ContactPickerField } from "./ContactsBookPanel";
@@ -273,7 +274,8 @@ export function CheckbookWriteCheckModal({
   const unbalanced = invalid || (split && (!written || written < 0 || remaining !== 0 || amounts.includes(0)));
 
   const checkCategoryAccounts = useMemo(
-    () => allAccounts.filter((a) => a.active && a.code !== bankAccount && (!samplePeriod || a.role === "expense")),
+    () => allAccounts.filter((a) => a.active && a.code !== bankAccount &&
+      (!samplePeriod || a.role === "expense" || a.code === orchardOwnerDrawAccount)),
     [allAccounts, bankAccount, samplePeriod],
   );
 
@@ -476,7 +478,7 @@ export function CheckbookWriteCheckModal({
                   : remaining > 0 ? difference + " left to assign"
                   : remaining < 0 ? difference + " over the check amount"
                   : amounts.includes(0) ? "Enter each category amount"
-                  : "Categories match"}
+                  : "Amounts add up"}
               </output>
             )}
           </div>

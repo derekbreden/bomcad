@@ -210,6 +210,8 @@ CROPS = {
     "books-deposit": (351, 138, 898, 724),
     "books-reconcile": (415, 298, 770, 405),
     "books-matched-check": (285, 185, 1290, 333),
+    "farm-mixed-check": (330, 150, 940, 705),
+    "farm-mixed-report": (285, 62, 1290, 740),
     "cash-dates": (285, 164, 1300, 820),
     "cash-late": (285, 164, 1300, 820),
     "cash-parts": (285, 164, 1300, 820),

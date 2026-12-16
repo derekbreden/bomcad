@@ -92,7 +92,17 @@ He still wanted to verify permanent records on a Mac.
 
 The [farm guide](../../docs/farm-bookkeeping/index.html) gives the price before offering the
 sample. A fresh reader with only the persona traced his $187.43 feed check to line 16 and
-recommended the sample for the caller. Personal records on a Mac remain untested.
+recommended the sample for the caller.
+
+In a sponsored study Jerry searched for Mac farm bookkeeping that could split expenses for
+Schedule F. Both offers earned a click. Both readers found the split in the sample but had
+no household category for the second part of the check. The farm guide now shows one $150
+check recorded as $125 for feed and $25 for household spending. A repeat with the same
+offer got his answer from the guide. A reader starting by name searched “simple farm
+bookkeeping software Mac Schedule F,” chose the sponsored split-check offer and recorded
+his own sample check. He saw the full $150 leave Farm Checking and traced $125 from
+Schedule F line 16 to the same check. He would show the example to a neighbor. Personal
+records on a Mac and live ad placements remain untested.
 
 ## Which earlier fix applies to Shari’s blocked order?
 

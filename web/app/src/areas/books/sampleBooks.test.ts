@@ -46,6 +46,30 @@ describe("Cedar Ridge checkbook", () => {
     }
   });
 
+  it("records a mixed check in full and reports only its farm expense", () => {
+    const household = {
+      account: "3300", account_name: "Owner's Draw / Household", debit: "25.00", credit: "0.00", memo: "Household purchases",
+    };
+    const payment: JournalEntryView = {
+      id: "CHK-1421", date: "2026-12-15", description: "Farm store", reference: "CHK #1421",
+      total_debit: "150.00", total_credit: "150.00", account_delta: "-150.00", is_reversed: false,
+      lines: [
+        { account: "1100", account_name: "Farm Checking", debit: "0.00", credit: "150.00", memo: "Check #1421" },
+        { account: "6160", account_name: "Feed Purchased", debit: "125.00", credit: "0.00", memo: "Feed purchase" },
+        household,
+      ],
+    };
+    const updated = postOrchardEntry(seed, payment);
+    expect(updated.register[0]).toMatchObject({ id: payment.id, running_balance: "58604.05", lines: payment.lines });
+    expect(updated.report.cash.total_farm_expenses_line_33).toBe("6335.57");
+    for (const report of Object.values(updated.report)) {
+      expect(report.part_ii_expenses.find((row) => row.line === "16")?.amount).toBe("125.00");
+    }
+    expect(() => postOrchardEntry(seed, {
+      ...payment, lines: [...payment.lines.slice(0, 2), { ...household, account: "9999" }],
+    })).toThrow(/category included/);
+  });
+
   it("keeps incomplete or out-of-year entries out of the sample", () => {
     expect(() => postOrchardEntry(seed, { ...deposit, date: "2027-01-01" })).toThrow(/sample year/);
     expect(() => postOrchardEntry(seed, { ...deposit, account_delta: "10.00" })).toThrow(/must match/);
