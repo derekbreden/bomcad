@@ -8,7 +8,9 @@ import { studyOf } from "./SalesStudy";
 export type Margin = OpenApiSchemas["OrderMargin"];
 export type Entry = OpenApiSchemas["OrderMarginEntry"];
 
-export function postedMargin(tenant: string, order: SalesOrderRecord) {
+type OrderKey = Pick<SalesOrderRecord, "id" | "company"> & Partial<Pick<SalesOrderRecord, "lines" | "billing_block">>;
+
+export function postedMargin(tenant: string, order: OrderKey) {
   const path = "/tenants/" + encodeURIComponent(tenant) + "/sales/orders/" + encodeURIComponent(order.id) + "/margin";
   const options = queryOptions({
     queryKey: ["order-margin", tenant, order.company, order.id, order.lines, order.billing_block],

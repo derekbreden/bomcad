@@ -5,7 +5,7 @@ import { ArrowUpRight, ChevronDown, ChevronRight, Plus, ReceiptText } from "luci
 import { apiRequest, formatApiError, type OpenApiSchemas } from "../../api/client";
 import { inBrowserSample } from "../../lib/browserSample";
 import { currencyMinorUnits, formatMoney, formatShortDate, todayIsoDate } from "../../lib/format";
-import { emitNavHints } from "../../lib/navHints";
+import { InvoiceBalance, useOpenInvoice } from "./InvoiceBalance";
 import { useAppState } from "../../state/AppStateContext";
 import type { SalesOrderRecord } from "../../types/domain";
 import { CreateInvoiceModal, type DeliveryInvoice } from "../books/components/InvoiceModals";
@@ -125,7 +125,7 @@ function MarginPanel({ order, view, history, save, kinds }: {
   view: View;
   save: (change: Input) => Promise<void>;
 }) {
-  const { navigate } = useAppState();
+  const openBook = useOpenInvoice();
   const [expanded, setExpanded] = useState<boolean>();
   const [invoice, setInvoice] = useState<DeliveryInvoice>();
   const [form, setForm] = useState<"cost" | "link" | null>(null);
@@ -188,10 +188,6 @@ function MarginPanel({ order, view, history, save, kinds }: {
       const notice = posted && input.action === "link" ? `Books posted ${input.document_id}. Link that invoice here. ` : "";
       setError(notice + formatApiError(err).message);
     } finally { setPending(false); }
-  }
-  function openBook(entry: Entry) {
-    emitNavHints({ "bomcad.books.focusInvoiceId": entry.reference, "bomcad.books.invoiceDate": entry.date });
-    navigate("books.money-in");
   }
   function linkButton(entry: Entry) {
     return <button type="button" className="om-link" onClick={() => openBook(entry)}>
@@ -272,6 +268,7 @@ function MarginPanel({ order, view, history, save, kinds }: {
               <span>{work && entry.kind === "shipment" ? "Delivery" : work && entry.kind === "goods" ? "Direct cost" : labels[entry.kind]} · </span>
               {bookKinds.includes(entry.kind) ? linkButton(entry) : entry.reference}
               <small>{[formatShortDate(entry.date, true), expenses.includes(entry.kind) ? null : entry.detail].filter(Boolean).join(" · ")}</small>
+              {entry.receivable && <InvoiceBalance account={entry.receivable} currency={order.currency} records={records}/>}
             </div>
             <div>
               <span>{money(entry.amount)}</span>

@@ -7,6 +7,7 @@ import { getProfileConfig } from "../../lib/profiles";
 import { sampleCompanies } from "../../lib/studios";
 import { emitNavHints } from "../../lib/navHints";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
+import { useOpenInvoice } from "../operations/InvoiceBalance";
 import type { LiveServiceCustomer } from "../books/components/ServiceCrmPanel";
 import { visitTime } from "./visitDates";
 
@@ -187,12 +188,14 @@ export function useWork() {
     emitNavHints({ "bomcad.books.fieldVisitId": visit.visit_id });
     navigate("books.money-in");
   } : undefined;
+  const openInvoice = useOpenInvoice();
   const reviewInvoice = (visit: Visit) => {
-    emitNavHints(visit.billed_invoice_id
-      ? { "bomcad.books.focusInvoiceId": visit.billed_invoice_id,
-          "bomcad.books.invoiceDate": visit.billed_invoice_date ?? visit.visit_date }
-      : { "bomcad.books.focusVisitId": visit.visit_id });
-    navigate("books.money-in");
+    if (visit.billed_invoice_id) {
+      openInvoice({ reference: visit.billed_invoice_id, date: visit.billed_invoice_date ?? visit.visit_date });
+    } else {
+      emitNavHints({ "bomcad.books.focusVisitId": visit.visit_id });
+      navigate("books.money-in");
+    }
   };
   return {
     tenant: activeTenant, company: activeCompany, jobs, crews, projects, refresh, openBoard, openProject, reviewInvoice, crewNotes,

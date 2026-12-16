@@ -43,6 +43,8 @@
 .work-facts { display: flex; flex-wrap: wrap; gap: 16px; }
 .work-facts > div { flex: 1 1 auto; }
 .work-facts dd { font-weight: 560; margin-top: 4px; }
+.work-invoice > small { display: block; margin-top: 5px; text-wrap: pretty; }
+.work-invoice strong { color: var(--ink-primary); }
 .work-line, .work-related { border-top: 1px solid var(--line-default); padding-top: 16px; }
 .work-note { padding: 12px 14px; background: var(--bg-subtle); border-radius: var(--radius-md); }
 .work-note strong { font-weight: 550; }

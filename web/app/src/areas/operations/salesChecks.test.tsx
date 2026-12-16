@@ -693,3 +693,52 @@ it("opens the cancelled appointment from its order even when no visits are upcom
   expect(screen.getByRole("button", { name: "All jobs" })).toHaveAttribute("aria-pressed", "true");
   expect(screen.queryByRole("button", { name: "Edit visit" })).toBeNull();
 });
+
+async function completedVisit(invoiceIds?: string[]) {
+  const appointment = { sales_line: { order_id: "SO1", line_no: 20, unit: "hr" } };
+  const job = {
+    name: "Install the lights", customer: "June Moreno", subtotal: "760", currency: "USD", issues: [],
+    lines: [{ quantity: "8", unit_price: "95", description: "Installation" }],
+    visit: { visit_id: "101", status: "completed", visit_date: "2026-12-16", crew_id: "East crew", appointment },
+  };
+  vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+    const path = new URL(String(input), "http://localhost").pathname;
+    if (path.endsWith("/issues/projects")) return jsonResp([]);
+    if (path.endsWith("/books.service.jobs.list")) return jsonResp([job]);
+    if (path.endsWith("/sales/orders/SO1/margin")) return ok({
+      lines: [{ line_no: 20, unbilled: "0", billing: invoiceIds ? { delivered: "8", invoice_ids: invoiceIds } : undefined }],
+      entries: [
+        { kind: "invoice", reference: "MATERIALS", date: "2026-12-12" },
+        { kind: "receipt", reference: "DEP-1", date: "2026-12-16", amount: "300", detail: "MATERIALS" },
+        { kind: "receipt", reference: "DEP-2", date: "2026-12-16", amount: "700", detail: "INV2" },
+        { kind: "labor", reference: "Private timecard", amount: "360", date: "2026-12-13" },
+        { kind: "invoice", reference: "INV2", date: "2026-12-16", amount: "1000",
+          receivable: { total: "1050", open_amount: "300", due_date: "2027-01-16",
+            credits: [{ amount: "50", reference: "CR3", date: "2026-12-17" }] } },
+      ],
+    });
+    return ok({});
+  });
+  sessionStorage.setItem("bomcad.work.focusVisitId", "101");
+  renderLive("midwest", "enterprise_mfg", <JobsView />, { capabilities: { can_read_all: true } });
+  await screen.findByText("East crew", { selector: "dd" });
+}
+
+it("follows only the matching invoice and displays its posted balance and applied credits", async () => {
+  await completedVisit(["INV2"]);
+  const open = await screen.findByRole("button", { name: "Open invoice" });
+  expect(screen.getByText(/Invoice total/)).toHaveTextContent("$1,050.00 · $300.00 open");
+  expect(screen.getByText(/Credit CR3/)).toHaveTextContent("$50.00 applied");
+  expect(screen.getByText(/Payment \$/)).toHaveTextContent("$700.00");
+  expect(screen.queryByText(/MATERIALS|Private timecard|Review draft|Bill with the order/)).toBeNull();
+  fireEvent.click(open);
+  expect(sessionStorage.getItem("bomcad.books.focusInvoiceId")).toBe("INV2");
+  expect(sessionStorage.getItem("bomcad.books.invoiceDate")).toBe("2026-12-16");
+});
+
+it("opens the order for review when an invoice cannot be tied to one appointment", async () => {
+  await completedVisit();
+  expect(await screen.findByText("Check billing on the order")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Open invoice" })).toBeNull();
+  expect(screen.queryByText(/INV2|MATERIALS|Private timecard/)).toBeNull();
+});

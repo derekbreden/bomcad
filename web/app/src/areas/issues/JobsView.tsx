@@ -1,5 +1,6 @@
 import { VisitCalendar, EditVisit } from "./VisitCalendar";
 import { VisitProof } from "./VisitProof";
+import { VisitBilling } from "./VisitBilling";
 import { useState } from "react";
 import { ArrowLeft, ArrowRight, CalendarDays, Check, ChevronRight, Plus, Search } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../api/client";
@@ -206,12 +207,7 @@ function JobDetail({ job, work, onComplete, onSchedule }: { onSchedule: () => vo
           {visit.billed_invoice_id ? "Open invoice" : "Review draft"} <ArrowRight size={14} />
         </button>
       </div>}
-      {sale && <div className="work-line work-row">
-        <div><small>{visit.status === "cancelled" ? "Order cancelled" : "Bill with the order"}</small><h3>{sale.order_id} · Line {sale.line_no}</h3></div>
-        <button className={complete ? "btn btn-primary" : "btn-link"} onClick={() => openRecord("sales_order", sale.order_id)}>
-          Open order <ArrowRight size={14} />
-        </button>
-      </div>}
+      {sale && <VisitBilling line={sale} job={job}/>}
       {work.canSchedule && !scheduled && !sale && <button className="btn-link" style={{justifySelf: "start"}} onClick={onSchedule}><Plus size={14} />Schedule another visit</button>}
       {project && <button className="work-related" onClick={() => openProject(project.key)}>
         <span><small>Project</small>{project.name}</span><ChevronRight size={16} />
