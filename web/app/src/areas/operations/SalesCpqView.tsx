@@ -84,8 +84,16 @@ import { useSalesCheck } from "./useSalesCheck";
 import { SalesQuotes } from "./SalesQuotes";
 import { normalizeOrderUnit, type QuoteStart, type UnifiedQuoteRow } from "./SalesQuoteModel";
 import { NewQuoteItem } from "./SalesQuoteRecords";
+import { quoteStudyKey, type QuoteStudy } from "../engineering/quoteStudy";
+import { usePageAddress } from "../../lib/usePageAddress";
+import { reviewForStudy } from "../issues/StudyReview";
+import { requestedShipDate, studyOf } from "./SalesStudy";
 import { SalesQuoteEditor } from "./SalesQuoteEditor";
 import { recordSampleQuote, sampleQuoteOrder, saveSampleOrder } from "./SalesSampleOrders";
+import { SampleShipment } from "./SampleShipment";
+import { OrderMargin } from "./OrderMargin";
+import { SampleBuild } from "./SampleBuild";
+import { ProductionBuild } from "./ProductionBuild";
 import { SalesQuoteReview } from "./SalesQuoteReview";
 import { inBrowserSample } from "../../lib/browserSample";
 import "./SalesQuotes.css";
@@ -1898,6 +1906,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   const [quoteBuilderOpen, setQuoteBuilderOpen] = useState(false);
   const [editingQuote, setEditingQuote] = useState<QuoteStart | null>(null);
   const canStartSale = inBrowserSample || caps.can_write_sales;
+  const [quoteStudy, setQuoteStudy] = useState<QuoteStudy>();
 
   // CNC quantity-break quoting state.
   const [quoteNumber, setQuoteNumber] = useState("");
@@ -2032,7 +2041,17 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
       }
     } else {
       const id = consumeNavHint("bomcad.sales.focusQuoteId");
-      if (id) openQuote(id);
+      if (consumeNavHint("bomcad.quotes.start") === "change") {
+        const key = quoteStudyKey(activeTenant, activeCompany);
+        const study = queryClient.getQueryData<QuoteStudy>(key);
+        if (study && study.tenant === activeTenant && study.company === activeCompany && canStartSale) {
+          setQuoteStudy(study);
+          setFocusedQuoteId(null);
+          setSubtab("quotes");
+          setEditingQuote("change");
+          queryClient.removeQueries({ queryKey: key });
+        }
+      } else if (id) openQuote(id);
     }
   });
 
@@ -2043,6 +2062,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   useEffect(() => {
     const nextKey = `${activeTenant}|${activeCompany}|${activeTenantProfile}|${String(isLiveServerConnected)}|${String(hanaMeta.active)}|${String(profileConfig.showHanaTabs)}`;
     if (tenantKeyRef.current === nextKey) return;
+    setQuoteStudy(undefined);
     tenantKeyRef.current = nextKey;
     const wantHana =
       profileConfig.showHanaTabs &&
@@ -3830,17 +3850,11 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     }
     setRequestingPricingApproval(true);
     try {
-      const matchedLine = blocker.target_id
-        ? (order.lines ?? []).find(
-            (l) =>
-              l.item_id.toLowerCase() === blocker.target_id!.toLowerCase() ||
-              String(l.line_no) === blocker.target_id,
-          )
-        : undefined;
+      const matchedLine = order.lines.find(line => line.line_no === blocker.line_no);
       const res = await bomcadApi.requestSalesOrderPricingApproval(activeTenant, order.id, {
         company: activeCompany,
         line_no: matchedLine?.line_no,
-        item_id: matchedLine?.item_id ?? blocker.target_id ?? undefined,
+        item_id: matchedLine?.item_id,
         reason,
       });
       await Promise.all([
@@ -4222,7 +4236,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   ) => {
     if (inBrowserSample) {
       const next = { send: "sent", accept: "approved", expire: "expired" };
-      recordSampleQuote(queryClient, activeTenant, activeCompany, quoteId, next[action]);
+      recordSampleQuote(queryClient, activeTenant, activeCompany, quoteId, next[action], undefined, action === "accept" ? notes : undefined);
       return true;
     }
     setQuoteLifecycleBusyId(quoteId);
@@ -4235,7 +4249,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         });
         pushToast({ tone: "ok", title: `Marked quote ${quoteId} as sent` });
       } else if (action === "accept") {
-        await bomcadApi.acceptQuote(activeTenant, quoteId, { company: activeCompany, notes });
+        await bomcadApi.acceptQuote(activeTenant, quoteId, { company: activeCompany, customer_po: notes });
         pushToast({ tone: "ok", title: `Quote ${quoteId} accepted` });
       } else {
         await bomcadApi.expireQuote(activeTenant, quoteId, { company: activeCompany, notes });
@@ -4566,6 +4580,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         mode: isQtyBreak ? "mutually_exclusive_qty_breaks" : "standard_lines",
         status: qStatus,
         totalDisplay,
+        customerPo: typeof q.customer_po === "string" ? q.customer_po : undefined,
         convertedSoId: q.converted_so_id ? String(q.converted_so_id) : undefined,
         qtyOptions,
         lines,
@@ -4629,6 +4644,9 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   }, [quotesQuery.data, booksEstimatesQuery.data, customerMap]);
 
   const focusedQuote = unifiedQuotes.find((quote) => quote.id === focusedQuoteId);
+  const currentRecord = workspace === "quotes" ? focusedQuoteId : orderDrawerOpen ? selectedSoId : null;
+  usePageAddress(activeTenant, subtab === workspace && !editingQuote ?
+    "#operations/" + workspace + (currentRecord ? "/" + encodeURIComponent(currentRecord) : "") : undefined);
   const beginOrder = (q: UnifiedQuoteRow, selectedPlant: string, reference: string) => {
     if ((!isLiveServerConnected && !inBrowserSample) || getQuoteAwardBlockReason(q, todayIsoDate())) return;
     setAddAwardPart(false);
@@ -4639,7 +4657,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     setAwardCustomerPo(reference);
     setAwardDepositPct("0");
     setAwardSelectedQty(q.qtyOptions[0]?.qty ?? q.lines[0]?.qty ?? "1");
-    setAwardCreateWo(false);
+    setAwardCreateWo(!!studyOf(q));
   };
 
   const handleAwardQuote = async (e: React.FormEvent) => {
@@ -4675,8 +4693,13 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
           : undefined;
 
       if (inBrowserSample) {
+        const study = studyOf(awardQuoteTarget);
+        const reviewed = study && (await reviewForStudy(activeTenant, study))?.issue;
+        if (study && (reviewed?.resolution !== "approved" || reviewed.blocked_by.length)) {
+          throw new Error("Review the engineering decision before placing this order.");
+        }
         createdSoId = sampleQuoteOrder(queryClient, activeTenant, activeCompany, awardQuoteTarget,
-          awardPlant, awardCustomerPo, awardPartId, addDaysIso(todayIsoDate(), 14));
+          awardPlant, awardCustomerPo, awardPartId, requestedShipDate(awardQuoteTarget) ?? addDaysIso(todayIsoDate(), 14));
       } else if (isMasterPersisted) {
         const res = await bomcadApi.awardSalesQuote(activeTenant, awardQuoteTarget.id, {
           selected_qty:
@@ -5292,7 +5315,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
       },
       {
         label: "Acknowledgement PDF",
-        disabled: downloadingAckId === ord.id,
+        disabled: downloadingAckId === ord.id || !!readinessByOrder[ord.id]?.price_pending,
         onClick: () => void handleDownloadOrderAckPdf(ord),
       },
       {
@@ -6237,7 +6260,15 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             const hasBackendDateBlocker = blockers.some(
               (b) => b.code.toUpperCase() === "INVALID_REQUESTED_DATE",
             );
+            const buildLine = inBrowserSample && activeSelectedOrder.lines[0]?.configuration_json?.study
+              ? activeSelectedOrder.lines[0].line_no : undefined;
+            const awaitingBuild = buildLine !== undefined && openErrors.some(
+              b => b.code === "STOCK_PARTIAL_SHORTAGE" && b.line_no === buildLine,
+            );
             const displayBlockers = (() => {
+              if (awaitingBuild) return blockers.filter(
+                b => b.code !== "STOCK_PARTIAL_SHORTAGE" || b.line_no !== buildLine,
+              );
               const dateBlockers = blockers.filter(
                 (b) => b.code.toUpperCase() === "INVALID_REQUESTED_DATE",
               );
@@ -6338,7 +6369,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               setSoModalOpen(true);
             };
 
-            const primaryErrorBlocker = openErrors[0];
+            const primaryErrorBlocker = awaitingBuild ? openErrors.find(b => b.line_no !== buildLine) : openErrors[0];
             const primaryBlockerCode = primaryErrorBlocker?.code.toUpperCase() ?? "";
 
             const resolvePrimaryNextStep = (): {
@@ -6464,7 +6495,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                     (l) =>
                       l.configured_sku === primaryErrorBlocker?.target_id ||
                       l.item_id === primaryErrorBlocker?.target_id ||
-                      Boolean(l.is_configured_mto || l.configuration_json),
+                      Boolean(l.is_configured_mto || l.configured_sku),
                   ) ?? activeSelectedOrder.lines?.[0];
                 if (clashLine) {
                   const clashShipped = parseDecimal(clashLine.qty_shipped ?? "0");
@@ -6545,7 +6576,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                             <span className={`status-signal ${expectedDate ? "warn" : "err"}`}>
                               <span className="dot" />
                               <span>
-                                {expectedDate ? `Awaiting stock · due ${formatShortDate(expectedDate)}` :
+                                {awaitingBuild && detailErrCount === 1 ? "Awaiting build" : expectedDate ? `Awaiting stock · due ${formatShortDate(expectedDate)}` :
                                   `${detailErrCount} blocker${detailErrCount === 1 ? "" : "s"}`}
                               </span>
                             </span>
@@ -6609,10 +6640,14 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                     ) : (
                     <div className="drawer-actions-row">
                       {inBrowserSample && !shipClosed && !shipBlocked && activeSelectedOrder.lines.length > 0 && (
-                        <button type="button" className="btn btn-primary" data-testid="so-view-stock"
+                        <>
+                        {activeDiagnostics?.can_ship && activeSelectedOrder.status === "confirmed" &&
+                          <SampleShipment key={activeSelectedOrder.id} tenant={activeTenant} order={activeSelectedOrder}/>}
+                        <button type="button" className="btn" data-testid="so-view-stock"
                           onClick={() => viewStock(activeSelectedOrder.lines[0].item_id)}>
                           View {activeSelectedOrder.lines[0].item_id} in inventory
                         </button>
+                        </>
                       )}
                       {!inBrowserSample && !shipClosed && !shipBlocked && activeDiagnostics?.can_ship && caps.can_post_stock && (
                         <button
@@ -6687,14 +6722,15 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                         type="button"
                         className="btn"
                         data-testid="so-action-ack-pdf"
-                        disabled={downloadingAckId === activeSelectedOrder.id}
+                        disabled={downloadingAckId === activeSelectedOrder.id || readiness?.price_pending}
+                        title={readiness?.price_pending ? "Correct or approve the price before confirming the order" : undefined}
                         onClick={() => void handleDownloadOrderAckPdf(activeSelectedOrder)}
                       >
                         <Download size={13} />
                         <span>
                           {downloadingAckId === activeSelectedOrder.id
                             ? "Downloading…"
-                            : "Acknowledgement PDF"}
+                            : readiness?.price_pending ? "PDF awaiting price approval" : "Acknowledgement PDF"}
                         </span>
                       </button>
 
@@ -6788,7 +6824,10 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                     </div>
                     )}
 
-                    {/* Staged Approval / ECO / MTO WO Feedback */}
+                    {inBrowserSample ? <SampleBuild order={activeSelectedOrder}/> :
+                      !shipClosed && !!activeSelectedOrder.lines[0]?.configuration_json?.study &&
+                        <ProductionBuild key={activeSelectedOrder.id} order={activeSelectedOrder}/>}
+                    <OrderMargin key={activeSelectedOrder.id} order={activeSelectedOrder}/>
                     {stagedApprovalBanner &&
                       stagedApprovalBanner.orderId === activeSelectedOrder.id && (() => {
                         const stagedIds =
@@ -7014,7 +7053,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                                           (l) =>
                                             l.configured_sku === blocker.target_id ||
                                             l.item_id === blocker.target_id ||
-                                            Boolean(l.is_configured_mto || l.configuration_json),
+                                            Boolean(l.is_configured_mto || l.configured_sku),
                                         ) ?? activeSelectedOrder.lines?.[0];
                                         if (
                                           clashLine &&
@@ -8134,6 +8173,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
           {editingQuote && canStartSale ? (
             <SalesQuoteEditor
               source={editingQuote}
+              study={editingQuote === "change" ? quoteStudy : undefined}
               canAddItems={canEditCatalog}
               tenant={activeTenant}
               company={activeCompany}
@@ -8156,15 +8196,16 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               canWrite={inBrowserSample || (!caps.is_agent && (caps.can_write_sales || caps.is_admin))}
               canRevise={!caps.is_agent && (caps.can_write_sales || caps.can_configure_quote || caps.is_admin)}
               canOrder={canStartSale && (isLiveServerConnected || inBrowserSample) && !getQuoteAwardBlockReason(focusedQuote, todayIsoDate())}
+              canCreateItem={inBrowserSample || canEditCatalog}
               busy={quoteLifecycleBusyId === focusedQuote.id}
               onRecord={(action, email, notes) => handleQuoteLifecycleAction(focusedQuote.id, action, email, notes)}
               onRevise={() => openQuoteReviseModal(focusedQuote)}
               onHistory={() => setQuoteRevisionsModalId(focusedQuote.id)}
               plants={livePlants.filter((p) => !p.archived).map(({id, data}) => ({ id: data.plant_id || id, name: data.name || id }))}
-              onCheck={(partId, qty, plant) => {
+              onCheck={(partId, qty, plant, byDate) => {
                 setAtpInitial({
                   partId, requestedPlant: plant, qtyRequested: String(Number(qty.toFixed(6))),
-                  requestedDate: addDaysIso(todayIsoDate(), 14),
+                  requestedDate: byDate ?? requestedShipDate(focusedQuote) ?? addDaysIso(todayIsoDate(), 14),
                   description: `${focusedQuote.id} · ${focusedQuote.customerName}`,
                 });
                 setAtpModalOpen(true);
@@ -8175,6 +8216,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
           ) : (
             <SalesQuotes
               quotes={unifiedQuotes}
+              sampleDesign={liveItems.some((item) => item.id === "SP-UNIT-01") ? "Water monitor" : "30 valves"}
               live={isLiveServerConnected}
               canWrite={canStartSale}
               loading={quotesQuery.isLoading}
@@ -11006,6 +11048,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               <input
                 type="checkbox"
                 checked={awardCreateWo}
+                disabled={!!studyOf(awardQuoteTarget)}
                 onChange={(e) => setAwardCreateWo(e.target.checked)}
               />
               <span>Also create a work order</span>
