@@ -1,7 +1,7 @@
 {
   "name": "bomcad",
   "displayName": "Bomcad",
-  "version": "2.4.17",
+  "version": "2.4.18",
   "description": "Connect your harness to Bomcad across Engineering (3D CAD viewer & checks), Operations (MRP, 21-entity Master Data, FIFO stock), and Books (dual-basis accounting), staging verified drafts into Pending Review with clickable deep links.",
   "logo": "assets/logo.svg",
   "author": {
