@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { DESTINATIONS } from "../types/domain";
 import { resolveRouteTarget } from "./routing";
 import { companyPages, findStudio, studioFor, studios, requestedStart, startsFor, startQuery } from "./studios";
-import { browserStart, initialSample, sampleAt, sampleCompany, samplePages } from "./browserSample";
+import { linkedSample, browserStart, initialSample, sampleAt, sampleCompany, samplePages } from "./browserSample";
 
 describe("Studio navigation", () => {
   it("gives each collection exactly one home", () => {
@@ -34,6 +34,16 @@ describe("Studio navigation", () => {
     expect(resolveRouteTarget("#work/issues?project=APP")).toMatchObject({
       destination: "work.issues", navHints: { "bomcad.issues.focusProjectKey": "APP" },
     });
+  });
+
+  it("keeps shop stock, sales and paid receipts together without changing the factory entry", () => {
+    const shop = sampleCompany("smb_general");
+    const address = new URLSearchParams("studio=bom&start=counter");
+    expect(sampleAt("ops.inventory", linkedSample("ops.inventory", address))).toEqual(shop);
+    for (const page of ["ops.quotes", "ops.sales", "books.money-in", "ops.inventory"] as const) {
+      expect(sampleAt(page, shop.slug)).toEqual(shop);
+    }
+    expect(sampleAt("ops.inventory")).toEqual(sampleCompany("enterprise_mfg"));
   });
 
   it("keeps service invoices in the same company as the job, including a direct link", () => {
@@ -89,7 +99,7 @@ describe("Studio navigation", () => {
       for (const start of startsFor(studio)) {
         const query = new URLSearchParams(startQuery(studio.id, start));
         expect(requestedStart(query)).toEqual(start);
-        expect(sampleAt(start.page).slug).toBe(sampleCompany(start.sample).slug);
+        expect(sampleAt(start.page, linkedSample(start.page, query)).slug).toBe(sampleCompany(start.sample).slug);
         expect(samplePages).toContain(start.page);
         expect(studioFor(start.page)).toBe(studio);
         expect(resolveRouteTarget(start.route).destination).toBe(start.page);

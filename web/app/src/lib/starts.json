@@ -1,9 +1,11 @@
 [
   {"id":"bom","studio":"BOM","label":"Assembly costing","page":"eng.materials","sample":"hardware_d2c","route":"engineering/materials","action":"Cost a build"},
   {"id":"inventory","studio":"BOM","label":"Inventory","page":"ops.inventory","sample":"enterprise_mfg","route":"operations/inventory","action":"Check stock"},
+  {"id":"counter","studio":"BOM","label":"Counter sales","page":"ops.inventory","sample":"smb_general","route":"operations/inventory?tab=counter","action":"Sell from the shelf"},
   {"id":"planning","studio":"BOM","label":"Production planning","page":"ops.planning","sample":"enterprise_mfg","route":"operations/planning","action":"Check shortages"},
   {"id":"change","studio":"BOM","label":"Change preview","page":"eng.materials","sample":"hardware_d2c","route":"engineering/materials?tab=change","action":"Preview a change"},
   {"id":"cad","studio":"CAD","label":"Open a model","page":"eng.parts","sample":"hardware_d2c","route":"engineering/parts","action":"Open a 3D model"},
+  {"id":"compare","studio":"CAD","label":"Compare revisions","page":"eng.parts","sample":"hardware_d2c","route":"engineering/parts?tab=compare","action":"Compare two models"},
   {"id":"books","studio":"Books","label":"Checkbook","page":"books.banking","sample":"ag_farm","route":"books/banking","action":"Open the checkbook"},
   {"id":"reports","studio":"Books","label":"Farm reports","page":"books.reports","sample":"ag_farm","route":"books/reports","action":"Open farm reports"},
   {"id":"billing","studio":"Books","label":"Service invoices","page":"books.money-in","sample":"local_service","route":"books/money-in","action":"Review invoices"},

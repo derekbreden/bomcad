@@ -1,3 +1,5 @@
+import { inBrowserSample } from "../../lib/browserSample";
+import { printShopReceipt, sellAtCounter, type Receipt, type SaleRequest } from "./sampleCounter";
 import { useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { bomcadApi, formatApiError } from "../../api/client";
@@ -28,33 +30,6 @@ export function counterShelves(
     return { plant: p.plant, storageLocation: p.storageLocation, lotId: p.lotId, serialNo: p.serialNo,
       available: free !== undefined && Number(free) < Number(p.available) ? free : p.available };
   });
-}
-
-interface Receipt {
-  invoice_id: string;
-  date: string;
-  counter_sale: CounterSale;
-  subtotal: string;
-  tax_amount: string;
-  amount_paid: string;
-  lines: [{ description: string; quantity: string; unit_price: string }];
-}
-
-interface SaleRequest {
-  receipt_id: string;
-  date: string;
-  currency: string;
-  company: string;
-  part_id: string;
-  plant: string;
-  storage_location: string;
-  lot_id?: string;
-  serial_no?: string;
-  quantity: string;
-  unit_price: string;
-  tax_rate: string;
-  amount_paid: string;
-  payment: CounterSale["payment"];
 }
 
 function receiptNumber() {
@@ -93,7 +68,7 @@ export function CounterSaleDrawer({ company, currency, item, onClose, onOrder, o
   const { activeTenant, authUser, navigate, reportApiError } = useAppState();
   const client = useQueryClient();
   const pendingKey = JSON.stringify(["counter-sale", activeTenant, company, authUser?.email, item.partId]);
-  const [pending, setPending] = useState(() => pendingSale(pendingKey));
+  const [pending, setPending] = useState(() => inBrowserSample ? null : pendingSale(pendingKey));
   const [sale, setSale] = useState<Receipt>();
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
@@ -125,9 +100,10 @@ export function CounterSaleDrawer({ company, currency, item, onClose, onOrder, o
     setBusy(true);
     setError("");
     try {
-      rememberSale(pendingKey, request);
-      const receipt = await bomcadApi.booksOp<Receipt>(activeTenant, "books.counter.sale", { ...request, confirmed: true });
-      rememberSale(pendingKey, null);
+      if (!inBrowserSample) rememberSale(pendingKey, request);
+      const receipt = inBrowserSample ? sellAtCounter(client, activeTenant, item, request)
+        : await bomcadApi.booksOp<Receipt>(activeTenant, "books.counter.sale", { ...request, confirmed: true });
+      if (!inBrowserSample) rememberSale(pendingKey, null);
       setPending(null);
       setSale(receipt);
       for (const name of ["books-invoices", "books-undeposited", "statements", "books-overview", "overview"]) {
@@ -135,6 +111,10 @@ export function CounterSaleDrawer({ company, currency, item, onClose, onOrder, o
       }
       onSaved();
     } catch (err) {
+      if (inBrowserSample) {
+        setError((err as Error).message);
+        return;
+      }
       const failure = formatApiError(err);
       if (failure.status && [400, 401, 403, 404, 409, 422].includes(failure.status)) {
         rememberSale(pendingKey, null);
@@ -150,6 +130,7 @@ export function CounterSaleDrawer({ company, currency, item, onClose, onOrder, o
   };
 
   const download = async (receipt: Receipt, gift: boolean) => {
+    if (inBrowserSample) return printShopReceipt(receipt, gift);
     try {
       await downloadInvoicePdf(activeTenant, receipt.invoice_id, receipt.date, gift ? "gift-receipt" : "receipt", company);
     } catch (err) {
@@ -181,8 +162,8 @@ export function CounterSaleDrawer({ company, currency, item, onClose, onOrder, o
             <strong className="money">{money(sale.amount_paid)}</strong>
           </div>
           <div className="stock-entry-pair">
-            <button type="button" className="btn btn-primary" onClick={() => void download(sale, false)}>Receipt PDF</button>
-            <button type="button" className="btn" onClick={() => void download(sale, true)}>Gift receipt PDF</button>
+            <button type="button" className="btn btn-primary" onClick={() => void download(sale, false)}>{inBrowserSample ? "Print receipt" : "Receipt PDF"}</button>
+            <button type="button" className="btn" onClick={() => void download(sale, true)}>{inBrowserSample ? "Print gift receipt" : "Gift receipt PDF"}</button>
           </div>
           <div className="stock-entry-row">
             <button type="button" className="btn btn-ghost" onClick={() => viewSale(sale)}>Open in Books</button>

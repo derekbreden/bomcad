@@ -1,3 +1,5 @@
+import { sampleCompanies } from "../../lib/studios";
+import { printShopReceipt, shopReceipts } from "../operations/sampleCounter";
 import { inBrowserSample } from "../../lib/browserSample";
 import { sampleWork, useJobs } from "../issues/work";
 import { downloadInvoicePdf, type CounterSale } from "./invoicePdf";
@@ -294,6 +296,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
     caps.can_post_journal || caps.can_manage_finance_master || caps.is_admin;
   const canWriteEstimates = caps.can_write_sales || canPostAr;
   const queryClient = useQueryClient();
+  const shop = inBrowserSample && activeTenant === sampleCompanies.smb_general.slug;
 
   const moneyInTabs = inBrowserSample ? sampleTabs : getProfileConfig(activeTenantProfile).books.moneyInTabs;
   const isAgFarm = moneyInTabs.includes("farm");
@@ -345,7 +348,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
 
   const invoicesQuery = useQuery({
     queryKey: ["books-invoices", activeTenant, asOf],
-    queryFn: async () => sampleWork ? (await sampleWork).invoices() :
+    queryFn: async () => shop ? shopReceipts(queryClient, activeTenant) : sampleWork ? (await sampleWork).invoices() :
       bomcadApi.booksOp<unknown>(activeTenant, "books.invoices.list", {
         as_of: asOf,
       }),
@@ -409,7 +412,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
   }, [masterCompaniesQuery.data, activeTenantObj]);
 
   const service = moneyInTabs.includes("visits");
-  const jobs = useJobs(subtab === "invoices" || (service && (subtab === "batch" || subtab === "visits")));
+  const jobs = useJobs((!shop && subtab === "invoices") || (service && (subtab === "batch" || subtab === "visits")));
   const routesQuery = useQuery({
     queryKey: ["books-routes", activeTenant],
     queryFn: () => bomcadApi.booksOp<LiveServiceRouteRaw[]>(activeTenant, "books.service.routes.list", {}),
@@ -466,6 +469,11 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
   const source = useCreditFor ? invoices.find(i => i.id === useCreditFor) : undefined;
   const account = source && accounts.get(source.id);
   const handleDownloadInvoicePdf = useCallback(async (inv: RichInvoiceRow, gift = false) => {
+    if (shop) {
+      const receipt = shopReceipts(queryClient, activeTenant).find(row => row.invoice_id === inv.id);
+      if (receipt) printShopReceipt(receipt, gift);
+      return;
+    }
     if (!isLiveServerConnected) {
       pushToast({
         tone: "info",
@@ -482,11 +490,11 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
     } catch (err) {
       reportApiError(`Download PDF for ${inv.id}`, err);
     }
-  }, [activeTenant, asOf, isLiveServerConnected, pushToast, reportApiError]);
+  }, [activeTenant, asOf, isLiveServerConnected, pushToast, queryClient, reportApiError, shop]);
 
   const selectInvoice = useCallback((inv: RichInvoiceRow) => {
     setSelectedId(inv.id);
-    if (sampleWork) {
+    if (sampleWork && !inv.counterSale) {
       setDraftVisitId(inv.id);
       return;
     }
@@ -514,8 +522,8 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
       sections: [
         {
           title: kind + " " + inv.id,
-          action: liveAuthenticated ? {
-            label: inv.counterSale ? "Receipt PDF" : "Download PDF",
+          action: liveAuthenticated || shop ? {
+            label: shop ? "Print receipt" : inv.counterSale ? "Receipt PDF" : "Download PDF",
             onClick: () => void handleDownloadInvoicePdf(inv),
           } : undefined,
           items: [
@@ -570,7 +578,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
         }] : []),
       ],
     });
-  }, [activeTenant, clearInspected, inspect, jobs.data, jobs.isLoading, liveAuthenticated, openRecord, handleDownloadInvoicePdf]);
+  }, [activeTenant, clearInspected, inspect, shop, jobs.data, jobs.isLoading, liveAuthenticated, openRecord, handleDownloadInvoicePdf]);
   useEffect(() => {
     if (!postedInvoiceId || invoicesQuery.isLoading || jobs.isLoading || (!liveAuthenticated && !inBrowserSample)) return;
     const posted = invoices.find((inv) => inv.id === postedInvoiceId);
@@ -809,6 +817,10 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
             setCreditDrawerOpen(true);
           };
 
+          if (shop) return <RowActionMenu menuLabel={`Actions for receipt ${inv.id}`}
+            primary={{ label: "Print receipt", onClick: () => void handleDownloadInvoicePdf(inv) }}
+            secondary={{ label: "Gift receipt", onClick: () => void handleDownloadInvoicePdf(inv, true) }}
+          />;
           if (inBrowserSample) return (
             <button type="button" className="btn btn-sm" onClick={event => {
               event.stopPropagation();
@@ -872,16 +884,17 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
         },
       },
     ],
-    [handleDownloadInvoicePdf, isAgFarm, canPostCashReceipt, canIssueCreditNote, accounts],
+    [handleDownloadInvoicePdf, shop, isAgFarm, canPostCashReceipt, canIssueCreditNote, accounts],
   );
 
   return (
     <>
       <div className="page-header">
         <div className="page-header-left">
-          <h1 className="page-title">{inBrowserSample ? "Job invoices" : "Money In"}</h1>
+          <h1 className="page-title">{shop ? "Counter sales" : inBrowserSample ? "Job invoices" : "Money In"}</h1>
         </div>
-        {inBrowserSample ? <button type="button" className="btn" onClick={() => navigate("work.jobs")}>Open jobs</button> :
+        {shop ? <button type="button" className="btn" onClick={() => navigate("ops.inventory")}>Sell from the shelf</button>
+        : inBrowserSample ? <button type="button" className="btn" onClick={() => navigate("work.jobs")}>Open jobs</button> :
         <div className="page-actions">
           <OpenEscalationsChip
             departments={["finance", "accounting", "billing", "books"]}
@@ -932,11 +945,12 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
 
       {subtab === "invoices" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-          <ServiceDrafts selected={draftVisitId} onSelect={setDraftVisitId} onPosted={showPosting}
-            issued={inBrowserSample ? invoices.find(inv => inv.id === draftVisitId) : undefined} />
+          {!shop && <ServiceDrafts selected={draftVisitId} onSelect={setDraftVisitId} onPosted={showPosting}
+            issued={inBrowserSample ? invoices.find(inv => inv.id === draftVisitId) : undefined} />}
+          {shop && invoices.length === 0 && <p>No sales yet. Pick an item from the shelf to record a walk-in sale.</p>}
           {(!inBrowserSample || invoices.length > 0) && <div className="card">
             <div className="card-header">
-              <h2 className="card-title">{inBrowserSample ? "Posted invoices" : "Invoices and credit memos"}</h2>
+              <h2 className="card-title">{shop ? "Paid receipts" : inBrowserSample ? "Posted invoices" : "Invoices and credit memos"}</h2>
               {!inBrowserSample && <div className="card-header-side">
                 {liveAuthenticated && <label className="invoice-through">
                   Balances on

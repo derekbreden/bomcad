@@ -1,3 +1,5 @@
+import products from "../../../../crates/samples/src/bike_shop.json";
+import { recordSampleMovement } from "../areas/operations/InventorySample";
 import { loadSalesRecords } from "../areas/operations/SalesSample";
 import type { QueryClient } from "@tanstack/react-query";
 import { sampleCompanies } from "../lib/studios";
@@ -26,6 +28,37 @@ export function loadBrowserRecords(client: QueryClient) {
     supply(["ops-multi-plant-stock", slug, code], records.stock);
   }
 
+  for (const { slug, code } of [sampleCompanies.smb_general, sampleCompanies.hardware_d2c]) {
+    supply(["sales-quotes", slug, code], {quotes: []});
+    client.setQueryDefaults(["sales-sample-stock", slug], { gcTime: Infinity });
+    client.setQueryData(["sales-sample-stock", slug], {});
+    supply(["master-sales-orders", slug], {items: []});
+    supply(["sales-orders-readiness", slug, code], {
+      company: code, by_order: {}, open_orders: 0, open_order_value: "0.00", needs_attention: 0, ready_to_ship: 0,
+    });
+    client.setQueryDefaults(["sales-order-diagnostics", slug], { gcTime: Infinity });
+  }
+  const { slug, code } = sampleCompanies.smb_general;
+  const plant = { company: code, plant_id: "US01-01", name: "Bike shop", country_iso2: "US", timezone: "America/Chicago", calendar_code: "STD" };
+  const plants = { items: [{ id: plant.plant_id, version: 1, data: plant }] };
+  supply(["master", slug, "plants"], plants);
+  supply(["master-plants", slug], plants);
+  supply(["master", slug, "items"], {items: []});
+  supply(["master", slug, "boms"], {items: []});
+  supply(["master-customers-cpq", slug], {items: []});
+  supply(["ledger-stock", slug], {company: code, positions: [], total_value: "0.00", unrestricted_value: "0.00"});
+  supply(["ledger-movements", slug, ""], {company: code, movements: [], count: 0});
+  supply(["ops-multi-plant-stock", slug, code], { company: code, plants: [plant], parts: [] });
+  if (!client.getQueryData(["master", slug, "items"])) {
+    for (const { sku, name, location, quantity, cost, price } of products) {
+      recordSampleMovement(client, {
+        tenant: slug, company: code, plant: plant.plant_id, part: sku, name, unit: "ea", currency: "USD",
+        difference: quantity, location, lot: "", price: cost, receipt: "PO-" + sku, reason: "Shop delivery",
+        newItem: { id: sku, sku, name, company: code, base_unit: "ea", kind: "purchased",
+          standard_unit_cost_6dp: cost, default_sell_price: price },
+      });
+    }
+  }
   const monitor = sampleCompanies.hardware_d2c;
   const ranchAddress = {street: "1902 Loop 289 W", city: "Lubbock", state: "TX", postal_code: "79416", country_iso2: "US"};
   const customer = {
@@ -34,14 +67,6 @@ export function loadBrowserRecords(client: QueryClient) {
     billing_address: ranchAddress, shipping_address: ranchAddress,
   };
   supply(["master-customers-cpq", monitor.slug], {items: [{id: customer.id, version: 1, data: customer}]});
-  supply(["sales-quotes", monitor.slug, monitor.code], {quotes: []});
-  client.setQueryDefaults(["sales-sample-stock", monitor.slug], { gcTime: Infinity });
-  client.setQueryData(["sales-sample-stock", monitor.slug], {});
-  supply(["master-sales-orders", monitor.slug], {items: []});
-  supply(["sales-orders-readiness", monitor.slug, monitor.code], {
-    company: monitor.code, by_order: {}, open_orders: 0, open_order_value: "0.00", needs_attention: 0, ready_to_ship: 0,
-  });
-  client.setQueryDefaults(["sales-order-diagnostics", monitor.slug], { gcTime: Infinity });
   supply(["tenant-files", monitor.slug], sunpulse.files);
 
   const factory = sampleCompanies.enterprise_mfg.slug;

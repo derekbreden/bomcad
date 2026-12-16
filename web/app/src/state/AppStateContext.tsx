@@ -24,7 +24,7 @@ import {
   type ThemeMode,
   type UnitDisplayMode,
 } from "../types/domain";
-import { browserStart, inBrowserSample, initialSample, sampleAt, samplePages } from "../lib/browserSample";
+import { browserStart, inBrowserSample, initialSample, linkedSample, sampleAt, samplePages } from "../lib/browserSample";
 import { findStudio, requestedStart, studioFor } from "../lib/studios";
 import { DEMO_TENANTS } from "../data/demoWorkspace";
 import { BKQ_COVERAGE_SUMMARY, isHanaSandboxTenant } from "../data/hanaSandboxData";
@@ -747,7 +747,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
           const address = new URL(window.location.href);
           const project = nextDest === "work.issues" ? peekNavHint("bomcad.issues.focusProjectKey") : undefined;
           const linked = resolveRouteTarget(address.hash).destination === nextDest;
-          const source = linked ? address.searchParams.get("sample") : activeTenantRef.current;
+          const source = linked ? linkedSample(nextDest, address.searchParams) : activeTenantRef.current;
           const sample = sampleAt(nextDest, source, project);
           if (activeTenantRef.current !== sample.slug) {
             setTenants([sample]);

@@ -17,6 +17,10 @@ export function browserStart(params: URLSearchParams) {
 }
 
 export function sampleAt(page: DestinationId, tenant?: string | null, project?: string) {
+  if (tenant === sampleCompanies.smb_general.slug &&
+      ["ops.inventory", "ops.sales", "ops.quotes", "books.money-in"].includes(page)) {
+    return sampleCompany("smb_general");
+  }
   const factory = tenant === sampleCompanies.enterprise_mfg.slug;
   const manufacturer = factory || tenant === sampleCompanies.hardware_d2c.slug;
   if ((page === "work.issues" && (project ? project === "ENG" : manufacturer)) ||
@@ -27,10 +31,15 @@ export function sampleAt(page: DestinationId, tenant?: string | null, project?: 
   return sampleCompany(profile ?? studios[0].sample);
 }
 
+export function linkedSample(page: DestinationId, params: URLSearchParams) {
+  const task = requestedStart(params);
+  return params.get("sample") ?? (task?.page === page && params.has("start") ? sampleCompanies[task.sample].slug : null);
+}
+
 export function initialSample(params: URLSearchParams) {
   const { destination: page, navHints } = resolveRouteTarget(window.location.hash);
   return page && samplePages.includes(page)
-    ? sampleAt(page, params.get("sample"), navHints?.["bomcad.issues.focusProjectKey"])
+    ? sampleAt(page, linkedSample(page, params), navHints?.["bomcad.issues.focusProjectKey"])
     : sampleCompany(requestedStart(params)?.sample ?? browserStart(params).sample);
 }
 

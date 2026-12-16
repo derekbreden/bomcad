@@ -1,0 +1,9 @@
+[
+  {"sku":"FF-R","name":"Firefly USB rear light","location":"Lights","quantity":"4","cost":"11.25","price":"24.00"},
+  {"sku":"FF-F","name":"Firefly USB front light","location":"Lights","quantity":"3","cost":"18.50","price":"39.00"},
+  {"sku":"TUBE-700","name":"700c tube · Presta valve","location":"Tires","quantity":"12","cost":"3.75","price":"9.00"},
+  {"sku":"PED-AL","name":"Aluminum platform pedals","location":"Wall","quantity":"2","cost":"17.80","price":"35.00"},
+  {"sku":"PATCH","name":"Puncture repair kit","location":"Register","quantity":"8","cost":"2.10","price":"6.50"},
+  {"sku":"LOCK-U","name":"Compact U-lock","location":"Wall","quantity":"3","cost":"21.00","price":"49.00"},
+  {"sku":"BELL","name":"Brass handlebar bell","location":"Register","quantity":"5","cost":"5.40","price":"14.00"}
+]

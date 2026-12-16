@@ -1,0 +1,67 @@
+import { QueryClient } from "@tanstack/react-query";
+import { afterEach, expect, it, vi } from "vitest";
+import { loadBrowserRecords } from "../../data/browserRecords";
+import { todayIsoDate } from "../../lib/format";
+import { sampleCompanies } from "../../lib/studios";
+import type { LedgerMovementsResponse } from "../../types/domain";
+import { recordSampleMovement } from "./InventorySample";
+import { printShopReceipt, sellAtCounter, shopReceipts, type SaleRequest } from "./sampleCounter";
+import * as paper from "../books/components/booksExportUtils";
+
+const { slug, code } = sampleCompanies.smb_general;
+const light = { partId: "FF-R", name: "Firefly USB rear light", unit: "ea" };
+const sale: SaleRequest = {
+  company: code, date: todayIsoDate(), currency: "USD", part_id: light.partId,
+  quantity: "1", unit_price: "24.00", receipt_id: "RCPT-381", tax_rate: "0",
+  amount_paid: "24.00", plant: "US01-01", storage_location: "Lights", payment: "cash",
+};
+function store() {
+  const client = new QueryClient();
+  loadBrowserRecords(client);
+  const moves = () => client.getQueryData<LedgerMovementsResponse>(["ledger-movements", slug, ""])!.movements;
+  return { client, moves };
+}
+
+afterEach(() => vi.restoreAllMocks());
+
+it("keeps one paid receipt, the exact stock issue and the extra stock on its own shelf", () => {
+  const { client, moves } = store();
+  recordSampleMovement(client, {
+    tenant: slug, company: code, location: "Workshop", part: light.partId, name: light.name,
+    plant: sale.plant, receipt: "PO-5", reason: "Delivery", price: "12.00", unit: light.unit, lot: "B",
+    currency: "USD", difference: "3",
+  });
+  const order = { ...sale, storage_location: "Workshop", lot_id: "B" };
+  const receipt = sellAtCounter(client, slug, light, order);
+  expect(sellAtCounter(client, slug, light, order)).toEqual(receipt);
+  expect(shopReceipts(client, slug)).toEqual([receipt]);
+  expect(shopReceipts(client, sampleCompanies.enterprise_mfg.slug)).toEqual([]);
+  expect(receipt.counter_sale.total_cost).toBe("12.00");
+  expect(moves().filter(m => m.reference === sale.receipt_id)).toEqual([expect.objectContaining({
+    id: receipt.counter_sale.stock_event_id, qty: "-1", sloc: "Workshop", lot_id: "B", total_value: "12.00",
+  })]);
+  expect(() => sellAtCounter(client, slug, light, { ...order, receipt_id: "RCPT-382", quantity: "3", amount_paid: "72.00" })).toThrow();
+  expect(shopReceipts(client, slug)).toHaveLength(1);
+  expect(sellAtCounter(client, slug, light, { ...sale, receipt_id: "RCPT-383", quantity: "4", amount_paid: "96.00" })
+    .counter_sale.total_cost).toBe("45.00");
+});
+
+it("omits prices, tax, payment and internal cost from the gift receipt", () => {
+  const { client } = store();
+  const print = vi.spyOn(paper, "printLedgerTable").mockReturnValue(true);
+  const receipt = sellAtCounter(client, slug, light, { ...sale, tax_rate: "7.5", amount_paid: "25.80", payment: "card" });
+  printShopReceipt(receipt, false);
+  printShopReceipt(receipt, true);
+  expect(print.mock.calls[0][0].rows.at(-1)).toEqual(["Paid by card", "", "", "$25.80"]);
+  expect(print.mock.calls[1][0]).toMatchObject({ rows: [[light.name, "1"]], subtitle: expect.stringContaining(receipt.invoice_id) });
+  expect(JSON.stringify(print.mock.calls[1][0])).not.toMatch(/\$|tax|card|11\.25|24\.00|25\.80/i);
+});
+
+it("refuses a mismatched amount or tenant without consuming inventory", () => {
+  const { client, moves } = store();
+  const original = moves();
+  expect(() => sellAtCounter(client, slug, light, { ...sale, amount_paid: "0.00" })).toThrow();
+  expect(() => sellAtCounter(client, "other", light, sale)).toThrow();
+  expect(moves()).toEqual(original);
+  expect(shopReceipts(client, slug)).toEqual([]);
+});

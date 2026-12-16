@@ -1,3 +1,4 @@
+import { sampleCompanies } from "../../lib/studios";
 import { inBrowserSample } from "../../lib/browserSample";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -29,7 +30,8 @@ import {
   XCircle,
 } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
-import { recordSampleMovement } from "./InventorySample";
+import { nonStock } from "./SalesQuoteModel";
+import { initialSampleParts, recordSampleMovement } from "./InventorySample";
 import { ReceivingAddress } from "./ReceivingAddress";
 import { InventoryCount, type CountItem } from "./InventoryCount";
 import { CounterSaleDrawer, counterShelves, type CounterItem } from "./CounterSale";
@@ -783,7 +785,8 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   const canPostStock = !inBrowserSample && (!isLiveServerConnected || caps.can_post_stock);
   const canCount = liveAuthenticated && canPostStock && !caps.is_agent;
   const canAddItem = inBrowserSample || (canCount && (caps.can_edit_engineering_master || caps.is_admin));
-  const canSellHere = canCount && caps.can_write_sales && caps.can_post_invoice && caps.can_post_journal;
+  const canSellHere = inBrowserSample ? activeTenant === sampleCompanies.smb_general.slug
+    : canCount && caps.can_write_sales && caps.can_post_invoice && caps.can_post_journal;
   const [selling, setSelling] = useState<CounterItem | null>(null);
   const [counting, setCounting] = useState<CountItem | "new" | null>(null);
   const canApprovePo = !inBrowserSample && (!isLiveServerConnected || caps.can_approve_po || caps.can_manage_procurement);
@@ -1593,6 +1596,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     };
 
     for (const item of itemsList) {
+      if (nonStock(item.kind)) continue;
       const mrpMap = item.plant_mrp ?? {};
       const scopedMrp = activePlant ? mrpMap[activePlant] : Object.values(mrpMap)[0];
       const mrpEntries = activePlant
@@ -1884,6 +1888,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       openPoSkuCount,
       totalPoUnitsOnOrder,
       onOrderSkuCount,
+      hasReorderPoints: shelfRows.some(row => row.reorderPoint > 0),
       totalUnitsOnOrder,
     };
   }, [shelfRows, purchaseOrders]);
@@ -1979,8 +1984,15 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     });
   };
 
-  const countedParts = useMemo(() => new Set(inBrowserSample
-    ? movementsQuery.data?.movements.map((movement) => movement.part_id) : []), [movementsQuery.data]);
+  const sampleParts = useMemo(() => {
+    const parts = new Set<string>();
+    if (inBrowserSample) {
+      const original = initialSampleParts(queryClient, activeTenant);
+      for (const item of itemsList) if (!original.has(item.id) && !nonStock(item.kind)) parts.add(item.id);
+      for (const movement of movementsQuery.data?.movements ?? []) parts.add(movement.part_id);
+    }
+    return parts;
+  }, [queryClient, activeTenant, itemsList, movementsQuery.data]);
   const movementsList = useMemo<StockMovementDto[]>(() => {
     if (inBrowserSample) {
       const filter = mvtPartFilter.toLowerCase().trim();
@@ -2368,7 +2380,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     }, () => setManualTransferOpen(false));
   };
 
-  const receiptParts = inBrowserSample ? shelfRows.filter((r) => countedParts.has(r.partId)) : shelfRows;
+  const receiptParts = inBrowserSample ? shelfRows.filter((r) => sampleParts.has(r.partId)) : shelfRows;
   const chooseMovementPart = (part?: ShelfPartRow, selectedPlant?: string) => {
     setMvtPartId(part?.partId ?? "");
     setMvtUnit(part?.unit ?? "ea");
@@ -3802,7 +3814,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
             <>
               {canAddItem && <button type="button" className={inBrowserSample ? "btn btn-primary" : "btn"} data-testid="shelf-add-item"
                 onClick={() => setCounting("new")}><Plus size={13} />Add item</button>}
-              {(canPostStock || countedParts.size > 0) && (
+              {(canPostStock || sampleParts.size > 0) && (
                 <button
                   type="button"
                   className="btn"
@@ -3969,9 +3981,9 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
             company={activeCompany} currency={companyCurrency}
             onClose={() => setSelling(null)}
             onOrder={plant => startOrder(selling.partId, plant || shelfPlantFilter)}
-            onSaved={() => { setSelectedId(selling.partId); void invalidateInventoryQueries(); }}
+            onSaved={() => { setSelectedId(selling.partId); if (!inBrowserSample) void invalidateInventoryQueries(); }}
           />}
-          {counting && (countItem ? canCount || countedParts.has(countItem.partId) : canAddItem) && countForm(false)}
+          {counting && (countItem ? canCount || sampleParts.has(countItem.partId) : canAddItem) && countForm(false)}
           {firstItem ? countForm(true) : shelfRows.length === 0 ? (
             <div className="ops-empty">
               {shelfLoading ? <p className="ops-empty-text">Loading parts and stock…</p> : (
@@ -4065,8 +4077,8 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                     <tr>
                       <th>Part</th>
                       <th className="align-right">{shelfPlantFilter ? `Available at ${shelfPlantFilter}` : "Available"}</th>
-                      <th className="align-right">On order</th>
-                      <th className="align-right">Reorder at</th>
+                      {shelfStats.onOrderSkuCount > 0 && <th className="align-right">On order</th>}
+                      {shelfStats.hasReorderPoints && <th className="align-right">Reorder at</th>}
                       <th>Notes</th>
                       <th className="align-right" aria-label="Actions" />
                     </tr>
@@ -4092,7 +4104,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                         testId: `shelf-receive-${row.partId}`,
                         onClick: () => openQuickMovementModal("receive", row),
                       };
-                      const secondary: RowActionItem | undefined = canCount || countedParts.has(row.partId)
+                      const secondary: RowActionItem | undefined = canCount || sampleParts.has(row.partId)
                         ? {
                             label: "Count",
                             testId: `shelf-count-${row.partId}`,
@@ -4146,7 +4158,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                           onClick: () => openNewPoModal(row),
                         });
                       }
-                      if (canCount || countedParts.has(row.partId)) overflow.push(receive);
+                      if (canCount || sampleParts.has(row.partId)) overflow.push(receive);
                       if (canEditMaterial) {
                         overflow.push({
                           label: "Planning settings",
@@ -4215,7 +4227,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                               </div>
                             )}
                           </td>
-                          <td
+                          {shelfStats.onOrderSkuCount > 0 && <td
                             data-label="On order"
                             className={`align-right num${row.onOrder > 0 ? "" : " cell-muted"}`}
                             data-testid={`shelf-on-order-${row.partId}`}
@@ -4233,8 +4245,8 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                             style={{ whiteSpace: "nowrap" }}
                           >
                             {row.onOrder > 0 ? `${formatQty(row.onOrder)} ${row.unit}` : "—"}
-                          </td>
-                          <td
+                          </td>}
+                          {shelfStats.hasReorderPoints && <td
                             data-label="Reorder at"
                             className="align-right num cell-muted"
                             data-testid={`shelf-reorder-${row.partId}`}
@@ -4246,7 +4258,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                             style={{ whiteSpace: "nowrap" }}
                           >
                             {row.reorderPoint > 0 ? `${formatQty(row.reorderPoint)} ${row.unit}` : "—"}
-                          </td>
+                          </td>}
                           <td
                             data-label={
                               row.status !== "in_stock" ||

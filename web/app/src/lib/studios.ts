@@ -37,6 +37,7 @@ export function findStudio(value: string | null) {
 }
 
 export const sampleCompanies = {
+  smb_general: { code: "US01", slug: "willow-spoke", name: "Willow Spoke Bikes" },
   hardware_d2c: { code: "SP01", slug: "sunpulse-telemetry", name: "Sunpulse Telemetry" },
   ag_farm: { code: "CRO1", slug: "cedar-ridge-orchard", name: "Cedar Ridge Orchard" },
   local_service: { code: "SE01", slug: "sparkline-exterior", name: "Sparkline Exterior" },

@@ -2,6 +2,7 @@
 //! Sample workspace seeders and live cross-domain tenant overview metrics.
 
 mod ag_farm;
+mod bike_shop;
 mod cnc_job_shop;
 mod enterprise_mfg;
 mod hardware_d2c;
@@ -41,7 +42,7 @@ pub enum SampleError {
 
 pub type SampleResult<T> = Result<T, SampleError>;
 
-/// Request payload for seeding one of the five sample workspaces.
+/// Request payload for seeding one of the sample workspaces.
 #[derive(Debug, Deserialize)]
 pub struct SeedSampleRequest {
     #[serde(alias = "business_profile", alias = "profile")]
@@ -69,8 +70,7 @@ pub struct SampleWorkspaceSpec {
     pub country_iso2: &'static str,
 }
 
-/// Resolves a sample key (`hardware_d2c`, `ag_farm`, `cnc_job_shop`, `local_service`,
-/// `enterprise_mfg`) into its static workspace specification.
+/// Resolves a sample key into its workspace specification.
 pub fn resolve_sample_spec(raw: &str) -> SampleResult<SampleWorkspaceSpec> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "hardware_d2c" => Ok(SampleWorkspaceSpec {
@@ -109,6 +109,18 @@ pub fn resolve_sample_spec(raw: &str) -> SampleResult<SampleWorkspaceSpec> {
             postal_code: "53188",
             country_iso2: "US",
         }),
+        "smb_general" => Ok(SampleWorkspaceSpec {
+            sample_key: "smb_general",
+            profile: BusinessProfile::SmbGeneral,
+            default_slug: "willow-spoke",
+            default_legal_name: "Willow Spoke Bikes",
+            company_code: "US01",
+            street: "128 Willow Avenue",
+            city: "Cedarville",
+            state: "IA",
+            postal_code: "50613",
+            country_iso2: "US",
+        }),
         "local_service" => Ok(SampleWorkspaceSpec {
             sample_key: "local_service",
             profile: BusinessProfile::LocalService,
@@ -134,7 +146,7 @@ pub fn resolve_sample_spec(raw: &str) -> SampleResult<SampleWorkspaceSpec> {
             country_iso2: "US",
         }),
         other => Err(SampleError::Validation(format!(
-            "unsupported sample workspace '{other}'; expected one of: hardware_d2c, ag_farm, cnc_job_shop, local_service, enterprise_mfg"
+            "unsupported sample workspace '{other}'; expected one of: hardware_d2c, ag_farm, cnc_job_shop, smb_general, local_service, enterprise_mfg"
         ))),
     }
 }
@@ -229,6 +241,7 @@ pub fn seed_sample_workspace_db(
             &actor,
             as_of,
         )?,
+        "smb_general" => bike_shop::seed(db, &company_code, &actor, as_of)?,
         "local_service" => local_service::seed_local_service_workspace(
             tenant_dir,
             db,

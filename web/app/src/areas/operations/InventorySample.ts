@@ -9,6 +9,7 @@ interface SamplePosition {
   plant: string;
   storage_location: string;
   lot_id?: string | null;
+  serial_no?: string | null;
   base_unit: string;
   available: string;
   bucket: {kind: string};
@@ -30,6 +31,11 @@ interface SampleStock {
 
 function read<T>(client: QueryClient, key: string[]) {
   return client.getQueryData<T>(key) ?? client.getQueryDefaults(key).initialData as T;
+}
+
+export function initialSampleParts(client: QueryClient, tenant: string) {
+  const original = client.getQueryDefaults(["master", tenant, "items"]).initialData as { items: { id: string }[] } | undefined;
+  return new Set(original?.items.map(row => row.id));
 }
 
 interface Movement {
@@ -61,7 +67,7 @@ export function recordSampleMovement(client: QueryClient, count: Movement) {
   const history = client.getQueryData<{ movements: StockMovementDto[] }>(historyKey)?.movements ?? [];
   if (!catalog || !ledger || !stock) throw new Error("Open Inventory again to load the sample company.");
   const found = catalog.items.some(row => row.id === part);
-  if (newItem ? found : !found || (!receipt && !history.some(row => row.part_id === part))) {
+  if (newItem ? found : !found || (!receipt && initialSampleParts(client, tenant).has(part) && !history.some(row => row.part_id === part))) {
     throw new Error("Choose a part number of your own for the sample count.");
   }
   const matches = (p: SamplePosition) => p.part_id === part && p.plant === plant
@@ -121,6 +127,7 @@ export function recordSampleMovement(client: QueryClient, count: Movement) {
 }
 
 interface SampleIssue {
+  shelf?: { storage_location: string; lot_id?: string; serial_no?: string };
   part: string;
   quantity: number;
   unit: string;
@@ -165,11 +172,14 @@ export function sampleIssue(client: QueryClient, tenant: string, company: string
   const movements = [...(read<{ movements: StockMovementDto[] }>(client, historyKey)?.movements ?? [])];
   if (!ledger || !shelf || !lines.length) throw new Error("Choose stock to issue.");
   let removed = 0;
-  const costs = lines.map(({ part, quantity, unit }) => {
+  const costs = lines.map(({ part, quantity, unit, shelf: selected }) => {
     const row = shelf.parts.find(p => p.part_id === part);
     const local = row?.by_plant.find(p => p.plant_id === plant);
     if (!row || !local || !(quantity > 0) || !Number.isFinite(quantity) || quantity > Number(local.available)) {
       throw new Error("Check the quantity available for " + part + ".");
+    }
+    if (selected && quantity > Number(local.transferable_qty)) {
+      throw new Error("An order or a stock reserve needs some of those units.");
     }
     let needed = quantity;
     let cost = 0;
@@ -177,6 +187,9 @@ export function sampleIssue(client: QueryClient, tenant: string, company: string
       if (needed <= 0) break;
       if (position.part_id !== part || position.plant !== plant || position.bucket.kind !== "unrestricted" ||
           position.base_unit !== unit) continue;
+      if (selected && (position.storage_location !== selected.storage_location ||
+          (position.lot_id || "") !== (selected.lot_id || "") ||
+          (position.serial_no || "") !== (selected.serial_no || ""))) continue;
       const take = Math.min(Number(position.available), Number(position.on_hand), needed);
       if (!(take > 0)) continue;
       const amount = issueCost(position, take);
