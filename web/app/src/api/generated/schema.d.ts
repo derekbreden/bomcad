@@ -6112,6 +6112,27 @@ export type components = {
             qty?: unknown;
             start_date?: string;
         };
+        FitBody: {
+            bounds: number[][];
+            /** Format: uint32 */
+            index: number;
+            name: string;
+        };
+        FitSnapshot: {
+            clearance_mm: number | null;
+            digest: string;
+            file: string;
+            intersection_volume_mm3: number | null;
+            neighbor: components["schemas"]["FitBody"];
+            part: components["schemas"]["FitBody"];
+            /** Format: double */
+            surface_distance_mm: number;
+            unit: string;
+        };
+        FitVerification: {
+            baseline: components["schemas"]["FitSnapshot"];
+            candidate: components["schemas"]["FitSnapshot"];
+        };
         GrantMemberRequest: {
             allowed_companies?: string[];
             allowed_plants?: string[];
@@ -7243,6 +7264,7 @@ export type components = {
             comment?: string | null;
             /** Format: uint64 */
             expected_version: number;
+            fit_verification?: components["schemas"]["FitVerification"] | null;
             resolution?: components["schemas"]["Resolution"] | null;
         };
         TravelerPdfRequest: {

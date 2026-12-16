@@ -2510,6 +2510,75 @@ components:
         start_date:
           type: string
       type: object
+    FitBody:
+      properties:
+        bounds:
+          items:
+            items:
+              format: double
+              type: number
+            maxItems: 3
+            minItems: 3
+            type: array
+          maxItems: 2
+          minItems: 2
+          type: array
+        index:
+          format: uint32
+          minimum: 0
+          type: integer
+        name:
+          type: string
+      required:
+        - index
+        - name
+        - bounds
+      type: object
+    FitSnapshot:
+      properties:
+        clearance_mm:
+          anyOf:
+            - format: double
+              type: number
+            - type: "null"
+        digest:
+          type: string
+        file:
+          type: string
+        intersection_volume_mm3:
+          anyOf:
+            - format: double
+              type: number
+            - type: "null"
+        neighbor:
+          $ref: "#/components/schemas/FitBody"
+        part:
+          $ref: "#/components/schemas/FitBody"
+        surface_distance_mm:
+          format: double
+          type: number
+        unit:
+          type: string
+      required:
+        - file
+        - digest
+        - unit
+        - part
+        - neighbor
+        - clearance_mm
+        - intersection_volume_mm3
+        - surface_distance_mm
+      type: object
+    FitVerification:
+      properties:
+        baseline:
+          $ref: "#/components/schemas/FitSnapshot"
+        candidate:
+          $ref: "#/components/schemas/FitSnapshot"
+      required:
+        - baseline
+        - candidate
+      type: object
     GrantMemberRequest:
       properties:
         allowed_companies:
@@ -5299,6 +5368,10 @@ components:
           format: uint64
           minimum: 0
           type: integer
+        fit_verification:
+          anyOf:
+            - $ref: "#/components/schemas/FitVerification"
+            - type: "null"
         resolution:
           anyOf:
             - $ref: "#/components/schemas/Resolution"
