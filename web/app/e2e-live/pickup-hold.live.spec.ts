@@ -100,6 +100,10 @@ test("the pickup list and customer confirmation quote the same amount, then foll
     await page.getByTestId("customer-row-NELL").click();
     const collected = page.getByTestId("customer-360-detail").getByRole("button", { name: /SO-1248/ });
     await expect(collected).toContainText("Picked up");
+    await expect(page.getByTestId("customer-360-credit-card")).toHaveCount(0);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.screenshot({ path: info.outputPath("pickup-customer.png") });
+    await page.setViewportSize({ width: 1280, height: 860 });
     await expect(collected).toContainText("$19.44");
     await expect(collected).toContainText(formatShortDate(date, true));
     await page.screenshot({ path: info.outputPath("customer.png") });

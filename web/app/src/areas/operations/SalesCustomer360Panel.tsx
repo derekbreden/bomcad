@@ -309,17 +309,17 @@ export function SalesCustomer360Panel({
     onInspect({
       id: cust.id, kind: "Customer 360", area: "operations", title: cust.name,
       subtitle: cust.code ? `Code ${cust.code}` : undefined,
-      status: cr.credit_hold ? { label: "Credit Hold", tone: "red" } : cust.delivery_block || cust.billing_block ? { label: "Account Block", tone: "orange" } : { label: "In Good Standing", tone: "green" },
+      status: cr.credit_hold ? { label: "Credit Hold", tone: "red" } : cust.delivery_block || cust.billing_block ? { label: "Account Block", tone: "orange" } : { label: "No holds", tone: "green" },
       deepLink: `bomcad://${tenant}/operations/sales/customers/${cust.id}`,
       sections: [
         {
-          title: "Credit & Exposure",
+          title: "Purchases on account",
           items: [
-            { label: "Credit Limit", value: cr.limit ? formatMoney(cr.limit) : "No limit", mono: true },
-            { label: "Open AR (Invoices)", value: formatMoney(cr.open_ar), mono: true },
-            { label: "Open SO Backlog", value: formatMoney(cr.open_so_backlog), mono: true },
-            { label: "Total Exposure", value: formatMoney(cr.total_exposure), mono: true },
-            { label: "Utilization", value: cr.utilization_pct != null ? `${String(cr.utilization_pct)}%` : "—", mono: true, tone: cr.utilization_pct != null && parseDecimal(String(cr.utilization_pct)) >= 95 ? "red" : "teal" },
+            { label: "Account limit", value: cr.limit != null ? formatMoney(cr.limit) : "Not set", mono: true },
+            { label: "Unpaid invoices", value: formatMoney(cr.open_ar), mono: true },
+            { label: "Open orders", value: formatMoney(cr.open_so_backlog), mono: true },
+            { label: "Invoices and orders", value: formatMoney(cr.total_exposure), mono: true },
+            { label: "Limit used", value: cr.utilization_pct != null ? `${String(cr.utilization_pct)}%` : "—", mono: true, tone: cr.utilization_pct != null && parseDecimal(String(cr.utilization_pct)) >= 95 ? "red" : "teal" },
           ],
         },
         {
@@ -849,25 +849,25 @@ export function SalesCustomer360Panel({
                   )}
                 </dd>
               </div>
-              <div data-testid="customer-360-credit-card">
-                <dt>Credit left</dt>
-                <dd>
-                  <span
-                    className="money"
-                    style={{
-                      color:
-                        c360.credit.credit_hold ||
-                        (c360.credit.available_credit && parseDecimal(c360.credit.available_credit) < 0)
-                          ? "var(--err-ink)"
-                          : undefined,
-                    }}
-                  >
-                    {c360.credit.available_credit ? formatMoney(c360.credit.available_credit) : "No limit"}
-                  </span>
-                  {c360.credit.limit && <span className="cell-muted"> of {formatMoney(c360.credit.limit)}</span>}
-                  {c360.credit.credit_hold && <span style={{ color: "var(--err-ink)" }}> · on credit hold</span>}
-                </dd>
-              </div>
+              {(c360.credit.credit_hold || c360.credit.limit != null) && (
+                <div data-testid="customer-360-credit-card">
+                  <dt>Purchases on account</dt>
+                  <dd>
+                    {c360.credit.credit_hold ? (
+                      <span style={{ color: "var(--err-ink)" }}>On credit hold</span>
+                    ) : (
+                      <>
+                        <span className="money">{formatMoney(c360.credit.limit)} limit</span>
+                        {c360.credit.available_credit != null && (
+                          parseDecimal(c360.credit.available_credit) < 0
+                            ? <span style={{ color: "var(--err-ink)" }}> · {formatMoney(Math.abs(parseDecimal(c360.credit.available_credit)))} over</span>
+                            : <span className="cell-muted"> · {formatMoney(c360.credit.available_credit)} unused</span>
+                        )}
+                      </>
+                    )}
+                  </dd>
+                </div>
+              )}
               <div>
                 <dt>Open orders{c360.orders.some(o => pickupHold(o)) && " before tax"}</dt>
                 <dd className="money">{formatMoney(c360.credit.open_so_backlog)}</dd>
@@ -1841,7 +1841,7 @@ export function SalesCustomer360Panel({
             <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               {caps.can_manage_credit_and_blocks ? (
                 <div className="form-grid">
-                  <div className="field"><label htmlFor="cust-ed-limit">Credit Limit</label><input id="cust-ed-limit" data-testid="customer-editor-credit-limit" type="number" step="0.01" min={0} className="input mono num" value={cForm.creditLimit} onChange={(e) => setCForm((p) => ({ ...p, creditLimit: e.target.value }))} placeholder="Leave blank for no credit limit" /></div>
+                  <div className="field"><label htmlFor="cust-ed-limit">Account credit limit</label><input id="cust-ed-limit" data-testid="customer-editor-credit-limit" type="number" step="0.01" min={0} className="input mono num" value={cForm.creditLimit} onChange={(e) => setCForm((p) => ({ ...p, creditLimit: e.target.value }))} placeholder="No limit set" /></div>
                   <div className="field"><label htmlFor="cust-ed-del-block">Account Delivery Block</label><input id="cust-ed-del-block" data-testid="customer-editor-delivery-block" className="input" value={cForm.deliveryBlock} onChange={(e) => setCForm((p) => ({ ...p, deliveryBlock: e.target.value }))} placeholder="None" /></div>
                   <div className="field"><label htmlFor="cust-ed-bill-block">Account Billing Block</label><input id="cust-ed-bill-block" data-testid="customer-editor-billing-block" className="input" value={cForm.billingBlock} onChange={(e) => setCForm((p) => ({ ...p, billingBlock: e.target.value }))} placeholder="None" /></div>
                   <div className="field">
@@ -1854,7 +1854,7 @@ export function SalesCustomer360Panel({
               ) : (
                 <div className={`issue-row${cForm.creditHold || cForm.deliveryBlock || cForm.billingBlock ? "" : " warn"}`} data-testid="customer-editor-credit-readonly">
                   <div className="issue-head">
-                    <span>Credit Limit: {cForm.creditLimit ? formatMoney(cForm.creditLimit) : "No limit"} · {cForm.creditHold ? "On Credit Hold" : "Active"}</span>
+                    <span>Account limit · {cForm.creditLimit ? formatMoney(cForm.creditLimit) : "Not set"}{cForm.creditHold && " · On credit hold"}</span>
                     <span className="issue-tag">Read-Only</span>
                   </div>
                   <div className="issue-desc">Delivery Block: {cForm.deliveryBlock || "None"} · Billing Block: {cForm.billingBlock || "None"}</div>
