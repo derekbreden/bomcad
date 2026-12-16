@@ -7537,6 +7537,7 @@ export type components = {
             reuse_existing?: boolean;
             sample: string;
             slug?: string | null;
+            utc_offset_minutes?: number | null;
         };
         SessionReply: {
             /** Format: date-time */

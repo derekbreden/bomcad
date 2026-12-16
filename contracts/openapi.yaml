@@ -5748,6 +5748,11 @@ components:
           anyOf:
             - type: string
             - type: "null"
+        utc_offset_minutes:
+          anyOf:
+            - format: int32
+              type: integer
+            - type: "null"
       required:
         - sample
       type: object
@@ -7100,7 +7105,7 @@ components:
       type: apiKey
 info:
   title: Bomcad HTTP API
-  version: "2.4.7"
+  version: "2.4.8"
 openapi: "3.1.0"
 paths:
   /api/auth/login:
