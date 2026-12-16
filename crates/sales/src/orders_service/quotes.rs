@@ -1485,12 +1485,13 @@ mod tests {
                 "line_no": 10, "item_id": "VALVE-VITON", "description": "Valve — Seal: Viton",
                 "configured_sku": "VALVE-VITON", "is_configured_mto": true,
                 "configured_routing_json": { "plant": "P100" },
-                "configuration_json": { "lead_days": 8, "selections": { "seal_kit": "Viton" }, "pickup_hold": {} },
+                "configuration_json": { "lead_days": 8, "selections": { "seal_kit": "Viton" }, "pickup_hold": {"staff_note":"Get the dolly."} },
                 "qty": "3", "unit": "ea", "unit_price": "720.00", "line_total": "2160.00"
             }]
         })).unwrap();
         let saved = create_quote(&db, caller, req).unwrap();
         assert_eq!(saved.data["quote"]["status"], "draft");
+        assert!(saved.data["quote"]["lines"][0]["configuration_json"].get("pickup_hold").is_none());
         let mut award = default_award_req();
         award.plant = Some("P200".into());
         assert!(award_quote(&db, caller, "QT-VALVE", award).is_err());

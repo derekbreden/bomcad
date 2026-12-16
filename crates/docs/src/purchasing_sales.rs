@@ -1083,6 +1083,30 @@ mod tests {
     }
 
     #[test]
+    fn the_pickup_staff_note_never_changes_the_customer_acknowledgement() {
+        let (db, actor) = seed_ack_fixture(json!({
+            "id":"SO-COLLECT", "company":"US01", "plant_id":"P100", "customer_id":"CUST-ACK",
+            "order_date":"2026-06-10", "requested_date":"2026-06-25", "currency":"USD",
+            "status":"confirmed", "lines":ack_line()
+        }));
+        let (lookup, query) = ack_caller_parts();
+        let caller = DocsCaller {
+            actor:&actor, display_name:"Shari Sales", email:"shari@mhc.example", resolve_user:&lookup,
+        };
+        let document = || build_sales_order_ack_doc(&db, caller, "SO-COLLECT", &query).unwrap();
+        let plain = document();
+        db.with_writer_tx(|tx| {
+            let mut order = MasterStore::get::<SalesOrderRecord>(tx, "SO-COLLECT")?.unwrap();
+            order.data.lines[0].configuration_json = Some(json!({
+                "pickup_hold":{"tax_rate":"7.5","staff_note":"Get the dolly."}
+            }));
+            MasterStore::update(tx, &order.data, order.version)?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(document(), plain);
+    }
+
+    #[test]
     fn a_configured_valve_awaits_finished_stock_before_shipping() {
         let (db, actor) = seed_ack_fixture(json!({
             "id": "SO-VALVE", "company": "US01", "plant_id": "P100", "customer_id": "CUST-ACK",

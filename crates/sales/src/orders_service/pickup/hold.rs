@@ -11,8 +11,33 @@ use super::{
 };
 use crate::orders_service::create_order_from_master;
 
-fn terms(order: &SalesOrderRecord) -> Result<Decimal> {
-    let [line] = order.lines.as_slice() else {
+pub const STAFF_NOTE_LIMIT: usize = 240;
+
+fn staff_note(hold: &mut serde_json::Map<String, Value>) -> Result<()> {
+    let Some(value) = hold.remove("staff_note") else {
+        return Ok(());
+    };
+    let note = value
+        .as_str()
+        .filter(|text| {
+            text.chars().count() <= STAFF_NOTE_LIMIT
+                && !text
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
+        })
+        .ok_or_else(|| {
+            Error::Validation(format!(
+                "Enter a pickup note of up to {STAFF_NOTE_LIMIT} characters."
+            ))
+        })?;
+    if !note.trim().is_empty() {
+        hold.insert("staff_note".into(), json!(note.trim()));
+    }
+    Ok(())
+}
+
+fn terms(order: &mut SalesOrderRecord) -> Result<Decimal> {
+    let [line] = order.lines.as_mut_slice() else {
         return Err(Error::Validation("Hold one stock item at a time.".into()));
     };
     if order.id.is_empty()
@@ -39,13 +64,18 @@ fn terms(order: &SalesOrderRecord) -> Result<Decimal> {
     }
     let hold = line
         .configuration_json
-        .as_ref()
-        .and_then(Value::as_object)
+        .as_mut()
+        .and_then(Value::as_object_mut)
         .filter(|fields| fields.len() == 1)
-        .and_then(|fields| fields.get("pickup_hold"))
-        .and_then(Value::as_object)
-        .filter(|fields| fields.keys().all(|key| key == "tax_rate"))
+        .and_then(|fields| fields.get_mut("pickup_hold"))
+        .and_then(Value::as_object_mut)
+        .filter(|fields| {
+            fields
+                .keys()
+                .all(|key| matches!(key.as_str(), "tax_rate" | "staff_note"))
+        })
         .ok_or_else(|| Error::Validation("Choose an item to hold for pickup.".into()))?;
+    staff_note(hold)?;
     let tax = match hold.get("tax_rate") {
         Some(value) => value
             .as_str()
@@ -62,7 +92,7 @@ fn terms(order: &SalesOrderRecord) -> Result<Decimal> {
 pub fn hold_order(
     db: &TenantDb,
     caller: SalesOrdersCaller<'_>,
-    order: SalesOrderRecord,
+    mut order: SalesOrderRecord,
 ) -> Result<SalesOrdersOutcome> {
     if caller.is_agent {
         return Err(Error::Forbidden("A person must confirm the hold.".into()));
@@ -81,7 +111,7 @@ pub fn hold_order(
         .ok_or_else(|| {
             Error::Validation("Choose a pickup day on or after the order date.".into())
         })?;
-    let tax = terms(&order)?;
+    let tax = terms(&mut order)?;
     db.commit_from_snapshot(
         || {
             let order = MasterEngine::prepare_create::<SalesOrderRecord>(db, caller.actor, json!(order))

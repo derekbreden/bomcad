@@ -327,6 +327,7 @@ pub(super) fn price_basis(
             continue;
         };
         cfg.remove("service_visit_id");
+        cfg.remove("pickup_hold");
         if let Some(study) = cfg.get("study") {
             batch_components(study)?;
             let materials = material_estimate(study)?;

@@ -1257,3 +1257,103 @@ fn two_operators_cannot_ship_a_held_light_or_receive_another_transfers_stock() {
     assert_eq!(shop.count("ops.transfer_received"), 2);
     assert_eq!(shop.count("so.shipped"), 1);
 }
+
+#[test]
+fn a_staff_note_stays_on_the_hold_and_off_the_sale_and_return() {
+    let shop = Shop::stocked(1);
+    let mut order = hold_request();
+    let note = "Get the dolly.\nMeet Nell by the gate.";
+    order.lines[0].configuration_json = Some(json!({
+        "pickup_hold":{"tax_rate":"7.5","staff_note":format!("  {note}  ")}
+    }));
+    let saved = shop.set_aside(order.clone()).unwrap();
+    let terms = &saved.data["lines"][0]["configuration_json"]["pickup_hold"];
+    assert_eq!(terms["staff_note"], note);
+    assert_eq!(terms["tax_rate"], "7.5");
+    assert_eq!(
+        shop.diagnostics().order.lines[0]
+            .configuration_json
+            .as_ref()
+            .unwrap()["pickup_hold"],
+        *terms
+    );
+    let retried = shop.set_aside(order.clone()).unwrap();
+    assert_eq!(retried.data, saved.data);
+    assert!(retried.notify_event.is_none());
+    order.lines[0].configuration_json.as_mut().unwrap()["pickup_hold"]["staff_note"] =
+        json!("Use a cart.");
+    assert!(shop.set_aside(order).is_err());
+    let private = |document: Value| {
+        let text = document.to_string();
+        for field in [
+            "pickup_hold",
+            "staff_note",
+            "Get the dolly.",
+            "Meet Nell by the gate.",
+        ] {
+            assert!(
+                !text.contains(field),
+                "Unexpected {field} on a shared document."
+            );
+        }
+    };
+    private(saved.notify_event.unwrap());
+    private(json!(shop.diagnostics().pickup.unwrap()));
+    let paid = shop.pickup(sale()).unwrap();
+    private(paid.data);
+    private(paid.notify_event.unwrap());
+    private(shop.pickup(sale()).unwrap().data);
+    let returned = shop.books("books.invoices.credit", json!({
+        "company":"BIKES", "source_receipt_id":"RCPT-4", "credit_id":"CREDIT-4", "date":date(),
+        "customer_id":"NELL","customer_name":"Nell West","confirmed":true,"amount":"24","tax_amount":"1.98",
+        "rma_restock":{"part_id":"LIGHT","quantity":"1","destination":"fg"}
+    })).unwrap();
+    private(returned);
+    private(json!(shop.margin()));
+    for event in shop.db.export_snapshot().unwrap() {
+        private(event.payload);
+    }
+}
+
+#[test]
+fn a_staff_note_accepts_240_characters_and_cannot_inject_sales_notes() {
+    let shop = Shop::stocked(1);
+    let with_note = |note: Value| {
+        let mut order = hold_request();
+        order.lines[0].configuration_json = Some(json!({"pickup_hold":{"staff_note":note}}));
+        order
+    };
+    for value in [
+        json!("é".repeat(241)),
+        json!("hidden\0text"),
+        json!({}),
+        json!(3),
+        Value::Null,
+    ] {
+        assert!(shop.set_aside(with_note(value)).is_err());
+    }
+    let mut injected = with_note(json!("Bring a cart."));
+    injected.notes.push(
+        from_value(json!({
+            "id":"fake", "created_at":"2026-01-01", "author":"Another clerk", "body":"Fake approval"
+        }))
+        .unwrap(),
+    );
+    assert!(shop.set_aside(injected).is_err());
+    let mut public = hold_request();
+    public.lines[0].configuration_json = Some(json!({"pickup_hold":{"notes":"Leave outside."}}));
+    assert!(shop.set_aside(public).is_err());
+    let text = "é".repeat(240);
+    let saved = shop.set_aside(with_note(json!(text))).unwrap();
+    assert_eq!(
+        saved.data["lines"][0]["configuration_json"]["pickup_hold"],
+        json!({"staff_note":text})
+    );
+    let empty = Shop::stocked(1)
+        .set_aside(with_note(json!("  \n  ")))
+        .unwrap();
+    assert_eq!(
+        empty.data["lines"][0]["configuration_json"]["pickup_hold"],
+        json!({})
+    );
+}

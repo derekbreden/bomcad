@@ -1,6 +1,6 @@
 //! Settle one confirmed stock line at its agreed price when the customer collects it.
 mod hold;
-pub use hold::hold_order;
+pub use hold::{STAFF_NOTE_LIMIT, hold_order};
 
 use std::{path::Path, sync::Arc};
 

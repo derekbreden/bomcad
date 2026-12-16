@@ -11,7 +11,7 @@ use bomcad_sales::orders_service::margin::{
     MarginQuery, OrderMargin, post_delivery_invoice,
     OrderReceivable, change_order_margin, order_margin,
 };
-use bomcad_sales::orders_service::pickup::{PickupRequest, hold_order, pick_up_order};
+use bomcad_sales::orders_service::pickup::{PickupRequest, STAFF_NOTE_LIMIT, hold_order, pick_up_order};
 use bomcad_sales::orders_service::quotes::{
     AwardSalesQuoteRequest, CreateSalesQuoteRequest, ListSalesQuotesQuery, QuotePdfQuery,
     award_quote, create_quote, evaluate_quote_matrix, list_quotes, render_quote_pdf_bytes,
@@ -89,8 +89,13 @@ pub struct HoldRequest(bomcad_master::SalesOrderRecord);
 impl ApiSchema for HoldRequest {
     fn schema(reg: &mut SchemaRegistry) -> JsonValue {
         reg.register("HoldRequest", |r| {
-            let terms = object_schema(vec![("tax_rate", String::schema(r), false)]);
-            let config = object_schema(vec![("pickup_hold", terms, true)]);
+            let mut terms = object_schema(vec![
+                ("tax_rate", String::schema(r), false),
+                ("staff_note", serde_json::json!({"type":"string","maxLength":STAFF_NOTE_LIMIT}), false),
+            ]);
+            terms["additionalProperties"] = JsonValue::Bool(false);
+            let mut config = object_schema(vec![("pickup_hold", terms, true)]);
+            config["additionalProperties"] = JsonValue::Bool(false);
             let line = object_schema(vec![
                 ("line_no", u32::schema(r), true),
                 ("item_id", String::schema(r), true),
