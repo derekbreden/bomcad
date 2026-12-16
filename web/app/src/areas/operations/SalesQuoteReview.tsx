@@ -92,12 +92,15 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
     staleTime: Infinity, gcTime: 0, retry: false,
   });
   const saved = doc.data;
+  const supportsPreview = typeof URL.createObjectURL === "function";
+  const previewReady = Boolean(saved && previewUrl);
+  const previewUnavailable = !previewReady && (!supportsPreview || doc.isError);
   useEffect(() => {
-    if (!saved || typeof URL.createObjectURL !== "function") return;
+    if (!saved || !supportsPreview) return;
     const url = URL.createObjectURL(saved.blob);
     setPreviewUrl(url);
     return () => URL.revokeObjectURL(url);
-  }, [saved]);
+  }, [saved, supportsPreview]);
   const file = active && saved && typeof navigator.canShare === "function"
     ? new File([saved.blob], saved.filename, { type: "application/pdf" }) : null;
   const draft = async () => {
@@ -140,11 +143,10 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
           {active && canRevise && !correction && stage !== "converted" && stage !== "accepted" && quote.status !== "superseded" && (
             <button type="button" className="btn-link" data-testid={`quote-revise-${quote.id}`} onClick={onRevise}>Revise quote</button>
           )}
-          {saved && previewUrl && (
-            <button type="button" className="btn" onClick={() => setPreview(!preview)}>
-              <FileText size={14}/>{preview ? "View details" : live ? "Preview PDF" : "Preview document"}
-            </button>
-          )}
+          <button type="button" className="btn" disabled={!previewReady}
+            style={previewUnavailable ? { visibility: "hidden" } : undefined} onClick={() => setPreview(!preview)}>
+            <FileText size={14}/>{preview ? "View details" : live ? "Preview PDF" : "Preview document"}
+          </button>
         </div>
         {correction && <QuoteCorrection quote={quote} change={correction} onOpen={onOpenQuote} onCorrect={canWrite ? onCorrect : undefined}/>}
         {study && original && !correction && <CorrectionTerms original={original} quote={quote} revised={study} price={formatMoney(quote.lines[0].unit_price)}
@@ -154,7 +156,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
         {study && !correction && stage !== "closed" && stage !== "converted" && !estimate &&
           <DeliveryCheck key={quote.id} study={study} tenant={tenant} company={company} live={live}
             plant={plant || study.plant} requested={shipDate} onCheck={onCheck}/>}
-        {preview && saved && previewUrl ? (
+        {preview && previewReady ? (
           <iframe title="Customer document" className="sq-preview" src={previewUrl}/>
         ) : (
           <div className="sq-paper">

@@ -143,7 +143,9 @@ the total to $955. A fresh reader given the same starting circumstances added an
 line and went straight to entering the materials price. He saved and reopened his $1,245
 quote. On the reopened quote, Preview PDF arrived while he was choosing Revise quote and
 his first click opened the PDF. His next click opened both editable lines. He stopped in
-the editor before saving a revision.
+the editor before saving a revision. The preview control now keeps its place while the
+PDF loads or retries. With a deliberately delayed PDF, clicking the original Revise quote
+position opened both editable lines at desktop and phone widths.
 
 A reader starting by name searched “simple electrician estimate template free printable”
 after chasing a carbon copy. The Mac revision offer stayed out. He picked a result listing

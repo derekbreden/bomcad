@@ -22,6 +22,7 @@ const quote: UnifiedQuoteRow = {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   sessionStorage.removeItem("bomcad.sales.focusOrderId");
 });
 
@@ -194,7 +195,17 @@ it("uses the priced inquiry to create a saved document, then records delivery an
   const events: string[] = [];
   const deliveries: Record<string,unknown>[] = [];
   const pdf = new Blob(["%PDF"], {type: "application/pdf"});
-  vi.spyOn(bomcadApi, "downloadSalesQuotePdf").mockResolvedValue({blob: pdf, filename: "Q1.pdf", sha256: null});
+  const document = { blob: pdf, filename: "Q1.pdf", sha256: null };
+  let releaseDocument!: () => void;
+  const preparingDocument = new Promise<void>(resolve => { releaseDocument = resolve; });
+  vi.stubGlobal("URL", class extends URL {
+    static createObjectURL = () => "blob:quote-pdf";
+    static revokeObjectURL = () => {};
+  });
+  vi.spyOn(bomcadApi, "downloadSalesQuotePdf").mockImplementationOnce(async () => {
+    await preparingDocument;
+    return document;
+  }).mockResolvedValue(document);
   const receive = vi.spyOn(format, "triggerBlobDownload").mockImplementation(() => {});
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const path = new URL(String(input), "http://localhost").pathname;
@@ -237,6 +248,11 @@ it("uses the priced inquiry to create a saved document, then records delivery an
   expect(screen.getByRole("button", {name: "Quotes (1)"})).toBeVisible();
   expect(saved[0]).toMatchObject({title: "Valve release", customer_id: "C1", lines: [{item_id: "VALVE", qty: "30", unit_price: "487.60"}]});
   expect(JSON.stringify(saved[0])).not.toMatch(/Private scheduling|margin|cost/);
+  const preview = screen.getByRole("button", { name: "Preview PDF" });
+  expect(preview).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Revise quote" })).toBeEnabled();
+  releaseDocument();
+  await waitFor(() => expect(preview).toBeEnabled());
   fireEvent.click(await screen.findByRole("button", {name: "Download PDF"}));
   expect(receive).toHaveBeenCalledWith(pdf, "Q1.pdf");
   fireEvent.click(screen.getByTestId("quote-send-Q1"));
