@@ -12,6 +12,7 @@ bomcad-erp-core.workspace = true
 bomcad-ledger.workspace = true
 bomcad-master.workspace = true
 bomcad-platform-db.workspace = true
+bomcad-sales.workspace = true
 chrono.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true

@@ -349,17 +349,29 @@ pub async fn create_blanket_release(
 
 // ---------------------------------------------------------------- Quote Revisions & Lifecycle
 
+#[derive(Deserialize)]
+pub struct QuoteHistoryQuery {
+    pub company: Option<String>,
+    pub utc_offset_minutes: Option<i16>,
+}
+
+impl QuerySchema for QuoteHistoryQuery {
+    fn query_params(reg: &mut SchemaRegistry) -> Vec<QueryParamSpec> {
+        vec![qparam("company", String::schema(reg)), qparam("utc_offset_minutes", i32::schema(reg))]
+    }
+}
+
 pub async fn get_quote_revisions(
     ctx: TenantContext,
     PathParams(path): PathParams<CrmIdPath>,
-    QueryParams(q): QueryParams<CompanyQuery>,
+    QueryParams(q): QueryParams<QuoteHistoryQuery>,
 ) -> ApiResult<JsonValue> {
     let members = load_crm_members(&ctx)?;
     let crm = CrmContext {
         actor: ctx.actor(),
         members: &members,
     };
-    let data = CrmEngine::get_quote_revisions(&ctx.db, &crm, &path.id, q.company.as_deref())?;
+    let data = CrmEngine::get_quote_revisions(&ctx.db, &crm, &path.id, q.company.as_deref(), q.utc_offset_minutes)?;
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
 }
 
@@ -652,6 +664,10 @@ impl_object_schema!(QuoteLineOverrideInput, "QuoteLineOverrideInput", {
 });
 
 impl_object_schema!(ReviseQuoteRequest, "ReviseQuoteRequest", {
+    "utc_offset_minutes": Option<i32> => opt,
+    "offer_key": Option<String> => opt,
+    "customer_request": Option<String> => opt,
+    "proposed_lines": Option<Vec<JsonValue>> => opt,
     "company": Option<String> => opt,
     "title": Option<String> => opt,
     "notes": Option<String> => opt,
@@ -662,6 +678,8 @@ impl_object_schema!(ReviseQuoteRequest, "ReviseQuoteRequest", {
 });
 
 impl_object_schema!(QuoteActionRequest, "QuoteActionRequest", {
+    "utc_offset_minutes": Option<i32> => opt,
+    "offer_key": Option<String> => opt,
     "company": Option<String> => opt,
     "recipient_email": Option<String> => opt,
     "customer_po": Option<String> => opt,

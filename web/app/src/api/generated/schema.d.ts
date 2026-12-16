@@ -7171,9 +7171,11 @@ export type components = {
             company?: string | null;
             customer_po?: string | null;
             notes?: string | null;
+            offer_key?: string | null;
             reason?: string | null;
             recipient_email?: string | null;
             selected_qty?: (string | number) | null;
+            utc_offset_minutes?: number | null;
         };
         QuoteLineOverrideInput: {
             description: string;
@@ -7449,11 +7451,15 @@ export type components = {
         };
         ReviseQuoteRequest: {
             company?: string | null;
+            customer_request?: string | null;
             lines?: components["schemas"]["QuoteLineOverrideInput"][] | null;
             notes?: string | null;
+            offer_key?: string | null;
+            proposed_lines?: unknown[] | null;
             reason?: string | null;
             tax_amount?: (string | number) | null;
             title?: string | null;
+            utc_offset_minutes?: number | null;
             valid_until?: string | null;
         };
         /** @enum {string} */
@@ -10402,6 +10408,7 @@ export interface operations {
         parameters: {
             query?: {
                 company?: string;
+                utc_offset_minutes?: number;
             };
             header?: never;
             path: {

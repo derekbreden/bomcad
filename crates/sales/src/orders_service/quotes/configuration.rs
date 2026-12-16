@@ -87,20 +87,20 @@ pub(super) fn order_dates(
     selected_qty: Decimal,
     revision: Option<&RevisionOrder<'_>>,
 ) -> SalesOrdersResult<(NaiveDate, NaiveDate)> {
-    if let (Some(reviewed), Some(chosen)) = (
-        revision.and_then(|r| r.requested),
-        request.requested_ship_date,
-    ) && reviewed != chosen
-    {
-        return Err(SalesOrdersError::Validation(format!(
-            "This revision was accepted for {reviewed}. Keep that date or revise the quote."
-        )));
-    }
     let quoted = quote
         .lines
         .first()
         .and_then(|line| line.configuration_json.as_ref())
         .and_then(|cfg| cfg["requested_ship_date"].as_str());
+    let quoted = parse_date_opt(quoted, "requested ship date")?;
+    let accepted = revision.and_then(|r| r.requested).or(quoted.filter(|_| quote.status == QuoteStatus::Approved));
+    if let (Some(reviewed), Some(chosen)) = (accepted, request.requested_ship_date)
+        && reviewed != chosen
+    {
+        return Err(SalesOrdersError::Validation(format!(
+            "This offer was accepted for {reviewed}. Keep that date or prepare a new quote."
+        )));
+    }
     let days = quote
         .qty_options
         .iter()
@@ -109,7 +109,7 @@ pub(super) fn order_dates(
         .map_or(lead_days, |n| n.max(1) as i64);
     let due = request
         .requested_ship_date
-        .or(parse_date_opt(quoted, "requested ship date")?)
+        .or(quoted)
         .unwrap_or_else(|| today + chrono::Duration::days(days));
     if due < today {
         return Err(SalesOrdersError::Validation(

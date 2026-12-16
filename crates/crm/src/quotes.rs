@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use bomcad_books::{de_decimal_flex, de_opt_decimal_flex};
+use bomcad_erp_core::calendar::business_date;
 use bomcad_erp_core::{
     Actor, CompanyCode, ErpError, ErpResult, EventEnvelope, EventFilter, EventStore, PartId, Unit,
 };
@@ -9,6 +10,7 @@ use bomcad_master::{
     StoredEntity,
 };
 use bomcad_platform_db::TenantDb;
+use bomcad_sales::orders_service::quotes::reply;
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -16,8 +18,7 @@ use serde_json::{Value, json};
 
 use crate::CrmEngine;
 use crate::shared::{
-    CRM_WRITER_ID, CrmContext, ensure_scope, fmt_2dp, parse_naive_date, round_2dp, today_utc,
-    trim_opt,
+    CRM_WRITER_ID, CrmContext, ensure_scope, fmt_2dp, parse_naive_date, round_2dp, trim_opt,
 };
 
 pub const AGG_QUOTE_LIFECYCLE: &str = "crm_quote_lifecycle";
@@ -32,6 +33,8 @@ struct QuoteRevisedEventPayload {
     revision_number: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    customer_request: Option<String>,
     revised_by: String,
     revised_at: DateTime<Utc>,
 }
@@ -82,6 +85,10 @@ pub struct QuoteLineOverrideInput {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ReviseQuoteRequest {
+    pub utc_offset_minutes: Option<i16>,
+    pub offer_key: Option<String>,
+    pub customer_request: Option<String>,
+    pub proposed_lines: Option<Vec<QuoteLineRecord>>,
     #[serde(default)]
     pub company: Option<String>,
     #[serde(default)]
@@ -100,6 +107,8 @@ pub struct ReviseQuoteRequest {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct QuoteActionRequest {
+    pub utc_offset_minutes: Option<i16>,
+    pub offer_key: Option<String>,
     #[serde(default)]
     pub company: Option<String>,
     #[serde(default)]
@@ -163,7 +172,9 @@ impl CrmEngine {
         ctx: &CrmContext<'_>,
         quote_id: &str,
         company: Option<&str>,
+        utc_offset_minutes: Option<i16>,
     ) -> ErpResult<Value> {
+        let today = business_date(Utc::now(), utc_offset_minutes);
         let target = load_quote_stored(db, ctx.actor, company, quote_id)?;
         let company = target.data.company.clone();
         ensure_scope(ctx.actor, &company, None, "read_quote_revisions")?;
@@ -196,7 +207,7 @@ impl CrmEngine {
             .iter()
             .rev()
             .find(|(_, q)| {
-                effective_quote_lifecycle_status(q, lifecycle_map.get(&q.id)) != "superseded"
+                effective_quote_lifecycle_status(q, lifecycle_map.get(&q.id), today) != "superseded"
             })
             .map(|(_, q)| q.id.clone());
 
@@ -204,7 +215,7 @@ impl CrmEngine {
             .iter()
             .map(|(rev_no, q)| {
                 let meta = lifecycle_map.get(&q.id);
-                let lc_status = effective_quote_lifecycle_status(q, meta);
+                let lc_status = effective_quote_lifecycle_status(q, meta, today);
                 let subtotal = quote_subtotal(q);
                 let grand_total = subtotal.map(|amount| round_2dp(amount + q.tax_amount));
                 json!({
@@ -254,8 +265,12 @@ impl CrmEngine {
         ensure_scope(ctx.actor, &company, None, "revise_quote")?;
 
         let lifecycle_map = load_quote_lifecycle_map(db, &company)?;
-        let current_status =
-            effective_quote_lifecycle_status(&source.data, lifecycle_map.get(&source.data.id));
+        let today = business_date(Utc::now(), req.utc_offset_minutes);
+        let current_status = effective_quote_lifecycle_status(
+            &source.data,
+            lifecycle_map.get(&source.data.id),
+            today,
+        );
         if current_status == "converted" {
             return Err(ErpError::Validation(
                 "converted quotes are finalized and cannot be revised".into(),
@@ -300,12 +315,12 @@ impl CrmEngine {
         let next_rev = max_rev + 1;
         let new_quote_id = format!("{base_id}-R{next_rev}");
 
-        let today = today_utc();
         let mut new_quote = source.data.clone();
         new_quote.id = new_quote_id;
         new_quote.status = QuoteStatus::Draft;
         new_quote.quote_date = today;
         new_quote.approved_at = None;
+        new_quote.approval_token = None;
         new_quote.converted_so_id = None;
         new_quote.converted_invoice_ids.clear();
         if new_quote
@@ -341,7 +356,32 @@ impl CrmEngine {
             }
             new_quote.tax_amount = round_2dp(tax);
         }
-        if let Some(line_overrides) = req.lines {
+        let customer_request = trim_opt(req.customer_request.as_deref());
+        if req.proposed_lines.is_some() || req.offer_key.is_some() || customer_request.is_some() {
+            let invalid = || {
+                ErpError::Validation(
+                    "Start the revised offer from a current customer reply.".into(),
+                )
+            };
+            if current_status != "sent"
+                || source.data.status != QuoteStatus::Sent
+                || req.lines.is_some()
+                || req.tax_amount.is_some()
+                || customer_request.as_ref().is_none_or(|msg| msg.len() > 8192)
+                || new_quote.valid_until.is_some_and(|d| d < today)
+            {
+                return Err(invalid());
+            }
+            reply::check_offer(
+                db,
+                &source.data,
+                req.offer_key.as_deref().ok_or_else(invalid)?,
+            )?;
+            let lines = req.proposed_lines.ok_or_else(invalid)?;
+            new_quote.lines = reply::proposed_lines(db, &source.data, lines, today)?;
+            new_quote.mode = QuoteMode::StandardLines;
+            new_quote.qty_options.clear();
+        } else if let Some(line_overrides) = req.lines {
             if line_overrides.is_empty() {
                 return Err(ErpError::Validation(
                     "quote lines override must contain at least one line".into(),
@@ -389,16 +429,11 @@ impl CrmEngine {
         let mut prior_quote = source.data.clone();
         prior_quote.status = QuoteStatus::Declined;
 
-        let saved_new = db.with_writer_tx(|tx| {
-            MasterStore::update(tx, &prior_quote, source.version)?;
-            let created = MasterStore::create(tx, &new_quote)?;
-            Ok(created.data)
-        })?;
-
         let rev_payload = QuoteRevisedEventPayload {
             base_quote_id: base_id.clone(),
             previous_quote_id: source.data.id.clone(),
-            new_quote_id: saved_new.id.clone(),
+            new_quote_id: new_quote.id.clone(),
+            customer_request,
             revision_number: next_rev,
             reason: trim_opt(req.reason.as_deref()),
             revised_by: ctx.actor.id.clone(),
@@ -415,7 +450,12 @@ impl CrmEngine {
             EV_QUOTE_REVISED,
             serde_json::to_value(&rev_payload)?,
         );
-        db.append(&[ev])?;
+        let saved_new = db.with_writer_tx(|tx| {
+            MasterStore::update(tx, &prior_quote, source.version)?;
+            let created = MasterStore::create(tx, &new_quote)?;
+            TenantDb::append_events_in_tx(tx, &[ev])?;
+            Ok(created.data)
+        })?;
 
         Ok(json!({
             "previous_quote_id": source.data.id,
@@ -437,8 +477,12 @@ impl CrmEngine {
         ensure_scope(ctx.actor, &company, None, "send_quote")?;
 
         let lifecycle_map = load_quote_lifecycle_map(db, &company)?;
-        let current =
-            effective_quote_lifecycle_status(&stored.data, lifecycle_map.get(&stored.data.id));
+        let today = business_date(Utc::now(), req.utc_offset_minutes);
+        let current = effective_quote_lifecycle_status(
+            &stored.data,
+            lifecycle_map.get(&stored.data.id),
+            today,
+        );
         if current != "draft" {
             return Err(ErpError::Validation(format!(
                 "only draft quotes can be sent (quote '{}' is currently '{}')",
@@ -446,19 +490,22 @@ impl CrmEngine {
             )));
         }
 
+        if let Some(expected) = req.offer_key.as_deref() {
+            reply::check_offer(db, &stored.data, expected)?;
+        }
         let mut updated = stored.data.clone();
         updated.status = QuoteStatus::Sent;
-        let saved =
-            db.with_writer_tx(|tx| Ok(MasterStore::update(tx, &updated, stored.version)?.data))?;
 
         let now = Utc::now();
         let recipient_email = trim_opt(req.recipient_email.as_deref());
-        append_quote_lifecycle_event(
+        let saved = save_transition(
             db,
             &company,
             &ctx.actor.id,
+            &updated,
+            stored.version,
             QuoteLifecycleEventPayload {
-                quote_id: saved.id.clone(),
+                quote_id: updated.id.clone(),
                 from_status: current.to_string(),
                 to_status: "sent".to_string(),
                 customer_po: None,
@@ -489,8 +536,12 @@ impl CrmEngine {
         ensure_scope(ctx.actor, &company, None, "accept_quote")?;
 
         let lifecycle_map = load_quote_lifecycle_map(db, &company)?;
-        let current =
-            effective_quote_lifecycle_status(&stored.data, lifecycle_map.get(&stored.data.id));
+        let today = business_date(Utc::now(), req.utc_offset_minutes);
+        let current = effective_quote_lifecycle_status(
+            &stored.data,
+            lifecycle_map.get(&stored.data.id),
+            today,
+        );
         if current != "sent" {
             return Err(ErpError::Validation(format!(
                 "only sent quotes can be accepted (quote '{}' is currently '{}')",
@@ -498,7 +549,7 @@ impl CrmEngine {
             )));
         }
         if let Some(valid_until) = stored.data.valid_until
-            && valid_until < today_utc()
+            && valid_until < today
         {
             return Err(ErpError::Validation(format!(
                 "quote '{}' expired on {valid_until} and cannot be accepted; create a new revision instead",
@@ -507,19 +558,22 @@ impl CrmEngine {
         }
 
         let now = Utc::now();
+        if let Some(expected) = req.offer_key.as_deref() {
+            reply::check_offer(db, &stored.data, expected)?;
+        }
         let mut updated = stored.data.clone();
         accept_quantity(&mut updated, req.selected_qty)?;
         updated.status = QuoteStatus::Approved;
         updated.approved_at = Some(now);
-        let saved =
-            db.with_writer_tx(|tx| Ok(MasterStore::update(tx, &updated, stored.version)?.data))?;
 
-        append_quote_lifecycle_event(
+        let saved = save_transition(
             db,
             &company,
             &ctx.actor.id,
+            &updated,
+            stored.version,
             QuoteLifecycleEventPayload {
-                quote_id: saved.id.clone(),
+                quote_id: updated.id.clone(),
                 from_status: current.to_string(),
                 to_status: "accepted".to_string(),
                 customer_po: trim_opt(req.customer_po.as_deref()),
@@ -549,8 +603,12 @@ impl CrmEngine {
         ensure_scope(ctx.actor, &company, None, "expire_quote")?;
 
         let lifecycle_map = load_quote_lifecycle_map(db, &company)?;
-        let current =
-            effective_quote_lifecycle_status(&stored.data, lifecycle_map.get(&stored.data.id));
+        let today = business_date(Utc::now(), req.utc_offset_minutes);
+        let current = effective_quote_lifecycle_status(
+            &stored.data,
+            lifecycle_map.get(&stored.data.id),
+            today,
+        );
         if !matches!(current, "draft" | "sent") {
             return Err(ErpError::Validation(format!(
                 "only draft or sent quotes can be expired (quote '{}' is currently '{}')",
@@ -558,18 +616,21 @@ impl CrmEngine {
             )));
         }
 
+        if let Some(expected) = req.offer_key.as_deref() {
+            reply::check_offer(db, &stored.data, expected)?;
+        }
         let mut updated = stored.data.clone();
         updated.status = QuoteStatus::Declined;
-        let saved =
-            db.with_writer_tx(|tx| Ok(MasterStore::update(tx, &updated, stored.version)?.data))?;
 
         let now = Utc::now();
-        append_quote_lifecycle_event(
+        let saved = save_transition(
             db,
             &company,
             &ctx.actor.id,
+            &updated,
+            stored.version,
             QuoteLifecycleEventPayload {
-                quote_id: saved.id.clone(),
+                quote_id: updated.id.clone(),
                 from_status: current.to_string(),
                 to_status: "expired".to_string(),
                 customer_po: None,
@@ -589,13 +650,28 @@ impl CrmEngine {
     }
 }
 
-fn append_quote_lifecycle_event(
+fn save_transition(
     db: &TenantDb,
     company: &CompanyCode,
     actor_id: &str,
+    updated: &QuoteEstimateRecord,
+    version: u64,
     payload: QuoteLifecycleEventPayload,
-) -> ErpResult<()> {
-    let ev = EventEnvelope::new(
+) -> ErpResult<QuoteEstimateRecord> {
+    let event = lifecycle_event(company, actor_id, payload)?;
+    db.with_writer_tx(|tx| {
+        let saved = MasterStore::update(tx, updated, version)?.data;
+        TenantDb::append_events_in_tx(tx, &[event])?;
+        Ok(saved)
+    })
+}
+
+fn lifecycle_event(
+    company: &CompanyCode,
+    actor_id: &str,
+    payload: QuoteLifecycleEventPayload,
+) -> ErpResult<EventEnvelope> {
+    Ok(EventEnvelope::new(
         company.clone(),
         None,
         actor_id,
@@ -604,9 +680,7 @@ fn append_quote_lifecycle_event(
         &payload.quote_id,
         EV_QUOTE_LIFECYCLE_CHANGED,
         serde_json::to_value(&payload)?,
-    );
-    db.append(&[ev])?;
-    Ok(())
+    ))
 }
 
 fn list_company_quotes(
@@ -727,6 +801,7 @@ fn load_quote_lifecycle_map(
 fn effective_quote_lifecycle_status<'a>(
     q: &QuoteEstimateRecord,
     meta: Option<&'a QuoteLifecycleMeta>,
+    today: chrono::NaiveDate,
 ) -> &'a str {
     if q.status == QuoteStatus::Converted || q.converted_so_id.is_some() {
         return "converted";
@@ -737,7 +812,7 @@ fn effective_quote_lifecycle_status<'a>(
     if matches!(base, "converted" | "superseded" | "declined") {
         return base;
     }
-    if q.valid_until.is_some_and(|d| d < today_utc()) {
+    if q.valid_until.is_some_and(|d| d < today) {
         return "expired";
     }
     base
@@ -769,18 +844,28 @@ fn load_quote_stored(
 mod tests {
     use super::*;
 
+    fn append_quote_lifecycle_event(
+        db: &TenantDb,
+        company: &CompanyCode,
+        actor: &str,
+        payload: QuoteLifecycleEventPayload,
+    ) -> ErpResult<()> {
+        db.append(&[lifecycle_event(company, actor, payload)?])?;
+        Ok(())
+    }
+
     fn seed_quote(
         db: &TenantDb,
         quote_id: &str,
         status: QuoteStatus,
         converted_so_id: Option<&str>,
     ) {
-        let future_valid = today_utc() + chrono::Duration::days(30);
+        let future_valid = business_date(Utc::now(), None) + chrono::Duration::days(30);
         let quote: QuoteEstimateRecord = serde_json::from_value(json!({
             "id": quote_id,
             "company": "US01",
             "customer_id": "CUST-01",
-            "quote_date": today_utc(),
+            "quote_date": business_date(Utc::now(), None),
             "valid_until": future_valid,
             "title": format!("Quote {quote_id}"),
             "status": status,
@@ -802,6 +887,166 @@ mod tests {
             Ok(())
         })
         .expect("seed quote");
+    }
+
+    fn sales_view(db: &TenantDb, actor: &Actor, id: &str) -> Value {
+        use bomcad_sales::orders_service::{
+            SalesOrdersCaller,
+            quotes::{ListSalesQuotesQuery, list_quotes},
+        };
+        let result = list_quotes(
+            db,
+            SalesOrdersCaller {
+                actor,
+                is_agent: false,
+            },
+            ListSalesQuotesQuery {
+                company: Some("US01".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        result.data["quotes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|q| q["id"] == id)
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn a_reply_can_be_recorded_through_the_last_day_at_the_selling_desk() {
+        let db = TenantDb::open_in_memory().unwrap();
+        let actor = Actor::system_admin("sales");
+        let ctx = CrmContext {
+            actor: &actor,
+            members: &[],
+        };
+        let id = "QT-TODAY";
+        seed_quote(&db, id, QuoteStatus::Sent, None);
+        let west = Some(-720);
+        let east = Some(840);
+        let date = business_date(Utc::now(), west);
+        db.with_writer_tx(|tx| {
+            let prior = MasterStore::get::<QuoteEstimateRecord>(tx, id)?.unwrap();
+            let mut quote = prior.data;
+            quote.quote_date = date;
+            quote.valid_until = Some(date);
+            MasterStore::update(tx, &quote, prior.version)?;
+            Ok(())
+        })
+        .unwrap();
+        let answer = |utc_offset_minutes| {
+            CrmEngine::accept_quote(
+                &db,
+                &ctx,
+                id,
+                QuoteActionRequest {
+                    utc_offset_minutes,
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(answer(east).is_err());
+        assert!(answer(west).is_ok());
+    }
+
+    #[test]
+    fn a_reply_identifies_the_offer_even_after_sending_and_excludes_changed_prices() {
+        let db = TenantDb::open_in_memory().unwrap();
+        let actor = Actor::system_admin("sales");
+        let ctx = CrmContext {
+            actor: &actor,
+            members: &[],
+        };
+        let id = "QT-BUYER";
+        seed_quote(&db, id, QuoteStatus::Draft, None);
+        let before = sales_view(&db, &actor, id);
+        let action = || QuoteActionRequest {
+            offer_key: Some(before["offer_key"].as_str().unwrap().into()),
+            ..Default::default()
+        };
+        CrmEngine::send_quote(&db, &ctx, id, action()).unwrap();
+        assert_eq!(
+            sales_view(&db, &actor, id)["offer_key"],
+            before["offer_key"]
+        );
+        db.with_writer_tx(|tx| {
+            let prior = MasterStore::get::<QuoteEstimateRecord>(tx, id)?.unwrap();
+            let mut changed = prior.data;
+            changed.lines[0].unit_price += Decimal::ONE;
+            changed.lines[0].line_total += Decimal::from(5);
+            MasterStore::update(tx, &changed, prior.version)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_ne!(
+            sales_view(&db, &actor, id)["offer_key"],
+            before["offer_key"]
+        );
+        assert!(CrmEngine::accept_quote(&db, &ctx, id, action()).is_err());
+        assert_eq!(sales_view(&db, &actor, id)["status"], "sent");
+    }
+
+    #[test]
+    fn a_counteroffer_becomes_a_distinct_draft_with_no_po_or_stale_acceptance() {
+        let db = TenantDb::open_in_memory().unwrap();
+        let actor = Actor::system_admin("sales");
+        let ctx = CrmContext {
+            actor: &actor,
+            members: &[],
+        };
+        let id = "QT-PROPOSAL";
+        seed_quote(&db, id, QuoteStatus::Sent, None);
+        let before = sales_view(&db, &actor, id);
+        let proposal = || {
+            let mut line: QuoteLineRecord =
+                serde_json::from_value(before["lines"][0].clone()).unwrap();
+            line.qty = Decimal::from(10);
+            line.unit_price = Decimal::from(129);
+            line.line_total = Decimal::from(1290);
+            ReviseQuoteRequest {
+                offer_key: Some(before["offer_key"].as_str().unwrap().into()),
+                customer_request: Some("June asks for ten at 125".into()),
+                proposed_lines: Some(vec![line]),
+                ..Default::default()
+            }
+        };
+        let mut wrong = proposal();
+        wrong.offer_key = Some("another offer".into());
+        assert!(CrmEngine::revise_quote(&db, &ctx, id, wrong).is_err());
+        let mut wrong = proposal();
+        wrong.proposed_lines.as_mut().unwrap()[0].qty = Decimal::from(11);
+        assert!(CrmEngine::revise_quote(&db, &ctx, id, wrong).is_err());
+        let result = CrmEngine::revise_quote(&db, &ctx, id, proposal()).unwrap();
+        assert!(CrmEngine::revise_quote(&db, &ctx, id, proposal()).is_err());
+        assert!(CrmEngine::accept_quote(&db, &ctx, id, QuoteActionRequest::default()).is_err());
+        let next = result["quote"]["id"].as_str().unwrap();
+        assert_eq!(next, "QT-PROPOSAL-R2");
+        let first = sales_view(&db, &actor, id);
+        assert_eq!(first["lifecycle_status"], "superseded");
+        assert_eq!(first["superseded_by_quote_id"], next);
+        assert_eq!(first["lines"], before["lines"]);
+        let current = sales_view(&db, &actor, next);
+        assert_eq!(current["previous_quote_id"], id);
+        assert_eq!(current["customer_request"], "June asks for ten at 125");
+        assert_eq!(current["status"], "draft");
+        assert!(current["customer_po"].is_null() && current["notes"].is_null());
+        assert_eq!(current["lines"][0]["qty"], "10");
+        assert_ne!(current["offer_key"], before["offer_key"]);
+        CrmEngine::send_quote(&db, &ctx, next, QuoteActionRequest::default()).unwrap();
+        let accept = |offer: &Value| QuoteActionRequest {
+            offer_key: Some(offer["offer_key"].as_str().unwrap().into()),
+            customer_po: Some("PO-105".into()),
+            notes: Some("June Moreno".into()),
+            ..Default::default()
+        };
+        assert!(CrmEngine::accept_quote(&db, &ctx, next, accept(&before)).is_err());
+        CrmEngine::accept_quote(&db, &ctx, next, accept(&current)).unwrap();
+        let awarded = sales_view(&db, &actor, next);
+        assert_eq!(awarded["customer_po"], "PO-105");
+        assert_eq!(awarded["buyer_note"], "June Moreno");
     }
 
     #[test]
@@ -842,7 +1087,7 @@ mod tests {
                 },
             )
         };
-        let history = CrmEngine::get_quote_revisions(&db, &ctx, id, None).unwrap();
+        let history = CrmEngine::get_quote_revisions(&db, &ctx, id, None, None).unwrap();
         assert!(history["revisions"][0]["grand_total"].is_null());
         assert_eq!(history["revisions"][0]["option_count"], 3);
         assert!(accept(None).is_err());
@@ -906,7 +1151,7 @@ mod tests {
         }
 
         for qid in ["QT-CONV-BOTH", "QT-CONV-SO-ONLY", "QT-CONV-STATUS-ONLY"] {
-            let chain = CrmEngine::get_quote_revisions(&db, &ctx, qid, Some("US01"))
+            let chain = CrmEngine::get_quote_revisions(&db, &ctx, qid, Some("US01"), None)
                 .expect("load quote revisions");
             assert_eq!(
                 chain["revisions"][0]["lifecycle_status"], "converted",
@@ -952,7 +1197,7 @@ mod tests {
             members: &[],
         };
         let company = CompanyCode::new("US01");
-        let today = today_utc();
+        let today = business_date(Utc::now(), None);
         let expired_date = today - chrono::Duration::days(5);
         let expected_fresh_valid = (today + chrono::Duration::days(30)).to_string();
 
@@ -999,8 +1244,9 @@ mod tests {
         )
         .expect("append accepted lifecycle event");
 
-        let chain_before = CrmEngine::get_quote_revisions(&db, &ctx, "QT-ACC-EXP", Some("US01"))
-            .expect("load revisions before revise");
+        let chain_before =
+            CrmEngine::get_quote_revisions(&db, &ctx, "QT-ACC-EXP", Some("US01"), None)
+                .expect("load revisions before revise");
         assert_eq!(chain_before["revisions"][0]["lifecycle_status"], "expired");
 
         let revised = CrmEngine::revise_quote(
@@ -1019,8 +1265,9 @@ mod tests {
         assert_eq!(revised["quote"]["valid_until"], expected_fresh_valid);
 
         // Superseded revision stays superseded even when its valid_until is in the past.
-        let chain_after = CrmEngine::get_quote_revisions(&db, &ctx, "QT-ACC-EXP-R2", Some("US01"))
-            .expect("load revisions after revise");
+        let chain_after =
+            CrmEngine::get_quote_revisions(&db, &ctx, "QT-ACC-EXP-R2", Some("US01"), None)
+                .expect("load revisions after revise");
         assert_eq!(
             chain_after["revisions"][0]["lifecycle_status"],
             "superseded"

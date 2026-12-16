@@ -4,6 +4,7 @@
 mod alternatives;
 mod configuration;
 mod history;
+pub mod reply;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -435,9 +436,12 @@ pub(crate) fn quote_rows(
 ) -> ErpResult<Vec<Value>> {
     let today = business_date(Utc::now(), utc_offset_minutes);
     let statuses = history::read(db, company)?;
+    let mut terms = reply::Terms::load(db, company)?;
     quotes
         .into_iter()
         .map(|mut quote| {
+            let mut row = serde_json::to_value(&quote)?;
+            terms.project(db, &quote, &mut row)?;
             for option in &mut quote.qty_options {
                 option.unit_price = production_unit_price(option);
             }
@@ -446,13 +450,10 @@ pub(crate) fn quote_rows(
                 statuses.get(&quote.id).map(|event| event.status.as_str()),
                 today,
             );
-            let mut row = serde_json::to_value(&quote)?;
+            row["qty_options"] = json!(quote.qty_options);
             row["lifecycle_status"] = Value::String(status);
-            if let Some(po) = statuses.get(&quote.id).and_then(|event| event.customer_po.as_ref()) {
-                row["customer_po"] = json!(po);
-            }
-            if let Some(sender) = statuses.get(&quote.id).and_then(|event| event.sent_by.as_ref()) {
-                row["sent_by"] = json!(sender);
+            if let Some(history) = statuses.get(&quote.id) {
+                history.describe(&mut row);
             }
             Ok(row)
         })

@@ -39,3 +39,26 @@ fn a_customer_reply_keeps_the_salesperson_who_sent_the_quote() {
         assert_eq!(quote["customer_po"], "PO-91");
     }
 }
+
+#[test]
+fn accepted_ship_date_holds_for_standard_quotes_too() {
+    let db = seed_quote_fixture("QT-ACCEPTED");
+    let mut quote = db
+        .with_reader(|c| MasterStore::get::<QuoteEstimateRecord>(c, "QT-ACCEPTED"))
+        .unwrap()
+        .unwrap()
+        .data;
+    let today = business_date(Utc::now(), None);
+    let due = today + chrono::Duration::days(11);
+    quote.status = QuoteStatus::Approved;
+    quote.lines[0].configuration_json = Some(json!({"requested_ship_date":due}));
+    let mut req = default_award_req();
+    assert_eq!(
+        configuration::order_dates(&quote, &req, today, 14, Decimal::from(5), None)
+            .unwrap()
+            .0,
+        due
+    );
+    req.requested_ship_date = Some(due + chrono::Duration::days(2));
+    assert!(configuration::order_dates(&quote, &req, today, 14, Decimal::from(5), None).is_err());
+}

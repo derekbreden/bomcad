@@ -3061,31 +3061,31 @@ export const bomcadApi = {
 
   listQuoteRevisions: (tenant: string, quoteId: string) =>
     apiRequest<Record<string, unknown>>(
-      `/tenants/${encodeURIComponent(tenant)}/crm/quotes/${encodeURIComponent(quoteId)}/revisions`,
+      `/tenants/${encodeURIComponent(tenant)}/crm/quotes/${encodeURIComponent(quoteId)}/revisions`, { query: withLocalDay() },
     ),
 
   reviseQuote: (tenant: string, quoteId: string, payload?: Record<string, unknown>) =>
     apiRequest<Record<string, unknown>>(
       `/tenants/${encodeURIComponent(tenant)}/crm/quotes/${encodeURIComponent(quoteId)}/revise`,
-      { method: "POST", body: payload ?? {} },
+      { method: "POST", body: withLocalDay(payload) },
     ),
 
   sendQuote: (tenant: string, quoteId: string, payload?: Record<string, unknown>) =>
     apiRequest<Record<string, unknown>>(
       `/tenants/${encodeURIComponent(tenant)}/crm/quotes/${encodeURIComponent(quoteId)}/send`,
-      { method: "POST", body: payload ?? {} },
+      { method: "POST", body: withLocalDay(payload) },
     ),
 
   acceptQuote: (tenant: string, quoteId: string, payload?: Record<string, unknown>) =>
     apiRequest<Record<string, unknown>>(
       `/tenants/${encodeURIComponent(tenant)}/crm/quotes/${encodeURIComponent(quoteId)}/accept`,
-      { method: "POST", body: payload ?? {} },
+      { method: "POST", body: withLocalDay(payload) },
     ),
 
   expireQuote: (tenant: string, quoteId: string, payload?: Record<string, unknown>) =>
     apiRequest<Record<string, unknown>>(
       `/tenants/${encodeURIComponent(tenant)}/crm/quotes/${encodeURIComponent(quoteId)}/expire`,
-      { method: "POST", body: payload ?? {} },
+      { method: "POST", body: withLocalDay(payload) },
     ),
 
   listCrmRmas: (tenant: string, query?: Record<string, string | undefined>) =>

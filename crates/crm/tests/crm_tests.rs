@@ -433,7 +433,7 @@ fn crm_end_to_end_opportunities_activities_accounts_blankets_quotes_and_rmas() {
         .expect("accept r2");
     assert_eq!(accepted["lifecycle_status"], "accepted");
 
-    let chain = CrmEngine::get_quote_revisions(&db, &ctx, &r2_id, Some("US01")).expect("revisions");
+    let chain = CrmEngine::get_quote_revisions(&db, &ctx, &r2_id, Some("US01"), None).expect("revisions");
     assert_eq!(chain["total"], 2);
     assert_eq!(chain["active_revision_id"], "QT-1001-R2");
 

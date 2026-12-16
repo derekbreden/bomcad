@@ -4801,6 +4801,10 @@ components:
           anyOf:
             - type: string
             - type: "null"
+        offer_key:
+          anyOf:
+            - type: string
+            - type: "null"
         reason:
           anyOf:
             - type: string
@@ -4814,6 +4818,11 @@ components:
             - oneOf:
                 - type: string
                 - type: number
+            - type: "null"
+        utc_offset_minutes:
+          anyOf:
+            - format: int32
+              type: integer
             - type: "null"
       type: object
     QuoteLineOverrideInput:
@@ -5523,6 +5532,10 @@ components:
           anyOf:
             - type: string
             - type: "null"
+        customer_request:
+          anyOf:
+            - type: string
+            - type: "null"
         lines:
           anyOf:
             - items:
@@ -5532,6 +5545,15 @@ components:
         notes:
           anyOf:
             - type: string
+            - type: "null"
+        offer_key:
+          anyOf:
+            - type: string
+            - type: "null"
+        proposed_lines:
+          anyOf:
+            - items: {}
+              type: array
             - type: "null"
         reason:
           anyOf:
@@ -5546,6 +5568,11 @@ components:
         title:
           anyOf:
             - type: string
+            - type: "null"
+        utc_offset_minutes:
+          anyOf:
+            - format: int32
+              type: integer
             - type: "null"
         valid_until:
           anyOf:
@@ -10017,6 +10044,12 @@ paths:
           required: false
           schema:
             type: string
+        - in: query
+          name: utc_offset_minutes
+          required: false
+          schema:
+            format: int32
+            type: integer
       responses:
         "200":
           content:

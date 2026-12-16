@@ -623,6 +623,7 @@ dependencies = [
  "bomcad-ledger",
  "bomcad-master",
  "bomcad-platform-db",
+ "bomcad-sales",
  "chrono",
  "rust_decimal",
  "serde",

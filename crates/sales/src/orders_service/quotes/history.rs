@@ -4,8 +4,29 @@ use super::*;
 #[derive(Default)]
 pub(super) struct History {
     pub status: String,
-    pub customer_po: Option<String>,
-    pub sent_by: Option<String>,
+    customer_po: Option<String>,
+    sent_by: Option<String>,
+    buyer_note: Option<String>,
+    request: Option<String>,
+    predecessor: Option<String>,
+    replacement: Option<String>,
+}
+
+impl History {
+    pub(super) fn describe(&self, row: &mut Value) {
+        for (key, value) in [
+            ("customer_po", &self.customer_po),
+            ("sent_by", &self.sent_by),
+            ("buyer_note", &self.buyer_note),
+            ("customer_request", &self.request),
+            ("previous_quote_id", &self.predecessor),
+            ("superseded_by_quote_id", &self.replacement),
+        ] {
+            if let Some(value) = value {
+                row[key] = json!(value);
+            }
+        }
+    }
 }
 
 pub(super) fn read(db: &TenantDb, company: &CompanyCode) -> ErpResult<BTreeMap<String, History>> {
@@ -24,13 +45,16 @@ pub(super) fn read(db: &TenantDb, company: &CompanyCode) -> ErpResult<BTreeMap<S
         };
         match event.event_type.as_str() {
             CRM_EV_QUOTE_REVISED => {
-                for (key, status) in [
-                    ("previous_quote_id", "superseded"),
-                    ("new_quote_id", "draft"),
-                ] {
-                    if let Some(id) = field(key) {
-                        quotes.entry(id.into()).or_default().status = status.into();
-                    }
+                if let (Some(prior), Some(next)) =
+                    (field("previous_quote_id"), field("new_quote_id"))
+                {
+                    let previous = quotes.entry(prior.into()).or_default();
+                    previous.status = "superseded".into();
+                    previous.replacement = Some(next.into());
+                    let revision = quotes.entry(next.into()).or_default();
+                    revision.status = "draft".into();
+                    revision.predecessor = Some(prior.into());
+                    revision.request = field("customer_request").map(String::from);
                 }
             }
             CRM_EV_QUOTE_LIFECYCLE_CHANGED => {
@@ -42,6 +66,7 @@ pub(super) fn read(db: &TenantDb, company: &CompanyCode) -> ErpResult<BTreeMap<S
                     }
                     if row.status == "accepted" {
                         row.customer_po = field("customer_po").map(String::from);
+                        row.buyer_note = field("notes").map(String::from);
                     }
                 }
             }
