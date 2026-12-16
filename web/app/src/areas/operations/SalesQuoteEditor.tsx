@@ -186,12 +186,16 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
       && /^\d+(\.\d{1,2})?$/.test(chosen) && !lookup.isFetching;
     return { item, suggested, chosen, unit, total, valid, cost, currentCost, unitCost, lookup, invalidCost, recorded, stale };
   });
-  const subtotal = priced.reduce((sum, p) => sum + p.total, 0);
+  const pricedLines = priced.filter((line) => line.valid);
+  const complete = pricedLines.length === priced.length;
+  const subtotal = pricedLines.reduce((sum, line) => sum + line.total, 0);
+  const totalLabel = !complete && pricedLines.length > 0
+    ? "Priced lines subtotal"
+    : `${entries.length} ${entries.length === 1 ? "item" : "items"}`;
   const cost = quoteAmount(priced.reduce((sum, p) => sum + quoteAmount(p.cost), 0));
   const margin = subtotal > 0 && Number.isFinite(cost) ? (subtotal - cost) / subtotal * 100 : null;
   const checking = priced.some((p) => p.lookup.isFetching);
   const priceApproval = priced.some((p) => p.lookup.data?.requires_pricing_approval || p.lookup.data?.below_margin_floor);
-  const complete = priced.every((p) => p.valid);
   const issue = problem || offer?.issue || (needsSellerName && !sellerName.trim() ? "Enter your business name for the printed estimate."
     : !customer ? "Choose a customer." : validUntil < today ? "Choose a current or future date."
     : shipDate && shipDate < today ? "Choose today or a future ship date."
@@ -478,8 +482,8 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
       <aside className="sq-summary">
         <h2>{customer?.name || "Quote total"}</h2>
         {offer ? <OfferCosts offer={offer} extra={fixed} setExtra={setFixed} time={time} onTime={setTime}/> : <>
-        <strong className="sq-total">{complete ? formatMoney(subtotal) : "—"}</strong>
-        <small>{entries.length} {entries.length === 1 ? "item" : "items"} · before tax</small>
+        <strong className="sq-total">{pricedLines.length ? formatMoney(subtotal) : "—"}</strong>
+        <small>{totalLabel} · before tax</small>
         <CostSummary className="sq-margin">
           {serviceEstimate ? <summary>Costs and margin</summary> : <h3><LockKeyhole size={13} /> Internal estimate</h3>}
           {(study || budget) && <>

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { bomcadApi } from "../../api/client";
 import * as format from "../../lib/format";
@@ -147,6 +147,46 @@ it("keeps an estimate request before pricing and reopens it with its private not
   await waitFor(() => expect(screen.queryByRole("button", {name: "Garage workshop"})).not.toBeInTheDocument());
   expect(saved[0].follow_up_completed).toBe(true);
   expect(quoteWrites).toEqual([]);
+});
+
+it("keeps a priced Sales estimate subtotal visible until the rest of the lines are complete", async () => {
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const path = new URL(String(input), "http://localhost").pathname;
+    const customers = path.endsWith("/master/customers") ? [{ id: northstar.id, data: northstar }] : [];
+    return jsonResp({ ok: true, data: { items: customers, quotes: [], follow_ups: [] } });
+  });
+  renderLive("sparkline", "local_service", <SalesCpqView workspace="quotes" />, {
+    capabilities: { can_write_sales: true },
+  });
+  fireEvent.click(await screen.findByTestId("new-quote-btn"));
+  await screen.findByRole("option", { name: northstar.name });
+  fireEvent.change(screen.getByLabelText("Customer"), { target: { value: northstar.id } });
+  const summary = within(within(screen.getByTestId("standard-quote-builder")).getByRole("complementary"));
+  const save = summary.getByTestId("save-standard-quote-btn");
+  expect(summary.getByText("—", { selector: "strong" })).toBeVisible();
+  expect(save).toBeDisabled();
+
+  fireEvent.change(screen.getByLabelText("Description 1"), { target: { value: "Labor" } });
+  fireEvent.change(screen.getByTestId("quote-price-0"), { target: { value: "570.00" } });
+  expect(summary.getByText("$570.00")).toBeVisible();
+  expect(save).toBeEnabled();
+
+  fireEvent.click(screen.getByRole("button", { name: "Add a line" }));
+  fireEvent.change(screen.getByLabelText("Description 2"), { target: { value: "Materials" } });
+  expect(summary.getByText("$570.00")).toBeVisible();
+  expect(summary.getByText("Priced lines subtotal · before tax")).toBeVisible();
+  expect(save).toBeDisabled();
+
+  fireEvent.change(screen.getByTestId("quote-price-0"), { target: { value: "0" } });
+  expect(summary.getByText("$0.00")).toBeVisible();
+  expect(save).toBeDisabled();
+
+  fireEvent.change(screen.getByTestId("quote-price-0"), { target: { value: "570.00" } });
+  fireEvent.change(screen.getByTestId("quote-price-1"), { target: { value: "120.00" } });
+  expect(summary.getByText("$690.00")).toBeVisible();
+  expect(summary.getByText("2 items · before tax")).toBeVisible();
+  expect(summary.queryByText("Priced lines subtotal · before tax")).not.toBeInTheDocument();
+  expect(save).toBeEnabled();
 });
 
 it("uses the priced inquiry to create a saved document, then records delivery and acceptance only on confirmation", async () => {
