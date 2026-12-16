@@ -26,6 +26,8 @@ export function hasProposedAd({ list, proposedPosition }) {
   return proposedPosition > 0 && list?.[proposedPosition - 1]?.sponsored === true;
 }
 
+const isQueryWord = word => typeof word === "string" && /^[\p{L}\p{N}]+$/u.test(word);
+
 export function readSponsoredOffer(path) {
   const offer = JSON.parse(readFileSync(path, "utf8"));
   if (!Array.isArray(offer?.queryTerms) || !offer.queryTerms.length) {
@@ -33,17 +35,26 @@ export function readSponsoredOffer(path) {
   }
   const queryTerms = offer.queryTerms.map(term => {
     const alternatives = Array.isArray(term) ? term : [term];
-    if (!alternatives.length || alternatives.some(word => typeof word !== "string" || !/^[\p{L}\p{N}]+$/u.test(word))) {
+    if (!alternatives.length || !alternatives.every(isQueryWord)) {
       throw Error("Use a word or a group of alternative words for each query term.");
     }
     return alternatives.map(word => word.toLowerCase());
   });
-  return { queryTerms, result: searchResult({ ...offer, sponsored: true }) };
+  const { excludeTerms = [] } = offer;
+  if (!Array.isArray(excludeTerms) || !excludeTerms.every(isQueryWord)) {
+    throw Error("Use an array of whole words for excludeTerms.");
+  }
+  return {
+    queryTerms,
+    result: searchResult({ ...offer, sponsored: true }),
+    ...(excludeTerms.length ? { excludeTerms: excludeTerms.map(word => word.toLowerCase()) } : {}),
+  };
 }
 
 export function matchesSponsoredOffer(offer, query) {
   if (!offer) return false;
   const terms = new Set(query.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []);
+  if (offer.excludeTerms?.some(term => terms.has(term))) return false;
   return offer.queryTerms.every(alternatives => alternatives.some(term => terms.has(term)));
 }
 

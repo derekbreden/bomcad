@@ -308,6 +308,62 @@ test("A reader’s exact capture gets the first eligible sponsored offer", async
   assert.throws(() => readSponsoredOffer(path), /group of alternative words/);
 });
 
+test("Whole-word exclusions keep a stock-count offer out of explicit Square searches", async t => {
+  const dir = folder(t);
+  const file = join(dir, "offer.json");
+  const offer = {
+    title: "Count stock in Bomcad", url: origin + "opening-stock/",
+    queryTerms: ["inventory", ["count", "stock"]], excludeTerms: ["Square"],
+  };
+  writeFileSync(file, JSON.stringify(offer));
+  const configured = readSponsoredOffer(file);
+  assert.deepEqual(configured.excludeTerms, ["square"]);
+
+  const general = "inventory count for a small shop";
+  const square = "inventory count in SQUARE?";
+  const longerWord = "inventory stock in Squarespace";
+  const alternatives = [{ title: "Inventory counting guide", url: "https://inventory.example/count" }];
+  const capturedAt = "2026-12-16T17:29:00.000Z";
+  const room = Object.assign(Object.create(Room.prototype), {
+    state: { problems: [], paidSearch: true, sponsoredOffers: [configured] },
+    searchCaptures: [general, square, longerWord].map(query => ({ query, capturedAt, list: alternatives })),
+  });
+  async function searchFor(query) {
+    let response;
+    const url = search + "?q=" + encodeURIComponent(query);
+    await room.route({
+      request: () => ({ method: () => "GET", url: () => url, isNavigationRequest: () => true }),
+      fulfill: fulfilled => { response = fulfilled; },
+    });
+    assert.doesNotMatch(response.body, /Excluded terms|excludeTerms/);
+    return response.body;
+  }
+  for (const query of [general, longerWord]) {
+    assert.match(await searchFor(query), />Sponsored<[^]*Count stock in Bomcad[^]*Inventory counting guide/);
+  }
+  assert.doesNotMatch(await searchFor(square), />Sponsored<|Count stock in Bomcad/);
+  assert.equal(room.state.searches.at(-1).proposedPosition, undefined);
+  assert.deepEqual(room.state.searches.at(-1).list, alternatives);
+
+  const review = { ...reader(["Search"], "done"), ...room.state };
+  const html = readFileSync(report(dir, [{ dir: record(dir, review) }]), "utf8");
+  assert.match(html, /Count stock in Bomcad<\/strong><br>Required terms · inventory · count or stock<br>Excluded terms · square/);
+
+  const controlled = [...alternatives, configured.result];
+  room.searchCaptures = [{ query: square, capturedAt, list: controlled, proposedPosition: 2 }];
+  assert.match(await searchFor(square), /Inventory counting guide[^]*>Sponsored<[^]*Count stock in Bomcad/);
+  assert.deepEqual(room.state.searches.at(-1).list, controlled);
+
+  room.searchCaptures = [{ query: square, capturedAt, list: alternatives }];
+  room.state.sponsoredOffers = [{ queryTerms: configured.queryTerms, result: configured.result }];
+  assert.match(await searchFor(square), />Sponsored<[^]*Count stock in Bomcad/);
+
+  for (const excludeTerms of ["square", null, [["square"]], ["Square POS"], [""]]) {
+    writeFileSync(file, JSON.stringify({ ...offer, excludeTerms }));
+    assert.throws(() => readSponsoredOffer(file), /array of whole words for excludeTerms/);
+  }
+});
+
 const visit = {
   kind: "reader", person: "Jo", entry: "home", problems: [],
   intent: { today: "Today", query: "Parts", enough: "Answer", fallback: "Call" },

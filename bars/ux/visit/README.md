@@ -117,16 +117,18 @@ This `estimate-offer.json` file scopes a printable estimate offer.
 node bars/ux/visit.mjs Ray --live-search BROWSER --sponsored-offer estimate-offer.json
 ```
 
-The study matches whole words in any order and ignores case. Every term is required, and
-one word from each group of alternatives is enough. Here both “free electrician estimate
-template Mac” and “simple electrical estimate template Mac free” qualify. The reader’s
-exact query still supplies the other choices. The offer appears first among its captured
-results. Repeat `--sponsored-offer` to cover distinct needs in one name-only study. Where
-offers overlap, the first matching file supplies the sponsored result. A capture that
-already has a proposed result keeps that placement. For an
-isolated replay, supply the reader’s exact captures with `--search-results` in place of
-`--live-search`. The visit records each offer and its term groups so the report shows the
-study scope alongside what the reader actually searched for.
+The study matches whole words in any order and ignores case. Every term in `queryTerms`
+is required, and one word from each group of alternatives is enough. Here both “free
+electrician estimate template Mac” and “simple electrical estimate template Mac free” qualify.
+Add `"excludeTerms": ["square"]` to a stock-count offer for Bomcad's own records to skip
+that offer when the query includes the word “Square”. Each exclusion is a single word.
+
+The reader’s exact query supplies the other choices. The offer appears first among its
+captured results. Repeat `--sponsored-offer` to cover distinct needs in one name-only study.
+Where offers overlap, the first matching file supplies the sponsored result. A capture that
+already has a proposed result keeps that placement. For an isolated replay, supply the
+reader’s exact captures with `--search-results` in place of `--live-search`. The replay shows
+each offer’s required and excluded words alongside what the reader searched for.
 
 ## Measuring the loop
 

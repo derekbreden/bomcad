@@ -39,9 +39,10 @@ const badge = (label, value) => `<div><dt>${label}</dt><dd>${html(value)}</dd></
 
 function column(v, title, path, priority) {
   const { frames, report: r, build } = v;
-  const offerTerms = v.sponsoredOffers.map(({ result, queryTerms }) => {
+  const offerTerms = v.sponsoredOffers.map(({ result, queryTerms, excludeTerms }) => {
     const terms = queryTerms.map(group => group.join(" or ")).join(" · ");
-    return `<aside><strong>${html(result.title)}</strong><br>Required terms · ${html(terms)}</aside>`;
+    const excluded = excludeTerms?.length ? `<br>Excluded terms · ${html(excludeTerms.join(" · "))}` : "";
+    return `<aside><strong>${html(result.title)}</strong><br>Required terms · ${html(terms)}${excluded}</aside>`;
   });
   const searches = [...new Map(v.searches?.map(s => [s.query, s])).values()];
   const searchLabels = searches.some(s => s.capturedAt || s.unavailable) ? searches.map(search => {
