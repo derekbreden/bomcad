@@ -1,6 +1,7 @@
 import { SalesOrderPrint } from "./SalesOrderPrint";
 import { CounterSaleDrawer } from "./CounterSale";
 import { PickupDetails } from "./PickupDetails";
+import { PickupHandoff } from "./PickupPlan";
 import { computeOrderTotal, orderAmount, pickupSummary, type PickupReceipts, type PickupSummary } from "./orderAmounts";
 import { shopReceipts } from "./sampleCounter";
 import { orderCheckout, pickupHold, refreshShipment, type PickupCheckout } from "./counterCheckout";
@@ -102,7 +103,7 @@ import { acceptedShipDate, requestedShipDate, studyOf } from "./SalesStudy";
 import { follows, useQuoteCorrections } from "./quoteCorrections";
 import { leadDays, OrderDates, ProductionDates } from "./SalesSchedule";
 import { SalesQuoteEditor } from "./SalesQuoteEditor";
-import { recordSampleQuote, releaseSampleHold, sampleQuoteOrder, saveSampleOrder } from "./SalesSampleOrders";
+import { changeSampleHold, recordSampleQuote, sampleQuoteOrder, saveSampleOrder } from "./SalesSampleOrders";
 import { SampleShipment } from "./SampleShipment";
 import { repeatOrderKey } from "./repeatOffer";
 import { OrderMargin } from "./OrderMargin";
@@ -3732,7 +3733,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     if (releasingHold && (inBrowserSample || liveAuthenticated)) {
       setSubmittingCancel(true);
       try {
-        if (inBrowserSample) releaseSampleHold(queryClient, activeTenant, cancelTarget);
+        if (inBrowserSample) changeSampleHold(queryClient, activeTenant, cancelTarget, "release");
         else {
           await bomcadApi.cancelSalesOrder(activeTenant, cancelTarget.id, { reason: cancelReason.trim() || "Pickup hold released" });
           await refreshShipment(queryClient, activeTenant);
@@ -6383,7 +6384,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               orders: salesOrderEntries.map(e => e.data), quotes: unifiedQuotes, onOrder: openOrder, onQuote: openQuote,
             }}/>;
             if (hold) {
-              return <PickupDetails tenant={activeTenant} order={activeSelectedOrder} name={custName} customer={custObj}
+              return <PickupDetails key={activeSelectedOrder.id} tenant={activeTenant} order={activeSelectedOrder}
+                version={pickup?.current?.orderVersion ?? selectedSoEntry.version} name={custName} customer={custObj}
                 receipt={hold.receipt} exempt={account?.tax_exempt ?? readinessByOrder[activeSelectedOrder.id]?.tax_exempt}
                 offer={pickup?.offer} pending={!!pickup?.pending} busy={diagnosticsQuery.isFetching}
                 blockers={(activeDiagnostics?.blockers ?? []).filter(b => b.severity === "error").map(b => b.title)}
@@ -11306,6 +11308,9 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         <CounterSaleDrawer
           key={JSON.stringify([pickupTarget.key, pickupTarget.taxExempt])}
           pickup={pickupTarget}
+          handoff={activeSelectedOrder?.id === pickupTarget.orderId && pickupHold(activeSelectedOrder) ?
+            <PickupHandoff tenant={activeTenant} order={activeSelectedOrder} name={pickupTarget.customerName}
+              customer={customerMap.get(pickupTarget.customerId)} /> : undefined}
           current={pickup?.current}
           onReview={setPickupTarget}
           onClose={() => setPickupTarget(null)}

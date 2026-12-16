@@ -1804,7 +1804,7 @@ export const bomcadApi = {
   rescheduleSalesOrder: (
     tenant: string,
     id: string,
-    payload: RescheduleOrderRequest | Record<string, unknown>,
+    payload: OpenApiSchemas["RescheduleSalesOrderRequest"],
   ) =>
     apiRequest<Record<string, unknown>>(
       `/tenants/${encodeURIComponent(tenant)}/sales/orders/${encodeURIComponent(id)}/reschedule`,

@@ -3,7 +3,7 @@ import { HoldForPickup } from "./HoldForPickup";
 import { inBrowserSample } from "../../lib/browserSample";
 import { pickupAtCounter, printShopReceipt, sellAtCounter, sellBasket } from "./sampleCounter";
 import { counterKey, pendingSale, rememberSale, refreshShipment, samePickup, type PickupCheckout } from "./counterCheckout";
-import { useRef, useState } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
@@ -58,6 +58,7 @@ type Props = {
   onSaved: () => void;
 } | {
   pickup: PickupCheckout;
+  handoff?: ReactNode;
   current?: PickupCheckout;
   onReview: (current: PickupCheckout) => void;
 });
@@ -117,6 +118,7 @@ export function CounterSaleDrawer(props: Props) {
   };
   const cash = due && tender === "cash" ? cashChange(due, tendered.trim() || due, currency) : undefined;
   const current = "pickup" in props ? props.current : undefined;
+  const handoff = "pickup" in props && (props.handoff ?? <strong>{props.pickup.customerName}</strong>);
   const taxChanged = pickup && current && pickup.key === current.key && current.taxExempt !== pickup.taxExempt;
   const stale = taxChanged || (pickup && !samePickup(pickup, current));
   const valid = !stale && !!totals && !!stock && cash !== null &&
@@ -224,7 +226,8 @@ export function CounterSaleDrawer(props: Props) {
   return (
     <DrawerModal open width="sm" onClose={addingAt ? cancelAdd : () => { if (!busy) finish(); }}
       title={sale ? "Paid receipt" : pickup ? "Order pickup" : holding && !pending ? "Hold for pickup" : "Counter sale"}
-      subtitle={[pickup?.orderId, sale?.invoice_id, formatShortDate(sale?.date ?? pending?.date ?? date, true),
+      subtitle={[pickup?.orderId, sale?.invoice_id,
+        (pickup && !sale ? "Payment date " : "") + formatShortDate(sale?.date ?? pending?.date ?? date, true),
         soldItems.length > 1 && quantitySummary(soldItems)].filter(Boolean).join(" · ")}>
       {sale && soldItems.length ? (
         <div className="stock-entry">
@@ -267,7 +270,7 @@ export function CounterSaleDrawer(props: Props) {
         </div>
       ) : pending && !taxChanged ? (
         <div className="stock-entry">
-          {pickup && <strong>{pickup.customerName}</strong>}
+          {handoff}
           {("lines" in pending ? pending.lines : [pending]).map((part, i) =>
             <strong key={i}>{part.part_id} · {part.quantity} × {money(part.unit_price)}</strong>
           )}
@@ -308,7 +311,7 @@ export function CounterSaleDrawer(props: Props) {
         </HoldForPickup>
       ) : (
         <form className="stock-entry" onSubmit={e => { e.preventDefault(); void save(); }}>
-          {pickup && <strong>{pickup.customerName}</strong>}
+          {handoff}
           {item.shelves.length ? (
             <fieldset disabled={busy}>
               {items}

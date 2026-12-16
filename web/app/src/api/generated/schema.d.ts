@@ -7410,8 +7410,11 @@ export type components = {
         RescheduleSalesOrderRequest: {
             company?: string;
             due_date?: string;
+            /** Format: uint64 */
+            expected_version?: number;
             reason?: string;
             requested_date?: string;
+            staff_note?: string;
         };
         RescheduleWorkOrderBody: {
             company?: string;

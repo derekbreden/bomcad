@@ -5440,9 +5440,15 @@ components:
           type: string
         due_date:
           type: string
+        expected_version:
+          format: uint64
+          minimum: 0
+          type: integer
         reason:
           type: string
         requested_date:
+          type: string
+        staff_note:
           type: string
       type: object
     RescheduleWorkOrderBody:

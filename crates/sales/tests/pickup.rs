@@ -24,7 +24,7 @@ use bomcad_sales::{
     SalesOrder,
     orders_service::{
         SalesOrdersCaller, SalesOrdersOutcome, SalesOrdersResult,
-        fulfillment::{cancel_order, ship_order},
+        fulfillment::{cancel_order, reschedule_order, ship_order},
         margin::{MarginQuery, OrderMargin, change_order_margin, order_margin},
         pickup::{hold_order, pick_up_order},
     },
@@ -214,6 +214,18 @@ impl Shop {
 
     fn set_aside(&self, order: SalesOrderRecord) -> SalesOrdersResult<SalesOrdersOutcome> {
         hold_order(&self.db, self.caller(), order)
+    }
+
+    fn change_pickup(&self, version: u64, day: NaiveDate, note: &str) -> SalesOrdersResult<SalesOrdersOutcome> {
+        reschedule_order(
+            &self.db,
+            self.caller(),
+            "SO-1",
+            from_value(json!({
+                "company":"BIKES", "requested_date":day, "expected_version":version,
+                "staff_note":note
+            })).unwrap(),
+        )
     }
 
     fn release(&self) -> SalesOrdersResult<SalesOrdersOutcome> {
@@ -1269,6 +1281,82 @@ fn two_operators_cannot_ship_a_held_light_or_receive_another_transfers_stock() {
     shop.pickup(sale()).unwrap();
     assert_eq!(shop.count("ops.transfer_received"), 2);
     assert_eq!(shop.count("so.shipped"), 1);
+}
+
+#[test]
+fn editing_a_pickup_keeps_the_same_reservation_and_uses_the_new_version_at_checkout() {
+    let shop = Shop::stocked(1);
+    shop.set_aside(hold_request()).unwrap();
+    let day = date().succ_opt().unwrap();
+    let note = "Leave the wrapped light in the back office.";
+    let saved = shop.change_pickup(1, day, note).unwrap();
+    let mut expected = hold_request();
+    expected.requested_date = Some(day);
+    expected.lines[0].requested_date = Some(day);
+    expected.lines[0].configuration_json.as_mut().unwrap()["pickup_hold"]["staff_note"] = json!(note);
+    assert_eq!(shop.diagnostics().order, expected);
+    let replayed = SalesOrder::replay_from_store_for_company(&*shop.db, &"BIKES".into(), "SO-1").unwrap();
+    assert_eq!(replayed.requested_delivery_date, day);
+    assert!(!saved.notify_event.unwrap().to_string().contains(note));
+    assert!(shop.change_pickup(1, date(), "Stale copy").is_err());
+    assert!(shop.change_pickup(2, day, &"x".repeat(241)).is_err());
+    assert!(shop.change_pickup(2, date().pred_opt().unwrap(), "").is_err());
+    assert!(shop.pickup(sale()).is_err());
+    assert_eq!(shop.diagnostics().order, expected);
+    let mut second = hold_request();
+    second.id = "SO-2".into();
+    assert!(shop.set_aside(second).is_err());
+    assert_eq!(shop.count("so.created"), 1);
+    assert_eq!(shop.count("so.cancelled"), 0);
+    assert_eq!(shop.count("ar.receipt_posted"), 0);
+    assert_eq!(shop.stock(), Decimal::ONE);
+    shop.change_pickup(2, day, "   ").unwrap();
+    let ready = shop.diagnostics();
+    assert_eq!(ready.pickup.unwrap().order_version, 3);
+    assert_eq!(ready.order.lines[0].configuration_json, hold_request().lines[0].configuration_json);
+    let mut request = sale();
+    request["order_version"] = json!(3);
+    shop.pickup(request).unwrap();
+    assert!(shop.change_pickup(4, day, note).is_err());
+    assert_eq!(shop.count("ar.receipt_posted"), 1);
+    assert_eq!(shop.stock(), Decimal::ZERO);
+    for event in shop.db.export_snapshot().unwrap() {
+        assert!(!event.payload.to_string().contains(note));
+    }
+}
+
+#[test]
+fn editing_a_pickup_cannot_extend_an_expired_item_or_change_a_released_order() {
+    let shop = Shop::stocked(1);
+    let day = date().succ_opt().unwrap();
+    shop.set_aside(hold_request()).unwrap();
+    shop.db.with_writer_tx(|tx| {
+        let mut item = MasterStore::get::<ItemRecord>(tx, "LIGHT")?.unwrap();
+        item.data.plant_mrp.entry("SHOP".into()).or_default().discontinuation_date = Some(day);
+        MasterStore::update(tx, &item.data, item.version)?;
+        Ok(())
+    }).unwrap();
+    assert!(shop.change_pickup(1, day, "Do not save").is_err());
+    assert_eq!(shop.diagnostics().order.requested_date, Some(date()));
+    shop.release().unwrap();
+    assert!(shop.change_pickup(2, date(), "Released").is_err());
+    assert!(Shop::new(1).change_pickup(1, day, "Ordinary order").is_err());
+}
+
+#[test]
+fn editing_a_pickup_and_collecting_the_last_item_cannot_both_use_the_same_version() {
+    let shop = Shop::stocked(1);
+    shop.set_aside(hold_request()).unwrap();
+    let (edit, paid) = std::thread::scope(|s| {
+        let payment = s.spawn(|| shop.pickup(sale()));
+        let edit = shop.change_pickup(1, date().succ_opt().unwrap(), "New instructions");
+        (edit, payment.join().unwrap())
+    });
+    assert_ne!(edit.is_ok(), paid.is_ok(), "{edit:?} {paid:?}");
+    assert_eq!(shop.count("so.cancelled"), 0);
+    assert_eq!(shop.count("so.created"), 1);
+    assert_eq!(shop.count("ar.receipt_posted"), usize::from(paid.is_ok()));
+    assert_eq!(shop.stock(), if paid.is_ok() { Decimal::ZERO } else { Decimal::ONE });
 }
 
 #[test]

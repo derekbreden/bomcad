@@ -44,7 +44,7 @@ it("keeps the amount due and pickup date together from the trial list to the rec
   const {slug, code} = sampleCompanies.smb_general;
   const pickup = todayIsoDate(3);
   client.setQueryData(["master-customers-cpq", slug], {
-    items: [{ id: "NELL", data: { id: "NELL", company: code, name: "Nell Brooks" } }],
+    items: [{ id: "NELL", data: { id: "NELL", company: code, name: "Nell Brooks", phone: "312-555-0144" } }],
   });
   saveSampleOrder(client, slug, {
     id: "SO-HOLD", company: code, plant_id: "US01-01", customer_id: "NELL", order_date: todayIsoDate(),
@@ -65,10 +65,27 @@ it("keeps the amount due and pickup date together from the trial list to the rec
   fireEvent.click(within(list).getByRole("button", { name: "View pickup" }));
   const detail = await screen.findByTestId("sales-order-detail-panel");
   expect(detail).toHaveTextContent("Due at pickup$19.35");
+  const edit = () => fireEvent.click(screen.getByRole("button", { name: "Edit pickup" }));
+  edit();
+  expect(screen.getByRole("button", { name: "Save pickup" })).toBeDisabled();
+  fill("Pickup date", todayIsoDate(4));
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  edit();
+  expect(screen.getByLabelText("Pickup date")).toHaveValue(pickup);
+  fill("Pickup date", todayIsoDate(4));
+  fill("Staff note (optional)", "Keep the light wrapped.");
+  fireEvent.click(screen.getByRole("button", { name: "Save pickup" }));
+  await screen.findByText("Keep the light wrapped.");
+  expect(screen.getByTestId("so-mobile-card-SO-HOLD")).toHaveTextContent("Pickup " + formatShortDate(todayIsoDate(4), true));
   click("sales-order-pickup");
+  const collection = screen.getByRole("dialog", { name: "Order pickup" });
+  expect(collection).toHaveTextContent("Keep the light wrapped.");
+  expect(collection).toHaveTextContent(formatShortDate(todayIsoDate(4), true));
+  expect(collection).toHaveTextContent("312-555-0144");
+  expect(collection).toHaveTextContent("Total $19.35");
   fill("Sales tax (%)", "8");
   fireEvent.click(screen.getByRole("button", { name: "Complete pickup" }));
-  await screen.findByRole("dialog", { name: "Paid receipt" });
+  expect(await screen.findByRole("dialog", { name: "Paid receipt" })).not.toHaveTextContent(/wrapped|312-555/);
   cleanup();
   orders();
   expect(await screen.findByTestId("so-row-SO-HOLD")).toHaveTextContent("Picked up$19.44");
@@ -76,6 +93,7 @@ it("keeps the amount due and pickup date together from the trial list to the rec
   const collected = await screen.findByTestId("sales-order-detail-panel");
   expect(collected).toHaveTextContent("Receipt total$19.44");
   expect(collected).not.toHaveTextContent("Due at pickup");
+  expect(within(collected).queryByRole("button", { name: "Edit pickup" })).toBeNull();
   expect(within(collected).getByRole("button", { name: /View receipt RCPT-/ })).toBeEnabled();
   expect(fetch).not.toHaveBeenCalled();
 });

@@ -36,6 +36,27 @@ fn staff_note(hold: &mut serde_json::Map<String, Value>) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn edit_staff_note(order: &mut SalesOrderRecord, note: String) -> Result<()> {
+    let hold = order.lines.first_mut()
+        .and_then(|line| line.configuration_json.as_mut())
+        .and_then(|fields| fields.get_mut("pickup_hold"))
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| Error::Validation("Choose an item held for pickup.".into()))?;
+    hold.insert("staff_note".into(), Value::String(note));
+    staff_note(hold)
+}
+
+pub(crate) fn check_pickup_date(
+    db: &TenantDb,
+    caller: SalesOrdersCaller<'_>,
+    order: &SalesOrderRecord,
+    date: chrono::NaiveDate,
+) -> Result<()> {
+    let diag = evaluate_sales_order_diagnostics(db, order.company.as_str(), order)?;
+    pickup_stock(db, caller, &diag, date, Commitment::ExistingOrder)?;
+    Ok(())
+}
+
 fn terms(order: &mut SalesOrderRecord) -> Result<Decimal> {
     let [line] = order.lines.as_mut_slice() else {
         return Err(Error::Validation("Hold one stock item at a time.".into()));

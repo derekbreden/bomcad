@@ -1,6 +1,7 @@
 //! Settle one confirmed stock line at its agreed price when the customer collects it.
 mod hold;
 pub use hold::{STAFF_NOTE_LIMIT, hold_order};
+pub(super) use hold::{check_pickup_date, edit_staff_note};
 
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 

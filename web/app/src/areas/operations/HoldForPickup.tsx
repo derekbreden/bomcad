@@ -11,6 +11,7 @@ import { refreshShipment } from "./counterCheckout";
 import { NewCustomer, salesCustomersKey } from "./SalesQuoteRecords";
 import { TillTax, type useTillTax } from "./TillTax";
 import { saveSampleOrder } from "./SalesSampleOrders";
+import { PickupDateField, StaffNoteField } from "./PickupPlan";
 
 interface Props {
   company: string;
@@ -105,15 +106,11 @@ export function HoldForPickup({ company, currency, item, plant, quantity, price,
           {!needsCustomer && <button type="button" className="btn-link" onClick={() => setAdding(true)}>New customer</button>}
         </>}
         <div className="stock-entry-pair">
-          <label className="field">Pickup date
-            <input className="input" required type="date" min={today} value={pickupDay} onChange={e => setDay(e.target.value)} />
-          </label>
+          <PickupDateField min={today} value={pickupDay} onChange={setDay} />
           {customer?.tax_exempt ? <div className="field">Sales tax<strong>Tax exempt · 0%</strong></div> :
             <TillTax field={taxField} hold />}
         </div>
-        <label className="field">Staff note (optional)
-          <textarea className="input" rows={2} maxLength={240} value={note} onChange={e => setNote(e.target.value)} />
-        </label>
+        <StaffNoteField value={note} onChange={setNote} />
         <div className="stock-entry-summary">
           <span>{tax ? "Due at pickup" : "Before tax"}</span>
           <strong className="money">{total ? formatMoney(total.paid, currency) : "—"}</strong>

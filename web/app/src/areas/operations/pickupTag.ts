@@ -1,15 +1,18 @@
 import { escapeHtml, printDocument } from "../../lib/printDocument";
 import type { SalesOrderRecord } from "../../types/domain";
 
+export function pickupDate(day?: string) {
+  return day ? new Date(day + "T12:00:00").toLocaleDateString("en-US", {
+    weekday: "short", month: "short", day: "numeric", year: "numeric",
+  }) : "";
+}
+
 export function printPickupTag(order: SalesOrderRecord, name: string) {
   const line = order.lines[0];
   const [first, ...rest] = name.trim().split(/\s+/);
   const initial = Array.from(rest.at(-1) ?? "")[0];
   const customer = initial ? first + " " + initial + "." : first;
-  const day = order.requested_date ? new Date(order.requested_date + "T12:00:00") : undefined;
-  const date = day?.toLocaleDateString("en-US", {
-    weekday: "short", month: "short", day: "numeric", year: "numeric",
-  }) ?? "";
+  const date = pickupDate(order.requested_date);
   return printDocument(`<!doctype html>
 <html lang="en">
 <head>

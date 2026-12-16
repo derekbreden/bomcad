@@ -66,7 +66,8 @@ pub(super) fn save(
     due: NaiveDate,
     reason: &str,
 ) -> SalesOrdersResult<Vec<String>> {
-    let mut jobs = linked_orders(db, order, previous, due)?;
+    let pickup = order.is_pickup_hold();
+    let mut jobs = if pickup { vec![] } else { linked_orders(db, order, previous, due)? };
     let mut events = vec![];
     if !jobs.is_empty() {
         let mut ops = hydrate_ops_engine(db, &order.company, "sales")?;
@@ -135,6 +136,22 @@ pub(super) fn save(
             "reason": reason,
         }),
     ));
+    if pickup {
+        db.commit_from_snapshot(
+            || -> SalesOrdersResult<()> {
+                if previous != Some(due) {
+                    crate::orders_service::pickup::check_pickup_date(db, caller, order, due)?;
+                }
+                Ok(())
+            },
+            |tx, ()| {
+                MasterStore::update(tx, order, version)?;
+                TenantDb::append_expected_in_tx(tx, &[], &events)?;
+                Ok(())
+            },
+        )?;
+        return Ok(ids);
+    }
     db.with_writer_tx(|tx| {
         MasterStore::update(tx, order, version)?;
         let mut expected = vec![];

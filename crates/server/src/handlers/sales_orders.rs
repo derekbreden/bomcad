@@ -183,6 +183,8 @@ impl ApiSchema for RescheduleSalesOrderRequest {
                 ("requested_date", String::schema(r), false),
                 ("due_date", String::schema(r), false),
                 ("reason", String::schema(r), false),
+                ("expected_version", u64::schema(r), false),
+                ("staff_note", String::schema(r), false),
             ])
         })
     }

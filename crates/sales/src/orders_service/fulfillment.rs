@@ -73,6 +73,8 @@ pub struct RescheduleSalesOrderRequest {
     pub due_date: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
+    pub expected_version: Option<u64>,
+    pub staff_note: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -593,6 +595,22 @@ pub fn reschedule_order(
         Some(&stored.data.plant_id),
         PERMS_RESCHEDULE_SALES,
     )?;
+    let pickup = stored.data.is_pickup_hold();
+    if pickup {
+        enforce_write(lc, &company, Some(&stored.data.plant_id), Permission::WriteSales)?;
+        if req.expected_version != Some(stored.version)
+            || stored.data.status != MasterSalesOrderStatus::Confirmed
+            || stored.data.lines.iter().any(|line| !line.qty_shipped.is_zero())
+        {
+            return Err(SalesOrdersError::Conflict(
+                "This pickup changed. Review the latest details before editing it.".into(),
+            ));
+        }
+    } else if req.staff_note.is_some() {
+        return Err(SalesOrdersError::Validation("Choose a pickup to change its staff note.".into()));
+    } else if req.expected_version.is_some_and(|v| v != stored.version) {
+        return Err(SalesOrdersError::Conflict("This order changed. Review its dates before rescheduling.".into()));
+    }
     crate::workbench::ensure_sales_order_editable(&stored.data, "reschedule")?;
 
     let new_date = parse_date_opt(
@@ -621,12 +639,15 @@ pub fn reschedule_order(
             );
         }
     }
-    let reason = req
-        .reason
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .unwrap_or("Requested ship date changed");
+    let reason = if pickup {
+        if let Some(note) = req.staff_note {
+            super::pickup::edit_staff_note(&mut updated, note)?;
+        }
+        "Pickup details changed"
+    } else {
+        req.reason.as_deref().map(str::trim).filter(|v| !v.is_empty())
+            .unwrap_or("Requested ship date changed")
+    };
     let jobs = schedule::save(db, caller, &updated, stored.version, previous, new_date, reason)?;
 
     let event = json!({
@@ -800,8 +821,7 @@ mod tests {
                 RescheduleSalesOrderRequest {
                     company: Some("US01".to_string()),
                     requested_date: Some("2026-07-10".to_string()),
-                    due_date: None,
-                    reason: None,
+                    ..Default::default()
                 },
             )
             .expect_err("terminal order cannot be rescheduled");
@@ -826,8 +846,7 @@ mod tests {
             RescheduleSalesOrderRequest {
                 company: Some("US01".to_string()),
                 requested_date: Some("2026-06-05".to_string()),
-                due_date: None,
-                reason: None,
+                ..Default::default()
             },
         )
         .expect_err("date before order_date fails");
@@ -844,8 +863,8 @@ mod tests {
             RescheduleSalesOrderRequest {
                 company: Some("US01".to_string()),
                 requested_date: Some("2026-07-15".to_string()),
-                due_date: None,
                 reason: Some("Aligned with customer delivery window".to_string()),
+                ..Default::default()
             },
         )
         .expect("reschedule succeeds");

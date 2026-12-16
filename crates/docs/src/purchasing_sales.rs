@@ -813,12 +813,13 @@ fn build_sales_order_ack_doc(
         .or_else(|| ship_to_partner.as_ref().and_then(|c| c.shipping_address.as_ref()))
         .or_else(|| customer.as_ref().and_then(|c| c.shipping_address.as_ref()));
 
+    let delivery_contact = customer.as_ref().filter(|_| !so.is_pickup_hold());
     let bill_to = party_from_postal_address(
         bill_to_name,
         None,
         bill_addr,
-        customer.as_ref().and_then(|c| c.email.clone()),
-        customer.as_ref().and_then(|c| c.phone.clone()),
+        delivery_contact.and_then(|c| c.email.clone()),
+        delivery_contact.and_then(|c| c.phone.clone()),
         None,
     );
     let ship_to = party_from_postal_address(
@@ -829,7 +830,7 @@ fn build_sales_order_ack_doc(
         ship_to_partner
             .as_ref()
             .and_then(|c| c.phone.clone())
-            .or_else(|| customer.as_ref().and_then(|c| c.phone.clone())),
+            .or_else(|| delivery_contact.and_then(|c| c.phone.clone())),
         None,
     );
 

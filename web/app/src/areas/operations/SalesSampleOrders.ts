@@ -11,6 +11,7 @@ import type { MultiPlantPartDto } from "./InventoryRemnantsView";
 import { buildMaterials, type BuildPart, type PlantBalance } from "./buildMaterials";
 import { acceptedShipDate, requestedShipDate, studyOf } from "./SalesStudy";
 import { nonStock, type UnifiedQuoteRow } from "./SalesQuoteModel";
+import { pickupHold } from "./counterCheckout";
 
 interface Orders { items: { id: string; data: SalesOrderRecord; archived: boolean; version: number }[] }
 export interface SampleSupply { parts: MultiPlantPartDto[]; builds?: Record<string, BuildPart[]> }
@@ -127,18 +128,36 @@ export function saveSampleOrder(client: QueryClient, tenant: string, order: Sale
   client.setQueryData(key, next);
 }
 
-export function releaseSampleHold(client: QueryClient, tenant: string, order: SalesOrderRecord) {
+interface PickupEdit {
+  expected_version: number;
+  requested_date: string;
+  staff_note: string;
+}
+
+export function changeSampleHold(client: QueryClient, tenant: string, order: SalesOrderRecord, edit: PickupEdit | "release") {
   const key = ["master-sales-orders", tenant];
   const { items } = sampleData<Orders>(client, key);
   const entry = items.find(row => row.id === order.id && row.data.company === order.company);
-  if (!entry || entry.data.status !== "confirmed" || entry.data.lines.some(line => Number(line.qty_shipped))) {
+  if (!entry || entry.archived || !pickupHold(entry.data) || entry.data.status !== "confirmed" ||
+      entry.data.lines.some(line => Number(line.qty_shipped))) {
     throw new Error("Reopen this order to check whether it was collected.");
   }
-  const data: SalesOrderRecord = { ...entry.data, status: "cancelled" };
+  const data = { ...entry.data };
+  if (edit !== "release") {
+    if (entry.version !== edit.expected_version) throw new Error("This pickup changed. Review the latest details before editing it.");
+    if (!edit.requested_date || edit.requested_date < data.order_date) throw new Error("Check the pickup date.");
+    if (Array.from(edit.staff_note).length > 240) throw new Error("Enter a pickup note of up to 240 characters.");
+    const line = data.lines[0];
+    const hold = { tax_rate: pickupHold(data)?.taxRate, staff_note: edit.staff_note.trim() || undefined };
+    data.requested_date = edit.requested_date;
+    data.lines = [{ ...line, requested_date: edit.requested_date, configuration_json: { ...line.configuration_json, pickup_hold: hold } }];
+  } else {
+    data.status = "cancelled";
+  }
   const next = { items: items.map(row => row === entry ? { ...row, data, version: row.version + 1 } : row) };
   refreshSampleSupply(client, tenant, order.company, next);
   client.setQueryData(key, next);
-  client.setQueryData<SalesOrderDiagnosticsResponse>(["sales-order-diagnostics", tenant, order.id, order.company],
+  if (edit === "release") client.setQueryData<SalesOrderDiagnosticsResponse>(["sales-order-diagnostics", tenant, order.id, order.company],
     old => old && { ...old, order: data, pickup: undefined, can_ship: false, blockers: [], error_count: 0, warning_count: 0 });
 }
 

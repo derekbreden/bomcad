@@ -8,7 +8,7 @@ import { recordSampleMovement, type SampleLedger } from "./InventorySample";
 import { shipSampleOrder } from "./SampleShipment";
 import { afterReturns, counterDays } from "../books/counterDays";
 import { extractLiveInvoices } from "../books/MoneyInView";
-import { releaseSampleHold, saveSampleOrder } from "./SalesSampleOrders";
+import { changeSampleHold, saveSampleOrder } from "./SalesSampleOrders";
 import { orderCheckout } from "./counterCheckout";
 import { sampleMargin, type SampleDelivery } from "./sampleMargin";
 import {
@@ -153,7 +153,16 @@ it("releases a trial hold without taking payment, and never revives a cancelled 
   expect(orderCheckout(slug, code, undefined, order.id, query(), true).offer?.taxRate).toBe("7.5");
   expect(() => sellAtCounter(client, slug, light, sale)).toThrow(/order/);
   expect(() => shipSampleOrder(client, slug, code, order.id)).toThrow(/pickup/);
-  releaseSampleHold(client, slug, order);
+  const change = { expected_version: 1, requested_date: todayIsoDate(5), staff_note: "Wrap in blue paper." };
+  changeSampleHold(client, slug, order, change);
+  expect(query().order.requested_date).toBe(change.requested_date);
+  expect(query().order.lines[0].configuration_json?.pickup_hold).toEqual({ tax_rate: "7.5", staff_note: change.staff_note });
+  expect(query().pickup?.order_version).toBe(2);
+  expect(() => changeSampleHold(client, slug, order, { ...change, staff_note: "" })).toThrow(/changed/);
+  expect(() => sellAtCounter(client, slug, light, sale)).toThrow(/order/);
+  expect(moves()).toEqual(initial);
+  changeSampleHold(client, slug, order, "release");
+  expect(() => changeSampleHold(client, slug, order, { ...change, expected_version: 3 })).toThrow(/collected/);
   expect(query().order.status).toBe("cancelled");
   expect(orderCheckout(slug, code, undefined, order.id, query(), true).offer).toBeUndefined();
   expect(moves()).toEqual(initial);
