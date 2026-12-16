@@ -8,6 +8,7 @@
   {"id":"cad","studio":"CAD","label":"Open a model","page":"eng.parts","sample":"hardware_d2c","route":"engineering/parts","action":"Open a 3D model"},
   {"id":"compare","studio":"CAD","label":"Compare revisions","page":"eng.parts","sample":"hardware_d2c","route":"engineering/parts?tab=compare","action":"Compare two models"},
   {"id":"books","studio":"Books","label":"Checkbook","page":"books.banking","sample":"ag_farm","route":"books/banking","action":"Open the checkbook"},
+  {"id":"cash","studio":"Books","label":"Cash plan","page":"books.banking","sample":"ag_farm","route":"books/banking?tab=cash","action":"Try a late payment"},
   {"id":"reports","studio":"Books","label":"Farm reports","page":"books.reports","sample":"ag_farm","route":"books/reports","action":"Open farm reports"},
   {"id":"billing","studio":"Books","label":"Service invoices","page":"books.money-in","sample":"local_service","route":"books/money-in","action":"Review invoices"},
   {"id":"tickets","studio":"Tickets","label":"Crew schedule","page":"work.jobs","sample":"local_service","route":"work/jobs","action":"Open the schedule"},

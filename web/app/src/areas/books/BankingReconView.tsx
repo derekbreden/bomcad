@@ -35,6 +35,7 @@ import { bankingRecordPath } from "../../lib/routing";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { inBrowserSample } from "../../lib/browserSample";
 import { useOrchard } from "./sampleBooks";
+import { CashPlanView } from "./CashPlanView";
 import { getProfileConfig } from "../../lib/profiles";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { ImportStatementOptionsRequest, JournalEntryView } from "../../types/domain";
@@ -194,7 +195,7 @@ export function BankingReconView() {
   const orchard = useOrchard();
   const sample = orchard.books;
 
-  const [activeTab, setActiveTab] = useState<"register" | "paper" | "feed" | "checks">("register");
+  const [activeTab, setActiveTab] = useState<"register" | "paper" | "feed" | "checks" | "cash">("register");
   const [previewLines, setPreviewLines] = useState<BankFeedLine[]>(() =>
     DEMO_BANK_LINES.map((l) => ({ ...l, suggestedMatches: [] })),
   );
@@ -276,6 +277,8 @@ export function BankingReconView() {
     if (action === "register" || action === "feed") {
       setActiveTab(action);
       if (id) setRequest({ kind: action, account, id });
+    } else if (action === "cash") {
+      setActiveTab("cash");
     } else if (action === "write-check") {
       setActiveTab("register");
       setWriteCheckOpen(true);
@@ -823,7 +826,9 @@ export function BankingReconView() {
   const viewing = inspectorOpen && (activeTab === "register" && inspected?.kind === "Checkbook Register Entry"
     ? selectedRegisterId : activeTab === "feed" && inspected?.kind === "Bank Statement Line" ? selectedId : null);
   const bankPage = activeTab === "feed" ? "feed" : "register";
-  usePageAddress(activeTenant, !liveAuthenticated || request || !registerAccountCode ? undefined
+  usePageAddress(activeTenant, !liveAuthenticated && !sample || request || !registerAccountCode ? undefined
+    : sample ? activeTab === "cash" ? "#books/banking?tab=cash" : "#books/banking"
+    : activeTab === "cash" ? "#books/banking?tab=cash&account=" + encodeURIComponent(registerAccountCode)
     : viewing ? "#" + bankingRecordPath(bankPage, viewing, registerAccountCode)
     : activeTab === "register" || activeTab === "feed"
       ? `#books/banking?tab=${bankPage}&account=${encodeURIComponent(registerAccountCode)}`
@@ -1969,7 +1974,7 @@ export function BankingReconView() {
               </option>
             ))}
           </select>}
-          <div
+          {activeTab !== "cash" && <div
             className="hero-balance"
             data-testid="checkbook-current-balance"
             style={{ alignItems: "center", gap: 8 }}
@@ -2009,9 +2014,9 @@ export function BankingReconView() {
             ) : (
               <span>as of {regTo || todayDate}</span>
             )}
-          </div>
+          </div>}
         </div>
-        <div className="page-actions">
+        {activeTab !== "cash" && <div className="page-actions">
           {(sample || caps.can_post_journal) && (
               <button
                 type="button"
@@ -2115,10 +2120,10 @@ export function BankingReconView() {
                 : []),
             ]}
           />
-        </div>
+        </div>}
       </div>
 
-      {!sample && <div className="subtabs" role="tablist" aria-label="Checkbook and Bank sections">
+      <div className="subtabs" role="tablist" aria-label="Checkbook and Bank sections">
         <button
           type="button"
           role="tab"
@@ -2129,7 +2134,10 @@ export function BankingReconView() {
         >
           Register
         </button>
-        <button
+        {(liveAuthenticated || sample) && <button type="button" role="tab"
+          aria-selected={activeTab === "cash"} className={`subtab${activeTab === "cash" ? " active" : ""}`}
+          onClick={() => { leaveRecord(); setActiveTab("cash"); }}>Cash plan</button>}
+        {!sample && <><button
           type="button"
           role="tab"
           aria-selected={activeTab === "paper"}
@@ -2168,8 +2176,13 @@ export function BankingReconView() {
               {queuedChecks.length}
             </span>
           )}
-        </button>
-      </div>}
+        </button></>}
+      </div>
+
+      {activeTab === "cash" && (registerAccountMeta?.role === "bank" ?
+        <CashPlanView account={registerAccountCode} name={registerAccountMeta.name}
+          sampleBalance={sample ? sample.register[0]?.running_balance ?? "0" : undefined}/> :
+        <p role="status">{accountsQuery.isLoading ? "Reading accounts…" : "Choose a bank account to plan cash."}</p>)}
 
       {request && match?.kind === "choose" && (
         <div className="banner banner-info" role="status">

@@ -389,11 +389,11 @@ export function resolveRouteTarget(
     const id = rest.slice(register ? 3 : 2).map(decodeURIComponent).join("/");
     const account = queryParams.get("account")?.trim();
     const action = register ? "register" : id ? "feed" : tab;
-    if (id || account || action === "feed" || action === "register") {
+    if (id || account || action === "feed" || action === "register" || action === "cash") {
       return {
         destination: "books.banking", area: "books", tenant, rawPath: cleaned, recordId: id || undefined,
         navHints: {
-          "bomcad.books.bankingAction": action === "feed" ? "feed" : "register",
+          "bomcad.books.bankingAction": action === "feed" || action === "cash" ? action : "register",
           ...(id && { "bomcad.books.bankRecord": id }),
           ...(account && { "bomcad.books.bankAccount": account }),
         },

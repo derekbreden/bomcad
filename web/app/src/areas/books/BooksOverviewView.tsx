@@ -741,6 +741,9 @@ export function BooksOverviewView({ offlineQueuedCount }: { offlineQueuedCount: 
                     ? `Today, ${formatShortDate(today)}`
                     : formatShortDate(String(liveOverview?.as_of), true)}
                 </div>
+                <button className="btn-link" onClick={() => open("books.banking", { "bomcad.books.bankingAction": "cash" })}>
+                  Plan the next 13 weeks
+                </button>
                 {canEditBooks && (
                   <div className="books-balance-actions">
                     <button
