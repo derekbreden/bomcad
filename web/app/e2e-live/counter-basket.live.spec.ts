@@ -68,7 +68,9 @@ test("two planters share one payment and a return restores just the second item"
     await capture("found");
     await original.getByRole("button", { name: "Return", exact: true }).click();
     const back = page.getByTestId("return-sale");
-    await back.getByLabel("Item to return").selectOption({ index: 1 });
+    await expect(back.getByRole("button", { name: "Issue credit" })).toHaveCount(0);
+    await capture("items");
+    await back.getByRole("button", { name: /Small blue planter/ }).click();
     await back.getByLabel("Name for the credit").fill("Hannah Bell");
     await expect(back).toContainText("Store credit$27.95");
     await capture("return");

@@ -1,9 +1,10 @@
+import { countedUnit, priceUnit } from "../../lib/stockUnits";
 import { useState } from "react";
 import { formatMoney } from "../../lib/format";
 import type { SaleLine } from "../../types/counter";
 import type { CounterItem } from "./CounterSale";
 import { decimal, saleTotals } from "../books/receiptAmounts";
-import { countedUnit, itemCode, itemQuantity } from "../books/receiptItems";
+import { itemCode, itemQuantity } from "../books/receiptItems";
 
 export interface BasketRow {
   item: CounterItem;
@@ -16,11 +17,15 @@ export function basketRow(item: CounterItem, quantity = "1"): BasketRow {
   return { item, quantity, unit_price: item.price, location: item.shelves.length === 1 ? "0" : "" };
 }
 
+function availability(quantity: string, unit: string) {
+  return unit === "ea" ? quantity + " ea" : itemQuantity(quantity, unit);
+}
+
 function issue({ item, location, quantity }: BasketRow) {
   const shelf = location && item.shelves[Number(location)];
   if (quantity && countedUnit(item.unit) && decimal(quantity, 0) === null) return "Enter a whole quantity.";
   if (shelf && Number(quantity) > Number(shelf.available)) {
-    return shelf.available + " " + item.unit + " available after orders and reserves.";
+    return availability(shelf.available, item.unit) + " available after orders and reserves.";
   }
 }
 
@@ -83,7 +88,7 @@ export function CounterBasket({ rows, currency, pickup, holding, onAdd, onChange
             <option value="">Choose a location or lot</option>
             {item.shelves.map((s, i) => <option value={i} key={i}
               disabled={rows.length > 1 && s.plant !== (index ? plant : rows[1].item.shelves[0].plant)}>
-              {locationName(s, pickup || plants)} · {s.available} {item.unit} available
+              {locationName(s, pickup || plants)} · {availability(s.available, item.unit)} available
             </option>)}
           </select>
         </label>}
@@ -95,13 +100,13 @@ export function CounterBasket({ rows, currency, pickup, holding, onAdd, onChange
             <input className="input" required inputMode={countedUnit(item.unit) ? "numeric" : "decimal"} value={quantity}
               readOnly={!!shelf?.serialNo} onChange={e => change({quantity: e.target.value})} />
           </label>
-          <label className="field">Unit price ({currency})
+          <label className="field">Unit price ({priceUnit(currency, item.unit)})
             <input className="input" required inputMode="decimal" value={price} onChange={e => change({unit_price: e.target.value})} />
           </label>
         </div>}
         {warning ? <p role="alert">{warning}</p> : !pickup && shelf && (
           <div className="stock-entry-row">
-            <span className="cell-muted">{shelf.available} {item.unit} available for sale</span>
+            <span className="cell-muted">{availability(shelf.available, item.unit)} available for sale</span>
             {rows.length > 1 && subtotal && <strong className="money">{formatMoney(subtotal, currency)}</strong>}
           </div>
         )}
@@ -121,7 +126,7 @@ export function CounterItemChoices({ items, currency, onPick }: {
     {items.map(item => <button className="stock-credit-option" type="button" key={item.partId}
       onClick={() => onPick(item)}>
       <span>{item.name}</span>
-      <strong>{item.price ? formatMoney(item.price, currency) + (item.unit === "ea" ? "" : " / " + item.unit) : "Set price"}</strong>
+      <strong>{item.price ? priceUnit(formatMoney(item.price, currency), item.unit) : "Set price"}</strong>
       <span className="cell-muted">{shelfLabel(item)}
         {item.shelves.length > 1 && " · " + [...new Set(item.shelves.map(s => s.storageLocation))].join(", ")}</span>
     </button>)}

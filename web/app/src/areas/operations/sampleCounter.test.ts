@@ -250,7 +250,10 @@ it("keeps each shelf issue and rounded return on its receipt line, including rep
     { on_hand: "1", available: "0", total_value: "3.75", bucket: { kind: "quarantine" } },
   ]);
   expect(Number(shelf(client).total_value) - Number(shelf(client).unrestricted_value)).toBeCloseTo(3.75);
-  expect(moves().slice(0, 2)).toMatchObject([{ reference: "CM-2", sloc: "Tires" }, { reference: "CM-1", sloc: "Tires" }]);
+  expect(moves().slice(0, 2)).toMatchObject(["CM-2", "CM-1"].map(reference => ({
+    reference, sloc: "Tires", sap_code: "651",
+    counter_receipt: { id: basket.receipt_id, date: sale.date },
+  })));
   expect(shopReceipts(client, slug)[0].counter_sale.returns?.map(r => r.line_no)).toEqual([2, 2]);
   expect(days(client)[0]).toMatchObject({ card: 7891n, cash: 0n, credit: 2695n, taxReturned: 205n, unresolved: [] });
   expect(afterReturns(days(client)[0])).toMatchObject({ total: 5196n, beforeTax: 4800n });

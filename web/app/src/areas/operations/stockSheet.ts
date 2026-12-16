@@ -1,3 +1,4 @@
+import { countedUnit, stockUnit } from "../../lib/stockUnits";
 import { currencyMinorUnits } from "../../lib/format";
 import { decimal, inventoryValue, moneyString } from "../books/receiptAmounts";
 
@@ -20,8 +21,6 @@ const headings: Record<Column, string[]> = {
   unit: ["uom", "units", "baseunit", "unitofmeasure"],
   sell_price: ["sellprice", "sellfor", "retailprice", "retail", "price", "saleprice", "listprice"],
 };
-
-const stockUnits = new Set("ea pair set pack roll mm cm m km in ft mg g kg lb oz mm3 cm3 ml l m3 gal mm2 cm2 m2 ft2 sec min hr day amp volt watt kw".split(" "));
 
 function match(headingsRow: string[]) {
   const names = headingsRow.map(h => h.toLowerCase().replace(/[^a-z0-9]/g, ""));
@@ -106,8 +105,8 @@ export function reviewSheet(
     const part_id = cell("part_id"), name = cell("name"), key = part_id.toLowerCase();
     const storage_location = cell("storage_location") || defaultLocation.trim();
     const qty = amount(cell("qty")), unit_cost = amount(cell("unit_cost"), currency);
-    const rawUnit = cell("unit").toLowerCase();
-    const unit = !rawUnit || rawUnit === "each" ? "ea" : rawUnit;
+    const code = stockUnit(cell("unit"));
+    const unit = code ?? cell("unit");
     const sell = amount(cell("sell_price"), currency);
     const selling = decimal(sell, digits);
     const sell_price = selling === null ? sell : moneyString(selling, digits);
@@ -119,8 +118,9 @@ export function reviewSheet(
       : existing.has(key) ? "Already in the catalog"
       : seen.has(key) ? "Repeats row " + seen.get(key)
       : !name ? "Missing item name"
-      : !stockUnits.has(unit) ? "Check unit code. Try ea, kg or ft."
+      : !code ? "Check unit. Try ea, yard or kg."
       : !units ? "Enter a positive quantity with up to 6 decimals"
+      : countedUnit(unit) && units % 1000000n !== 0n ? "Enter a whole quantity or choose a measured unit"
       : cost === null ? "Enter unit cost with up to 6 decimals"
       : sell && selling === null ? "Check selling price in " + currency
       : !storage_location ? "Choose a location"

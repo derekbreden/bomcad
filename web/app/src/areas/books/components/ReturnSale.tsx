@@ -1,3 +1,4 @@
+import { countedUnit } from "../../../lib/stockUnits";
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { bomcadApi, formatApiError } from "../../../api/client";
@@ -8,8 +9,9 @@ import { currencyMinorUnits, formatMoney, formatShortDate, parseDecimal, todayIs
 import { useAppState } from "../../../state/AppStateContext";
 import type { CounterSale } from "../../../types/counter";
 import { creditNumber, decimal, moneyString, returnAmounts } from "../receiptAmounts";
-import { countedUnit, itemQuantity, receiptItems } from "../receiptItems";
+import { itemQuantity, receiptItems } from "../receiptItems";
 import { ContactPickerField, contactIdForName } from "./ContactsBookPanel";
+import "../../operations/StockEntry.css";
 import "./creditForm.css";
 
 interface Receipt {
@@ -56,15 +58,33 @@ export function ReturnSale({ receipt, onClose, onPosted }: Props) {
   const [day, setDay] = useState(() => [todayIsoDate(), receipt.issueDate].sort()[1]);
   const [destination, setDestination] = useState("fg");
   const balances = receipt.lines?.map((_, i) => available(receipt, i)) ?? [];
-  const [index, setIndex] = useState(() => Math.max(0, balances.findIndex(left => left > 0n)));
+  const choices = balances.filter(left => left > 0n).length;
+  const [index, setIndex] = useState(() => choices === 1 ? balances.findIndex(left => left > 0n) : -1);
   const remaining = balances[index] ?? 0n;
   const [quantity, setQuantity] = useState(() => initialQuantity(remaining));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const sale = receipt.counterSale;
   const items = receiptItems(sale, receipt.lines);
+  if (!sale) return null;
+  if (index < 0) return <DrawerModal open title="Item to return" width="md" testId="return-sale"
+    subtitle={receipt.id + " · " + formatShortDate(receipt.issueDate, true)} onClose={onClose}
+    footer={<button type="button" className="btn" onClick={onClose}>Cancel</button>}>
+    <div className="stock-credit-results">
+      {items.map((item, i) => <button type="button" className="stock-credit-option" key={i}
+        disabled={balances[i] <= 0n} onClick={() => {
+          setError("");
+          setIndex(i);
+          setQuantity(initialQuantity(balances[i]));
+        }}>
+        <strong>{item.name}</strong>
+        <span>{balances[i] <= 0n ? "Returned" : itemQuantity(moneyString(balances[i], 6), item.unit) + " available"}</span>
+        <span className="cell-muted">{item.code} · {item.quantityLabel} sold</span>
+      </button>)}
+    </div>
+  </DrawerModal>;
   const line = items[index];
-  if (!sale || !line) return null;
+  if (!line) return null;
   const { currency } = sale;
   const details = sale.items?.[index];
   const stock = sale.items ? details : sale;
@@ -113,20 +133,13 @@ export function ReturnSale({ receipt, onClose, onPosted }: Props) {
       </button>
     </>}>
     <form id="return-sale" className="credit-form" onChange={() => setError("")} onSubmit={submit}>
-      {sale.items && <label className="field">Item to return
-        <select className="select" disabled={busy} value={index} onChange={event => {
-          const next = Number(event.target.value);
-          setIndex(next);
-          setQuantity(initialQuantity(balances[next]));
-        }}>
-          {items.map((item, i) => <option key={i} value={i} disabled={balances[i] <= 0n}>
-            {item.name} · {balances[i] <= 0n ? "Returned" : item.quantityLabel + " sold"} · {item.code}
-          </option>)}
-        </select>
-      </label>}
-      <div>{!sale.items && <strong>{line.name}</strong>}
+      <div>
+        <div className="stock-entry-row">
+          <strong>{line.name}</strong>
+          {choices > 1 && <button type="button" className="btn-link" disabled={busy} onClick={() => setIndex(-1)}>Change item</button>}
+        </div>
         <div>{line.code} · {shelf}</div>
-        <div className="cell-muted">{!sale.items && line.quantityLabel + " sold · "}{receipt.id} · {formatShortDate(receipt.issueDate, true)}</div>
+        <div className="cell-muted">{line.quantityLabel} sold · {receipt.id} · {formatShortDate(receipt.issueDate, true)}</div>
       </div>
       <div className="form-grid">
         <div className="field">

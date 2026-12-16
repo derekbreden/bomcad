@@ -43,6 +43,28 @@ function shelf(positions: Record<string, unknown>[], capabilities: Partial<typeo
 const enter = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
 const save = () => fireEvent.click(screen.getByTestId("save-inventory-count"));
 
+it("keeps a cut length on the shelf and prices it in the unit the shop chose", async () => {
+  const { items, movements } = shelf([]);
+  await screen.findByText("Count your first item");
+  enter("Item name", "Indigo fabric");
+  enter("Location", "Cutting table");
+  enter("Quantity counted", "3.75");
+  enter("Unit cost (USD)", "6");
+  expect(screen.getByRole("alert")).toHaveTextContent("whole quantity");
+  expect(screen.getByTestId("save-inventory-count")).toBeDisabled();
+  expect(items).toHaveLength(0);
+  enter("Unit", "yd");
+  expect(screen.getByLabelText("Unit cost (USD/yd)")).toHaveValue("6");
+  enter("Selling price (USD/yd)", "4.66667");
+  expect(screen.getByRole("alert")).toHaveTextContent("2 decimal places");
+  expect(screen.getByTestId("save-inventory-count")).toBeDisabled();
+  enter("Selling price (USD/yd)", "14");
+  save();
+  await waitFor(() => expect(movements).toHaveLength(1));
+  expect(items).toMatchObject([{ data: { base_unit: "yd", default_sell_price: "14.00" } }]);
+  expect(movements[0]).toMatchObject({ qty: "3.75", unit: "yd", unit_cost: "6" });
+});
+
 it("shows the first item immediately and retries a failed opening count without duplicating it", async () => {
   const { items, movements } = shelf([]);
   vi.spyOn(bomcadApi, "postStockMovement").mockRejectedValueOnce(new Error("Check the posting date."));

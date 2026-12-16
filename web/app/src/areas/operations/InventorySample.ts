@@ -56,7 +56,13 @@ interface Movement {
   date?: string;
   value?: string;
   receipt?: string;
-  returned?: { creditId: string; totalCost: string; quarantine: boolean; serial?: string };
+  returned?: {
+    creditId: string;
+    sale: NonNullable<StockMovementDto["counter_receipt"]>;
+    totalCost: string;
+    quarantine: boolean;
+    serial?: string;
+  };
 }
 
 export function recordSampleMovement(client: QueryClient, input: Movement | Movement[]) {
@@ -173,7 +179,8 @@ function stockUpdate(count: Movement, ledger: SampleLedger, stock: SampleStock, 
   const movement: StockMovementDto = {
     id: `${prefix}-${seq}`, seq, date: count.date ?? todayIsoDate(), recorded_at: new Date().toISOString(),
     movement_type: returned ? "Customer return" : receipt ? "GoodsReceipt" : count.opening ? "OpeningStock" : "CycleCountAdjustment",
-    sap_code: returned ? "" : receipt ? "101" : count.opening ? "561" : Number(difference) > 0 ? "701" : "702", part_id: part,
+    counter_receipt: returned?.sale,
+    sap_code: returned ? "651" : receipt ? "101" : count.opening ? "561" : Number(difference) > 0 ? "701" : "702", part_id: part,
     serial_no: serial, bucket,
     plant, sloc: location, lot_id: lot || null, qty: difference, unit, unit_cost: price, total_value: Math.abs(change).toFixed(2),
     currency: count.currency, reference, reason: count.reason, actor: "Sample", reversed: false,

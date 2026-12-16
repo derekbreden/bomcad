@@ -1,3 +1,4 @@
+import { unitOptions } from "../../lib/stockUnits";
 import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -125,7 +126,6 @@ interface ComponentDraftRow {
   unit: string;
 }
 
-const UNIT_OPTIONS = ["ea", "in", "ft", "mm", "lb", "kg", "hr", "set", "pack", "gal", "l"] as const;
 
 function addDaysIso(isoDate: string, days: number): string {
   const base = isoDate && /^\d{4}-\d{2}-\d{2}$/.test(isoDate) ? new Date(`${isoDate}T00:00:00Z`) : new Date();
@@ -3726,11 +3726,7 @@ export function ShopFloorMesView() {
                               )
                             }
                           >
-                            {UNIT_OPTIONS.map((u) => (
-                              <option key={u} value={u}>
-                                {u}
-                              </option>
-                            ))}
+                            {unitOptions.map(u => <option key={u.value} value={u.value}>{u.label}</option>)}
                           </select>
                         </div>
                         <button

@@ -1,3 +1,4 @@
+import { countedUnit } from "../../lib/stockUnits";
 import type { QueryClient } from "@tanstack/react-query";
 import { sampleCompanies } from "../../lib/studios";
 import { formatMoney, formatShortDate, validDate } from "../../lib/format";
@@ -5,7 +6,7 @@ import type { LedgerMovementsResponse, SalesOrderDiagnosticsResponse } from "../
 import type { BasketRequest, CounterItemLine, PickupRequest, Receipt, ReceiptLine, SaleRequest } from "../../types/counter";
 import { printLedgerTable } from "../books/components/booksExportUtils";
 import { basketTotals, cashChange, decimal, moneyString, returnAmounts } from "../books/receiptAmounts";
-import { countedUnit, receiptItems } from "../books/receiptItems";
+import { receiptItems } from "../books/receiptItems";
 import { shipSampleOrder } from "./SampleShipment";
 import { recordSampleMovement, sampleIssue } from "./InventorySample";
 import { refreshSampleSupply } from "./SalesSampleOrders";
@@ -270,7 +271,10 @@ export function returnToShop(client: QueryClient, tenant: string, request: ShopR
     location: item.storage_location, lot: item.lot_id ?? "", unit: item.unit, difference: quantity,
     price: (Number(cost.credit) / Number(quantity)).toFixed(6),
     reason: (quarantine ? "Hold for inspection" : "Return to stock") + " · Receipt " + receiptId,
-    returned: { creditId: id, totalCost: cost.credit, quarantine, serial: item.serial_no },
+    returned: {
+      creditId: id, totalCost: cost.credit, quarantine, serial: item.serial_no,
+      sale: { id: receiptId, date: receipt.date, order_id: sale.pickup?.order_id },
+    },
   });
   if (sale.pickup) {
     const key = ["sample-deliveries", tenant, company, sale.pickup.order_id];

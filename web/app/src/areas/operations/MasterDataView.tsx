@@ -1,3 +1,4 @@
+import { unitOptions } from "../../lib/stockUnits";
 import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
@@ -524,20 +525,6 @@ interface EntityFormSchema {
   ) => Record<string, unknown>;
 }
 
-const UNIT_OPTIONS: Array<{ value: string; label: string }> = [
-  { value: "ea", label: "ea (Each)" },
-  { value: "in", label: "in (Inch)" },
-  { value: "ft", label: "ft (Foot)" },
-  { value: "mm", label: "mm (Millimetre)" },
-  { value: "lb", label: "lb (Pound)" },
-  { value: "kg", label: "kg (Kilogram)" },
-  { value: "hr", label: "hr (Hour)" },
-  { value: "set", label: "set (Set)" },
-  { value: "pack", label: "pack (Pack)" },
-  { value: "gal", label: "gal (Gallon)" },
-  { value: "l", label: "l (Litre)" },
-];
-
 const ITEM_KIND_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "manufactured", label: "Manufactured" },
   { value: "purchased", label: "Purchased" },
@@ -899,7 +886,7 @@ const ENTITY_FORM_SCHEMA: Record<MasterEntitySlug, EntityFormSchema> = {
     namePlaceholder: "Pump Housing Manifold",
     extraFields: [
       { key: "kind", label: "Item Kind", input: "select", defaultValue: "manufactured", options: ITEM_KIND_OPTIONS, width: 145 },
-      { key: "base_unit", label: "Base UOM", input: "select", defaultValue: "ea", options: UNIT_OPTIONS, width: 120 },
+      { key: "base_unit", label: "Base UOM", input: "select", defaultValue: "ea", options: unitOptions, width: 120 },
       { key: "standard_unit_cost_6dp", label: "Standard cost", input: "decimal", defaultValue: "0.000000", width: 118 },
       { key: "default_sell_price", label: "Sell Price", input: "decimal", defaultValue: "0.00", width: 105 },
       {
@@ -1009,7 +996,7 @@ const ENTITY_FORM_SCHEMA: Record<MasterEntitySlug, EntityFormSchema> = {
         width: 112,
       },
       { key: "rate", label: "Rate", input: "decimal", defaultValue: "75.00", width: 96 },
-      { key: "unit", label: "Unit", input: "select", defaultValue: "ea", options: UNIT_OPTIONS, width: 112 },
+      { key: "unit", label: "Unit", input: "select", defaultValue: "ea", options: unitOptions, width: 112 },
       { key: "taxable_by_default", label: "Taxable", input: "checkbox", defaultValue: true },
     ],
     buildCreatePayload: ({ id, code, name, company, values }) => ({
@@ -1349,7 +1336,7 @@ const ENTITY_FORM_SCHEMA: Record<MasterEntitySlug, EntityFormSchema> = {
     extraFields: [
       { key: "plant_id", label: "Plant ID", input: "text", placeholder: "Default plant", width: 115 },
       { key: "qty", label: "Qty", input: "decimal", defaultValue: "10", width: 88 },
-      { key: "unit", label: "Unit", input: "select", defaultValue: "ea", options: UNIT_OPTIONS, width: 110 },
+      { key: "unit", label: "Unit", input: "select", defaultValue: "ea", options: unitOptions, width: 110 },
       { key: "needed_date", label: "Needed Date", input: "date", width: 138 },
       { key: "preferred_vendor_id", label: "Pref Vendor", input: "text", placeholder: "Optional", width: 120 },
     ],
@@ -3174,9 +3161,9 @@ export function MasterDataView() {
                   )
                 }
               >
-                {UNIT_OPTIONS.map((u) => (
+                {unitOptions.map((u) => (
                   <option key={u.value} value={u.value}>
-                    {u.value}
+                    {u.label}
                   </option>
                 ))}
               </select>
@@ -3319,9 +3306,9 @@ export function MasterDataView() {
                   )
                 }
               >
-                {UNIT_OPTIONS.map((u) => (
+                {unitOptions.map((u) => (
                   <option key={u.value} value={u.value}>
-                    {u.value}
+                    {u.label}
                   </option>
                 ))}
               </select>

@@ -5,7 +5,9 @@ import { inBrowserSample } from "../../lib/browserSample";
 import type { ItemKind } from "../../types/domain";
 import { recordSampleMovement } from "./InventorySample";
 import { DrawerModal } from "../../components/DrawerModal";
-import { formatMoney, todayIsoDate } from "../../lib/format";
+import { currencyMinorUnits, formatMoney, todayIsoDate } from "../../lib/format";
+import { countedUnit, priceUnit, unitOptions } from "../../lib/stockUnits";
+import { decimal, moneyString } from "../books/receiptAmounts";
 import type { StockPositionRow } from "./InventoryRemnantsView";
 import "./StockEntry.css";
 
@@ -24,7 +26,6 @@ interface CountProps {
   plants: string[];
   plantNames: Map<string, string>;
   initialPlant: string;
-  units: readonly string[];
   item?: CountItem;
   ids: ReadonlySet<string>;
   load: (plant: string, part: string) => Promise<StockPositionRow[]>;
@@ -58,7 +59,7 @@ function countable(positions: StockPositionRow[], plant: string) {
   return positions.filter((p) => p.plant === plant && p.bucket === "Unrestricted");
 }
 
-export function InventoryCount({ tenant, company, currency, item, ids, plants, plantNames, initialPlant, units, onClose, onSaved, load }: CountProps) {
+export function InventoryCount({ tenant, company, currency, item, ids, plants, plantNames, initialPlant, onClose, onSaved, load }: CountProps) {
   const client = useQueryClient();
   const [name, setName] = useState(item?.name ?? "");
   const [code, setCode] = useState<string>();
@@ -99,7 +100,10 @@ export function InventoryCount({ tenant, company, currency, item, ids, plants, p
   const conflict = selection === "new" && locations.some(sameLocation);
   const tooFew = selected && count && Number(count) < Number(selected.reserved);
   const excluded = positions.filter((p) => p.plant === plant && p.bucket !== "Unrestricted" && Number(p.onHand) > 0);
-  const valid = !duplicate && !conflict && !tooFew && name.trim() && part && plant && location && selection && difference
+  const fractionalCount = !serialNo && countedUnit(unit) && /\.\d*[1-9]/.test(count);
+  const digits = currencyMinorUnits(currency);
+  const selling = decimal(sellPrice.trim() || "0", digits);
+  const valid = !fractionalCount && selling !== null && !duplicate && !conflict && !tooFew && name.trim() && part && plant && location && selection && difference
     && (!needsValue || /^\d+(\.\d{1,6})?$/.test(price.trim()))
     && ((!!item && !opening) || gain) && (!serialNo || count === "0" || count === "1");
 
@@ -132,7 +136,7 @@ export function InventoryCount({ tenant, company, currency, item, ids, plants, p
     let catalogSaved = created;
     const newItem = creating ? {
       id: part, company, sku: part, name: name.trim(), base_unit: unit, kind,
-      standard_unit_cost_6dp: price.trim(), default_sell_price: sellPrice ? Number(sellPrice).toFixed(2) : "0.00",
+      standard_unit_cost_6dp: price.trim(), default_sell_price: moneyString(selling, digits),
     } : undefined;
     const reason = opening ? `Opening stock at ${location}` : `Counted ${count.trim()} ${unit} at ${location} · previous balance ${onHand}`;
     try {
@@ -227,28 +231,34 @@ export function InventoryCount({ tenant, company, currency, item, ids, plants, p
             <span>On hand</span><strong>{selection ? `${onHand} ${unit}` : "—"}</strong>
           </div> : <label className="field">Unit
             <select className="select" value={unit} disabled={created} onChange={(e) => setUnit(e.target.value)}>
-              {units.map((id) => <option key={id} value={id}>{id === "ea" ? "Each" : id}</option>)}
+              {unitOptions.map(u => <option key={u.value} value={u.value}>{u.label}</option>)}
             </select>
           </label>}
         </div>
         {count && !difference && <p role="alert">Enter a nonnegative count in numbers.</p>}
+        {difference && fractionalCount && <p role="alert">
+          {item ? "Enter a whole quantity for this item." : "Enter a whole quantity or choose a unit of measure like yards or pounds."}
+        </p>}
         {tooFew && <p role="alert">{selected.reserved} {unit} reserved. Review reservations before reducing this balance.</p>}
         {serialNo && count && count !== "0" && count !== "1" && <p role="alert">Count one or zero for this serial number.</p>}
         {selection === "new" && <label className="field">Why are you adding this stock?
           <select className="select" value={opening ? "owned" : "found"} onChange={e => setOwned(e.target.value === "owned")}>
-            <option value="owned">Already on hand when I started my books</option>
-            <option value="found">Extra stock found during a count</option>
+            <option value="owned">Owned at the start</option>
+            <option value="found">Extra stock found in a count</option>
           </select>
         </label>}
         {needsValue && <div className="stock-entry-pair">
-          <label className="field">Unit cost ({currency})
+          <label className="field">Unit cost ({priceUnit(currency, unit)})
             <input className="input" inputMode="decimal" value={price} required disabled={created} placeholder="Unit cost"
               onChange={(e) => setCost(e.target.value)} pattern="[0-9]+([.][0-9]{1,6})?" />
           </label>
-          {!item && <label className="field">Selling price ({currency})
+          {!item && <div><label className="field">Selling price ({priceUnit(currency, unit)})
             <input className="input" inputMode="decimal" value={sellPrice} disabled={created} placeholder="Optional"
-              onChange={(e) => setSellPrice(e.target.value)} pattern="[0-9]+([.][0-9]{1,2})?" />
-          </label>}
+              onChange={(e) => setSellPrice(e.target.value)} aria-invalid={selling === null}
+              aria-describedby={selling === null ? "selling-price-error" : undefined} />
+          </label>
+            {selling === null && <span role="alert" id="selling-price-error">{digits ? `Use up to ${digits} decimal places for ${currency}.` : `Use whole amounts for ${currency}.`}</span>}
+          </div>}
           {!item && <label className="field">Item type
             <select className="select" disabled={created} value={kind} onChange={(e) => setKind(e.target.value as ItemKind)}>
               <option value="purchased">Purchased</option>
@@ -258,7 +268,7 @@ export function InventoryCount({ tenant, company, currency, item, ids, plants, p
         </div>}
       </fieldset>
       {(opening || !item) && difference === "0" && <p role="alert">Enter the quantity you have on the shelf.</p>}
-      {difference && selection && !conflict && ((!opening && item) || gain) && <div className="stock-entry-summary" aria-live="polite">
+      {difference && !fractionalCount && selection && !conflict && ((!opening && item) || gain) && <div className="stock-entry-summary" aria-live="polite">
         <span>{opening ? "Opening inventory and equity" : "Change on shelf"}</span>
         <strong>{!opening ? difference === "0" ? "No change" : `${gain ? "+" : ""}${difference} ${unit}`
           : price && Number.isFinite(Number(price)) ? formatMoney(Number(difference) * Number(price), currency) : "—"}</strong>

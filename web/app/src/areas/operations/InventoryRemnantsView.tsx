@@ -1,3 +1,4 @@
+import { priceUnit, unitOptions } from "../../lib/stockUnits";
 import { sampleCompanies } from "../../lib/studios";
 import { inBrowserSample } from "../../lib/browserSample";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -386,7 +387,6 @@ function resolveItemRevision(item: ItemRecord | undefined | null): string {
   return rev || "A";
 }
 
-const UNIT_OPTIONS = ["ea", "in", "ft", "mm", "lb", "kg", "hr", "set", "pack", "gal", "l"] as const;
 
 const EXPENSE_ACCOUNT_PRESETS = [
   { code: "6320", label: "6320 Shop Supplies" },
@@ -519,6 +519,7 @@ function isOpenTransferStatus(status?: string): boolean {
 
 function formatMovementLabel(movement: StockMovementDto, showHanaCodes = false): string {
   const typeOrCode = movement.sap_code || movement.movement_type;
+  if (movement.sap_code === "651") return showHanaCodes ? "Customer return (651)" : "Customer return";
   if (movement.counter_receipt) {
     const label = movement.counter_receipt.order_id ? "Order pickup" : "Counter sale";
     return showHanaCodes ? label + " (" + movement.sap_code + ")" : label;
@@ -3328,7 +3329,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
           items: [
             { label: "Part number", value: row.sku, mono: true },
             ...(sellingPrice(row.partId) ? [{
-              label: "Selling price", value: formatMoney(sellingPrice(row.partId), companyCurrency), mono: true,
+              label: "Selling price", value: priceUnit(formatMoney(sellingPrice(row.partId), companyCurrency), row.unit), mono: true,
             }] : []),
             { label: "Available", value: `${formatQty(row.available)} ${row.unit}`, mono: true },
             { label: "On hand", value: `${formatQty(row.onHand)} ${row.unit}`, mono: true },
@@ -3612,7 +3613,6 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     <InventoryCount
       key={activeTenant}
       {...stockEntry()}
-      units={UNIT_OPTIONS}
       item={countItem}
       load={async (plant, part_id) => {
         const stock = extractLiveStock(await bomcadApi.getStockLedger(activeTenant, { company: activeCompany, plant, part_id }));
@@ -4119,7 +4119,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                               {Boolean(row.sku && row.sku !== row.name) && <span className="mono">{row.sku}</span>}
                               {Boolean(row.sku && row.sku !== row.name) && <span aria-hidden="true"> · </span>}
                               <span>{row.category}</span>
-                              {price && <span> · {formatMoney(price, companyCurrency)}</span>}
+                              {price && <span> · {priceUnit(formatMoney(price, companyCurrency), row.unit)}</span>}
                             </div>
                             {row.positions.length > 0 && (
                               <div className="shelf-locations">
@@ -5951,11 +5951,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                           )
                         }
                       >
-                        {UNIT_OPTIONS.map((u) => (
-                          <option key={u} value={u}>
-                            {u}
-                          </option>
-                        ))}
+                        {unitOptions.map(u => <option key={u.value} value={u.value}>{u.label}</option>)}
                       </select>
                     </div>
                     <div className="field">
@@ -7252,11 +7248,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               value={mvtUnit}
               onChange={(e) => setMvtUnit(e.target.value)}
             >
-              {UNIT_OPTIONS.map((u) => (
-                <option key={u} value={u}>
-                  {u}
-                </option>
-              ))}
+              {unitOptions.map(u => <option key={u.value} value={u.value}>{u.label}</option>)}
             </select>
           </div>
           <div className="field">

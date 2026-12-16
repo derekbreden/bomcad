@@ -1,10 +1,7 @@
+import { countedUnit } from "../../lib/stockUnits";
 import { countOf } from "../../lib/format";
 import type { CounterSale } from "../../types/counter";
 import { decimal, moneyString } from "./receiptAmounts";
-
-export function countedUnit(unit: string) {
-  return ["ea", "pair", "set", "pack", "roll"].includes(unit.toLowerCase());
-}
 
 export function itemCode(part: string, lot?: string, serial?: string) {
   return [part, lot && "Lot " + lot, serial && "Serial " + serial].filter(Boolean).join(" · ");
@@ -22,12 +19,11 @@ export function quantitySummary(items: { unit: string; quantity: string }[]) {
     const counted = unit && countedUnit(unit);
     const amount = decimal(quantity, counted ? 0 : 6);
     if (!amount || !unit) return countOf(items.length, "line");
-    const key = counted ? "item" : unit;
-    totals.set(key, (totals.get(key) ?? 0n) + amount);
+    totals.set(unit, (totals.get(unit) ?? 0n) + amount);
   }
-  return Array.from(totals, ([unit, total]) => unit === "item"
+  return Array.from(totals, ([unit, total]) => unit === "ea"
     ? countOf(Number(total), "item")
-    : itemQuantity(moneyString(total, 6), unit)).join(" · ");
+    : itemQuantity(countedUnit(unit) ? total.toString() : moneyString(total, 6), unit)).join(" · ");
 }
 
 export function receiptItems<T extends { description: string; quantity: string }>(sale?: CounterSale, lines?: T[]) {

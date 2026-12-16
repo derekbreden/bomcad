@@ -1,3 +1,4 @@
+import { unitOptions } from "../../lib/stockUnits";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ChevronDown, ClipboardCheck, Package, ReceiptText } from "lucide-react";
@@ -185,8 +186,6 @@ export interface ExtendedRequisitionRecord extends PurchaseRequisitionRecord {
   estimated_unit_cost?: string;
   currency?: string;
 }
-
-const UNIT_OPTIONS = ["ea", "in", "ft", "mm", "lb", "kg", "hr", "set", "pack", "gal", "l"] as const;
 
 const URGENCY_OPTIONS: Array<{ value: PrUrgency; label: string }> = [
   { value: "routine", label: "Routine" },
@@ -718,11 +717,7 @@ export function PoNewRequisitionModal({
                 value={unit}
                 onChange={(e) => setUnit(e.target.value)}
               >
-                {UNIT_OPTIONS.map((u) => (
-                  <option key={u} value={u}>
-                    {u}
-                  </option>
-                ))}
+                {unitOptions.map(u => <option key={u.value} value={u.value}>{u.label}</option>)}
               </select>
             </div>
             <div className="field" style={COMPACT_FIELD_STYLE}>

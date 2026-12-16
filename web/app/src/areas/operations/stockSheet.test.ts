@@ -20,8 +20,17 @@ describe("Opening inventory", () => {
 
   it("rounds the extended value of every line to even, including non-dollar ledgers", () => {
     expect(review(paste + "A\tClip\t1\t1.005\nB\tCover\t1\t1.015").total).toBe("2.02");
-    expect(review(paste + "C\tClip\t0.5\t13", "JPY").total).toBe("6");
-    expect(review(paste + "D\tClip\t0.5\t.013", "KWD").total).toBe("0.006");
+    expect(review(template + "C,Ribbon,0.5,13,Wall,m", "JPY").total).toBe("6");
+    expect(review(template + "D,Ribbon,0.5,.013,Wall,m", "KWD").total).toBe("0.006");
+  });
+
+  it("recognizes fabric by the yard and flags a fractional count before posting", () => {
+    const sheet = review(template + "B,Indigo,3.75,6,Rack,Yards,14\nC,Buttons,1.25,3,Shelf,pack,4\nD,Print,0.5,2,Shelf,yds,9");
+    expect(sheet.entries[0].item).toMatchObject({ qty: "3.75", unit: "yd", sell_price: "14.00" });
+    expect(sheet.entries[2].item.unit).toBe("yd");
+    expect(sheet.errors.map(e => e.number)).toEqual([3]);
+    expect(sheet.errors[0].issue).toContain("whole quantity");
+    expect(sheet.total).toBe("23.50");
   });
 
   it("resolves unfamiliar headings only with a unique mapping", () => {

@@ -1,3 +1,4 @@
+import { unitOptions } from "../../lib/stockUnits";
 import React, { useEffect, useState } from "react";
 import { Building2, Plus, Save, Trash2 } from "lucide-react";
 import { DrawerModal } from "../../components/DrawerModal";
@@ -53,20 +54,6 @@ interface PlantMrpDraft {
   material_status: string;
   preservedPir?: unknown[];
 }
-
-const UNIT_OPTIONS = [
-  { value: "ea", label: "ea (Each)" },
-  { value: "in", label: "in (Inch)" },
-  { value: "ft", label: "ft (Foot)" },
-  { value: "mm", label: "mm (Millimetre)" },
-  { value: "lb", label: "lb (Pound)" },
-  { value: "kg", label: "kg (Kilogram)" },
-  { value: "hr", label: "hr (Hour)" },
-  { value: "set", label: "set (Set)" },
-  { value: "pack", label: "pack (Pack)" },
-  { value: "gal", label: "gal (Gallon)" },
-  { value: "l", label: "l (Litre)" },
-] as const;
 
 const ITEM_KIND_OPTIONS: Array<{ value: ItemKind; label: string }> = [
   { value: "manufactured", label: "Manufactured" },
@@ -943,7 +930,7 @@ export function MrpItemMasterModal({
                     value={baseUnit}
                     onChange={(e) => setBaseUnit(e.target.value)}
                   >
-                    {UNIT_OPTIONS.map((u) => (
+                    {unitOptions.map((u) => (
                       <option key={u.value} value={u.value}>
                         {u.label}
                       </option>
