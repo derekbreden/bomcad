@@ -209,7 +209,25 @@ would use a photo of the carbon invoice for that day.
 In a separate phone check, the service-invoices guide opened Job invoices in the trial.
 It offered drafts from completed visits and Open jobs. The New job form asked for one
 agreed visit price. The existing $85 draft printed a sample invoice for Sparkline
-Exterior marked Not for payment. The check stopped before scheduling a job or posting.
+Exterior marked Not for payment. The check stopped without a bill for the visitor’s own
+job. Another reader starting by name had two jobs to bill and searched “simple electrician
+invoice on my phone.” He chose a result offering a PDF from the phone. The replay ended
+at the click, and he would photograph his carbon copies.
+
+On the first query and its nine captured alternatives, a sponsored parts-and-labor PDF
+offer opened a blank invoice on the phone. “Demo” made Ray pause over whether he could
+enter his own job. He entered $170 in labor and $24 in parts and downloaded
+`Pat-Elmwick-invoice-1047.pdf`. He wanted to find and check it by number before attaching
+it to an email. The runner observed the download filename. The phone’s Files app and
+PDF viewer were outside the study. A separate scripted check opened a PDF from this
+prototype and verified the sender, customer, both lines and the total.
+
+On the second captured query, “Make an Invoice on Your Phone” earned the first sponsored
+click. That reader made a $206 bill and downloaded `Maple-Bend-Test-Kitchen-invoice-2026-12-16.pdf`.
+He wanted to find it by customer and check it before replacing his carbon copy. He
+planned to use the form for the second job. Another reader starting by name wanted to
+resend an old invoice. He searched “free invoice app for phone save customer invoices”
+and picked an invoice tracker. The one-off offer stayed out of that search.
 
 ## Ruth needs to distinguish two checks for the same amount
 
@@ -303,6 +321,23 @@ card statement. No bill was saved.
 In a separate scripted Chrome check, the download saved `IMG-0084.png` with the exact
 bytes of the uploaded training scan. Clicking the link in a private Mac shell also
 saved its training scan unchanged to Downloads.
+
+In a first-upload study, a fresh Ruth saw Paid by card in the image and paused over the
+enabled Save unpaid bill button. She found Attach to an entry already posted, selected
+the existing $47.83 card charge and stopped at Attach receipt. The disabled Payment source
+still showed Accounts Payable. In a separate scripted check after the reader stopped,
+the attachment opened beside the original charge. There was still one $47.83 expense and
+no unpaid bill.
+
+An alternate Review put Attach to an existing entry above Payment source, asked for an
+account only when posting, and hid Payment source once an entry was selected. A fresh
+reader with the matching charge went to Attach receipt unaided. Another reader had an
+unpaid $89.88 Mill Creek invoice. She tried New bill first to keep the vendor’s invoice
+number and due date. When she could add the scan only from Receipts, she uploaded it there,
+found both those fields missing in Review, and returned to New bill. She stopped with
+MCP-2106 and Jan 14 entered and intended to attach the scan afterward. The scan approval
+path can carry the file to the bill, but uses the internal receipt ID as the reference and
+calculates a date 30 days from the invoice date. No bill was recorded in either visit.
 
 ## Kelly needs to spot gaps before an ECO review
 
