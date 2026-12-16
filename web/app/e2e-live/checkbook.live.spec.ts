@@ -24,7 +24,7 @@ test("a split check can only post for the amount written", async ({ page }, test
       await drawer.locator("#cb-chk-line-amt-" + line).fill(amount);
     };
     await assign(0, "2520", "1000");
-    await assign(1, "6220", "32");
+    await assign(1, "6215", "32");
     const save = drawer.getByTestId("checkbook-write-check-submit");
     const print = drawer.getByTestId("checkbook-write-check-print-btn");
     const total = drawer.getByTestId("checkbook-check-net-total");
@@ -43,7 +43,7 @@ test("a split check can only post for the amount written", async ({ page }, test
     expect(posted.ok()).toBeTruthy();
     expect(posted.request().postDataJSON().lines).toEqual([
       expect.objectContaining({ account_code: "2520", amount: "1000.00" }),
-      expect.objectContaining({ account_code: "6220", amount: "320.00" }),
+      expect.objectContaining({ account_code: "6215", amount: "320.00" }),
     ]);
     await expect(drawer).not.toBeVisible();
     await expect(page.getByText("Orchard Community Bank").first()).toBeVisible();

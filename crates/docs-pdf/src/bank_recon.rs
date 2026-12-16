@@ -404,71 +404,26 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
     ];
     doc.draw_table(&sum_cols, &sum_rows);
 
-    let items = |n: usize| {
-        if n == 1 {
-            "1 item".to_owned()
-        } else {
-            format!("{n} items")
+    for (title, rows, total, subtotal) in [
+        ("Cleared Deposits & Credits", &data.cleared_deposits, cleared_dep, None),
+        ("Cleared Checks & Payments", &data.cleared_payments, -cleared_pay, None),
+        ("Deposits in Transit", &deposits_in_transit, dit_total, Some("Subtotal — Deposits in Transit")),
+        ("Outstanding Checks & Withdrawals", &outstanding_checks, -oc_total, Some("Subtotal — Outstanding Checks & Withdrawals")),
+    ] {
+        if rows.is_empty() {
+            continue;
         }
-    };
-    doc.draw_section_heading(&format!(
-        "Cleared Deposits & Credits ({} · {})",
-        items(data.cleared_deposits.len()),
-        fmt_ccy(cleared_dep)
-    ));
-    draw_recon_items_table(
-        &mut doc,
-        &data.cleared_deposits,
-        data.currency,
-        "No cleared deposits in period.",
-        None,
-    );
+        let cutoff = if subtotal.is_some() {
+            format!(" as of {}", data.statement_period_end)
+        } else {
+            String::new()
+        };
+        let count = rows.len();
+        let unit = if count == 1 { "item" } else { "items" };
+        doc.draw_section_heading(&format!("{title}{cutoff} ({count} {unit} · {})", fmt_ccy(total)));
+        draw_recon_items_table(&mut doc, rows, data.currency, subtotal.map(|label| (label, total)));
+    }
 
-    // 3. Cleared Checks & Payments.
-    doc.draw_section_heading(&format!(
-        "Cleared Checks & Payments ({} · {})",
-        items(data.cleared_payments.len()),
-        fmt_ccy(-cleared_pay)
-    ));
-    draw_recon_items_table(
-        &mut doc,
-        &data.cleared_payments,
-        data.currency,
-        "No cleared payments in period.",
-        None,
-    );
-
-    // 4. Deposits in Transit (positive uncleared inflows).
-    doc.draw_section_heading(&format!(
-        "Deposits in Transit as of {} ({} · {})",
-        data.statement_period_end,
-        items(deposits_in_transit.len()),
-        fmt_ccy(dit_total)
-    ));
-    draw_recon_items_table(
-        &mut doc,
-        &deposits_in_transit,
-        data.currency,
-        "No deposits in transit as of statement cutoff.",
-        Some(("Subtotal — Deposits in Transit", dit_total)),
-    );
-
-    // 5. Outstanding Checks & Withdrawals (negative uncleared outflows).
-    doc.draw_section_heading(&format!(
-        "Outstanding Checks & Withdrawals as of {} ({} · {})",
-        data.statement_period_end,
-        items(outstanding_checks.len()),
-        fmt_ccy(-oc_total)
-    ));
-    draw_recon_items_table(
-        &mut doc,
-        &outstanding_checks,
-        data.currency,
-        "No outstanding checks or withdrawals as of statement cutoff.",
-        Some(("Subtotal — Outstanding Checks & Withdrawals", -oc_total)),
-    );
-
-    // 6. Notes on the record, then the sign-off block.
     let notes: Vec<String> = data
         .notes
         .iter()
@@ -477,6 +432,13 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
         .collect();
     doc.draw_callout_box("Notes", &notes);
 
+    if doc.ensure_space(56.0) {
+        let register = fmt_ccy(data.register_balance);
+        doc.draw_callout_box("Reconciliation for review", &[
+            format!("{} ({}) through {}", data.account_name, data.account_code, data.statement_period_end),
+            format!("Cleared balance {} · {} · Register balance {register}", fmt_ccy(cleared_bal), diff_text),
+        ]);
+    }
     doc.draw_signature_block(&[
         ("Prepared By", data.prepared_by.clone()),
         ("CPA / Reviewer Sign-Off", data.reviewed_by.clone()),
@@ -493,7 +455,6 @@ fn draw_recon_items_table(
     doc: &mut PdfDocument,
     items: &[ReconLineItem],
     currency: Currency,
-    empty_label: &str,
     subtotal_row: Option<(&str, Decimal)>,
 ) {
     let cols = vec![
@@ -503,38 +464,32 @@ fn draw_recon_items_table(
         TableColumn::new("Payee / Description", 216.0, Align::Left),
         TableColumn::new("Amount", 92.0, Align::Right),
     ];
-    let mut rows: Vec<TableRow> = if items.is_empty() {
-        vec![TableRow::texts(["-", "-", "-", empty_label, "-"])]
-    } else {
-        items
-            .iter()
-            .map(|item| {
-                let payee_label = if !item.payee_or_description.trim().is_empty() {
-                    item.payee_or_description.trim().to_string()
-                } else if !item.reference.trim().is_empty() {
-                    item.reference.trim().to_string()
-                } else {
-                    "Unlabeled Transaction".to_string()
-                };
-                TableRow::new(vec![
-                    CellContent::Monospace(item.date.to_string()),
-                    CellContent::Monospace(item.reference.clone()),
-                    CellContent::Monospace(
-                        item.check_number
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or("-")
-                            .to_string(),
-                    ),
-                    CellContent::Text(payee_label),
-                    CellContent::Monospace(format_recon_money(item.amount, currency)),
-                ])
-            })
-            .collect()
-    };
-    if !items.is_empty()
-        && let Some((label, subtotal)) = subtotal_row
-    {
+    let mut rows: Vec<TableRow> = items
+        .iter()
+        .map(|item| {
+            let payee_label = if !item.payee_or_description.trim().is_empty() {
+                item.payee_or_description.trim().to_string()
+            } else if !item.reference.trim().is_empty() {
+                item.reference.trim().to_string()
+            } else {
+                "Unlabeled Transaction".to_string()
+            };
+            TableRow::new(vec![
+                CellContent::Monospace(item.date.to_string()),
+                CellContent::Monospace(item.reference.clone()),
+                CellContent::Monospace(
+                    item.check_number
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("-")
+                        .to_string(),
+                ),
+                CellContent::Text(payee_label),
+                CellContent::Monospace(format_recon_money(item.amount, currency)),
+            ])
+        })
+        .collect();
+    if let Some((label, subtotal)) = subtotal_row {
         rows.push(TableRow::new(vec![
             CellContent::Text(String::new()),
             CellContent::Text(String::new()),
@@ -740,7 +695,10 @@ mod tests {
         };
 
         let pdf = render_bank_recon_pdf(&doc).expect("render reconciled bank recon");
+        assert!(String::from_utf8_lossy(&pdf).contains("/Count 1 "), "keep the signatures with the statement");
         let text = decompress_pdf_text(&pdf);
+        assert!(!text.contains("No deposits in transit"));
+        assert!(text.contains("Kari B."));
 
         let cleared_pay_start = text
             .find("Less: Cleared Checks & Payments")
