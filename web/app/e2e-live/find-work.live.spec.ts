@@ -5,7 +5,7 @@ import { attachLiveAuditor, startLiveBomcadServer } from "./helpers/liveServer";
 test.use({ timezoneId: "America/Chicago" });
 
 test("find a customer report across projects, link a duplicate, and return to its evidence", async ({ page }, info) => {
-  const server = await startLiveBomcadServer({ webDir: process.env.BOMCAD_TEST_WEB, ownerDisplayName: "Nia Porter" });
+  const server = await startLiveBomcadServer({ ownerDisplayName: "Nia Porter" });
   try {
     const auditor = attachLiveAuditor(page);
     const today = "2026-12-15";

@@ -73,7 +73,7 @@ async function compareFiles(page: Page, info: TestInfo) {
 }
 
 test("inspect private STEP revisions, the original frame and a changed fit on the installed server", async ({ page }, info) => {
-  const server = await startLiveBomcadServer({ webDir: process.env.BOMCAD_TEST_WEB });
+  const server = await startLiveBomcadServer();
   try {
     await server.createTenant({ slug: "factory", company_code: "US01", legal_name: "Motor works", business_profile: "hardware_d2c" });
     await server.authenticatePage(page, "#factory/engineering/parts");
@@ -85,7 +85,7 @@ test("inspect private STEP revisions, the original frame and a changed fit on th
 });
 
 test("compare a private part against a specific vault file, confirm STL units and save evidence locally", async ({ page }, info) => {
-  const server = await startLiveBomcadServer({ webDir: process.env.BOMCAD_TEST_WEB });
+  const server = await startLiveBomcadServer();
   try {
     await server.createTenant({ slug: "factory", company_code: "US01", legal_name: "Motor works", business_profile: "hardware_d2c" });
     const input = readFileSync("../../examples/bracket/stl/carriage.stl");

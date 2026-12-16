@@ -5,7 +5,7 @@ import { dayAfter } from "../src/areas/issues/visitDates";
 import type { SalesOrderRecord } from "../src/types/domain";
 
 test("a pending line price follows the order across reloads and holds the customer PDF", async ({ page }, info) => {
-  const server = await startLiveBomcadServer({ webDir: process.env.BOMCAD_TEST_WEB });
+  const server = await startLiveBomcadServer();
   try {
     const tenant = "factory";
     const base = "/tenants/" + tenant;

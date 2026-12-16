@@ -3,7 +3,7 @@ import { attachLiveAuditor, startLiveBomcadServer } from "./helpers/liveServer";
 import { todayIsoDate } from "../src/lib/format";
 
 test("owned stock stays out of income through the first cash and card sales and a return", async ({ page }, info) => {
-  const server = await startLiveBomcadServer({ webDir: process.env.BOMCAD_TEST_WEB });
+  const server = await startLiveBomcadServer();
   try {
     const auditor = attachLiveAuditor(page);
     const tenant = "three-speed", company = "US01", date = todayIsoDate();

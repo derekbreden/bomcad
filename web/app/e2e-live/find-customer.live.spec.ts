@@ -3,7 +3,7 @@ import { todayIsoDate } from "../src/lib/format";
 import { attachLiveAuditor, startLiveBomcadServer } from "./helpers/liveServer";
 
 test("open a customer, visit, quote and calendar from the same company", async ({ page }, info) => {
-  const server = await startLiveBomcadServer({ webDir: process.env.BOMCAD_TEST_WEB, ownerDisplayName: "Ray Ellis" });
+  const server = await startLiveBomcadServer({ ownerDisplayName: "Ray Ellis" });
   try {
     const slug = "elm";
     const company = "US01";

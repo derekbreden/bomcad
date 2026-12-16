@@ -3,7 +3,7 @@ import { expect, test } from "@playwright/test";
 import { attachLiveAuditor, startLiveBomcadServer } from "./helpers/liveServer";
 
 test("stock is promised once, from the first possible arrival", async ({ page }, info) => {
-  const server = await startLiveBomcadServer({ webDir: process.env.BOMCAD_TEST_WEB });
+  const server = await startLiveBomcadServer();
   try {
     await server.apiFetch("/tenants/seed-sample", {
       method: "POST", body: { sample: "enterprise_mfg", slug: "valves" },

@@ -19,13 +19,15 @@ mod embedded_web_dist {
     include!(concat!(env!("OUT_DIR"), "/embedded_web_dist.rs"));
 }
 
-/// Locates the built React web application bundle (`web/app/dist/`) from an explicit directory,
-/// workspace, current directory, executable ancestors, or compile-time repository root.
+/// An explicit directory overrides the packaged app. Development builds can discover a local one.
 pub fn locate_web_app_dir(explicit: Option<&Path>, workspace: &Path) -> Option<PathBuf> {
     if let Some(dir) = explicit
         && dir.is_dir()
     {
         return Some(dir.to_path_buf());
+    }
+    if embedded_web_dist::has_embedded() {
+        return None;
     }
     let mut roots = vec![workspace.to_path_buf()];
     if let Ok(cwd) = std::env::current_dir() {
@@ -50,10 +52,14 @@ pub fn locate_web_app_dir(explicit: Option<&Path>, workspace: &Path) -> Option<P
 
 /// Locates the optional `web/viewer/` directory for the standalone 3D viewer bundle.
 pub fn locate_web_viewer_dir(web_app_dir: Option<&Path>, workspace: &Path) -> Option<PathBuf> {
+    if web_app_dir.is_none() && embedded_web_dist::has_embedded() {
+        return None;
+    }
     let mut candidates = Vec::new();
     if let Some(app_dir) = web_app_dir
         && let Some(parent) = app_dir.parent()
     {
+        candidates.push(app_dir.join("viewer"));
         candidates.push(parent.join("viewer"));
         if let Some(grandparent) = parent.parent() {
             candidates.push(grandparent.join("viewer"));
@@ -128,6 +134,34 @@ async fn status_landing_page() -> Html<&'static str> {
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>Bomcad</title></head>\
          <body><h1>Bomcad Server</h1><p>API available at <code>/api/status</code> and <code>/api/openapi.json</code>.</p></body></html>",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_viewer_and_app_come_from_the_same_build() {
+        let root = tempfile::tempdir().unwrap();
+        let app = root.path().join("web/app/dist");
+        let viewer = app.join("viewer");
+        std::fs::create_dir_all(&viewer).unwrap();
+        std::fs::create_dir_all(root.path().join("web/viewer")).unwrap();
+        std::fs::write(app.join("index.html"), "development").unwrap();
+
+        let selected = locate_web_app_dir(None, root.path());
+        let selected_viewer = locate_web_viewer_dir(selected.as_deref(), root.path());
+        if embedded_web_dist::has_embedded() {
+            assert!(selected.is_none());
+            assert!(selected_viewer.is_none());
+        } else {
+            assert_eq!(selected.as_ref(), Some(&app));
+            assert_eq!(selected_viewer.as_ref(), Some(&viewer));
+        }
+        let selected = locate_web_app_dir(Some(&app), root.path());
+        assert_eq!(selected.as_ref(), Some(&app));
+        assert_eq!(locate_web_viewer_dir(selected.as_deref(), root.path()), Some(viewer));
+    }
 }
 
 /// Attaches optional `/viewer` and web application static asset serving onto an HTTP router.

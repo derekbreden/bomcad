@@ -10,7 +10,7 @@ const model = (revision: string) => ({
 });
 
 test("file a failed fit from private STEP files and verify a corrected revision against the exact same pair", async ({ page }, info) => {
-  const server = await startLiveBomcadServer({ webDir: process.env.BOMCAD_TEST_WEB });
+  const server = await startLiveBomcadServer();
   try {
     await server.createTenant({ slug: "factory", company_code: "US01", legal_name: "Motor works", business_profile: "hardware_d2c" });
     await server.authenticatePage(page, "#factory/engineering/parts");

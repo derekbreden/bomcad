@@ -7,7 +7,7 @@ import type { WorkOrderRecord } from "../src/types/domain";
 test.use({ timezoneId: new Date().getUTCHours() < 11 ? "Pacific/Pago_Pago" : "Pacific/Kiritimati" });
 
 test("a checked ship date reaches the customer and open production, including a later reschedule", async ({ page }, info) => {
-  const server = await startLiveBomcadServer({ webDir: process.env.BOMCAD_TEST_WEB });
+  const server = await startLiveBomcadServer();
   const field = (name: string) => page.getByLabel(name, { exact: true });
   const id = (key: string) => page.getByTestId(key);
   try {

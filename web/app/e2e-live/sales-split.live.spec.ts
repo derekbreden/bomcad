@@ -10,7 +10,7 @@ const wo = "WO-MH-3001";
 const api = "/tenants/midwest";
 
 async function sample() {
-  const server = await startLiveBomcadServer({ webDir: process.env.BOMCAD_TEST_WEB });
+  const server = await startLiveBomcadServer();
   try {
     await server.apiFetch("/tenants/seed-sample", {
       method: "POST", body: { sample: "enterprise_mfg", slug: "midwest" },

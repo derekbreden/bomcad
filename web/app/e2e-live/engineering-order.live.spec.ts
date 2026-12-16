@@ -6,7 +6,7 @@ import { dayAfter } from "../src/areas/issues/visitDates";
 import type { SalesOrderRecord } from "../src/types/domain";
 
 test("the reviewed batch reaches a new production order without consuming the previous revision", async ({ page }, info) => {
-  const server = await startLiveBomcadServer({ webDir: process.env.BOMCAD_TEST_WEB });
+  const server = await startLiveBomcadServer();
   try {
     await server.apiFetch("/tenants/seed-sample", {
       method: "POST", body: { sample: "hardware_d2c", slug: "telemetry" },

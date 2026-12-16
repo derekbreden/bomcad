@@ -36,8 +36,6 @@ export interface LiveTenantCreateInput {
 export interface LiveServerOptions {
   /** Override path to the compiled `bomcad` binary. */
   binaryPath?: string;
-  /** Override path to built `web/app/dist` static bundle. */
-  webDir?: string;
   /** Additional environment variables for `bomcad serve` (e.g. `BOMCAD_HANA_EXTERNAL_PATHS`). */
   env?: Record<string, string>;
   /** Initial owner account email (default `owner@bomcad-live.test`). */
@@ -203,8 +201,9 @@ export async function startLiveBomcadServer(
   options: LiveServerOptions = {},
 ): Promise<LiveBomcadServer> {
   const binaryPath = resolveBomcadBinary(options.binaryPath);
-  const webDir = options.webDir ?? DEFAULT_WEB_DIST_DIR;
-  if (!fs.existsSync(path.join(webDir, "index.html"))) {
+  const bundle = process.env.BOMCAD_TEST_WEB || DEFAULT_WEB_DIST_DIR;
+  const webDir = bundle === "embedded" ? undefined : path.resolve(bundle);
+  if (webDir && !fs.existsSync(path.join(webDir, "index.html"))) {
     throw new Error(
       `Built web bundle not found at ${webDir}. Run 'cd web/app && npm run build' before live E2E tests.`,
     );
@@ -226,11 +225,10 @@ export async function startLiveBomcadServer(
       "127.0.0.1",
       "--port",
       String(port),
-      "--web-dir",
-      webDir,
+      ...(webDir ? ["--web-dir", webDir] : []),
     ],
     {
-      cwd: REPO_ROOT,
+      cwd: workspaceDir,
       env: {
         ...process.env,
         ...(options.env ?? {}),

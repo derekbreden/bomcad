@@ -3,7 +3,7 @@ import { startLiveBomcadServer, attachLiveAuditor } from "./helpers/liveServer";
 import { todayIsoDate } from "../src/lib/format";
 
 test("a walk-in takes a paid light, with a gift receipt that Books can reprint", async ({ page }, info) => {
-  const server = await startLiveBomcadServer({ webDir: process.env.BOMCAD_TEST_WEB });
+  const server = await startLiveBomcadServer();
   try {
     const auditor = attachLiveAuditor(page);
     const tenant = "willow-spoke", company = "US01", part = "FF-R";
@@ -102,9 +102,11 @@ test("a walk-in takes a paid light, with a gift receipt that Books can reprint",
     await expect(inspector).toContainText("Nell West");
     await expect(inspector).toContainText("Receipt " + id);
     await expect(inspector).toContainText(/Credit available\s*\$24\.00/);
+    await expect(page).toHaveURL(new RegExp("#books/invoices/" + memo + "$"));
     await page.screenshot({ path: info.outputPath("gift-credit.png") });
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.getByRole("button", { name: "Close Properties Inspector" }).click();
+    await expect(page).toHaveURL(/#books\/money-in(\?tab=invoices)?$/);
     const restored = await server.apiFetch<{ positions: { on_hand: string; total_value: string }[] }>(
       base + "/ledger/stock?company=US01&part_id=FF-R",
     );
@@ -112,6 +114,7 @@ test("a walk-in takes a paid light, with a gift receipt that Books can reprint",
     expect(Number(restored.positions[0].total_value)).toBe(45);
     await page.reload();
     await expect(row).toBeVisible();
+    await expect(inspector).toBeHidden();
     await expect(row.getByRole("button", { name: "Return", exact: true })).toHaveCount(0);
     await row.getByText("Firefly USB rear light").first().click();
     await expect(inspector).toContainText(memo);

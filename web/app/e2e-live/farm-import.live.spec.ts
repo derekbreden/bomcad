@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import { attachLiveAuditor, startLiveBomcadServer } from "./helpers/liveServer";
 
 test("review farm transactions, follow the check into the register and recognize the same file", async ({ page }, info) => {
-  const server = await startLiveBomcadServer({ webDir: process.env.BOMCAD_TEST_WEB, ownerDisplayName: "Jerry Brown" });
+  const server = await startLiveBomcadServer({ ownerDisplayName: "Jerry Brown" });
   try {
     await server.createTenant({
       slug: "west", legal_name: "West Farm", company_code: "US01", business_profile: "ag_farm",
@@ -85,7 +85,7 @@ test("review farm transactions, follow the check into the register and recognize
 });
 
 test("the QuickBooks review in Books and Integrations agrees with the journals posted", async ({ page }, info) => {
-  const server = await startLiveBomcadServer({ webDir: process.env.BOMCAD_TEST_WEB, ownerDisplayName: "Lee Hill" });
+  const server = await startLiveBomcadServer({ ownerDisplayName: "Lee Hill" });
   try {
     await server.createTenant({
       slug: "oak-farm", legal_name: "Oak Farm", company_code: "US01", business_profile: "ag_farm",
