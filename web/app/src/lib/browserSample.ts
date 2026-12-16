@@ -18,7 +18,7 @@ export function browserStart(params: URLSearchParams) {
 
 export function sampleAt(page: DestinationId, tenant?: string | null, project?: string) {
   if (tenant === sampleCompanies.smb_general.slug &&
-      ["ops.inventory", "ops.sales", "ops.quotes", "books.money-in", "work.jobs", "work.issues", "work.projects"].includes(page)) {
+      ["ops.inventory", "ops.sales", "ops.quotes", "books.money-in", "books.reports", "work.jobs", "work.issues", "work.projects"].includes(page)) {
     return sampleCompany("smb_general");
   }
   const factory = tenant === sampleCompanies.enterprise_mfg.slug;

@@ -1,5 +1,5 @@
 import { inBrowserSample } from "../lib/browserSample";
-import { requestedStart, sampleStart, startQuery, studioFor } from "../lib/studios";
+import { sampleDownload, studioFor } from "../lib/studios";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { HardDrive, Info, Moon, PanelLeft, PanelRight, Rows3, Search, Sun, Terminal, User, UserCheck } from "lucide-react";
 import { useAppState, useCapabilities } from "../state/AppStateContext";
@@ -22,11 +22,9 @@ function subscribeAddress(refresh: () => void) {
 }
 
 function GetBomcad() {
-  const { destination } = useAppState();
+  const { destination, activeTenant } = useAppState();
   const hash = useSyncExternalStore(subscribeAddress, () => window.location.hash);
-  const first = requestedStart(new URLSearchParams(window.location.search));
-  const task = !hash && first?.page === destination ? first : sampleStart(destination, hash);
-  const query = startQuery(studioFor(destination)?.id ?? "bom", task);
+  const query = sampleDownload(destination, activeTenant, hash, new URLSearchParams(window.location.search));
   return <a className="btn btn-primary start-own" href={`../${query}#get`}>Get Bomcad</a>;
 }
 

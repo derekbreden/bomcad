@@ -72,6 +72,16 @@ export function startQuery(studio: StudioId, start?: Start) {
   return "?studio=" + studio + (start && start.id !== studio ? "&start=" + start.id : "");
 }
 
+export function sampleDownload(page: DestinationId, tenant: string, hash: string, params: URLSearchParams) {
+  const requested = requestedStart(params);
+  const task = !hash && requested?.page === page ? requested : sampleStart(page, hash);
+  const sameCompany = (start: Start) => sampleCompanies[start.sample].slug === tenant;
+  const studio = studioFor(page);
+  const match = task && sameCompany(task) ? task :
+    starts.find(start => sameCompany(start) && start.studio === studio?.title) ?? starts.find(sameCompany);
+  return startQuery((match && studioFor(match.page)?.id) ?? studio?.id ?? "bom", match ?? task);
+}
+
 export const DEST_SAP_TCODE: Partial<Record<DestinationId, string>> = {
   "eng.parts": "CV03N",
   "eng.materials": "CS03",

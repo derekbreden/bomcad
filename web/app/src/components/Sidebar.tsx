@@ -99,6 +99,7 @@ export function Sidebar() {
   const switcher = useRef<HTMLButtonElement>(null);
   const company = activeTenantObj?.legal_name || activeTenant || "Company";
   const showStudios = choosing || !studio;
+  const shop = inBrowserSample && activeTenantProfile === "smb_general";
   const showShop = !inBrowserSample && studio?.id === "tickets" &&
     (activeTenantProfile === "local_service" || activeTenantProfile === "ag_farm") &&
     destination !== "ops.quality" && destination !== "ops.mes";
@@ -123,7 +124,7 @@ export function Sidebar() {
         data-testid={`sidebar-${id}`} aria-current={id === destination ? "page" : undefined}
         onClick={() => open(id)} title={page.description}>
         {DEST_ICON[id]}
-        <span className="nav-item-text">{inBrowserSample && id === "books.money-in" ? "Job invoices" : label}
+        <span className="nav-item-text">{inBrowserSample && id === "books.money-in" ? (shop ? "Counter sales" : "Job invoices") : label}
           {other && <small className="nav-sample-company">{other}</small>}
         </span>
         {showSapCodes && tcode && <span className="nav-tcode mono" data-testid={`sidebar-tcode-${id}`}>{tcode}</span>}
@@ -191,8 +192,9 @@ export function Sidebar() {
           <div className="studio-choices">
             {!studio && <div className="nav-section-label">Studios</div>}
             {studios.map(item => {
-              const entry = inBrowserSample && item.id === "books" && activeTenantProfile === "local_service"
-                ? "books.money-in" : item.pages[0];
+              const entry = shop && item.id === "bom" ? "ops.inventory"
+                : inBrowserSample && item.id === "books" && (shop || activeTenantProfile === "local_service")
+                  ? "books.money-in" : item.pages[0];
               const count = inBrowserSample ? 0 : item.pages.reduce((n, id) => n + (attention[id] ?? 0), 0);
               const direct = startsFor(item).filter(start => ["inventory", "software", "quotes"].includes(start.id));
               return (

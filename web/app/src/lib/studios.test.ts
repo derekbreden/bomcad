@@ -2,7 +2,7 @@ import { rememberPage, returnPage } from "./returnPage";
 import { describe, expect, it } from "vitest";
 import { DESTINATIONS } from "../types/domain";
 import { resolveRouteTarget } from "./routing";
-import { companyPages, findStudio, studioFor, studios, requestedStart, sampleStart, startsFor, startQuery } from "./studios";
+import { companyPages, findStudio, studioFor, studios, requestedStart, sampleStart, sampleDownload, startsFor, startQuery } from "./studios";
 import { linkedSample, browserStart, initialSample, sampleAt, sampleCompany, samplePages } from "./browserSample";
 
 describe("Studio navigation", () => {
@@ -48,9 +48,13 @@ describe("Studio navigation", () => {
     const shop = sampleCompany("smb_general");
     const address = new URLSearchParams("studio=bom&start=counter");
     expect(sampleAt("ops.inventory", linkedSample("ops.inventory", address))).toEqual(shop);
-    for (const page of ["ops.quotes", "ops.sales", "books.money-in", "ops.inventory"] as const) {
+    for (const page of ["ops.quotes", "ops.sales", "books.money-in", "books.reports", "ops.inventory"] as const) {
       expect(sampleAt(page, shop.slug)).toEqual(shop);
+      expect(sampleDownload(page, shop.slug, "", address)).toBe("?studio=bom&start=counter");
     }
+    expect(sampleDownload("books.money-in", shop.slug, "#books/invoices/RCPT-42",
+      new URLSearchParams("studio=books&sample=willow-spoke"))).toBe("?studio=bom&start=counter");
+    expect(sampleAt("books.reports")).toEqual(sampleCompany("ag_farm"));
     expect(sampleAt("ops.inventory")).toEqual(sampleCompany("enterprise_mfg"));
   });
 
