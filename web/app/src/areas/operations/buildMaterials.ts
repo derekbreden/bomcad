@@ -4,6 +4,10 @@ import type { QuoteStudy } from "../engineering/quoteStudy";
 import type { MultiPlantPartDto } from "./InventoryRemnantsView";
 
 type Components = QuoteStudy["components"];
+export type BatchRequirements = Pick<QuoteStudy, "company" | "plant" | "bomId" | "effectiveDate" |
+  "partId" | "quantity" | "components" | "fromRevision"> & {
+  evidence?: Pick<NonNullable<QuoteStudy["evidence"]>, "currentPart" | "proposedPart" | "currentQty" | "proposedQty" | "unit">;
+};
 export type PlantBalance = MultiPlantPartDto["by_plant"][number];
 
 export interface BuildPart {
@@ -26,18 +30,23 @@ function shopTime(item: ItemRecord | undefined, plant: string) {
   return days != null && Number.isSafeInteger(days) && days > 0 ? days : null;
 }
 
-/** A changed order consumes its reviewed components, never the stock of the original revision. */
-export function buildMaterials(study: QuoteStudy, plant: string, catalog: ItemRecord[], boms: BomRecord[], stock: MultiPlantPartDto[]) {
-  const date = study.effectiveDate;
-  const items = new Map(catalog.filter(i => i.company === study.company).map(i => [i.id, i]));
-  const balances = new Map(stock.map(p => [p.part_id, p.by_plant.find(b => b.plant_id === plant)]));
+export function materialCatalog(company: string, plant: string, date: string, catalog: ItemRecord[], boms: BomRecord[]) {
+  const items = new Map(catalog.filter(i => i.company === company).map(i => [i.id, i]));
   const children = new Map<string, BomRecord>();
   const ambiguous = new Set<string>();
   for (const bom of boms) {
-    if (bom.company !== study.company || bom.plant_id !== plant || !effectiveOn(bom, date)) continue;
+    if (bom.company !== company || bom.plant_id !== plant || !effectiveOn(bom, date)) continue;
     if (children.has(bom.parent_item_id)) ambiguous.add(bom.parent_item_id);
     children.set(bom.parent_item_id, bom);
   }
+  return { items, children, ambiguous };
+}
+
+/** A changed order consumes its reviewed components, never the stock of the original revision. */
+export function buildMaterials(study: BatchRequirements, plant: string, catalog: ItemRecord[], boms: BomRecord[], stock: MultiPlantPartDto[]) {
+  const date = study.effectiveDate;
+  const { items, children, ambiguous } = materialCatalog(study.company, plant, date, catalog, boms);
+  const balances = new Map(stock.map(p => [p.part_id, p.by_plant.find(b => b.plant_id === plant)]));
   const data = { bomByParent: children, itemById: items, stockByPart: new Map(), date };
   const root = boms.find(b => b.company === study.company && b.id === study.bomId && b.parent_item_id === study.partId &&
     (!b.plant_id || b.plant_id === plant) && b.revision === study.fromRevision && effectiveOn(b, date));
@@ -142,5 +151,18 @@ export function buildMaterials(study: QuoteStudy, plant: string, catalog: ItemRe
       materialBasis: materialBasis(revised.lines),
       currentMaterialCost: materialCost(buildPlan(root, quantity, data).lines) };
   }
-  return { items, balances, plan, reprice, canResize: !!resize };
+  function capacity(quantity: number, withReserve: boolean, incoming?: ReadonlyMap<string, number>) {
+    const enough = (size: number) => plan(size, incoming, withReserve).parts
+      .every(p => (withReserve ? p.shortage : p.replenish) === 0);
+    if (enough(quantity)) return quantity;
+    if (!resize) return undefined;
+    let low = 0, high = quantity;
+    while (high - low > 1) {
+      const count = Math.floor((low + high) / 2);
+      if (enough(count)) low = count;
+      else high = count;
+    }
+    return low;
+  }
+  return { items, balances, plan, reprice, capacity, canResize: !!resize };
 }

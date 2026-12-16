@@ -142,21 +142,8 @@ export function deliveryPlan(materials: Materials, arrivals: Arrival[], scenario
   });
   const shortages = lines.filter(line => line.shortage > 0);
   const covers = (parts: BuildPart[]) => !parts.some(part => needed(part) > 0);
-  function capacity(withReserve: boolean) {
-    const enough = (size: number) => materials.plan(size, byCutoff, withReserve).parts
-      .every(p => (withReserve ? p.shortage : p.replenish) === 0);
-    if (enough(quantity)) return quantity;
-    if (!materials.canResize) return undefined;
-    let low = 0, high = quantity;
-    while (high - low > 1) {
-      const count = Math.floor((low + high) / 2);
-      if (enough(count)) low = count;
-      else high = count;
-    }
-    return low;
-  }
-  const possible = shortages.length ? capacity(useReserve) : quantity;
-  const withReserve = !useReserve && shortages.length ? capacity(true) : undefined;
+  const possible = shortages.length ? materials.capacity(quantity, useReserve, byCutoff) : quantity;
+  const withReserve = !useReserve && shortages.length ? materials.capacity(quantity, true, byCutoff) : undefined;
   const dates = [...new Set([today, ...relevant.map(a => a.available)])];
   let low = -1, high = dates.length;
   while (high - low > 1) {

@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowRight, Download, GitBranch } from "lucide-react";
+import { ArrowRight, Columns3, Download, GitBranch } from "lucide-react";
 import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RecordLink } from "../../components/RecordLink";
@@ -15,7 +15,10 @@ import { nextRevisionLabel, proposalKey, type ChangeProposal } from "./ecoDraft"
 import { findCadFileForPart, isCadModelFilename, isEngineeringVaultFile } from "./partFiles";
 import type { LayoutRecord } from "./layoutRecord";
 import { LinkedModelSpacing } from "./ModelSpacing";
-import { priceStudy, quoteStudyKey, type PriceChoice, type QuoteStudy } from "./quoteStudy";
+import { materialCatalog, type BuildPart } from "../operations/buildMaterials";
+import { BatchComparison } from "./BatchComparison";
+import { batchPlan, initialSizes, type BatchSources } from "./batchOptions";
+import { batchPrice, batchSize, quoteStudyKey, type PriceChoice, type QuoteStudy } from "./quoteStudy";
 import { StudyPricing } from "./StudyPricing";
 import { changeIdentity, StudyReview, useRestoredStudy } from "../issues/StudyReview";
 import { fitProblem } from "../issues/engineeringReview";
@@ -24,6 +27,7 @@ import "./changeStudy.css";
 type Props = {
   bom: BomRecord;
   data: BuildData;
+  sources: BatchSources;
   selected?: string;
   components: BomLineRecord[];
   buildQty: number;
@@ -89,17 +93,23 @@ function cost(value: number | null) {
   return value === null ? "Cost pending" : formatMoney(value);
 }
 
-function changes(current: BomExplosionLine[], proposed: BomExplosionLine[]) {
+function changes(current: BomExplosionLine[], proposed: BomExplosionLine[], selection?: Map<string, BuildPart>) {
   const before = new Map(current.map(row => [row.key, row]));
   const after = new Map(proposed.map(row => [row.key, row]));
   return [...new Set([...before.keys(), ...after.keys()])].flatMap(key => {
     const was = before.get(key);
     const now = after.get(key);
-    if (was?.requiredQty === now?.requiredQty) return [];
     const line = now ?? was!;
+    const part = now && selection?.get(now.id);
+    if (was?.requiredQty === now?.requiredQty && !part?.replenish) return [];
+    const short = selection ? part?.shortage ?? 0 : line.shortageQty;
+    const keep = part && part.replenish > part.shortage ? part.replenish : 0;
+    const status = !now ? "Removed" : selection && !part ? "In assembly" :
+      !selection && !now.stock ? "Stock unknown" : part?.make ? "Make " + part.make :
+      short > 0 ? "Short " + short : keep ? "Uses reserve" : "Covered";
     return [{
       line, before: was?.requiredQty ?? 0, after: now?.requiredQty ?? 0,
-      status: !now ? "Removed" : !now.stock ? "Stock unknown" : now.shortageQty > 0 ? "Short " + now.shortageQty : "Covered",
+      status, keep, detail: status + (keep ? " · " + keep + " to keep reserve" : ""), short: !!now && (short > 0 || keep > 0),
     }];
   });
 }
@@ -109,9 +119,13 @@ const describe = (id: string, data: BuildData) => {
   return name && name !== id ? id + " · " + name : id;
 };
 
-export function ChangeStudy({ bom, selected, data, components, buildQty, canDraft, canQuote, onClose, onDraft }: Props) {
+export function ChangeStudy({ bom, selected, data: input, sources, components, buildQty, canDraft, canQuote, onClose, onDraft }: Props) {
   const { activeTenant, activeTenantObj, liveAuthenticated, navigate } = useAppState();
   const client = useQueryClient();
+  const data = useMemo(() => {
+    const catalog = materialCatalog(bom.company, bom.plant_id, input.date, sources.items, sources.boms);
+    return { ...input, itemById: catalog.items, bomByParent: catalog.children };
+  }, [input, sources.items, sources.boms, bom.company, bom.plant_id]);
   const returned = useRestoredStudy(activeTenant, bom.company, bom.id);
   const restored = returned && returned.fromRevision === bom.revision &&
     components.some(line => line.component_item_id === returned.currentPart) ? returned : undefined;
@@ -122,6 +136,9 @@ export function ChangeStudy({ bom, selected, data, components, buildQty, canDraf
   const [substitute, setSubstitute] = useState(restored?.proposedPart ?? "");
   const [enteredQty, setEnteredQty] = useState(restored?.proposedQty);
   const [batch, setBatch] = useState(String(restored?.quantity ?? buildQty));
+  const [comparing, setComparing] = useState(false);
+  const [sizes, setSizes] = useState<string[]>();
+  const [allowance, setAllowance] = useState(restored?.additionalBatchCost ?? "");
   const feedback = restored?.feedback;
   const [revision, setRevision] = useState(feedback && restored ? nextRevisionLabel(restored.toRevision) :
     restored?.toRevision ?? nextRevisionLabel(bom.revision || ""));
@@ -141,8 +158,8 @@ export function ChangeStudy({ bom, selected, data, components, buildQty, canDraf
   const target = alternatives.find(item => item.id === substitute)?.id ?? part;
   const qty = enteredQty ?? String(original.qty_per);
   const newQty = Number(qty);
-  const requested = Number(batch);
-  const validBatch = Number.isSafeInteger(requested) && requested >= 1 && requested <= 100000;
+  const requested = batchSize(batch) ?? 0;
+  const validBatch = requested > 0;
   const validQty = /^\d*\.?\d{0,6}$/.test(qty) && newQty > 0 && newQty <= 1000000;
   const unavailable = !!substitute && target !== substitute;
   const valid = validBatch && validQty && !unavailable;
@@ -158,7 +175,14 @@ export function ChangeStudy({ bom, selected, data, components, buildQty, canDraf
   const revisedCost = materialCost(projected.lines);
   const delta = currentCost !== null && revisedCost !== null ? formatSignedMoney(revisedCost - currentCost) : "Cost pending";
   const impact = useOrderImpact(bom, part);
-  const lines = useMemo(() => changes(current.lines, projected.lines), [current, projected]);
+  const sizing = useMemo(() => ({
+    company: bom.company, bomId: bom.id, plant: bom.plant_id, fromRevision: bom.revision, partId: bom.parent_item_id,
+    quantity: requested || buildQty, effectiveDate: data.date, components: projected.components,
+    evidence: { currentPart: part, proposedPart: target, currentQty: String(original.qty_per), proposedQty: qty, unit: original.unit },
+  }), [bom, requested, buildQty, data.date, projected, part, target, original, qty]);
+  const plan = useMemo(() => batchPlan(sizing, sources), [sizing, sources]);
+  const selection = useMemo(() => valid ? plan.selected() : undefined, [valid, plan]);
+  const lines = useMemo(() => changes(current.lines, projected.lines, selection), [current, projected, selection]);
   const revisionOk = Boolean(revision.trim()) && revision.trim().toLowerCase() !== bom.revision?.trim().toLowerCase() &&
     !(feedback && revision.trim().toLowerCase() === restored?.toRevision.trim().toLowerCase());
   const proposed = changed || !!measurement || !!note.trim();
@@ -183,8 +207,8 @@ export function ChangeStudy({ bom, selected, data, components, buildQty, canDraf
   const pricing = "Materials for " + countOf(requested, "unit") + " · " + cost(currentCost) + " → " + cost(revisedCost)
     + (currentCost === null || revisedCost === null ? "" : " (" + delta + ")");
   const orderList = [impact.message, ...impact.work, ...impact.sales].join(" · ");
-  const shortages = lines.filter(row => row.after > 0 && row.status !== "Covered")
-    .map(row => row.line.id + " · " + row.status).join(", ");
+  const shortages = lines.filter(row => row.short || row.status === "Stock unknown")
+    .map(row => row.line.id + " · " + row.detail).join(", ");
   const summary = [note.trim(), change, measurement, pricing, orderList].filter(Boolean);
   const location = [bom.plant_id, bom.alt_bom ? "Alt " + bom.alt_bom : "", data.date].filter(Boolean).join(" · ");
   const assembly = data.itemById.get(bom.parent_item_id);
@@ -194,20 +218,20 @@ export function ChangeStudy({ bom, selected, data, components, buildQty, canDraf
   const suggested = [partName, "Proposed revision " + revision.trim(),
     changed && name + " (" + qtyLabel + " " + basis + ")"].filter(Boolean).join(" · ");
   const [wording, setWording] = useState(() => restored?.description === suggested ? undefined : restored?.description);
-  const terms = priceStudy(revisedCost, requested, canQuote ? assembly?.default_sell_price : undefined, price);
+  const terms = batchPrice(revisedCost, requested, canQuote ? allowance : "", canQuote ? assembly?.default_sell_price : undefined, price);
+  const fields = canQuote ? { pricing: terms, costKnown: revisedCost !== null, choice: price, onPrice: setPrice,
+    allowance, onAllowance: setAllowance } : undefined;
   const study: QuoteStudy = {
-    tenant: activeTenant, company: bom.company, bomId: bom.id, plant: bom.plant_id, effectiveDate: data.date,
-    partId: bom.parent_item_id, partName, unit: assembly?.base_unit || "ea",
-    fromRevision: bom.revision, toRevision: revision.trim(), quantity: validBatch ? requested : buildQty,
+    ...sizing, tenant: activeTenant, partName, unit: assembly?.base_unit || "ea", toRevision: revision.trim(),
     change: change || (measurement ? "Check model clearance" : heading),
     description: (wording ?? suggested).trim(),
     currentMaterialCost: currentCost, materialCost: revisedCost, targetMargin: terms.targetMargin,
     materialBasis: materialBasis(projected.lines),
-    unitPrice: terms.unitPrice, components: projected.components,
+    unitPrice: terms.unitPrice,
+    ...(terms.extra ? { additionalBatchCost: terms.extra.toFixed(2) } : {}),
     evidence: {
       revisionOf: restored?.revisionOf, repeatRequest: restored?.repeatRequest,
-      effectiveDate: data.date, currentPart: part, proposedPart: target, currentQty: String(original.qty_per),
-      proposedQty: qty, unit: original.unit, basis, reason: note.trim(), measurement: measurement ?? "", layout,
+      ...sizing.evidence, effectiveDate: data.date, basis, reason: note.trim(), measurement: measurement ?? "", layout,
       shortages, orderImpact: impact.message, workOrders: impact.work, salesOrders: impact.sales,
     },
   };
@@ -216,8 +240,13 @@ export function ChangeStudy({ bom, selected, data, components, buildQty, canDraf
     setTicket(current => id ? (current?.id === id && current.identity === identity ? current : { id, identity }) : undefined);
   }, [identity]);
   const needsFit = !!feedback && !!restored?.layout?.pair && pair && (!layout?.pair || !!fitProblem(study));
+  const showOptions = valid && !(ambiguous && changed) && comparing;
   const ready = canUseStudy && !(ambiguous && changed) && !needsFit;
-  const canTransfer = ready && !!study.description && !!study.unitPrice;
+  const canTransfer = ready && !!study.description && !!study.unitPrice && terms.extra !== null;
+  function selectBatch(value: string) {
+    setBatch(value);
+    setComparing(false);
+  }
 
   function draftQuote() {
     if (!canQuote || !canTransfer) return;
@@ -232,10 +261,12 @@ export function ChangeStudy({ bom, selected, data, components, buildQty, canDraf
       activeTenantObj?.legal_name, "Proposed engineering change", heading, location, "",
       ...summary, "",
       ...(canQuote && terms.total !== null ? [
+        ...(terms.extra ? ["Fixed cost per batch · " + formatMoney(terms.extra)] : []),
         study.description, countOf(requested, "unit") + " × " + formatMoney(study.unitPrice) + " = " + formatMoney(terms.total),
-        terms.margin === null ? "Margin pending" : "After materials · " + terms.margin.toFixed(1) + "%", "",
+        terms.margin === null ? "Margin pending" : (terms.extra ? "After costs · " : "After materials · ") + terms.margin.toFixed(1) + "%", "",
       ] : []),
-      ...lines.map(row => [row.line.id, row.line.plantId, row.before + " → " + row.after + " " + row.line.unit, row.status].join(" · ")),
+      ...lines.map(row => [row.line.id, row.line.plantId, row.before + " → " + row.after + " " + row.line.unit,
+        row.detail].join(" · ")),
     ].join("\n");
     triggerBlobDownload(new Blob([text], { type: "text/plain;charset=utf-8" }),
       "Change-" + bom.parent_item_id.replace(/[^a-z0-9_-]/gi, "-") + ".txt");
@@ -259,7 +290,9 @@ export function ChangeStudy({ bom, selected, data, components, buildQty, canDraf
 
   return (
     <DrawerModal open title="Preview change" subtitle={[describe(bom.parent_item_id, data), location].join(" · ")}
-      width="lg" onClose={onClose} footer={<>
+      width="lg" onClose={onClose} footer={showOptions ? <>
+        <button className="btn" type="button" onClick={() => setComparing(false)}>Keep {countOf(requested, "unit")}</button>
+      </> : <>
         <button type="button" className="btn study-save" disabled={!canUseStudy} onClick={saveBrief}
           title="Save brief" aria-label="Save brief">
           <Download size={14} /><span>Save brief</span>
@@ -283,7 +316,7 @@ export function ChangeStudy({ bom, selected, data, components, buildQty, canDraf
         <div className="study-fields">
           <label>Batch size
             <input className="input" type="number" aria-label="Study batch" min="1" max="100000" step="1"
-              value={batch} onChange={event => setBatch(event.target.value)} />
+              value={batch} onChange={event => { selectBatch(event.target.value); setSizes(undefined); }} />
           </label>
           <label>Current revision
             <strong>{bom.revision || "Unassigned"}</strong>
@@ -326,28 +359,39 @@ export function ChangeStudy({ bom, selected, data, components, buildQty, canDraf
         {!validQty && <p role="alert">Enter a positive quantity up to 1,000,000 with at most six decimal places.</p>}
         {!revisionOk && <p role="alert">Give the proposed revision a different name.</p>}
         {ambiguous && changed && <p role="alert">This component appears on several lines. Review the affected operations before drafting an ECO.</p>}
-        {valid && <section aria-live="polite">
+        {valid && !(ambiguous && changed) && <div className="study-model-heading">
+          <h3>{comparing ? "Batch sizes" : "Materials"} · {countOf(requested, "unit")}</h3>
+          <button type="button" className="btn-link" aria-expanded={comparing}
+            onClick={() => { setSizes(sizes ?? initialSizes(requested)); setComparing(!comparing); }}>
+            <Columns3 size={14} />{comparing ? "Close comparison" : "Compare batches"}
+          </button>
+        </div>}
+        {showOptions && sizes &&
+          <BatchComparison study={study} plan={plan} entries={sizes} onChange={setSizes}
+            onSelect={n => selectBatch(String(n))} fields={fields} />}
+        {valid && !showOptions && <section aria-live="polite">
           <div className="study-costs">
             <div>Current materials<strong>{cost(currentCost)}</strong></div>
             <div>Proposed materials<strong>{cost(revisedCost)}</strong></div>
             <div>Change for {countOf(requested, "unit")}<strong>{delta}</strong></div>
           </div>
           {lines.length > 0 && <table className="study-table">
-            <thead><tr><th>Part</th><th>Now</th><th>After</th><th>Supply</th></tr></thead>
-            <tbody>{lines.map(({ line, before, after, status }) =>
+            <thead><tr><th>Part</th><th>Now</th><th>After</th><th>{selection ? "Supply today" : "Projected supply"}</th></tr></thead>
+            <tbody>{lines.map(({ line, before, after, status, short, keep }) =>
               <tr key={line.key}>
                 <th>{line.id}<small>{[line.plantId, line.unit].filter(Boolean).join(" · ")}</small></th>
                 <td>{before}</td><td>{after}</td>
-                <td className={after && line.shortageQty ? "study-short" : ""}>
+                <td className={short ? "study-short" : ""}>
                   {status}
-                  {after > 0 && line.shortageQty > 0 && line.stock && line.makeOrBuy === "Buy"
+                  {keep > 0 && <small>{keep} to keep reserve</small>}
+                  {!selection && short && line.stock && line.makeOrBuy === "Buy"
                     && <small>Buy {line.moqRoundedOrderQty}</small>}
                 </td>
               </tr>)}</tbody>
           </table>}
         </section>}
-        {canQuote && valid && proposed && <StudyPricing pricing={terms} costKnown={revisedCost !== null}
-          choice={price} onPrice={setPrice} suggested={suggested} description={wording ?? suggested} onDescription={setWording} />}
+        {!showOptions && fields && valid && proposed && <StudyPricing {...fields}
+          suggested={suggested} description={wording ?? suggested} onDescription={setWording} />}
         <section>
           <h3>Open orders to review</h3>
           <p>{impact.message}</p>
@@ -363,10 +407,10 @@ export function ChangeStudy({ bom, selected, data, components, buildQty, canDraf
         <label>Reason for the change
           <textarea className="input" rows={2} value={note} onChange={event => setNote(event.target.value)} />
         </label>
-        <div id="study-decision">
+        {!showOptions && <div id="study-decision">
           {needsFit && measurement !== null && <p role="alert">Check clearance at the clamp centers before resubmitting.</p>}
           <StudyReview study={study} enabled={ready} onOpen={onClose} onTicket={setTicketId} previousTicket={restored?.ticketId} />
-        </div>
+        </div>}
       </div>
     </DrawerModal>
   );

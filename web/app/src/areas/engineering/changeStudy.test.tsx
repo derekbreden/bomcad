@@ -186,7 +186,7 @@ it("allows an explicit sell price while an unknown cost keeps the material margi
   expect(received.description).not.toMatch(/private|WO1|SO1|\$/i);
 });
 
-it.each([true, false])("reopens a returned study and keeps the ticket only for the reviewed change (reprice %s)", async reprice => {
+it.each(["price", "part", "batch"])("reopens a returned study and keeps the ticket only for the reviewed change (%s)", async edit => {
   const effectiveDate = todayIsoDate();
   setup({ sales: true }, {
     tenant: "fabrication", company: "US01", bomId: "UNIT", plant: "A1", partId: "UNIT", partName: "UNIT", unit: "ea",
@@ -206,12 +206,27 @@ it.each([true, false])("reopens a returned study and keeps the ticket only for t
   expect(screen.getByLabelText("Reason for the change")).toHaveValue("Protect the sensor");
   expect(screen.getByLabelText("Target margin (%)")).toHaveValue("30");
   expect(await screen.findByRole("button", { name: "ENG-1" })).toBeVisible();
-  if (reprice) change("Unit price", "12.25");
-  else change("Proposed quantity", "4");
+  if (edit === "price") change("Unit price", "12.25");
+  if (edit === "part") change("Proposed quantity", "4");
+  if (edit === "batch") {
+    fireEvent.click(screen.getByRole("button", { name: "Compare batches" }));
+    change("Batch option 2", "12");
+    change("Fixed cost per batch", "36");
+    expect(screen.queryByRole("button", { name: "Draft quote" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Use 12" }));
+    expect(screen.getByLabelText("Study batch")).toHaveValue(12);
+    expect(screen.queryByRole("button", {name: "ENG-1"})).toBeNull();
+  }
   fireEvent.click(screen.getByRole("button", { name: "Draft quote" }));
   const study = JSON.parse((await screen.findByLabelText("Received in Sales")).textContent || "null");
-  if (reprice) expect(study).toMatchObject({ ticketId: "ENG-1", unitPrice: "12.25", targetMargin: null });
-  else {
+  if (edit === "price") expect(study).toMatchObject({ ticketId: "ENG-1", unitPrice: "12.25", targetMargin: null });
+  else if (edit === "batch") {
+    expect(study.ticketId).toBeUndefined();
+    expect(study).toMatchObject({ quantity: 12, materialCost: 90, currentMaterialCost: 60, unitPrice: "15.00",
+      targetMargin: 30, additionalBatchCost: "36.00", components: [{ part_id: "CORE", qty_required: "36", unit: "ea" }],
+      evidence: { reason: "Protect the sensor", shortages: expect.stringContaining("CLIP · Short 52") } });
+    expect(study.description).not.toMatch(/36|15\.00|Protect the sensor/);
+  } else {
     expect(study.ticketId).toBeUndefined();
     expect(study).toMatchObject({ description: "UNIT · Proposed revision E · CORE (4 per assembly)", unitPrice: "14.29" });
   }
@@ -235,4 +250,30 @@ it("requires a real change and previews a replacement at its own price without c
   expect(writes[0]).toMatchObject({ bom_changes: [expect.objectContaining({
     action: "replace_part", part_id: "CORE", replacement_part_id: "DOWEL", qty_per: "4",
   })] });
+});
+
+it("accepts a manual price while every unknown material and unavailable stock count stays explicit", async () => {
+  const writes = setup({ sales: true, price: "", list: "" });
+  fireEvent.click(await screen.findByRole("button", { name: "Preview change" }));
+  change("Proposed quantity", "3");
+  fireEvent.click(screen.getByRole("button", { name: "Compare batches" }));
+  const comparison = screen.getByRole("region", {name: "Batch comparison"});
+  expect(comparison).toHaveTextContent("Missing material cost · CORE");
+  expect(comparison).toHaveTextContent("Stock unknown at A1");
+  expect(comparison).not.toHaveTextContent(/Stock covers|\$0.00|NaN/);
+  expect(screen.getByLabelText("Target margin (%)")).toBeDisabled();
+  change("Batch option 1", "50.25");
+  expect(comparison).toHaveTextContent("Use 1 to 100,000 whole units");
+  change("Batch option 1", "50");
+  change("Unit price", "20.75");
+  expect(comparison).toHaveTextContent("$1,037.50");
+  fireEvent.click(screen.getByRole("button", {name:"Use 50"}));
+  expect(screen.getByLabelText("Study batch")).toHaveValue(50);
+  expect(screen.getByText("Margin pending")).toBeVisible();
+  const draft = screen.getByRole("button", {name:"Draft quote"});
+  await waitFor(() => expect(draft).toBeEnabled());
+  fireEvent.click(draft);
+  const received = JSON.parse((await screen.findByLabelText("Received in Sales")).textContent || "null");
+  expect(received).toMatchObject({ quantity: 50, materialCost: null, unitPrice: "20.75", targetMargin: null });
+  expect(writes).toHaveLength(0);
 });

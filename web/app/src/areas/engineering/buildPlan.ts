@@ -50,7 +50,7 @@ export const round3 = (n: number) => Math.round(n * 1000) / 1000;
 export function standardCost(value: string | number | null | undefined): number | null {
   if (value == null || String(value).trim() === "") return null;
   const cost = Number(value);
-  return Number.isFinite(cost) ? cost : null;
+  return Number.isFinite(cost) && cost >= 0 ? cost : null;
 }
 
 export function materialCost(lines: BomExplosionLine[]): number | null {
@@ -60,7 +60,7 @@ export function materialCost(lines: BomExplosionLine[]): number | null {
     if (unitCost === null) return null;
     total += rollupQty * unitCost;
   }
-  return total;
+  return Number.isFinite(total) ? total : null;
 }
 
 export function materialBasis(lines: BomExplosionLine[]) {

@@ -25,7 +25,10 @@ function linkedQuotes(rows: Record<string, unknown>[], study: QuoteStudy, key: s
     if (typeof row.id !== "string" || !Array.isArray(row.lines) || row.company && row.company !== study.company) continue;
     for (const line of row.lines) {
       const candidate = line?.configuration_json?.study as QuoteStudy | undefined;
-      if (candidate && match(study, key, candidate)) matches.set(row.id, { study: candidate, row });
+      if (candidate && match(study, key, candidate)) {
+        const additionalBatchCost = line.configuration_json.additional_batch_cost;
+        matches.set(row.id, { study: { ...candidate, additionalBatchCost }, row });
+      }
     }
   }
   return matches;

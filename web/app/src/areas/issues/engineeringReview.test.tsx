@@ -19,7 +19,7 @@ const study: QuoteStudy = {
   tenant, company, plant: "A1", effectiveDate: "2026-12-15",
   bomId: "AX-10", partId: "SENSOR", partName: "Rain gauge", unit: "ea",
   fromRevision: "B", toRevision: "C", change: "Double the bracket count", quantity: 10,
-  currentMaterialCost: 50, materialCost: 75, unitPrice: "12.00", targetMargin: 30, description: "Customer wording",
+  currentMaterialCost: 50, materialCost: 75, unitPrice: "12.00", targetMargin: 30, description: "Customer wording", additionalBatchCost: "38.00",
   components: [{ part_id: "BRACKET", qty_required: "20", unit: "ea" }],
   evidence: {
     effectiveDate: "2026-12-15", currentPart: "BRACKET", proposedPart: "BRACKET",
@@ -54,6 +54,7 @@ it("binds the Sunpulse proposal to its exact components, preserves decisions and
   expect(fields.change_study).toEqual(reviewSnapshot(study));
   expect(fields.change_study).not.toHaveProperty("unitPrice");
   expect(fields.change_study).not.toHaveProperty("targetMargin");
+  expect(fields.change_study).not.toHaveProperty("additionalBatchCost");
   expect(fields.change_study).not.toHaveProperty("description");
   expect(detail.links.map(l => l.target)).toContainEqual({ kind: "domain_entity", entity_kind: "work_order", entity_id: "WO-250" });
   await expect(requestReview(study, "Same request")).rejects.toThrow("ENG-1");

@@ -13,13 +13,14 @@ export function requestedShipDate(quote: UnifiedQuoteRow) {
 }
 
 export function revisionLine(study: QuoteStudy, extra: string, shipDate: string): Partial<QuoteLineRecord> {
+  const { additionalBatchCost: _allowance, ...revision } = study;
   const fullCost = study.materialCost === null ? null : study.materialCost + Number(extra);
   return {
     is_configured_mto: true,
     configured_routing_json: study.plant ? { plant: study.plant } : undefined,
     configured_bom_json: { lines: study.components },
     configuration_json: {
-      study,
+      study: revision,
       ...(shipDate && { requested_ship_date: shipDate }),
       ...(extra && { additional_batch_cost: Number(extra).toFixed(2) }),
       ...(fullCost !== null && { estimated_unit_cost: (fullCost / study.quantity).toFixed(6) }),

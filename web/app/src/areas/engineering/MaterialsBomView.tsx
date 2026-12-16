@@ -20,6 +20,7 @@ import type {
   PlantRecord,
   VendorRecord,
 } from "../../types/domain";
+import type { MultiPlantPartDto } from "../operations/InventoryRemnantsView";
 import { ChangeStudy, changeableLines } from "./ChangeStudy";
 import { buildPlan, materialCost, round3, standardCost, type BomExplosionLine, type PartStock, type PlantStock } from "./buildPlan";
 
@@ -924,6 +925,9 @@ export function MaterialsBomView() {
           bom={activeBom}
           buildQty={buildQty}
           data={planData}
+          sources={{ boms: liveBoms, items: liveItems,
+            stock: !multiPlantQuery.isError && !multiPlantQuery.isFetching && activeCompany === activeBom.company &&
+              Array.isArray(multiPlantQuery.data?.parts) ? multiPlantQuery.data.parts as MultiPlantPartDto[] : undefined }}
           components={studyLines}
           selected={study.component}
           canDraft={liveAuthenticated && caps.can_edit_engineering_master && activeCompany === activeBom.company}

@@ -36,7 +36,8 @@ export function reviewEntries(issue: IssueRecord) {
 }
 
 export function reviewSnapshot(study: QuoteStudy) {
-  const { unitPrice: _price, description: _description, targetMargin: _margin, ticketId: _ticket, ...snapshot } = study;
+  const { unitPrice: _price, description: _description, targetMargin: _margin, additionalBatchCost: _cost,
+    ticketId: _ticket, ...snapshot } = study;
   return snapshot;
 }
 

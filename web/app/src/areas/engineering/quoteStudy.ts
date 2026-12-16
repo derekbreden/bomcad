@@ -22,6 +22,8 @@ export interface QuoteStudy {
   materialBasis?: ReturnType<typeof materialBasis>;
   targetMargin: number | null;
   unitPrice: string;
+  /** Draft allowance, saved in Sales as additional_batch_cost. */
+  additionalBatchCost?: string;
   ticketId?: string;
   evidence?: StudyEvidence;
 }
@@ -29,6 +31,11 @@ export interface QuoteStudy {
 export const quoteStudyKey = (tenant: string, company: string) => ["quote-study", tenant, company] as const;
 
 export type PriceChoice = { by: "unit" | "margin"; value: string };
+
+export function batchSize(text: string) {
+  const size = /^\d+$/.test(text) ? Number(text) : 0;
+  return size >= 1 && size <= 100000 ? size : undefined;
+}
 
 function toCents(text: string) {
   return /^(?:\d+\.?\d{0,2}|\.\d{1,2})$/.test(text) ? Math.round(Number(text) * 100) : NaN;
@@ -56,4 +63,11 @@ export function priceStudy(cost: number | null, quantity: number, catalog?: stri
     priceInput: choice?.by === "unit" ? choice.value : unitPrice,
     marginInput: useTarget ? choice.value : "",
   };
+}
+
+export function batchPrice(materials: number | null, quantity: number, allowance: string, catalog?: string, choice?: PriceChoice) {
+  const cents = allowance ? toCents(allowance) : 0;
+  const extra = Number.isSafeInteger(cents) ? cents / 100 : null;
+  const cost = materials !== null && extra !== null ? materials + extra : null;
+  return { ...priceStudy(cost, quantity, catalog, choice), extra, cost };
 }
