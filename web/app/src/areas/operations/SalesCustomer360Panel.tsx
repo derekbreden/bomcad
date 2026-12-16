@@ -9,10 +9,11 @@ import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
-import { countOf, formatMoney, formatShortDate, parseDecimal, paymentTermsLabel, todayIsoDate } from "../../lib/format";
+import { countOf, formatLocalTimestamp, formatMoney, formatShortDate, parseDecimal, paymentTermsLabel, todayIsoDate } from "../../lib/format";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import { emitNavHints } from "../../lib/navHints";
 import { jobStatus, useJobs, visitWhen } from "../issues/work";
+import { CustomerAccountHistory } from "./CustomerAccountHistory";
 import { customerSearchText } from "./customerSearch";
 import { CUSTOMER_TIER_OPTIONS } from "../../types/domain";
 import type { CustomerContactRecord, CustomerRecord, InspectedRecord, ItemRecord, PostalAddress } from "../../types/domain";
@@ -105,22 +106,6 @@ const toAddrOrUndefined = (d: DraftAddress): PostalAddress | undefined =>
     : { street: d.street.trim(), street2: d.street2.trim() || undefined, city: d.city.trim(), state: d.state.trim(), postal_code: d.postal_code.trim(), country_iso2: d.country_iso2.trim().toUpperCase() || "US" };
 const formatAddr = (addr?: PostalAddress | null) =>
   !addr ? "" : [addr.street, addr.street2, [addr.city, addr.state, addr.postal_code].filter(Boolean).join(", "), addr.country_iso2].map((p) => (p ?? "").trim()).filter(Boolean).join(" · ");
-const formatEventTime = (iso: string) => {
-  if (!iso) return "—";
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString(undefined, { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
-};
-const asStr = (val: unknown, fallback = "—") =>
-  val === null || val === undefined ? fallback : typeof val === "string" ? val.trim() || fallback : typeof val === "number" || typeof val === "boolean" ? String(val) : fallback;
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const looksLikeUuid = (s: string) => UUID_RE.test(s.trim());
-const resolveAuditActor = (ev: Record<string, unknown>) => {
-  const actorName = asStr(ev.actor_name, "");
-  if (actorName && !looksLikeUuid(actorName)) return actorName;
-  const actorId = asStr(ev.actor_id, "");
-  if (!actorId) return "—";
-  return looksLikeUuid(actorId) ? "Team member" : actorId;
-};
 const addDays = (baseIso: string, days: number) => {
   const d = new Date(`${baseIso}T00:00:00Z`);
   d.setUTCDate(d.getUTCDate() + days);
@@ -1015,45 +1000,7 @@ export function SalesCustomer360Panel({
                   </section>
                 )}
 
-                {c360.open_invoices.length > 0 && (
-                  <section data-testid="customer-360-open-invoices">
-                    <h3 className="customer-section-title">Unpaid invoices</h3>
-                    {c360.open_invoices.map((inv, idx) => {
-                      const pastDue = Number(inv.days_past_due ?? 0);
-                      return (
-                        <div key={asStr(inv.invoice_id, String(idx))} className="customer-record-row">
-                          <span>
-                            <span className="mono">{asStr(inv.invoice_id)}</span>
-                            <span className="cell-muted"> · due {formatShortDate(asStr(inv.due_date ?? inv.date), true)}</span>
-                          </span>
-                          <span className="customer-record-right">
-                            {pastDue > 0 && <span style={{ color: "var(--err-ink)" }}>{pastDue} days late</span>}
-                            <span className="money">{formatMoney(asStr(inv.open_amount, "0"), asStr(inv.currency, "USD"))}</span>
-                          </span>
-                        </div>
-                      );
-                    })}
-                  </section>
-                )}
-
-                {c360.credit_history.length > 0 && (
-                  <section data-testid="customer-360-audit-trail">
-                    <h3 className="customer-section-title">Credit and holds</h3>
-                    {c360.credit_history.map((ev, idx) => (
-                      <div key={asStr(ev.event_id, String(idx))} className="capa-action-row">
-                        <div style={{ minWidth: 0 }}>
-                          <div>{asStr(ev.summary)}</div>
-                          <div className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
-                            {resolveAuditActor(ev)}
-                          </div>
-                        </div>
-                        <span className="cell-muted num" style={{ fontSize: "var(--text-xs)", whiteSpace: "nowrap" }}>
-                          {formatEventTime(asStr(ev.occurred_at, ""))}
-                        </span>
-                      </div>
-                    ))}
-                  </section>
-                )}
+                <CustomerAccountHistory c360={c360} onOpenOrder={onOpenOrder} onOpenBooksReceivables={onOpenBooksReceivables} />
 
                 <section>
                   <h3 className="customer-section-title">Addresses</h3>
@@ -1213,7 +1160,7 @@ export function SalesCustomer360Panel({
                         <div key={act.id} style={{ padding: "8px 10px", borderRadius: "var(--radius-sm)", border: "1px solid var(--border-hairline)", background: "var(--bg-panel)", fontSize: "var(--text-xs)" }}>
                           <div style={{ display: "flex", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
                             <span><span className="badge badge-neutral" style={{ marginRight: 6 }}>{formatEnumLabel(act.kind)}</span><strong>{act.subject}</strong></span>
-                            <span className="cell-muted">{formatEventTime(act.occurred_at || "")}</span>
+                            <span className="cell-muted">{formatLocalTimestamp(act.occurred_at)}</span>
                           </div>
                           {act.summary && <div style={{ marginTop: 4 }}>{act.summary}</div>}
                           <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 4, color: "var(--text-secondary)" }}>

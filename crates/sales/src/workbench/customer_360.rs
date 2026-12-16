@@ -5,7 +5,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use bomcad_erp_core::{CustomerId, EventFilter, EventStore, Permission};
+use bomcad_erp_core::{CustomerId, EventEnvelope, EventFilter, EventStore, Permission};
 use bomcad_master::{QuoteEstimateRecord, SalesOrderRecord};
 use bomcad_platform_db::TenantDb;
 use chrono::{NaiveDate, Utc};
@@ -20,7 +20,7 @@ use crate::workbench::{
     unapplied_credit_from_doc,
 };
 
-/// Single credit or order-block audit event returned in Customer 360 history.
+/// Activity attached to a customer, order or invoice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Customer360AuditEvent {
     pub event_id: String,
@@ -31,6 +31,8 @@ pub struct Customer360AuditEvent {
     pub actor_name: Option<String>,
     pub aggregate_id: String,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invoice_date: Option<NaiveDate>,
 }
 
 fn is_uuid_like_str(s: &str) -> bool {
@@ -117,14 +119,19 @@ pub fn get_customer_360_with_members(
         WorkbenchError::NotFound(format!("customer '{customer_id_raw}' not found"))
     })?;
 
-    let mut quotes: Vec<QuoteEstimateRecord> = list_all_master::<QuoteEstimateRecord>(db, &company)?
-        .into_iter()
-        .filter(|q| {
-            q.customer_id == customer.id
-                || q.customer_id.as_str().eq_ignore_ascii_case(&customer.code)
-        })
-        .collect();
-    quotes.sort_by(|a, b| b.quote_date.cmp(&a.quote_date).then_with(|| b.id.cmp(&a.id)));
+    let mut quotes: Vec<QuoteEstimateRecord> =
+        list_all_master::<QuoteEstimateRecord>(db, &company)?
+            .into_iter()
+            .filter(|q| {
+                q.customer_id == customer.id
+                    || q.customer_id.as_str().eq_ignore_ascii_case(&customer.code)
+            })
+            .collect();
+    quotes.sort_by(|a, b| {
+        b.quote_date
+            .cmp(&a.quote_date)
+            .then_with(|| b.id.cmp(&a.id))
+    });
 
     let mut orders: Vec<SalesOrderRecord> = list_all_master::<SalesOrderRecord>(db, &company)?
         .into_iter()
@@ -137,7 +144,11 @@ pub fn get_customer_360_with_members(
                 || payer.as_str().eq_ignore_ascii_case(&customer.code)
         })
         .collect();
-    orders.sort_by(|a, b| b.order_date.cmp(&a.order_date).then_with(|| b.id.cmp(&a.id)));
+    orders.sort_by(|a, b| {
+        b.order_date
+            .cmp(&a.order_date)
+            .then_with(|| b.id.cmp(&a.id))
+    });
 
     let open_so_backlog: Decimal = orders
         .iter()
@@ -153,10 +164,12 @@ pub fn get_customer_360_with_members(
 
     for inv in hooks.list_customer_ar_invoices(db, tenant, tenant_dir, &company, today) {
         let matches = inv.customer_id.eq_ignore_ascii_case(customer.id.as_str())
-            || (!customer.code.is_empty()
-                && inv.customer_id.eq_ignore_ascii_case(&customer.code))
+            || (!customer.code.is_empty() && inv.customer_id.eq_ignore_ascii_case(&customer.code))
             || inv.customer_name.eq_ignore_ascii_case(&customer.name);
-        if !matches || !seen_invoice_ids.insert(inv.invoice_id.clone()) || inv.open_amount == Decimal::ZERO {
+        if !matches
+            || !seen_invoice_ids.insert(inv.invoice_id.clone())
+            || inv.open_amount == Decimal::ZERO
+        {
             continue;
         }
         open_ar += inv.open_amount;
@@ -274,86 +287,14 @@ pub fn get_customer_360_with_members(
         })
         .unwrap_or_default();
 
-    let mut credit_history: Vec<Customer360AuditEvent> = events
-        .into_iter()
-        .filter(|ev| {
-            matches!(
-                ev.event_type.as_str(),
-                "so.blocks_updated"
-                    | "so.note_added"
-                    | "so.note_updated"
-                    | "so.note_resolved"
-                    | "so.credit_released"
-                    | "ar.receipt_posted"
-                    | "books.invoice_recorded"
-                    | "proposal.created"
-                    | "proposal.approved"
-                    | "proposal.executed"
-            )
-        })
-        .filter(|ev| {
-            if order_id_set.contains(&ev.aggregate_id)
-                || ev.aggregate_id.eq_ignore_ascii_case(customer.id.as_str())
-            {
-                return true;
-            }
-            let p_so = ev
-                .payload
-                .get("sales_order_id")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    ev.payload
-                        .get("payload")
-                        .and_then(|inner| inner.get("sales_order_id"))
-                        .and_then(Value::as_str)
-                });
-            if p_so.is_some_and(|sid| order_id_set.contains(sid)) {
-                return true;
-            }
-            let p_cust = ev
-                .payload
-                .get("customer_id")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    ev.payload
-                        .get("payload")
-                        .and_then(|inner| inner.get("customer_id"))
-                        .and_then(Value::as_str)
-                });
-            p_cust.is_some_and(|cid| {
-                cid.eq_ignore_ascii_case(customer.id.as_str())
-                    || (!customer.code.is_empty() && cid.eq_ignore_ascii_case(&customer.code))
-            })
-        })
-        .map(|ev| {
-            let summary = ev
-                .payload
-                .get("summary")
-                .and_then(Value::as_str)
-                .or_else(|| ev.payload.get("title").and_then(Value::as_str))
-                .or_else(|| {
-                    ev.payload
-                        .get("note")
-                        .and_then(|n| n.get("body"))
-                        .and_then(Value::as_str)
-                })
-                .unwrap_or(ev.event_type.as_str())
-                .to_string();
-            let actor_name =
-                resolve_customer_360_actor_name(member_names, Some(caller), &ev.actor_id);
-            Customer360AuditEvent {
-                event_id: ev.id.to_string(),
-                occurred_at: ev.occurred_at.to_rfc3339(),
-                event_type: ev.event_type,
-                actor_id: ev.actor_id,
-                actor_name,
-                aggregate_id: ev.aggregate_id,
-                summary,
-            }
-        })
-        .collect();
-    credit_history.reverse();
-    credit_history.truncate(50);
+    let credit_history = customer_activity(
+        events,
+        customer.id.as_str(),
+        &customer.code,
+        &order_id_set,
+        member_names,
+        Some(caller),
+    );
 
     let contacts = customer.contacts.clone();
 
@@ -377,9 +318,177 @@ pub fn get_customer_360_with_members(
     }))
 }
 
+fn customer_activity(
+    events: Vec<EventEnvelope>,
+    customer_id: &str,
+    code: &str,
+    orders: &BTreeSet<String>,
+    member_names: &BTreeMap<String, String>,
+    caller: Option<&WorkbenchCaller<'_>>,
+) -> Vec<Customer360AuditEvent> {
+    let matches = |id: &str| {
+        id.eq_ignore_ascii_case(customer_id) || (!code.is_empty() && id.eq_ignore_ascii_case(code))
+    };
+    let invoices: BTreeMap<_, _> = events
+        .iter()
+        .filter(|ev| ev.event_type == "books.invoice_recorded")
+        .filter(|ev| ev.payload["customer_id"].as_str().is_some_and(matches))
+        .map(|ev| {
+            let day = ev.payload["date"]
+                .as_str()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_else(|| ev.occurred_at.date_naive());
+            (ev.aggregate_id.as_str(), day)
+        })
+        .collect();
+    events
+        .iter()
+        .rev()
+        .filter_map(|ev| {
+            let id = ev.aggregate_id.as_str();
+            let payload = &ev.payload;
+            let event = ev.event_type.as_str();
+            let invoice_date = match event {
+                "ar.receipt_posted" | "books.invoice_recorded" => Some(*invoices.get(id)?),
+                _ => None,
+            };
+            let detail = [
+                payload.get("summary"),
+                payload.get("title"),
+                payload.pointer("/note/body"),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .find(|text| !text.is_empty() && *text != event);
+            let summary = match event {
+                "books.invoice_recorded" => format!("Invoice {id} recorded"),
+                "ar.receipt_posted" => format!("Payment received for invoice {id}"),
+                "so.blocks_updated" | "so.note_added" | "so.note_updated" | "so.note_resolved"
+                | "so.credit_released"
+                    if orders.contains(id) || matches(id) =>
+                {
+                    let action = match event {
+                        "so.blocks_updated" => "Holds updated",
+                        "so.credit_released" => "Credit hold released",
+                        "so.note_resolved" => "Note resolved",
+                        "so.note_updated" => "Note updated",
+                        _ => "Note added",
+                    };
+                    let label = if orders.contains(id) {
+                        format!("{id} · {action}")
+                    } else {
+                        action.to_string()
+                    };
+                    detail.map_or_else(|| label.clone(), |text| format!("{label} · {text}"))
+                }
+                "proposal.created" | "proposal.approved" | "proposal.executed" => {
+                    if !orders.contains(id)
+                        && !matches(id)
+                        && ![payload, &payload["payload"]].iter().any(|data| {
+                            data["sales_order_id"]
+                                .as_str()
+                                .is_some_and(|id| orders.contains(id))
+                                || data["customer_id"].as_str().is_some_and(matches)
+                        })
+                    {
+                        return None;
+                    }
+                    let action = match event {
+                        "proposal.approved" => "Request approved",
+                        "proposal.executed" => "Request applied",
+                        _ => "Approval requested",
+                    };
+                    format!("{action} · {}", detail.unwrap_or(id))
+                }
+                _ => return None,
+            };
+            Some(Customer360AuditEvent {
+                event_id: ev.id.to_string(),
+                occurred_at: ev.occurred_at.to_rfc3339(),
+                event_type: ev.event_type.clone(),
+                actor_name: resolve_customer_360_actor_name(member_names, caller, &ev.actor_id),
+                actor_id: ev.actor_id.clone(),
+                aggregate_id: ev.aggregate_id.clone(),
+                summary,
+                invoice_date,
+            })
+        })
+        .take(50)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_identifies_the_document_and_keeps_payments_with_their_customer() {
+        let event = |id: &str, kind: &str, data: Value| {
+            EventEnvelope::new(
+                bomcad_erp_core::CompanyCode::new("US01"),
+                None,
+                "Pat",
+                "ledger",
+                "ar",
+                id,
+                kind,
+                data,
+            )
+        };
+        let events = vec![
+            event(
+                "INV-44",
+                "books.invoice_recorded",
+                json!({"customer_id": "M44", "date":"2026-10-02"}),
+            ),
+            event(
+                "INV-44",
+                "ar.receipt_posted",
+                json!({"settlement_id":"DEP-1"}),
+            ),
+            event(
+                "SO-2",
+                "so.note_updated",
+                json!({"note": {"body":"Use the north entrance"}}),
+            ),
+            event(
+                "P1",
+                "proposal.approved",
+                json!({"payload":{"sales_order_id":"SO-2"}}),
+            ),
+            event(
+                "UNKNOWN",
+                "so.note_added",
+                json!({"note":{"body":"Different customer"}}),
+            ),
+            event("INV-99", "ar.receipt_posted", json!({})),
+            event(
+                "C44",
+                "books.invoice_recorded",
+                json!({"customer_id":"OTHER"}),
+            ),
+            event("C44", "ar.receipt_posted", json!({})),
+        ];
+        let rows = customer_activity(
+            events,
+            "C44",
+            "M44",
+            &BTreeSet::from(["SO-2".into()]),
+            &BTreeMap::new(),
+            None,
+        );
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].summary, "Request approved · P1");
+        assert_eq!(
+            rows[1].summary,
+            "SO-2 · Note updated · Use the north entrance"
+        );
+        assert_eq!(rows[2].summary, "Payment received for invoice INV-44");
+        assert_eq!(rows[2].invoice_date.unwrap().to_string(), "2026-10-02");
+        assert_eq!(rows[3].summary, "Invoice INV-44 recorded");
+    }
 
     #[test]
     fn resolve_customer_360_actor_name_uses_member_map_and_hides_unresolved_uuids() {
@@ -390,19 +499,11 @@ mod tests {
         );
 
         assert_eq!(
-            resolve_customer_360_actor_name(
-                &members,
-                None,
-                "01944b5e-1111-7000-8000-000000000001"
-            ),
+            resolve_customer_360_actor_name(&members, None, "01944b5e-1111-7000-8000-000000000001"),
             Some("Shari Sales".to_string())
         );
         assert_eq!(
-            resolve_customer_360_actor_name(
-                &members,
-                None,
-                "01944b5e-1111-7000-8000-000000000099"
-            ),
+            resolve_customer_360_actor_name(&members, None, "01944b5e-1111-7000-8000-000000000099"),
             None
         );
         assert_eq!(
@@ -418,6 +519,7 @@ mod tests {
             actor_name: Some("Shari Sales".to_string()),
             aggregate_id: "SO-100".to_string(),
             summary: "Delivery block cleared".to_string(),
+            invoice_date: None,
         };
         let resolved_json = serde_json::to_value(&resolved_ev).expect("serialize resolved event");
         assert_eq!(resolved_json["actor_name"], "Shari Sales");
