@@ -246,7 +246,7 @@ pub fn list_work_orders(
             if let Some(o) = ops_opt {
                 obj.insert(
                     "qty_completed".to_string(),
-                    json!(o.completed_qty.to_string()),
+                    json!(ops.received_qty(&o.id).to_string()),
                 );
                 obj.insert(
                     "qty_scrapped".to_string(),
@@ -315,7 +315,7 @@ pub fn list_work_orders(
             "item_id": wo.part_id.as_str(),
             "revision": wo.revision.as_str(),
             "qty_ordered": wo.planned_qty.value.to_string(),
-            "qty_completed": wo.completed_qty.to_string(),
+            "qty_completed": ops.received_qty(&wo.id).to_string(),
             "qty_scrapped": wo.scrapped_qty.to_string(),
             "start_date": wo.planned_start.to_string(),
             "due_date": wo.planned_due.to_string(),

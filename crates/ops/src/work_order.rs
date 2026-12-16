@@ -294,6 +294,17 @@ pub struct WorkOrder {
     pub wip_functional_balance: Decimal,
 }
 
+/// Only scrap that will not be remade reduces the expected quantity.
+pub fn remaining_output(
+    ordered: Decimal,
+    received: Decimal,
+    scrapped: Decimal,
+    remake: Decimal,
+) -> Decimal {
+    let lost = scrapped.saturating_sub(remake).max(Decimal::ZERO);
+    ordered.saturating_sub(received).saturating_sub(lost).max(Decimal::ZERO)
+}
+
 impl WorkOrder {
     pub fn require_open(&self) -> Result<(), String> {
         if self.status.is_open_for_scheduling() {

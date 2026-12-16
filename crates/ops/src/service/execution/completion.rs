@@ -1,7 +1,9 @@
 //! Receive a completed lot and settle its issued materials, labor and machine costs.
 use std::collections::BTreeMap;
 
-use bomcad_erp_core::{EventId, JournalEntry, LotId, PartId, Permission, Qty, StorageLocation};
+use bomcad_erp_core::{
+    EventId, JournalEntry, LotId, PartId, Permission, Qty, StorageLocation, accounts,
+};
 use bomcad_ledger::inventory_service::{
     FlexDec, append_journal_entries_to_db, build_tenant_ledger_policy, enforce_write,
     parse_date_opt, resolve_company_code,
@@ -10,7 +12,7 @@ use bomcad_ledger::{
     InventoryClass, LedgerPolicy, LedgerService, MovementRequest, MovementType, StockBucket,
     ValuationMethod,
 };
-use bomcad_master::{ItemRecord, MasterStore, SalesOrderRecord, WorkOrderRecord};
+use bomcad_master::{MasterStore, SalesOrderRecord, WorkOrderRecord};
 use bomcad_platform_db::TenantDb;
 use chrono::Utc;
 use rust_decimal::Decimal;
@@ -88,6 +90,32 @@ fn receipt_basis(
     })
 }
 
+// The stock movement posts finished inventory against WIP. A standard-cost
+// receipt also has to settle the difference between that value and actual WIP.
+fn remaining_settlement(mut entry: JournalEntry) -> Option<JournalEntry> {
+    if !entry.lines.iter().any(|line| {
+        matches!(
+            line.account.as_str(),
+            accounts::INVENTORY_FG | accounts::INVENTORY_Q_STOCK
+        ) && line.debit > Decimal::ZERO
+    }) {
+        return Some(entry);
+    }
+    entry
+        .lines
+        .retain(|line| line.account.as_str() == accounts::MFG_USAGE_VARIANCE);
+    if entry.lines.is_empty() {
+        return None;
+    }
+    for mut offset in entry.lines.clone() {
+        offset.account = accounts::INVENTORY_WIP.into();
+        std::mem::swap(&mut offset.debit, &mut offset.credit);
+        std::mem::swap(&mut offset.functional_debit, &mut offset.functional_credit);
+        entry.lines.push(offset);
+    }
+    Some(entry)
+}
+
 pub fn complete_work_order(
     db: &TenantDb,
     caller: OpsCaller<'_>,
@@ -144,6 +172,7 @@ pub fn complete_work_order(
             hold.eco_id, hold.reason
         )));
     }
+    let target = ops.receipt_target(&order, good_qty, scrap_qty)?;
     let completion_date = parse_date_opt(req.completion_date.as_deref(), "completion_date")?
         .unwrap_or_else(|| Utc::now().date_naive());
     let policy = build_tenant_ledger_policy(db, &order.company, "ops-complete")?;
@@ -225,21 +254,8 @@ pub fn complete_work_order(
         basis,
     )?;
 
-    let fg_unit_cost = if good_qty > Decimal::ZERO
-        && (out.order.wip_completed_fg_cost > Decimal::ZERO || basis == ReceiptBasis::Actual)
-    {
-        (out.order.wip_completed_fg_cost / out.order.completed_qty.max(good_qty)).round_dp(6)
-    } else if out.order.standard_unit_cost > Decimal::ZERO {
-        out.order.standard_unit_cost
-    } else {
-        db.with_reader(|conn| {
-            Ok(
-                MasterStore::get::<ItemRecord>(conn, out.order.part_id.as_str())?
-                    .map(|i| i.data.standard_unit_cost_6dp)
-                    .unwrap_or(Decimal::ZERO),
-            )
-        })?
-    };
+    let receipt_cost = out.order.wip_completed_fg_cost - order.wip_completed_fg_cost;
+    let fg_unit_cost = receipt_cost / good_qty;
 
     let base_unit = policy
         .part_config_for(&out.order.company, &out.order.part_id)
@@ -288,16 +304,12 @@ pub fn complete_work_order(
     let extra_jes: Vec<JournalEntry> = out
         .journal_entries
         .into_iter()
-        .filter(|je| {
-            let is_fg_settle = je
-                .lines
-                .iter()
-                .any(|l| l.account.as_str() == "1320" && l.debit > Decimal::ZERO)
-                && je
-                    .lines
-                    .iter()
-                    .any(|l| l.account.as_str() == "1310" && l.credit > Decimal::ZERO);
-            !is_fg_settle || mvt_res.journal_entry.is_none()
+        .filter_map(|je| {
+            if mvt_res.journal_entry.is_some() {
+                remaining_settlement(je)
+            } else {
+                Some(je)
+            }
         })
         .collect();
     append_journal_entries_to_db(
@@ -336,7 +348,7 @@ pub fn complete_work_order(
             "backflush_journal_entries": backflush_jes,
         }),
         json!({
-            "kind": "wo.completed",
+            "kind": if good_qty == target { "wo.completed" } else { "wo.received" },
             "company": company.as_str(),
             "work_order_id": wo_id_str,
             "good_qty": good_qty.to_string(),

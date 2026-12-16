@@ -131,7 +131,7 @@ struct WoScrappedPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct WoCompletedPayload {
+struct WoReceiptPayload {
     work_order_id: WorkOrderId,
     #[serde(with = "rust_decimal::serde::str")]
     good_qty: Decimal,
@@ -144,6 +144,8 @@ struct WoCompletedPayload {
     fg_value: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     usage_variance: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    remaining_functional_wip: Decimal,
     journal_entry_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scrap_journal_entry_id: Option<String>,
@@ -281,6 +283,7 @@ pub struct OpsEngine {
     eco_holds: BTreeMap<WorkOrderId, WorkOrderEcoHold>,
     quality_holds: BTreeSet<WorkOrderId>,
     qty_remake: BTreeMap<WorkOrderId, Decimal>,
+    received: BTreeMap<WorkOrderId, Decimal>,
     scrap_remake_records: BTreeMap<WorkOrderId, Vec<ScrapRemakeRecord>>,
     remnant_returns: BTreeMap<WorkOrderId, Vec<RemnantReturnRecord>>,
     outside_process_records: BTreeMap<WorkOrderId, Vec<OutsideProcessRecord>>,
@@ -305,6 +308,7 @@ impl OpsEngine {
             eco_holds: BTreeMap::new(),
             quality_holds: BTreeSet::new(),
             qty_remake: BTreeMap::new(),
+            received: BTreeMap::new(),
             scrap_remake_records: BTreeMap::new(),
             remnant_returns: BTreeMap::new(),
             outside_process_records: BTreeMap::new(),
@@ -483,14 +487,9 @@ impl OpsEngine {
         let Some(order) = self.orders.get(id) else {
             return Decimal::ZERO;
         };
-        let remake = self.qty_remake(id);
-        let unremade_scrap = order.scrapped_qty.saturating_sub(remake).max(Decimal::ZERO);
-        order
-            .planned_qty
-            .value
-            .saturating_sub(order.completed_qty)
-            .saturating_sub(unremade_scrap)
-            .max(Decimal::ZERO)
+        crate::work_order::remaining_output(
+            order.planned_qty.value, order.completed_qty, order.scrapped_qty, self.qty_remake(id),
+        )
     }
 
     pub fn remake_summary(&self, id: &WorkOrderId) -> Option<WorkOrderRemakeSummary> {
@@ -1515,9 +1514,30 @@ impl OpsEngine {
         })
     }
 
-    /// Completes a work order, optionally backflushing any remaining `backflush: true` components,
-    /// receiving finished goods into `1320 INVENTORY_FG` (or `1330 INVENTORY_Q_STOCK` for WBS),
-    /// clearing WIP (`1310`) to zero, and posting manufacturing usage variance (`5110`).
+    /// A routing confirmation records yield. Stock increases only on a receipt.
+    pub fn received_qty(&self, id: &WorkOrderId) -> Decimal {
+        self.received.get(id).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn receipt_target(
+        &self,
+        order: &WorkOrder,
+        good: Decimal,
+        scrap: Decimal,
+    ) -> ErpResult<Decimal> {
+        let open = crate::work_order::remaining_output(
+            order.planned_qty.value, self.received_qty(&order.id),
+            order.scrapped_qty, self.qty_remake(&order.id),
+        );
+        if good < Decimal::ZERO || scrap < Decimal::ZERO || scrap > open || good > open - scrap {
+            return Err(ErpError::Validation(format!(
+                "{} has {} left to receive or scrap.", order.id, open.normalize()
+            )));
+        }
+        Ok(open - scrap)
+    }
+
+    /// Receive finished goods and settle their share of work in process.
     pub fn complete_order(
         &mut self,
         store: &dyn EventStore,
@@ -1535,8 +1555,7 @@ impl OpsEngine {
         )
     }
 
-    /// Completes a work order while recording completion-stage `scrap_qty` into `5120`
-    /// (`SCRAP_CYCLE_VARIANCE`) before settling remaining WIP into finished goods and `5110`.
+    /// Settle scrap first so its cost is excluded from finished stock.
     pub fn complete_order_with_scrap(
         &mut self,
         store: &dyn EventStore,
@@ -1560,17 +1579,9 @@ impl OpsEngine {
                 hold.eco_id, hold.reason
             )));
         }
-        if input.good_qty < Decimal::ZERO {
-            return Err(ErpError::Validation(
-                "Enter a finished quantity of zero or more.".into(),
-            ));
-        }
-        if scrap_qty < Decimal::ZERO {
-            return Err(ErpError::Validation(
-                "Enter a scrap quantity of zero or more.".into(),
-            ));
-        }
-
+        let target = self.receipt_target(order, input.good_qty, scrap_qty)?;
+        let finished = input.good_qty == target;
+        let received = self.received_qty(work_order_id) + input.good_qty;
         let mut updated = order.clone();
         let mut next_seq = self.journal_seq;
         let mut all_journals = Vec::new();
@@ -1773,7 +1784,20 @@ impl OpsEngine {
             (Decimal::ZERO, None)
         };
 
-        let wip_tx = self.checked_order_wip_tx(&updated)?;
+        // Apportion the unsettled balance. The last receipt takes any rounding remainder.
+        let share = |balance: Decimal, currency| -> ErpResult<Decimal> {
+            if finished {
+                return Ok(balance);
+            }
+            balance.checked_mul(input.good_qty)
+                .and_then(|cost| cost.checked_div(target))
+                .map(|cost| Self::round_ccy(cost, currency))
+                .ok_or_else(|| ErpError::Validation(format!(
+                    "Cannot allocate the remaining cost of {}.", updated.id
+                )))
+        };
+        let wip_tx = share(self.checked_order_wip_tx(&updated)?, updated.currency)?;
+        let wip_fn = share(updated.wip_functional_balance, updated.functional_currency)?;
         let fg_raw = match basis {
             ReceiptBasis::Actual => wip_tx,
             ReceiptBasis::Standard => input
@@ -1802,8 +1826,6 @@ impl OpsEngine {
         .with_part(Some(updated.part_id.clone()), None);
         let fg_fn = fg_line.functional_debit;
 
-        let wip_fn = updated.wip_functional_balance;
-
         let variance_tx = wip_tx.checked_sub(fg_tx).ok_or_else(|| {
             ErpError::Validation(format!(
                 "work order '{}' manufacturing variance numeric overflow ({} - {})",
@@ -1819,12 +1841,10 @@ impl OpsEngine {
 
         let mut lines = Vec::new();
 
-        // 1. Finished Goods receipt (DR 1320 / 1330)
         if fg_tx > Decimal::ZERO || fg_fn > Decimal::ZERO {
             lines.push(fg_line);
         }
 
-        // 2. Relieve remaining WIP balance to exact zero in both tx & functional currencies
         Self::push_signed_line(
             &mut lines,
             accounts::INVENTORY_WIP,
@@ -1834,10 +1854,9 @@ impl OpsEngine {
             updated.functional_currency,
             &updated.wbs_id,
             Some(updated.part_id.clone()),
-            &format!("WIP clearance on completion of {}", updated.id),
+            &format!("WIP relieved on receipt from {}", updated.id),
         );
 
-        // 3. Post Manufacturing Usage / Efficiency Variance (5110)
         Self::push_signed_line(
             &mut lines,
             accounts::MFG_USAGE_VARIANCE,
@@ -1850,9 +1869,9 @@ impl OpsEngine {
             &format!("Mfg usage/rate variance on {}", updated.id),
         );
 
-        updated.completed_qty = input.good_qty;
-        updated.actual_finish = Some(input.completion_date);
-        updated.status = WorkOrderStatus::Completed;
+        updated.completed_qty = received;
+        updated.actual_finish = finished.then_some(input.completion_date);
+        updated.status = if finished { WorkOrderStatus::Completed } else { WorkOrderStatus::InProgress };
         updated.wip_completed_fg_cost = updated
             .wip_completed_fg_cost
             .checked_add(fg_tx)
@@ -1871,7 +1890,7 @@ impl OpsEngine {
                     updated.id
                 ))
             })?;
-        updated.wip_functional_balance = Decimal::ZERO;
+        updated.wip_functional_balance -= wip_fn;
         self.checked_order_wip_tx(&updated)?;
 
         let mut cmp_je = if !lines.is_empty() {
@@ -1901,8 +1920,8 @@ impl OpsEngine {
             self.writer_id.clone(),
             "wo",
             updated.id.as_str(),
-            "wo.completed",
-            serde_json::to_value(WoCompletedPayload {
+            if finished { "wo.completed" } else { "wo.received" },
+            serde_json::to_value(WoReceiptPayload {
                 work_order_id: updated.id.clone(),
                 good_qty: input.good_qty,
                 scrap_qty,
@@ -1910,6 +1929,7 @@ impl OpsEngine {
                 completion_date: input.completion_date,
                 fg_value: fg_tx,
                 usage_variance: variance_tx,
+                remaining_functional_wip: updated.wip_functional_balance,
                 journal_entry_id: cmp_je.as_ref().map(|j| j.id.clone()),
                 scrap_journal_entry_id: completion_scrap_je_id,
             })?,
@@ -1921,6 +1941,7 @@ impl OpsEngine {
         events_to_append.push(cmp_ev);
 
         let all_events = store.append(&events_to_append)?;
+        self.received.insert(updated.id.clone(), received);
         self.journal_seq = next_seq;
         self.orders.insert(updated.id.clone(), updated.clone());
 
@@ -3177,6 +3198,7 @@ impl OpsEngine {
         let mut quality_holds = BTreeSet::new();
         let mut replayed_eco_holds: BTreeMap<WorkOrderId, WorkOrderEcoHold> = BTreeMap::new();
         let mut replayed_qty_remake: BTreeMap<WorkOrderId, Decimal> = BTreeMap::new();
+        let mut received = BTreeMap::<WorkOrderId, Decimal>::new();
         let mut replayed_scrap_remakes: BTreeMap<WorkOrderId, Vec<ScrapRemakeRecord>> =
             BTreeMap::new();
         let mut replayed_remnants: BTreeMap<WorkOrderId, Vec<RemnantReturnRecord>> =
@@ -3370,8 +3392,8 @@ impl OpsEngine {
                 "wo.scrapped" => {
                     // Scrap accounting is applied on wo.operation_confirmed; wo.scrapped is the audit/analytics event.
                 }
-                "wo.completed" => {
-                    let Ok(p) = serde_json::from_value::<WoCompletedPayload>(ev.payload.clone())
+                "wo.received" | "wo.completed" => {
+                    let Ok(p) = serde_json::from_value::<WoReceiptPayload>(ev.payload.clone())
                     else {
                         continue;
                     };
@@ -3408,9 +3430,14 @@ impl OpsEngine {
                                     o.id
                                 ))
                             })?;
-                        o.completed_qty = p.good_qty;
-                        o.actual_finish = Some(p.completion_date);
-                        o.status = WorkOrderStatus::Completed;
+                        let qty = received.entry(o.id.clone()).or_default();
+                        *qty = qty.checked_add(p.good_qty).ok_or_else(|| ErpError::Validation(
+                            format!("Receipt quantity overflow on {}.", o.id)
+                        ))?;
+                        o.completed_qty = *qty;
+                        let finished = ev.event_type == "wo.completed";
+                        o.actual_finish = finished.then_some(p.completion_date);
+                        o.status = if finished { WorkOrderStatus::Completed } else { WorkOrderStatus::InProgress };
                         o.wip_completed_fg_cost = o
                             .wip_completed_fg_cost
                             .checked_add(p.fg_value)
@@ -3429,7 +3456,7 @@ impl OpsEngine {
                                     o.id
                                 ))
                             })?;
-                        o.wip_functional_balance = Decimal::ZERO;
+                        o.wip_functional_balance = p.remaining_functional_wip;
                     }
                 }
                 "wo.scrapped_with_remake" => {
@@ -3917,6 +3944,7 @@ impl OpsEngine {
         self.eco_holds = replayed_eco_holds;
         self.quality_holds = quality_holds;
         self.qty_remake = replayed_qty_remake;
+        self.received = received;
         self.scrap_remake_records = replayed_scrap_remakes;
         self.remnant_returns = replayed_remnants;
         self.outside_process_records = replayed_outside_ops;
@@ -4487,7 +4515,13 @@ mod tests {
     }
 
     #[test]
-    fn reviewed_order_receives_the_issued_lot_cost_and_replays_with_no_wip_left() {
+    fn staged_receipts_settle_actual_and_standard_costs_without_reusing_stock() {
+        for reviewed in [true, false] {
+            verify_receipts(reviewed);
+        }
+    }
+
+    fn verify_receipts(reviewed: bool) {
         let db = TenantDb::open_in_memory().unwrap();
         let co = CompanyCode::new("US01");
         let plant = PlantId::new("P100");
@@ -4514,7 +4548,7 @@ mod tests {
             "id":"SO-1", "company":co, "plant_id":plant, "customer_id":"C-1",
             "order_date":"2026-12-14", "currency":"USD", "status":"confirmed",
             "lines":[{"line_no":1, "item_id":"ASM-DRIVE", "unit":"ea", "qty_ordered":"5",
-                "description":"Configured drive", "unit_price":"23.00", "is_configured_mto":true,
+                "description":"Configured drive", "unit_price":"23.00", "is_configured_mto":reviewed,
                 "configuration_json":{"study":{"toRevision":"A","materialCost":50}}}]
         }))
         .unwrap();
@@ -4543,29 +4577,50 @@ mod tests {
             ),
         )
         .unwrap();
-        complete_work_order(
-            &db,
-            caller,
-            id,
-            CompleteWorkOrderBody {
-                company: Some("US01".into()),
-                good_qty: FlexDec::Int(5),
-                scrap_qty: None,
-                completion_date: Some("2026-12-15".into()),
-                storage_location: "WH-MKE".into(),
-                lot_id: Some("FIVE".into()),
-                backflush_remaining: Some(true),
-                close_when_complete: Some(true),
-            },
-        )
-        .unwrap();
-        let engine = hydrate_ops_engine(&db, &co, "verify").unwrap();
-        let order = engine.work_order(&WorkOrderId::new(id)).unwrap();
-        assert_eq!(order.wip_material_cost, Decimal::from(60));
-        assert_eq!(order.wip_completed_fg_cost, Decimal::from(60));
-        assert_eq!(order.variance_posted, Decimal::ZERO);
-        assert_eq!(gl_account_net_balance(&db, &co, "1310"), Decimal::ZERO);
-        assert_eq!(gl_account_net_balance(&db, &co, "1320"), Decimal::from(60));
+        let receive = |qty| {
+            complete_work_order(
+                &db,
+                caller,
+                id,
+                CompleteWorkOrderBody {
+                    company: Some("US01".into()),
+                    good_qty: FlexDec::Int(qty),
+                    scrap_qty: None,
+                    completion_date: Some("2026-12-15".into()),
+                    storage_location: "WH-MKE".into(),
+                    lot_id: Some("FIVE".into()),
+                    backflush_remaining: Some(true),
+                    close_when_complete: Some(true),
+                },
+            )
+        };
+        let check = |qty: i64, status: WorkOrderStatus| {
+            let engine = hydrate_ops_engine(&db, &co, "verify").unwrap();
+            let order = engine.work_order(&WorkOrderId::new(id)).unwrap();
+            let value = Decimal::from((if reviewed { 12 } else { 10 }) * qty);
+            let variance = Decimal::from((if reviewed { 0 } else { 2 }) * qty);
+            let wip = Decimal::from((5 - qty) * 12);
+            assert_eq!(order.status, status);
+            assert_eq!(order.completed_qty, Decimal::from(qty));
+            assert_eq!(order.wip_material_cost, Decimal::from(60));
+            assert_eq!(order.wip_completed_fg_cost, value);
+            assert_eq!(order.variance_posted, variance);
+            assert_eq!(order.current_wip_balance(), wip);
+            assert_eq!(order.wip_functional_balance, wip);
+            assert_eq!(gl_account_net_balance(&db, &co, "1310"), wip);
+            assert_eq!(gl_account_net_balance(&db, &co, "1320"), value);
+            assert_eq!(gl_account_net_balance(&db, &co, "5110"), variance);
+            let master = db.with_reader(|conn| MasterStore::get::<WorkOrderRecord>(conn, id))
+                .unwrap().unwrap().data;
+            assert_eq!(master.qty_completed, Decimal::from(qty));
+            assert_eq!(master.components[0].qty_issued, Decimal::from(10));
+        };
+        receive(2).unwrap();
+        check(2, WorkOrderStatus::InProgress);
+        assert!(receive(4).is_err());
+        check(2, WorkOrderStatus::InProgress);
+        receive(3).unwrap();
+        check(5, WorkOrderStatus::Closed);
     }
 
     #[test]

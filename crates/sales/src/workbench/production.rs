@@ -25,7 +25,9 @@ pub(crate) fn expected_output(wo: &WorkOrderRecord, today: NaiveDate) -> Decimal
     {
         return Decimal::ZERO;
     }
-    (wo.qty_ordered - wo.qty_completed - wo.qty_scrapped).max(Decimal::ZERO)
+    bomcad_ops::work_order::remaining_output(
+        wo.qty_ordered, wo.qty_completed, wo.qty_scrapped, wo.qty_remake,
+    )
 }
 
 pub(crate) fn awaiting_production_until(blockers: &[SalesOrderBlocker]) -> Option<NaiveDate> {
@@ -157,6 +159,8 @@ mod tests {
         wo.qty_scrapped = Decimal::ONE;
         wo.sales_order_id = Some("SO1".into());
         assert_eq!(expected_output(&wo, today), Decimal::from(12));
+        wo.qty_remake = Decimal::ONE;
+        assert_eq!(expected_output(&wo, today), Decimal::from(13));
         let mut other = work_order("WO2", "20", 3);
         for status in [
             WorkOrderStatus::Planned,

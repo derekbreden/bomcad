@@ -1498,12 +1498,12 @@ pub(crate) fn extract_document_projections(ev: &EventEnvelope) -> Vec<DocumentPr
                 replace_payload: true,
             }]
         }
-        "wo.released" | "wo.kitted" | "wo.operation_confirmed" | "wo.completed" | "wo.closed"
+        "wo.released" | "wo.kitted" | "wo.operation_confirmed" | "wo.received" | "wo.completed" | "wo.closed"
         | "wo.cancelled" => {
             let status = match et {
                 "wo.released" => "released",
                 "wo.kitted" => "kitted",
-                "wo.operation_confirmed" => "in_progress",
+                "wo.operation_confirmed" | "wo.received" => "in_progress",
                 "wo.completed" => "completed",
                 "wo.closed" => "closed",
                 "wo.cancelled" => "cancelled",
@@ -3492,7 +3492,7 @@ fn apply_execution_order_projections_in_tx(
                 ],
             )?;
         }
-        "wo.released" | "wo.kitted" | "wo.operation_confirmed" | "wo.completed" | "wo.closed"
+        "wo.released" | "wo.kitted" | "wo.operation_confirmed" | "wo.received" | "wo.completed" | "wo.closed"
         | "wo.rescheduled" | "wo.cancelled" | "wo.eco_hold" => {
             let wo_id = get_str(p, &["work_order_id", "wo_id", "id"])
                 .unwrap_or(&ev.aggregate_id)
@@ -3511,7 +3511,7 @@ fn apply_execution_order_projections_in_tx(
                     .unwrap_or_else(|| match et {
                         "wo.released" => "released".to_string(),
                         "wo.kitted" => "kitted".to_string(),
-                        "wo.operation_confirmed" => "in_progress".to_string(),
+                        "wo.operation_confirmed" | "wo.received" => "in_progress".to_string(),
                         "wo.completed" => "completed".to_string(),
                         "wo.closed" => "closed".to_string(),
                         "wo.cancelled" => "cancelled".to_string(),

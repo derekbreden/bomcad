@@ -468,12 +468,14 @@ pub fn plant_stock_report(
         let fg_pid = wo.item_id.as_str().to_string();
         if part_filter.as_deref().is_none_or(|f| f == fg_pid) {
             let qty_completed = ops_wo_opt
-                .map(|o| o.completed_qty.max(wo.qty_completed))
+                .map(|o| ops_replay.received_qty(&o.id).max(wo.qty_completed))
                 .unwrap_or(wo.qty_completed);
             let qty_scrapped = ops_wo_opt
                 .map(|o| o.scrapped_qty.max(wo.qty_scrapped))
                 .unwrap_or(wo.qty_scrapped);
-            let open_wo = (wo.qty_ordered - qty_completed - qty_scrapped).max(Decimal::ZERO);
+            let open_wo = crate::work_order::remaining_output(
+                wo.qty_ordered, qty_completed, qty_scrapped, wo.qty_remake,
+            );
             if open_wo > Decimal::ZERO {
                 plant_names
                     .entry(pl_id.clone())
@@ -541,7 +543,10 @@ pub fn plant_stock_report(
         let pl_id = ops_wo.plant.as_str().to_string();
         let fg_pid = ops_wo.part_id.as_str().to_string();
         if part_filter.as_deref().is_none_or(|f| f == fg_pid) {
-            let open_wo = ops_wo.remaining_qty_to_produce();
+            let open_wo = crate::work_order::remaining_output(
+                ops_wo.planned_qty.value, ops_replay.received_qty(&ops_wo.id),
+                ops_wo.scrapped_qty, ops_replay.qty_remake(&ops_wo.id),
+            );
             if open_wo > Decimal::ZERO {
                 plant_names
                     .entry(pl_id.clone())

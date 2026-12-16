@@ -473,7 +473,7 @@ pub fn sync_wo_to_master(db: &TenantDb, ops: &OpsEngine, order: &WorkOrder) {
     let status = map_ops_wo_status_to_master(ops, order);
     let _ = db.with_writer_tx(|tx| {
         if let Some(mut stored) = MasterStore::get::<WorkOrderRecord>(tx, order.id.as_str())? {
-            stored.data.qty_completed = order.completed_qty;
+            stored.data.qty_completed = ops.received_qty(&order.id);
             stored.data.qty_scrapped = order.scrapped_qty;
             stored.data.start_date = order.planned_start;
             stored.data.due_date = order.planned_due;
