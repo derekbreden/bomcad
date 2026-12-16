@@ -74,7 +74,9 @@ it("creates a local unsent MIME message with the saved document and keeps the pr
   expect(doc).toContain("Sample quote Q1");
   expect(doc).toContain("&lt;script&gt;");
   expect(doc).not.toContain("<script>");
-  const estimate = await contents(sampleQuoteDocument({ ...quote, seller: "Red Canoe Electrical" }, "Red Canoe Electrical").blob);
+  const copy = sampleQuoteDocument({ ...quote, customerName: "Maple Bend / Workshop", seller: "Red Canoe Electrical" }, "Red Canoe Electrical");
+  expect(copy.filename).toBe("Maple Bend Workshop - Q1.html");
+  const estimate = await contents(copy.blob);
   expect(estimate).toContain("Red Canoe Electrical");
   expect(estimate).toContain("Estimate Q1");
   expect(estimate).not.toContain("Sample quote");

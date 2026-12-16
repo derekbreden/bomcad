@@ -254,5 +254,8 @@ With the browser able to open the downloaded file, a fresh reader repeated the s
 entered $240 in labor and $85 in parts, and reopened the
 [actual customer copy](evidence/estimates/reopened-garage-estimate.png).
 He checked the business name, job, line items and $325 total in the file and chose to keep it.
+A reader starting by name reopened his $505 copy and wanted to find it by customer. In
+the follow-up, Ray picked the filename that started with the customer and reopened
+the $745 copy. The browser drafts were temporary in both visits.
 A separate scripted check [rendered the document passed to Print](evidence/estimates/printed-garage-estimate.png).
 Organic discovery and use of the system print dialog remain open.

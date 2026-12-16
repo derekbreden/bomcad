@@ -80,5 +80,9 @@ p{white-space:pre-line}small{color:#3c4d5e}footer{margin-top:48px;border-top:2px
 <h2>${escape(quote.title)}</h2><p>Prepared for ${escape(quote.customerName)}<br>Valid through ${formatShortDate(quote.validUntil, true)}${ship ? "<br>Requested ship date " + formatShortDate(ship, true) : ""}</p>
 ${pricing}
 <p>${escape(quote.notes ?? "")}</p><footer>Customer signature ______________________　 Date ___________</footer></html>`;
-  return { html, blob: new Blob([html], {type: "text/html;charset=utf-8"}), filename: `${quote.id}.html` };
+  const customer = quote.seller
+    ? quote.customerName.replace(/[<>:"/\\|?*\p{Cc}]/gu, " ").replace(/\s+/g, " ").trim()
+    : "";
+  const prefix = customer ? [...customer].slice(0, 48).join("").trim() + " - " : "";
+  return { html, blob: new Blob([html], {type: "text/html;charset=utf-8"}), filename: `${prefix}${quote.id}.html` };
 }
