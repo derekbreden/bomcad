@@ -1,7 +1,7 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { inBrowserSample } from "../../lib/browserSample";
 import type { ItemRecord, SalesOrderRecord, StockMovementDto } from "../../types/domain";
-import { round3 } from "../engineering/buildPlan";
+import { materialQty } from "../engineering/buildPlan";
 import type { SampleSupply } from "./SalesSampleOrders";
 export type { BuildPart } from "./buildMaterials";
 import type { QuoteStudy } from "../engineering/quoteStudy";
@@ -74,7 +74,7 @@ export function finishBuild(client: QueryClient, tenant: string, order: SalesOrd
     throw new Error("Check the material shortages before building.");
   }
   const picks = parts.map(p => ({
-    part: p.item.id, quantity: round3(p.required - p.make), unit: p.item.base_unit,
+    part: p.item.id, quantity: materialQty(p.required - p.make), unit: p.item.base_unit,
   })).filter(p => p.quantity > 0);
   const issued = sampleIssue(client, tenant, order.company, order.plant_id, picks, order.id, "build");
   const unitCost = issued.reduce((sum, cost) => sum + cost, 0) / study.quantity;

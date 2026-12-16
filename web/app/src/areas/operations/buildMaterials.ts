@@ -1,12 +1,12 @@
 import type { BomRecord, ItemRecord } from "../../types/domain";
-import { buildPlan, effectiveOn, materialBasis, materialCost, round3 } from "../engineering/buildPlan";
+import { buildPlan, effectiveOn, materialBasis, materialCost, materialQty } from "../engineering/buildPlan";
 import type { QuoteStudy } from "../engineering/quoteStudy";
 import type { MultiPlantPartDto } from "./InventoryRemnantsView";
 
 type Components = QuoteStudy["components"];
 export type BatchRequirements = Pick<QuoteStudy, "company" | "plant" | "bomId" | "effectiveDate" |
   "partId" | "quantity" | "components" | "fromRevision"> & {
-  evidence?: Pick<NonNullable<QuoteStudy["evidence"]>, "currentPart" | "proposedPart" | "currentQty" | "proposedQty" | "unit">;
+  evidence?: Pick<NonNullable<QuoteStudy["evidence"]>, "currentPart" | "proposedPart" | "currentQty" | "proposedQty" | "unit"> & { basis?: string };
 };
 export type PlantBalance = MultiPlantPartDto["by_plant"][number];
 
@@ -57,7 +57,7 @@ export function buildMaterials(study: BatchRequirements, plant: string, catalog:
     if (!root || !e) return;
     const lines = root.lines.filter(l => l.component_item_id === e.currentPart && effectiveOn(l, date) &&
       Number(l.qty_per) === Number(e.currentQty) && l.unit === e.unit);
-    if (lines.length !== 1) return;
+    if (lines.length !== 1 || (e.basis && (e.basis === "per batch") !== !!lines[0].fixed_qty)) return;
     const revised = { ...root, lines: root.lines.map(l => l === lines[0]
       ? { ...l, component_item_id: e.proposedPart, qty_per: e.proposedQty } : l) };
     const size = (qty: number) => buildPlan(revised, qty, data);
@@ -103,12 +103,12 @@ export function buildMaterials(study: BatchRequirements, plant: string, catalog:
         };
         parts.set(id, part);
         if (earlierBuild) {
-          part.earlierBuild = round3(part.earlierBuild + qty);
-          part.earlier = round3(part.earlier + qty);
-        } else part.required = round3(part.required + qty);
-        const needed = round3(part.required + part.earlier - part.available - part.inbound);
+          part.earlierBuild = materialQty(part.earlierBuild + qty);
+          part.earlier = materialQty(part.earlier + qty);
+        } else part.required = materialQty(part.required + qty);
+        const needed = materialQty(part.required + part.earlier - part.available - part.inbound);
         part.shortage = Math.max(0, needed);
-        part.replenish = Math.max(0, round3(needed + part.reserve));
+        part.replenish = Math.max(0, materialQty(needed + part.reserve));
       }
     }
     add(inputs, false);
@@ -125,7 +125,7 @@ export function buildMaterials(study: BatchRequirements, plant: string, catalog:
       add(components, true);
       // A released child order already claims its inputs. Only expand uncovered earlier demand.
       const inProduction = Number(balances.get(id)?.open_wo_qty ?? 0);
-      const earlier = round3(part.earlier - Math.max(0, part.available) - Math.max(part.inbound, inProduction));
+      const earlier = materialQty(part.earlier - Math.max(0, part.available) - Math.max(part.inbound, inProduction));
       if (earlier > 0) add(buildPlan(bom, earlier, data).components, true, true);
     }
     const durations = new Map<string, number | null>();

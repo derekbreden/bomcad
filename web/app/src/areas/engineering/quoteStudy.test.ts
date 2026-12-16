@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import type { BomRecord } from "../../types/domain";
-import { buildPlan } from "./buildPlan";
+import { buildPlan, componentUsage, coveredAssemblies } from "./buildPlan";
 import { priceStudy } from "./quoteStudy";
 
 it("carries the assembly's list price and the amount left after buying materials", () => {
@@ -66,8 +66,29 @@ it("carries exact batch requirements once, including fixed lines, scrap and rele
   expect(plan.components).toEqual([
     { part_id: "CLIP", qty_required: "4.8", unit: "ea" },
     { part_id: "HOUSING", qty_required: "6", unit: "ea" },
-    { part_id: "CRATE", qty_required: "1", unit: "ea" },
+    { part_id: "CRATE", qty_required: "2", unit: "ea" },
   ]);
   expect(plan.lines.find(row => row.id === "CLIP")?.requiredQty).toEqual(4.8);
   expect(plan.lines.find(row => row.id === "INSERT")?.requiredQty).toEqual(6);
+});
+
+it("uses one fixed total across repeated phantom paths and counts it again in a separate run", () => {
+  const side = { component_item_id: "FORMAT", qty_per: "10", unit: "ea", is_phantom: true };
+  const root: BomRecord = { id: "PANEL-A", company: "A", plant_id: "MAIN", parent_item_id: "PANEL",
+    revision: "A", base_qty: "10", lines: [side, { ...side }] };
+  const format = { ...root, id: "FORMAT-B", parent_item_id: "FORMAT", lines: [
+    { component_item_id: "MASK", qty_per: "2.0001", unit: "ea", fixed_qty: true },
+    { component_item_id: "MASK", qty_per: "10", unit: "ea" },
+  ] };
+  for (const count of [1, 500]) {
+    const plan = buildPlan(root, count, {
+      date: "2026-12-15", itemById: new Map(), stockByPart: new Map(), bomByParent: new Map([["FORMAT", format]]),
+    });
+    expect(plan.components).toEqual([{part_id: "MASK", unit: "ea", qty_required: String(2 * count + 2.0001)}]);
+    const [need] = plan.lines;
+    expect(componentUsage(need)).toBe("2 ea each + 2.0001 ea per batch");
+    expect(coveredAssemblies({ ...need, usableQty: 12 })).toBe(4);
+    expect(coveredAssemblies({ ...need, usableQty: 12.0001 })).toBe(5);
+    expect(coveredAssemblies({ ...need, usableQty: 2, qtyPerAssembly: 0 })).toBe(0);
+  }
 });

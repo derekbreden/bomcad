@@ -1,5 +1,5 @@
 import type { ItemRecord, PurchaseOrderRecord, WorkOrderRecord } from "../../types/domain";
-import { round3 } from "../engineering/buildPlan";
+import { materialQty } from "../engineering/buildPlan";
 import { plantCalendar } from "./plantCalendar";
 import type { buildMaterials, BuildPart, PlantBalance } from "./buildMaterials";
 
@@ -39,7 +39,7 @@ export function incomingMaterials(
     if (!date || date < today || !/^\d{4}-\d\d-\d\d$/.test(date) || !(quantity > 0)) return;
     const cap = Number(materials.balances.get(part)?.[channel] ?? 0);
     const key = part + "|" + channel;
-    const total = round3((totals.get(key) ?? 0) + quantity);
+    const total = materialQty((totals.get(key) ?? 0) + quantity);
     totals.set(key, total);
     if (total > cap) {
       // The ledger and the documents disagree. Don't guess which receipt is still open.
@@ -59,14 +59,14 @@ export function incomingMaterials(
       if (line.work_order_id || line.wbs_id || (line.item_category && line.item_category !== "stock") ||
         materials.items.get(line.item_id)?.base_unit !== line.unit) continue;
       const confirmed = line.vendor_confirmed_date || po.vendor_confirmed_date;
-      add("open_po_qty", line.item_id, po.id, round3(Number(line.qty_ordered) - Number(line.qty_received ?? 0)),
+      add("open_po_qty", line.item_id, po.id, materialQty(Number(line.qty_ordered) - Number(line.qty_received ?? 0)),
         confirmed || line.vendor_promise_date || po.expected_date, confirmed ? "Vendor confirmed" : "Expected");
     }
   }
   for (const job of work) {
     if (job.company !== company || job.plant_id !== plant || job.sales_order_id || job.wbs_id ||
       (job.status !== "released" && job.status !== "in_progress")) continue;
-    add("open_wo_qty", job.item_id, job.id, round3(Number(job.qty_ordered) - Number(job.qty_completed ?? 0)
+    add("open_wo_qty", job.item_id, job.id, materialQty(Number(job.qty_ordered) - Number(job.qty_completed ?? 0)
       - Number(job.qty_scrapped ?? 0)), job.due_date, "In production");
   }
   for (const transfer of transfers) {
@@ -93,7 +93,7 @@ function purchase(part: BuildPart, needed: number, plant: string, today: string,
   const multiple = Number(planning?.lot_sizing === "FX" ? planning.fixed_lot_size :
     planning?.rounding_value ?? (planning?.lot_sizing === "PK" ? planning.fixed_lot_size : 0));
   const lot = Math.max(needed, Number(planning?.min_lot_size ?? 0));
-  const quantity = multiple > 0 ? round3(Math.ceil(lot / multiple) * multiple) : lot;
+  const quantity = multiple > 0 ? materialQty(Math.ceil(lot / multiple) * multiple) : lot;
   const lead = planning?.planned_delivery_days ?? planning?.lead_time_days;
   const delay = receiptDays(part.item, plant);
   const arrival = lead && lead > 0 ? calendar.shift(today, lead + delay) : undefined;
@@ -114,7 +114,7 @@ export function deliveryPlan(materials: Materials, arrivals: Arrival[], scenario
   function incoming(day: string) {
     const quantities = new Map<string, number>();
     for (const a of relevant) if (a.available <= day) {
-      quantities.set(a.part, round3((quantities.get(a.part) ?? 0) + a.quantity));
+      quantities.set(a.part, materialQty((quantities.get(a.part) ?? 0) + a.quantity));
     }
     return quantities;
   }
@@ -123,12 +123,12 @@ export function deliveryPlan(materials: Materials, arrivals: Arrival[], scenario
   const batch = materials.plan(quantity, byCutoff, useReserve);
   const lines = batch.parts.map(part => {
     const supply = relevant.filter(a => a.part === part.item.id);
-    const undated = Math.max(0, round3(scheduled(materials.balances.get(part.item.id))
+    const undated = Math.max(0, materialQty(scheduled(materials.balances.get(part.item.id))
       - supply.reduce((sum, a) => sum + a.quantity, 0)));
     const shortage = needed(part);
-    const usable = Math.max(0, round3(part.available + part.inbound - part.earlier));
-    const taken = Math.min(usable, round3(part.required - part.make));
-    const draw = Math.max(0, round3(taken - Math.max(0, usable - part.reserve)));
+    const usable = Math.max(0, materialQty(part.available + part.inbound - part.earlier));
+    const taken = Math.min(usable, materialQty(part.required - part.make));
+    const draw = Math.max(0, materialQty(taken - Math.max(0, usable - part.reserve)));
     let uncovered = shortage;
     const expedite = [];
     for (const receipt of supply) {
@@ -136,7 +136,7 @@ export function deliveryPlan(materials: Materials, arrivals: Arrival[], scenario
       const units = Math.min(uncovered, receipt.quantity);
       const processing = receipt.channel === "open_wo_qty" ? 0 : receiptDays(part.item, plant);
       expedite.push({ ...receipt, units, by: calendar.shift(cutoff, processing, -1) });
-      uncovered = round3(uncovered - units);
+      uncovered = materialQty(uncovered - units);
     }
     return { ...part, shortage, supply, undated, draw, expedite, uncovered, buy: purchase(part, uncovered, plant, today, calendar) };
   });

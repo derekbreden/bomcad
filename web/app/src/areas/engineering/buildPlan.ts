@@ -29,6 +29,7 @@ interface Requirement {
   makeOrBuy: "Make" | "Buy" | null;
   unit: string;
   qtyPerAssembly: number;
+  qtyPerBatch?: number;
   scrapPct: number;
   requiredQty: number;
   unitCost: number | null;
@@ -45,7 +46,20 @@ export interface BomExplosionLine extends Requirement {
   moqRoundedOrderQty: number;
 }
 
-export const round3 = (n: number) => Math.round(n * 1000) / 1000;
+export const materialQty = (n: number) => Math.round(n * 10000) / 10000;
+
+export function coveredAssemblies(line: BomExplosionLine) {
+  const available = materialQty(line.usableQty - (line.qtyPerBatch ?? 0));
+  if (available < 0) return 0;
+  if (line.qtyPerAssembly <= 0) return Infinity;
+  return Math.floor(available / line.qtyPerAssembly + 1e-9);
+}
+
+export function componentUsage(line: BomExplosionLine) {
+  if (!line.qtyPerBatch) return line.qtyPerAssembly + " " + line.unit;
+  const each = line.qtyPerAssembly ? line.qtyPerAssembly + " " + line.unit + " each + " : "";
+  return each + line.qtyPerBatch + " " + line.unit + " per batch";
+}
 
 export function standardCost(value: string | number | null | undefined): number | null {
   if (value == null || String(value).trim() === "") return null;
@@ -97,7 +111,7 @@ function supply(need: Requirement, { stockByPart, itemById }: BuildData): BomExp
     }
   }
   const usable = Math.max(0, stock?.projected ?? 0);
-  const shortage = Math.max(0, Math.ceil((need.requiredQty - usable) * 1000) / 1000);
+  const shortage = Math.max(0, materialQty(need.requiredQty - usable));
   const planning = itemById.get(id)?.plant_mrp?.[plantId];
   const lot = parseDecimal(planning?.min_lot_size);
   const multiple = parseDecimal(planning?.rounding_value);
@@ -107,9 +121,9 @@ function supply(need: Requirement, { stockByPart, itemById }: BuildData): BomExp
     stock,
     suggestedTransfer: part?.suggestedTransfers.get(plantId) ?? null,
     elsewhere,
-    usableQty: round3(usable),
-    shortageQty: round3(shortage),
-    moqRoundedOrderQty: round3(multiple > 0 ? Math.ceil(purchase / multiple) * multiple : purchase),
+    usableQty: materialQty(usable),
+    shortageQty: materialQty(shortage),
+    moqRoundedOrderQty: materialQty(multiple > 0 ? Math.ceil(purchase / multiple) * multiple : purchase),
   };
 }
 
@@ -118,38 +132,42 @@ export function buildPlan(root: BomRecord, quantity: number, data: BuildData) {
   const needs = new Map<string, Requirement>();
   const direct = new Map<string, { part_id: string; unit: string; amount: number }>();
   const path = new Set<string>();
+  const fixedLines = new Set<BomLineRecord>();
   let inactiveDatuvCount = 0;
   const expand = (bom: BomRecord, perAssembly: number, included: boolean, fixedBatch = false, issued = true) => {
     path.add(bom.parent_item_id);
     const plantId = bom.plant_id?.trim() || root.plant_id?.trim() || "";
     const base = Math.max(0.0001, parseDecimal(bom.base_qty) || 1);
     for (const line of bom.lines) {
-      if (line.is_by_product) continue;
+      if (line.is_by_product || line.is_optional) continue;
       if (!effectiveOn(line, data.date)) {
         inactiveDatuvCount++;
         continue;
       }
-      const raw = parseDecimal(line.qty_per) / base;
+      if (line.fixed_qty) {
+        if (fixedLines.has(line)) continue;
+        fixedLines.add(line);
+      }
+      const raw = parseDecimal(line.qty_per);
       if (raw <= 0) continue;
       const id = line.component_item_id;
       const scrapPct = parseDecimal(line.component_scrap_pct);
-      const per = line.fixed_qty ? raw : raw * (1 + scrapPct / 100) * perAssembly;
+      const per = line.fixed_qty ? raw : raw / base * (1 + scrapPct / 100) * perAssembly;
       const fixed = fixedBatch || !!line.fixed_qty;
       const child = path.has(id) || path.size >= 6 ? undefined : data.bomByParent.get(id);
-      if (line.is_phantom && child) {
+      const item = data.itemById.get(id);
+      if ((line.is_phantom || item?.kind === "phantom" || item?.plant_mrp?.[plantId]?.special_procurement === "phantom50") && child) {
         expand(child, per, included, fixed, issued);
         continue;
       }
-      const item = data.itemById.get(id);
       const unitCost = standardCost(item?.standard_unit_cost_6dp);
       const pricedParent = unitCost !== null && unitCost > 0;
       const contributes = !included && (!child || pricedParent || unitCost === null);
-      const precise = (fixed ? per : per * quantity) * 1000;
-      const demand = Math.ceil(precise - 4 * Number.EPSILON * precise) / 1000;
+      const demand = materialQty(fixed ? per : per * quantity);
       const unit = (line.unit || item?.base_unit || "ea").trim().toLowerCase();
       if (issued) {
         const issueKey = id + "|" + unit;
-        const amount = round3((direct.get(issueKey)?.amount ?? 0) + demand);
+        const amount = materialQty((direct.get(issueKey)?.amount ?? 0) + demand);
         direct.set(issueKey, { part_id: id, unit, amount });
       }
       const key = plantId + "|" + id;
@@ -160,9 +178,10 @@ export function buildPlan(root: BomRecord, quantity: number, data: BuildData) {
         makeOrBuy: source(item),
         unit,
         level: Math.min(prior?.level ?? path.size, path.size),
-        qtyPerAssembly: round3((prior?.qtyPerAssembly ?? 0) + per),
-        requiredQty: round3((prior?.requiredQty ?? 0) + demand),
-        rollupQty: round3((prior?.rollupQty ?? 0) + (contributes ? demand : 0)),
+        qtyPerAssembly: materialQty((prior?.qtyPerAssembly ?? 0) + (fixed ? 0 : per)),
+        qtyPerBatch: materialQty((prior?.qtyPerBatch ?? 0) + (fixed ? per : 0)),
+        requiredQty: materialQty((prior?.requiredQty ?? 0) + demand),
+        rollupQty: materialQty((prior?.rollupQty ?? 0) + (contributes ? demand : 0)),
       });
       if (child) expand(child, per, included || pricedParent, fixed, false);
     }

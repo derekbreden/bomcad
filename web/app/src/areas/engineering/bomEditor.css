@@ -1,0 +1,33 @@
+.bom-edit-header, .bom-component-edit {
+  display: grid;
+  grid-template-columns: 1.4fr 1.1fr 90px 90px;
+  gap: 10px;
+}
+.bom-component-editor { container-type: inline-size; }
+.bom-component-edit {
+  grid-template-columns: minmax(140px, 2fr) 1fr 72px minmax(120px, 1.5fr) 1fr 72px 28px;
+  row-gap: 5px;
+  padding: 12px 0;
+  align-items: end;
+  border-top: 1px solid var(--border);
+}
+.bom-component-edit .form-field, .bom-edit-header .form-field { min-width: 0; }
+.bom-component-note {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  grid-column: 1 / -1;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+.bom-included { display: flex; align-items: center; min-height: 32px; font-size: var(--text-xs); }
+.bom-edit-remove { color: var(--status-red); }
+@container (max-width: 675px) {
+  .bom-component-edit { grid-template-columns: minmax(110px, 2fr) 1fr 1fr; row-gap: 10px; }
+  .bom-edit-part { grid-column: span 2; }
+  .bom-edit-remove { grid-area: 1 / 3; justify-self: end; }
+  .bom-component-edit label:nth-of-type(4) { grid-area: 2 / 1; }
+}
+@media (max-width: 640px) {
+  .bom-edit-header { grid-template-columns: 1fr 1fr; }
+}

@@ -22,7 +22,8 @@ import type {
 } from "../../types/domain";
 import type { MultiPlantPartDto } from "../operations/InventoryRemnantsView";
 import { ChangeStudy, changeableLines } from "./ChangeStudy";
-import { buildPlan, materialCost, round3, standardCost, type BomExplosionLine, type PartStock, type PlantStock } from "./buildPlan";
+import "./bomEditor.css";
+import { buildPlan, componentUsage, coveredAssemblies, materialCost, materialQty, standardCost, type BomExplosionLine, type PartStock, type PlantStock } from "./buildPlan";
 
 function formatCost(unitCost: number | null, qty = 1) {
   return unitCost === null ? "Pending" : formatMoney(unitCost * qty);
@@ -125,6 +126,10 @@ const VALID_RUST_UNITS = new Set([
   "sec", "min", "hr", "day", "amp", "volt", "watt", "kw",
 ]);
 
+function newBomLine(index: number): BomLineRecord {
+  return { component_item_id: "", qty_per: "1", unit: "ea", operation_seq: (index + 1) * 10 };
+}
+
 function normalizeRustUnit(raw: string | undefined): string {
   const lower = (raw ?? "ea").trim().toLowerCase();
   return VALID_RUST_UNITS.has(lower) ? lower : "ea";
@@ -187,15 +192,8 @@ export function MaterialsBomView() {
   const [editBomPlantId, setEditBomPlantId] = useState("");
   const [editBomRevision, setEditBomRevision] = useState("A");
   const [editBomBaseQty, setEditBomBaseQty] = useState("1");
-  const [editBomLines, setEditBomLines] = useState<
-    Array<{
-      component_item_id: string;
-      qty_per: string;
-      unit: string;
-      component_scrap_pct: string;
-      operation_seq: string;
-    }>
-  >([]);
+  const [editingId, setEditingId] = useState<string>();
+  const [editBomLines, setEditBomLines] = useState<BomLineRecord[]>([]);
   const [savingBom, setSavingBom] = useState(false);
 
   // Where Used (CS15) reverse-BOM impact drawer
@@ -437,18 +435,17 @@ export function MaterialsBomView() {
     let minCov = Number.POSITIVE_INFINITY;
     let limId: string | null = null;
     for (const l of lines) {
-      if (l.qtyPerAssembly <= 0) continue;
-      const cov = Math.floor(l.usableQty / l.qtyPerAssembly);
+      const cov = coveredAssemblies(l);
       if (cov < minCov) {
         minCov = cov;
         limId = l.id;
       }
     }
     return {
-      limitingCoverage: Number.isFinite(minCov) ? minCov : 0,
+      limitingCoverage: Number.isFinite(minCov) ? minCov : buildQty,
       limitingPartId: limId,
     };
-  }, [lines]);
+  }, [lines, buildQty]);
 
   const handleRunShortageAnalyzer = async () => {
     setRunningAnalyzer(true);
@@ -621,57 +618,38 @@ export function MaterialsBomView() {
     navigate("ops.master");
   };
 
-  const handleOpenEditBom = () => {
-    if (!canEditBom) return;
-    if (activeBom) {
-      setEditBomParentId(activeBom.parent_item_id);
-      setEditBomPlantId(activeBom.plant_id || "");
-      setEditBomRevision(activeBom.revision || "A");
-      setEditBomBaseQty(activeBom.base_qty || "1");
-      setEditBomLines(
-        (activeBom.lines ?? []).map((l) => ({
-          component_item_id: l.component_item_id,
-          qty_per: l.qty_per || "1",
-          unit: normalizeRustUnit(l.unit),
-          component_scrap_pct: l.component_scrap_pct ?? "0",
-          operation_seq: l.operation_seq !== undefined ? String(l.operation_seq) : "10",
-        })),
-      );
-    } else {
-      setEditBomParentId(ctxSelectedPartId || liveItems[0]?.id || "");
-      setEditBomPlantId("");
-      setEditBomRevision("A");
-      setEditBomBaseQty("1");
-      setEditBomLines(
-        lines.slice(0, 8).map((l) => ({
-          component_item_id: l.id,
-          qty_per: String(l.qtyPerAssembly || 1),
-          unit: normalizeRustUnit(l.unit),
-          component_scrap_pct: String(l.scrapPct || 0),
-          operation_seq: "10",
-        })),
-      );
-    }
+  const openBomForm = (record?: BomRecord | null) => {
+    if (!canEditBom || (record && isActiveBomReleased)) return;
+    setEditingId(record?.id);
+    setEditBomParentId(record?.parent_item_id ?? (activeBom ? "" : ctxSelectedPartId || ""));
+    setEditBomPlantId(record?.plant_id || activeBom?.plant_id || defaultPlantId);
+    setEditBomRevision(record?.revision || "A");
+    setEditBomBaseQty(record?.base_qty || "1");
+    setEditBomLines(record?.lines ?? [newBomLine(0)]);
     setEditBomOpen(true);
   };
 
+  const handleOpenEditBom = () => openBomForm(activeBom);
+
   const handleSaveBom = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canEditBom) return;
+    if (!canEditBom || (editingId && (activeBom?.id !== editingId || isActiveBomReleased))) return;
     const parentId = editBomParentId.trim();
-    const cleanedLines: BomLineRecord[] = editBomLines
-      .filter((row) => row.component_item_id.trim().length > 0)
-      .map((row) => {
-        const opNum = Number(row.operation_seq);
-        const scrapNum = parseDecimal(row.component_scrap_pct);
-        return {
-          component_item_id: row.component_item_id.trim(),
-          qty_per: row.qty_per.trim() || "1",
-          unit: normalizeRustUnit(row.unit),
-          ...(scrapNum > 0 ? { component_scrap_pct: String(scrapNum) } : {}),
-          ...(Number.isFinite(opNum) && opNum > 0 ? { operation_seq: Math.round(opNum) } : {}),
-        };
-      });
+    const cleanedLines = editBomLines.map(row => ({
+      ...row,
+      component_item_id: row.component_item_id.trim(),
+      qty_per: row.qty_per.trim(),
+      component_scrap_pct: row.component_scrap_pct?.trim() || "0",
+    }));
+    const plantId = editBomPlantId.trim() || activeBom?.plant_id || defaultPlantId;
+    if (!editingId && liveBoms.some(bom => bom.parent_item_id === parentId && bom.plant_id === plantId)) {
+      pushToast({tone: "warn", title: "This assembly already has a BOM here.", detail: "Select it to edit the draft or revise it through an ECO."});
+      return;
+    }
+    if (cleanedLines.some(line => !line.component_item_id || line.component_item_id === parentId)) {
+      pushToast({ tone: "warn", title: "Choose a component other than the parent assembly on every line." });
+      return;
+    }
     if (!parentId || cleanedLines.length === 0) {
       pushToast({ tone: "warn", title: "Parent part and at least one BOM component are required" });
       return;
@@ -686,12 +664,11 @@ export function MaterialsBomView() {
       return;
     }
     setSavingBom(true);
-    const resolvedPlantId = editBomPlantId.trim() || (activeBom ? activeBom.plant_id || defaultPlantId : defaultPlantId);
     try {
-      if (activeBomEntry && activeBom) {
+      if (editingId && activeBomEntry && activeBom) {
         const updatedRecord: BomRecord = {
           ...activeBom,
-          plant_id: resolvedPlantId,
+          plant_id: plantId,
           parent_item_id: parentId,
           revision: editBomRevision.trim() || activeBom.revision || "A",
           base_qty: editBomBaseQty.trim() || "1",
@@ -704,17 +681,19 @@ export function MaterialsBomView() {
         const newRecord: BomRecord = {
           id: bomId,
           company: activeCompany,
-          plant_id: resolvedPlantId,
+          plant_id: plantId,
           parent_item_id: parentId,
           revision: editBomRevision.trim() || "A",
           base_qty: editBomBaseQty.trim() || "1",
           lines: cleanedLines,
         };
         await bomcadApi.createMaster(activeTenant, "boms", newRecord as unknown as Record<string, unknown>);
+        await queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "boms"] });
+        setBomSelectionTouched(true);
         setSelectedBomId(bomId);
         pushToast({ tone: "ok", title: `Created BOM ${bomId}` });
       }
-      await queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "boms"] });
+      if (editingId) await queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "boms"] });
       setEditBomOpen(false);
     } catch (err) {
       reportApiError("Save BOM", err);
@@ -816,20 +795,20 @@ export function MaterialsBomView() {
           items: [
             { label: showSapCodes ? "Effective Date (DATUV)" : "Effective Date", value: datuv, mono: true },
             { label: "Level in the BOM", value: String(line.level), mono: true },
-            { label: "Per unit", value: `${line.qtyPerAssembly} ${line.unit}`, mono: true },
+            { label: line.qtyPerBatch ? "Usage" : "Per unit", value: componentUsage(line), mono: true },
             ...(line.scrapPct > 0
               ? [{ label: "Component Scrap", value: `${line.scrapPct}%`, mono: true }]
               : []),
             { label: "Required", value: `${line.requiredQty} ${line.unit}`, mono: true },
             ...(line.plantId ? [{ label: "Plant", value: line.plantId, mono: true }] : []),
             ...(line.stock ? [
-              { label: "On hand", value: line.stock.onHand === null ? "—" : `${round3(line.stock.onHand)} ${line.unit}`, mono: true },
+              { label: "On hand", value: line.stock.onHand === null ? "—" : `${materialQty(line.stock.onHand)} ${line.unit}`, mono: true },
               ...line.stock.details.map(([label, qty]) => ({
-                label: label.charAt(0).toUpperCase() + label.slice(1), value: `${round3(qty)} ${line.unit}`, mono: true,
+                label: label.charAt(0).toUpperCase() + label.slice(1), value: `${materialQty(qty)} ${line.unit}`, mono: true,
               })),
               {
                 label: "Balance before build",
-                value: `${round3(line.stock.projected)} ${line.unit}`,
+                value: `${materialQty(line.stock.projected)} ${line.unit}`,
                 mono: true,
                 tone: line.stock.projected < 0 ? ("red" as const) : undefined,
               },
@@ -898,6 +877,9 @@ export function MaterialsBomView() {
               <button className="btn" type="button" onClick={() => setStudy({ tenant: activeTenant, component: selectedId ?? undefined })}>
                 <GitBranch size={13} /> Preview change
               </button>
+            )}
+            {canEditBom && activeBom && (
+              <button type="button" className="btn" onClick={() => openBomForm()}><Plus size={13} />New BOM</button>
             )}
             {canEditBom && (isActiveBomReleased ? (
               <button
@@ -1150,7 +1132,7 @@ export function MaterialsBomView() {
                 <tr>
                   <th>Component</th>
                   <th>Source</th>
-                  <th className="align-right">Per unit</th>
+                  <th className="align-right">{lines.some(l => l.qtyPerBatch) ? "Usage" : "Per unit"}</th>
                   <th className="align-right">Required</th>
                   <th className="align-right">On hand</th>
                   <th className="align-right">Usable</th>
@@ -1188,22 +1170,22 @@ export function MaterialsBomView() {
                         data-label="Per unit"
                         title={line.scrapPct > 0 ? `${line.qtyPerAssembly} ${line.unit} with ${line.scrapPct}% scrap` : undefined}
                       >
-                        {line.qtyPerAssembly} {line.unit}
+                        {componentUsage(line)}
                       </td>
                       <td className="align-right mono num nowrap" data-label="Required">{line.requiredQty}</td>
                       <td className="align-right num" data-label="On hand" data-testid={`bom-stock-${line.key}`}>
                         <div>
-                          {line.stock?.onHand == null ? "—" : round3(line.stock.onHand)}
+                          {line.stock?.onHand == null ? "—" : materialQty(line.stock.onHand)}
                           {line.plantId && line.plantId !== bomPlantId && <span className="bom-stock-plant"> at {line.plantId}</span>}
                         </div>
                         {line.stock?.details.map(([label, qty]) => (
-                          <div className="bom-stock-note" key={label}>{round3(qty)} {label}</div>
+                          <div className="bom-stock-note" key={label}>{materialQty(qty)} {label}</div>
                         ))}
                       </td>
                       <td className="align-right num" data-label="Usable" data-testid={`bom-usable-${line.key}`}>
                         <strong>{line.usableQty}</strong>
                         {line.stock && line.stock.projected < 0 && (
-                          <div className="bom-stock-note warn">{round3(-line.stock.projected)} short before build</div>
+                          <div className="bom-stock-note warn">{materialQty(-line.stock.projected)} short before build</div>
                         )}
                         {line.suggestedTransfer ? (
                           <div className="bom-stock-note">Suggested {line.suggestedTransfer.qty} from {line.suggestedTransfer.from}</div>
@@ -1405,11 +1387,25 @@ export function MaterialsBomView() {
           </div>
         </div>
       </DrawerModal>
+      <datalist id="bom-where-used-part-options">
+        {liveItems.map((it) => (
+          <option key={it.id} value={it.id}>
+            {it.name}
+          </option>
+        ))}
+        {!hasRecords &&
+          DEMO_ENGINEERING_PARTS.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.name}
+            </option>
+          ))}
+      </datalist>
+
       {/* Inline Edit BOM Drawer */}
       <DrawerModal
         open={editBomOpen}
         onClose={() => setEditBomOpen(false)}
-        title={activeBom ? `Edit BOM · ${activeBom.id}` : "Create Assembly BOM"}
+        title={editingId ? `Edit BOM · ${editingId}` : "Create Assembly BOM"}
         variant="drawer"
         width="lg"
         testId="bom-edit-drawer"
@@ -1439,10 +1435,10 @@ export function MaterialsBomView() {
       >
         <form id="bom-edit-form" onSubmit={(e) => void handleSaveBom(e)} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           {(() => {
-            const currentBomPlant = editBomPlantId || (activeBom ? activeBom.plant_id || defaultPlantId : defaultPlantId);
+            const currentBomPlant = editBomPlantId || activeBom?.plant_id || defaultPlantId;
             const hasCustomPlant = Boolean(currentBomPlant && !tenantPlants.some((p) => p.id === currentBomPlant));
             return (
-              <div style={{ display: "grid", gridTemplateColumns: "1.4fr 1.1fr 90px 90px", gap: 10 }}>
+              <div className="bom-edit-header">
                 <label className="form-field">
                   <span>Parent Assembly ID</span>
                   <input className="input mono" required list="bom-where-used-part-options" value={editBomParentId} onChange={(e) => setEditBomParentId(e.target.value)} data-testid="bom-edit-parent-input" />
@@ -1481,7 +1477,7 @@ export function MaterialsBomView() {
               onClick={() =>
                 setEditBomLines((prev) => [
                   ...prev,
-                  { component_item_id: "", qty_per: "1", unit: "ea", component_scrap_pct: "0", operation_seq: String((prev.length + 1) * 10) },
+                  newBomLine(prev.length),
                 ])
               }
             >
@@ -1490,55 +1486,66 @@ export function MaterialsBomView() {
             </button>
           </div>
 
-          <div className="table-wrap">
-            <table className="data-table" data-testid="bom-edit-lines-table">
-              <thead>
-                <tr>
-                  <th style={{ width: 68, minWidth: 68 }}>Line #</th>
-                  <th>Component Part</th>
-                  <th style={{ width: 88 }}>Qty Per</th>
-                  <th style={{ width: 82 }}>Unit</th>
-                  <th style={{ width: 80 }}>Scrap %</th>
-                  <th style={{ width: 76 }}>Op Seq</th>
-                  <th style={{ width: 44 }} />
-                </tr>
-              </thead>
-              <tbody>
-                {editBomLines.map((row, idx) => {
-                  const patchRow = (patch: Partial<typeof row>) =>
-                    setEditBomLines((prev) => prev.map((r, i) => (i === idx ? { ...r, ...patch } : r)));
-                  return (
-                    <tr key={idx}>
-                      <td className="mono num nowrap" style={{ width: 68, minWidth: 68, fontWeight: 600 }}>
-                        {String((idx + 1) * 10).padStart(3, "0")}
-                      </td>
-                      <td>
-                        <input className="input mono" list="bom-where-used-part-options" placeholder="Part SKU / ID" value={row.component_item_id} onChange={(e) => patchRow({ component_item_id: e.target.value })} />
-                      </td>
-                      <td>
-                        <input type="number" step="any" min={0} className="input mono num" value={row.qty_per} onChange={(e) => patchRow({ qty_per: e.target.value })} />
-                      </td>
-                      <td>
-                        <select className="select mono" value={row.unit} onChange={(e) => patchRow({ unit: e.target.value })}>
-                          {["ea", "in", "ft", "mm", "lb", "kg", "set", "pack"].map((u) => <option key={u} value={u}>{u}</option>)}
-                        </select>
-                      </td>
-                      <td>
-                        <input type="number" step="0.5" min={0} className="input mono num" value={row.component_scrap_pct} onChange={(e) => patchRow({ component_scrap_pct: e.target.value })} />
-                      </td>
-                      <td>
-                        <input type="number" step="10" min={0} className="input mono num" value={row.operation_seq} onChange={(e) => patchRow({ operation_seq: e.target.value })} />
-                      </td>
-                      <td className="align-right">
-                        <button type="button" className="btn-icon btn-ghost" style={{ color: "var(--status-red)" }} title="Remove line" aria-label={`Remove line ${(idx + 1) * 10}`} onClick={() => setEditBomLines((prev) => prev.filter((_, i) => i !== idx))}>
-                          <Trash2 size={13} />
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+          <div className="bom-component-editor" data-testid="bom-edit-lines-table">
+            {editBomLines.map((row, idx) => {
+              const patchRow = (patch: Partial<BomLineRecord>) =>
+                setEditBomLines(prev => prev.map((r, i) => i === idx ? { ...r, ...patch } : r));
+              const line = (idx + 1) * 10;
+              const hasScrap = Number(row.component_scrap_pct) > 0;
+              const restricted = !!(row.is_optional || row.is_by_product || row.alt_item_group);
+              const selected = itemById.get(row.component_item_id);
+              return (
+                <div className="bom-component-edit" key={idx}>
+                  <label className="form-field bom-edit-part">
+                    <span>Line #{line} · Component</span>
+                    <input required className="input mono" list="bom-where-used-part-options" placeholder="Part ID" value={row.component_item_id}
+                      onChange={e => {
+                        const item = itemById.get(e.target.value);
+                        patchRow({ component_item_id: e.target.value, unit: item?.base_unit || row.unit });
+                      }} />
+                  </label>
+                  <label className="form-field">
+                    <span>Quantity</span>
+                    <input required type="number" min={row.fixed_qty ? "0.0001" : "0.000001"} step={row.fixed_qty ? "0.0001" : "any"}
+                      className="input mono num" value={row.qty_per} onChange={e => patchRow({qty_per: e.target.value})} />
+                  </label>
+                  <label className="form-field">
+                    <span>Unit</span>
+                    <select className="select mono" value={row.unit} onChange={e => patchRow({ unit: e.target.value })}>
+                      {Array.from(new Set([row.unit, ...VALID_RUST_UNITS]), u => <option key={u} value={u}>{u}</option>)}
+                    </select>
+                  </label>
+                  <label className="form-field">
+                    <span>Usage</span>
+                    <select className="select" value={row.fixed_qty ? "batch" : "unit"}
+                      onChange={e => patchRow({ fixed_qty: e.target.value === "batch" })}>
+                      <option value="unit">{Number(editBomBaseQty) === 1 ? "Per unit" : "Per " + editBomBaseQty + " units"}</option>
+                      <option value="batch" disabled={restricted || hasScrap}>Per batch</option>
+                    </select>
+                  </label>
+                  <label className="form-field">
+                    <span>Scrap %</span>
+                    {row.fixed_qty ? <strong className="bom-included">Included</strong> :
+                      <input type="number" step="any" min={0} className="input mono num" value={row.component_scrap_pct ?? "0"}
+                        onChange={e => patchRow({ component_scrap_pct: e.target.value })} />}
+                  </label>
+                  <label className="form-field">
+                    <span>Op. seq.</span>
+                    <input type="number" min={1} className="input mono num" value={row.operation_seq ?? ""}
+                      onChange={e => patchRow({ operation_seq: Number(e.target.value) || undefined })} />
+                  </label>
+                  <button type="button" className="btn-icon btn-ghost bom-edit-remove" title="Remove line"
+                    aria-label={"Remove line " + line} onClick={() => setEditBomLines(prev => prev.filter((_, i) => i !== idx))}>
+                    <Trash2 size={13} />
+                  </button>
+                  {(row.fixed_qty || hasScrap || selected) && <div className="bom-component-note">
+                    {selected && <span>{selected.name}</span>}
+                    {row.fixed_qty && <span>Use {row.qty_per} {row.unit} once per work order, including waste.</span>}
+                    {hasScrap && !restricted && <span>For a fixed batch, include waste in the quantity and clear Scrap %.</span>}
+                  </div>}
+                </div>
+              );
+            })}
           </div>
         </form>
       </DrawerModal>
@@ -1587,19 +1594,7 @@ export function MaterialsBomView() {
               value={whereUsedPartId}
               onChange={(e) => setWhereUsedPartId(e.target.value)}
             />
-            <datalist id="bom-where-used-part-options">
-              {liveItems.map((it) => (
-                <option key={it.id} value={it.id}>
-                  {it.name}
-                </option>
-              ))}
-              {!hasRecords &&
-                DEMO_ENGINEERING_PARTS.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                  </option>
-                ))}
-            </datalist>
+
           </div>
 
           {whereUsedParents.length > 0 && (

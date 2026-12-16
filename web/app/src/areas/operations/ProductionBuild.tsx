@@ -11,7 +11,7 @@ import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
   BomRecord, ItemRecord, SalesOrderRecord, WorkOrderComponentAvailability, WorkOrderRecord,
 } from "../../types/domain";
-import { effectiveOn, round3 } from "../engineering/buildPlan";
+import { effectiveOn, materialQty } from "../engineering/buildPlan";
 import type { QuoteStudy } from "../engineering/quoteStudy";
 import { validCost } from "./orderBuild";
 import { MaterialTrace } from "./MaterialTrace";
@@ -49,7 +49,7 @@ function ReceiveMaterial({ part, item, job, location, post }: {
   const { activeTenant } = useAppState();
   const reserve = part.unit === item.base_unit ? Number(item.plant_mrp?.[job.plant_id]?.safety_stock ?? 0) : 0;
   const short = Number(part.shortfall);
-  const [quantity, setQuantity] = useState(String(round3(short + reserve)));
+  const [quantity, setQuantity] = useState(String(materialQty(short + reserve)));
   const [reference, setReference] = useState("");
   const [lot, setLot] = useState("");
   const [bin, setBin] = useState(location);
@@ -66,7 +66,7 @@ function ReceiveMaterial({ part, item, job, location, post }: {
   return <div className="build-receipt">
     {reserve > 0 && <label className="build-reserve">
       <input type="checkbox" checked={Number(quantity) >= short + reserve}
-        onChange={e => setQuantity(String(round3(short + (e.target.checked ? reserve : 0))))} />
+        onChange={e => setQuantity(String(materialQty(short + (e.target.checked ? reserve : 0))))} />
       Keep {reserve} in safety stock
     </label>}
     <div className="production-entry">
