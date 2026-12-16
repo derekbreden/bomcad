@@ -94,6 +94,7 @@ pub fn is_read_only_books_op(op: &str) -> bool {
             | "books.dashboard"
             | "books.accounts.list"
             | "books.journal.list"
+            | "books.cash.plan"
             | "books.po.list"
             | "books.receipts_po.list"
             | "books.bills.list"
@@ -247,6 +248,7 @@ pub fn dispatch_json_with_workspace(
         "books.opening.record" => post_ws(ws, &params, record_opening_balances),
         "books.transfer.record" => post_ws(ws, &params, record_transfer),
         "books.journal.list" => to_val(list_journal_entries(ws, parse_req(&params)?)?),
+        "books.cash.plan" => to_val(crate::cash_plan::schedule(ws, parse_req(&params)?)?),
         "books.journal.post" => {
             post_ws::<PostManualJournalV2Request, _>(ws, &params, post_manual_journal_v2)
         }

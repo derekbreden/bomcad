@@ -9,6 +9,7 @@ pub mod ag_domain;
 pub mod assets_loans;
 pub mod banking;
 pub mod builds_sales;
+mod cash_plan;
 pub mod checks;
 pub mod crm_service;
 pub mod dispatch;

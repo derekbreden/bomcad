@@ -40,6 +40,64 @@ fn post(ws: &BooksWorkspace, id: &str, date: &str, debit: &str, credit: &str, am
     .unwrap();
 }
 
+#[test]
+fn cash_plan_counts_a_postdated_payment_once_and_leaves_the_accounts_alone() {
+    let (_dir, ws) = shop();
+    post(&ws, "CASH", "2026-12-15", "1100", "3100", "850.20");
+    dispatch_json_with_workspace(
+        &ws,
+        "books.bills.record",
+        json!({
+            "bill_id":"P-28","vendor_id":"PARTS","vendor_name":"Parts Co.",
+            "date":"2026-12-14","due_date":"2026-12-20","offset_account":"5010",
+            "amount":"551.25","confirmed":true
+        }),
+    )
+    .unwrap();
+    dispatch_json_with_workspace(
+        &ws,
+        "books.bills.pay",
+        json!({
+            "payment_id":"PAY-28","bill_id":"P-28","vendor_id":"PARTS",
+            "date":"2026-12-23","pay_from_account":"1100","amount":"150.30","confirmed":true
+        }),
+    )
+    .unwrap();
+    dispatch_json_with_workspace(&ws, "books.invoices.create", json!({
+        "invoice_id":"A-2","date":"2026-12-01","due_date":"2026-12-11",
+        "customer_id":"A","customer_name":"Alice",
+        "lines":[{"description":"Installation","is_service":true,"quantity":"1","unit_price":"250.00"}],
+        "confirmed":true
+    })).unwrap();
+    post(&ws, "FAR", "2027-03-16", "5010", "1100", "10");
+    let plan = |account: &str| {
+        dispatch_json_with_workspace(
+            &ws,
+            "books.cash.plan",
+            json!({
+                "account":account,"as_of":"2026-12-15"
+            }),
+        )
+    };
+    assert!(is_read_only_books_op("books.cash.plan"));
+    assert!(plan("5010").is_err());
+    let before = list_accounts(&ws, day("2027-03-16")).unwrap();
+    let report = plan("1100").unwrap();
+    assert_eq!(report["through"], "2027-03-15");
+    assert_eq!(report["opening"], "850.20");
+    let rows = report["entries"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows[0]["kind"], "invoice");
+    assert_eq!(rows[0]["date"], "2026-12-11");
+    assert_eq!(rows[1]["kind"], "bill");
+    assert_eq!(rows[1]["amount"], "-400.95");
+    assert_eq!(rows[2]["kind"], "posted");
+    assert_eq!(rows[2]["date"], "2026-12-23");
+    assert_eq!(rows[2]["amount"], "-150.30");
+    assert_eq!(plan("1100").unwrap(), report);
+    assert_eq!(list_accounts(&ws, day("2027-03-16")).unwrap(), before);
+}
+
 fn assert_register(ws: &BooksWorkspace, code: &str, through: &str, cents: i64) {
     let through = day(through);
     let chart = list_accounts(ws, through).unwrap();
