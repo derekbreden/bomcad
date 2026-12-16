@@ -1,4 +1,4 @@
-import { visitDates, visitTerms, type VisitSeries } from "./visitDates";
+import { visitDates, visitTerms, visitsThrough, type VisitSeries } from "./visitDates";
 import { createPortal } from "react-dom";
 import { useId, useState, type FormEvent } from "react";
 import { bomcadApi, formatApiError } from "../../api/client";
@@ -81,15 +81,19 @@ export function ScheduleVisit({ work, previous, sale, onClose, onSaved, date, cr
   const { tenant, refresh } = work;
   const [first, setFirst] = useState(() => date ?? (previous ? "" : todayIsoDate()));
   const [cadence, setCadence] = useState<VisitSeries["cadence"] | "">(initialCadence ?? "");
-  const [count, setCount] = useState("4");
-  const repeat = cadence ? { cadence, count: Number(count) } : undefined;
+  const [total, setTotal] = useState(String(initialCadence && previous?.visit.appointment?.agreement?.count || 4));
+  const [end, setEnd] = useState<string>();
+  const count = cadence && end !== undefined ? visitsThrough(first, cadence, end) : Number(total);
+  const repeat = cadence ? { cadence, count } : undefined;
   const ready = !repeat || (Number.isInteger(repeat.count) && repeat.count >= 2 && repeat.count <= 52);
   const last = ready && first && repeat && first.length === 10 ? visitDates(first, repeat).at(-1) : undefined;
   const [customerId, setCustomerId] = useState(initialCustomerId ?? "");
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState("");
   const [terms, setTerms] = useState("15");
-  const [price, setPrice] = useState("");
+  const renewing = !!initialCadence && !!previous;
+  const setRate = renewing && previous.lines.length === 1 && Number(previous.lines[0].quantity) === 1;
+  const [price, setPrice] = useState(setRate ? previous.subtotal : "");
   const noCharge = price !== "" && Number(price) === 0;
   const [addSite, setAddSite] = useState(false);
   const [project, setProject] = useState(previous?.visit.appointment?.project_key ?? "");
@@ -119,6 +123,9 @@ export function ScheduleVisit({ work, previous, sale, onClose, onSaved, date, cr
       ...(sale ? {
         source: "job", customer_id: sale.customerId, name: sale.description, price: sold,
         location: text("location"), sales_line: sale.line,
+      } : setRate ? {
+        source: "job", name: previous.name, price, taxable: !noCharge && !!text("taxable"),
+        customer_id: previous.visit.customer_id, property_id: previous.visit.property_id,
       } : previous ? { source: "route", route_id: previous.visit.route_id } : {
         source: "job", name: text("job"), price, taxable: !noCharge && !!text("taxable"),
         location: text("location") || undefined,
@@ -140,7 +147,7 @@ export function ScheduleVisit({ work, previous, sale, onClose, onSaved, date, cr
     }
   };
   return (
-    <DrawerModal open onClose={() => !busy && onClose()} title={sale ? "Schedule work" : previous ? "Schedule another visit" : initialCadence ? "Schedule visits" : "New job"}
+    <DrawerModal open onClose={() => !busy && onClose()} title={sale ? "Schedule work" : renewing ? "Renew agreement" : previous ? "Schedule another visit" : initialCadence ? "Schedule visits" : "New job"}
       subtitle={sale ? sale.customer + " · " + sale.line.order_id : previous && `${previous.name} · ${previous.customer}`} variant="drawer" width="md" testId="schedule-visit"
       footer={<>
         <button className="btn btn-ghost" disabled={busy} onClick={onClose}>Cancel</button>
@@ -206,6 +213,12 @@ export function ScheduleVisit({ work, previous, sale, onClose, onSaved, date, cr
                 {billing && <datalist id={formId + "-addresses"}><option value={billing}>Billing address</option></datalist>}
               </div>}
             </>}
+        </>}
+        {renewing && <div className="work-note">
+          <strong>{previous.location}</strong>
+          <p>Previous agreement · {formatMoney(previous.subtotal,previous.currency)} per visit</p>
+        </div>}
+        {(!sale && (!previous || setRate)) && <>
           <div className="form-grid">
             <label className="field">Agreed price per visit
               <input type="number" min="0" step="0.01" className="input num" inputMode="decimal"
@@ -217,7 +230,7 @@ export function ScheduleVisit({ work, previous, sale, onClose, onSaved, date, cr
             </label>
           </div>
           {!sampleWork && !noCharge && <label className="work-row" style={{ justifyContent: "flex-start" }}>
-            <input type="checkbox" name="taxable" defaultChecked={!!initialCadence} /> Taxable service
+            <input type="checkbox" name="taxable" defaultChecked={renewing ? previous.visit.appointment?.lines?.some(l => l.taxable) : !!initialCadence} /> Taxable service
           </label>}
         </>}
         <div className="form-grid">
@@ -232,14 +245,21 @@ export function ScheduleVisit({ work, previous, sale, onClose, onSaved, date, cr
             <option value="biweekly">Every two weeks</option>
             <option value="monthly">Monthly</option>
           </select></label>
-          {cadence && <label className="field">Total visits<input type="number" min={2} max={52} step={1}
-            className="input" value={count} onChange={event => setCount(event.target.value)} required /></label>}
+          {cadence && (end === undefined ? <label className="field">Total visits<input type="number" min={2} max={52} step={1}
+            className="input" value={total} onChange={event => setTotal(event.target.value)} required /></label>
+            : <label className="field">Through date<input type="date" className="input" value={end} min={first}
+              onChange={event => setEnd(event.target.value)} required /></label>)}
         </div>}
-        {last && <span className="cell-muted">Last visit · {formatShortDate(last, true)}</span>}
+        {cadence && <div className="work-row">
+          {last ? <span className="cell-muted">{count} visits · Last visit · {formatShortDate(last, true)}</span>
+            : end && <span role="alert">Choose a date covering 2 to 52 visits.</span>}
+          <button className="btn-link" type="button" onClick={() => setEnd(end === undefined ? last ?? "" : undefined)}>
+            {end === undefined ? "Set an end date" : "Set a visit count"}</button>
+        </div>}
         <label className="field">Assigned to<input className="input" name="crew" list={formId+"-crews"} placeholder="Person or crew"
           defaultValue={previous?.visit.crew_id ?? crew} /></label>
         <datalist id={formId+"-crews"}>{work.crews.map((crew) => <option value={crew} key={crew} />)}</datalist>
-        <label className="field">Crew instructions<textarea className="textarea" name="instructions" rows={2} /></label>
+        <label className="field">Crew instructions<textarea className="textarea" name="instructions" rows={2} defaultValue={initialCadence ? previous?.visit.appointment?.crew_instructions : undefined} /></label>
         <details>
           <summary>Private visit notes</summary>
           <textarea className="textarea" aria-label="Private visit notes" name="notes" rows={2} />

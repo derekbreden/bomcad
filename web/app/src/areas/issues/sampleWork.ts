@@ -1,4 +1,5 @@
 import { dayAfter, visitDates, visitTime } from "./visitDates";
+import { selectable, type Revision } from "./agreements";
 import { sampleIssues } from "./sampleIssues";
 import { todayIsoDate } from "../../lib/format";
 import type { LiveServiceCustomer } from "../books/components/ServiceCrmPanel";
@@ -17,9 +18,9 @@ export function browserWork(profile: Parameters<typeof sampleIssues>[1] = "local
   const { issues, members, details, addProject, addIssue, addComment } = sampleIssues(today, profile);
   const customers = new Map<string, LiveServiceCustomer>();
   const key = (text: string) => text.trim().replace(/\s+/g, " ").toLowerCase();
-  const checkSlot = (job: Job, date: string) => {
+  const checkSlot = (job: Job, date: string, existing = jobs) => {
     const { crew_id, appointment, route_id } = job.visit;
-    for (const { visit, name } of jobs) {
+    for (const { visit, name } of existing) {
       if (visit.visit_id === job.visit.visit_id || visit.visit_date !== date ||
           (visit.status !== "scheduled" && visit.status !== "completed")) continue;
       const sameJob = visit.route_id === route_id || (visit.customer_id === job.visit.customer_id &&
@@ -48,10 +49,40 @@ export function browserWork(profile: Parameters<typeof sampleIssues>[1] = "local
       job.visit.visit_date = to;
       checkSlot(job, to);
       selected[0].visit = job.visit;
+      selected[0].revision = job.revision! + 1;
       return;
     }
     selected.forEach(job => checkSlot(job, to));
-    selected.forEach(job => { job.visit.visit_date = to; });
+    selected.forEach(job => { job.visit.visit_date = to; job.revision = job.revision! + 1; });
+  };
+  const revise = (input: Revision) => {
+    const { action, visits, agreement_id } = input;
+    const reason = input.reason.trim();
+    if (!reason || reason.length > 300) throw new Error("Give a reason in 300 characters or fewer.");
+    const crew = input.crew_id?.trim();
+    if (action === "assign" && !crew && !input.start_time) throw new Error("Enter a new crew or start time.");
+    const ids = new Set(visits.map(v => v.visit_id));
+    if (!ids.size || ids.size !== visits.length) throw new Error("Choose each visit once, from one agreement.");
+    const existing = jobs.filter(j => !ids.has(j.visit.visit_id));
+    const changes = visits.map(({ visit_id, revision }) => {
+      const current = jobs.find(j => j.visit.visit_id === visit_id);
+      if (!current || revision !== current.revision) throw new Error("The schedule changed. Refresh and choose the visits again.");
+      if (current.visit.appointment?.agreement?.id !== agreement_id) throw new Error("Choose visits on this agreement.");
+      if (!selectable(current, action)) throw new Error("Only unworked visits can be changed.");
+      const updated = structuredClone(current);
+      updated.revision = revision + 1;
+      const visit = updated.visit;
+      const apt = visit.appointment!;
+      if (action === "assign") {
+        visit.crew_id = crew || visit.crew_id;
+        apt.start_time = input.start_time || apt.start_time;
+      } else visit.status = action === "skip" ? "skipped" : "scheduled";
+      apt.agreement!.changes.push({ action, reason, crew_id: visit.crew_id, start_time: apt.start_time, by: "You", at: new Date().toISOString() });
+      if (visit.status === "scheduled") checkSlot(updated, visit.visit_date, existing);
+      existing.push(updated);
+      return { current, updated };
+    });
+    changes.forEach(({ current, updated }) => Object.assign(current, updated));
   };
   const schedule = (input: ScheduleInput, sale?: VisitOrder) => {
     const previous = jobs.find((job) => job.visit.route_id === input.route_id);
@@ -83,6 +114,7 @@ export function browserWork(profile: Parameters<typeof sampleIssues>[1] = "local
     if (!name || !customer.name || (!previous && !input.price?.trim()) || !Number.isFinite(Number(price)) || Number(price) < 0) throw new Error("Enter the job, customer and agreed price.");
     const location = saved?.label ?? label;
     const job: Job = {
+      revision: 1,
       visit: {
         visit_id: id, route_id: input.route_id ?? "JOB-" + id, customer_id: customerId, property_id: propertyId,
         visit_date: input.visit_date, status: "scheduled", notes: input.notes, crew_id: input.crew_id, duration_minutes: 0,
@@ -96,21 +128,31 @@ export function browserWork(profile: Parameters<typeof sampleIssues>[1] = "local
     const dates = visitDates(input.visit_date, input.repeat);
     dates.forEach(date => checkSlot(job, date));
     customers.set(customerId, customer);
-    for (const visit_date of dates) {
-      jobs.push({ ...job, visit: { ...job.visit, visit_date, visit_id: String(jobs.length + 101) } });
-    }
-    return structuredClone(job.visit);
+    const booked = dates.map((visit_date, index) => {
+      const item = structuredClone(job);
+      item.visit.visit_date = visit_date;
+      item.visit.visit_id = String(Number(id) + index);
+      if (input.repeat) item.visit.appointment!.agreement = {
+        ...input.repeat, id, position: index + 1, original_date: visit_date, changes: [],
+      };
+      return item;
+    });
+    jobs.push(...booked);
+    return structuredClone(booked[0].visit);
   };
   const linked = (id: string) => details.filter((d) => d.links.some(({ target }) =>
     target.kind === "domain_entity" && target.entity_kind === "service_visit" && target.entity_id === id,
   ));
   const complete = (id: string) => {
-    const visit = jobs.find((j) => j.visit.visit_id === id)?.visit;
+    const job = jobs.find((j) => j.visit.visit_id === id);
+    const visit = job?.visit;
     if (!visit) throw new Error("This visit could not be found.");
     if (visit.status === "completed") return;
+    if (visit.status !== "scheduled") throw new Error("Only scheduled visits can be completed.");
     if (visit.visit_date > todayIsoDate()) throw new Error("This visit is in the future. If the crew went early, change the visit date first.");
     if (linked(id).some(({ issue }) => issue.status_category !== "done")) throw new Error("Resolve the open tickets before completing this visit.");
     visit.status = "completed";
+    job.revision = job.revision! + 1;
   };
   if (profile === "local_service") {
     const project = addProject(seed.project);
@@ -134,13 +176,16 @@ export function browserWork(profile: Parameters<typeof sampleIssues>[1] = "local
         price: "340", daysAgo: 1, start_time: "08:00:00" },
     ]) {
       const stop = schedule({ ...entry, source: "job", crew_id: "North crew", project_key: project.key,
-        visit_date: dayAfter(today, -daysAgo), repeat: nextWeek ? { cadence: "weekly", count: 2 } : undefined });
+        visit_date: dayAfter(today, -daysAgo) });
       complete(stop.visit_id);
+      if (nextWeek) schedule({ source: "route", route_id: stop.route_id, crew_id: "North crew",
+        project_key: project.key, visit_date: dayAfter(today, 7 - daysAgo), start_time: entry.start_time,
+        repeat: { cadence: "weekly", count: 12 } });
     }
   }
 
   return {
-    issues, members, schedule, move, complete,
+    issues, members, schedule, move, complete, revise,
     invoices: () => structuredClone([...bills.values()].reverse()),
     invoice(id: string, date: string) {
       const job = jobs.find(({ visit }) => visit.visit_id === id);
@@ -154,6 +199,7 @@ export function browserWork(profile: Parameters<typeof sampleIssues>[1] = "local
         due_date: dayAfter(date, job.terms_days), total: job.total, open_amount: job.total, status: "open", payments: [],
       });
       job.visit.billed_invoice_id = invoice_id;
+      job.revision = job.revision! + 1;
       job.visit.billed_invoice_date = date;
       return { invoices: [{ invoice_id }] };
     },

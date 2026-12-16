@@ -2,9 +2,10 @@ import { useState } from "react";
 import { createPortal } from "react-dom";
 import { ChevronRight, Copy, Printer, Share } from "lucide-react";
 import { DrawerModal } from "../../components/DrawerModal";
-import { countOf } from "../../lib/format";
+import { countOf, formatShortDate } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
 import type { LiveServiceCustomer } from "../books/components/ServiceCrmPanel";
+import { agreementLabel } from "./agreements";
 import { visitTime } from "./visitDates";
 import { jobStatus, serviceLocation, useServiceCustomers, type Job, type useWork } from "./work";
 
@@ -25,6 +26,8 @@ function routeStop(job: Job, customer?: LiveServiceCustomer) {
   const site = customer?.properties.find(p => p.property_id === visit.property_id);
   const held = jobStatus(job) === "On hold";
   return {
+    day: dateLabel.format(new Date(visit.visit_date + "T00:00:00Z")),
+    agreement: agreementLabel(visit),
     time: visitTime(visit) || "Time open",
     customer: job.customer,
     job: job.name,
@@ -49,6 +52,7 @@ function StopDetails({ stop }: { stop: Stop }) {
     <div>
       <strong>{stop.customer}</strong>
       <span>{stop.job}</span>
+      {stop.agreement && <span>{stop.agreement}</span>}
       <span>{stop.location}</span>
       {stop.warning && <b className="work-hold">{stop.warning}</b>}
       {stop.instructions && <span className="crew-directions">{stop.instructions}</span>}
@@ -62,8 +66,8 @@ function StopDetails({ stop }: { stop: Stop }) {
 
 function routeText(heading: string, summary: string, stops: Stop[]) {
   return [heading + "\n" + summary, ...stops.map(stop => [
-    [stop.time, stop.held && "On hold", stop.customer].filter(Boolean).join(" · "),
-    stop.job, stop.location, stop.warning, stop.instructions, stop.code, stop.phone,
+    stop.day, [stop.time, stop.held && "On hold", stop.customer].filter(Boolean).join(" · "),
+    stop.job, stop.agreement, stop.location, stop.warning, stop.instructions, stop.code, stop.phone,
   ].filter(Boolean).join("\n"))].join("\n\n");
 }
 
@@ -94,14 +98,16 @@ export function useCrewRoutes(work: ReturnType<typeof useWork>, crew: string, vi
   };
 }
 
-export function CrewRoute({ open, schedule, crew, day, onClose }: {
+export function CrewRoute({ open, schedule, crew, day, through, onClose }: {
+  through?: string;
   open: boolean; schedule: ReturnType<typeof useCrewRoutes>; crew: string; day: string; onClose: () => void;
 }) {
   const [choice, setChoice] = useState(crew);
-  const date = dateLabel.format(new Date(day + "T00:00:00Z"));
+  const date = through ? formatShortDate(day, day.slice(0,4) !== through.slice(0,4)) + " – " + formatShortDate(through, true)
+    : dateLabel.format(new Date(day + "T00:00:00Z"));
   const { routes, loading, offline, failed, refresh, asOf } = schedule;
-  const title = choice ? choice + " · Crew route" : "Choose a crew";
-  const stops = routes.get(choice);
+  const title = choice ? choice + (through ? " · Weekly route" : " · Crew route") : "Choose a crew";
+  const stops = routes.get(choice)?.map((stop,i,all) => ({ ...stop, day: through && all[i-1]?.day !== stop.day ? stop.day : "" }));
   if (!choice || loading || offline || failed || !stops) {
     if (!open) return null;
     return <DrawerModal open title={title} subtitle={date} onClose={onClose}>
@@ -142,7 +148,7 @@ function RoutePreview({ open, title, date, stops, onClose, onChange, asOf }: {
         <header><h1>{title}</h1><b>{date}</b></header>
         <small>{summary}</small>
       </th></tr></thead>
-      <tbody>{shown.map((stop, index) => <tr key={index}><td><StopDetails stop={stop} /></td></tr>)}</tbody>
+      <tbody>{shown.map((stop, index) => <tr key={index}><td>{stop.day && <h3>{stop.day}</h3>}<StopDetails stop={stop} /></td></tr>)}</tbody>
     </table>
   </article>, document.body);
   if (!open) return paper;
@@ -180,7 +186,9 @@ function RoutePreview({ open, title, date, stops, onClose, onChange, asOf }: {
         }} />{options[key]}
       </label>)}
     </fieldset>}
-    <div className="crew-stops">{shown.map((stop, index) => <StopDetails key={index} stop={stop} />)}</div>
+    <div className="crew-stops">{shown.map((stop, index) => <div key={index}>
+      {stop.day && <h3>{stop.day}</h3>}<StopDetails stop={stop} />
+    </div>)}</div>
     {paper}
   </DrawerModal>;
 }

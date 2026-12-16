@@ -1,3 +1,5 @@
+import { RecurringVisits, AgreementHistory, SiteHistory } from "./RecurringVisits";
+import { agreementLabel } from "./agreements";
 import { VisitCalendar, EditVisit } from "./VisitCalendar";
 import { VisitProof } from "./VisitProof";
 import { VisitBilling } from "./VisitBilling";
@@ -22,18 +24,26 @@ export function JobsView() {
 
 function CompanyJobs({ work }: { work: ReturnType<typeof useWork> }) {
   const { jobs, tenant, canSchedule } = work;
+  const [agreement, setAgreement] = useState<string | null>(null);
   const [selected, setSelected] = useState("");
   const [filter, setFilter] = useState<typeof filters[number]>("Upcoming");
-  const [schedule, setSchedule] = useState<Job | "new" | null>(null);
+  const [schedule, setSchedule] = useState<{ previous?: Job; date?: string; repeating?: boolean } | null>(null);
   const [calendar, setCalendar] = useState<{ day: string; crew: string } | null>(null);
   const [search, setSearch] = useState("");
   useNavHintListener(() => {
+    const season = consumeNavHint("bomcad.work.agreement");
     const hint = consumeNavHint("bomcad.work.focusVisitId");
     const day = consumeNavHint("bomcad.work.calendarDate");
     const crew = consumeNavHint("bomcad.work.calendarCrew") ?? "";
-    if (hint) { setCalendar(null); setSelected(hint); setSearch(""); setFilter("All jobs"); }
-    else if (day) { setCalendar({ day, crew }); setSelected(""); setSearch(""); setFilter("Upcoming"); }
+    if (season) { setCalendar(null); setSelected(""); setAgreement(season === "all" ? "" : season); }
+    else if (hint) { setAgreement(null); setCalendar(null); setSelected(hint); setSearch(""); setFilter("All jobs"); }
+    else if (day) { setAgreement(null); setCalendar({ day, crew }); setSelected(""); setSearch(""); setFilter("Upcoming"); }
   });
+  const openJob = (job: Job) => {
+    setSelected(job.visit.visit_id); setFilter("All jobs"); setSearch(""); setCalendar(null); setAgreement(null);
+  };
+  const openCalendar = (day: string) => { setCalendar({ day, crew: "" }); setAgreement(null); setSelected(""); };
+  const recurring = agreement !== null;
   const all = jobs.data ?? [];
   const shown = all.filter((job) => {
     const { visit } = job;
@@ -45,31 +55,42 @@ function CompanyJobs({ work }: { work: ReturnType<typeof useWork> }) {
   const missing = selected && jobs.isSuccess && !active;
   const day = calendar && new URLSearchParams({ day: calendar.day });
   if (calendar?.crew) day?.set("crew", calendar.crew);
-  usePageAddress(tenant, !jobs.isSuccess ? undefined : day ? "#work/jobs?" + day
+  usePageAddress(tenant, !jobs.isSuccess ? undefined
+    : recurring ? "#work/jobs?tab=recurring" + (agreement ? "&agreement=" + encodeURIComponent(agreement) : "")
+    : day ? "#work/jobs?" + day
     : selected && active ? "#work/jobs/" + encodeURIComponent(selected) : "#work/jobs");
   const changeFilter = (next: typeof filter) => { setSelected(""); setFilter(next); };
   return (
     <div className="work-view">
-      <div className="view-header">
-        <h1 className="view-title">Jobs</h1>
-        {(all.length > 0 || calendar) && <div className="view-actions">
-          <button className="btn" onClick={() => setCalendar(calendar ? null : { day: active?.visit.visit_date ?? todayIsoDate(), crew: "" })}><CalendarDays size={14} />{calendar ? "List" : "Calendar"}</button>
-          {canSchedule && <button className="btn btn-primary" onClick={() => setSchedule("new")}><Plus size={14} />New job</button>}
+      <div className="view-header jobs-heading">
+        <h1 className="view-title">{recurring ? "Recurring visits" : "Jobs"}</h1>
+        {(all.length > 0 || calendar || recurring) && <div className="view-actions">
+          <button className="btn" onClick={() => { setCalendar(null); setSelected(""); setAgreement(recurring ? null : ""); }}>
+            {recurring ? "Jobs" : "Recurring visits"}</button>
+          <button className="btn" onClick={() => calendar ? setCalendar(null) : openCalendar(active?.visit.visit_date ?? todayIsoDate())}><CalendarDays size={14} />{calendar ? "List" : "Calendar"}</button>
+          {canSchedule && <button className="btn btn-primary" onClick={() => setSchedule({repeating: recurring})}><Plus size={14} />{recurring ? "New agreement" : "New job"}</button>}
         </div>}
       </div>
       {missing && <p role="status" className="work-note">This visit is no longer available in this company.</p>}
       {jobs.isError ? <p role="alert">Couldn’t load jobs. <button className="btn-link" onClick={() => void jobs.refetch()}>Try again</button></p>
         : jobs.isLoading ? <p className="cell-muted">Loading jobs…</p>
-        : !all.length && !calendar ? (
+        : recurring && all.some(j => j.visit.appointment?.agreement) ? (
+          <RecurringVisits work={work} selected={agreement} select={setAgreement} openJob={openJob} calendar={openCalendar}
+            renew={(previous,date) => setSchedule({ previous, date, repeating:true })} />
+        ) : recurring || (!all.length && !calendar) ? (
           <div className="work-empty">
             <CalendarDays size={28} />
-            <h2>Schedule your first visit</h2>
-            <p>Set a day, agree on a price and choose who will do the work.</p>
-            {canSchedule && <button className="btn btn-primary" onClick={() => setSchedule("new")}><Plus size={14} />New job</button>}
+            <h2>{recurring ? "Schedule your first agreement" : "Schedule your first visit"}</h2>
+            <p>{recurring ? "Choose a customer and site, the price per visit and how often the crew returns." :
+              "Set a day, agree on a price and choose who will do the work."}</p>
+            {canSchedule && !recurring && <div className="work-row">
+              <button className="btn btn-primary" onClick={() => setSchedule({})}><Plus size={14} />New job</button>
+              <button className="btn" onClick={() => setSchedule({repeating:true})}>New agreement</button>
+            </div>}
           </div>
         ) : calendar ? (
           <VisitCalendar work={work} {...calendar} onChange={setCalendar}
-            openJob={job => { setSelected(job.visit.visit_id); setFilter("All jobs"); setSearch(""); setCalendar(null); }} />
+            openJob={openJob} />
         ) : (
           <div className={`work-split${selected && active ? " has-selection" : ""}`}>
             <div className="work-queue">
@@ -100,17 +121,24 @@ function CompanyJobs({ work }: { work: ReturnType<typeof useWork> }) {
             </div>
             {active && <div className="work-selection">
               <button className="btn-link work-back" onClick={() => setSelected("")}><ArrowLeft size={14} />Jobs</button>
-              <JobDetail key={active.visit.visit_id} work={work} job={active} onSchedule={() => setSchedule(active)} onComplete={() => { setSelected(active.visit.visit_id); setFilter(!active.visit.appointment?.sales_line && Number(active.total) > 0 ? "To invoice" : "All jobs"); }} />
+              <JobDetail key={active.visit.visit_id} work={work} job={active} openJob={openJob} openAgreement={setAgreement} onSchedule={() => setSchedule({previous:active})} onComplete={() => { setSelected(active.visit.visit_id); setFilter(!active.visit.appointment?.sales_line && Number(active.total) > 0 ? "To invoice" : "All jobs"); }} />
             </div>}
           </div>
         )}
-      {schedule && <ScheduleVisit work={work} date={calendar?.day} crew={calendar?.crew} previous={schedule === "new" ? undefined : schedule} onClose={() => setSchedule(null)}
-        onSaved={(id) => { setCalendar(null); setSchedule(null); setSelected(id); setSearch(""); setFilter("Upcoming"); }} />}
+      {schedule && <ScheduleVisit work={work} date={schedule.date ?? calendar?.day} crew={calendar?.crew} previous={schedule.previous}
+        initialCadence={schedule.repeating ? schedule.previous?.visit.appointment?.agreement?.cadence ?? "weekly" : undefined}
+        onClose={() => setSchedule(null)}
+        onSaved={(id, visit) => {
+          setCalendar(null); setSchedule(null); setSearch(""); setFilter("Upcoming");
+          setAgreement(visit.appointment?.agreement?.id ?? null);
+          setSelected(visit.appointment?.agreement ? "" : id);
+        }} />}
     </div>
   );
 }
 
-function JobDetail({ job, work, onComplete, onSchedule }: { onSchedule: () => void; job: Job; work: ReturnType<typeof useWork>; onComplete: () => void }) {
+function JobDetail({ job, work, onComplete, onSchedule, openAgreement, openJob }: {
+  openAgreement: (id:string) => void; openJob: (job:Job) => void; onSchedule: () => void; job: Job; work: ReturnType<typeof useWork>; onComplete: () => void }) {
   const { tenant, projects, openProject, canEditIssues, canFinish, reviewInvoice, refresh } = work;
   const { visit, issues } = job;
   const openRecord = useOpenRecord();
@@ -161,8 +189,14 @@ function JobDetail({ job, work, onComplete, onSchedule }: { onSchedule: () => vo
           <dd>{Number(job.lines[0].quantity)} {sale.unit} × {formatMoney(job.lines[0].unit_price, job.currency)}</dd></div>
           : Number(job.total) > 0 && <div><dt>Payment</dt><dd>{visitTerms(job.terms_days)}</dd></div>}
       </dl>
-      {scheduled && work.canSchedule && visit.appointment && <button type="button" className="btn-link"
-        style={{ justifySelf: "start" }} onClick={() => setEditing(true)}>Edit visit</button>}
+      <div className="work-row">
+        {scheduled && work.canSchedule && visit.appointment && <button type="button" className="btn-link"
+          onClick={() => setEditing(true)}>Edit visit</button>}
+        {visit.appointment?.agreement && <button className="btn-link" onClick={() => openAgreement(visit.appointment!.agreement!.id)}>
+          {agreementLabel(visit)} <ChevronRight size={14} /></button>}
+        <SiteHistory work={work} job={job} openJob={openJob} />
+      </div>
+      <AgreementHistory job={job} />
       {editing && <EditVisit work={work} job={job} onClose={() => setEditing(false)} />}
       {(job.location || visit.appointment?.crew_instructions || visit.notes) && <div className="work-note work-form">
         {job.location && <strong>{job.location}</strong>}

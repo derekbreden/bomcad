@@ -1,3 +1,6 @@
+mod season;
+pub use season::*;
+
 use super::*;
 use bomcad_erp_core::{CompanyCode, Currency};
 use bomcad_issues::{IssueEngine, LinkedEntityKind, LinkedIssue};
@@ -82,6 +85,8 @@ pub fn cancel_order_appointments(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Appointment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agreement: Option<VisitAgreement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sales_line: Option<SalesVisitLine>,
     pub start_time: Option<NaiveTime>,
     pub project_key: Option<String>,
@@ -92,10 +97,10 @@ pub struct Appointment {
     pub lines: Vec<RouteLineItem>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize)]
 pub struct VisitSeries {
-    cadence: RouteCadence,
-    count: u8,
+    pub cadence: RouteCadence,
+    pub count: u8,
 }
 
 fn dates(first: NaiveDate, repeat: Option<VisitSeries>) -> ErpResult<Vec<NaiveDate>> {
@@ -175,6 +180,7 @@ pub struct CompleteVisit {
 
 #[derive(Debug, Serialize)]
 pub struct Job {
+    pub revision: u64,
     pub visit: RouteVisit,
     pub name: String,
     pub customer: String,
@@ -448,6 +454,14 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
     };
     let visit = RouteVisit {
         appointment: Some(Appointment {
+            agreement: req.repeat.map(|repeat| VisitAgreement {
+                id: visit_id.clone(),
+                position: 1,
+                count: repeat.count,
+                cadence: repeat.cadence,
+                original_date: req.visit_date,
+                changes: Vec::new(),
+            }),
             start_time: req.start_time,
             project_key,
             crew_instructions: clean(req.crew_instructions),
@@ -477,6 +491,10 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
     for (index, day) in visit_dates.into_iter().enumerate() {
         let mut item = visit.clone();
         item.visit_date = day;
+        if let Some(agreement) = item.appointment.as_mut().and_then(|a| a.agreement.as_mut()) {
+            agreement.position = (index + 1) as u8;
+            agreement.original_date = day;
+        }
         item.visit_id = number
             .checked_add(index as u64)
             .ok_or_else(|| ErpError::Validation("No job numbers available.".into()))?
@@ -748,7 +766,8 @@ pub fn list_jobs(ws: &BooksWorkspace) -> ErpResult<Vec<Job>> {
     };
     let mut jobs = Vec::new();
     let currency = ws.currency();
-    for visit in list_route_visits(ws)? {
+    let (visits, versions) = visit_snapshot(ws)?;
+    for visit in visits {
         let Some(customer) = customers.get(&visit.customer_id) else {
             continue;
         };
@@ -782,6 +801,7 @@ pub fn list_jobs(ws: &BooksWorkspace) -> ErpResult<Vec<Job>> {
         }
         let tax_amount = round_ccy(taxable * rate, currency);
         jobs.push(Job {
+            revision: versions[&visit.visit_id],
             name,
             customer: customer.name.clone(),
             terms_days: customer.payment_terms_days,

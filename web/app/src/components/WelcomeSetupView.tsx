@@ -82,7 +82,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
   const [path, setPath] = useState<StartPath>("choose");
   const [companyName, setCompanyName] = useState("");
   const [first, setFirst] = useState(() => requestedStart(new URLSearchParams(window.location.search)));
-  const [profile, setProfile] = useState<BusinessProfile>(first?.id === "tickets" || first?.id === "field" ? "local_service" : "smb_general");
+  const [profile, setProfile] = useState<BusinessProfile>(first?.page === "work.jobs" || first?.id === "field" ? "local_service" : "smb_general");
   const [openingStudio, setOpeningStudio] = useState<string>();
   const [creating, setCreating] = useState(false);
   const [openingSample, setOpeningSample] = useState<BusinessProfile | null>(null);

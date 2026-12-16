@@ -63,9 +63,12 @@ export function requestedStart(params: URLSearchParams): Start | undefined {
 
 export function sampleStart(page: DestinationId, hash = "") {
   const matches = starts.filter(task => task.page === page);
-  const project = new URLSearchParams(hash.split("?")[1]).get("project");
+  const query = new URLSearchParams(hash.split("?")[1]);
+  const project = query.get("project");
+  const tab = query.get("tab");
   return matches.find(task => "#" + task.route === hash) ??
-    matches.find(task => project && task.route.endsWith("?project=" + project)) ?? matches[0];
+    matches.find(task => project && task.route.endsWith("?project=" + project)) ??
+    matches.find(task => tab && task.route.endsWith("?tab=" + tab)) ?? matches[0];
 }
 
 export function startQuery(studio: StudioId, start?: Start) {

@@ -191,3 +191,102 @@ fn same_day_visits_keep_distinct_times_services_and_properties() {
         dec("85")
     );
 }
+
+#[test]
+fn seasonal_changes_protect_worked_visits_and_weather_exceptions() {
+    let tmp = TempDir::new().unwrap();
+    let ws = make_service_vault(&tmp);
+    customer(&ws, "Juniper");
+    let book = |site: &str, date: &str, count: u8| {
+        schedule_visit(&ws, from_value(json!({
+        "source":"job", "customer_id":"Juniper", "property_id":site,
+        "name":"Storefront windows", "price":"85", "visit_date":date, "crew_id":"North",
+        "start_time":"06:00:00","repeat":{"cadence":"monthly", "count":count},"sign_off":owner()
+    })).unwrap()).unwrap()
+    };
+    let first = book("FRONT", "2024-01-31", 6);
+    let series = || {
+        let mut jobs = list_jobs(&ws).unwrap();
+        jobs.sort_by_key(|j| j.visit.visit_id.clone());
+        jobs
+    };
+    let request = |jobs: &[Job], action: &str, picks: &[usize]| {
+        let selected = picks
+            .iter()
+            .map(|i| {
+                json!({
+                    "visit_id":jobs[*i].visit.visit_id, "revision":jobs[*i].revision
+                })
+            })
+            .collect::<Vec<_>>();
+        revise_visits(&ws, from_value(json!({
+            "agreement_id":first.visit_id, "action":action, "visits":selected, "crew_id":"South",
+            "reason":"Customer away", "sign_off":owner()
+        })).unwrap())
+    };
+    let opening = series();
+    assert_eq!(opening[1].visit.visit_date, d(2024, 2, 29));
+    assert_eq!(opening[2].visit.visit_date, d(2024, 3, 31));
+    finish(&ws, &first);
+    assert!(request(&series(), "skip", &[0, 1]).is_err());
+    assert!(request(&series(), "skip", &[1, 1]).is_err());
+    let second = &opening[1].visit;
+    move_visits(&ws, from_value(json!({
+        "from":second.visit_date, "to":"2024-03-01", "visit_ids":[second.visit_id],"sign_off":owner()
+    })).unwrap()).unwrap();
+    assert!(request(&opening, "skip", &[1, 2]).is_err());
+    let moved = series();
+    let agreement = moved[1]
+        .visit
+        .appointment
+        .as_ref()
+        .unwrap()
+        .agreement
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        (agreement.position, agreement.count, agreement.original_date),
+        (2, 6, d(2024, 2, 29))
+    );
+    assert_eq!(moved[1].visit.visit_date, d(2024, 3, 1));
+    assert_eq!(moved[2].visit.status, VisitStatus::Scheduled);
+    request(&moved, "skip", &[2, 3]).unwrap();
+    assert!(request(&moved, "assign", &[2, 4]).is_err());
+    assert!(
+        complete_visit(
+            &ws,
+            CompleteVisit {
+                visit_id: moved[2].visit.visit_id.clone(),
+                sign_off: owner()
+            }
+        )
+        .is_err()
+    );
+    book("BACK", "2024-04-30", 2);
+    assert!(request(&series(), "restore", &[2, 3]).is_err());
+    let before = series();
+    assert_eq!(before[2].visit.status, VisitStatus::Skipped);
+    assert!(request(&before, "assign", &[4, 6]).is_err());
+    request(&before, "restore", &[2]).unwrap();
+    request(&before, "assign", &[4, 5]).unwrap();
+    let after = series();
+    assert_eq!(after[2].visit.status, VisitStatus::Scheduled);
+    assert_eq!(
+        after[2]
+            .visit
+            .appointment
+            .as_ref()
+            .unwrap()
+            .agreement
+            .as_ref()
+            .unwrap()
+            .changes
+            .len(),
+        2
+    );
+    assert_eq!(after[3].visit.status, VisitStatus::Skipped);
+    assert_eq!(after[4].visit.crew_id.as_deref(), Some("South"));
+    assert_eq!(after[0].visit.status, VisitStatus::Completed);
+    assert_eq!(after[1].visit.crew_id.as_deref(), Some("North"));
+    assert_eq!(after[5].subtotal, dec("85"));
+}

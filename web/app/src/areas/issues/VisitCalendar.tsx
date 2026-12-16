@@ -3,12 +3,12 @@ import { ChevronLeft, ChevronRight, Route } from "lucide-react";
 import { DrawerModal } from "../../components/DrawerModal";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { countOf, formatShortDate, todayIsoDate } from "../../lib/format";
+import { agreementLabel, visitOrder, weekOf } from "./agreements";
 import { dayAfter, visitTime } from "./visitDates";
 import { CrewRoute, useCrewRoutes } from "./CrewRoute";
 import { jobStatus, sampleWork, trialWork, type Job, type VisitAssignment, type useWork } from "./work";
 
 const weekday = new Intl.DateTimeFormat("en", { weekday: "short", timeZone: "UTC" });
-const weekOf = (date: string) => dayAfter(date, -((new Date(date + "T00:00:00Z").getUTCDay() + 6) % 7));
 
 type Work = ReturnType<typeof useWork>;
 
@@ -62,7 +62,7 @@ export function VisitCalendar({ work, openJob, day, crew, onChange }: {
   day: string; crew: string; onChange: (value: { day: string; crew: string }) => void;
 }) {
   const [selected, setSelected] = useState<string[]>([]);
-  const [route, setRoute] = useState(false);
+  const [route, setRoute] = useState<"day" | "week">();
   const [target, setTarget] = useState(dayAfter(day, 1));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -73,11 +73,13 @@ export function VisitCalendar({ work, openJob, day, crew, onChange }: {
   const jobs = work.jobs.data ?? [];
   const { crews } = work;
   const shown = jobs.filter(({ visit }) => visit.visit_date >= monday && visit.visit_date <= sunday && (!crew || visit.crew_id === crew))
-    .sort((a, b) => (a.visit.appointment?.start_time ?? "24:00").localeCompare(b.visit.appointment?.start_time ?? "24:00"));
+    .sort(visitOrder);
   const onDay = shown.filter(({ visit }) => visit.visit_date === day);
   const scheduled = onDay.filter(({visit}) => visit.status === "scheduled" && !visit.billed_invoice_id);
-  const schedule = useCrewRoutes(work, crew, onDay);
-  const assigned = schedule.routes.size > 0;
+  const schedule = useCrewRoutes(work, crew, route === "week" ? shown : onDay);
+  const assigned = scheduled.some(job => job.visit.crew_id);
+  const thisWeek = shown.some(({visit}) => visit.crew_id && visit.status === "scheduled" && !visit.billed_invoice_id);
+  const moved = scheduled.filter(({visit}) => selected.includes(visit.visit_id) && visit.appointment?.agreement);
   const choose = (ids: string[]) => {
     setSelected(ids); setError(""); setNotice("");
   };
@@ -114,8 +116,11 @@ export function VisitCalendar({ work, openJob, day, crew, onChange }: {
           </select>
           {work.canSchedule && assigned && <button className="btn" disabled={busy} onClick={() => {
             schedule.refresh();
-            setRoute(true);
+            setRoute("day");
           }}><Route size={15} />Crew route</button>}
+          {work.canSchedule && thisWeek && <button className="btn" disabled={busy} onClick={() => {
+            schedule.refresh(); setRoute("week");
+          }}>Weekly route</button>}
         </div>
       </div>
       <div className="visit-days">
@@ -145,8 +150,8 @@ export function VisitCalendar({ work, openJob, day, crew, onChange }: {
       </div>
       {notice && <p role="status">{notice}</p>}
       {work.canSchedule && (route || (crew && assigned)) &&
-        <CrewRoute key={JSON.stringify([work.tenant, day, crew, route])} open={route} schedule={schedule}
-          day={day} crew={crew} onClose={() => setRoute(false)} />}
+        <CrewRoute key={JSON.stringify([work.tenant, day, crew, route])} open={!!route} schedule={schedule}
+          day={route === "week" ? monday : day} through={route === "week" ? sunday : undefined} crew={crew} onClose={() => setRoute(undefined)} />}
       {onDay.map(job => {
         const {visit} = job;
         const location = crew && schedule.locations.get(visit.visit_id);
@@ -155,7 +160,8 @@ export function VisitCalendar({ work, openJob, day, crew, onChange }: {
             checked={selected.includes(visit.visit_id)} onChange={e => choose(e.target.checked ? [...selected, visit.visit_id] : selected.filter(id => id !== visit.visit_id))} />}
           <button className="work-row work-entry" disabled={busy} onClick={() => openJob(job)}>
             <span><strong>{job.name}</strong><small>{job.customer}{!crew && " · " + (visit.crew_id || "Unassigned")}{selected.includes(visit.visit_id) && " · Job " + visit.visit_id}</small>
-              {location && <small>{location}</small>}</span>
+              {location && <small>{location}</small>}
+              {visit.appointment?.agreement && <small>{agreementLabel(visit)}</small>}</span>
             <span><strong>{visitTime(visit) || "Time open"}</strong><small>{jobStatus(job)}</small></span>
             <ChevronRight size={14} />
           </button>
@@ -166,6 +172,7 @@ export function VisitCalendar({ work, openJob, day, crew, onChange }: {
         <button className="btn btn-primary" disabled={busy || !target || target === day} onClick={() => void move()}>
           {busy ? "Moving…" : `Move ${countOf(selected.length, "visit")}`}
         </button>
+        {moved.length > 0 && <p>Only selected stops move. Later visits keep their dates.</p>}
         {error && <p role="alert">{error}</p>}
       </div>}
     </div>

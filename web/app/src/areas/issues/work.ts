@@ -10,6 +10,7 @@ import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import { useOpenInvoice } from "../operations/InvoiceBalance";
 import type { LiveServiceCustomer } from "../books/components/ServiceCrmPanel";
 import { visitTime } from "./visitDates";
+import type { Agreement } from "./agreements";
 
 export const sampleWork = inBrowserSample ? import("./sampleWork").then(({ browserWork }) => browserWork()) : undefined;
 
@@ -83,14 +84,16 @@ export interface Visit {
   notes?: string;
   duration_minutes: number;
   mileage?: string;
+  chemical_applications?: unknown[];
   add_on_lines?: { description: string; quantity: string; unit_price: string; taxable?: boolean }[];
   photos?: { photo_id: string; attachment_id: string; kind: string }[];
   billed_invoice_id?: string;
   billed_invoice_date?: string;
-  appointment?: { sales_line?: SalesVisitLine; project_key?: string; start_time?: string; crew_instructions?: string };
+  appointment?: { agreement?: Agreement; lines?: {taxable: boolean}[]; sales_line?: SalesVisitLine; project_key?: string; start_time?: string; crew_instructions?: string };
 }
 
 export interface Job {
+  revision?: number;
   visit: Visit;
   name: string;
   customer: string;

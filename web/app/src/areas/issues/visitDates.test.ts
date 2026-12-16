@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import { todayIsoDate } from "../../lib/format";
-import { dayAfter, visitDates } from "./visitDates";
+import { agreements, atSite, customerSchedule } from "./agreements";
+import { dayAfter, occurrence, visitDates, visitsThrough } from "./visitDates";
 import { readyToInvoice } from "./work";
 import { browserWork } from "./sampleWork";
 
@@ -98,8 +99,10 @@ it("starts Sparkline with four completed visits and keeps the next visits separa
   const queue = () => board.jobs().filter(j => j.visit.status === "completed" && !j.visit.billed_invoice_id);
   expect(queue().map(j => j.total)).toEqual(["340.00", "85.00", "220.00", "75.00"]);
   const oakridge = board.jobs().filter(j => j.customer === "Oakridge Dental Plaza");
-  expect(oakridge.map(j => j.visit.status)).toEqual(["scheduled", "completed"]);
-  const [next, finished] = oakridge.map(j => j.visit);
+  expect(oakridge.filter(j => j.visit.status === "scheduled")).toHaveLength(12);
+  const next = oakridge[0].visit;
+  const finished = oakridge.at(-1)!.visit;
+  expect(finished.status).toBe("completed");
   expect(next.route_id).toBe(finished.route_id);
   expect(next.visit_date).toBe(dayAfter(finished.visit_date, 7));
   expect(() => board.invoice(next.visit_id, todayIsoDate())).toThrow();
@@ -153,4 +156,68 @@ it("keeps a moved installation with its sold hours, location and single invoice 
   expect(readyToInvoice(job)).toBe(false);
   expect(() => board.invoice(visit.visit_id, day)).toThrow();
   expect(board.invoices()).toEqual([]);
+});
+
+it("revises the selected stops atomically and keeps the rest of a season intact", () => {
+  const board = browserWork("enterprise_mfg");
+  const first = board.schedule({ source: "job", customer: "Concord", name: "Windows", price: "95",
+    location: "1 Main", visit_date: "2024-01-31", repeat: {cadence: "monthly", count: 6},
+    start_time: "06:30:00", crew_id: "North" });
+  const season = () => board.jobs().filter(j => j.visit.appointment?.agreement?.id === first.visit_id)
+    .sort((a,b) => a.visit.visit_id.localeCompare(b.visit.visit_id));
+  const pick = (stops: ReturnType<typeof season>, ...indexes: number[]) => ({
+    agreement_id: first.visit_id, reason: "Customer away", action: "skip" as const,
+    visits: indexes.map(i => ({visit_id: stops[i].visit.visit_id, revision: stops[i].revision!})),
+  });
+  const initial = season();
+  expect(first.appointment?.agreement).toMatchObject({position: 1, count: 6});
+  board.complete(first.visit_id);
+  expect(() => board.revise(pick(season(), 0,1))).toThrow(/unworked/);
+  board.move([initial[1].visit.visit_id],"2024-02-29","2024-03-01");
+  expect(() => board.revise(pick(initial,1,2))).toThrow(/schedule changed/);
+  const moved = season();
+  expect(moved[1].visit.appointment?.agreement).toMatchObject({position: 2, original_date: "2024-02-29"});
+  expect(moved[2].visit).toMatchObject({visit_date: "2024-03-31", status: "scheduled"});
+  board.revise(pick(moved,2,3));
+  expect(() => board.complete(moved[2].visit.visit_id)).toThrow(/scheduled/);
+  board.schedule({ source: "job", name: "Cafe", customer: "Fine Bean", price: "50",
+    visit_date: "2024-04-30", start_time: "06:30:00", crew_id: "North" });
+  expect(() => board.revise({...pick(season(),2,3), action: "restore"})).toThrow(/booked/);
+  expect(season()[2].visit.status).toBe("skipped");
+  board.revise({...pick(season(),2), action: "restore", reason: "Early return"});
+  board.revise({...pick(season(),4,5), action: "assign", crew_id:"South", reason: "New crew"});
+  const end = season().map(j => j.visit);
+  expect(end[1]).toMatchObject({visit_date:"2024-03-01",crew_id:"North"});
+  expect(end[2].appointment?.agreement?.changes.map(change => change.reason)).toEqual(["Customer away", "Early return"]);
+  expect(end[3].status).toBe("skipped");
+  expect(end[4].crew_id).toBe("South");
+  expect(end[5].appointment?.agreement?.position).toBe(6);
+});
+
+it("counts a season through its last covered day and keeps the next term on the contracted date", () => {
+  expect(visitsThrough("2028-01-31","monthly","2028-02-28")).toBe(1);
+  expect(visitsThrough("2028-01-31","monthly","2028-03-30")).toBe(2);
+  expect(occurrence("2028-01-31","monthly",2)).toBe("2028-03-31");
+  expect(visitsThrough("2028-01-01","weekly","2029-01-01")).toBe(53);
+});
+
+it("limits the site history to a property and customer copies to service dates", () => {
+  const board = browserWork("enterprise_mfg");
+  const original = board.schedule({ source:"job", name:"Mowing", customer:"Hills", location:"North entrance",
+    price:"94.97", visit_date:"2027-05-01", crew_id:"Private North", notes:"Secret schedule",
+    crew_instructions:"Use code 9184", start_time:"08:00:00", repeat:{cadence:"weekly",count:4} });
+  board.schedule({source:"job", name:"Mowing", customer_id:original.customer_id, location:"West entrance",
+    price:"75", visit_date:"2027-05-01", repeat:{cadence:"weekly",count:4} });
+  const selected = agreements(board.jobs()).find(s => s.id === original.visit_id)!;
+  expect(atSite(original,board.jobs())).toHaveLength(4);
+  board.move([original.visit_id],"2027-05-01","2027-05-02");
+  board.revise({ agreement_id:original.visit_id, action:"skip", reason:"Out of town",
+    visits:[{visit_id:selected.stops[1].visit.visit_id,revision:1}] });
+  const changed = atSite(original,board.jobs());
+  changed[2].issues.push({key:"AAA-1",title:"Security alarm",open:true,description:"Code 9184"});
+  const copy = customerSchedule(changed);
+  expect(copy[0]).toMatchObject({date:"2027-05-02",original:"2027-05-01"});
+  expect(copy[1]).toMatchObject({status:"Skipped",time:""});
+  expect(copy[2]).toMatchObject({status:"Awaiting confirmation",time:""});
+  expect(JSON.stringify(copy)).not.toMatch(/9184|Secret|Private|94.97|Out of town|AAA-1|alarm/);
 });

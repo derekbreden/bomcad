@@ -1,0 +1,52 @@
+.season-detail { gap: 16px; }
+.season-detail .btn-link { overflow-wrap: anywhere; }
+.season-week.work-related {
+  background: var(--bg-subtle);
+  border-radius: var(--radius-md);
+  padding-inline: 10px;
+}
+.season-week.work-related:hover { background: var(--bg-hover); }
+.season-stop.work-entry {
+  display: grid;
+  grid-template-columns: minmax(0,1.1fr) minmax(0,1fr) auto 16px;
+  align-items: center;
+  gap: 8px;
+  border-radius: 0;
+  border-top: 1px solid var(--line-default);
+  padding-inline: 2px;
+  font-variant-numeric: tabular-nums;
+}
+.season-stop b { font-size: var(--fs-sm); font-weight: 560; }
+.season-pick { display: flex; align-items: center; gap: 12px; padding: 12px 8px; cursor: pointer; }
+.season-change .season-pick { border-bottom: 1px solid var(--line-default); }
+.season-pick:has(input:checked) { background: var(--accent-tint); }
+.season-pick input { width: 16px; height: 16px; accent-color: var(--accent); flex: none; }
+.season-pick span { display: grid; gap: 4px; }
+.season-pick small { font-size: var(--fs-sm); color: var(--ink-secondary); }
+.season-change.work-form { gap: 14px; }
+.season-change p { margin: 0; color: var(--ink-secondary); }
+.season-change p[role=alert] { color: var(--warn-ink); }
+.season-notes summary { cursor: pointer; color: var(--accent-ink); }
+.season-notes p { padding-block: 6px; }
+@container (max-width: 620px) {
+  .jobs-heading.view-header { gap: 8px; }
+  .jobs-heading .view-actions { flex-wrap: wrap; gap: 6px; }
+  .jobs-heading .btn { padding-inline: 8px; }
+  .season-stop.work-entry { grid-template-columns: 1fr auto 16px; gap: 5px; }
+  .season-stop span:nth-child(2) { grid-row: 2; grid-column: 1 / -1; }
+  .season-stop span:nth-child(2) strong { font-weight: 430; }
+}
+.crew-stops h3, .crew-paper h3 { margin: 12px 0 6px; font-size: 15px; }
+.season-copy { width: 100%; border-collapse: collapse; line-height: 1.45; overflow-wrap: anywhere; }
+.season-copy small { display: block; font-size: var(--fs-sm); }
+.season-copy h2 { margin: 2px 0 8px; font-weight: 600; letter-spacing: -.03em; }
+.season-copy th { text-align: left; font-weight: 400; padding-bottom: 10px; border-bottom: 2px solid; }
+.season-copy td { padding-block: 8px; border-bottom: 1px solid var(--line-default); }
+.season-copy td:last-child { text-align: right; }
+@media print {
+  .service-print.season-paper { page: crew-route; padding: 0; }
+  .season-paper .season-copy { line-height: 1.25; }
+  .season-paper .season-copy td { padding-block: 6pt; }
+  .season-paper .season-copy small { color: #466174; font-size: 10pt; }
+  .season-paper .season-copy th { width: 100%; }
+}

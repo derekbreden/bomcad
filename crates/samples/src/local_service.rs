@@ -412,7 +412,7 @@ pub(crate) fn seed_local_service_workspace(
     Ok((
         json!({
             "route_customers": routes.len() + 1,
-            "scheduled_visits": 3,
+            "scheduled_visits": 25,
             "recurring_routes": routes.len(),
             "completed_unbilled_visits": routes.len(),
             "open_invoices": 1,
@@ -428,7 +428,7 @@ fn seed_jobs(
     actor: &Actor,
     today: NaiveDate,
 ) -> SampleResult<()> {
-    use bomcad_books::{JobSource, ScheduleVisit, schedule_visit};
+    use bomcad_books::{JobSource, ScheduleVisit, VisitSeries, schedule_visit};
     use bomcad_issues::{AddCommentRequest, IssueEngine, Resolution, TransitionIssueRequest};
 
     #[derive(serde::Deserialize)]
@@ -473,13 +473,13 @@ fn seed_jobs(
         "key": board.project.key, "name": board.project.name, "description": board.project.description,
         "company": ws.company(), "workflow_preset": "service"
     })).map_err(bomcad_erp_core::ErpError::from)?)?;
-    let schedule = |source, day, time, crew| {
+    let schedule = |source, day, time, crew, repeat| {
         schedule_visit(
             ws,
             ScheduleVisit {
                 source,
                 sales_line: None,
-                repeat: None,
+                repeat,
                 visit_date: day,
                 start_time: time,
                 crew_id: crew,
@@ -505,6 +505,7 @@ fn seed_jobs(
         today,
         Some(board.visit.start_time),
         Some(board.visit.crew),
+        None,
     )?;
     let issue = IssueEngine::create_issue(db, actor, serde_json::from_value(json!({
         "project_key": project.key, "title": board.blocker.title, "description": board.blocker.description,
@@ -558,6 +559,10 @@ fn seed_jobs(
             today + ChronoDuration::days(index as i64 + 1),
             chrono::NaiveTime::from_hms_opt(10 + index as u32, 30, 0),
             Some("North crew".to_string()),
+            Some(VisitSeries {
+                cadence: RouteCadence::Weekly,
+                count: 12,
+            }),
         )?;
     }
     Ok(())

@@ -41,6 +41,17 @@ describe("Studio navigation", () => {
     expect(sampleDownload("ops.inventory", shop.slug, hash, address)).toBe("?studio=bom&start=opening");
   });
 
+  it("takes the selected agreement from the crew trial to a clean recurring schedule", () => {
+    const address = new URLSearchParams("studio=tickets&start=recurring");
+    const hash = "#" + requestedStart(address)?.route + "&agreement=103";
+    expect(resolveRouteTarget(hash)).toMatchObject({
+      destination:"work.jobs",navHints:{"bomcad.work.agreement":"103"},
+    });
+    expect(sampleDownload("work.jobs", sampleCompany("local_service").slug, hash, address))
+      .toBe("?studio=tickets&start=recurring");
+    expect(resolveRouteTarget("#" + requestedStart(address)?.route).navHints).toEqual({"bomcad.work.agreement":"all"});
+  });
+
   it("opens the specific lift request from the capital purchases invitation", () => {
     const start = requestedStart(new URLSearchParams("studio=tickets&start=capex"));
     expect(resolveRouteTarget("#" + start?.route)).toMatchObject({
