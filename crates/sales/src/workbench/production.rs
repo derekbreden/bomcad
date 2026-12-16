@@ -178,6 +178,10 @@ mod tests {
     }
 
     fn valves() -> (TenantDb, SalesOrderRecord, WorkOrderRecord) {
+        valves_with_reserve(0)
+    }
+
+    fn valves_with_reserve(safety: i64) -> (TenantDb, SalesOrderRecord, WorkOrderRecord) {
         let db = TenantDb::open_in_memory().unwrap();
         let today = Utc::now().date_naive();
         let address = json!({"street":"100 Main St","city":"Appleton","state":"WI","postal_code":"54911","country_iso2":"US"});
@@ -189,6 +193,7 @@ mod tests {
         let item: ItemRecord = serde_json::from_value(json!({
             "id": "VALVE", "company": "MH01", "sku": "VALVE", "name": "Valve",
             "kind": ItemKind::Manufactured, "base_unit": Unit::Ea,
+            "plant_mrp": {"P100": {"safety_stock": safety.to_string()}},
             "standard_unit_cost_6dp": "100", "default_sell_price": "590"
         }))
         .unwrap();
@@ -307,13 +312,17 @@ mod tests {
     }
 
     fn split(db: &TenantDb, separate: bool, due: i64) -> Value {
+        split_keeping(db, separate, due, 26)
+    }
+
+    fn split_keeping(db: &TenantDb, separate: bool, due: i64, keep: u32) -> Value {
         let actor = Actor::system_admin("sales");
         split_sales_order_line(
             db,
             &caller(&actor),
             "SO1",
             serde_json::from_value(json!({
-                "company": "MH01", "line_no": 1, "ship_now_qty": 26,
+                "company": "MH01", "line_no": 1, "ship_now_qty": keep,
                 "backorder_requested_date": Utc::now().date_naive() + Duration::days(due),
                 "split_to_new_order": separate
             }))
@@ -391,7 +400,10 @@ mod tests {
         assert!(partial.data["shipment"]["lines"][0]["lot_id"].is_null());
         let shipped = post(Some("L2"), 16).unwrap();
         assert_eq!(shipped.data["shipment"]["lines"][0]["lot_id"], "L2");
-        assert_eq!(shipped.data["shipment"]["lines"][0]["quantity_shipped"], "16");
+        assert_eq!(
+            shipped.data["shipment"]["lines"][0]["quantity_shipped"],
+            "16"
+        );
     }
 
     #[test]
@@ -408,7 +420,8 @@ mod tests {
                     "part_id": "VALVE", "requested_plant": "P100", "qty_requested": qty,
                     "requested_date": Utc::now().date_naive() + Duration::days(28),
                     "allow_ctp": false
-                })).unwrap(),
+                }))
+                .unwrap(),
             )
         };
         assert_eq!(check(1, 26).unwrap()["promised_qty"], "26");
@@ -420,6 +433,51 @@ mod tests {
         assert!(check(9, 4).is_err());
         receive(&db, 3, "PO2", None);
         assert_eq!(check(2, 4).unwrap()["shortage_qty"], "1");
+    }
+
+    #[test]
+    fn only_the_confirmed_open_quantity_can_draw_on_safety_stock() {
+        let (db, _, _) = valves_with_reserve(10);
+        split_keeping(&db, true, 28, 6);
+        let check = |qty| stock(&db, "SO1", qty, 14);
+        assert_eq!(check(4)["plant_stocks"][0]["reserve_used"], "0");
+        assert_eq!(check(6)["plant_stocks"][0]["reserve_used"], "2");
+        let extra = check(14);
+        assert_eq!(extra["local_available"], "6");
+        assert_eq!(extra["plant_stocks"][0]["reserve_used"], "2");
+        ship(&db, "SO1", 1, 2).unwrap();
+        assert_eq!(check(14)["local_available"], "4");
+        let later = stock(&db, "SO1-BO1", 24, 28);
+        assert_eq!(later["local_available"], "8");
+        assert_eq!(later["plant_stocks"][0]["reserve_used"], "8");
+        assert_eq!(later["shortage_qty"], "4");
+    }
+
+    #[test]
+    fn a_backorder_keeps_its_share_of_the_original_build_in_both_views() {
+        for (kept, scheduled) in [(14, 12), (18, 8)] {
+            let (db, _, job) = valves_with_reserve(10);
+            let actor = Actor::system_admin("warehouse");
+            split_keeping(&db, true, 28, kept);
+            let parent = stock(&db, "SO1", i64::from(kept), 14);
+            let remainder = 30 - i64::from(kept);
+            let child = stock(&db, "SO1-BO1", remainder, 28);
+            assert_eq!(parent["promised_qty"], kept.to_string());
+            assert_eq!(child["shortage_qty"], "4");
+            assert_eq!(
+                child["plant_stocks"][0]["scheduled_receipt_qty"],
+                scheduled.to_string()
+            );
+            let diag =
+                get_sales_order_diagnostics(&db, &caller(&actor), "SO1-BO1", Some("MH01"), vec![])
+                    .unwrap();
+            let line = &diag.line_availability[0];
+            assert_eq!(line.short_by_date, Decimal::from(4));
+            assert_eq!(line.expected_receipts[0].id, job.id);
+            assert_eq!(line.expected_receipts[0].qty, Decimal::from(scheduled));
+            assert!(!diag.can_ship);
+            assert!(ship(&db, "SO1-BO1", 1, 1).is_err());
+        }
     }
 
     #[test]
@@ -475,7 +533,19 @@ mod tests {
         assert_eq!(stock(&db, "SO1-BO1", 4, 28)["local_available"], "2");
         assert!(!child().can_ship);
         ship(&db, "SO1-BO1", 1, 2).unwrap();
-        assert_eq!(child().line_availability[0].short_by_date, Decimal::TWO);
+        // The purchase covers the original order's entire balance. Its scheduled
+        // build can cover the two remaining on this split, but neither can ship yet.
+        let waiting = child();
+        let line = &waiting.line_availability[0];
+        assert_eq!(line.available, Decimal::ZERO);
+        assert_eq!(line.short_by_date, Decimal::ZERO);
+        assert_eq!(line.expected_receipts.len(), 1);
+        assert_eq!(line.expected_receipts[0].id, existing.id);
+        assert_eq!(line.expected_receipts[0].qty, Decimal::TWO);
+        assert!(!waiting.can_ship);
+        assert!(ship(&db, "SO1-BO1", 1, 1).is_err());
+        assert_eq!(stock(&db, "SO1", 18, 14)["local_available"], "18");
+        assert_eq!(stock(&db, "UNBOOKED", 2, 28)["promised_qty"], "0");
     }
 
     #[test]

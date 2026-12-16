@@ -5,7 +5,7 @@ use std::str::FromStr;
 
 use bomcad_configurator::deserialize_decimal_flex;
 use bomcad_erp_core::contracts::{ProposalSource, WorkspaceArea};
-use bomcad_erp_core::{BusinessCalendar, PartId, Permission, PlantId, Qty, Unit};
+use bomcad_erp_core::{PartId, Permission, PlantId, Qty, Unit};
 use bomcad_ledger::StockLedger;
 use bomcad_master::{
     BomRecord, ItemKind, ItemRecord, PlantRecord, PurchaseOrderRecord, PurchaseOrderStatus,
@@ -16,18 +16,19 @@ use bomcad_mrp::{
     ApsConfig, BomEdge, LotSizingRule, MakeOrBuy, MrpPart, PmBreakdownOutage, ScheduledReceipt,
     SupplySource,
 };
+use bomcad_ops::service::transfers::plant_stock_report;
 use bomcad_ops::{
     Routing, RoutingId, RoutingOperation, WorkCenter, WorkCenterId, WorkOrder, WorkOrderId,
     WorkOrderStatus,
 };
 use bomcad_platform_db::TenantDb;
-use chrono::{Datelike, Duration, NaiveDate, Utc};
+use chrono::{Duration, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::atp::{
-    AtpQuery, FulfillmentLegKind, GlobalAtpNetwork, PlantInventorySnapshot, TransferLane,
+    AtpQuery, FulfillmentLegKind, GlobalAtpNetwork, PlantInventorySnapshot, PromiseResult, TransferLane,
     evaluate_atp_ctp,
 };
 use crate::workbench::{
@@ -38,6 +39,7 @@ use crate::workbench::{
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SalesAtpRequest {
+    pub utc_offset_minutes: Option<i16>,
     #[serde(default)]
     pub company: Option<String>,
     #[serde(alias = "item_id")]
@@ -65,6 +67,7 @@ pub struct SalesAtpRequest {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct StageRescueStoRequest {
+    pub utc_offset_minutes: Option<i16>,
     #[serde(default)]
     pub company: Option<String>,
     #[serde(alias = "source_plant")]
@@ -108,6 +111,16 @@ pub fn evaluate_sales_atp(
     caller: &WorkbenchCaller<'_>,
     req: SalesAtpRequest,
 ) -> WorkbenchResult<Value> {
+    let today = bomcad_erp_core::calendar::business_date(Utc::now(), req.utc_offset_minutes);
+    evaluate_sales_atp_on(db, caller, req, today).map(|(_, view)| view)
+}
+
+pub fn evaluate_sales_atp_on(
+    db: &TenantDb,
+    caller: &WorkbenchCaller<'_>,
+    req: SalesAtpRequest,
+    today: NaiveDate,
+) -> WorkbenchResult<(PromiseResult, Value)> {
     let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
     check_permission(caller.actor, Permission::ReadAll, &company, None)?;
 
@@ -123,7 +136,6 @@ pub fn evaluate_sales_atp(
         ));
     }
 
-    let today = Utc::now().date_naive();
     let requested_date = parse_optional_date(req.requested_date.as_deref(), "requested_date")?
         .unwrap_or_else(|| today + Duration::days(7));
     let part_id = PartId::new(part_id_str);
@@ -138,7 +150,9 @@ pub fn evaluate_sales_atp(
     let work_centers = list_all_master::<WorkCenterRecord>(db, &company)?;
     let pos = list_all_master::<PurchaseOrderRecord>(db, &company)?;
     let wos = list_all_master::<WorkOrderRecord>(db, &company)?;
-    let stos = db.list_stos(&company, None, None).unwrap_or_default();
+    let stos = db.list_stos(&company, None, None)?;
+    let stock_report = plant_stock_report(db, caller.actor, &company, None)
+        .map_err(|err| WorkbenchError::Internal(err.to_string()))?;
     let pm_outage_rows = db
         .query_pm_outages(&company, None, true)
         .unwrap_or_default();
@@ -223,23 +237,27 @@ pub fn evaluate_sales_atp(
         if open_qty <= Decimal::ZERO {
             continue;
         }
-        let due = sto
-            .due_date
-            .as_deref()
-            .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
-            .unwrap_or(today + Duration::days(3));
         let recv_plant = PlantId::new(&sto.receiving_plant);
-        receipts.push(ScheduledReceipt {
-            id: sto.sto_id.clone(),
-            part_id: PartId::new(&sto.part_id),
-            plant: recv_plant.clone(),
-            source: SupplySource::StockTransferOrder,
-            due_date: due,
-            qty: open_qty,
-        });
-        plant_ids.insert(recv_plant);
+        if !caller.actor.can_access_scope(&company, Some(&recv_plant)) {
+            continue;
+        }
+        let route = stock_report.route(&sto.part_id, &sto.supplying_plant, &sto.receiving_plant, today);
+        let due = sto.due_date.as_deref().and_then(|d| d.parse().ok()).unwrap_or(today);
+        let moving = Decimal::from_str(sto.qty_in_transit_str.trim()).unwrap_or_default()
+            .clamp(Decimal::ZERO, open_qty);
+        for (date, qty) in route.receipts(today, due, open_qty, moving) {
+            receipts.push(ScheduledReceipt {
+                id: sto.sto_id.clone(),
+                part_id: PartId::new(&sto.part_id),
+                plant: recv_plant.clone(),
+                source: SupplySource::StockTransferOrder,
+                due_date: date,
+                qty,
+            });
+        }
     }
 
+    plant_ids.retain(|plant| caller.actor.can_access_scope(&company, Some(plant)));
     let orders = list_all_master::<SalesOrderRecord>(db, &company)?;
     if let Some(number) = req.sales_order_line {
         let found = orders.iter().any(|order| {
@@ -254,17 +272,19 @@ pub fn evaluate_sales_atp(
             )));
         }
     }
-    let mut supply = super::supply::Supply::new(&ledger, &wos, receipts, today).for_check(
-        &orders,
-        req.sales_order_id.as_deref(),
-        req.sales_order_line,
-        &part_id,
-        &requested_plant,
-        requested_date,
-    );
+    let mut supply = super::supply::Supply::new(&ledger, &wos, receipts, today)
+        .for_check(
+            &orders,
+            &stock_report,
+            (req.sales_order_id.as_deref(), req.sales_order_line),
+            &part_id,
+            &requested_plant,
+            requested_date,
+        );
     let items_by_id: BTreeMap<PartId, &ItemRecord> =
         items.iter().map(|i| (i.id.clone(), i)).collect();
 
+    let replenish = supply.get(&requested_plant).map_or(Decimal::ZERO, |stock| stock.replenish);
     let mut network = GlobalAtpNetwork::new();
     let mut plant_stocks_summary: Vec<Value> = Vec::new();
 
@@ -277,7 +297,7 @@ pub fn evaluate_sales_atp(
             .get(pid)
             .map(String::as_str)
             .unwrap_or("STD");
-        let cal = BusinessCalendar::from_code(cal_code, country, today.year());
+        let cal = bomcad_ops::service::transfers::TransferRoute::calendar(cal_code, country, today);
 
         let stock = supply.remove(pid).unwrap_or_default();
         let mut snap = PlantInventorySnapshot::new(company.clone(), pid.clone(), cal.clone());
@@ -298,7 +318,21 @@ pub fn evaluate_sales_atp(
             .map(|r| r.qty)
             .sum();
         let part_avail = snap.available_qty(&part_id);
+        let reserve_used = (req.qty_requested.min(part_avail) - (part_avail - stock.from_reserve))
+            .max(Decimal::ZERO);
+        let held = stock_report.stock(part_id_str, pid.as_str());
+        let arrival = (pid != &requested_plant).then(|| {
+            stock_report.route(part_id_str, pid.as_str(), requested_plant.as_str(), today).arrival(today)
+        });
         plant_stocks_summary.push(json!({
+            "replenishment_qty": stock.replenish.normalize().to_string(),
+            "reserved": held.reserved.normalize().to_string(),
+            "production_demand": held.production_demand().normalize().to_string(),
+            "outbound": held.outbound.normalize().to_string(),
+            "safety_stock": held.safety_stock.normalize().to_string(),
+            "reserve_used": reserve_used.normalize().to_string(),
+            "transferable": held.transferable().min(part_avail).normalize().to_string(),
+            "earliest_arrival": arrival,
             "plant": pid.as_str(),
             "available": part_avail.normalize().to_string(),
             "on_hand": stock.on_hand.normalize().to_string(),
@@ -540,48 +574,20 @@ pub fn evaluate_sales_atp(
         network.add_plant(snap);
     }
 
-    let target_item = items_by_id.get(&part_id).copied();
-    let plant_vec: Vec<PlantId> = plant_ids.iter().cloned().collect();
-    for from_p in &plant_vec {
-        for to_p in &plant_vec {
-            if from_p == to_p {
-                continue;
-            }
-            let from_cc = plant_country
-                .get(from_p)
-                .map(String::as_str)
-                .unwrap_or("US");
-            let to_cc = plant_country.get(to_p).map(String::as_str).unwrap_or("US");
-            let cross_border = !from_cc.eq_ignore_ascii_case(to_cc);
-
-            let preferred_from_item = target_item
-                .and_then(|it| it.plant_mrp.get(to_p.as_str()))
-                .filter(|cfg| cfg.source_plant.as_ref() == Some(from_p));
-
-            let (transit_working_days, customs_days, priority) = match preferred_from_item {
-                Some(cfg) => (
-                    cfg.lead_time_days.max(1),
-                    if cross_border { 1 } else { 0 },
-                    1,
-                ),
-                None => (
-                    if cross_border { 4 } else { 2 },
-                    if cross_border { 1 } else { 0 },
-                    10,
-                ),
-            };
-            network.add_lane(TransferLane {
-                from_plant: from_p.clone(),
-                from_company: company.clone(),
-                to_plant: to_p.clone(),
-                to_company: company.clone(),
-                transit_working_days,
-                customs_days,
-                transfer_cost_per_unit: Decimal::ZERO,
-                currency: ccy,
-                priority,
-            });
-        }
+    for from_p in &plant_ids {
+        if from_p == &requested_plant { continue; }
+        let route = stock_report.route(part_id_str, from_p.as_str(), requested_plant.as_str(), today);
+        network.add_lane(TransferLane {
+            from_plant: from_p.clone(),
+            from_company: company.clone(),
+            to_plant: requested_plant.clone(),
+            to_company: company.clone(),
+            transit_working_days: route.transit_days,
+            customs_days: route.customs_days,
+            transfer_cost_per_unit: Decimal::ZERO,
+            currency: ccy,
+            priority: if route.preferred { 1 } else { 10 },
+        });
     }
 
     let local_available = network
@@ -598,14 +604,14 @@ pub fn evaluate_sales_atp(
         part_id: part_id.clone(),
         requesting_company: company.clone(),
         requesting_plant: requested_plant.clone(),
-        qty: req.qty_requested,
+        qty: req.qty_requested + replenish,
         request_date: today,
         requested_delivery_date: requested_date,
         allow_split: req.allow_split,
         allow_ctp: req.allow_ctp,
     };
 
-    let promise = match evaluate_atp_ctp(&network, &atp_query) {
+    let mut promise = match evaluate_atp_ctp(&network, &atp_query) {
         Ok(res) => res,
         Err(_) if atp_query.allow_ctp => {
             let mut fallback = atp_query.clone();
@@ -614,6 +620,42 @@ pub fn evaluate_sales_atp(
         }
         Err(e) => return Err(WorkbenchError::Erp(e)),
     };
+
+    let recommended_rescue_sto: Option<Value> = promise.legs.iter().find_map(|leg| {
+        let FulfillmentLegKind::CrossPlantTransfer { transit_working_days, customs_days, .. } = leg.kind else {
+            return None;
+        };
+        let stock = stock_report.stock(part_id_str, leg.source_plant.as_str());
+        let qty = leg.qty.min(stock.transferable());
+        if qty <= Decimal::ZERO { return None; }
+        Some(json!({
+            "from_plant": leg.source_plant.as_str(),
+            "to_plant": requested_plant.as_str(),
+            "part_id": part_id.as_str(),
+            "qty": qty.normalize().to_string(),
+            "estimated_arrival_date": leg.available_date,
+            "transit_working_days": transit_working_days,
+            "customs_days": customs_days,
+        }))
+    });
+
+    // A shipment has to cover the destination's shortfall before any of it can go to a new buyer.
+    if replenish > Decimal::ZERO {
+        let mut held = replenish;
+        for leg in &mut promise.legs {
+            let committed = held.min(leg.qty);
+            leg.qty -= committed;
+            held -= committed;
+        }
+        promise.legs.retain(|leg| leg.qty > Decimal::ZERO);
+        promise.requested_qty = req.qty_requested;
+        promise.promised_qty = (promise.promised_qty - replenish).max(Decimal::ZERO);
+        promise.shortage_qty = req.qty_requested - promise.promised_qty;
+        promise.explanation = format!(
+            "{requested_plant} needs {} for existing commitments and safety stock. {} of {} are available for this order.",
+            replenish.normalize(), promise.promised_qty.normalize(), req.qty_requested.normalize(),
+        );
+    }
 
     let cross_plant_legs: Vec<_> = promise
         .legs
@@ -636,35 +678,10 @@ pub fn evaluate_sales_atp(
         _ => None,
     });
 
-    let recommended_rescue_sto: Option<Value> = cross_plant_legs.first().map(|leg| {
-        let (transit_days, customs_days) = match leg.kind {
-            FulfillmentLegKind::CrossPlantTransfer {
-                transit_working_days,
-                customs_days,
-                ..
-            }
-            | FulfillmentLegKind::CrossPlantScheduledReceipt {
-                transit_working_days,
-                customs_days,
-                ..
-            } => (transit_working_days, customs_days),
-            _ => (2, 0),
-        };
-        json!({
-            "from_plant": leg.source_plant.as_str(),
-            "to_plant": requested_plant.as_str(),
-            "part_id": part_id.as_str(),
-            "qty": leg.qty.normalize().to_string(),
-            "estimated_arrival_date": leg.available_date,
-            "transit_working_days": transit_days,
-            "customs_days": customs_days,
-        })
-    });
-
     let rescue_sto_recommended = recommended_rescue_sto.is_some();
     let can_promise_on_time = promise.on_time && promise.shortage_qty.is_zero();
 
-    Ok(json!({
+    let view = json!({
         "company": company.as_str(),
         "part_id": part_id.as_str(),
         "requested_plant": requested_plant.as_str(),
@@ -685,7 +702,8 @@ pub fn evaluate_sales_atp(
         "rescue_sto_recommended": rescue_sto_recommended,
         "recommended_rescue_sto": recommended_rescue_sto,
         "explanation": promise.explanation,
-    }))
+    });
+    Ok((promise, view))
 }
 
 /// Stages a verified inter-plant rescue Stock Transfer Order (`stock_transfer`) into the
@@ -735,12 +753,17 @@ pub fn stage_rescue_sto(
         Some(&from_plant),
     )?;
 
-    let due_date = parse_optional_date(req.due_date.as_deref(), "due_date")?
-        .map(|d| d.to_string())
-        .or_else(|| Some((Utc::now().date_naive() + Duration::days(3)).to_string()));
+    let today = bomcad_erp_core::calendar::business_date(Utc::now(), req.utc_offset_minutes);
+    let stock = plant_stock_report(db, caller.actor, &company, Some(req.part_id.trim().into()))
+        .map_err(|err| WorkbenchError::Internal(err.to_string()))?;
+    let due_date = stock.check_request(
+        req.part_id.trim(), (from_plant.as_str(), to_plant.as_str()), req.qty, today,
+        parse_optional_date(req.due_date.as_deref(), "due_date")?, None,
+    ).map_err(WorkbenchError::Validation)?;
 
     let sto_payload = json!({
         "sto_id": Value::Null,
+        "utc_offset_minutes": req.utc_offset_minutes,
         "from_company": company.as_str(),
         "from_plant": from_plant.as_str(),
         "from_storage_location": Value::Null,

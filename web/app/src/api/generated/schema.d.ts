@@ -5154,7 +5154,11 @@ export type components = {
             deposit_pct?: unknown;
             part_id?: string;
             plant?: string;
+            production_start?: string;
+            requested_ship_date?: string;
             selected_qty: unknown;
+            /** Format: int32 */
+            utc_offset_minutes?: number;
         };
         BankReconciliationPdfRequest: {
             account_code: string;
@@ -5413,6 +5417,8 @@ export type components = {
             lines?: unknown[];
             plant?: string;
             requested_ship_date?: string;
+            /** Format: int32 */
+            utc_offset_minutes?: number;
         };
         ConvertPlannedOrderRequest: {
             allow_missing_parts_override?: boolean;
@@ -5764,6 +5770,8 @@ export type components = {
             quote_date?: string;
             tax_amount?: unknown;
             title: string;
+            /** Format: int32 */
+            utc_offset_minutes?: number;
             valid_until?: string;
         };
         CreateSpecialOrderRequest: {
@@ -6025,6 +6033,8 @@ export type components = {
             required_date?: string;
             storage_location?: string;
             to_plant_id: string;
+            /** Format: int32 */
+            utc_offset_minutes?: number;
         };
         FileCheckinRequest: {
             company?: string;
@@ -6780,6 +6790,8 @@ export type components = {
             posting_date?: string;
             qty?: unknown;
             storage_location?: string;
+            /** Format: int32 */
+            utc_offset_minutes?: number;
         };
         ReconfigureSalesOrderLineRequest: {
             company?: string;
@@ -6948,6 +6960,8 @@ export type components = {
             sales_order_id?: string;
             /** Format: uint32 */
             sales_order_line?: number;
+            /** Format: int32 */
+            utc_offset_minutes?: number;
         };
         SapAuditAnalyzerInput: {
             as_of?: string;
@@ -7017,6 +7031,8 @@ export type components = {
             posting_date?: string;
             qty?: unknown;
             source_storage_location?: string;
+            /** Format: int32 */
+            utc_offset_minutes?: number;
         };
         ShortageAnalyzerInput: {
             company?: string;
@@ -7143,6 +7159,8 @@ export type components = {
             reason?: string;
             sales_order_id?: string;
             to_plant: string;
+            /** Format: int32 */
+            utc_offset_minutes?: number;
         };
         /** @enum {string} */
         StatusCategory: "todo" | "in_progress" | "done";
@@ -16649,6 +16667,7 @@ export interface operations {
                 company?: string;
                 part_id?: string;
                 shortages_only?: boolean;
+                utc_offset_minutes?: number;
             };
             header?: never;
             path: {
@@ -20202,6 +20221,7 @@ export interface operations {
             query?: {
                 company?: string;
                 customer_id?: string;
+                utc_offset_minutes?: number;
             };
             header?: never;
             path: {
@@ -20312,6 +20332,7 @@ export interface operations {
         parameters: {
             query?: {
                 company?: string;
+                utc_offset_minutes?: number;
             };
             header?: never;
             path: {

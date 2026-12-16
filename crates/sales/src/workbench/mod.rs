@@ -40,7 +40,7 @@ use thiserror::Error;
 use crate::master::{CustomerMaster, CustomerTier};
 
 pub use atp::{
-    SalesAtpRequest, StageRescueStoOutcome, StageRescueStoRequest, evaluate_sales_atp,
+    SalesAtpRequest, StageRescueStoOutcome, StageRescueStoRequest, evaluate_sales_atp, evaluate_sales_atp_on,
     stage_rescue_sto,
 };
 pub use blocks::{

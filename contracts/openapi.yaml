@@ -218,7 +218,14 @@ components:
           type: string
         plant:
           type: string
+        production_start:
+          type: string
+        requested_ship_date:
+          type: string
         selected_qty: {}
+        utc_offset_minutes:
+          format: int32
+          type: integer
       required:
         - selected_qty
       type: object
@@ -778,6 +785,9 @@ components:
           type: string
         requested_ship_date:
           type: string
+        utc_offset_minutes:
+          format: int32
+          type: integer
       type: object
     ConvertPlannedOrderRequest:
       properties:
@@ -1663,6 +1673,9 @@ components:
         tax_amount: {}
         title:
           type: string
+        utc_offset_minutes:
+          format: int32
+          type: integer
         valid_until:
           type: string
       required:
@@ -2376,6 +2389,9 @@ components:
           type: string
         to_plant_id:
           type: string
+        utc_offset_minutes:
+          format: int32
+          type: integer
       required:
         - from_plant_id
         - to_plant_id
@@ -4283,6 +4299,9 @@ components:
         qty: {}
         storage_location:
           type: string
+        utc_offset_minutes:
+          format: int32
+          type: integer
       type: object
     ReconfigureSalesOrderLineRequest:
       properties:
@@ -4658,6 +4677,9 @@ components:
           format: uint32
           minimum: 0
           type: integer
+        utc_offset_minutes:
+          format: int32
+          type: integer
       required:
         - part_id
         - qty_requested
@@ -4815,6 +4837,9 @@ components:
         qty: {}
         source_storage_location:
           type: string
+        utc_offset_minutes:
+          format: int32
+          type: integer
       type: object
     ShortageAnalyzerInput:
       properties:
@@ -5092,6 +5117,9 @@ components:
           type: string
         to_plant:
           type: string
+        utc_offset_minutes:
+          format: int32
+          type: integer
       required:
         - from_plant
         - to_plant
@@ -18241,6 +18269,12 @@ paths:
           required: false
           schema:
             type: boolean
+        - in: query
+          name: utc_offset_minutes
+          required: false
+          schema:
+            format: int32
+            type: integer
       responses:
         "200":
           content:
@@ -22970,6 +23004,12 @@ paths:
           required: false
           schema:
             type: string
+        - in: query
+          name: utc_offset_minutes
+          required: false
+          schema:
+            format: int32
+            type: integer
       responses:
         "200":
           content:
@@ -23112,6 +23152,12 @@ paths:
           required: false
           schema:
             type: string
+        - in: query
+          name: utc_offset_minutes
+          required: false
+          schema:
+            format: int32
+            type: integer
       responses:
         "200":
           content:
