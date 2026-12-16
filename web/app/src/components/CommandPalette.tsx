@@ -5,6 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowRight, HardDrive, Plus, Search, SlidersHorizontal, SunMoon, Terminal } from "lucide-react";
 import { bomcadApi } from "../api/client";
 import { formatMoney, formatShortDate, todayIsoDate } from "../lib/format";
+import { useStockLookup } from "../areas/operations/stockLookup";
 import { customerSearchText, quoteSearchText } from "../areas/operations/customerSearch";
 import { formatStatusLabel } from "../lib/enumLabels";
 import { billKey, billSearchText, billStatus, extractLiveBills, vendorBillQuery } from "../areas/books/vendorBills";
@@ -30,6 +31,7 @@ interface CommandEntry {
   label: string;
   detail: string;
   keywords: string;
+  exactReference?: boolean;
   tcode?: string;
   tcodeAliases?: string[];
   showWhenEmpty?: boolean;
@@ -380,7 +382,7 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
   const search = tickets.term.toLowerCase();
   const scope = [activeTenant, activeCompany, viewer];
   const liveOptions = { enabled: liveSearchEnabled, retry: false, gcTime: 0 };
-  const masterSearch = (kind: "items" | "customers" | "sales-orders" | "purchase-orders", prefix: RegExp) => {
+  const masterSearch = (kind: "customers" | "sales-orders" | "purchase-orders", prefix: RegExp) => {
     const text = search.replace(prefix, "");
     return {
       queryKey: ["cmd-master", kind, ...scope, text],
@@ -395,7 +397,7 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
     ...liveOptions,
   });
   const jobs = useJobs(liveSearchEnabled);
-  const liveItemsQuery = useQuery(masterSearch("items", /^(?:item|part|master|mm02)(?:\s+|$)/));
+  const stock = useStockLookup(activeTenant, activeCompany, viewer, liveSearchEnabled && !!query.trim(), search);
   const directory = useQuery({
     queryKey: ["cmd-accounts", ...scope],
     queryFn: () => bomcadApi.listMaster(activeTenant, "customers", { company: activeCompany, limit: 250 }),
@@ -438,7 +440,7 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
     ...liveOptions,
   });
 
-  const sources = [projects, jobs, liveItemsQuery, directory, liveCustomersQuery, liveQuotesQuery, liveSalesOrdersQuery,
+  const sources = [projects, jobs, ...stock.sources, directory, liveCustomersQuery, liveQuotesQuery, liveSalesOrdersQuery,
     liveWorkOrdersQuery, livePurchaseOrdersQuery, liveEcosQuery, liveInvoicesQuery, liveBillsQuery, liveProposalsQuery];
   const isLoadingLiveRecords = liveSearchEnabled && (tickets.loading || sources.some((source) => source.isFetching));
   const failed = liveSearchEnabled ? sources.filter((source) => source.isError) : [];
@@ -619,71 +621,16 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
           run: () => openRecordFromPalette("service_visit", job.visit.visit_id),
         });
       }
-      const rawItems = Array.isArray(liveItemsQuery.data?.items) ? liveItemsQuery.data.items : [];
-      const jumpToMm02 =
-        activeTenantProfile === "hardware_d2c" ||
-        activeTenantProfile === "cnc_job_shop" ||
-        activeTenantProfile === "enterprise_mfg";
-      const itemDest: DestinationId = jumpToMm02
-        ? "ops.master"
-        : profileConfig.primaryDestinationsByArea.engineering.includes("eng.parts")
-          ? "eng.parts"
-          : "ops.master";
-      itemEntries = rawItems.map((entry) => {
-        const data = (entry.data ?? {}) as Record<string, unknown>;
-        const id = asStr(entry.id || data.id, "ITEM");
-        const sku = asStr(data.sku, id);
-        const name = asStr(data.name, sku);
-        const kind = asStr(data.kind, "item");
-        const baseUnit = asStr(data.base_unit, "EA");
-        const stdCost = asStr(data.standard_unit_cost_6dp, "—");
-        const sellPrice = asStr(data.default_sell_price, "—");
-        return {
-          id: `live-item-${id}`,
-          group: "ITEMS",
-          label: `${sku} · ${name}`,
-          detail: `${kind} · ${baseUnit} · Cost ${stdCost} · Sell ${sellPrice}`,
-          keywords: `${id} ${sku} ${name} ${kind} ${baseUnit} item part master mm02`.toLowerCase(),
-          showWhenEmpty: true,
-          run: () => {
-            inspect({
-              id,
-              kind: "Master Item",
-              area: itemDest === "eng.parts" ? "engineering" : "operations",
-              title: name,
-              status: { label: kind, tone: "teal" },
-              version: entry.version,
-              deepLink: `bomcad://${activeTenant}/operations/master/items/${id}`,
-              hanaLineageRef: hanaMeta.active ? { entity: "item", id } : undefined,
-              sections: [
-                {
-                  title: "Item Master",
-                  items: [
-                    { label: "SKU", value: sku, mono: true },
-                    { label: "Kind", value: kind },
-                    { label: "Base Unit", value: baseUnit, mono: true },
-                    { label: "Standard Cost", value: stdCost, mono: true },
-                    { label: "Default Sell Price", value: sellPrice, mono: true },
-                  ],
-                },
-              ],
-            });
-            navigateClean(
-              itemDest,
-              jumpToMm02
-                ? {
-                    "bomcad.master.kind": "items",
-                    "bomcad.master.focusId": id,
-                    "bomcad.master.openMm02": "1",
-                  }
-                : {
-                    "bomcad.master.kind": "items",
-                    "bomcad.master.focusId": id,
-                  },
-            );
-          },
-        };
-      });
+      itemEntries = stock.results.map(({ id, label, detail, edit, exact }) => ({
+        id: "live-item-" + id,
+        group: edit ? "CATALOG" : "STOCK",
+        label, detail, exactReference: exact,
+        keywords: search,
+        showWhenEmpty: false,
+        run: () => edit
+          ? navigateClean("ops.master", { "bomcad.master.kind": "items", "bomcad.master.focusId": id })
+          : navigateClean("ops.inventory", { [`bomcad.inventory.item.${activeTenant}.${activeCompany}`]: id }),
+      }));
 
       customerEntries = Array.from(accounts.values(), ({ entry, text }) => {
         const data = (entry.data ?? {}) as Record<string, unknown>;
@@ -1270,12 +1217,12 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
     ];
   }, [
     activeTenant,
+    activeCompany,
     activeTenantProfile,
     baseProfileConfig.hiddenByDefaultRoutes.length,
     caps.can_download_backup,
     caps.can_restore_backup,
     density,
-    hanaMeta.active,
     inspect,
     hosted,
     isLiveServerConnected,
@@ -1291,7 +1238,7 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
     liveInvoicesQuery.data,
     liveBillsQuery.data,
     asOf,
-    liveItemsQuery.data,
+    stock.results,
     liveProposalsQuery.data,
     livePurchaseOrdersQuery.data,
     liveQuotesQuery.data,
@@ -1300,7 +1247,6 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
     navigateClean,
     onOpenBackupRestore,
     profileConfig.defaultArea,
-    profileConfig.primaryDestinationsByArea.engineering,
     profileConfig.recommendedRoutes,
     profileConfig.shortLabel,
     setAgentConnectOpen,
@@ -1331,7 +1277,7 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
       } else if (entry.tcodeAliases?.some((code) => code.startsWith(q))) {
         score += 75;
       }
-      if (lowerLabel === q || lowerLabel.startsWith(q + " · ")) score += 80;
+      if (entry.exactReference || lowerLabel === q || lowerLabel.startsWith(q + " · ")) score += 80;
       else if (lowerLabel.startsWith(q)) score += 50;
       else if (lowerLabel.includes(q)) score += 25;
       if (entry.id.startsWith("live-")) score += 15;
@@ -1476,7 +1422,7 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
                       color: "var(--text-muted)",
                       overflow: "hidden",
                       textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
+                      whiteSpace: item.group === "STOCK" ? "normal" : "nowrap",
                     }}
                   >
                     {item.detail}

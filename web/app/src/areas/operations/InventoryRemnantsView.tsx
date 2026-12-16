@@ -34,7 +34,9 @@ import { nonStock } from "./SalesQuoteModel";
 import { initialSampleParts, recordSampleMovement } from "./InventorySample";
 import { ReceivingAddress } from "./ReceivingAddress";
 import { InventoryCount, type CountItem } from "./InventoryCount";
-import { shelfAvailability, stockLabel } from "./shelfAvailability";
+import { formatQty, shelfBalance, shelfLocations, stockLabel } from "./shelfAvailability";
+import { extractLiveStock, normalizeBucket, shelfQueries } from "./shelfData";
+import { formatItemCategoryLabel, shelfMatch } from "./shelfSearch";
 import { CounterSaleDrawer, counterShelves, type CounterItem } from "./CounterSale";
 import { useTransferRequest } from "./useTransferRequest";
 import { DrawerModal } from "../../components/DrawerModal";
@@ -333,7 +335,7 @@ interface ShelfEcoWarning {
   workOrderId?: string;
 }
 
-interface ShelfPartRow {
+interface ShelfPart {
   partId: string;
   sku: string;
   name: string;
@@ -342,9 +344,6 @@ interface ShelfPartRow {
   itemKind: string;
   isManufactured: boolean;
   unit: string;
-  onHand: number;
-  available: number;
-  quarantined: number;
   onOrder: number;
   openPoQty: number;
   openWoQty: number;
@@ -352,10 +351,7 @@ interface ShelfPartRow {
   reorderPoint: number;
   reorderPlantBreakdown: Array<{ plant: string; qty: number }>;
   unitCost: string;
-  totalValue: number;
-  status: "in_stock" | "low_stock" | "out_of_stock";
   positions: StockPositionRow[];
-  plantBreakdown: Array<{ plant: string; onHand: number; available: number }>;
   ecoWarnings: ShelfEcoWarning[];
   openPos: Array<{ poId: string; vendorName: string; openQty: number; expectedDate?: string }>;
   openWorkOrders: Array<{
@@ -375,6 +371,10 @@ interface ShelfPartRow {
     status: string;
   }>;
 }
+
+type ShelfPartRow = ShelfPart & ReturnType<typeof shelfBalance> & {
+  status: "in_stock" | "low_stock" | "out_of_stock";
+};
 
 function resolveItemRevision(item: ItemRecord | undefined | null): string {
   const rec = item as (ItemRecord & { current_revision?: string; revision?: string }) | undefined | null;
@@ -465,34 +465,6 @@ function addDaysIso(isoDate: string, days: number): string {
   return base.toISOString().slice(0, 10);
 }
 
-function formatItemCategoryLabel(kind?: string): string {
-  switch ((kind ?? "").toLowerCase()) {
-    case "manufactured":
-      return "Manufactured";
-    case "purchased":
-      return "Purchased";
-    case "raw_bar_stock":
-      return "Bar Stock";
-    case "service":
-      return "Service";
-    case "non_inventory":
-      return "Non-Stock";
-    case "phantom":
-      return "Subassembly";
-    default:
-      return kind ? formatEnumLabel(kind) : "Part";
-  }
-}
-
-function shelfSearchKey(text: string) {
-  return text.toLowerCase().replace(/×/g, "x").replace(/\s+/g, "");
-}
-
-function formatQty(val: number): string {
-  if (!Number.isFinite(val)) return "0";
-  return Math.abs(val - Math.round(val)) < 1e-6 ? String(Math.round(val)) : val.toFixed(2);
-}
-
 function formatPoStatus(status?: string): { label: string; badgeClass: string; tone: StatusTone } {
   const s = (status ?? "issued").toLowerCase();
   const label = formatStatusLabel(s);
@@ -567,80 +539,6 @@ function formatMovementLabel(typeOrCode: string, showHanaCodes = false): string 
   return typeOrCode;
 }
 
-function normalizeBucket(raw: unknown): { bucket: StockBucketCode; qualifier?: string } {
-  const mapKindString = (rawKind: string, qualifier?: string): { bucket: StockBucketCode; qualifier?: string } => {
-    const norm = rawKind.trim().toLowerCase().replace(/[\s-]+/g, "_");
-    if (norm === "unrestricted") return { bucket: "Unrestricted" };
-    if (norm === "quality_inspection" || norm === "qualityinspection" || norm === "qi") {
-      return { bucket: "QualityInspection", qualifier };
-    }
-    if (norm === "quarantine") return { bucket: "Quarantine", qualifier };
-    if (norm === "blocked") return { bucket: "Blocked", qualifier };
-    if (norm === "project_q_stock" || norm === "projectqstock" || norm.startsWith("project_q_stock:")) {
-      const q = qualifier ?? (rawKind.includes(":") ? rawKind.split(":").slice(1).join(":") : undefined);
-      return { bucket: "ProjectQStock", qualifier: q };
-    }
-    if (
-      norm === "sales_order_e_stock" ||
-      norm === "salesorderestock" ||
-      norm === "sales_order_e" ||
-      norm.startsWith("sales_order_e:")
-    ) {
-      const q = qualifier ?? (rawKind.includes(":") ? rawKind.split(":").slice(1).join(":") : undefined);
-      return { bucket: "SalesOrderEStock", qualifier: q };
-    }
-    if (norm === "at_subcontractor" || norm === "atsubcontractor" || norm.startsWith("at_subcontractor:")) {
-      const q = qualifier ?? (rawKind.includes(":") ? rawKind.split(":").slice(1).join(":") : undefined);
-      return { bucket: "AtSubcontractor", qualifier: q };
-    }
-    if (norm === "in_transit" || norm === "intransit") return { bucket: "InTransit", qualifier };
-    if (
-      norm === "vendor_consignment_k_stock" ||
-      norm === "vendorconsignmentkstock" ||
-      norm === "consignment_k_stock" ||
-      norm.startsWith("vendor_consignment_k:")
-    ) {
-      const q = qualifier ?? (rawKind.includes(":") ? rawKind.split(":").slice(1).join(":") : undefined);
-      return { bucket: "VendorConsignmentKStock", qualifier: q };
-    }
-    if (norm === "customer_returns" || norm === "customerreturns") {
-      return { bucket: "CustomerReturns", qualifier };
-    }
-    return { bucket: "Unknown", qualifier: rawKind };
-  };
-
-  if (typeof raw === "string") return mapKindString(raw);
-  if (raw && typeof raw === "object") {
-    const obj = raw as Record<string, unknown>;
-    if (typeof obj.kind === "string") {
-      const qualifier =
-        typeof obj.wbs_id === "string"
-          ? obj.wbs_id
-          : typeof obj.vendor_id === "string"
-            ? obj.vendor_id
-            : typeof obj.sales_order_id === "string"
-              ? obj.sales_order_id
-              : undefined;
-      return mapKindString(obj.kind, qualifier);
-    }
-    const keys = Object.keys(obj);
-    if (keys.length === 1) {
-      const variant = keys[0];
-      const inner = obj[variant];
-      let qualifier: string | undefined;
-      if (typeof inner === "string") qualifier = inner;
-      else if (inner && typeof inner === "object") {
-        const innerObj = inner as Record<string, unknown>;
-        if (typeof innerObj.wbs_id === "string") qualifier = innerObj.wbs_id;
-        else if (typeof innerObj.vendor_id === "string") qualifier = innerObj.vendor_id;
-        else if (typeof innerObj.sales_order_id === "string") qualifier = innerObj.sales_order_id;
-      }
-      return mapKindString(variant, qualifier);
-    }
-  }
-  return { bucket: "Unknown" };
-}
-
 function formatCrossSection(raw: unknown, fallback: string): string {
   if (typeof raw === "string" && raw.trim().length > 0) return raw.trim();
   if (raw && typeof raw === "object") {
@@ -684,29 +582,6 @@ function mapDemoRemnants(rows: DemoBarRemnant[]): BarRemnantRow[] {
       sawKerfIn: "0.125000",
       rackBin: r.rackBin,
       status,
-    };
-  });
-}
-
-function extractLiveStock(raw: Record<string, unknown> | undefined): StockPositionRow[] | null {
-  if (!raw || typeof raw !== "object" || !Array.isArray(raw.positions)) return null;
-  return (raw.positions as Array<Record<string, unknown>>).map((pos, idx) => {
-    const decoded = normalizeBucket(pos.bucket);
-    return {
-      id: `${String(pos.part_id ?? idx)}-${String(pos.plant ?? "")}-${String(pos.storage_location ?? "")}-${decoded.bucket}-${idx}`,
-      partId: String(pos.part_id ?? ""),
-      plant: String(pos.plant ?? ""),
-      storageLocation: String(pos.storage_location ?? "MAIN"),
-      bucket: decoded.bucket,
-      bucketQualifier: decoded.qualifier,
-      lotId: String(pos.lot_id ?? ""),
-      serialNo: pos.serial_no ? String(pos.serial_no) : undefined,
-      onHand: String(pos.on_hand ?? "0"),
-      reserved: String(pos.reserved ?? "0"),
-      available: String(pos.available ?? pos.on_hand ?? "0"),
-      unit: String(pos.base_unit ?? "ea"),
-      unitCost: String(pos.unit_cost ?? "0.00"),
-      totalValue: String(pos.total_value ?? "0.00"),
     };
   });
 }
@@ -821,7 +696,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   const sectionDefaultTab: InvSubtab =
     section === "purchasing" ? "purchasing" : shouldDefaultHana ? "hana-mmbe" : "shelf";
   const [subtab, setSubtab] = useState<InvSubtab>(sectionDefaultTab);
-  const [shelfSearch, setShelfSearch] = useState("");
+  const [shelfSearch, setShelfSearch] = useState<string | { partId: string }>("");
   const [shelfFilter, setShelfFilter] = useState<ShelfQuickFilter>("all");
   const [shelfPlantFilter, setShelfPlantFilter] = useState("");
   const [mvtPartFilter, setMvtPartFilter] = useState("");
@@ -1005,7 +880,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     if (section === "stock") {
       const item = consumeNavHint(`bomcad.inventory.item.${activeTenant}.${activeCompany}`);
       if (item) {
-        setShelfSearch(item);
+        setShelfSearch({ partId: item });
         setShelfFilter("all");
         setShelfPlantFilter("");
         setSelectedId(item);
@@ -1083,7 +958,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     const wantHana =
       (!isLiveServerConnected && isHanaSandboxTenant(activeTenant)) ||
       (isLiveServerConnected && hanaMeta.active);
-    const key = `${activeTenant}|${wantHana ? "1" : "0"}`;
+    const key = `${activeTenant}|${activeCompany}|${wantHana ? "1" : "0"}`;
     if (mountedTenantKeyRef.current === null) {
       mountedTenantKeyRef.current = key;
       return;
@@ -1100,7 +975,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     setSelling(null);
     if (!consumed) setShelfSearch("");
     setShelfFilter("all");
-  }, [activeTenant, isLiveServerConnected, hanaMeta.active]);
+  }, [activeTenant, activeCompany, isLiveServerConnected, hanaMeta.active]);
 
   useEffect(() => {
     if (subtab === "hana-mmbe" && !profileConfig.showHanaTabs) {
@@ -1108,19 +983,17 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     }
   }, [subtab, profileConfig.showHanaTabs]);
 
-  // Live queries
+  const shelf = shelfQueries(activeTenant, activeCompany, authUser?.email);
   const itemsQuery = useQuery({
-    queryKey: ["master", activeTenant, "items"],
+    ...shelf.items,
     gcTime: inBrowserSample ? Infinity : undefined,
-    queryFn: () => bomcadApi.listMaster<ItemRecord>(activeTenant, "items", { include_archived: false }),
     enabled: liveAuthenticated && (subtab === "shelf" || subtab === "purchasing" || subtab === "movements"),
     retry: false,
   });
 
   const stockQuery = useQuery({
-    queryKey: ["ledger-stock", activeTenant],
+    ...shelf.ledger,
     gcTime: inBrowserSample ? Infinity : undefined,
-    queryFn: () => bomcadApi.getStockLedger(activeTenant, { company: activeCompany }),
     enabled:
       liveAuthenticated &&
       (subtab === "shelf" || subtab === "remnants" || subtab === "movements" || subtab === "reconcile"),
@@ -1203,9 +1076,8 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   });
 
   const multiPlantStockQuery = useQuery({
-    queryKey: ["ops-multi-plant-stock", activeTenant, activeCompany],
+    ...shelf.supply,
     gcTime: inBrowserSample ? Infinity : undefined,
-    queryFn: () => bomcadApi.getMultiPlantStock(activeTenant, { company: activeCompany }),
     enabled: liveAuthenticated && subtab === "shelf",
     retry: false,
   });
@@ -1557,13 +1429,13 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
 
   // Joined stock-on-shelf dataset combining items, stock ledger, open POs, open WOs, and inbound STOs
   const shelfRows = useMemo(() => {
-    const byPart = new Map<string, ShelfPartRow>();
+    const byPart = new Map<string, ShelfPart>();
     const activePlant = shelfPlantFilter.trim();
 
     const ensureRow = (
       partId: string,
-      defaults?: Partial<Pick<ShelfPartRow, "sku" | "name" | "category" | "itemKind" | "isManufactured" | "unit" | "unitCost">>,
-    ): ShelfPartRow => {
+      defaults?: Partial<Pick<ShelfPart, "sku" | "name" | "category" | "itemKind" | "isManufactured" | "unit" | "unitCost">>,
+    ): ShelfPart => {
       let row = byPart.get(partId);
       if (!row) {
         row = {
@@ -1575,9 +1447,6 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
           itemKind: defaults?.itemKind || "purchased",
           isManufactured: defaults?.isManufactured ?? false,
           unit: defaults?.unit || "ea",
-          onHand: 0,
-          available: 0,
-          quarantined: 0,
           onOrder: 0,
           openPoQty: 0,
           openWoQty: 0,
@@ -1585,10 +1454,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
           reorderPoint: 0,
           reorderPlantBreakdown: [],
           unitCost: defaults?.unitCost || "0.00",
-          totalValue: 0,
-          status: "out_of_stock",
           positions: [],
-          plantBreakdown: [],
           ecoWarnings: ecoWarningsByPart.get(partId) ?? [],
           openPos: [],
           openWorkOrders: [],
@@ -1633,9 +1499,6 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         itemKind,
         isManufactured,
         unit: item.base_unit || "ea",
-        onHand: 0,
-        available: 0,
-        quarantined: 0,
         onOrder: 0,
         openPoQty: 0,
         openWoQty: 0,
@@ -1643,10 +1506,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         reorderPoint,
         reorderPlantBreakdown,
         unitCost: item.standard_unit_cost_6dp || "0.00",
-        totalValue: 0,
-        status: "out_of_stock",
         positions: [],
-        plantBreakdown: [],
         ecoWarnings: ecoWarningsByPart.get(item.id) ?? [],
         openPos: [],
         openWorkOrders: [],
@@ -1654,7 +1514,6 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       });
     }
 
-    const perPlantByPart = new Map<string, Map<string, { onHand: number; available: number }>>();
     for (const pos of stockPositions) {
       if (activePlant && pos.plant !== activePlant) continue;
       const row = ensureRow(pos.partId, {
@@ -1664,30 +1523,10 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         unit: pos.unit || "ea",
         unitCost: pos.unitCost || "0.00",
       });
-      const onHandVal = parseDecimal(pos.onHand);
-      const isQuarantinedBucket =
-        pos.bucket === "Quarantine" ||
-        pos.bucket === "QualityInspection" ||
-        pos.bucket === "Blocked";
-      const availVal = isQuarantinedBucket ? 0 : parseDecimal(pos.available);
-      row.onHand += onHandVal;
-      row.available += availVal;
-      if (isQuarantinedBucket) {
-        row.quarantined += onHandVal;
-      }
-      row.totalValue += parseDecimal(pos.totalValue);
       if (parseDecimal(row.unitCost) <= 0 && parseDecimal(pos.unitCost) > 0) {
         row.unitCost = pos.unitCost;
       }
       row.positions.push(pos);
-      const plantKey = pos.plant || "Default";
-      let pMap = perPlantByPart.get(pos.partId);
-      if (!pMap) {
-        pMap = new Map();
-        perPlantByPart.set(pos.partId, pMap);
-      }
-      const prev = pMap.get(plantKey) ?? { onHand: 0, available: 0 };
-      pMap.set(plantKey, { onHand: prev.onHand + onHandVal, available: prev.available + availVal });
     }
 
     for (const po of purchaseOrders) {
@@ -1840,18 +1679,12 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     }
 
     const out = Array.from(byPart.values()).map((row) => {
-      const pMap = perPlantByPart.get(row.partId);
-      const plantBreakdown = pMap
-        ? Array.from(pMap.entries())
-            .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }))
-            .map(([plant, vals]) => ({ plant, onHand: vals.onHand, available: vals.available }))
-        : [];
       const supply = multiPlantByPart.get(row.partId)?.by_plant.filter(p => !activePlant || p.plant_id === activePlant) ?? [];
-      const availability = shelfAvailability(plantBreakdown, supply);
-      const available = availability.free;
+      const balance = shelfBalance(row.positions, supply);
+      const { available } = balance;
       const status: ShelfPartRow["status"] = available <= 0 ? "out_of_stock"
         : available <= row.reorderPoint ? "low_stock" : "in_stock";
-      return { ...row, plantBreakdown, status, available, availability };
+      return { ...row, ...balance, status };
     });
 
     out.sort((a, b) => {
@@ -1898,16 +1731,12 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   }, [shelfRows, purchaseOrders]);
 
   const filteredShelfRows = useMemo(() => {
-    const terms = shelfSearch.trim().split(/\s+/).filter(Boolean).map(shelfSearchKey);
+    const match = typeof shelfSearch === "string" ? shelfMatch(shelfSearch)
+      : (row: ShelfPartRow) => row.partId === shelfSearch.partId;
     return shelfRows.filter((row) => {
       if (shelfFilter === "low_or_out" && row.status === "in_stock") return false;
       if (shelfFilter === "on_order" && row.onOrder <= 0) return false;
-      if (!terms.length) return true;
-      const fields = [row.partId, row.sku, row.name, row.category,
-        ...row.availability.orders.flatMap(o => [o.order_id, o.customer]), ...row.positions.flatMap(
-        p => [p.storageLocation, p.lotId, p.serialNo ?? "", p.plant],
-      )].map(shelfSearchKey);
-      return terms.every(q => fields.some(field => field.includes(q)));
+      return match(row);
     });
   }, [shelfRows, shelfFilter, shelfSearch]);
 
@@ -2193,20 +2022,13 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   }, [otvRequests, otvStatusFilter]);
 
   const filteredMultiPlantParts = useMemo(() => {
-    const needle = shelfSearchKey(shelfSearch);
-    return multiPlantParts.filter((p) => {
-      const needsAMove =
-        p.transfer_recommendations.length > 0 ||
+    const shown = shelfSearch && new Set(filteredShelfRows.map(row => row.partId));
+    return multiPlantParts.filter(p =>
+      (!shown || shown.has(p.part_id)) &&
+      (p.transfer_recommendations.length > 0 ||
         parseDecimal(p.total_in_transit) > 0 ||
-        p.by_plant.some((bp) => parseDecimal(bp.net_atp) < 0);
-      if (!needsAMove) return false;
-      if (!needle) return true;
-      return (
-        shelfSearchKey(p.part_id).includes(needle) ||
-        shelfSearchKey(p.name).includes(needle)
-      );
-    });
-  }, [multiPlantParts, shelfSearch]);
+        p.by_plant.some(bp => parseDecimal(bp.net_atp) < 0)));
+  }, [multiPlantParts, shelfSearch, filteredShelfRows]);
 
   const nonStockTraceData = (nonStockTraceQuery.data ?? null) as NonStockTraceDto | null;
 
@@ -4069,7 +3891,8 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                   <input
                     type="search"
                     data-testid="shelf-search-input"
-                    value={shelfSearch}
+                    value={typeof shelfSearch === "string" ? shelfSearch
+                      : itemEntryById.get(shelfSearch.partId)?.data.sku || shelfSearch.partId}
                     onChange={(e) => setShelfSearch(e.target.value)}
                     placeholder="Item or location"
                     aria-label="Find a part or location"
@@ -4209,8 +4032,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                             </div>
                             {row.positions.length > 0 && (
                               <div className="shelf-locations">
-                                {Array.from(new Set(row.positions.filter((p) => parseDecimal(p.onHand) > 0)
-                                  .map((p) => p.storageLocation))).join(" · ")}
+                                {shelfLocations(row.positions).join(" · ")}
                               </div>
                             )}
                           </td>
@@ -4353,7 +4175,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                             )}
                           </td>
                           <td className="row-actions align-right" style={{ whiteSpace: "nowrap" }} onClick={(e) => e.stopPropagation()}>
-                            {primary && counterAction && <button type="button" className="row-act-btn" title={counterAction.title}
+                            {primary && counterAction && <button type="button" className="row-act-btn" style={{ marginInlineEnd: 4 }} title={counterAction.title}
                               data-testid={counterAction.testId} onClick={counterAction.onClick}>{counterAction.label}</button>}
                             <RowActionMenu
                               primary={primary ?? counterAction}

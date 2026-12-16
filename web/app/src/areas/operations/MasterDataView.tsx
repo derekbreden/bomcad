@@ -24,6 +24,7 @@ import {
   type VendorRecord,
   type WorkCenterRecord,
 } from "../../types/domain";
+import { itemCatalog } from "./shelfData";
 import { MrpItemMasterModal } from "./MrpItemMasterModal";
 
 type MasterViewTab = MasterEntitySlug | "accounts";
@@ -1939,6 +1940,7 @@ function formatItemMrpGlance(
 export function MasterDataView() {
   const {
     activeTenant,
+    authUser,
     activeTenantProfile,
     tenants,
     hanaMeta,
@@ -2061,8 +2063,8 @@ export function MasterDataView() {
   });
 
   const catalogItemsQuery = useQuery({
-    queryKey: ["master", activeTenant, "items"],
-    queryFn: () => bomcadApi.listMaster<ItemRecord>(activeTenant, "items", { include_archived: false }),
+    queryKey: ["master", activeTenant, "items", activeCompany, authUser?.email, "with-archived"],
+    queryFn: () => itemCatalog(activeTenant, activeCompany, true),
     enabled: liveAuthenticated,
     retry: false,
   });
@@ -2116,7 +2118,6 @@ export function MasterDataView() {
   const [activeTab, setActiveTab] = useState<MasterViewTab>("items");
   const [createDrawerOpen, setCreateDrawerOpen] = useState(false);
   const [pendingFocusId, setPendingFocusId] = useState<string | null>(null);
-  const [pendingOpenMm02, setPendingOpenMm02] = useState(false);
 
   const isAccountsTab = activeTab === "accounts";
   const kind: MasterEntitySlug = isAccountsTab ? "customers" : activeTab;
@@ -2194,11 +2195,6 @@ export function MasterDataView() {
     if (focus) {
       setPendingFocusId(focus);
     }
-    const openMm02 = consumeNavHint("bomcad.master.openMm02");
-    if (openMm02 === "1" || openMm02 === "true") {
-      setActiveTab("items");
-      setPendingOpenMm02(true);
-    }
   });
 
   // Enforce ag_farm focused tab list when Show All Workspaces is off
@@ -2220,12 +2216,13 @@ export function MasterDataView() {
     setShowCreateCustomerDetails(false);
   }, [kind, defaultPlant, isAccountsTab]);
 
-  const masterQuery = useQuery({
+  const recordsQuery = useQuery({
     queryKey: ["master", activeTenant, kind],
     queryFn: () => bomcadApi.listMaster(activeTenant, kind, { include_archived: true }),
-    enabled: liveAuthenticated && !isAccountsTab,
+    enabled: liveAuthenticated && !isAccountsTab && !isItemsKind,
     retry: false,
   });
+  const masterQuery = isItemsKind ? catalogItemsQuery : recordsQuery;
 
   const accountsQuery = useQuery({
     queryKey: ["master-accounts", activeTenant, activeCompany],
@@ -2309,31 +2306,14 @@ export function MasterDataView() {
     setEditJsonText(JSON.stringify(raw, null, 2));
   };
 
-  // Focus and open BOM/Item when jumped from MaterialsBomView ("Edit BOM") or CommandPalette (MM02)
   useEffect(() => {
-    if (isAccountsTab || rows.length === 0) return;
-    if (pendingFocusId) {
-      const match = rows.find((r) => r.id === pendingFocusId || r.code === pendingFocusId);
-      if (match) {
-        setSelectedId(match.id);
-        if (pendingOpenMm02 && kind === "items") {
-          setMm02Modal({ open: true, mode: "edit", row: match });
-          setPendingOpenMm02(false);
-        } else if (kind === "boms" || kind === "items") {
-          openEditDrawer(match);
-          if (kind === "items") setPendingOpenMm02(false);
-        }
-        setPendingFocusId(null);
-      }
-    } else if (pendingOpenMm02 && kind === "items") {
-      const firstRow = rows[0];
-      if (firstRow) {
-        setSelectedId(firstRow.id);
-        setMm02Modal({ open: true, mode: "edit", row: firstRow });
-      }
-      setPendingOpenMm02(false);
-    }
-  }, [pendingFocusId, pendingOpenMm02, rows, kind, isAccountsTab]);
+    if (isAccountsTab || !pendingFocusId) return;
+    const match = rows.find(r => r.id === pendingFocusId) ?? rows.find(r => r.code === pendingFocusId);
+    if (!match) return;
+    setSelectedId(match.id);
+    if (kind === "boms" || kind === "items") openEditDrawer(match);
+    setPendingFocusId(null);
+  }, [pendingFocusId, rows, kind, isAccountsTab]);
 
   const buildStructuredEditPayload = (
     base: Record<string, unknown>,
