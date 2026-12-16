@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { digest } from "./build.mjs";
-import { results, origin, search, searchPage, readSearchCapture, readSponsoredOffer } from "./search.mjs";
+import { results, origin, search, searchPage, readSearchCapture, readSponsoredOffer, recordedSearchCaptures } from "./search.mjs";
 import { finding, report } from "./report.mjs";
 import { brief, handoff, repeat, sameQuestion } from "./handoff.mjs";
 import { Preview } from "./desktop.mjs";
@@ -139,6 +139,25 @@ test("Captured searches preserve a refinement and the choice to leave", async t 
   assert.throws(() => readSearchCapture(path), /position in the result list/);
   writeFileSync(path, JSON.stringify({ ...original, list: [{ title: "Local file", url: "file:///tmp/example" }] }));
   assert.throws(() => readSearchCapture(path), /public web URLs/);
+});
+
+test("Repeats recover the actual alternatives and sponsored position from the previous visit", () => {
+  const query = "free Mac invoice tracker";
+  const capturedAt = "2026-12-16T09:27:18.000Z";
+  const list = [
+    { title: "A spreadsheet", url: "https://example.com/worksheet", description: "Make your own list." },
+    { title: "See who still owes you", url: origin + "unpaid-invoices-for-mac/", description: "Open balances.", sponsored: true },
+  ];
+  const firstSearch = { query, capturedAt, list, proposedPosition: 2 };
+  const refinement = { query: "Mac invoice tracker offline", capturedAt, list: list.slice(0, 1), proposedPosition: undefined };
+  const captures = recordedSearchCaptures([
+    { query, list: [{ title: "Study results", url: "https://resources.example/0" }] },
+    firstSearch,
+    { ...firstSearch, list: [...list].reverse(), proposedPosition: 1 },
+    { query: "Mac PDF invoices", unavailable: true, list: [] },
+    refinement,
+  ]);
+  assert.deepEqual(captures, [firstSearch, refinement]);
 });
 
 test("Live search keeps a captured query and records an unavailable refinement as a study limitation", async () => {

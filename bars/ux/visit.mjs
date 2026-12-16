@@ -6,7 +6,7 @@ import { check } from "./visit/check.mjs";
 import { brief, repeat } from "./visit/handoff.mjs";
 import { readVisit, report } from "./visit/report.mjs";
 import { names, visit } from "./visit/run.mjs";
-import { hasProposedAd, readSearchCapture, readSponsoredOffer } from "./visit/search.mjs";
+import { hasProposedAd, readSearchCapture, readSponsoredOffer, recordedSearchCaptures } from "./visit/search.mjs";
 
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   again: { type: "string" }, out: { type: "string" }, home: { type: "boolean" },
@@ -21,7 +21,7 @@ node bars/ux/visit.mjs --again VISIT_DIRECTORY [--preview | --phone] [--search-r
 node bars/ux/visit.mjs --check | --build [--preview | --phone]
 
 Choose ${names.join(", ")}. Omit --home to use the closest matching page.
---again supplies the earlier situation and query. Subsequent choices are conditional.
+--again uses the earlier situation, query and captured results unless new search inputs are supplied.
 Repeat --search-results for queries the reader might try. Each capture appears when its query matches.
 --live-search BROWSER captures a new query in the selected Chrome browser.
 Repeat --sponsored-offer FILE to place the first matching offer above captured results.
@@ -51,14 +51,17 @@ async function main() {
   }
   const person = previous?.person ?? positionals[0];
   const entry = previous?.entry ?? (values.home ? "home" : "match");
-  const searchCaptures = (values["search-results"] ?? []).map(path => readSearchCapture(resolve(path)));
-  const sponsoredOffers = offerFiles.map(path => readSponsoredOffer(resolve(path)));
+  const keepSearch = previous && !values["search-results"] && !searchBrowser && !offerFiles.length;
+  const searchCaptures = keepSearch ? recordedSearchCaptures(previous.searches)
+    : (values["search-results"] ?? []).map(path => readSearchCapture(resolve(path)));
+  const sponsoredOffers = keepSearch ? previous.sponsoredOffers
+    : offerFiles.map(path => readSponsoredOffer(resolve(path)));
   if (sponsoredOffers.length && !searchBrowser && !searchCaptures.length) throw Error("Supply a saved or live search capture for sponsored offers.");
   const paid = sponsoredOffers.length > 0 || searchCaptures.some(hasProposedAd);
   const { intent, series, priority } = previous ? repeat(previous, values.again, out, paid) : {};
   const capturedQueries = new Set(searchCaptures.map(capture => capture.query));
   if (capturedQueries.size !== searchCaptures.length) throw Error("Supply one capture for each query.");
-  if (intent && capturedQueries.size && !searchBrowser && !capturedQueries.has(intent.query.trim())) {
+  if (intent && !keepSearch && capturedQueries.size && !searchBrowser && !capturedQueries.has(intent.query.trim())) {
     throw Error("Supply a capture for the visit’s original search.");
   }
   if (priority) console.log(brief(priority));

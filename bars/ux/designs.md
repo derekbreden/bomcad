@@ -249,6 +249,12 @@ The earlier reader reached the report on screen 9 after Download and the blank c
 A separate check followed line 21b from $354.17 of interest to the $1,322.55 payment,
 including $968.38 of principal. The $150 split remains an exercise he would enter himself.
 
+A reader starting by name on a phone searched “simple farm bookkeeping software one
+time purchase Schedule F” after a neighbor asked about leaving QuickBooks. He chose the
+sponsored offer and opened the prepared report. In Journal lines he verified that
+$354.17 interest and $968.38 principal add to the $1,322.55 Farm Checking withdrawal.
+He found the Windows choice on Download and left the installer for the PC.
+
 ## Which earlier fix applies to Shari’s blocked order?
 
 Shari remembers the rep’s symptom and needs the workaround, department and CRM ticket.

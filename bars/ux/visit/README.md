@@ -70,6 +70,11 @@ results, the report records the interruption.
 The replay shows which result the reader selected at its displayed position, including when
 two results lead to the same page.
 
+When testing a change to the site or app, `--again VISIT_DIRECTORY` keeps the captured
+results from that visit, including the sponsored offer at its recorded position. The new
+reader gets the same choices and can refine the search or leave. Use `--search-results`
+to supply a different capture or `--live-search` to capture new results.
+
 Capture the visible results in a browser for the reader’s exact query. Keep the query,
 capture time in ISO format and ordered results in a JSON file. Each result has a
 `title`, a `url` and, when the result shows one, a `description`. The top-level keys

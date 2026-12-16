@@ -12,6 +12,16 @@ export function readSearchCapture(path) {
   return searchCapture(JSON.parse(readFileSync(path, "utf8")));
 }
 
+export function recordedSearchCaptures(searches = []) {
+  const captures = new Map();
+  for (const page of searches) {
+    if (!page.capturedAt || page.unavailable) continue;
+    const capture = searchCapture(page);
+    if (!captures.has(capture.query)) captures.set(capture.query, capture);
+  }
+  return [...captures.values()];
+}
+
 export function hasProposedAd({ list, proposedPosition }) {
   return proposedPosition > 0 && list?.[proposedPosition - 1]?.sponsored === true;
 }
