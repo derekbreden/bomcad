@@ -67,6 +67,18 @@ it("creates a local unsent MIME message with the saved document and keeps the pr
   expect(doc).not.toContain("<script>");
 });
 
+it("shows the buyer the revision and requested date while keeping costs and engineering evidence internal", async () => {
+  const line = { ...quote.lines[0], configuration_json: {
+    study: { partId: valve.id, toRevision: "B", quantity: 1, components: [], change: "Check seal", materialCost: 183.47 },
+    additional_batch_cost: "12.35", estimated_unit_cost: "195.820000", requested_ship_date: "2027-05-21",
+  }};
+  const doc = await contents(sampleQuoteDocument({ ...quote, lines: [line] }, "Seller").blob);
+  expect(doc).toContain("VALVE · Rev B");
+  expect(doc).toContain("Requested ship date May 21, 2027");
+  expect(doc).toContain("$590.00");
+  expect(doc).not.toMatch(/Check seal|183\.47|12\.35|195\.82/);
+});
+
 it("uses the priced inquiry to create a saved document, then records delivery and acceptance only on confirmation", async () => {
   const saved: Record<string, unknown>[] = [];
   const events: string[] = [];

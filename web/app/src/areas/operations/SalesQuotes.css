@@ -232,3 +232,19 @@
   min-width: 0;
 }
 .sq-supply .select { max-width: 100%; }
+
+.sq-change, .sq-study {
+  border-block-start: 1px solid var(--line-default);
+  padding-block-start: 14px;
+  overflow-wrap: anywhere;
+}
+.sq-change { align-items: center; }
+.sq-study { display: grid; gap: 5px; }
+.sq-change small { display: block; margin-top: 5px; }
+.sq-extra { margin-block: 12px; }
+.sq-summary .sq-reprice { margin-top: 12px; text-align: left; white-space: normal; line-height: 1.4; }
+
+@media print {
+  .sq-summary, .sq-change { display: none; }
+}
+.sq-shipment { width: 100%; display: grid; gap: 9px; font-size: 13px; white-space: normal; }

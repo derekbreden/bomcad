@@ -47,8 +47,9 @@ function nextAction(quote: UnifiedQuoteRow) {
   }
 }
 
-export function SalesQuotes({ quotes, canWrite, live, loading, error, start, onOpen, onRetry }: {
+export function SalesQuotes({ quotes, sampleDesign = "30 valves", canWrite, live, loading, error, start, onOpen, onRetry }: {
   quotes: UnifiedQuoteRow[];
+  sampleDesign?: string;
   canWrite: boolean;
   live: boolean;
   loading: boolean;
@@ -72,7 +73,7 @@ export function SalesQuotes({ quotes, canWrite, live, loading, error, start, onO
           {starts.filter((s) => live || s.id !== "tiers").map(({ id, label, detail, icon: Icon, test }) => (
             <button key={id} type="button" data-testid={test} className="sq-start" onClick={() => start(id)}>
               <Icon size={21} strokeWidth={1.7} />
-              <span><strong>{!live && id === "design" ? "30 valves" : label}</strong><small>{!live && id === "design" ? "From a catalog drawing" : detail}</small></span>
+              <span><strong>{!live && id === "design" ? sampleDesign : label}</strong><small>{!live && id === "design" ? "From a catalog drawing" : detail}</small></span>
             </button>
           ))}
         </section>

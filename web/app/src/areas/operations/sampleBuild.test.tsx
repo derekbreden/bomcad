@@ -6,8 +6,9 @@ import { sampleCompanies } from "../../lib/studios";
 import { AppStateProvider } from "../../state/AppStateContext";
 import type { SalesOrderRecord, StockMovementDto } from "../../types/domain";
 import type { QuoteStudy } from "../engineering/quoteStudy";
-import { recordSampleMovement } from "./InventorySample";
+import { recordSampleMovement, sampleIssue } from "./InventorySample";
 import { SampleBuild } from "./SampleBuild";
+import { SampleShipment, shipSampleOrder } from "./SampleShipment";
 import { saveSampleOrder } from "./SalesSampleOrders";
 
 vi.mock("../../lib/browserSample", async (original) => ({
@@ -64,10 +65,41 @@ function setup(quantity = 20, earlier = 0, cores = 0) {
   );
   mount();
   const movements = () => client.getQueryData<{movements: StockMovementDto[]}>(historyKey)?.movements ?? [];
-  const balance = (part: string) => client.getQueryData<{positions: {part_id: string; on_hand: string}[]}>(ledgerKey)!
+  type Ledger = {positions: {part_id: string; on_hand: string}[]};
+  const balance = (part: string) => (client.getQueryData<Ledger>(ledgerKey) ?? client.getQueryDefaults(ledgerKey).initialData as Ledger)
     .positions.reduce((sum, p) => sum + (p.part_id === part ? Number(p.on_hand) : 0), 0);
-  return { client, mount, movements, balance, requests };
+  return { client, mount, movements, balance, requests, order };
 }
+
+it("confirms one shipment against actual cost, preserving the unmodified revision", async () => {
+  const { client, order, movements, balance } = setup(1);
+  const ship = () => shipSampleOrder(client, slug, code, order.id);
+  expect(ship).toThrow(/availability/);
+  fireEvent.click(screen.getByRole("button", { name: "Build 1 unit" }));
+  await screen.findByText(/1 unit built/);
+  render(<QueryClientProvider client={client}><SampleShipment tenant={slug} order={order}/></QueryClientProvider>);
+  fireEvent.click(screen.getByRole("button", {name: "Ship order"}));
+  expect(balance(variant)).toBe(1);
+  fireEvent.click(screen.getByRole("button", {name: "Confirm shipment"}));
+  expect(client.getQueryData(["sample-deliveries", slug, code, order.id])).toMatchObject([
+    {lines: [{qty: "1", unit_cost: "95.250000"}]},
+  ]);
+  expect(client.getQueryData(readyKey)).toMatchObject({can_ship: false, order: {status: "shipped"}});
+  expect(balance(variant)).toBe(0);
+  expect(balance("SP-UNIT-01")).toBe(12);
+  expect(client.getQueryData(ledgerKey)).toMatchObject({total_value: "2194.50"});
+  expect(ship).toThrow(/availability/);
+  expect(movements().filter(m => m.sap_code === "601")).toHaveLength(1);
+});
+
+it("leaves the entire pick untouched if two lines together exceed one lot", () => {
+  const { client, movements, balance } = setup(1);
+  const part = {part: board, quantity: 10, unit: "ea"};
+  expect(balance(board)).toBe(18);
+  expect(() => sampleIssue(client, slug, code, plant, [part, part], "SO-1", "shipment")).toThrow(/available/);
+  expect(balance(board)).toBe(18);
+  expect(movements()).toHaveLength(0);
+});
 
 it("receives a priced shortage, consumes raw lots, and makes only the revised order ready to ship", async () => {
   const { client, movements, balance, mount, requests } = setup();

@@ -808,6 +808,11 @@ export function SalesOrderModal({
         setValidationError(`Line ${i + 1} needs a unit price. Enter 0 for a free item.`);
         return;
       }
+      const item = itemByKey.get(partCode);
+      const cost = item?.standard_unit_cost_6dp;
+      const basis = !isEdit && !l.is_configured_mto && !!cost && item.base_unit === l.unit
+        ? { estimated_unit_cost: cost } : undefined;
+      const terms = l.configuration_json || basis;
       validLines.push({
         line_no: l.line_no || (i + 1) * 10,
         item_id: partCode,
@@ -818,7 +823,7 @@ export function SalesOrderModal({
         unit_price: l.is_configured_mto ? l.unit_price : priceNum.toFixed(2),
         requested_date: l.requested_date.trim() || requestedDate || undefined,
         ...(l.wbs_id?.trim() ? { wbs_id: l.wbs_id.trim() } : {}),
-        ...(l.configuration_json ? { configuration_json: l.configuration_json } : {}),
+        ...(terms ? { configuration_json: terms } : {}),
         ...(l.configured_sku ? { configured_sku: l.configured_sku } : {}),
         ...(l.configured_file_id ? { configured_file_id: l.configured_file_id } : {}),
         ...(l.is_configured_mto ? { is_configured_mto: true } : {}),

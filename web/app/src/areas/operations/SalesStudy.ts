@@ -1,0 +1,40 @@
+import type { QuoteStudy } from "../engineering/quoteStudy";
+import type { QuoteLineRecord } from "../../types/domain";
+import type { UnifiedQuoteRow } from "./SalesQuoteModel";
+
+export function studyOf(quote: UnifiedQuoteRow | null | undefined) {
+  const study = quote?.lines[0]?.configuration_json?.study as QuoteStudy | undefined;
+  return study?.partId && study.toRevision && study.quantity > 0 && Array.isArray(study.components) ? study : undefined;
+}
+
+export function requestedShipDate(quote: UnifiedQuoteRow) {
+  const date = quote.lines[0]?.configuration_json?.requested_ship_date;
+  return typeof date === "string" && /^\d{4}-\d\d-\d\d$/.test(date) ? date : undefined;
+}
+
+export function revisionLine(study: QuoteStudy, extra: string, shipDate: string): Partial<QuoteLineRecord> {
+  const fullCost = study.materialCost === null ? null : study.materialCost + Number(extra);
+  return {
+    is_configured_mto: true,
+    configured_routing_json: study.plant ? { plant: study.plant } : undefined,
+    configured_bom_json: { lines: study.components },
+    configuration_json: {
+      study,
+      ...(shipDate && { requested_ship_date: shipDate }),
+      ...(extra && { additional_batch_cost: Number(extra).toFixed(2) }),
+      ...(fullCost !== null && { estimated_unit_cost: (fullCost / study.quantity).toFixed(6) }),
+    },
+  };
+}
+
+export function requiredParts(quote: UnifiedQuoteRow) {
+  const parts = new Map<string, number>();
+  function add(part: string, quantity: number) {
+    parts.set(part, (parts.get(part) ?? 0) + quantity);
+  }
+  for (const line of quote.lines) {
+    if (line.item_id && !line.is_configured_mto && line.item_id !== "SERVICE") add(line.item_id, Number(line.qty));
+  }
+  for (const row of studyOf(quote)?.components ?? []) add(row.part_id, Number(row.qty_required));
+  return parts;
+}

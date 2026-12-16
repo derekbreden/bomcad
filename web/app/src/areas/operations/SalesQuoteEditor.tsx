@@ -5,6 +5,8 @@ import { bomcadApi, formatApiError } from "../../api/client";
 import { NewCustomer, NewQuoteItem } from "./SalesQuoteRecords";
 import { formatMoney, todayIsoDate } from "../../lib/format";
 import type { QuoteLineRecord, SalesPriceLookupResponse } from "../../types/domain";
+import { priceStudy, type QuoteStudy } from "../engineering/quoteStudy";
+import { revisionLine } from "./SalesStudy";
 import { normalizeOrderUnit } from "./SalesQuoteModel";
 import { makeEntry, readInquiry, readQuoteSheet, type QuoteEntry } from "./SalesQuoteInput";
 import type { QuoteStart, SalesCustomer, SalesItem } from "./SalesQuoteModel";
@@ -13,6 +15,7 @@ interface EditorProps {
   tenant: string;
   company: string;
   source: QuoteStart;
+  study?: QuoteStudy;
   live: boolean;
   canAddItems: boolean;
   customers: SalesCustomer[];
@@ -33,7 +36,7 @@ function amount(value: string | null): number {
   return Number(value);
 }
 
-export function SalesQuoteEditor({ tenant, company, source, live, canAddItems, customers: savedCustomers, items: savedItems, onCancel, onConfigure, onSaved }: EditorProps) {
+export function SalesQuoteEditor({ tenant, company, source, study, live, canAddItems, customers: savedCustomers, items: savedItems, onCancel, onConfigure, onSaved }: EditorProps) {
   const queryClient = useQueryClient();
   const samplePrices = live ? undefined : queryClient.getQueryData<SalesPriceLookupResponse[]>(["sales-sample-prices", tenant]);
   const [newItemFor, setNewItemFor] = useState<number | null>(null);
@@ -46,12 +49,15 @@ export function SalesQuoteEditor({ tenant, company, source, live, canAddItems, c
   const drawings = items.filter((item) => item.cad_file || item.cad_part_id);
   const sampleValve = items.find((i) => i.id === "MHC-VALVE-ASSY");
   const [customerId, setCustomerId] = useState(live ? "" : customers[0]?.id ?? "");
-  const [title, setTitle] = useState("");
+  const [title, setTitle] = useState(study ? study.partName + " · Rev " + study.toRevision : "");
+  const [extra, setExtra] = useState("");
+  const [shipDate, setShipDate] = useState("");
   const [reference, setReference] = useState("");
   const [validUntil, setValidUntil] = useState(validForMonth);
   const [notes, setNotes] = useState("");
   const [entries, setEntries] = useState<QuoteEntry[]>(() => [
-    !live && source === "design" ? makeEntry(sampleValve, "30") : makeEntry(),
+    study ? { part: study.partId, quantity: String(study.quantity), unit: study.unit, description: study.description, price: study.unitPrice }
+      : !live && source === "design" ? makeEntry(sampleValve ?? items[0], sampleValve ? "30" : "1") : makeEntry(),
   ]);
   const [importing, setImporting] = useState(source === "sheet" || source === "inquiry");
   const [paste, setPaste] = useState("");
@@ -64,10 +70,10 @@ export function SalesQuoteEditor({ tenant, company, source, live, canAddItems, c
     qty: amount(entry.quantity),
     proposed_unit_price: Number.isFinite(amount(entry.price)) ? entry.price! : undefined,
   }));
-  const lookups = useQueries({ queries: request.map((body) => ({
+  const lookups = useQueries({ queries: request.map((body, index) => ({
     queryKey: ["sales-quote-price", tenant, body],
     queryFn: () => bomcadApi.lookupSalesPrice(tenant, body),
-    enabled: live && !importing && !!body.part_id && body.qty > 0 && Number.isFinite(body.qty),
+    enabled: live && !(study && index === 0) && !importing && !!body.part_id && body.qty > 0 && Number.isFinite(body.qty),
     retry: false, staleTime: 30_000,
   })) });
   const priced = entries.map((entry, i) => {
@@ -80,20 +86,27 @@ export function SalesQuoteEditor({ tenant, company, source, live, canAddItems, c
     const chosen = entry.price ?? suggested;
     const unit = amount(chosen);
     const quantity = amount(entry.quantity);
-    const cost = amount(price?.unit_cost ?? item?.standard_unit_cost_6dp ?? null);
+    const unitCost = amount(price?.unit_cost ?? item?.standard_unit_cost_6dp ?? null);
+    const cost = i === 0 && study ? study.materialCost === null ? NaN : study.materialCost + Number(extra)
+      : quantity * unitCost;
     const total = Number((unit * quantity).toFixed(2));
     const valid = !!entry.description.trim() && quantity > 0 && Number.isFinite(total)
       && /^\d+(\.\d{1,2})?$/.test(chosen) && !lookup.isFetching;
-    return { item, suggested, chosen, unit, total, valid, cost: quantity * cost, lookup };
+    return { item, suggested, chosen, unit, total, valid, cost, unitCost, lookup };
   });
   const subtotal = priced.reduce((sum, p) => sum + p.total, 0);
   const cost = priced.reduce((sum, p) => sum + p.cost, 0);
   const margin = subtotal > 0 && Number.isFinite(cost) ? (subtotal - cost) / subtotal * 100 : null;
+  const target = study && study.targetMargin !== null && study.materialCost !== null
+    ? priceStudy(study.materialCost + Number(extra), study.quantity, undefined, {by: "margin", value: String(study.targetMargin)})
+    : undefined;
   const checking = priced.some((p) => p.lookup.isFetching);
   const priceApproval = priced.some((p) => p.lookup.data?.requires_pricing_approval || p.lookup.data?.below_margin_floor);
   const complete = priced.every((p) => p.valid);
   const today = todayIsoDate();
   const issue = !customer ? "Choose a customer." : validUntil < today ? "Choose a current or future date."
+    : study && shipDate && shipDate < today ? "Choose today or a future ship date."
+    : study && extra && (!/^\d+(\.\d{1,2})?$/.test(extra) || !Number.isFinite(Number(extra))) ? "Enter other costs in dollars and cents."
     : checking ? "Checking prices…" : !complete ? "Include a description, positive quantity and unit price on every line." : "";
   const update = (index: number, change: Partial<QuoteEntry>) => {
     setError("");
@@ -123,6 +136,8 @@ export function SalesQuoteEditor({ tenant, company, source, live, canAddItems, c
       line_no: (i + 1) * 10, description: entry.description.trim(), item_id: entry.part || undefined,
       qty: entry.quantity, unit: normalizeOrderUnit(entry.unit), unit_price: priced[i].unit.toFixed(2),
       line_total: priced[i].total.toFixed(2), taxable: true,
+      ...(i === 0 && study ? revisionLine(study, extra, shipDate) : !live && Number.isFinite(priced[i].unitCost)
+        ? { configuration_json: { estimated_unit_cost: priced[i].unitCost.toFixed(6) } } : {}),
     }));
     const subject = title.trim() || lines[0].description + (lines.length > 1 ? ` + ${lines.length - 1} more` : "");
     const payload = {
@@ -233,6 +248,14 @@ export function SalesQuoteEditor({ tenant, company, source, live, canAddItems, c
           </label>
           {live && <label className="sq-field">Quote number<input className="input" value={reference} placeholder="Automatic" onChange={(e) => setReference(e.target.value)} /></label>}
         </div>
+        {study && <div className="sq-account sq-change">
+          <div><strong>{study.partId} · Rev {study.fromRevision} → {study.toRevision}</strong>
+            <small>New build · {study.quantity} {study.unit}</small>
+          </div>
+          <label className="sq-field">Requested ship date
+            <input type="date" className="input" value={shipDate} min={today} onChange={(e) => setShipDate(e.target.value)}/>
+          </label>
+        </div>}
         {source === "design" && drawings.length > 0 && (
           <label className="sq-field">Catalog drawings
             <select className="input" data-testid="quote-drawing" value={entries[0].part} onChange={(e) => {
@@ -255,27 +278,27 @@ export function SalesQuoteEditor({ tenant, company, source, live, canAddItems, c
           const fromDrawing = item?.cad_file || item?.cad_part_id;
           return <div className="sq-line" role="group" aria-label={`Line ${i + 1}`} key={i}>
             <label className="sq-field sq-product">Item
-              <select className="input" data-testid={`quote-item-${i}`} value={entry.part} onChange={(e) => update(i, makeEntry(items.find((it) => it.id === e.target.value), entry.quantity))}>
+              <select className="input" data-testid={`quote-item-${i}`} disabled={!!study && i === 0} value={entry.part} onChange={(e) => update(i, makeEntry(items.find((it) => it.id === e.target.value), entry.quantity))}>
                 <option value="">Custom description</option>
                 {items.map((it) => <option key={it.id} value={it.id}>{it.sku || it.id} · {it.name}</option>)}
               </select>
             </label>
             <label className="sq-field">Qty · {normalizeOrderUnit(entry.unit)}
-              <input className="input" inputMode="decimal" value={entry.quantity} onChange={(e) => update(i, { quantity: e.target.value })} data-testid={`quote-qty-${i}`}/>
+              <input className="input" inputMode="decimal" readOnly={!!study && i === 0} value={entry.quantity} onChange={(e) => update(i, { quantity: e.target.value })} data-testid={`quote-qty-${i}`}/>
             </label>
             <label className="sq-field">Unit price
               <input className="input" inputMode="decimal" data-testid={`quote-price-${i}`} placeholder={lookup.isFetching ? "Checking…" : "0.00"}
                 value={chosen} onChange={(e) => update(i, { price: e.target.value })}/>
             </label>
             <div className="sq-field sq-money">Amount<strong>{valid ? formatMoney(total) : "—"}</strong></div>
-            <button type="button" className="btn sq-remove" disabled={entries.length < 2} aria-label={`Remove line ${i + 1}`}
+            <button type="button" className="btn sq-remove" disabled={entries.length < 2 || (!!study && i === 0)} aria-label={`Remove line ${i + 1}`}
               onClick={() => setEntries(entries.filter((_, j) => i !== j))}><Trash2 size={14} /></button>
             <input aria-label={`Description ${i + 1}`} placeholder="Description shown on the quote" className="input sq-description" value={entry.description}
               onChange={(e) => update(i, { description: e.target.value })} />
             {!item && live && canAddItems && <div className="sq-source">
               <button type="button" className="btn-link" onClick={() => setNewItemFor(i)}>+ New catalog item</button>
             </div>}
-            {item && <div className="sq-source">
+            {item && (!study || i > 0) && <div className="sq-source">
               {lookup.isError ? <span>Price check unavailable. Confirm the price or <button type="button" className="btn-link" onClick={() => void lookup.refetch()}>try again</button>.</span>
                 : entry.price !== null && suggested && Number(entry.price) !== Number(suggested) ? <button type="button" className="btn-link" onClick={() => update(i, { price: null })}>Use {formatMoney(suggested)} per unit</button>
                   : lookup.data?.price_list_id ? <span>{lookup.data.price_list_id} · {formatMoney(lookup.data.list_price)} list</span> : suggested ? <span>Catalog price</span> : null}
@@ -294,11 +317,22 @@ export function SalesQuoteEditor({ tenant, company, source, live, canAddItems, c
         <small>{entries.length} {entries.length === 1 ? "item" : "items"} · before tax</small>
         <div className="sq-margin">
           <h3><LockKeyhole size={13} /> Internal estimate</h3>
+          {study && <>
+            <dl><dt>Materials · Rev {study.toRevision}</dt><dd>{study.materialCost !== null ? formatMoney(study.materialCost) : "Unknown"}</dd></dl>
+            <label className="sq-field sq-extra">Other costs for this batch
+              <input className="input" inputMode="decimal" placeholder="Labor, setup, freight…" value={extra} onChange={e => setExtra(e.target.value)}/>
+            </label>
+          </>}
           <dl>
-            <dt>Cost</dt><dd>{Number.isFinite(cost) && complete ? formatMoney(cost) : "—"}</dd>
-            <dt>Gross profit</dt><dd>{Number.isFinite(cost) && complete ? formatMoney(subtotal - cost) : "—"}</dd>
-            <dt>Margin</dt><dd>{margin !== null && complete ? `${margin.toFixed(1)}%` : "—"}</dd>
+            <dt>{study ? "Known costs" : "Cost"}</dt><dd>{Number.isFinite(cost) && complete ? formatMoney(cost) : "—"}</dd>
+            <dt>{study ? "After costs" : "Gross profit"}</dt><dd>{Number.isFinite(cost) && complete ? formatMoney(subtotal - cost) : "—"}</dd>
+            <dt>{study ? "Est. margin" : "Margin"}</dt><dd>{margin !== null && complete ? `${margin.toFixed(1)}%` : "—"}</dd>
           </dl>
+          {study && target?.unitPrice && target.unitPrice !== priced[0]?.chosen &&
+            <button type="button" className="btn-link sq-reprice" onClick={() => update(0, {price: target.unitPrice})}>
+              Use {formatMoney(target.unitPrice)} each for {study.targetMargin}% on this build
+            </button>}
+          {study && !extra && <small>Excludes labor, setup and freight.</small>}
           {priceApproval && <p className="sq-warning">Check pricing approval before offering these terms.</p>}
           {entries.some((e) => !e.part && e.description) && <small>Custom lines need a catalog item to fulfill an order.</small>}
         </div>
