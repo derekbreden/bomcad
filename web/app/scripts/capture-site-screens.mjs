@@ -440,7 +440,7 @@ try {
     settle: 600,
   });
 
-  await sequence(["cad-compare", "cad-overlap", "cad-thickness"],
+  await sequence(["cad-compare", "cad-overlap", "cad-thickness", "cad-fit-ticket", "cad-correction", "cad-verified"],
     "engineering/parts?tab=compare", null, "cad", async (page, record, viewport) => {
       const dialog = page.getByRole("dialog", { name: "Compare revisions" });
       await dialog.getByTestId("compare-motor-bracket").click();
@@ -459,6 +459,28 @@ try {
       await dialog.locator(".revision-fit dl").waitFor();
       await reveal(".revision-detail");
       await record("cad-thickness");
+      await dialog.getByRole("button", { name: /carriage.*Moved/i }).click();
+      await dialog.getByRole("button", { name: "Request fit review" }).click();
+      await dialog.getByLabel("Note for the reviewer").fill("Keep the new cover and restore clearance over the base plate.");
+      await dialog.getByRole("button", { name: "Create review ticket" }).click();
+
+      const ticket = page.getByTestId("issue-detail-drawer");
+      await ticket.getByText("150 mm³ overlap", { exact: true }).waitFor();
+      await record("cad-fit-ticket");
+      await ticket.getByRole("button", { name: "Check a correction" }).click();
+      const correction = page.getByRole("dialog", { name: /Check a correction/ });
+      await correction.getByRole("button", { name: "Compare corrected bracket" }).click();
+      await correction.getByLabel("Verification note").fill("The carriage is 2 mm higher and clears the plate.");
+      await page.waitForFunction(() => document.querySelector(".revision-stage bomcad-viewer")?.layers?.size > 0);
+      const verify = correction.getByRole("button", { name: "Record verification" });
+      await verify.scrollIntoViewIfNeeded();
+      await record("cad-correction");
+      await verify.click();
+      await ticket.getByRole("button", { name: "Approve revision" }).click();
+      await ticket.locator("textarea").first().fill("Release the new carriage position.");
+      await ticket.getByTestId("issue-transition-confirm-btn").click();
+      await ticket.getByRole("button", { name: "Reopen" }).waitFor();
+      await record("cad-verified");
     });
 
   await pair("books-checkbook", "books/banking", cedarRidge);

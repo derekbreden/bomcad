@@ -174,11 +174,14 @@ WORKFLOWS = {
     "compare-revisions": Workflow(
         "cad", "Compare CAD revisions", "Will the new position still fit?",
         "Compare STEP, STL or GLB files in their original coordinates. Try the motor bracket below or choose two files of your own. Your files stay on this device.",
-        "3d cad compare comparison changes design review diff STEP STP STL GLB solidworks interference collision overlap clearance fit geometry measurements",
+        "3d cad compare comparison changes design review diff STEP STP STL GLB solidworks interference collision overlap clearance fit geometry measurements ticket verification correction",
         (
             ("cad-compare", "What moved?", "Choose Compare motor bracket. The ten solids pair by name. The carriage moved 14 mm along X and 1.5 mm down, from orange to blue. With your own files, check the matches and pair any renamed solids you recognize."),
             ("cad-overlap", "Where did the gap go?", "Select the carriage and choose Isolate pair. In revision A the carriage cleared the base plate by 1 mm. Dropping it 1.5 mm puts it 0.5 mm into the plate. The two parts now overlap by 150 mm³."),
             ("cad-thickness", "What changed shape?", "Select the cover. Its footprint stayed at 50 × 70 mm, but it grew from 3 to 3.75 mm thick. That adds 2,625 mm³ of material. Check the drawing for tight tolerances and choose Save report to keep these measurements."),
+            ("cad-fit-ticket", "Send the clash to Tickets", "Select the carriage again and choose Request fit review. Keep 1 mm as the minimum, ask the reviewer to keep the thicker cover and choose Create review ticket. The ticket records the two solids, model fingerprints and measurements. The files stay on your device."),
+            ("cad-correction", "Does revision C fit?", "Choose Check a correction, then Compare corrected bracket. Revision C keeps the thicker cover and the 14 mm shift. It lifts the carriage 2 mm, leaving a 1.5 mm gap. Enter a note and choose Record verification."),
+            ("cad-verified", "Approve the correction", "In the sample you’re also the project lead. Choose Approve revision and record your decision. The ticket keeps all three measurements, the verification and the approval."),
         ),
         start="compare",
     ),

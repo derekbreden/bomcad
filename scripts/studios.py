@@ -149,8 +149,10 @@ def workflows_page():
 </main>"""
 
 
-def bracket_link():
-    return '<a class="text-link" href="../try/step/bracket.step" download="bracket.step">Download the practice bracket</a>'
+def bracket_link(revision=""):
+    file = "bracket.step" if revision in ("", "A") else f"bracket-{revision.lower()}.step"
+    label = f"Download {revision} (.step)" if revision else "Download the practice bracket"
+    return f'<a class="text-link" href="../try/step/{file}" download="{file}">{label}</a>'
 
 
 def try_it(key, *, bracket=False):
@@ -158,10 +160,7 @@ def try_it(key, *, bracket=False):
     action = STARTS[key]["action"]
     button = f'<a class="button" href="{link}">{escape(action)} <span aria-hidden="true">→</span></a>'
     if bracket or key == "compare":
-        files = bracket_link() if bracket else (
-            '<a class="text-link" href="../try/step/bracket.step" download="bracket.step">Download A (.step)</a>'
-            '<a class="text-link" href="../try/step/bracket-b.step" download="bracket-b.step">Download B (.step)</a>'
-        )
+        files = bracket_link() if bracket else bracket_link("A") + bracket_link("B")
         return f'<div class="actions">{button}{files}</div><p class="free">No sign-up or installation</p>'
     return button + '<p class="free">Temporary sample · No sign-up</p>'
 
@@ -214,6 +213,9 @@ CROPS = {
     "cad-compare": (100, 66, 1400, 868),
     "cad-overlap": (100, 297, 1400, 581),
     "cad-thickness": (100, 297, 1400, 581),
+    "cad-fit-ticket": (700, 0, 900, 690),
+    "cad-correction": (100, 60, 1400, 880),
+    "cad-verified": (700, 0, 900, 950),
     "cad-step-cover": (250, 120, 1100, 760),
     "example-redstone": (286, 58, 1300, 610),
     "ops-shop": (286, 58, 1300, 534),
@@ -227,6 +229,7 @@ def screenshot(file, alt, *, full=False, eager=False, prefix="../"):
     trim = {
         "software-board": 202, "books-checkbook": 54, "jobs": 54, "cad-step": 105, "cad-step-cover": 86,
         "cad-compare": 116, "cad-overlap": 156, "cad-thickness": 172,
+        "cad-correction": 158, "cad-verified": 93,
     }.get(file, 0)
     path = f"{prefix}images/app/{file}"
     loading = 'fetchpriority="high"' if eager else 'loading="lazy"'
@@ -255,6 +258,8 @@ SCENE_START = {
 def sample_link(file, current):
     if file == "cad-step":
         return " " + bracket_link()
+    if file == "cad-correction":
+        return " " + bracket_link("C")
     start = SCENE_START.get(file)
     if not start or start == current:
         return ""
