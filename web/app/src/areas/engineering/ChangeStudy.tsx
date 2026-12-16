@@ -28,11 +28,19 @@ import { fitProblem } from "../issues/engineeringReview";
 import type { MachineTime } from "./machineTime";
 import "./changeStudy.css";
 
+export const monitorMountExample = {
+  bom: "BOM-SP-UNIT-01",
+  component: "SP-CLAMP-01",
+  solid: "SP-CLAMP-01 Mount",
+  units: 20,
+};
+
 type Props = {
   bom: BomRecord;
   data: BuildData;
   sources: BatchSources;
   selected?: string;
+  initialMovingSolid?: string;
   components: BomLineRecord[];
   buildQty: number;
   canDraft: boolean;
@@ -123,7 +131,7 @@ const describe = (id: string, data: BuildData) => {
   return name && name !== id ? id + " · " + name : id;
 };
 
-export function ChangeStudy({ bom, selected, data: input, sources, components, buildQty, canDraft, canQuote, onClose, onDraft }: Props) {
+export function ChangeStudy({ bom, selected, initialMovingSolid, data: input, sources, components, buildQty, canDraft, canQuote, onClose, onDraft }: Props) {
   const { activeTenant, activeTenantObj, liveAuthenticated, navigate } = useAppState();
   const client = useQueryClient();
   const data = useMemo(() => {
@@ -436,7 +444,8 @@ export function ChangeStudy({ bom, selected, data: input, sources, components, b
         {!model && measurement &&
           <p>Recorded clearance · {measurement} <button type="button" className="btn-link" onClick={() => setMeasurement("")}>Remove</button></p>}
         {model && !plate && <LinkedModelSpacing key={[model.file_id, source, target, qty].join("/")} file={model}
-          pair={pair} recorded={measurement || undefined} saved={layout} onChange={setMeasurement} />}
+          pair={pair} initialMovingSolid={!pair && part === selected && !changed ? initialMovingSolid : undefined}
+          recorded={measurement || undefined} saved={layout} onChange={setMeasurement} />}
         <label>Reason for the change
           <textarea className="input" rows={2} value={note} onChange={event => setNote(event.target.value)} />
         </label>

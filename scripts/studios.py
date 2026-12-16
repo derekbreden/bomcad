@@ -448,7 +448,7 @@ def tour_page(slug):
         entry = eco_review() + f'<div class="actions">{workspace_entry(start, tour.workspace)}</div>'
     elif slug == "change-preview":
         entry = f"""<div class="actions">
-      <a class="button" href="../{trial(start)}">Open the bracket example</a>
+      <a class="button" href="../{trial(start)}&amp;example=bracket">Open the bracket example</a>
       {workspace_entry(start)}
       <a class="text-link" href="../{invitation(start)}#get">Set up Bomcad</a>
     </div>

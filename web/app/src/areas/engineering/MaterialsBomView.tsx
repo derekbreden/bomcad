@@ -22,7 +22,7 @@ import type {
   VendorRecord,
 } from "../../types/domain";
 import type { MultiPlantPartDto } from "../operations/InventoryRemnantsView";
-import { ChangeStudy, changeableLines } from "./ChangeStudy";
+import { ChangeStudy, changeableLines, monitorMountExample } from "./ChangeStudy";
 import { BuildQueue } from "./BuildQueue";
 import "./bomEditor.css";
 import { buildPlan, componentUsage, coveredAssemblies, materialCost, materialQty, standardCost, type BomExplosionLine, type PartStock, type PlantStock } from "./buildPlan";
@@ -172,7 +172,7 @@ export function MaterialsBomView() {
   const [selectedBomId, setSelectedBomId] = useState<string>("");
   const [bomSelectionTouched, setBomSelectionTouched] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [study, setStudy] = useState<{ tenant: string; component?: string }>();
+  const [study, setStudy] = useState<{ tenant: string; component?: string; mountExample?: boolean }>();
   const [poModalOpen, setPoModalOpen] = useState(false);
   const [queueTenant, setQueueTenant] = useState("");
   const queueOpen = !!queueTenant && queueTenant === activeTenant;
@@ -272,17 +272,22 @@ export function MaterialsBomView() {
     if (tab === "where-used") setWhereUsedOpen(true);
     if (tab === "change") {
       setQueueTenant("");
-      const bom = consumeNavHint("bomcad.materials.assembly");
+      const example = consumeNavHint("bomcad.materials.example");
+      const mountExample = example === "bracket" && inBrowserSample && activeTenantObj?.business_profile === "hardware_d2c";
+      const assembly = consumeNavHint("bomcad.materials.assembly");
+      const component = consumeNavHint("bomcad.materials.component");
+      const bom = mountExample ? monitorMountExample.bom : assembly;
       if (bom) {
         setSelectedBomId(bom);
         setBomSelectionTouched(true);
       }
-      setStudy({ tenant: activeTenant, component: consumeNavHint("bomcad.materials.component") || undefined });
+      setStudy({ tenant: activeTenant,
+        component: mountExample ? monitorMountExample.component : component || undefined, mountExample });
     }
   });
 
-  usePageAddress(activeTenant, "#engineering/materials" +
-    (queueOpen ? "?tab=builds" : study?.tenant === activeTenant ? "?tab=change" : ""));
+  const changeTab = study?.tenant === activeTenant ? "?tab=change" + (study.mountExample ? "&example=bracket" : "") : "";
+  usePageAddress(activeTenant, "#engineering/materials" + (queueOpen ? "?tab=builds" : changeTab));
 
   const itemById = useMemo(() => {
     const map = new Map<string, ItemRecord>();
@@ -338,6 +343,7 @@ export function MaterialsBomView() {
     [liveBomEntries, preferredBom?.id, selectedBomId],
   );
   const activeBom = activeBomEntry?.data ?? null;
+  const mountStudy = study?.mountExample && activeBom?.id === monitorMountExample.bom;
   const buildKey = ["bom-build-quantity", activeTenant, activeCompany, activeBom?.id] as const;
   const { data: buildQty = 1 } = useQuery<number>({
     queryKey: buildKey,
@@ -902,9 +908,10 @@ export function MaterialsBomView() {
       </div>
       {study?.tenant === activeTenant && activeBom && studyLines?.length && !bomLoading ? (
         <ChangeStudy
-          key={activeTenant + ":" + activeBom.id}
+          key={activeTenant + ":" + activeBom.id + (mountStudy ? ":mount" : "")}
           bom={activeBom}
-          buildQty={buildQty}
+          buildQty={mountStudy ? monitorMountExample.units : buildQty}
+          initialMovingSolid={mountStudy ? monitorMountExample.solid : undefined}
           data={planData}
           sources={{ boms: liveBoms, items: liveItems,
             stock: !multiPlantQuery.isError && !multiPlantQuery.isFetching && activeCompany === activeBom.company &&

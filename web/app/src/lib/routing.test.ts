@@ -114,6 +114,16 @@ describe("page addresses", () => {
       .toEqual({ "bomcad.mes.focusWorkOrderId": "WO-MH-3001", "bomcad.mes.viewMode": "table" });
   });
 
+  it("opens the bracket example only from its explicit change preview address", () => {
+    const materials = "#engineering/materials?tab=";
+    expect(resolveRouteTarget(materials + "change&example=bracket").navHints).toEqual({
+      "bomcad.materials.tab": "change",
+      "bomcad.materials.example": "bracket",
+    });
+    expect(resolveRouteTarget(materials + "change").navHints).toEqual({ "bomcad.materials.tab": "change" });
+    expect(resolveRouteTarget(materials + "builds&example=bracket").navHints).toEqual({ "bomcad.materials.tab": "builds" });
+  });
+
   it("opens the saved calendar or visit, including encoded crew names and invoice numbers", () => {
     expect(resolveRouteTarget("#work/jobs?day=2026-12-16&crew=North+%26+West").navHints)
       .toEqual({ "bomcad.work.calendarDate": "2026-12-16", "bomcad.work.calendarCrew": "North & West" });

@@ -7,6 +7,7 @@ import { resolveRouteTarget } from "../../lib/routing";
 import { emitNavHints } from "../../lib/navHints";
 import { todayIsoDate } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
+import type { BusinessProfile } from "../../types/domain";
 import { MaterialsBomView } from "./MaterialsBomView";
 import { ChangesEcoView } from "./ChangesEcoView";
 import { nextRevisionLabel } from "./ecoDraft";
@@ -32,7 +33,8 @@ function Engineering({ returned }: { returned?: QuoteStudy }) {
   return destination === "eng.eco" ? <ChangesEcoView /> : <MaterialsBomView />;
 }
 
-function setup({ edit = true, price = "2.50", missingOrders = false, sales = false, list = "19.75" } = {}, returned?: QuoteStudy) {
+function setup({ edit = true, price = "2.50", missingOrders = false, sales = false, list = "19.75",
+  profile = "enterprise_mfg" as BusinessProfile } = {}, returned?: QuoteStudy) {
   const writes: unknown[] = [];
   const ticket = returned && { key: returned.ticketId, company: returned.company, status: "returned",
     custom_fields: { change_study: returned } };
@@ -74,7 +76,7 @@ function setup({ edit = true, price = "2.50", missingOrders = false, sales = fal
     }
     return ok({});
   });
-  renderLive("fabrication", "enterprise_mfg", <Engineering returned={returned} />, {
+  renderLive("fabrication", profile, <Engineering returned={returned} />, {
     capabilities: { can_edit_engineering_master: edit, can_write_sales: sales },
   });
   return writes;
@@ -120,12 +122,14 @@ it.each([["C", "D"], ["Z", "AA"], ["AZ", "BA"], ["AA", "AB"], ["009", "010"], ["
   },
 );
 
-it("makes a study link usable in read-only mode, without silently repricing unknown parts or promising unavailable orders", async () => {
-  const { destination, navHints } = resolveRouteTarget("#engineering/materials?tab=change");
+it.each(["", "&example=bracket"])("keeps workspace study defaults and unknown costs on the change link (%s)", async suffix => {
+  const { destination, navHints } = resolveRouteTarget("#engineering/materials?tab=change" + suffix);
   expect(destination).toBe("eng.materials");
   emitNavHints(navHints!);
-  const writes = setup({ edit: false, price: "", missingOrders: true });
+  const writes = setup({ edit: false, price: "", missingOrders: true, profile: "hardware_d2c" });
   const drawer = await screen.findByRole("dialog", { name: "Preview change" });
+  expect(within(drawer).getByLabelText("Study batch")).toHaveValue(1);
+  expect(within(drawer).getByLabelText("Current component")).toHaveDisplayValue("CORE");
   change("Proposed quantity", "3");
   expect(drawer).toHaveTextContent("Cost pending");
   expect(drawer).not.toHaveTextContent("$0.00");

@@ -429,8 +429,10 @@ export function resolveRouteTarget(
       navHints: { ["bomcad.parts." + tab]: hint } };
   }
   if (sales === "eng.materials" && (tab === "change" || tab === "builds")) {
+    const example = queryParams.get("example");
     return { destination: "eng.materials", area: "engineering", tenant, rawPath: cleaned,
-      navHints: { "bomcad.materials.tab": tab } };
+      navHints: { "bomcad.materials.tab": tab,
+        ...(tab === "change" && example === "bracket" && { "bomcad.materials.example": example }) } };
   }
   const project = queryParams.get("project")?.trim();
   const ticket = /^work\/issues\/([^/]+)$/i.exec(path)?.[1];

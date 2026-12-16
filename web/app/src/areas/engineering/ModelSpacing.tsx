@@ -34,6 +34,7 @@ interface Props {
   pair?: boolean;
   saved?: LayoutRecord;
   recorded?: string;
+  initialMovingSolid?: string;
   load: () => Promise<ArrayBuffer>;
   onChange?: (text: string | null, record?: LayoutRecord) => void;
 }
@@ -43,7 +44,7 @@ export function alignment(distance: number) {
     "Each core sits " + amount(Math.abs(distance) / 2) + " mm off its clamp holes";
 }
 
-export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, pair = false }: Props) {
+export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, initialMovingSolid, pair = false }: Props) {
   const [opened, setOpened] = useState(false);
   const [layout, setLayout] = useState<Layout>();
   const [move, setMove] = useState<Move>();
@@ -75,8 +76,11 @@ export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, pa
         if (data.layout) {
           setLayout(data.layout);
           const previous = opening.current.layout;
+          const base = data.layout.move;
+          const selected = !pair && initialMovingSolid ? data.layout.names.indexOf(initialMovingSolid) : -1;
+          const initial = selected >= 0 && selected !== base.fixed ? { ...base, moving: selected } : base;
           const start = previous && previous.fileId === fileId && previous.pair === pair && sameSolids(data.layout, previous)
-            ? previous.move : data.layout.move;
+            ? previous.move : initial;
           setDistance(String(origin + start.distance));
           setMove(start);
         }
@@ -90,7 +94,7 @@ export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, pa
       cancelled = true;
       worker.current?.terminate();
     };
-  }, [opened, load, pair, origin, fileId]);
+  }, [opened, load, pair, origin, fileId, initialMovingSolid]);
 
   useEffect(() => {
     if (!move || !worker.current) return;
