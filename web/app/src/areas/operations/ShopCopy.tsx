@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Download } from "lucide-react";
 import { workLink } from "../../kept/link";
 import { saveFile } from "../../kept/save";
+import { OpenInWorkspace } from "../../kept/OpenInWorkspace";
 import { ShareWork } from "../../kept/ShareWork";
 import { useAppState } from "../../state/AppStateContext";
 import { keepMachiningQuote } from "./keepMachiningQuotes";
@@ -40,11 +41,14 @@ export function ShopCopy({ quote, status, review }: { quote: string; status: str
     }
   };
   if (kept.isError) return null;
-  return <div className="drawer-actions-row">
-    <button type="button" className="btn" disabled={!kept.data || making} onClick={() => void download()}>
-      <Download size={14} /> {making ? "Preparing shop copy…" : "Shop copy"}
-    </button>
-    <ShareWork link={kept.data?.link} title={"Quote " + quote} subtitle="Shop copy with costs" noun="quote"
-      codeOpen={codeOpen} onCodeOpen={setCodeOpen} />
-  </div>;
+  return <>
+    <div className="drawer-actions-row">
+      <button type="button" className="btn" disabled={!kept.data || making} onClick={() => void download()}>
+        <Download size={14} /> {making ? "Preparing shop copy…" : "Shop copy"}
+      </button>
+      <ShareWork link={kept.data?.link} title={"Quote " + quote} subtitle="Shop copy with costs" noun="quote"
+        codeOpen={codeOpen} onCodeOpen={setCodeOpen} />
+    </div>
+    {kept.data && <OpenInWorkspace kind={machiningQuotes} work={kept.data.work} />}
+  </>;
 }

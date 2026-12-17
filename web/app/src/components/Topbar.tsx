@@ -1,6 +1,6 @@
 import { inBrowserSample, personalStockCompany } from "../lib/browserSample";
 import { carriedWorkUnread } from "../lib/carriedWork";
-import { sampleDownload, studioFor } from "../lib/studios";
+import { sampleCompanies, sampleDownload, studioFor } from "../lib/studios";
 import { subscribeYourStock, yourStock, yourStockNotice, yourStockStatus } from "../lib/yourStock";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { HardDrive, Info, Moon, PanelLeft, PanelRight, Rows3, Search, Sun, Terminal, User, UserCheck } from "lucide-react";
@@ -126,8 +126,10 @@ export function Topbar({ offlineSync, isColdStartGate = false, onOpenBackupResto
   const kept = ownStock && (stockStatus === "ready" || stockStatus === "elsewhere");
   const notice = carriedWorkUnread() ? "This link couldn’t be opened. Ask for the PDF or a new link."
     : ownStock ? yourStockNotice() : "";
-  const sampleLabel = kept ? "" : "Temporary sample";
-  const sampleHint = kept ? undefined : "Changes clear when you reload or leave the sample";
+  const keepsQuotes = inBrowserSample && activeTenant === sampleCompanies.hardware_d2c.slug;
+  const sampleLabel = kept ? "" : keepsQuotes ? "Sample" : "Temporary sample";
+  const sampleHint = kept ? undefined : keepsQuotes ? "Quotes stay on this computer. Other changes clear when you reload."
+    : "Changes clear when you reload or leave the sample";
 
   return <>
     <header className="topbar">
