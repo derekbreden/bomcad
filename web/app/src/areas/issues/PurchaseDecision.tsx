@@ -6,7 +6,7 @@ import { inBrowserSample } from "../../lib/browserSample";
 import { formatLocalTimestamp, triggerBlobDownload } from "../../lib/format";
 import { cost, currentApproval, signedSteps, supplierRevision, total, type Offer, type PurchaseEntry } from "./purchase";
 import { PurchaseFields, purchaseDraft, purchaseFields } from "./PurchaseFields";
-import { purchaseCopy } from "./purchaseCopy";
+import { purchaseCopy, type PurchaseCopyAudience } from "./purchaseCopy";
 import { PurchaseTiming } from "./PurchaseTiming";
 import { workBoard } from "./work";
 
@@ -130,18 +130,19 @@ export function PurchaseDecision({ issue, offer, tenant, edit, refresh, budget, 
   const combined = others.filter(item => item.status !== "committed")
     .reduce((sum, item) => sum + item.amount_cents, pending ? total(offer) : 0);
 
-  async function download() {
+  async function download(audience: PurchaseCopyAudience) {
     setBusy(true);
     setError("");
     try {
       const result = await workBoard.getIssue(tenant, issue.key);
-      const page = purchaseCopy(result.issue, issue, inBrowserSample);
+      const page = purchaseCopy(result.issue, issue, inBrowserSample, audience);
       if (!page) {
         setError("The request changed. Review the current decision before downloading.");
         refresh();
         return;
       }
-      triggerBlobDownload(new Blob([page], { type: "text/html;charset=utf-8" }), issue.key + "-request-" + revision + "-approval.html");
+      const name = audience === "internal" ? "internal-decision" : "approval";
+      triggerBlobDownload(new Blob([page], { type: "text/html;charset=utf-8" }), issue.key + "-request-" + revision + "-" + name + ".html");
     } catch {
       setError("Couldn’t verify the current approval. Reconnect and try again.");
     } finally {
@@ -180,9 +181,10 @@ export function PurchaseDecision({ issue, offer, tenant, edit, refresh, budget, 
     {edit && draft && <button type="button" className="btn purchase-edit" onClick={() => edit()}><PenLine size={13} /> Edit request</button>}
     {current.length > 0 && <Signatures entries={current} />}
     {approved && <div className="work-row">
-      <button type="button" disabled={busy} className="btn btn-primary" onClick={() => void download()}>
-        <Download size={14} /> Download approval</button>
-      <small>Supplier terms and approval only</small>
+      <button type="button" disabled={busy} className="btn btn-primary" onClick={() => void download("internal")}>
+        <Download size={14} /> Save internal decision</button>
+      <button type="button" disabled={busy} className="btn" onClick={() => void download("supplier")}>
+        <Download size={14} /> Download supplier approval</button>
       {error && <span role="alert">{error}</span>}
     </div>}
     {replacement && ((approved && compare) || (draft && edit && last?.action === "Reopen")) &&

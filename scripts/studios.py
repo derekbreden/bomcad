@@ -182,7 +182,7 @@ def try_it(key):
     if key in ("billing", "capex"):
         label, note, setup = {
             "billing": ("Try a completed visit", "Temporary records in your browser.", "Get the desktop app"),
-            "capex": ("Open the lift request", "An editable sample in your browser. Your decision stays in the sample.", "Set up Bomcad"),
+            "capex": ("Open the lift request", "Temporary sample records with downloadable copies.", "Set up Bomcad"),
         }[key]
         sample = record_options([(link, label, note)])
         return sample + f'''
@@ -271,7 +271,7 @@ CROPS = {
     "capital-decision": (701, 0, 899, 756),
     "capital-comparison": (701, 0, 899, 657),
     "capital-budget": (701, 345, 899, 613),
-    "capital-signed": (701, 0, 899, 879),
+    "capital-signed": (880, 0, 720, 879),
     "software-duplicate": (500, 0, 1100, 745),
     "software-investigation": (500, 0, 1100, 806),
     "software-backlog": (283, 58, 1300, 815),
@@ -312,7 +312,7 @@ def screenshot(file, alt, *, full=False, eager=False, prefix="../"):
         "software-board": 202, "books-checkbook": 54, "books-reconcile": 180, "books-matched-check": 200,
         "jobs": 54, "cad-step": 105, "cad-step-cover": 86,
         "cad-compare": 116, "cad-adapter-stock": 170, "cad-overlap": 156, "cad-thickness": 172,
-        "cad-correction": 158, "cad-verified": 93,
+        "cad-correction": 158, "cad-verified": 93, "capital-signed": 160,
     }.get(file, 0)
     path = f"{prefix}images/app/{file}"
     loading = 'fetchpriority="high"' if eager else 'loading="lazy"'
@@ -426,26 +426,40 @@ def eco_review():
     </section>"""
 
 
+def workflow_tool(tool, heading):
+    return f"""<div data-public-workflow="{escape(tool)}">
+    <p class="tool-opening" role="status">Opening {escape(heading.lower())}…</p>
+  </div>
+  <noscript><p>Turn on JavaScript to use this tool.</p></noscript>"""
+
+
 def tour_page(slug):
     tour = WORKFLOWS[slug]
     key = tour.studio
     studio = STUDIOS[key]
     start = tour.start or key
     lead = tour.summary
-    if tour.tool:
+    if tour.tool and not tour.steps:
         return f"""<main id="content" class="tool-page">
   <header class="tool-intro">
     <h1>{escape(tour.heading)}</h1>
     <p>{escape(lead)}</p>
   </header>
-  <div data-public-workflow="{escape(tour.tool)}">
-    <p class="tool-opening" role="status">Opening {escape(tour.heading.lower())}…</p>
-  </div>
-  <noscript><p>Turn on JavaScript to use this tool.</p></noscript>
+  {workflow_tool(tour.tool, tour.heading)}
 </main>"""
 
+    before_steps = ""
     if slug == "engineering-change-orders":
         entry = eco_review() + f'<div class="actions">{workspace_entry(start, tour.workspace)}</div>'
+    elif slug == "capital-requests":
+        entry = f'<p class="actions"><a class="text-link" href="../{trial(start)}">Open the worked lift request</a></p>'
+        before_steps = f"""
+  {workflow_tool(tour.tool, "the decision form")}
+  <section class="tour-intro">
+    <h2>Would you still approve the lift?</h2>
+    <p class="lead">Truck 6 needs a new lift by Monday. Compare two bids from the same supplier and see how the fleet budget changes.</p>
+    {try_it(start)}
+  </section>"""
     elif slug == "change-preview":
         entry = f"""<div class="actions">
       <a class="button" href="../{trial(start)}&amp;example=bracket">Open the bracket example</a>
@@ -518,7 +532,7 @@ def tour_page(slug):
     <summary>Walk through a second-core revision</summary>{steps}
   </details>"""
     return f"""<main id="content" class="wrap tone-{key}">
-  {intro}{steps}
+  {intro}{before_steps}{steps}
   {pathways(key, slug, start)}
 </main>"""
 
@@ -576,7 +590,7 @@ def samples_page():
 def write_pages(docs, page):
     routes = []
 
-    def publish(path, title, description, body, current=None, image="eng-3d-studio", route=None, tool=False):
+    def publish(path, title, description, body, current=None, image="eng-3d-studio", route=None, tool=False, steps=False):
         out = docs / path
         out.mkdir(exist_ok=True)
         prefix = "../" if path else ""
@@ -587,10 +601,13 @@ def write_pages(docs, page):
 <meta property="og:image" content="https://bomcad.com/images/app/{image}-light.webp">
 """
         if tool:
-            extra += f'<!-- Public workflow assets -->\n<!-- End public workflow assets -->\n<link rel="stylesheet" href="{prefix}public-workflow.css">'
+            extra += '<!-- Public workflow assets -->\n<!-- End public workflow assets -->\n'
+        standalone = tool and not steps
+        if standalone:
+            extra += f'<link rel="stylesheet" href="{prefix}public-workflow.css">'
         else:
             extra += f'<link rel="stylesheet" href="{prefix}studios.css">\n<script type="module" src="{prefix}studios.js"></script>'
-        (out / "index.html").write_text(page(title, description, prefix, current, body, extra, route, tool))
+        (out / "index.html").write_text(page(title, description, prefix, current, body, extra, route, standalone))
         routes.append(path)
 
     publish("", "Bomcad · Free software for design, jobs, inventory, sales and bookkeeping",
@@ -601,7 +618,7 @@ def write_pages(docs, page):
         publish(f"{key}/", f"{studio.title} · Bomcad {studio.name}", studio.pitch, studio_page(key), key, studio.scenes[0][0])
     for slug, tour in WORKFLOWS.items():
         publish(f"{slug}/", f"{tour.title} · Bomcad {STUDIOS[tour.studio].name}", tour.summary, tour_page(slug), tour.studio,
-                tour.image or tour.steps[0][0], tour.start or tour.studio, tool=bool(tour.tool))
+                tour.image or tour.steps[0][0], tour.start or tour.studio, tool=bool(tour.tool), steps=bool(tour.steps))
     with (docs / "engineering-change-orders" / "review-columns.csv").open("w", newline="") as file:
         csv.writer(file, lineterminator="\n").writerow(ECO_REVIEW_COLUMNS)
     flange = Path(__file__).resolve().parents[1] / "web/app/src/data/Pump-flange.dxf"

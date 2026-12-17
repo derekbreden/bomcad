@@ -395,17 +395,17 @@ WORKFLOWS = {
         (), start="estimate-billing", tool="estimate", image="service-quote",
     ),
     "capital-requests": Workflow(
-        "tickets", "Capital requests", "Would you still approve the lift?",
-        "Truck 6 needs a new lift by Monday. Compare two bids from the same supplier, check the fleet budget and keep a record of who approved each price.",
+        "tickets", "Capital requests", "Check a purchase against your budget",
+        "Enter a quote and the money you have available. Save your decision and reason in a file you can reopen.",
         "capex capital expenditure request purchase approvals budget workflow sign off equipment supplier quote",
         (
             ("capital", "Choose what gets funded", "The $4,800 lift and a $2,300 trailer share a $5,000 budget. Buying both would put the team $2,100 over."),
             ("capital-decision", "Decide on the lift", "A rental costs $240 a day. Check Lena’s request and Sam’s budget review. Choose Approve purchase and record why the lift comes first."),
             ("capital-comparison", "Compare Cedar’s new offer", "Onsite installation and a two-year warranty add $125.50. Keep the first approval or withdraw it to review the new terms. The signed original stays in the ticket."),
             ("capital-budget", "Check the budget again", "Save the revised draft and submit it. With $5,000 available, the new $4,925.50 quote would leave $74.50. A fresh budget check is required before a manager can approve it."),
-            ("capital-signed", "Take the approved terms with you", "Sign off on the new price. Download approval for the supplier and leave your budget, business case and internal notes in the ticket."),
+            ("capital-signed", "Keep the signed decision", "Sign off on the new price. Save an internal decision with the budget and reason, or download the signed terms for the supplier."),
         ),
-        start="capex",
+        start="capex", tool="purchase-decision",
     ),
     "customer-support": Workflow(
         "tickets", "Customer support", "Did the customer get the fix?",

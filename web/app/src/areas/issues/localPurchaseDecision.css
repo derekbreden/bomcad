@@ -1,0 +1,14 @@
+.local-purchase {
+  display: grid;
+  gap: 14px;
+  max-width: 650px;
+  margin-bottom: 32px;
+}
+.local-purchase label { display: grid; gap: 5px; min-width: 0; font-size: 14px; font-weight: 600; }
+.local-purchase :is(.input, .select, .textarea) { width: 100%; min-width: 0; font-size: 16px; font-weight: 400; }
+.local-purchase :is(.input, .select, .btn) { min-height: 42px; }
+.local-purchase-pair { display: grid; gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.local-purchase-summary { display: flex; flex-wrap: wrap; gap: 6px 20px; padding: 10px 0; border-block: 1px solid var(--line-default); }
+.local-purchase-over { color: var(--warn-ink); }
+.local-purchase .btn-primary { justify-self: start; min-height: 44px; }
+.local-purchase-saved { margin: 0; overflow-wrap: anywhere; }

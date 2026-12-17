@@ -38,6 +38,10 @@ async function workflow(target: HTMLElement) {
       const { BankFileReview } = await import("./areas/books/BankFileReview");
       return <BankFileReview/>;
     }
+    case "purchase-decision": {
+      const { LocalPurchaseDecision } = await import("./areas/issues/LocalPurchaseDecision");
+      return <LocalPurchaseDecision/>;
+    }
     default:
       throw new Error("Unknown public workflow");
   }

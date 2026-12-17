@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { IssueRecord } from "../../api/issuesClient";
 import { cents, purchase, signedSteps, supplierRevision } from "./purchase";
-import { purchaseCopy } from "./purchaseCopy";
+import { localPurchaseCopy, purchaseCopy } from "./purchaseCopy";
 import { sampleIssues } from "./sampleIssues";
 import { purchaseDraft, purchaseFields } from "./PurchaseFields";
 
@@ -18,6 +18,19 @@ describe("Capital purchases", () => {
     expect(purchaseFields({ ...draft, purpose: "" })).toBeNull();
     expect(purchaseFields({ ...draft, extras: "-38" })).toBeNull();
     expect(purchaseFields({ ...draft, price: "999999999999.99" })).toBeNull();
+  });
+
+  it.each(["Approve", "Hold for review", "Decline"])("records %s and the budget overage in a phone-readable file", (decision) => {
+    const offer = { supplier: "Cedar", quote: "MK-402", currency: "USD", terms: "", account: "",
+      price_cents: 975000, extras_cents: 50000 };
+    const reason = "Delivery & setup exceed the budget. Request a revised quote.";
+    const html = localPurchaseCopy("Replace the lift", offer, 1000000, decision, reason);
+    const page = new DOMParser().parseFromString(html, "text/html");
+    expect(page.head.querySelector('meta[name="viewport"]')?.getAttribute("content")).toContain("width=device-width");
+    for (const fact of ["MK-402", "$9,750.00", "$500.00", "$10,250.00", "$10,000.00", "Over budget", "$250.00", decision, reason]) {
+      expect(page.body.textContent).toContain(fact);
+    }
+    expect(page.body.textContent).not.toContain("Approved by");
   });
 
   it("commits the winning request only, releases it once and signs a separate budget change", async () => {
@@ -102,10 +115,16 @@ describe("Capital purchases", () => {
     const original = issue;
     const proposal = supplierRevision(original)!;
     expect(proposal.quote).toBe("CF-1057");
-    expect(purchaseCopy(original, original, true)).not.toContain("CF-1057");
+    const supplierCopy = purchaseCopy(original, original, true)!;
+    expect(supplierCopy).not.toMatch(/CF-1057|Private decision|Available before approval|Available after approval/);
+    const internalCopy = purchaseCopy(original, original, true, "internal")!;
+    for (const fact of ["CF-1048", "Private decision", "Fleet equipment", "$5,000.00", "$200.00"]) {
+      expect(internalCopy).toContain(fact);
+    }
     await expect(edit({ ...issue.custom_fields, purchase: { ...purchase(issue), quote: "Another bill" } })).rejects.toThrow();
     await step("Reopen");
     expect(purchaseCopy(issue, original, false)).toBeNull();
+    expect(purchaseCopy(issue, original, false, "internal")).toBeNull();
     await expect(edit(original.custom_fields)).rejects.toThrow();
     const fields = structuredClone(issue.custom_fields);
     fields.purchase = { ...proposal, terms: "2 years <script>test()</script>" };

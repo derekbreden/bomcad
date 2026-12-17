@@ -1,16 +1,20 @@
 import type { IssueRecord } from "../../api/issuesClient";
-import { cost, currentApproval } from "./purchase";
+import { cost, currentApproval, total, type Offer } from "./purchase";
 
-export function purchaseCopy(current: IssueRecord, seen: IssueRecord, example: boolean): string | null {
-  const signed = currentApproval(current);
-  if (!signed || current.id !== seen.id || current.company !== seen.company || current.key !== seen.key ||
-    current.version !== seen.version || currentApproval(seen)?.at !== signed.at) return null;
-  const { offer } = signed;
-  const page = document.implementation.createHTMLDocument(current.key + " · Purchase approval");
+export type PurchaseCopyAudience = "supplier" | "internal";
+
+function purchaseDocument(name: string, phone: boolean) {
+  const page = document.implementation.createHTMLDocument(name);
   page.documentElement.lang = "en";
   const encoding = page.createElement("meta");
   encoding.setAttribute("charset", "utf-8");
   page.head.prepend(encoding);
+  if (phone) {
+    const viewport = page.createElement("meta");
+    viewport.name = "viewport";
+    viewport.content = "width=device-width, initial-scale=1";
+    page.head.append(viewport);
+  }
   const style = page.createElement("style");
   style.textContent = [
     "@page{margin:20mm}body{max-width:660px;margin:6vw auto;padding:0 18px;color:#182e35;font:16px/1.45 system-ui,sans-serif;overflow-wrap:anywhere}",
@@ -27,20 +31,59 @@ export function purchaseCopy(current: IssueRecord, seen: IssueRecord, example: b
     parent.append(element);
     return element;
   };
-  line("header", (example ? "Sample · " : "") + "Purchase approval · " + current.company + " · " + current.key + " · Request " + signed.revision);
-  line("h1", signed.title);
-  line("h2", offer.supplier + " · " + offer.quote);
-  line("p", offer.terms);
   const row = (name: string, amount: string) => {
     const section = line("section", "");
     line("span", name, section);
     line("strong", amount, section);
   };
+  return {line, row, html: () => "<!doctype html>" + page.documentElement.outerHTML};
+}
+
+export function purchaseCopy(current: IssueRecord, seen: IssueRecord, example: boolean, audience: PurchaseCopyAudience = "supplier"): string | null {
+  const signed = currentApproval(current);
+  if (!signed || current.id !== seen.id || current.company !== seen.company || current.key !== seen.key ||
+    current.version !== seen.version || currentApproval(seen)?.at !== signed.at) return null;
+  const { offer } = signed;
+  const internal = audience === "internal";
+  const title = internal ? "Internal purchase decision" : "Purchase approval";
+  const {line, row, html} = purchaseDocument(current.key + " · " + title, internal);
+  line("header", (example ? "Sample · " : "") + title + " · " + current.company + " · " + current.key + " · Request " + signed.revision);
+  line("h1", signed.title);
+  line("h2", offer.supplier + " · " + offer.quote);
+  line("p", offer.terms);
   row("Price", cost(offer, offer.price_cents));
   if (offer.extras_cents > 0) row("Additional costs", cost(offer, offer.extras_cents));
   row("Approved total · " + offer.currency, cost(offer));
   line("h2", "Approved by " + signed.by);
   line("p", new Date(signed.at).toUTCString());
-  line("footer", "Approval applies only to these terms. Confirm the current request in Bomcad before placing an order.");
-  return "<!doctype html>" + page.documentElement.outerHTML;
+  if (internal) {
+    line("h2", offer.account);
+    if (signed.balance != null) {
+      row("Available before approval", cost(offer, signed.balance));
+      row("Available after approval", cost(offer, signed.balance - total(offer)));
+    }
+    line("h2", "Reason for approving");
+    line("p", signed.note);
+  } else {
+    line("footer", "Approval applies only to these terms. Confirm the current request in Bomcad before placing an order.");
+  }
+  return html();
+}
+
+export function localPurchaseCopy(title: string, offer: Offer, available: number, decision: string, reason: string) {
+  const {line, row, html} = purchaseDocument(offer.quote + " · Internal purchase decision", true);
+  line("header", "Internal purchase decision · " + new Date().toLocaleDateString());
+  line("h1", title);
+  line("h2", offer.supplier + " · " + offer.quote);
+  if (offer.terms) line("p", offer.terms);
+  row("Quoted price", cost(offer, offer.price_cents));
+  if (offer.extras_cents > 0) row("Additional costs", cost(offer, offer.extras_cents));
+  row("Quote total · " + offer.currency, cost(offer));
+  const difference = available - total(offer);
+  line("h2", offer.account || "Budget");
+  row("Available before purchase", cost(offer, available));
+  row(difference < 0 ? "Over budget" : "Would remain after purchase", cost(offer, Math.abs(difference)));
+  line("h2", decision);
+  line("p", reason);
+  return html();
 }
