@@ -1,7 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { FolderOpen } from "lucide-react";
+import { workLink } from "../../kept/link";
+import { OpenInWorkspace } from "../../kept/OpenInWorkspace";
+import { SavedWork } from "../../kept/SavedWork";
+import { ShareWork } from "../../kept/ShareWork";
+import { useKeptWork, useWorkDrop } from "../../kept/useKeptWork";
+import { newWork, sameFields } from "../../kept/work";
 import { workbenchAsset } from "../../lib/workbenchAsset";
 import { LocalModel } from "./ModelPreview";
+import { mountPlate, size, title } from "./plate/drawing";
+import { plates } from "./plate/plateWork";
 import { PlateStudio } from "./plate/PlateStudio";
 import motorBracketCover from "./motor-bracket-cover.png";
 import "./publicCad.css";
@@ -96,15 +104,65 @@ function StepViewer() {
   </div>;
 }
 
+/** The mounting plate designer, keeping each plate on the device, in its design file, a link and its drawing's code. */
+function PublicPlate() {
+  const kept = useKeptWork([plates], plates, () => newWork(plates, mountPlate(true)));
+  const [generation, setGeneration] = useState(0);
+  const [link, setLink] = useState<string>();
+  const [codeOpen, setCodeOpen] = useState(false);
+  const [listing, setListing] = useState(false);
+  const [issue, setIssue] = useState("");
+  const work = kept.opened?.work;
+  const current = useRef(work);
+  current.current = work;
+  useEffect(() => {
+    if (!work) return;
+    let live = true;
+    void workLink(plates, work).then(next => { if (live) setLink(next); });
+    return () => { live = false; };
+  }, [work]);
+  const open = async (input: File | string) => {
+    setIssue("");
+    const result = await kept.open(input).catch(() => undefined);
+    if (!result) {
+      setIssue("Choose a plate’s design file or shop drawing. A DXF opens from Open drawing.");
+      return;
+    }
+    setListing(false);
+    setGeneration(count => count + 1);
+  };
+  const holding = useWorkDrop(input => void open(input));
+  if (!work) return <p className="tool-opening" role="status">Opening mounting plate designer…</p>;
+  return <div className={holding ? "kept-holding" : undefined}>
+    <div className="kept-toolbar">
+      {listing
+        ? <button type="button" className="btn" onClick={() => setListing(false)}>Back to current plate</button>
+        : <button type="button" className="btn btn-ghost" onClick={() => setListing(true)}>Saved plates</button>}
+    </div>
+    {kept.unkept && <p className="kept-status" role="status">This plate couldn’t be kept on this device. Save the editable design to keep it.</p>}
+    {kept.unread && <p className="kept-issue" role="alert">This link couldn’t be opened. Ask for the design file or a new link.</p>}
+    {issue && <p className="kept-issue" role="alert">{issue}</p>}
+    {listing ? <SavedWork kind={plates} detail={size} state={saved => saved.draft.material || "No material"} onOpen={saved => {
+      kept.show(saved);
+      setListing(false);
+      setGeneration(count => count + 1);
+    }} /> : <PlateStudio key={work.id + ":" + generation} initial={work.draft} record={work} paperLink={link}
+      onChange={plate => {
+        const before = current.current;
+        if (before && plates.fields(plate) && !sameFields(plate, before.draft)) {
+          void kept.keep({ ...before, draft: plate, updatedAt: new Date().toISOString() }, before);
+        }
+      }}
+      onNew={plate => {
+        void kept.keep(newWork(plates, plate));
+        setGeneration(count => count + 1);
+      }}
+      share={<ShareWork link={link} title={title(work.draft)} subtitle={size(work.draft)} noun={plates.noun}
+        codeOpen={codeOpen} onCodeOpen={setCodeOpen} />}
+      workspaceEntry={<OpenInWorkspace kind={plates} work={work} />} />}
+  </div>;
+}
+
 export function PublicCad({ tool }: { tool: "step-viewer" | "mounting-plate" }) {
-  if (tool === "step-viewer") return <StepViewer />;
-  return <PlateStudio workspaceEntry={<details className="workspace-entry">
-    <summary>Use this design with a BOM</summary>
-    <p>Save the editable design, then open that file in your workspace to choose an assembly and price the build.</p>
-    <form data-workspace-route="engineering/parts?tab=plate&open=design" data-workspace-start="plate" data-workspace-studio="cad">
-      <label>Workspace address<input name="address" type="text" inputMode="url" placeholder="shop.example.com" required/></label>
-      <button type="submit" className="btn btn-primary">Open drawing in workspace</button>
-      <span role="status"/>
-    </form>
-  </details>}/>;
+  return tool === "step-viewer" ? <StepViewer /> : <PublicPlate />;
 }

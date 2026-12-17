@@ -3,52 +3,46 @@ import { useQueryClient } from "@tanstack/react-query";
 import { FileUp, FolderOpen, Save } from "lucide-react";
 import { bomcadApi } from "../../../api/client";
 import { arrayBufferToBase64, formatShortDate } from "../../../lib/format";
+import type { KeptWork } from "../../../kept/work";
 import type { TenantFileMeta } from "../../../types/domain";
-import { drawingName, readPlate, revisions, title, type Plate } from "./drawing";
-import { missingUnits, openDrawing } from "./dxf";
+import { revisions, title, type Plate } from "./drawing";
+import { missingUnits } from "./dxf";
 import { download } from "./PlateFiles";
+import { designFile, drawingFileTypes, readDrawing } from "./plateWork";
 import { Measure } from "./PlateFields";
 import { PlatePlan } from "./PlatePlan";
 
 export type Vault = { tenant: string; company: string; files: TenantFileMeta[]; write: boolean };
 type Candidate = { plate: Plate; dxf?: string };
 
-export function PlateSource({ plate, vault, accept, close, invalid }: {
-  invalid: boolean; plate: Plate; vault?: Vault; accept: (drawing: Plate) => void; close: () => void;
+export function PlateSource({ plate, record, vault, accept, close, invalid }: {
+  invalid: boolean; plate: Plate; record?: KeptWork<Plate>; vault?: Vault; accept: (drawing: Plate) => void; close: () => void;
 }) {
   const picker = useRef<HTMLInputElement>(null);
   const client = useQueryClient();
   const [pending, setPending] = useState<Candidate>();
-  const [ambiguous, setAmbiguous] = useState<{ name: string; text: string }>();
+  const [ambiguous, setAmbiguous] = useState<File>();
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const files = vault?.files.filter(f => /\.(?:plate\.json|dxf)$/i.test(f.filename) &&
+  const files = vault?.files.filter(f => /\.(?:bomcad\.json|dxf)$/i.test(f.filename) &&
     (!f.company || f.company === vault.company)) ?? [];
-  function loadText(name: string, text: string, unit?: "mm" | "in") {
-    setAmbiguous(undefined);
-    setMessage("");
-    setError("");
-    setPending(undefined);
-    try {
-      setPending(openDrawing(name, text, unit));
-    } catch (error) {
-      if (error instanceof Error && error.message === missingUnits) setAmbiguous({ name, text });
-      else setError(error instanceof Error && !(error instanceof SyntaxError) ? error.message : "Choose a DXF drawing or a Bomcad plate design file.");
-    }
-  }
-  async function load(file: File | TenantFileMeta) {
+  async function load(source: File | TenantFileMeta, unit?: "mm" | "in") {
     setError("");
     setMessage("");
     setPending(undefined);
     setAmbiguous(undefined);
     setBusy(true);
     try {
-      if ((file instanceof File ? file.size : file.size_bytes) > 4_000_000) throw Error("Choose a drawing under 4 MB.");
-      if (file instanceof File) loadText(file.name, await file.text());
-      else if (vault) {
-        const bytes = await bomcadApi.fetchBinary(bomcadApi.getTenantFileUrl(vault.tenant, file.file_id));
-        loadText(file.filename, new TextDecoder().decode(bytes));
+      if ((source instanceof File ? source.size : source.size_bytes) > 4_000_000) throw Error("Choose a drawing under 4 MB.");
+      const file = source instanceof File ? source : vault && new File(
+        [await bomcadApi.fetchBinary(bomcadApi.getTenantFileUrl(vault.tenant, source.file_id))], source.filename);
+      if (!file) return;
+      try {
+        setPending(await readDrawing(file, unit));
+      } catch (error) {
+        if (error instanceof Error && error.message === missingUnits) setAmbiguous(file);
+        else throw error;
       }
     } catch (error) { setError(error instanceof Error ? error.message : "Couldn’t open the drawing."); }
     finally { setBusy(false); }
@@ -60,16 +54,14 @@ export function PlateSource({ plate, vault, accept, close, invalid }: {
     setMessage("");
     setBusy(true);
     try {
-      const drawing = readPlate(plate);
-      const name = drawingName(drawing) + ".plate.json";
-      const bytes = new TextEncoder().encode(JSON.stringify(drawing, null, 2));
+      const file = designFile(plate, record);
       await bomcadApi.uploadTenantFile(vault.tenant, {
-        filename: name, mime_type: "application/json", company: vault.company,
-        content_base64: arrayBufferToBase64(bytes.buffer), revision: drawing.revision,
+        filename: file.name, mime_type: "application/json", company: vault.company,
+        content_base64: arrayBufferToBase64(await file.arrayBuffer()), revision: plate.revision,
         linked_entity_kind: "drawing", pdm_state: "in_work",
       });
       await client.invalidateQueries({ queryKey: ["tenant-files", vault.tenant] });
-      setMessage("Saved " + name + " to the vault as a working drawing.");
+      setMessage("Saved " + file.name + " to the vault as a working drawing.");
     } catch (error) { setError(error instanceof Error ? error.message : "Couldn’t save the drawing to this company."); }
     finally { setBusy(false); }
   }
@@ -79,7 +71,7 @@ export function PlateSource({ plate, vault, accept, close, invalid }: {
       <button type="button" className="btn" disabled={busy} onClick={() => picker.current?.click()}>
         <FolderOpen size={14}/> Choose DXF or design
       </button>
-      <input type="file" ref={picker} hidden accept=".dxf,.json" aria-label="Open DXF or plate design"
+      <input type="file" ref={picker} hidden accept={drawingFileTypes} aria-label="Open DXF or plate design"
         onChange={e => { const file = e.target.files?.[0]; e.target.value = ""; if (file) void load(file); }}/>
       {!!files.length && <select aria-label="Vault drawing" className="select" value="" disabled={busy}
         onChange={e => {
@@ -100,7 +92,7 @@ export function PlateSource({ plate, vault, accept, close, invalid }: {
     {ambiguous ? <div className="plate-line">
       {missingUnits}
       {(["mm", "in"] as const).map(unit => <button type="button" className="btn" key={unit}
-        onClick={() => loadText(ambiguous.name, ambiguous.text, unit)}>{unit === "mm" ? "Millimetres" : "Inches"}</button>)}
+        onClick={() => void load(ambiguous, unit)}>{unit === "mm" ? "Millimetres" : "Inches"}</button>)}
     </div> : pending ? <div className="plate-work">
       <div className="plate-stage">
         <PlatePlan plate={pending.plate} reference={plate} />
@@ -131,7 +123,7 @@ export function PlateSource({ plate, vault, accept, close, invalid }: {
         <h3>Work with a person or agent</h3>
         <p>Share the design file. Edit hole coordinates, pin positions or dimensions in mm, keep the IDs and change the revision. Open the returned file to compare it here.</p>
         <button type="button" className="btn" onClick={() => {
-          try { download(plate, "plate.json"); } catch (err) { setError(err instanceof Error ? err.message : "Check the drawing."); }
+          try { download(plate, "design", record); } catch (err) { setError(err instanceof Error ? err.message : "Check the drawing."); }
         }}><Save size={14}/> Download design</button>
       </section>
       {vault?.write && <section>

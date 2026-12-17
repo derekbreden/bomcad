@@ -1,7 +1,8 @@
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ArrowRight, Box, Check, Download, FilePlus2, FolderOpen, Plus, Redo2, Undo2 } from "lucide-react";
 import { DrawerModal } from "../../../components/DrawerModal";
+import type { KeptWork } from "../../../kept/work";
 import { todayIsoDate } from "../../../lib/format";
 import type { BomLineRecord, BomRecord } from "../../../types/domain";
 import { effectiveOn } from "../buildPlan";
@@ -25,7 +26,15 @@ type Props = {
   link?: Link;
   vault?: Vault;
   initialMode?: "design" | "files" | "job";
+  /** In the tool that keeps it: the plate's kept record and the link its drawing carries. */
+  record?: KeptWork<Plate>;
+  paperLink?: string;
+  /** Actions beside the drawing in the tool that keeps it, such as sharing it. */
+  share?: ReactNode;
   workspaceEntry?: ReactNode;
+  onChange?: (plate: Plate) => void;
+  /** Starts another plate in place of editing this one, as the tool that keeps plates does. */
+  onNew?: (plate: Plate) => void;
   onClose?: (plate: Plate) => void;
   onApply?: (plate: Plate) => void;
 };
@@ -83,7 +92,9 @@ function PlateJob({ plate, quantity, link }: { plate: Plate; quantity: number; l
   </div>;
 }
 
-export function PlateStudio({ initial, quantity, link, vault, initialMode = "design", workspaceEntry, onClose, onApply }: Props) {
+export function PlateStudio({
+  initial, quantity, link, vault, initialMode = "design", record, paperLink, share, workspaceEntry, onChange, onNew, onClose, onApply,
+}: Props) {
   const inline = !onClose;
   const [saved, setSaved] = useState(() => initial ?? mountPlate(inline));
   const [drag, setDrag] = useState<Plate>();
@@ -100,6 +111,9 @@ export function PlateStudio({ initial, quantity, link, vault, initialMode = "des
   const [notice, setNotice] = useState("");
   const [invalid, report] = useState(0);
   const group = useRef<EventTarget | null>(null);
+  const changed = useRef(onChange);
+  changed.current = onChange;
+  useEffect(() => changed.current?.(saved), [saved]);
   const qty = batchSize(batch);
   const { edge, web, fit: radial, errors } = plateChecks(plate);
   const problem = cuttingProblem(plate);
@@ -136,7 +150,7 @@ export function PlateStudio({ initial, quantity, link, vault, initialMode = "des
   const canOutput = !invalid && !problem && !drag && !adding;
   const canAttach = canOutput && !!qty && !!plate.material;
   const save = () => {
-    try { download(plate, "plate.json"); setNotice("Design file downloaded"); }
+    try { download(plate, "design", record); setNotice("Design file downloaded"); }
     catch (err) { setNotice(err instanceof Error ? err.message : "Check the drawing."); }
   };
   const exports = <>
@@ -151,6 +165,7 @@ export function PlateStudio({ initial, quantity, link, vault, initialMode = "des
       <Download size={14}/> {inline ? "Save editable design" : "Save design"}
     </button>
     <button type="button" className="btn" disabled={!canOutput || !qty} onClick={() => setShowDrawing(true)}>Shop drawing</button>
+    {share}
     <span className="plate-push" role="status">{notice}</span>
     {!onApply && <label>Quantity <input className="input" inputMode="numeric" aria-label="Plate quantity"
       value={batch} onChange={e => setBatch(e.target.value)} aria-invalid={!qty}/></label>}
@@ -175,7 +190,7 @@ export function PlateStudio({ initial, quantity, link, vault, initialMode = "des
         apply={(value, first) => {
           open(value);
           if (first) select(first);
-        }}/> : mode === "files" ? <PlateSource invalid={!!invalid} plate={saved} vault={vault} close={() => setMode("design")} accept={open}/> :
+        }}/> : mode === "files" ? <PlateSource invalid={!!invalid} plate={saved} record={record} vault={vault} close={() => setMode("design")} accept={open}/> :
         mode === "job" && link && qty ? <>
           <div className="plate-line">
             <button type="button" className="btn-link" onClick={() => setMode("design")}>← Back to plate</button>
@@ -185,8 +200,8 @@ export function PlateStudio({ initial, quantity, link, vault, initialMode = "des
         </> : <>
         <div className="plate-line">
           <button type="button" className="btn" disabled={!!invalid} onClick={() => setMode("files")}><FolderOpen size={14}/> Open drawing</button>
-          <button type="button" className="btn" onClick={() => open(mountPlate(true))}><FilePlus2 size={14}/> {inline ? "New plate" : "New"}</button>
-          {inline && <button type="button" className="btn-link" onClick={() => open(mountPlate())}>Try a motor mount</button>}
+          <button type="button" className="btn" onClick={() => (onNew ?? open)(mountPlate(true))}><FilePlus2 size={14}/> {inline ? "New plate" : "New"}</button>
+          {inline && <button type="button" className="btn-link" onClick={() => (onNew ?? open)(mountPlate())}>Try a motor mount</button>}
           <span className="plate-history">
             <button type="button" className="btn-link" disabled={!history.past.length || !!drag} title="Undo"
               aria-label="Undo plate edit" onClick={() => undo(true)}><Undo2 size={16}/></button>
@@ -253,7 +268,7 @@ export function PlateStudio({ initial, quantity, link, vault, initialMode = "des
           </div>
         </div>
       </>}
-      {showDrawing && qty && <PlateOutput plate={plate} job={{ qty }} close={() => setShowDrawing(false)}/>}
+      {showDrawing && qty && <PlateOutput plate={plate} job={{ qty }} record={record} link={paperLink} close={() => setShowDrawing(false)}/>}
     </div>
     </MeasureErrors.Provider>;
 

@@ -11,3 +11,4 @@
 .receive-summary h3 { margin: 0; font-size: 15px; }
 .receive-summary p { margin: 0; }
 @media (max-width: 520px) { .receive-link { grid-template-columns: minmax(0, 1fr); } }
+.receive-plate { max-height: 260px; margin-bottom: 12px; }

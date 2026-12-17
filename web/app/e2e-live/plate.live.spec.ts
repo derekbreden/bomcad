@@ -7,7 +7,7 @@ import type { ItemRecord } from "../src/types/domain";
 import type { Plate } from "../src/areas/engineering/plate/drawing";
 
 async function drawing(download: Download) {
-  return JSON.parse(await fs.readFile(await download.path(), "utf-8")) as Plate;
+  return (JSON.parse(await fs.readFile(await download.path(), "utf-8")) as { draft: Plate }).draft;
 }
 
 async function verifySolid(bytes: Buffer, drawing: Plate) {
