@@ -373,6 +373,7 @@ impl_object_schema!(WorkflowTransition, "WorkflowTransition", {
     "to": String,
     "require_resolution": bool => opt,
     "require_comment": bool => opt,
+    "comment_internal_only": bool => opt,
     "human_only": bool => opt,
     "lead_only": bool => opt,
     "require_clear": bool => opt,

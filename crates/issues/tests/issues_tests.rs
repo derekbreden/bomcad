@@ -225,6 +225,7 @@ fn project_workflows_enforce_transitions_comments_resolutions_and_human_only_clo
             to: "done".into(),
             require_resolution: false,
             require_comment: false,
+            comment_internal_only: false,
             human_only: false,
             lead_only: false,
             require_clear: false,

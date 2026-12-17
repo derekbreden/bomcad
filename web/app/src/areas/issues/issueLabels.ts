@@ -166,7 +166,7 @@ export const WORKFLOW_PRESET_SPECS = projectTypes.map((type) => ({
 export function followsPreset(workflow: IssueWorkflow, preset: WorkflowPreset) {
   const expected = presets[preset];
   const rule = (t: WorkflowTransition) => [t.name, t.to, t.from, !!t.require_comment, !!t.require_clear,
-    !!t.require_resolution, !!t.human_only, !!t.lead_only, t.outcome];
+    !!t.require_resolution, !!t.human_only, !!t.lead_only, !!t.comment_internal_only, t.outcome];
   return expected.statuses.length === workflow.statuses.length &&
     expected.statuses.every(item => workflow.statuses.some(s => s.key === item.key &&
       s.category === item.category && !!s.is_initial === !!item.is_initial)) &&

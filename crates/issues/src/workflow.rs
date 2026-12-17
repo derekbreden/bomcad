@@ -165,6 +165,20 @@ pub fn find_status<'a>(workflow: &'a Workflow, key: &str) -> Option<&'a Workflow
 }
 
 impl Workflow {
+    pub(crate) fn apply_software_review_note(&mut self) {
+        let Some(index) = self.transitions.iter().position(|action| {
+            action.name == "Return to work" && !action.require_comment && !action.comment_internal_only
+        }) else {
+            return;
+        };
+        let mut policy = self.clone();
+        policy.transitions[index].require_comment = true;
+        policy.transitions[index].comment_internal_only = true;
+        if policy == preset_workflow(WorkflowPreset::Software) {
+            *self = policy;
+        }
+    }
+
     pub(crate) fn follows(&self, preset: WorkflowPreset) -> bool {
         let expected = preset_workflow(preset);
         expected.transitions == self.transitions

@@ -520,6 +520,48 @@ describe("Ticket board", () => {
     ]);
   });
 
+  it("shows the internal note action on the fix and keeps the QA task blocked during renewed review", async () => {
+    const { issues } = browserWork();
+    const fix = await issues.getIssue(TENANT, "APP-1");
+    const inReview = await issues.transitionIssue(TENANT, "APP-1", {
+      expected_version: fix.issue.version, action: "Request review",
+    });
+    const board = await issues.getBoard(TENANT, "APP");
+    const requests = mockIssuesFetch(async ({ path, body }) => {
+      if (path.endsWith("/issues/projects")) return jsonResp((await issues.listProjects(TENANT)).filter(project => project.key === "APP"));
+      if (path.endsWith("/board")) return jsonResp(await issues.getBoard(TENANT, "APP"));
+      if (path.endsWith("/sprints")) return jsonResp(await issues.listSprints(TENANT, "APP"));
+      if (path.endsWith("/follow-ups")) return jsonResp(await issues.releaseFollowUps(TENANT, "APP"));
+      if (path.endsWith("/release")) return jsonResp(await issues.releaseReview(TENANT, "APP", board.active_sprint!.id));
+      if (path.endsWith("/issues/APP-4")) return jsonResp(await issues.getIssue(TENANT, "APP-4"));
+      if (path.endsWith("/issues/APP-1")) return jsonResp(await issues.getIssue(TENANT, "APP-1"));
+      if (path.endsWith("/issues/APP-1/transition")) return jsonResp(await issues.transitionIssue(TENANT, "APP-1", body as TransitionIssueRequest));
+      return jsonResp({});
+    });
+    renderLiveIssues();
+    fireEvent.click(await screen.findByTestId("issue-card-APP-4"));
+    const drawer = within(await screen.findByTestId("issue-detail-drawer"));
+    fireEvent.click(await drawer.findByRole("button", { name: "Waiting on APP-1" }));
+    fireEvent.click(await drawer.findByRole("button", { name: "Return to work with an internal note" }));
+    const confirm = await drawer.findByTestId("issue-transition-confirm-btn");
+    expect(confirm).toBeDisabled();
+    expect(requests.filter(request => request.method === "POST")).toHaveLength(0);
+    const reason = "Android kept two photos after Retry. iPhone kept one.";
+    fireEvent.change(drawer.getByLabelText("What needs to change? · Internal only"), { target: { value: reason } });
+    fireEvent.click(confirm);
+    fireEvent.click(await drawer.findByRole("button", { name: "Request review" }));
+    expect(await drawer.findByRole("button", { name: "Return to work with an internal note" })).toBeInTheDocument();
+    const writes = requests.filter(request => request.method === "POST");
+    expect(writes.map(request => request.body)).toEqual([
+      { expected_version: inReview.issue.version, action: "Return to work", comment: reason, resolution: null },
+      { expected_version: inReview.issue.version + 1, action: "Request review", comment: null, resolution: null },
+    ]);
+    expect((await issues.getIssue(TENANT, "APP-1")).comments).toEqual(expect.arrayContaining([
+      expect.objectContaining({ body: reason, internal_only: true }),
+    ]));
+    expect((await issues.getIssue(TENANT, "APP-4")).issue).toMatchObject({ status: "todo", blocked_by: ["APP-1"] });
+  });
+
   it("rechecks a private release decision before copying a report to support", async () => {
     const { issues } = browserWork();
     const board = await issues.getBoard(TENANT, "APP");

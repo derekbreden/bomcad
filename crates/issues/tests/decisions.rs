@@ -1,7 +1,7 @@
-use bomcad_erp_core::{Actor, ErpError, ErpResult, Role};
+use bomcad_erp_core::{Actor, CompanyCode, ErpError, ErpResult, Role};
 use bomcad_issues::{
-    IssueDetail, IssueEngine as Tickets, IssueFilter, Resolution, TransitionIssueRequest,
-    WorkflowPreset, preset_workflow, validate_workflow,
+    IssueDetail, IssueEngine as Tickets, IssueFilter, LinkedEntityKind, Resolution,
+    TransitionIssueRequest, WorkflowPreset, preset_workflow, validate_workflow,
 };
 use bomcad_platform_db::TenantDb;
 use serde::de::DeserializeOwned;
@@ -65,6 +65,95 @@ fn take(
             comment: Some(note.into()),
         },
     )
+}
+
+#[test]
+fn software_review_return_records_an_internal_reason_and_preserves_the_qa_hold() {
+    let db = TenantDb::open_in_memory().unwrap();
+    let reporter = actor("Nia", Role::Engineer);
+    let reviewer = Actor {
+        allowed_companies: vec![CompanyCode::new("US01")],
+        ..actor("Leo", Role::Engineer)
+    };
+    project(&db, &reporter, "APP", "software");
+    let fix = file(&db, &reporter, "APP", "Duplicate photos after reconnecting");
+    let qa = file(&db, &reporter, "APP", "Verify photo retries on both platforms");
+    Tickets::add_link(&db, &reporter, &qa.issue.key, request(json!({
+        "target": {"kind":"issue", "target_key":fix.issue.key, "relation":"is_blocked_by"}
+    }))).unwrap();
+    Tickets::add_link(&db, &reporter, &fix.issue.key, request(json!({
+        "target": {"kind":"domain_entity", "entity_kind":"service_visit", "entity_id":"willow-visit"}
+    }))).unwrap();
+    let qa_before = Tickets::get_issue(&db, &reporter, &qa.issue.key).unwrap();
+    let public_note = "The reported reconnect problem is being investigated.";
+    let hold = "Keep QA waiting until both phone platforms retain one photo per original.";
+    for (body, internal_only) in [(public_note, false), (hold, true)] {
+        Tickets::add_comment(&db, &reporter, &fix.issue.key, request(json!({
+            "body": body, "internal_only": internal_only
+        }))).unwrap();
+    }
+    let fix = Tickets::get_issue(&db, &reporter, &fix.issue.key).unwrap();
+    let started = take(&db, &reporter, &fix, "Start work", "").unwrap();
+    let in_review = take(&db, &reporter, &started, "Request review", "").unwrap();
+    let return_action = in_review.allowed_transitions.iter()
+        .find(|action| action.name == "Return to work").unwrap();
+    assert!(return_action.require_comment && return_action.comment_internal_only);
+    assert!(matches!(
+        take(&db, &reporter, &in_review, "Return to work", "  "),
+        Err(ErpError::Validation(message)) if message.contains("Add a note")
+    ));
+    let after_blank = Tickets::get_issue(&db, &reviewer, &fix.issue.key).unwrap();
+    assert_eq!(after_blank.issue.version, in_review.issue.version);
+    assert_eq!(after_blank.comments.len(), in_review.comments.len());
+
+    let reason = "iPhone kept one photo. Android doubled it after Retry while the upload was pending.";
+    let returned = take(&db, &reporter, &in_review, "Return to work", reason).unwrap();
+    assert_eq!(returned.issue.version, in_review.issue.version + 1);
+    assert_eq!(returned.issue.status, "in_progress");
+    take(&db, &reporter, &returned, "Request review", "").unwrap();
+
+    let reopened = Tickets::get_issue(&db, &reviewer, &fix.issue.key).unwrap();
+    assert_eq!(reopened.issue.status, "review");
+    assert_eq!(reopened.issue.description, fix.issue.description);
+    for body in [hold, reason] {
+        assert!(reopened.comments.iter().any(|note| note.body == body && note.internal_only));
+    }
+    let qa_after = Tickets::get_issue(&db, &reviewer, &qa.issue.key).unwrap();
+    assert_eq!(qa_after.issue.version, qa_before.issue.version);
+    assert_eq!(qa_after.issue.status, "todo");
+    assert_eq!(qa_after.issue.blocked_by, [fix.issue.key.clone()]);
+    let linked = db.with_reader(|conn| Tickets::issues_for_records(
+        conn, &fix.issue.company, LinkedEntityKind::ServiceVisit, Some("willow-visit"),
+    )).unwrap();
+    assert_eq!(linked["willow-visit"][0].note.as_deref(), Some(public_note));
+}
+
+#[test]
+fn only_the_exact_stored_software_preset_receives_the_review_note_rule() {
+    let db = TenantDb::open_in_memory().unwrap();
+    let reporter = actor("Nia", Role::Engineer);
+    let stock = preset_workflow(WorkflowPreset::Software);
+    let mut stored = stock.clone();
+    let action = stored.transitions.iter_mut().find(|action| action.name == "Return to work").unwrap();
+    action.require_comment = false;
+    action.comment_internal_only = false;
+    Tickets::create_project(&db, &reporter, request(json!({
+        "key":"APP", "name":"Crew mobile app", "company":"US01", "workflow":stored
+    }))).unwrap();
+    assert_eq!(Tickets::get_project(&db, &reporter, "APP").unwrap().workflow, stock);
+
+    let mut custom = stored;
+    custom.statuses.iter_mut().find(|status| status.key == "review").unwrap().name = "Team check".into();
+    Tickets::create_project(&db, &reporter, request(json!({
+        "key":"WEB", "name":"Customer web app", "company":"US01", "workflow":custom
+    }))).unwrap();
+    assert_eq!(Tickets::get_project(&db, &reporter, "WEB").unwrap().workflow, custom);
+    let fix = file(&db, &reporter, "WEB", "Review the upload warning");
+    let started = take(&db, &reporter, &fix, "Start work", "").unwrap();
+    let in_review = take(&db, &reporter, &started, "Request review", "").unwrap();
+    let returned = take(&db, &reporter, &in_review, "Return to work", "").unwrap();
+    assert_eq!(returned.issue.status, "in_progress");
+    assert!(returned.comments.is_empty());
 }
 
 #[test]

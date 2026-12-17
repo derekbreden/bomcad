@@ -7071,6 +7071,8 @@ components:
       type: object
     WorkflowTransition:
       properties:
+        comment_internal_only:
+          type: boolean
         from:
           items:
             type: string

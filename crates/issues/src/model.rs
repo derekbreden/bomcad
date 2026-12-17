@@ -96,6 +96,8 @@ pub struct WorkflowTransition {
     pub require_resolution: bool,
     #[serde(default)]
     pub require_comment: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub comment_internal_only: bool,
     /// Restricts execution to human actors, rejecting agent tokens.
     #[serde(default)]
     pub human_only: bool,

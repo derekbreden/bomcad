@@ -466,6 +466,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
               (short || !budget || budgets.isError || budgets.isFetching))}
             onClick={() => quickResolve ? executeTransition(tr, "done") : handleTransitionClick(tr)}>
             {quickResolve && <Check size={14} />}{fit && tr.name === "Record verification" ? "Check a correction" :
+              tr.name === "Return to work" && tr.require_comment && tr.comment_internal_only ? "Return to work with an internal note" :
               software && tr.name === "Resolve" ? openSubtasks.length ? "Close without a fix" : checking ? "Record result" : tr.name : tr.name}
           </button>
         );
@@ -511,7 +512,10 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
           <label style={{ ...COL, flexBasis: "100%", fontSize: "13px" }}>
             {transitionPrompt.failed ? "What failed? · Internal only" :
               testResult ? "What you tested and what passed · Internal only" :
-              limited ? "Reason for this exception" : actionEvidence(transitionPrompt.transition.name)}
+              limited ? "Reason for this exception" :
+              transitionPrompt.transition.comment_internal_only ? <>
+                {transitionPrompt.transition.name === "Return to work" ? "What needs to change?" : actionEvidence(transitionPrompt.transition.name)} · Internal only
+              </> : actionEvidence(transitionPrompt.transition.name)}
             <textarea className="textarea" autoFocus={!checkingBudget} rows={2} value={transitionPrompt.comment} required
               onChange={(ev) => setTransitionPrompt((p) => (p ? { ...p, comment: ev.target.value } : p))} />
           </label>

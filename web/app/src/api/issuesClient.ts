@@ -55,6 +55,7 @@ export interface WorkflowTransition {
   to: string;
   require_resolution?: boolean;
   require_comment?: boolean;
+  comment_internal_only?: boolean;
   human_only?: boolean;
   lead_only?: boolean;
   require_clear?: boolean;

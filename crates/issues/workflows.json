@@ -76,7 +76,7 @@
     "transitions": [
       { "name": "Start work", "from": ["todo"], "to": "in_progress", "require_clear": true },
       { "name": "Request review", "from": ["in_progress"], "to": "review", "require_clear": true },
-      { "name": "Return to work", "from": ["review"], "to": "in_progress" },
+      { "name": "Return to work", "from": ["review"], "to": "in_progress", "require_comment": true, "comment_internal_only": true },
       { "name": "Resolve", "from": ["todo", "in_progress", "review"], "to": "done", "require_resolution": true },
       { "name": "Reopen", "from": ["done"], "to": "todo" }
     ]

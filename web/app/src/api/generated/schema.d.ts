@@ -8058,6 +8058,7 @@ export type components = {
             wip_limit?: number | null;
         };
         WorkflowTransition: {
+            comment_internal_only?: boolean;
             from?: string[];
             human_only?: boolean;
             lead_only?: boolean;

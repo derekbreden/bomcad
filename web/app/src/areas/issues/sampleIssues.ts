@@ -260,7 +260,7 @@ export function sampleIssues(today: string, profile: SampleProfile = "local_serv
     issue.resolution = open(issue) ? null : step.outcome ?? request.resolution ?? "done";
     issue.version++;
     const comment = request.comment?.trim() ? addComment(detail, request.comment.trim(), by,
-      support || !!issue.custom_fields.purchase || verification, at) : undefined;
+      step.comment_internal_only || support || !!issue.custom_fields.purchase || verification, at) : undefined;
     if (support) issue.custom_fields.support_log = [...supportLog(issue), {
       kind: "stage", action: step.name, by, actorId: by, at, commentId: comment?.id,
     }];

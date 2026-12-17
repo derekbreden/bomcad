@@ -89,9 +89,10 @@ pub(crate) fn read_project_row(row: &Row<'_>) -> rusqlite::Result<IssueProject> 
             format!("invalid board_kind '{board_kind_raw}'").into(),
         )
     })?;
-    let workflow: Workflow = serde_json::from_str(&workflow_json).map_err(|e| {
+    let mut workflow: Workflow = serde_json::from_str(&workflow_json).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(e))
     })?;
+    workflow.apply_software_review_note();
     let created_at = parse_utc(&created_raw).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, Box::new(e))
     })?;

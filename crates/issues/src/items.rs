@@ -647,7 +647,8 @@ impl IssueEngine {
 
             let support = project.workflow.follows(WorkflowPreset::Support);
             let comment = clean_optional(req.comment.as_deref()).map(|body| {
-                let internal = support || verified || issue.custom_fields.contains_key("purchase");
+                let internal = validated.transition.comment_internal_only
+                    || support || verified || issue.custom_fields.contains_key("purchase");
                 insert_comment_in_tx(tx, &issue.key, actor, &body, internal, now)
             }).transpose()?;
             if support {
