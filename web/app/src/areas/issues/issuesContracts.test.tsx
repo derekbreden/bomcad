@@ -265,6 +265,41 @@ describe("Ticket board", () => {
     expect(requests.some(({ path }) => path.endsWith("/books.service.batch_invoice"))).toBe(false);
   });
 
+  it("shows a visit saving while its new assignment arrives and the workspace is still refreshing", async () => {
+    const [first, next] = browserWork().jobs();
+    let job = { ...first, visit: { ...first.visit, crew_id: "North crew" } };
+    const other = { ...next, visit: { ...next.visit, crew_id: "South crew" } };
+    let finishRefresh!: (response: Response) => void;
+    const projectRefresh = new Promise<Response>(resolve => { finishRefresh = resolve; });
+    let moved = false;
+    mockIssuesFetch(({ path, body }) => {
+      if (path.endsWith("/issues/projects")) return moved ? projectRefresh : jsonResp([]);
+      if (path.endsWith("/books.service.jobs.list")) return jsonResp([job, other]);
+      if (path.endsWith("/books.service.visits.move")) {
+        expect(body).toMatchObject({ assignment: { crew_id: "South crew" } });
+        job = { ...job, revision: job.revision + 1, visit: { ...job.visit, crew_id: "South crew" } };
+        moved = true;
+        return jsonResp(job.visit);
+      }
+      return jsonResp({});
+    });
+
+    renderLiveIssues(undefined, <JobsView />);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit visit" }));
+    const editor = within(await screen.findByRole("dialog"));
+    fireEvent.change(editor.getByLabelText("Assigned to"), { target: { value: "South crew" } });
+    fireEvent.click(editor.getByRole("button", { name: "Save visit" }));
+
+    try {
+      expect(await screen.findByText("South crew", { selector: "dd" })).toBeInTheDocument();
+      expect(editor.queryByText("This visit changed. Your edits are unsaved.")).not.toBeInTheDocument();
+      expect(editor.getByRole("button", { name: "Saving…" })).toBeDisabled();
+    } finally {
+      finishRefresh(jsonResp([]));
+    }
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  });
+
   it("renders empty state and creates the first project via POST /issues/projects", async () => {
     let projects: IssueProject[] = [];
     const requests = mockIssuesFetch((req) => {

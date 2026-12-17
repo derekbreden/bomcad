@@ -24,11 +24,11 @@ async function changeVisits(work: Work, visits: SelectedVisit[], from: string, t
 export function EditVisit({ work, job, onClose, assigning }: { work: Work; job: Job; onClose: () => void; assigning?: boolean }) {
   const [original,setOriginal] = useState(job);
   const { visit } = original;
-  const latest = work.jobs.data?.find(j => j.visit.visit_id === visit.visit_id);
-  const stale = latest && latest.revision !== original.revision ? latest : undefined;
   const form = useId();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const latest = work.jobs.data?.find(j => j.visit.visit_id === visit.visit_id);
+  const stale = !busy && latest && latest.revision !== original.revision ? latest : undefined;
   const save = async (data: FormData) => {
     if (busy || stale) return;
     const time = String(data.get("time") ?? "");
@@ -56,10 +56,10 @@ export function EditVisit({ work, job, onClose, assigning }: { work: Work; job: 
     </>}>
     <form className="work-form" id={form} key={original.revision} onChange={() => setError("")}
       onSubmit={e => { e.preventDefault(); void save(new FormData(e.currentTarget)); }}>
-      <label className="field">Visit date<input className="input" type="date" name="date" defaultValue={visit.visit_date} required /></label>
-      <label className="field">Start time (optional)<input className="input" type="time" name="time" defaultValue={visit.appointment?.start_time?.slice(0,5)} /></label>
+      <label className="field">Visit date<input className="input" type="date" name="date" defaultValue={visit.visit_date} required disabled={busy} /></label>
+      <label className="field">Start time (optional)<input className="input" type="time" name="time" defaultValue={visit.appointment?.start_time?.slice(0,5)} disabled={busy} /></label>
       <CrewField crews={work.crews} initial={visit.crew_id} required={assigning} disabled={busy} />
-      <label className="field">Crew instructions<textarea className="textarea" name="instructions" rows={3} defaultValue={visit.appointment?.crew_instructions} /></label>
+      <label className="field">Crew instructions<textarea className="textarea" name="instructions" rows={3} defaultValue={visit.appointment?.crew_instructions} disabled={busy} /></label>
       {stale ? <div className="work-note" role="alert">
         <strong className="work-hold">This visit changed. Your edits are unsaved.</strong>
         <p>{visitWhen(stale.visit)} · {stale.visit.crew_id || "Unassigned"} · {jobStatus(stale)}</p>
