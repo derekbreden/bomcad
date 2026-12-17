@@ -260,14 +260,13 @@ test.describe("Ridgeway Precision Machining", () => {
       ok: boolean;
       data: {
         sales_order?: { id?: string };
-        work_order?: { id?: string; item_id?: string; revision?: string };
-        work_order_id?: string;
+        work_orders?: { id?: string; item_id?: string; revision?: string }[];
       };
     };
-    const woId = awardJson.data.work_order?.id ?? awardJson.data.work_order_id ?? "";
+    const woId = awardJson.data.work_orders?.[0]?.id ?? "";
     expect(woId, "Awarding quote must return created Work Order ID").toBeTruthy();
-    const woPartId = awardJson.data.work_order?.item_id ?? "ACT-HSG-204";
-    const woFromRev = awardJson.data.work_order?.revision ?? "A";
+    const woPartId = awardJson.data.work_orders?.[0]?.item_id ?? "ACT-HSG-204";
+    const woFromRev = awardJson.data.work_orders?.[0]?.revision ?? "A";
     await expect(awardDrawer).toBeHidden();
     await expect(page.getByRole("heading", { level: 1, name: "Orders" })).toBeVisible();
     await expect(page.getByText(/PO-HR-9042/).first()).toBeVisible();

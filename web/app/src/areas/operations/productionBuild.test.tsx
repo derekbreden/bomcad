@@ -226,3 +226,34 @@ it("does not ask to count a part that ran out", async () => {
   await new Promise(resolve => setTimeout(resolve, 20));
   expect(screen.queryByLabelText("On hand")).toBeNull();
 });
+
+it("shows a build for each line the order makes", async () => {
+  const order: SalesOrderRecord = {
+    company, plant_id, id: "SO-3", customer_id: "C2", order_date: "2026-12-15", currency: "USD", status: "confirmed",
+    lines: [
+      { line_no: 10, item_id: "PA-100", description: "Pump adapter", qty_ordered: "12", unit: "ea", unit_price: "38.50" },
+      { line_no: 20, item_id: "BOLT-KIT", description: "Bolt kit", qty_ordered: "12", unit: "ea", unit_price: "4.00" },
+      { line_no: 30, item_id: "FL-200", description: "Flange", qty_ordered: "6", unit: "ea", unit_price: "61.00" },
+    ],
+  };
+  const job = (id: string, item: string, qty: string) => ({ company, plant_id, id, item_id: item, sales_order_id: "SO-3",
+    qty_ordered: qty, revision: "A", status: "released", start_date: "2026-12-17", due_date: "2026-12-30",
+    components: [{ part_id: "BLANK-" + item, unit: "ea", qty_required: qty }] });
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const path = new URL(String(input), "http://localhost").pathname;
+    const ok = (data: unknown) => jsonResp({ ok: true, data });
+    if (path.endsWith("/ops/work-orders")) return ok({ work_orders: [job("WO-11", "PA-100", "12"), job("WO-12", "FL-200", "6")] });
+    if (path.endsWith("/master/items")) return ok({ items: [] });
+    if (path.endsWith("/master/boms") || path.endsWith("/master/vendors")) return ok({ items: [] });
+    if (path.endsWith("/availability")) return ok({ all_available: true, components: [] });
+    if (path.endsWith("/ledger/stock")) return ok({ positions: [] });
+    return ok({});
+  });
+  renderLive(tenant, "cnc_job_shop", <ProductionBuild order={order} />, { capabilities: owner });
+  const builds = await screen.findAllByRole("region", { name: "Build for this order" });
+  await waitFor(() => expect(screen.getAllByRole("region", { name: "Build for this order" })).toHaveLength(2));
+  expect(builds[0]).toHaveTextContent("Build 12 units");
+  expect(screen.getByRole("button", { name: "WO-11" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "WO-12" })).toBeVisible();
+  expect(screen.getByText("Build 6 units")).toBeVisible();
+});

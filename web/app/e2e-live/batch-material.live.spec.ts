@@ -80,7 +80,7 @@ for (const quantity of [1, 30]) {
       const award = await creating;
       const body = await award.json();
       expect(award.ok(), JSON.stringify(body.error)).toBe(true);
-      const work: WorkOrderRecord = body.data.work_order;
+      const [work]: WorkOrderRecord[] = body.data.work_orders;
       expect(work.components?.find(c => c.part_id === "SP-CLAMP-01")).toMatchObject({qty_required: "2", qty_fixed: "2"});
       expect(Number(work.components?.find(c => c.part_id === "SP-ENC-01")?.qty_required)).toBe(quantity);
 

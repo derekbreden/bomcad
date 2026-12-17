@@ -158,7 +158,7 @@ test("a shop offers three quantities, makes twelve reviewed plates and prices ei
     const body = await response.json();
     expect(response.ok(), JSON.stringify(body.error)).toBe(true);
     const order = body.data.sales_order_record;
-    const work = body.data.work_order;
+    const [work] = body.data.work_orders;
     const configuration = order.lines[0].configuration_json;
     expect(configuration.study.evidence.plate).toEqual(proposed);
     expect(configuration.study).not.toHaveProperty("machineTime");

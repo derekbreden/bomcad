@@ -98,7 +98,7 @@ impl Shop {
             "create_work_order": true, "requested_ship_date": ship, "production_start": start,
         })).await;
         let order = award["sales_order_record"]["id"].as_str().unwrap().to_string();
-        let job = award["work_order"]["id"].as_str().unwrap().to_string();
+        let job = award["work_orders"][0]["id"].as_str().unwrap().to_string();
         (order, job)
     }
 }

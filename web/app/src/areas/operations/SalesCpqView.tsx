@@ -4835,8 +4835,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     setSubmittingAward(true);
     try {
       let createdSoId = "";
-      let createdWoId = "";
-      let createdWoStatus = "";
+      let createdWos: Record<string, unknown>[] = [];
 
       const isMasterPersisted = (quotesQuery.data?.quotes ?? []).some(
         (q) => String(q.id ?? "") === awardQuoteTarget.id,
@@ -4876,9 +4875,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             (res.sales_order as Record<string, unknown> | undefined)?.id ??
             "",
         );
-        const woRecord = res.work_order as Record<string, unknown> | undefined;
-        createdWoId = String(res.work_order_id ?? woRecord?.id ?? "");
-        createdWoStatus = String(woRecord?.status ?? "").toLowerCase();
+        createdWos = (res.work_orders ?? []) as Record<string, unknown>[];
       } else {
         // Books-only estimate not yet mirrored: route through backend estimate converter so catalog service SKUs are auto-ensured
         const custObj = customerMap.get(awardQuoteTarget.customerId);
@@ -4920,10 +4917,12 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
       ]);
 
-      const woToastSegment = createdWoId
-        ? createdWoStatus === "planned"
-          ? `Created Planned Work Order ${createdWoId} (ready for Production release)`
-          : `Released Work Order ${createdWoId}`
+      const woIds = createdWos.map(wo => String(wo.id ?? "")).filter(Boolean).join(", ");
+      const planned = createdWos.some(wo => String(wo.status ?? "").toLowerCase() === "planned");
+      const woToastSegment = woIds
+        ? planned
+          ? `Created Planned Work Order${createdWos.length > 1 ? "s" : ""} ${woIds} (ready for Production release)`
+          : `Released Work Order${createdWos.length > 1 ? "s" : ""} ${woIds}`
         : "";
 
       pushToast({

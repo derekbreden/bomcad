@@ -23,7 +23,7 @@ use bomcad_ledger::inventory_service::{
     resolve_company_code,
 };
 use bomcad_master::{
-    CustomerRecord, ItemRecord, MasterStore, QuoteEstimateRecord, QuoteLineRecord, QuoteMode,
+    CustomerRecord, ItemKind, ItemRecord, MasterStore, QuoteEstimateRecord, QuoteLineRecord, QuoteMode,
     QuoteQtyBreakOption, QuoteStatus, SalesOrderLineRecord, SalesOrderRecord,
     SalesOrderStatus as MasterSalesOrderStatus, ServiceItemRecord, WorkOrderComponentRecord,
     WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
@@ -33,7 +33,7 @@ use bomcad_ops::service::hydration::{
     build_wo_reservations_from_bom, check_item_mmsta_block_db, hydrate_ops_engine,
     register_configured_routing_for_wo,
 };
-use bomcad_ops::{ComponentReservation, CreateWorkOrderInput, OpsEngine, RoutingId, WorkOrderId};
+use bomcad_ops::{ComponentReservation, CreateWorkOrderInput, RoutingId, WorkOrderId};
 use bomcad_platform_db::TenantDb;
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
@@ -592,8 +592,9 @@ pub fn create_quote(
 }
 
 /// Awards a persisted quote: creates a `SalesOrderRecord` (+ `so.created`), optionally
-/// launches a `WorkOrderRecord` (+ `wo.created` + `wo.quote_linked`), and optionally
-/// posts a customer deposit (`Dr 1100 Cash / Cr 2400 Unearned Revenue`).
+/// launches a `WorkOrderRecord` (+ `wo.created` + `wo.quote_linked`) for the first line and
+/// every other line the shop makes, and optionally posts a customer deposit
+/// (`Dr 1100 Cash / Cr 2400 Unearned Revenue`).
 pub fn award_quote(
     db: &TenantDb,
     caller: SalesOrdersCaller<'_>,
@@ -891,42 +892,61 @@ pub fn award_quote(
     };
 
     struct PreparedWorkOrder {
-        ops: OpsEngine,
         rev: Revision,
         routing_id: RoutingId,
         item_id: PartId,
         qty_ordered: Decimal,
         unit: Unit,
+        quoted_total: Decimal,
         components: Vec<WorkOrderComponentRecord>,
         reservations: Vec<ComponentReservation>,
-        can_release: bool,
     }
 
     let finished_item = revision.as_ref().map(|r| {
         r.finished_item(db, caller, &company, &plant, &so_master_lines[0])
     }).transpose()?;
-    let prepared_wo: Option<PreparedWorkOrder> = if req.create_work_order
-        && let Some(first_line) = so_master_lines.first()
-    {
-        check_item_mmsta_block_db(db, first_line.item_id.as_str(), plant.as_str(), "WO")?;
-        let mut ops = hydrate_ops_engine(db, &company, "sales-award")?;
-        let rev = Revision::new(revision.as_ref().map_or("A", |r| r.name));
+    // The first line is built when asked; so is every other line the shop makes itself.
+    let built_lines: Vec<&SalesOrderLineRecord> = if req.create_work_order {
+        let made = db.with_reader(|conn| {
+            so_master_lines.iter().skip(1).map(|line| {
+                let kind = MasterStore::get::<ItemRecord>(conn, line.item_id.as_str())?.map(|s| s.data.kind);
+                Ok(line.is_configured_mto || kind == Some(ItemKind::Manufactured))
+            }).collect::<ErpResult<Vec<bool>>>()
+        })?;
+        so_master_lines.iter().take(1)
+            .chain(so_master_lines.iter().skip(1).zip(made).filter(|(_, made)| *made).map(|(line, _)| line))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut ops = if built_lines.is_empty() { None } else { Some(hydrate_ops_engine(db, &company, "sales-award")?) };
+    let mut prepared_wos: Vec<PreparedWorkOrder> = Vec::with_capacity(built_lines.len());
+    for (index, line) in built_lines.iter().enumerate() {
+        let Some(engine) = ops.as_mut() else { break };
+        check_item_mmsta_block_db(db, line.item_id.as_str(), plant.as_str(), "WO")?;
+        let rev = match (index, revision.as_ref()) {
+            (0, Some(change)) => Revision::new(change.name),
+            _ => db.with_reader(|conn| Ok(MasterStore::get::<ItemRecord>(conn, line.item_id.as_str())?
+                .and_then(|s| s.data.revision)
+                .filter(|r| !r.as_str().trim().is_empty())))?
+                .unwrap_or_else(|| Revision::new("A")),
+        };
         let routing_id = register_configured_routing_for_wo(
             db,
-            &mut ops,
+            engine,
             &company,
             &plant,
-            &first_line.item_id,
+            &line.item_id,
             &rev,
-            first_line.configured_routing_json.as_ref(),
+            line.configured_routing_json.as_ref(),
         )?;
         let mut components_and_res = None;
-        if let Some(ref cfg_bom) = first_line.configured_bom_json {
+        if let Some(ref cfg_bom) = line.configured_bom_json {
             let (c, r) = build_wo_components_and_reservations_from_configured_bom(
                 db,
                 &company,
                 cfg_bom,
-                first_line.qty_ordered,
+                line.qty_ordered,
             )?;
             if !c.is_empty() {
                 components_and_res = Some((c, r));
@@ -935,38 +955,26 @@ pub fn award_quote(
         let (components, reservations) = match components_and_res {
             Some(pair) => pair,
             None => (
-                build_wo_components_from_bom(
-                    db,
-                    &company,
-                    &first_line.item_id,
-                    None,
-                    first_line.qty_ordered,
-                )?,
-                build_wo_reservations_from_bom(
-                    db,
-                    &company,
-                    &first_line.item_id,
-                    None,
-                    first_line.qty_ordered,
-                )?,
+                build_wo_components_from_bom(db, &company, &line.item_id, None, line.qty_ordered)?,
+                build_wo_reservations_from_bom(db, &company, &line.item_id, None, line.qty_ordered)?,
             ),
         };
-        let can_release =
-            enforce_write(lc, &company, Some(&plant), Permission::ReleaseProduction).is_ok();
-        Some(PreparedWorkOrder {
-            ops,
+        prepared_wos.push(PreparedWorkOrder {
             rev,
             routing_id,
-            item_id: first_line.item_id.clone(),
-            qty_ordered: first_line.qty_ordered,
-            unit: first_line.unit,
+            item_id: line.item_id.clone(),
+            qty_ordered: line.qty_ordered,
+            unit: line.unit,
+            quoted_total: if built_lines.len() == 1 {
+                order_total
+            } else {
+                (line.qty_ordered * line.unit_price).round_dp(2)
+            },
             components,
             reservations,
-            can_release,
-        })
-    } else {
-        None
-    };
+        });
+    }
+    let can_release = enforce_write(lc, &company, Some(&plant), Permission::ReleaseProduction).is_ok();
 
     let so_seq = db.next_sequence(&format!("SO-{}", company.as_str()))?;
     let so_id = format!("SO-{}-{so_seq:04}", today.format("%Y"));
@@ -993,47 +1001,43 @@ pub fn award_quote(
         notes: Vec::new(),
     };
 
-    let prepared_wo_bundle: Option<(PreparedWorkOrder, WorkOrderRecord)> = match prepared_wo {
-        Some(plan) => {
-            let wo_seq = db.next_sequence(&format!("WO-{}", company.as_str()))?;
-            let wo_id_str = format!("WO-{}-{wo_seq:04}", today.format("%Y"));
-            let wo_status = if plan.can_release {
+    let mut prepared_wo_bundle: Vec<(PreparedWorkOrder, WorkOrderRecord)> = Vec::with_capacity(prepared_wos.len());
+    for plan in prepared_wos {
+        let wo_seq = db.next_sequence(&format!("WO-{}", company.as_str()))?;
+        let wo_rec = WorkOrderRecord {
+            id: format!("WO-{}-{wo_seq:04}", today.format("%Y")),
+            company: company.clone(),
+            plant_id: plant.clone(),
+            item_id: plan.item_id.clone(),
+            revision: plan.rev.clone(),
+            qty_ordered: plan.qty_ordered,
+            qty_completed: Decimal::ZERO,
+            qty_scrapped: Decimal::ZERO,
+            qty_remake: Decimal::ZERO,
+            sales_order_id: Some(so_id.clone()),
+            wbs_id: None,
+            bom_id: None,
+            routing_id: Some(plan.routing_id.as_str().to_string()),
+            start_date: production_start,
+            due_date: requested_date,
+            status: if can_release {
                 MasterWorkOrderStatus::Released
             } else {
                 MasterWorkOrderStatus::Planned
-            };
-            let wo_rec = WorkOrderRecord {
-                id: wo_id_str,
-                company: company.clone(),
-                plant_id: plant.clone(),
-                item_id: plan.item_id.clone(),
-                revision: plan.rev.clone(),
-                qty_ordered: plan.qty_ordered,
-                qty_completed: Decimal::ZERO,
-                qty_scrapped: Decimal::ZERO,
-                qty_remake: Decimal::ZERO,
-                sales_order_id: Some(so_id.clone()),
-                wbs_id: None,
-                bom_id: None,
-                routing_id: Some(plan.routing_id.as_str().to_string()),
-                start_date: production_start,
-                due_date: requested_date,
-                status: wo_status,
-                cad_commit: None,
-                quoted_total: Some(order_total),
-                actual_material_cost: Decimal::ZERO,
-                actual_labor_cost: Decimal::ZERO,
-                actual_overhead_cost: Decimal::ZERO,
-                actual_outside_cost: Decimal::ZERO,
-                actual_scrap_cost: Decimal::ZERO,
-                priority: "normal".to_string(),
-                is_rush: false,
-                components: plan.components.clone(),
-            };
-            Some((plan, wo_rec))
-        }
-        None => None,
-    };
+            },
+            cad_commit: None,
+            quoted_total: Some(plan.quoted_total),
+            actual_material_cost: Decimal::ZERO,
+            actual_labor_cost: Decimal::ZERO,
+            actual_overhead_cost: Decimal::ZERO,
+            actual_outside_cost: Decimal::ZERO,
+            actual_scrap_cost: Decimal::ZERO,
+            priority: "normal".to_string(),
+            is_rush: false,
+            components: plan.components.clone(),
+        };
+        prepared_wo_bundle.push((plan, wo_rec));
+    }
 
     let awarded_at = Utc::now();
     quote.status = QuoteStatus::Converted;
@@ -1161,7 +1165,7 @@ pub fn award_quote(
         }
         MasterStore::create(tx, &so_record)?;
         MasterStore::update(tx, &quote, stored.version)?;
-        if let Some((_, ref wo_rec)) = prepared_wo_bundle {
+        for (_, wo_rec) in &prepared_wo_bundle {
             MasterStore::create(tx, wo_rec)?;
         }
         TenantDb::append_expected_in_tx(tx, &[("so", &so_id, 0)], &events)?;
@@ -1175,10 +1179,11 @@ pub fn award_quote(
         other => SalesOrdersError::Erp(other),
     })?;
 
-    let mut created_wo_json = Value::Null;
-    if let Some((mut plan, wo_rec)) = prepared_wo_bundle {
+    let mut created_wos = Vec::with_capacity(prepared_wo_bundle.len());
+    for (plan, wo_rec) in prepared_wo_bundle {
+        let Some(engine) = ops.as_mut() else { break };
         let wo_id = WorkOrderId::new(&wo_rec.id);
-        let created = plan.ops.create_work_order(
+        let created = engine.create_work_order(
             db,
             caller.actor,
             CreateWorkOrderInput {
@@ -1200,22 +1205,20 @@ pub fn award_quote(
                 reservations: plan.reservations,
             },
         )?;
-        let wo_order = if plan.can_release {
-            plan.ops
-                .release_work_order(db, caller.actor, &created.order.id, today)?
-                .order
+        let wo_order = if can_release {
+            engine.release_work_order(db, caller.actor, &created.order.id, today)?.order
         } else {
             created.order
         };
-        let _ = plan.ops.link_quoted_revenue(
+        let _ = engine.link_quoted_revenue(
             db,
             caller.actor,
             &wo_order.id,
-            order_total,
+            plan.quoted_total,
             None,
             Some(quote.id.clone()),
         );
-        created_wo_json = json!(wo_rec);
+        created_wos.push(json!(wo_rec));
     }
 
     let event = json!({
@@ -1230,7 +1233,7 @@ pub fn award_quote(
             "quote": quote,
             "sales_order": domain_so,
             "sales_order_record": so_record,
-            "work_order": created_wo_json,
+            "work_orders": created_wos,
             "deposit": deposit_json,
         }),
         event,

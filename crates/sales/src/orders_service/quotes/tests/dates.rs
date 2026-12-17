@@ -148,3 +148,55 @@ fn an_invalid_build_window_leaves_the_quote_available() {
         .data;
     assert_eq!(quote.status, QuoteStatus::Sent);
 }
+
+#[test]
+fn every_line_the_shop_makes_gets_its_own_work_order() {
+    let db = seed_quote_fixture("QT-LINES");
+    db.with_writer_tx(|tx| {
+        for (id, name, kind) in [("PART-DEP-2", "Flange", ItemKind::Manufactured), ("BOLT-KIT", "Bolt kit", ItemKind::Purchased)] {
+            let item: ItemRecord = serde_json::from_value(json!({
+                "id": id, "company": "US01", "sku": id, "name": name, "kind": kind, "base_unit": Unit::Ea,
+                "standard_unit_cost_6dp": "10.00", "default_sell_price": "30.00"
+            })).expect("item");
+            MasterStore::create(tx, &item)?;
+        }
+        let mut quote = MasterStore::get::<QuoteEstimateRecord>(tx, "QT-LINES")?.unwrap();
+        let first = quote.data.lines[0].clone();
+        for (line_no, item, qty, price) in [(2, "BOLT-KIT", "5", "4.00"), (3, "PART-DEP-2", "6", "61.00")] {
+            let mut line = first.clone();
+            line.line_no = line_no;
+            line.item_id = Some(PartId::new(item));
+            line.description = item.into();
+            line.qty = qty.parse().unwrap();
+            line.unit_price = price.parse().unwrap();
+            quote.data.lines.push(line);
+        }
+        MasterStore::update(tx, &quote.data, quote.version)?;
+        Ok(())
+    })
+    .unwrap();
+    let owner = Actor::system_admin("derek");
+    let caller = SalesOrdersCaller { actor: &owner, is_agent: false };
+    let result = award_quote(&db, caller, "QT-LINES", AwardSalesQuoteRequest {
+        create_work_order: true,
+        ..default_award_req()
+    })
+    .unwrap();
+    let built: Vec<(String, String, String)> = result.data["work_orders"].as_array().unwrap().iter()
+        .map(|wo| (wo["item_id"].as_str().unwrap().into(), wo["qty_ordered"].as_str().unwrap().into(),
+            wo["quoted_total"].as_str().unwrap().into()))
+        .collect();
+    assert_eq!(built, vec![
+        ("PART-DEP-1".into(), "5".into(), "2000.00".into()),
+        ("PART-DEP-2".into(), "6".into(), "366.00".into()),
+    ]);
+    let order = result.data["sales_order_record"]["id"].as_str().unwrap();
+    let company = CompanyCode::new("US01");
+    let jobs = db.query_work_orders(&company, None).unwrap();
+    assert_eq!(jobs.len(), 2);
+    let linked = db.with_reader(|conn| {
+        jobs.iter().map(|job| Ok(MasterStore::get::<WorkOrderRecord>(conn, &job.wo_id)?.unwrap().data.sales_order_id))
+            .collect::<ErpResult<Vec<_>>>()
+    }).unwrap();
+    assert!(linked.iter().all(|so| so.as_deref() == Some(order)));
+}
