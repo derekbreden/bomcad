@@ -408,7 +408,8 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
   const [invoicePrefill, setInvoicePrefill] = useState<InvoicePrefillFromEstimate | null>(null);
   const [depositDrawerOpen, setDepositDrawerOpen] = useState(false);
   const [creditDrawerOpen, setCreditDrawerOpen] = useState(false);
-  const [paymentInvoice, setPaymentInvoice] = useState<InvoiceModalInvoiceSummary | null>(null);
+  const [paymentAction, setPaymentAction] = useState<{ invoice: InvoiceModalInvoiceSummary; linkOnly: boolean } | null>(null);
+  const paymentInvoice = paymentAction?.invoice ?? null;
   const [returnId, setReturnId] = useState<string>();
   const [returned, setReturned] = useState<{ id: string; stock: string }>();
   const [useCreditFor, setUseCreditFor] = useState<string>();
@@ -942,16 +943,19 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
         cell: ({ row }) => {
           const inv = row.original;
           const openForPayment = parseDecimal(inv.balanceDue) > 0;
-          const openPaymentAction = () => {
+          const openPaymentAction = (linkOnly = false) => {
             if (!canPostCashReceipt) return;
-            setPaymentInvoice({
-              id: inv.id,
-              issueDate: inv.issueDate,
-              customerId: inv.customerId,
-              customer: inv.customer,
-              total: inv.total,
-              balanceDue: inv.balanceDue,
-              paymentLinkUrl: inv.paymentLinkUrl,
+            setPaymentAction({
+              invoice: {
+                id: inv.id,
+                issueDate: inv.issueDate,
+                customerId: inv.customerId,
+                customer: inv.customer,
+                total: inv.total,
+                balanceDue: inv.balanceDue,
+                paymentLinkUrl: inv.paymentLinkUrl,
+              },
+              linkOnly,
             });
           };
           const openCreditAction = () => {
@@ -996,15 +1000,16 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
               <RowActionMenu
                 menuLabel={`Actions for invoice ${inv.id}`}
                 primary={{
-                  label: "Pay",
+                  label: "Record payment",
                   disabled: !canPostCashReceipt,
                   title: !canPostCashReceipt
                     ? "Journal posting permission required to record payments"
                     : undefined,
-                  onClick: openPaymentAction,
+                  onClick: () => openPaymentAction(),
                 }}
                 secondary={useCredit}
                 overflow={[
+                  ...(canPostCashReceipt ? [{label: "Set up payment link", onClick: () => openPaymentAction(true)}] : []),
                   {
                     label: "Download Invoice PDF",
                     onClick: () => void handleDownloadInvoicePdf(inv),
@@ -1356,11 +1361,12 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
 
       <RecordPaymentModal
         open={canPostCashReceipt && Boolean(paymentInvoice)}
-        onClose={() => setPaymentInvoice(null)}
+        onClose={() => setPaymentAction(null)}
         invoice={paymentInvoice}
+        linkOnly={paymentAction?.linkOnly}
         useCredit={paymentInvoice && accounts.has(paymentInvoice.id) ? () => {
           setUseCreditFor(paymentInvoice.id);
-          setPaymentInvoice(null);
+          setPaymentAction(null);
         } : undefined}
         onPosted={includePosting}
         onPaidPreview={(invId, paidAmount) =>

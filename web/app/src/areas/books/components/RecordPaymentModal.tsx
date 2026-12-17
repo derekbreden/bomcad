@@ -1,5 +1,5 @@
 import { PostingAccountSelect, usePostingAccounts, accountLabel, depositRoles } from "./PostingAccountSelect";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { CreditCard, ExternalLink, Link2 } from "lucide-react";
 import { bomcadApi } from "../../../api/client";
@@ -13,6 +13,7 @@ export interface RecordPaymentModalProps {
   open: boolean;
   onClose: () => void;
   invoice: InvoiceModalInvoiceSummary | null;
+  linkOnly?: boolean;
   onPosted: (date: string) => void;
   useCredit?: () => void;
   onPaidPreview?: (invoiceId: string, paidAmount: number) => void;
@@ -22,6 +23,7 @@ export function RecordPaymentModal({
   open,
   onClose,
   invoice,
+  linkOnly = false,
   useCredit,
   onPaidPreview,
   onPosted,
@@ -37,12 +39,13 @@ export function RecordPaymentModal({
 
   const [paymentId, setPaymentId] = useState("");
   const [date, setDate] = useState(todayIsoDate);
-  const [amount, setAmount] = useState("0.00");
-  const accounts = usePostingAccounts(open && !sampleWork);
+  const [amount, setAmount] = useState("");
+  const accounts = usePostingAccounts(open && !sampleWork && !linkOnly);
   const [depositAccount, setDepositAccount] = useState("1100");
   const [tipAmount, setTipAmount] = useState("0.00");
   const [reference, setReference] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const recording = useRef(false);
 
   // Payment Link (Stripe / Square)
   const [provider, setProvider] = useState<"stripe" | "square">("stripe");
@@ -54,15 +57,15 @@ export function RecordPaymentModal({
     if (!open || !invoice) return;
     setPaymentId(`PAY-${invoice.id}-${Date.now().toString().slice(-4)}`);
     setDate(invoice.issueDate && invoice.issueDate > todayIsoDate() ? invoice.issueDate : todayIsoDate());
-    setAmount(parseDecimal(invoice.balanceDue || invoice.total).toFixed(2));
+    setAmount(linkOnly || sampleWork ? parseDecimal(invoice.balanceDue || invoice.total).toFixed(2) : "");
     setTipAmount("0.00");
     setReference(`Payment for ${invoice.id}`);
     setGeneratedLink(invoice.paymentLinkUrl ?? null);
-  }, [open, invoice]);
+  }, [open, invoice, linkOnly]);
 
   const handleRecordPayment = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!invoice) return;
+    if (!invoice || linkOnly || recording.current) return;
     const deposit = accounts.find(a => a.code === depositAccount && depositRoles.includes(a.role));
     if (!sampleWork && isLiveServerConnected && !deposit) return;
     const amtNum = parseDecimal(amount);
@@ -84,6 +87,7 @@ export function RecordPaymentModal({
     };
 
     if (sampleWork || isLiveServerConnected) {
+      recording.current = true;
       setSubmitting(true);
       try {
         if (sampleWork) (await sampleWork).collect(invoice.id, date, amtNum.toFixed(2));
@@ -104,6 +108,7 @@ export function RecordPaymentModal({
       } catch (err) {
         reportApiError(`Record payment on ${invoice.id}`, err);
       } finally {
+        recording.current = false;
         setSubmitting(false);
       }
       return;
@@ -115,7 +120,7 @@ export function RecordPaymentModal({
   };
 
   const handleGeneratePaymentLink = async () => {
-    if (!invoice) return;
+    if (!invoice || !linkOnly || generatingLink) return;
     if (!isLiveServerConnected) {
       pushToast({
         tone: "warn",
@@ -166,11 +171,16 @@ export function RecordPaymentModal({
     }
   };
 
+  const busy = submitting || generatingLink;
+  const dismiss = () => {
+    if (!busy && !recording.current) onClose();
+  };
+
   return (
     <DrawerModal
       open={open && Boolean(invoice)}
-      onClose={onClose}
-      title={sampleWork ? "Record sample payment" : "Record Customer Payment & Payment Link"}
+      onClose={dismiss}
+      title={linkOnly ? "Payment link" : sampleWork ? "Record sample payment" : "Record payment"}
       subtitle={
         invoice
           ? `${invoice.id} · ${invoice.customer} · Open ${formatMoney(invoice.balanceDue)}`
@@ -180,27 +190,27 @@ export function RecordPaymentModal({
       testId="record-payment-drawer"
       footer={
         <>
-          <button type="button" className="btn" onClick={onClose}>
+          <button type="button" className="btn" onClick={dismiss} disabled={busy}>
             Cancel
           </button>
-          <button
+          {!linkOnly && <button
             type="submit"
             form="record-payment-form"
             className="btn btn-primary"
-            disabled={submitting}
+            disabled={submitting || parseDecimal(amount) <= 0}
             data-testid="submit-record-payment-btn"
           >
-            {submitting ? "Posting Payment…" : `Record Payment (${formatMoney(amount)})`}
-          </button>
+            {submitting ? "Posting payment…" : amount.trim() ? `Record payment (${formatMoney(amount)})` : "Record payment"}
+          </button>}
         </>
       }
     >
       {invoice && (
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-          {useCredit && <button type="button" className="btn-link" onClick={useCredit} disabled={submitting}>
+          {useCredit && !linkOnly && <button type="button" className="btn-link" onClick={useCredit} disabled={submitting}>
             Use {invoice.customer}’s available credit
           </button>}
-          <form
+          {!linkOnly && <form
             id="record-payment-form"
             onSubmit={(e) => void handleRecordPayment(e)}
             style={{ display: "flex", flexDirection: "column", gap: 10 }}
@@ -255,9 +265,9 @@ export function RecordPaymentModal({
               </div>
               </>}
             </div>
-          </form>
+          </form>}
 
-          {!sampleWork && <div className="card" style={{ margin: 0 }}>
+          {linkOnly && !sampleWork && <div className="card" style={{ margin: 0 }}>
             <div className="card-header">
               <span className="card-title">
                 <Link2 size={13} />
@@ -266,6 +276,11 @@ export function RecordPaymentModal({
             </div>
             <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               <div className="form-grid">
+                <div className="field">
+                  <label htmlFor="pay-link-amount">Amount to request ($)</label>
+                  <input id="pay-link-amount" inputMode="decimal" className="input mono num" value={amount}
+                    onChange={e => setAmount(e.target.value)} />
+                </div>
                 <div className="field">
                   <label htmlFor="pay-link-provider">Provider</label>
                   <select
