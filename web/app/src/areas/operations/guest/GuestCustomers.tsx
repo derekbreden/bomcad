@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Download, Printer, Search } from "lucide-react";
 import { MailingLabels } from "../../../components/MailingLabels";
 import { workLink } from "../../../kept/link";
+import { OpenInWorkspace } from "../../../kept/OpenInWorkspace";
 import { saveFile } from "../../../kept/save";
 import { ShareWork } from "../../../kept/ShareWork";
 import { workFile } from "../../../kept/work";
@@ -57,6 +58,7 @@ export function GuestCustomers({ customers, list, onEstimate }: {
         </button>
       </li>)}
     </ul>
+    {list && <OpenInWorkspace kind={customerLists} work={list} />}
     {labels && <MailingLabels addresses={addresses} onClose={() => setLabels(false)} />}
   </section>;
 }
