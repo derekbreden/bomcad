@@ -26,6 +26,10 @@ Follow them forward, one choice at a time. What have they seen that makes the ne
 worth taking? A person comparing prices may have their answer in a minute. How they'd
 handle a return a month into using Bomcad is a separate question.
 
+[Explore the middle](journey.md#explore-the-middle) alongside those ordinary starts.
+How hard the work is and how much of the company someone wants to move here are
+independent questions.
+
 ## What it asks
 
 1. **It starts where they start.** Someone searching in their own words can recognize their

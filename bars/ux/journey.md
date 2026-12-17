@@ -1,5 +1,44 @@
 # Cold journey
 
+## Explore the middle
+
+Keep sending fresh [readers](personas.md) in by name alone. Alongside them, ask
+independent readers to picture work worth doing even if this is their only visit.
+Give each the person's circumstances and what they actually have in hand. Keep the
+product, the proposed solution and other readers' answers out of that choice.
+
+- What happens after they leave? Give a reader the result someone kept. What change,
+  correction or request would make them pick it up again?
+- What might they bring to the first visit? Start with the actual mix of files,
+  messages and exceptions that makes the job harder.
+- What different job could use facts they already supplied? Let the need arise
+  independently. Check what they have to enter twice and what they can take away.
+- Walk into a working company halfway through a day. What must someone decide before
+  they leave? Let them keep the tools and records they trust. Which question could
+  they settle from a copy and which needs the live company?
+
+These are ways to find work. Follow a better lead when one turns up. A reader who
+would carry on as usual can save us from building the wrong thing.
+
+Have a different reader try the situation. Supply just the event and the files,
+leaving the search, stopping point and alternative to them. For a return, start
+with the actual work saved on the earlier visit. Use `--again` alone to hold the
+starting circumstances steady across designs. See the [visit guide](visit/README.md)
+for what each trial leaves open.
+
+```sh
+node bars/ux/visit.mjs Ray --phone
+node bars/ux/visit.mjs --again VISIT_DIRECTORY --phone --return 'The job is done. Pat agreed to an extra outlet for $85 and wants the bill.'
+node bars/ux/visit.mjs Ruth --phone --file bars/ux/files/florist-checking.csv --file bars/ux/files/florist-register.xlsx \
+  --today 'November is out by $186.40. The florist is coming in at two to sign payroll checks.'
+```
+
+Bring the visits together for builders. Look for the same obstacle in different
+jobs and give the person who can fix it the earliest decision it affected. Try the
+change with fresh readers, including someone who only wants the ordinary result.
+Keep the [evidence and next open decision](designs.md) with the job. A supplied
+situation can test an opportunity. It cannot tell us how often people will choose it.
+
 ## Design a paid-search scenario
 
 Start before the person knows Bomcad. Choose an ordinary reason they would make time to

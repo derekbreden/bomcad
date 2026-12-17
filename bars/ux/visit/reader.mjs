@@ -10,7 +10,7 @@ const study = JSON.parse(readFileSync(join(home, "study.json")));
 const liveSearch = study.searchBrowser && (query => captureSearch(query, study.searchBrowser));
 const room = new Room(dir, home, { entry: study.entry, searchCaptures: study.searchCaptures, liveSearch,
   sponsoredOffers: study.sponsoredOffers, brought: study.brought });
-Object.assign(room.state, { person: study.person, kind: "reader", supplied: Boolean(study.intent) });
+Object.assign(room.state, { person: study.person, kind: "reader", supplied: Boolean(study.intent), choseSearch: !study.intent?.query });
 const elapsed = () => Date.now() - study.started;
 const text = value => ({ type: "text", text: value });
 const string = description => ({ type: "string", description, minLength: 1 });

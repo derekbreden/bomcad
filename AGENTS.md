@@ -11,6 +11,12 @@ relevant action in their workspace. If they choose to bring work into a workspac
 its inputs, identity and history with it. Use the same workflow rules and outputs wherever
 the job starts.
 
+Keep the stranger's ordinary job easy. [Explore the middle](bars/ux/journey.md#explore-the-middle)
+from both directions. Someone who has no plans to adopt Bomcad can arrive with a
+complicated job, come back with a change or find another use for what they already gave
+us. Someone running an established company may only need help with one decision today.
+Let independent readers choose those needs before builders see them.
+
 [Jo](bars/ux/personas.md#jo) has one bike tube left. A caller wants to know whether to
 drive across town for it. Suppose the other clerk has already promised it to someone else.
 The count is still right. The answer to the caller changes.

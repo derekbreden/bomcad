@@ -36,14 +36,16 @@ const holding = ({ brought }) => JSON.stringify([(brought?.files ?? []).map(({ n
 
 export function sameQuestion(a, b) {
   return a.person === b.person && a.entry === b.entry && a.kind === "reader" && b.kind === "reader" &&
-    circumstances.every(key => a.intent[key] === b.intent[key]) && holding(a) === holding(b);
+    a.continues === b.continues && circumstances.every(key => a.intent[key] === b.intent[key]) && holding(a) === holding(b);
 }
 
-export function repeat(previous, dir, out, paid = false) {
+export function repeat(previous, dir, out, paid = usedAd(previous)) {
   if (previous.kind !== "reader" || !previous.report) throw Error("Choose a completed reader visit.");
   const intent = Object.fromEntries(circumstances.map(key => [key, previous.intent[key]]));
   const series = previous.series ?? basename(dir);
-  let priority = usedAd(previous) === paid ? handoff(previous, dir) : undefined;
+  const prior = handoff(previous, dir);
+  if (prior.first?.beforeReturn) return { intent, series, priority: prior };
+  let priority = usedAd(previous) === paid ? prior : undefined;
   for (const entry of existsSync(out) ? readdirSync(out, { withFileTypes: true }) : []) {
     if (!entry.isDirectory() || !entry.name.startsWith(previous.person + "-")) continue;
     const path = join(out, entry.name, "visit.json");
@@ -83,9 +85,10 @@ function stopped(visit, dir, paid) {
   return { step: stopAt(visit), visit: basename(dir), screen: frame.id, decision, reason, ...(paid ? { paid } : {}) };
 }
 
-function limits({ frames, entry, supplied, build, report, problems, continues }) {
+function limits({ frames, entry, supplied, choseSearch, build, report, problems, continues }) {
   const list = [];
-  if (supplied) list.push("The reason and first search were supplied.");
+  if (supplied) list.push(choseSearch ? "The reason was supplied. The reader chose the search and what would be enough."
+    : "The reason and first search were supplied.");
   if (continues) list.push("The return opened in a fresh browser. Coming back to the same browser is untested.");
   if (entry === "home") list.push("The home page was placed in the results.");
   const launch = frames.find(f => f.surface === "Mac" || f.surface === "Preview");
@@ -107,13 +110,14 @@ function limits({ frames, entry, supplied, build, report, problems, continues })
 export function handoff(visit, dir, earlier) {
   if (visit.kind === "script") return { next: "Scripted check", gaps: [] };
   const gaps = limits(visit);
-  if (outsidePaidPlacement(visit)) return { next: "Query outside the tested placement", conditional: true, gaps };
+  const prior = [earlier, visit.priority?.first].find(stop => stop?.beforeReturn);
+  if (!prior && outsidePaidPlacement(visit)) return { next: "Query outside the tested placement", conditional: true, gaps };
   const paid = usedAd(visit);
   const current = stopped(visit, dir, paid);
   const searchUrl = current?.step === "Search" && decisionFrame(visit)?.url;
   const captured = searchUrl && visit.searches?.some(search =>
     search.capturedAt && !search.proposedPosition && search.query === new URL(searchUrl).searchParams.get("q")?.trim());
-  const first = earliest(captured && current, fromChannel(earlier, paid), fromChannel(visit.priority?.first, paid), current);
+  const first = prior ?? earliest(captured && current, fromChannel(earlier, paid), fromChannel(visit.priority?.first, paid), current);
   if (first && first.visit !== basename(dir)) gaps.push("The earlier stop still needs an unaided check.");
   const next = first ? "Resolve first · " + first.step
     : !visit.report ? "Incomplete visit"

@@ -5,6 +5,7 @@ import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { study } from "../visit.mjs";
 import { digest, prepare } from "./build.mjs";
 import { results, origin, search, searchPage, download, readSearchCapture, readSponsoredOffer, recordedSearchCaptures } from "./search.mjs";
 import { finding, readVisit, report } from "./report.mjs";
@@ -431,17 +432,88 @@ test("A return holds every file from the earlier visit and can choose the PDF sa
   assert.match(html, /Brought · <a href="Jo-[^/"]+\/files\/1\/customers\.xlsx">customers\.xlsx<\/a> in Files · <a href="Jo-[^/"]+\/files\/2\/Nell%20Testwood%20estimate\.pdf">Nell Testwood estimate\.pdf<\/a> in Downloads/);
 });
 
-test("A returning reader commits only to what the return leaves open", async t => {
+async function choices(t, { person, entry, intent, brought }) {
   const home = folder(t);
   writeFileSync(join(home, "build.json"), JSON.stringify({ mode: "Browser" }));
-  writeFileSync(join(home, "study.json"), JSON.stringify({ person: "Ray", entry: "match", started: Date.now(), brought: { files: [] },
-    intent: { today: "A week later Nell calls to add a fifth outlet.", query: "free electrician estimate template printable" } }));
+  writeFileSync(join(home, "study.json"), JSON.stringify({ person, entry, intent, brought, started: Date.now() }));
   const computer = spawn(process.execPath, [join(import.meta.dirname, "reader.mjs"), folder(t), home], { stdio: ["pipe", "pipe", "inherit"] });
   computer.stdin.end(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) + "\n");
   let output = "";
   for await (const chunk of computer.stdout) output += chunk;
   const start = JSON.parse(output).result.tools.find(tool => tool.name === "search");
-  assert.deepEqual(start.inputSchema.required, ["enough", "fallback"]);
+  return start.inputSchema.required;
+}
+
+test("A first reader can choose an ordinary day or start with a problem and their own files", async t => {
+  assert.deepEqual(await choices(t, study(["Ray"])), ["today", "query", "enough", "fallback"]);
+  const today = "Three jobs moved to Friday and two customers have the same name.";
+  const capture = join(folder(t), "search.json");
+  writeFileSync(capture, JSON.stringify({ query: "possible search", capturedAt: "2026-12-17T09:27:18Z", list: [] }));
+  const first = study(["Ray", "--today", today, "--file", customers, "--phone", "--search-results", capture]);
+  assert.deepEqual(first.intent, { today });
+  assert.equal(situation(first.brought), "Your files: customers.xlsx in Files.");
+  assert.deepEqual(await choices(t, first), ["query", "enough", "fallback"]);
+  assert.throws(() => study(["Ray", "--scenario", "estimate-billing", "--search-results", capture]), /original search/);
+});
+
+test("A reason belongs to one kind of visit", () => {
+  for (const args of [["Ray", "--today", "  "], ["--build", "--today", "Today"], ["--check", "--today", "Today"],
+    ["Ray", "--scenario", "inventory", "--today", "Today"], ["--again", "dir", "--today", "Today"],
+    ["--again", "dir", "--return", "Tomorrow", "--today", "Today"], ["Ray", "--return", "Tomorrow"],
+    ["--again", "dir", "--return", " "], ["Ray", "--again", "", "--today", "Today"]]) {
+    assert.throws(() => study(args), /--today|--again|today|comes back/, args.join(" "));
+  }
+});
+
+test("Returning from a paid visit carries the work and the stop while a repeat keeps the search", async t => {
+  const out = folder(t);
+  const first = study(["Ray", "--scenario", "estimate-billing", "--live-search", "Chrome"]);
+  assert.deepEqual(await choices(t, first), []);
+  const { person, scenario, intent } = first;
+  const ad = { title: "Electrical estimate", description: "", url: origin, sponsored: true };
+  const searches = [{ query: intent.query, list: [ad], proposedPosition: 1, capturedAt: "2026-12-17T09:27:18.000Z" }];
+  const sponsoredOffers = [{ queryTerms: [["estimate"]], result: ad }];
+  const original = { ...reader(["Search", "Site"], "stuck"), person, intent, scenario, supplied: true, entry: "home",
+    searches, sponsoredOffers, paidSearch: true, saved: [{ name: "Nell.pdf", path: "Nell.pdf", place: "Downloads" }] };
+  const dir = record(out, original);
+  writeFileSync(join(dir, "Nell.pdf"), "%PDF");
+  const again = ["--again", dir, "--out", out];
+  const match = study(again);
+  assert.deepEqual(match.intent, intent);
+  assert.deepEqual(match.searchCaptures, searches);
+  assert.deepEqual(match.sponsoredOffers, sponsoredOffers);
+  assert.equal(match.scenario, scenario);
+  assert.equal(match.entry, "home");
+  assert.equal(match.compare, dir);
+  assert.deepEqual(match.brought.files, []);
+
+  const today = "A week later Nell calls to add a fifth outlet.";
+  const back = study([...again, "--return", today]);
+  assert.deepEqual(back.intent, { today });
+  assert.deepEqual(await choices(t, back), ["query", "enough", "fallback"]);
+  assert.deepEqual(back.searchCaptures, []);
+  assert.deepEqual(back.sponsoredOffers, []);
+  assert.equal(back.entry, "match");
+  assert.equal(back.scenario, undefined);
+  assert.equal(back.compare, undefined);
+  assert.equal(back.continues, basename(dir));
+  assert.equal(situation(back.brought), "Your files: Nell.pdf in Downloads.");
+
+  const later = { ...reader(["Search"], "done"), person, supplied: true, choseSearch: true, continues: back.continues,
+    intent: { today, query: "edit a PDF", enough: "A revised price", fallback: "Call" } };
+  later.priority = handoff(later, "return", back.earlier);
+  assert.equal(later.priority.first.visit, basename(dir));
+  assert.equal(later.priority.first.paid, true);
+  const returned = record(out, later);
+  const page = readFileSync(report(out, [{ dir: returned }]), "utf8");
+  assert.match(page, /Resolve first · Site/);
+  assert.match(page, /The reader chose the search/);
+  assert.doesNotMatch(page, /first search were supplied|Sponsored replay/);
+  const replay = study(["--again", returned, "--out", out]);
+  assert.deepEqual(replay.intent, later.intent);
+  assert.equal(replay.earlier.visit, basename(dir));
+  assert.equal(replay.continues, back.continues);
+  assert.deepEqual(await choices(t, replay), []);
 });
 
 test("Captured searches preserve a refinement and the choice to leave", async t => {
@@ -702,7 +774,7 @@ test("Only the same starting circumstances compare", () => {
   for (const key of Object.keys(visit.intent)) {
     assert(!sameQuestion(visit, { ...visit, intent: { ...visit.intent, [key]: "changed" } }));
   }
-  for (const different of [{ person: "Jerry" }, { entry: "match" }, { kind: "script" }])
+  for (const different of [{ person: "Jerry" }, { entry: "match" }, { kind: "script" }, { continues: "Jo-earlier" }])
     assert(!sameQuestion(visit, { ...visit, ...different }));
   const holding = { ...visit, brought: { files: [{ name: "customers.xlsx", place: "Documents", path: "files/1/customers.xlsx" }] } };
   assert(sameQuestion(visit, { ...visit, brought: { files: [] } }));

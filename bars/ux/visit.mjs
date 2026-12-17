@@ -9,8 +9,9 @@ import { readVisit, report } from "./visit/report.mjs";
 import { names, visit } from "./visit/run.mjs";
 import { hasProposedAd, readSearchCapture, readSponsoredOffer, recordedSearchCaptures } from "./visit/search.mjs";
 
-const { values, positionals } = parseArgs({ allowPositionals: true, options: {
-  again: { type: "string" }, return: { type: "string" }, scenario: { type: "string" }, out: { type: "string" }, home: { type: "boolean" },
+const options = {
+  again: { type: "string" }, return: { type: "string" }, today: { type: "string" }, scenario: { type: "string" },
+  out: { type: "string" }, home: { type: "boolean" },
   preview: { type: "boolean" }, phone: { type: "boolean" }, site: { type: "string" },
   check: { type: "boolean" }, build: { type: "boolean" },
   file: { type: "string", multiple: true }, link: { type: "string" },
@@ -18,18 +19,20 @@ const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   "live-search": { type: "string" },
   "sponsored-offer": { type: "string", multiple: true },
   help: { type: "boolean", short: "h" },
-} });
-const usage = `node bars/ux/visit.mjs PERSON [--scenario KEY] [--file PATH]... [--link URL] [--home] [--preview | --phone | --site DIRECTORY] [--out DIRECTORY]
+};
+const usage = `node bars/ux/visit.mjs PERSON [--today REASON | --scenario KEY] [--file PATH]... [--link URL] [--home] [--preview | --phone | --site DIRECTORY] [--out DIRECTORY]
 node bars/ux/visit.mjs --again VISIT_DIRECTORY [--return REASON [--file PATH]... [--link URL]] [--preview | --phone | --site DIRECTORY] [--search-results FILE]
 node bars/ux/visit.mjs --check | --build [--preview | --phone | --site DIRECTORY]
 
 Choose ${names.join(", ")}. Omit --home to use the closest matching page.
+--today REASON gives a first reader the circumstances. They choose their search and what would be enough.
 --scenario KEY starts a fresh reader with the search and expectation in bars/ux/scenarios.json.
 Repeat --file PATH for each file the reader already has, kept in Documents on a Mac or Files on a phone.
 A scenario's files come from bars/ux/files. A file chooser on the site offers each one its input accepts.
 --link URL gives the reader a bomcad.com link someone sent them, to open or leave.
---again uses the earlier situation, files, link, query and captured results unless new search inputs are supplied.
---return REASON brings that person back later in a fresh browser, holding every file from that visit.
+--again repeats the same start, including the search and any captured results, unless you supply new results.
+--return REASON brings the person back in a fresh browser with every file from that visit.
+They choose their search. Supply new captures or offers to include them on the return.
 Repeat --search-results for queries the reader might try. Each capture appears when its query matches.
 --live-search BROWSER captures a new query in the selected Chrome browser.
 Repeat --sponsored-offer FILE to place the first matching offer above captured results.
@@ -38,10 +41,16 @@ Repeat --sponsored-offer FILE to place the first matching offer above captured r
 --site DIRECTORY uses an already staged site in a phone visit. The study keeps a private copy.
 --check drives a scripted route. --build keeps a fresh build without a reader.`;
 
-async function main() {
-  if (values.help) return console.log(usage);
+export function study(args) {
+  const { values, positionals } = parseArgs({ args, allowPositionals: true, options });
+  if (values.help) return { help: true };
+  if (values.again !== undefined && !values.again.trim()) throw Error("Give --again the directory of a completed visit.");
   if ([values.build, values.check, values.again, ...positionals].filter(Boolean).length !== 1 ||
       values.home && !positionals.length) throw Error(usage);
+  if (values.today !== undefined) {
+    if (!positionals.length || values.scenario !== undefined) throw Error("Give --today to a first reader without --scenario or --again.");
+    if (!values.today.trim()) throw Error("Say what brought the person here today.");
+  }
   if (values.scenario !== undefined && !positionals.length) throw Error("Choose a person to start a scenario.");
   const scenario = values.scenario === undefined ? undefined
     : JSON.parse(readFileSync(join(import.meta.dirname, "scenarios.json"), "utf8"))
@@ -62,53 +71,65 @@ async function main() {
     throw Error("Use a reader visit to study search results.");
   if (searchBrowser !== undefined && !searchBrowser.trim()) throw Error("Select a connected Chrome browser.");
   if (values.site !== undefined && !values.site.trim()) throw Error("Select a staged site directory.");
-  if (values.site && values.preview) throw Error("A staged site runs in the phone room. Omit --site to build a desktop preview.");
+  if (values.preview && (values.site || values.phone)) throw Error("Choose a desktop preview or a phone visit.");
   const out = resolve(values.out || join(root, ".local/visits"));
   const previous = values.again && readVisit(values.again);
   const pinnedSite = values.site && resolve(values.site);
   const phone = Boolean(pinnedSite) || values.phone || (!values.preview && previous?.build.mode === "Browser");
   const mac = !values.preview;
-  if (values.build) {
+  if (values.build) return { build: true, out, mac, phone, pinnedSite };
+  const person = previous?.person ?? positionals[0];
+  const matched = returning ? undefined : previous;
+  const entry = matched?.entry ?? (values.home ? "home" : "match");
+  const keepSearch = matched && !values["search-results"] && !searchBrowser && !offerFiles.length;
+  const searchCaptures = keepSearch ? recordedSearchCaptures(matched.searches)
+    : (values["search-results"] ?? []).map(path => readSearchCapture(resolve(path)));
+  if (scenario && !searchBrowser && !searchCaptures.length) throw Error("Supply a saved or live search capture for the scenario.");
+  const sponsoredOffers = keepSearch ? matched.sponsoredOffers
+    : offerFiles.map(path => readSponsoredOffer(resolve(path)));
+  if (sponsoredOffers.length && !searchBrowser && !searchCaptures.length) throw Error("Supply a saved or live search capture for sponsored offers.");
+  const paid = sponsoredOffers.length > 0 || searchCaptures.some(hasProposedAd);
+  const { series, priority, intent: earlierIntent } = previous ? repeat(previous, values.again, out, returning ? undefined : paid) : {};
+  const today = (values.today ?? values.return)?.trim();
+  const intent = scenario ? {
+    today: "This is the job you set aside time to look for today.",
+    query: scenario.query,
+    enough: scenario.expectation,
+    fallback: "Keep using the way you handle this job today if you find nothing worth trying.",
+  } : today ? { today } : earlierIntent;
+  const capturedQueries = new Set(searchCaptures.map(capture => capture.query));
+  if (capturedQueries.size !== searchCaptures.length) throw Error("Supply one capture for each query.");
+  if (intent?.query && !keepSearch && capturedQueries.size && !searchBrowser && !capturedQueries.has(intent.query.trim())) {
+    throw Error("Supply a capture for the visit’s original search.");
+  }
+  const brought = bring({ scenario, paths, link: values.link, earlier: previous && { visit: previous, dir: resolve(values.again) },
+    returning, place: phone ? "Files" : "Documents" });
+  const continues = returning ? basename(resolve(values.again)) : previous?.continues;
+  const earlier = returning && priority?.first ? { ...priority.first, beforeReturn: true } : priority?.first;
+  return { out, mac, phone, pinnedSite, person, entry, intent, series, searchCaptures, searchBrowser, sponsoredOffers,
+    scenario: scenario?.key ?? matched?.scenario, earlier, fixture: values.check && check, brought, continues,
+    priority, returning, compare: matched && resolve(values.again) };
+}
+
+async function main() {
+  const plan = study(process.argv.slice(2));
+  if (plan.help) return console.log(usage);
+  const { out, mac, phone, pinnedSite, person, priority, returning, compare, fixture } = plan;
+  if (plan.build) {
     mkdirSync(out, { recursive: true });
     const dir = mkdtempSync(join(out, "build-"));
     console.log(dir);
     console.table(await prepare(dir, mac, undefined, phone, pinnedSite));
     return;
   }
-  const person = previous?.person ?? positionals[0];
-  const entry = previous?.entry ?? (values.home ? "home" : "match");
-  const keepSearch = previous && !values["search-results"] && !searchBrowser && !offerFiles.length;
-  const searchCaptures = keepSearch ? recordedSearchCaptures(previous.searches)
-    : (values["search-results"] ?? []).map(path => readSearchCapture(resolve(path)));
-  if (scenario && !searchBrowser && !searchCaptures.length) throw Error("Supply a saved or live search capture for the scenario.");
-  const sponsoredOffers = keepSearch ? previous.sponsoredOffers
-    : offerFiles.map(path => readSponsoredOffer(resolve(path)));
-  if (sponsoredOffers.length && !searchBrowser && !searchCaptures.length) throw Error("Supply a saved or live search capture for sponsored offers.");
-  const paid = sponsoredOffers.length > 0 || searchCaptures.some(hasProposedAd);
-  const { series, priority, intent: earlierIntent } = previous ? repeat(previous, values.again, out, paid) : {};
-  const intent = scenario ? {
-    today: "This is the job you set aside time to look for today.",
-    query: scenario.query,
-    enough: scenario.expectation,
-    fallback: "Keep using the way you handle this job today if you find nothing worth trying.",
-  } : returning ? { today: values.return.trim(), query: earlierIntent.query } : earlierIntent;
-  const capturedQueries = new Set(searchCaptures.map(capture => capture.query));
-  if (capturedQueries.size !== searchCaptures.length) throw Error("Supply one capture for each query.");
-  if (intent && !keepSearch && capturedQueries.size && !searchBrowser && !capturedQueries.has(intent.query.trim())) {
-    throw Error("Supply a capture for the visit’s original search.");
-  }
-  const brought = bring({ scenario, paths, link: values.link, earlier: previous && { visit: previous, dir: resolve(values.again) },
-    returning, place: phone ? "Files" : "Documents" });
-  const continues = returning ? basename(resolve(values.again)) : previous?.continues;
   if (priority) console.log(brief(priority));
-  const dir = await visit(person, { out, mac, phone, pinnedSite, entry, intent, series, searchCaptures, searchBrowser, sponsoredOffers,
-    scenario: scenario?.key ?? previous?.scenario, earlier: priority?.first, fixture: values.check && check, brought, continues });
-  const sources = [{ dir, label: returning ? "Return" : previous ? "Repeated start" : values.check ? "Script" : person }];
-  if (previous && !returning) sources.unshift({ dir: resolve(values.again), label: "Earlier visit" });
+  const dir = await visit(person, plan);
+  const sources = [{ dir, label: returning ? "Return" : compare ? "Repeated start" : fixture ? "Script" : person }];
+  if (compare) sources.unshift({ dir: compare, label: "Earlier visit" });
   console.log(report(dir, sources));
 }
 
-main().catch(error => {
+if (process.argv[1] === import.meta.filename) main().catch(error => {
   console.error(error.message);
   process.exitCode = 1;
 });

@@ -1,4 +1,4 @@
-# Running a first visit
+# Running a visit
 
 Use the [cold journey](../journey.md) to decide what to change. Start from this checkout on a
 Mac with Chrome, a signed-in Codex CLI, Node 22, Rust, Xcode command line tools and the normal
@@ -12,15 +12,24 @@ node bars/ux/visit.mjs --again .local/visits/Jo-XXXXXX --preview
 node bars/ux/visit.mjs --again .local/visits/Jo-YYYYYY
 ```
 
-For the first matched visit on a [paid-search scenario](../scenarios.json), pass
-`PERSON --scenario KEY` with a saved or live search capture. This gives the reader the
-scenario's exact search and expected result. A capture with a proposed sponsored result
-sets the ad and its position. Use `--again` to keep the scenario and its starting
-circumstances on later visits.
+Start by name to learn what would make this person look for a change in an ordinary week.
+When you have a particular situation to try, give the reader just what happened with
+`--today` and any [files or link](#what-the-reader-brings) they have. They choose their
+search, what would be enough and when to fall back on the way they usually work.
 
-Use the directory printed by the preceding visit. Change the product itself between visits.
-Only the situation, query, idea of success and fallback go to the next reader in that role.
-They see search results and can leave immediately.
+```sh
+node bars/ux/visit.mjs Ray --phone --file bars/ux/files/customers.xlsx \
+  --today "Maria Russo left a message about her freezer. You nearly drove to the wrong house last time."
+```
+
+For a matched [paid-search scenario](../scenarios.json), pass `PERSON --scenario KEY` with
+a saved or live search capture. The reader gets the exact search and expected result.
+A capture with a proposed sponsored result sets the ad and its position.
+
+To test a change, give `--again` the directory printed by the preceding visit. A fresh
+reader starts with the same situation, search, idea of success, fallback, files and link.
+They can leave immediately. For a new problem with work they kept, use
+[`--return`](#coming-back-later).
 
 Start work at the earliest unresolved stop. The terminal, the start of `visit.json` and
 the replay identify the decision and the reader's evidence. Each repeat carries that
@@ -100,14 +109,17 @@ own device. Only a reader who brought no files of their own is recorded as a stu
 ## Coming back later
 
 Give a return its own reason. `--again VISIT_DIRECTORY --return REASON` brings the same person
-back holding every file from that visit: what they brought and what they saved. The reason
-replaces what brought them the first time and the search stays the same. The reader decides
-again what would be enough and when they would stop. A return opens in a fresh browser, as on
-another device or after the browser cleared the site's data, so say which in the reason.
-`--file` and `--link` add to what a returning reader holds.
+back with the link and files they brought and every file they saved. Use `--file` to add a file
+or `--link` to replace the link. A return opens in a fresh browser, as on another device or
+after the browser cleared the site's data, so say which in the reason.
+
+The reader chooses a search for today's need, what would be enough and when to stop.
+The study uses the usual controlled search, even after a paid visit. Supply new
+[search results or offers](#replaying-a-live-search) to test them on this return.
 
 ```sh
-node bars/ux/visit.mjs --again .local/visits/Ray-XXXXXX --return "A week later Nell calls to add a fifth outlet. You're on your new phone."
+node bars/ux/visit.mjs --again .local/visits/Ray-XXXXXX --phone \
+  --return "A week later Nell calls to add a fifth outlet. You're on your new phone."
 ```
 
 The replay shows the return on its own, with the files it carried. Its handoff still leads
@@ -199,8 +211,7 @@ a device for this visit.
 To try an already staged site in the phone room, pass `--site DIRECTORY`. Use the folder
 containing the homepage and `try/index.html`, such as the `site` folder from `--build --phone`
 or the extracted published Pages artifact. The visit makes a private copy and records its
-site and trial fingerprints. In an `--again` visit the original search and reader's starting
-circumstances still carry over.
+site and trial fingerprints. A repeat keeps the original search and starting circumstances.
 Normal Cargo build directories can speed up compilation. No run needs an earlier visit,
 distribution folder or installer. Temporary apps and workspaces are removed after the visit.
 The files a reader saves stay in the visit directory under `files`, beside the screens.
