@@ -384,9 +384,10 @@ def examples(key):
     </section>"""
 
 
-def pathways(key, omit=None, start=None):
+def pathways(key, omit=None, start=None, exclude=()):
     studio = STUDIOS[key]
-    links = [(f"{slug}/", tour.title) for slug, tour in WORKFLOWS.items() if tour.studio == key and slug != omit]
+    links = [(f"{slug}/", tour.title) for slug, tour in WORKFLOWS.items()
+             if tour.studio == key and slug != omit and slug not in exclude]
     if omit:
         links.insert(0, (f"{key}/", f"All of Bomcad {studio.name}"))
     rows = "".join(f'<li><a href="../{url}">{escape(title)} <span aria-hidden="true">→</span></a></li>' for url, title in [*links, *studio.reading])
@@ -458,7 +459,15 @@ def tour_page(slug):
 </main>"""
 
     before_steps = ""
-    if slug == "engineering-change-orders":
+    linked_workflows = ()
+    if slug == "assembly-costing":
+        lead = "Change the run size in your browser and see what to buy. Compare a supplier quote to save a buy list."
+        entry = f"""<div class="actions">
+      <a class="button" href="../{trial(start)}">Price the sample batch <span aria-hidden="true">→</span></a>
+      {workspace_entry(start)}
+      <a class="text-link" href="../{invitation(start)}#get">Set up Bomcad</a>
+    </div>"""
+    elif slug == "engineering-change-orders":
         entry = eco_review() + f'<div class="actions">{workspace_entry(start, tour.workspace)}</div>'
     elif slug == "capital-requests":
         entry = f'<p class="actions"><a class="text-link" href="../{trial(start)}">Open the worked lift request</a></p>'
@@ -505,7 +514,9 @@ def tour_page(slug):
         entry = f'<div class="actions">{workspace_entry(start)}</div>' + record_options([
             ("../" + trial(start), "Open sample Schedule F", "On line 21b, open the interest account. See the whole payment under Journal lines."),
             ("../" + trial("books"), "Open the sample checkbook", "Choose Write check to try a farm and household split."),
+            ("../bank-file-check/", "Compare bank and register CSVs", "Check a statement against your register on this device."),
         ])
+        linked_workflows = ("bank-file-check",)
     elif slug == "machining-quote":
         link = "../" + trial(start)
         entry = f'''<div class="actions">
@@ -555,7 +566,7 @@ def tour_page(slug):
   </details>"""
     return f"""<main id="content" class="wrap tone-{key}">
   {intro}{before_steps}{steps}
-  {pathways(key, slug, start)}
+  {pathways(key, slug, start, exclude=linked_workflows)}
 </main>"""
 
 
