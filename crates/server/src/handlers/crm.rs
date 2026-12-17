@@ -7,6 +7,7 @@ use bomcad_crm::{
     ReviseQuoteRequest, UpdateActivityRequest, UpdateOpportunityRequest, UpsertShipToRequest,
 };
 use bomcad_erp_core::Permission;
+use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
@@ -686,6 +687,7 @@ impl_object_schema!(QuoteActionRequest, "QuoteActionRequest", {
     "selected_qty": Option<Decimal> => opt,
     "notes": Option<String> => opt,
     "reason": Option<String> => opt,
+    "accepted_on": Option<NaiveDate> => opt,
 });
 
 impl_object_schema!(CreateRmaLineInput, "CreateRmaLineInput", {

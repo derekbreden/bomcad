@@ -11,7 +11,7 @@ use bomcad_master::{
 };
 use bomcad_platform_db::TenantDb;
 use bomcad_sales::orders_service::quotes::reply;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -123,6 +123,9 @@ pub struct QuoteActionRequest {
     pub notes: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
+    /// The day the customer accepted, when it was before today.
+    #[serde(default)]
+    pub accepted_on: Option<NaiveDate>,
 }
 
 fn accept_quantity(quote: &mut QuoteEstimateRecord, quantity: Option<Decimal>) -> ErpResult<()> {
@@ -540,10 +543,22 @@ impl CrmEngine {
 
         let lifecycle_map = load_quote_lifecycle_map(db, &company)?;
         let today = business_date(Utc::now(), req.utc_offset_minutes);
+        let accepted_on = req.accepted_on.unwrap_or(today);
+        if accepted_on > today {
+            return Err(ErpError::Validation(
+                "Choose the day the customer accepted: today or earlier.".into(),
+            ));
+        }
+        if accepted_on < stored.data.quote_date {
+            return Err(ErpError::Validation(format!(
+                "Quote '{}' is dated {}. Choose that day or later for the acceptance.",
+                stored.data.id, stored.data.quote_date
+            )));
+        }
         let current = effective_quote_lifecycle_status(
             &stored.data,
             lifecycle_map.get(&stored.data.id),
-            today,
+            accepted_on,
         );
         if current != "sent" {
             return Err(ErpError::Validation(format!(
@@ -552,7 +567,7 @@ impl CrmEngine {
             )));
         }
         if let Some(valid_until) = stored.data.valid_until
-            && valid_until < today
+            && valid_until < accepted_on
         {
             return Err(ErpError::Validation(format!(
                 "quote '{}' expired on {valid_until} and cannot be accepted; create a new revision instead",
@@ -560,7 +575,7 @@ impl CrmEngine {
             )));
         }
 
-        let now = Utc::now();
+        let now = accepted_at(accepted_on, today, req.utc_offset_minutes);
         let terms = reply::accepted_terms(db, &stored.data, req.offer_key.as_deref())?;
         let mut updated = stored.data.clone();
         accept_quantity(&mut updated, req.selected_qty)?;
@@ -801,6 +816,15 @@ fn load_quote_lifecycle_map(
     Ok(map)
 }
 
+/// When a customer's acceptance happened: now when it was today, else noon of that local day.
+fn accepted_at(day: NaiveDate, today: NaiveDate, utc_offset_minutes: Option<i16>) -> DateTime<Utc> {
+    if day == today {
+        return Utc::now();
+    }
+    let noon = day.and_hms_opt(12, 0, 0).expect("noon exists").and_utc();
+    noon - chrono::Duration::minutes(i64::from(utc_offset_minutes.unwrap_or(0)))
+}
+
 fn effective_quote_lifecycle_status<'a>(
     q: &QuoteEstimateRecord,
     meta: Option<&'a QuoteLifecycleMeta>,
@@ -916,6 +940,47 @@ mod tests {
             .find(|q| q["id"] == id)
             .unwrap()
             .clone()
+    }
+
+    #[test]
+    fn an_acceptance_keeps_the_day_the_customer_said_yes() {
+        let db = TenantDb::open_in_memory().unwrap();
+        let actor = Actor::system_admin("sales");
+        let ctx = CrmContext {
+            actor: &actor,
+            members: &[],
+        };
+        let today = business_date(Utc::now(), Some(0));
+        let tuesday = today - chrono::Duration::days(2);
+        for id in ["QT-TUE", "QT-AHEAD", "QT-EARLY"] {
+            seed_quote(&db, id, QuoteStatus::Sent, None);
+        }
+        db.with_writer_tx(|tx| {
+            for (id, dated, valid) in [("QT-TUE", tuesday - chrono::Duration::days(1), tuesday),
+                ("QT-EARLY", today, today + chrono::Duration::days(30))] {
+                let prior = MasterStore::get::<QuoteEstimateRecord>(tx, id)?.unwrap();
+                let mut quote = prior.data;
+                quote.quote_date = dated;
+                quote.valid_until = Some(valid);
+                MasterStore::update(tx, &quote, prior.version)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let accept = |id: &str, day| CrmEngine::accept_quote(&db, &ctx, id, QuoteActionRequest {
+            accepted_on: Some(day),
+            utc_offset_minutes: Some(0),
+            ..Default::default()
+        });
+
+        let accepted = accept("QT-TUE", tuesday).unwrap();
+        let at: DateTime<Utc> = serde_json::from_value(accepted["accepted_at"].clone()).unwrap();
+        assert_eq!(at.date_naive(), tuesday);
+        let saved = db.with_reader(|c| MasterStore::get::<QuoteEstimateRecord>(c, "QT-TUE")).unwrap().unwrap();
+        assert_eq!(saved.data.approved_at.map(|at| at.date_naive()), Some(tuesday));
+        assert!(accept("QT-AHEAD", today + chrono::Duration::days(1)).is_err());
+        assert!(accept("QT-EARLY", today - chrono::Duration::days(1)).is_err());
+        assert!(accept("QT-EARLY", today).is_ok());
     }
 
     #[test]

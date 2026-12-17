@@ -368,8 +368,9 @@ pub(crate) fn ensure_quote_awardable(
         )));
     }
 
+    let accepted = record.accepted_on(None).map_or(today, |day| day.min(today));
     if let Some(expiry) = quote.and_then(|q| q.valid_until)
-        && expiry < today
+        && expiry < accepted
     {
         return Err(SalesOrdersError::Validation(format!(
             "quote '{quote_id}' expired on {expiry} and must be re-quoted or extended before award"
@@ -621,6 +622,7 @@ pub fn award_quote(
     let today = business_date(Utc::now(), req.utc_offset_minutes);
     let history =
         ensure_quote_awardable(db, &company, &quote.id, Some(&quote), today)?;
+    let order_date = history.accepted_on(req.utc_offset_minutes).map_or(today, |day| day.min(today));
 
     let revision =
         configuration::reviewed_revision(&quote.lines, &history.status, &plant, today)?;
@@ -986,7 +988,7 @@ pub fn award_quote(
         plant_id: plant.clone(),
         customer_id: canonical_customer_id.clone(),
         customer_po: req.customer_po.clone(),
-        order_date: today,
+        order_date,
         requested_date: Some(requested_date),
         currency,
         payment_terms_days: customer.payment_terms_days,
@@ -1078,7 +1080,7 @@ pub fn award_quote(
         currency,
         currency,
         Decimal::ONE,
-        today,
+        order_date,
         requested_date,
         so_domain_lines,
         None,

@@ -4338,6 +4338,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     selectedQty?: string,
     offerKey?: string,
     buyerName?: string,
+    acceptedOn?: string,
   ) => {
     if (inBrowserSample) {
       const next = { send: "sent", accept: "approved", expire: "expired" };
@@ -4359,7 +4360,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         });
         pushToast({ tone: "ok", title: `Marked quote ${quoteId} as sent` });
       } else if (action === "accept") {
-        await bomcadApi.acceptQuote(activeTenant, quoteId, { company: activeCompany, customer_po:notes, selected_qty:selectedQty, offer_key:offerKey, notes:buyerName });
+        await bomcadApi.acceptQuote(activeTenant, quoteId, { company: activeCompany, customer_po:notes, selected_qty:selectedQty,
+          offer_key:offerKey, notes:buyerName, accepted_on:acceptedOn });
         pushToast({ tone: "ok", title: `Quote ${quoteId} accepted` });
       } else {
         await bomcadApi.expireQuote(activeTenant, quoteId, { company: activeCompany, notes });
@@ -8471,7 +8473,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               canCreateItem={inBrowserSample || canEditCatalog}
               kinds={kinds}
               busy={quoteLifecycleBusyId === focusedQuote.id}
-              onRecord={(action, email, notes, qty) => handleQuoteLifecycleAction(focusedQuote.id, action, email, notes, qty, focusedQuote.offerKey)}
+              onRecord={(action, email, notes, qty, acceptedOn) =>
+                handleQuoteLifecycleAction(focusedQuote.id, action, email, notes, qty, focusedQuote.offerKey, undefined, acceptedOn)}
               onRevise={() => openQuoteReviseModal(focusedQuote)}
               onHistory={() => setQuoteRevisionsModalId(focusedQuote.id)}
               plants={livePlants.filter((p) => !p.archived).map(({id, data}) => ({ id: data.plant_id || id, name: data.name || id }))}
