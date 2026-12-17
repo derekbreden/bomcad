@@ -1,17 +1,21 @@
 import { useState, type ReactNode } from "react";
 import { ArrowRight, Plus } from "lucide-react";
 import { QuoteLineDescription, QuoteLinePriceFields, QuoteLineUnit } from "./SalesLineFields";
+import { CustomerNameField, type CustomerChoice } from "./CustomerNameField";
+import { postalLines, type PostalAddress } from "../../lib/postalAddress";
 import {
   emptySalesLine, formatSalesAmount, guestSaleTotals, salesReviewProblem,
   type GuestSalesFields, type GuestSalesLine, type GuestSalesRecord,
 } from "./guest/guestSalesRecord";
 
-export function ServiceSaleEditor({ record, onChange, onReview, actions, customerChoice, customerLocked, submitLabel, busy = false }: {
+export function ServiceSaleEditor({ record, onChange, onReview, actions, customers, customerChoice, customerLocked, submitLabel, busy = false }: {
   record: GuestSalesRecord;
   onChange: (fields: GuestSalesFields) => void;
   onReview: () => void;
   /** Shown under the review button. */
   actions?: ReactNode;
+  /** Customers to offer as the name is typed. */
+  customers?: CustomerChoice[];
   customerChoice?: ReactNode;
   customerLocked?: boolean;
   submitLabel?: string;
@@ -24,6 +28,7 @@ export function ServiceSaleEditor({ record, onChange, onReview, actions, custome
     setProblem("");
     onChange({ ...draft, ...changes });
   };
+  const changeAddress = (changes: Partial<PostalAddress>) => update({ address: { ...draft.address, ...changes } });
   const changeLine = (index: number, changes: Partial<GuestSalesLine>) => {
     update({ lines: draft.lines.map((line, i) => i === index ? { ...line, ...changes } : line) });
   };
@@ -37,10 +42,9 @@ export function ServiceSaleEditor({ record, onChange, onReview, actions, custome
   }}>
     <fieldset className="sq-fields" disabled={busy}>
       <div className="gs-parties">
-        <label className="sq-field">Customer
-          <input className="input" value={draft.customer} required readOnly={customerLocked}
-            onChange={e => update({ customer: e.target.value })} />
-        </label>
+        <CustomerNameField value={draft.customer} choices={customers} readOnly={customerLocked}
+          onChange={customer => update({ customer })}
+          onChoose={choice => update({ customer: choice.name, address: { ...choice.address } })} />
         <label className="sq-field">Job
           <input className="input" value={draft.job} required onChange={e => update({ job: e.target.value })} />
         </label>
@@ -49,6 +53,28 @@ export function ServiceSaleEditor({ record, onChange, onReview, actions, custome
             onChange={e => update({ seller: e.target.value })} />
         </label>
       </div>
+      <details className="sq-inquiry gs-details gs-address">
+        <summary>Customer address{postalLines(draft.address).length > 0 &&
+          <span> · {postalLines(draft.address).join(", ")}</span>}</summary>
+        <div className="gs-address-fields">
+          <label className="sq-field gs-street">Street
+            <input className="input" value={draft.address.street} autoComplete="off"
+              onChange={e => changeAddress({ street: e.target.value })} />
+          </label>
+          <label className="sq-field">City
+            <input className="input" value={draft.address.city} autoComplete="off"
+              onChange={e => changeAddress({ city: e.target.value })} />
+          </label>
+          <label className="sq-field">State
+            <input className="input" value={draft.address.state} autoComplete="off" maxLength={40}
+              onChange={e => changeAddress({ state: e.target.value })} />
+          </label>
+          <label className="sq-field">ZIP
+            <input className="input" value={draft.address.postalCode} autoComplete="off" maxLength={12}
+              onChange={e => changeAddress({ postalCode: e.target.value })} />
+          </label>
+        </div>
+      </details>
       {customerChoice}
       <div className="sq-line-heading"><h2>Work and materials</h2></div>
       {draft.lines.map((line, index) => {

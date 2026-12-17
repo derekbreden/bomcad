@@ -1,5 +1,6 @@
 import { salesCopyStem, type SalesCustomerCopy } from "../SalesCustomerCopy";
 import { formatMoney } from "../../../lib/format";
+import { postalLines } from "../../../lib/postalAddress";
 import { workLink } from "../../../kept/link";
 import { workAt } from "../../../kept/work";
 import { formatSalesAmount, guestSaleTotals, salesKind, type GuestSalesRecord, type GuestSalesRevision } from "./guestSalesRecord";
@@ -18,7 +19,7 @@ export function guestCustomerCopy(record: GuestSalesRecord, revision: GuestSales
   });
   return {
     label: estimate ? "Estimate" : "Invoice", number: record.id, seller: fields.seller,
-    customer: fields.customer, job: fields.job, date: fields.date, dueDate: fields.dueDate,
+    customer: fields.customer, address: postalLines(fields.address), job: fields.job, date: fields.date, dueDate: fields.dueDate,
     notes: fields.notes, sourceEstimate: record.from, revision: revision.revision,
     columns: ["Description", "Quantity", "Unit price", "Amount"],
     rows: fields.lines.map((line, index) => ({

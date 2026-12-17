@@ -338,7 +338,12 @@ pub fn render_estimate_pdf(ws: &BooksWorkspace, estimate_id: &str) -> ErpResult<
         .into_iter()
         .find(|e| e.estimate_id == estimate_id.trim())
         .ok_or_else(|| ErpError::NotFound(format!("estimate '{estimate_id}' not found")))?;
-    let (party, terms_days) = customer_on_file(ws, &est.customer_id, &est.customer_name);
+    let (party, terms_days) = customer_on_file(
+        ws,
+        &est.customer_id,
+        &est.customer_name,
+        est.customer_document.as_ref(),
+    );
 
     let lines: Vec<InvoiceLineV2> = if est.line_details.is_empty() {
         est.lines.iter().cloned().map(Into::into).collect()
@@ -436,12 +441,14 @@ fn customer_document_branding(ws: &BooksWorkspace, document: Option<&CustomerDoc
 }
 
 /// The customer as the documents they receive address them: the name on the record, the billing
-/// address (else the shipping address) from the customer book, their email and phone, and their
-/// payment terms in days when any are recorded.
+/// address (else the shipping address) from the customer book or else the address the customer
+/// copy was written to, their email and phone, and their payment terms in days when any are
+/// recorded.
 fn customer_on_file(
     ws: &BooksWorkspace,
     customer_id: &str,
     customer_name: &str,
+    document: Option<&CustomerDocument>,
 ) -> (PartyAddress, Option<u16>) {
     let id = customer_id.trim();
     let name = customer_name.trim();
@@ -481,7 +488,8 @@ fn customer_on_file(
                 .clone()
                 .or_else(|| c.shipping_address.clone())
         })
-        .or_else(|| service.as_ref().and_then(|c| c.billing_address.clone()));
+        .or_else(|| service.as_ref().and_then(|c| c.billing_address.clone()))
+        .or_else(|| document.and_then(|d| d.address.clone()));
     let street = address
         .as_ref()
         .map(|a| match a.street2.as_deref().map(str::trim) {
@@ -634,9 +642,14 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
 
     // FROM & BILL TO address blocks.
     let from_lines = build_from_lines(&branding, &legal_name);
-    let bill_to_lines = customer_on_file(ws, &inv.customer_id, &inv.customer_name)
-        .0
-        .display_lines();
+    let bill_to_lines = customer_on_file(
+        ws,
+        &inv.customer_id,
+        &inv.customer_name,
+        inv.customer_document.as_ref(),
+    )
+    .0
+    .display_lines();
     let recipient = if credit || exchange {
         "CUSTOMER"
     } else {
@@ -1398,4 +1411,68 @@ mod tests {
         assert!(text.contains("(DESCRIPTION)"), "{text}");
     }
 
+    #[test]
+    fn an_estimate_written_in_the_estimate_tool_prints_the_address_it_was_written_to() {
+        let tmp = TempDir::new().unwrap();
+        let ws = BooksWorkspace::create_blank(
+            tmp.path().join("vault"),
+            CreateCompanyRequest {
+                company_code: "RAY".into(),
+                legal_name: "Ray's Electric".into(),
+                currency: Currency::USD,
+                fiscal_year_start_month: 1,
+                linked_cad_project: None,
+                tax_id: None,
+                street: None,
+                city: None,
+                state: None,
+                postal_code: None,
+                country_iso2: "US".into(),
+            },
+        )
+        .unwrap();
+        let id = "EST-20261217-0A1B2C3D";
+        create_estimate(
+            &ws,
+            CreateEstimateV2Request {
+                estimate_id: id.into(),
+                date: nd(2026, 12, 17),
+                valid_until: Some(nd(2027, 1, 16)),
+                customer_id: format!("GUEST-{id}"),
+                customer_name: "Maria Russo".into(),
+                mode: EstimateMode::Standard,
+                lines: vec![InvoiceLineInput {
+                    part_id: String::new(),
+                    description: "EV charger on a 50 A circuit".into(),
+                    quantity: dec("1"),
+                    unit_price: dec("1450.00"),
+                    is_service: true,
+                }
+                .into()],
+                estimated_tax: Some(dec("0.00")),
+                customer_document: Some(CustomerDocument {
+                    seller: "Ray's Electric".into(),
+                    job: "EV charger".into(),
+                    notes: String::new(),
+                    units: vec![Unit::Ea],
+                    address: Some(PostalAddress {
+                        street: "210 Elm St".into(),
+                        city: "Rye".into(),
+                        state: "NY".into(),
+                        postal_code: "10580".into(),
+                        country_iso2: "US".into(),
+                        ..Default::default()
+                    }),
+                    editable_copy: None,
+                }),
+                sign_off: ActionSignOff::owner_confirmed("ray"),
+            },
+        )
+        .unwrap();
+        let (_, pdf) = render_estimate_pdf(&ws, id).unwrap();
+        let text = extract_pdf_text(&pdf);
+        assert!(text.contains("Maria Russo"), "{text}");
+        assert!(text.contains("210 Elm St"), "{text}");
+        assert!(text.contains("Rye, NY 10580"), "{text}");
+    }
 }

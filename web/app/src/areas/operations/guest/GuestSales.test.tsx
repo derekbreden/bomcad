@@ -126,6 +126,23 @@ it("opens an estimate from a chosen file and says so when a file holds none", as
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
 
+it("addresses the estimate to where the customer gets mail", async () => {
+  render(<GuestSales kind="estimate" />);
+  await screen.findByLabelText("Customer");
+  await writeEstimate("John Smith", "Porch light", "2");
+  fireEvent.click(screen.getByText("Customer address"));
+  fill("Street", "48 Elm Avenue");
+  fill("City", "Allston");
+  fill("State", "MA");
+  fill("ZIP", "2134");
+  expect(screen.getByText("· 48 Elm Avenue, Allston, MA 02134")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Review estimate" }));
+  const copy = screen.getByRole("article", { name: "Customer estimate" });
+  expect(copy).toHaveTextContent("Prepared for John Smith48 Elm AvenueAllston, MA 02134Valid through");
+  await waitFor(async () => expect((await keptWorkOf(estimates))[0]?.revisions[0]?.fields.address)
+    .toEqual({ street: "48 Elm Avenue", city: "Allston", state: "MA", postalCode: "2134" }));
+});
+
 it("keeps exact half-cent pricing", () => {
   const line = { description: "Cable", unit: "ft", unitPrice: "0.05", quantity: ".5" };
   expect(formatSalesAmount(guestLineAmount(line)!)).toBe("$0.02");

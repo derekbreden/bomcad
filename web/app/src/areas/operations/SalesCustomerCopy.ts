@@ -9,6 +9,8 @@ export interface SalesCustomerCopy {
   number: string;
   seller: string;
   customer: string;
+  /** The customer's mailing address, line by line. */
+  address?: string[];
   job: string;
   date: string;
   dueDate?: string;
@@ -45,6 +47,7 @@ export function salesCopyHeading(copy: SalesCustomerCopy) {
 export function salesCopyAddress(copy: SalesCustomerCopy) {
   return [
     (copy.label === "Invoice" ? "Bill to " : "Prepared for ") + copy.customer,
+    ...copy.address ?? [],
     copy.dueDate && (copy.label === "Invoice" ? "Due " : "Valid through ") + formatShortDate(copy.dueDate, true),
     copy.requestedShipDate && "Requested ship date " + formatShortDate(copy.requestedShipDate, true),
     copy.sourceEstimate && "From estimate " + copy.sourceEstimate,

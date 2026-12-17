@@ -24,6 +24,40 @@
 .gs-editor .sq-line-heading { margin-block-start: 3px; }
 .gs-editor .gs-amount .sq-total { margin: 0; }
 .gs-details { justify-self: start; width: 100%; }
+.gs-address summary span { font-weight: 400; color: var(--ink-secondary); overflow-wrap: anywhere; }
+.gs-address[open] { display: grid; gap: 13px; }
+.gs-address-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 6em) minmax(0, 8em);
+  gap: 12px;
+}
+.gs-address-fields .gs-street { grid-column: 1 / -1; }
+.gs-customer { position: relative; }
+.gs-choices {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  z-index: 5;
+  margin: 4px 0 0;
+  padding: 4px;
+  list-style: none;
+  background: var(--bg-elevated);
+  border: 1px solid var(--line-default);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-float);
+}
+.gs-choices li {
+  display: grid;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--ink-primary);
+}
+.gs-choices li span { font-weight: 400; color: var(--ink-secondary); font-size: 12px; overflow-wrap: anywhere; }
+.gs-choices li[aria-selected=true] { background: var(--bg-subtle); }
 .gs-details[open] { display: grid; gap: 13px; }
 .gs-editor-summary { align-self: start; }
 .gs-revision-select { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
@@ -76,6 +110,8 @@
 
 @media (max-width: 680px) {
   .gs-parties { gap: 10px; }
+  .gs-address-fields { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .gs-address-fields .sq-field:nth-child(2) { grid-column: 1 / -1; }
   .guest-sales .sq-field .input, .guest-sales .sq-line .select {
     min-height: 44px;
     font-size: 16px;

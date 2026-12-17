@@ -1,7 +1,6 @@
-import regularFont from "../../../../../../crates/docs-pdf/fonts/LiberationSans-Regular.ttf?inline";
-import boldFont from "../../../../../../crates/docs-pdf/fonts/LiberationSans-Bold.ttf?inline";
-import type { Content, TableCell } from "pdfmake";
+import type { Content, TableCell, TDocumentDefinitions } from "pdfmake/interfaces";
 import { formatShortDate } from "../../../lib/format";
+import { pdfDocument } from "../../../lib/pdf";
 import { carryWork } from "../../../kept/pdf";
 import { salesCopyAddress, salesCopyHeading, type SalesCustomerCopy } from "../SalesCustomerCopy";
 import { salesKind, type GuestSalesRecord } from "./guestSalesRecord";
@@ -33,21 +32,11 @@ function salesTable(copy: SalesCustomerCopy): Content {
   };
 }
 
-/** The customer copy as a PDF, carrying the record the copy was made from when there is one. */
-export async function customerCopyPdf(copy: SalesCustomerCopy, work?: GuestSalesRecord) {
-  const { default: pdfMake } = await import("pdfmake/build/pdfmake");
-  pdfMake.addVirtualFileSystem({
-    "LiberationSans-Regular.ttf": regularFont.split(",", 2)[1],
-    "LiberationSans-Bold.ttf": boldFont.split(",", 2)[1],
-  });
-  pdfMake.addFonts({ LiberationSans: {
-    normal: "LiberationSans-Regular.ttf", bold: "LiberationSans-Bold.ttf",
-    italics: "LiberationSans-Regular.ttf", bolditalics: "LiberationSans-Bold.ttf",
-  } });
-  const heading = salesCopyHeading(copy);
+/** The pages of a customer copy: who it is from, who it is for, the lines, totals, notes and signature. */
+export function customerCopyContent(copy: SalesCustomerCopy): Content[] {
   const content: Content[] = [
     { text: copy.seller, bold: true, fontSize: 20, color: accent, margin: [0, 0, 0, 12] },
-    { text: `${heading} · ${formatShortDate(copy.date, true)}`, color: muted, fontSize: 9 },
+    { text: `${salesCopyHeading(copy)} · ${formatShortDate(copy.date, true)}`, color: muted, fontSize: 9 },
   ];
   if (copy.job) content.push({ text: copy.job, bold: true, fontSize: 13, margin: [0, 14, 0, 6] });
   content.push({ text: salesCopyAddress(copy).join("\n"), margin: [0, 8, 0, 0] });
@@ -80,11 +69,22 @@ export async function customerCopyPdf(copy: SalesCustomerCopy, work?: GuestSales
       unbreakable: true, margin: [0, 32, 0, 0],
     });
   }
-  const definition = {
+  return content;
+}
+
+/** Letter paper with the margins and type every customer copy uses. */
+export function customerCopyPage(content: Content[], title: string, author: string) {
+  return {
     pageSize: "LETTER" as const, pageMargins: [48, 48, 48, 48] as [number, number, number, number],
-    info: { title: heading, author: copy.seller },
-    defaultStyle: { font: "LiberationSans", fontSize: 11, color: ink, lineHeight: 1.28 },
+    info: { title, author },
+    defaultStyle: { fontSize: 11, color: ink, lineHeight: 1.28 },
     content,
-  };
-  return pdfMake.createPdf(work && copy.link ? carryWork(definition, salesKind(work.kind), work, copy.link) : definition).getBlob();
+  } satisfies TDocumentDefinitions;
+}
+
+/** The customer copy as a PDF, carrying the record the copy was made from when there is one. */
+export async function customerCopyPdf(copy: SalesCustomerCopy, work?: GuestSalesRecord) {
+  const definition = customerCopyPage(customerCopyContent(copy), salesCopyHeading(copy), copy.seller);
+  const pdf = await pdfDocument(work && copy.link ? carryWork(definition, salesKind(work.kind), work, copy.link) : definition);
+  return pdf.getBlob();
 }
