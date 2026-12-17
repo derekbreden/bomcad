@@ -170,7 +170,10 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
       {!invitation && (view === "customers" || view === "sheet") && <button className="btn" type="button"
         onClick={() => setView(recordView(record))}>Back to current {noun}</button>}
       {!invitation && (view === "saved" || revision) && <button className="btn" type="button"
-        onClick={() => open(newGuestSale(record.kind === "invoice" ? "invoice" : "estimate"))}>
+        onClick={() => {
+          const next = newGuestSale(record.kind === "invoice" ? "invoice" : "estimate");
+          open({ ...next, draft: { ...next.draft, seller: record.draft.seller } });
+        }}>
         <Plus size={15} /> New {noun}
       </button>}
       {view === "edit" && latest && <button className="btn btn-ghost" type="button"

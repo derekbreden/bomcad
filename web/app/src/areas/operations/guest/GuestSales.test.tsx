@@ -54,6 +54,7 @@ it("comes back to the same estimate after the tab closes, lists the others and r
   render(<GuestSales kind="estimate" onOpenKind={onOpenKind} />);
   expect(await screen.findByRole("article", { name: "Customer estimate" })).toHaveTextContent("Morgan Ellis");
   fireEvent.click(screen.getByRole("button", { name: /New estimate/ }));
+  expect(screen.getByLabelText("Your business name")).toHaveValue("Blue Cable Electric");
   await writeEstimate("Riley Park", "Porch light", "1");
   await waitFor(async () => expect(await keptWorkOf(estimates)).toHaveLength(2));
   fireEvent.click(screen.getByRole("button", { name: "Saved estimates" }));
