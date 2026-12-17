@@ -18,6 +18,7 @@ interface ModelProps {
   theme?: ThemeMode;
   onCompare?: (unit?: ModelUnit) => void;
   choosePart?: boolean;
+  clearanceActionHost?: HTMLElement | null;
 }
 
 export function LocalModel({ file, ...props }: ModelProps) {
@@ -39,7 +40,7 @@ export function LocalModel({ file, ...props }: ModelProps) {
   return <MeasuredModel file={file} model={opened.model} {...props} />;
 }
 
-function MeasuredModel({ file, model, theme, onCompare, choosePart }: ModelProps & { model: OpenedModel }) {
+function MeasuredModel({ file, model, theme, onCompare, choosePart, clearanceActionHost }: ModelProps & { model: OpenedModel }) {
   const [info, setInfo] = useState<BomcadViewerLoadDetail>();
   const [selection, setSelection] = useState<BomcadViewerSelectDetail>();
   const [hideOtherParts, setHideOtherParts] = useState(false);
@@ -96,7 +97,7 @@ function MeasuredModel({ file, model, theme, onCompare, choosePart }: ModelProps
       </select></label>
     </div>}
     {/\.mesh$/i.test(model.name) && solids.length > 1 &&
-      <ModelSpacing name={file.name} load={loadCopy} />}
+      <ModelSpacing name={file.name} load={loadCopy} actionHost={clearanceActionHost} />}
   </>;
 }
 

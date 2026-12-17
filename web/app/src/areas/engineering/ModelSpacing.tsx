@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Download, Ruler } from "lucide-react";
 import { bomcadApi } from "../../api/client";
 import { BomcadViewer3D } from "../../components/BomcadViewer3D";
@@ -36,6 +37,7 @@ interface Props {
   recorded?: string;
   initialMovingSolid?: string;
   load: () => Promise<ArrayBuffer>;
+  actionHost?: HTMLElement | null;
   onChange?: (text: string | null, record?: LayoutRecord) => void;
 }
 
@@ -44,7 +46,7 @@ export function alignment(distance: number) {
     "Each core sits " + amount(Math.abs(distance) / 2) + " mm off its clamp holes";
 }
 
-export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, initialMovingSolid, pair = false }: Props) {
+export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, initialMovingSolid, pair = false, actionHost }: Props) {
   const [opened, setOpened] = useState(Boolean(initialMovingSolid));
   const [layout, setLayout] = useState<Layout>();
   const [move, setMove] = useState<Move>();
@@ -60,6 +62,13 @@ export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, in
   const request = useRef(0);
   const opening = useRef<{ text: string; layout?: LayoutRecord }>({ text: recorded ?? "", layout: saved });
   const section = useRef<HTMLElement>(null);
+  const entry = useRef<HTMLButtonElement>(null);
+  const entryReady = !!(last || error);
+  const openingClearance = !!actionHost && opened && !entryReady;
+  const showClearance = useCallback(() => {
+    section.current?.scrollIntoView({ block: "start" });
+    section.current?.focus({ preventScroll: true });
+  }, []);
 
   useEffect(() => {
     if (!opened) return;
@@ -131,16 +140,33 @@ export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, in
   }, [reading, layout, name, pair, onChange]);
 
   useEffect(() => {
-    if (layout) section.current?.scrollIntoView({ block: "nearest" });
-  }, [layout]);
+    if (layout && !actionHost) section.current?.scrollIntoView({ block: "nearest" });
+  }, [layout, actionHost]);
+
+  useEffect(() => {
+    if (actionHost && opened && entryReady) showClearance();
+  }, [actionHost, opened, entryReady, showClearance]);
 
   function changeDistance(value: string) {
     setDistance(value);
     adjust({ distance: value.trim() ? Number(value) - origin : NaN });
   }
 
-  return (
-    <section className="study-model" ref={section}>
+  const clearanceAction = <button ref={actionHost ? entry : undefined} type="button" className="btn" disabled={openingClearance}
+    aria-busy={openingClearance || undefined}
+    aria-expanded={actionHost ? opened : undefined} onClick={() => {
+      if (opened) showClearance();
+      else {
+        opening.current = { text: recorded || "", layout: saved };
+        setOpened(true);
+        if (pair || saved) onChange?.(null);
+      }
+    }}><Ruler size={14} /> {openingClearance ? "Opening clearance…" : opened ? "View clearance" : "Check clearance"}</button>;
+
+  return <>
+    {actionHost && createPortal(clearanceAction, actionHost)}
+    {(!actionHost || opened || recorded) && <section className="study-model" ref={section}
+      tabIndex={actionHost ? -1 : undefined} aria-label={actionHost ? "Model clearance" : undefined}>
       <div className="study-model-heading">
         <div>
           <h3>{pair ? "Two-core clearance" : "Model clearance"}</h3>
@@ -157,14 +183,9 @@ export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, in
             setView("Two cores");
             setDistance(String(origin));
             if (!reading) onChange?.(opening.current.text, opening.current.layout);
+            if (actionHost) entry.current?.focus();
           }}>Close model</button> :
-          <button type="button" className="btn" onClick={() => {
-            opening.current = { text: recorded || "", layout: saved };
-            setOpened(true);
-            if (pair || saved) onChange?.(null);
-          }}>
-            <Ruler size={14} /> Check clearance
-          </button>}
+          !actionHost && clearanceAction}
       </div>
       {!opened && recorded && <p>Recorded clearance · {recorded} <button type="button" className="btn-link"
         onClick={() => onChange?.("")}>Remove</button></p>}
@@ -240,8 +261,8 @@ export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, in
       </>}
       {opened && !layout && !error && <p role="status">Opening model…</p>}
       {error && <p role="alert">{error}</p>}
-    </section>
-  );
+    </section>}
+  </>;
 }
 
 export async function loadModel(tenant: string, fileId: string) {

@@ -14,6 +14,7 @@ function StepViewer() {
   const [error, setError] = useState("");
   const [dragging, setDragging] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [clearanceActions, setClearanceActions] = useState<HTMLDivElement | null>(null);
   useEffect(() => () => sampleRequest.current?.abort(), []);
   useEffect(() => {
     modelName.current?.focus({ preventScroll: true });
@@ -77,9 +78,12 @@ function StepViewer() {
     </section>}
     <div className="public-step-opening">
       {file ? <h2 ref={modelName} tabIndex={-1}>{file.name}</h2> : <p>Drop a STEP file here. Your file stays on this device.</p>}
-      <button className="btn" type="button" onClick={() => picker.current?.click()}>
-        <FolderOpen size={16} /> {file ? "Open another STEP file" : "Open STEP file"}
-      </button>
+      <div className="public-step-actions">
+        {file && <div ref={setClearanceActions} />}
+        <button className="btn" type="button" onClick={() => picker.current?.click()}>
+          <FolderOpen size={16} /> {file ? "Open another STEP file" : "Open STEP file"}
+        </button>
+      </div>
     </div>
     <input ref={picker} type="file" hidden aria-label="STEP file" accept=".step,.stp" onChange={event => {
       const files = event.currentTarget.files;
@@ -87,7 +91,7 @@ function StepViewer() {
       event.currentTarget.value = "";
     }} />
     {error && <p className="public-step-error" role="alert">{error}</p>}
-    {file && <LocalModel file={file} choosePart />}
+    {file && <LocalModel file={file} choosePart clearanceActionHost={clearanceActions} />}
   </div>;
 }
 

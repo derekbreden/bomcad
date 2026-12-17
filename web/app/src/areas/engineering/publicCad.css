@@ -69,6 +69,14 @@
   margin: 0;
 }
 
+.public-step-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.public-step-actions > div:empty { display: none; }
+
 .public-step-error {
   color: var(--err-ink);
 }
