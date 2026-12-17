@@ -1,5 +1,5 @@
 import { PriceTags } from "./PriceTags";
-import { StockCountActions } from "./StockCountActions";
+import { StockCountActions, StockInWorkspace } from "./StockCountActions";
 import { priceUnit, unitOptions } from "../../lib/stockUnits";
 import { sampleCompanies } from "../../lib/studios";
 import { inBrowserSample, personalStockCompany } from "../../lib/browserSample";
@@ -4615,6 +4615,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                 )}
               </div>
             )}
+          {personalCopy && <StockInWorkspace />}
         </div>
       )}
 

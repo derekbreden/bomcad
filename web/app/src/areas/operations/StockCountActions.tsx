@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Download, FileUp } from "lucide-react";
 import { workLink } from "../../kept/link";
+import { OpenInWorkspace } from "../../kept/OpenInWorkspace";
 import { readWorkInput, workFileTypes } from "../../kept/open";
 import { saveFile } from "../../kept/save";
 import { ShareWork } from "../../kept/ShareWork";
@@ -11,6 +12,12 @@ import { stockAddress, subscribeYourStock, yourStock } from "../../lib/yourStock
 import { useAppState } from "../../state/AppStateContext";
 import { stockCounts } from "./stockCounts";
 import "./SalesQuotes.css";
+
+/** Carries the person's own stock into their company, once it has parts. */
+export function StockInWorkspace() {
+  const work = useSyncExternalStore(subscribeYourStock, yourStock);
+  return work?.draft.items.length ? <OpenInWorkspace kind={stockCounts} work={work} /> : null;
+}
 
 /**
  * What a person does with their own stock beyond this tab: print the count sheet, send the link
