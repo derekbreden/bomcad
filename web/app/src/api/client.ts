@@ -643,6 +643,7 @@ export async function prepareLocalSession(): Promise<{
     const pendingDeepLink = await connectDesktop();
     return { hasCredential: Boolean(desktopServer), pendingDeepLink };
   }
+  if (window.__BOMCAD_NATIVE__) return { hasCredential: true, pendingDeepLink: null };
 
   let token = window.__BOMCAD_LOOPBACK_TOKEN__?.trim() || "";
   const url = new URL(window.location.href);
