@@ -16,6 +16,7 @@ rust_decimal.workspace = true
 chrono.workspace = true
 csv.workspace = true
 regex.workspace = true
+rusqlite.workspace = true
 bomcad-erp-core.workspace = true
 bomcad-platform-db.workspace = true
 bomcad-master.workspace = true

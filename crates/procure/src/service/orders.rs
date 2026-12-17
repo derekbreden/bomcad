@@ -10,12 +10,13 @@ use bomcad_ledger::inventory_service::{
     parse_date_opt, resolve_company_code,
 };
 use bomcad_master::{
-    MasterStore, PoExpediteNoteRecord, PoLineRecord, PurchaseOrderRecord, PurchaseOrderStatus,
-    VendorRecord,
+    ItemRecord, MasterStore, PirBreak, PoExpediteNoteRecord, PoLineRecord, PurchaseOrderRecord,
+    PurchaseOrderStatus, VendorRecord,
 };
 use bomcad_ops::service::hydration::{check_item_mmsta_block_db, is_non_stock_po_line_category};
 use bomcad_platform_db::TenantDb;
 use chrono::Utc;
+use rusqlite::Connection;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::json;
@@ -380,7 +381,13 @@ pub fn create_po(
         tracking_number: None,
         expedite_notes: Vec::new(),
     };
-    db.with_writer_tx(|tx| MasterStore::create(tx, &master_po))?;
+    db.with_writer_tx(|tx| {
+        MasterStore::create(tx, &master_po)?;
+        if !is_draft {
+            keep_supplier_prices(tx, &master_po)?;
+        }
+        Ok(())
+    })?;
 
     let event = json!({
         "kind": "po.created",
@@ -649,6 +656,7 @@ pub fn issue_po(
         if let Some(mut stored) = MasterStore::get::<PurchaseOrderRecord>(tx, &po.id)? {
             stored.data.status = PurchaseOrderStatus::Issued;
             MasterStore::update(tx, &stored.data, stored.version)?;
+            keep_supplier_prices(tx, &stored.data)?;
             return Ok(Some(stored.data));
         }
         Ok(None)
@@ -669,6 +677,42 @@ pub fn issue_po(
         }),
         event,
     ))
+}
+
+/// An issued order is the supplier's price for each stock item it buys. The supplier becomes the
+/// item's usual supplier at the plant when it has none, and the usual supplier's one-price record
+/// follows its latest order. Quantity tiers someone set stay as they are.
+fn keep_supplier_prices(tx: &Connection, po: &PurchaseOrderRecord) -> Result<(), ErpError> {
+    for line in &po.lines {
+        if is_non_stock_po_line_category(&line.item_category) || line.unit_cost <= Decimal::ZERO {
+            continue;
+        }
+        let Some(stored) = MasterStore::get::<ItemRecord>(tx, line.item_id.as_str())? else {
+            continue;
+        };
+        let mut item = stored.data.clone();
+        if item.company != po.company || item.base_unit != line.unit {
+            continue;
+        }
+        let settings = item.plant_mrp.entry(po.plant_id.as_str().to_string()).or_default();
+        let usual = settings
+            .preferred_vendor_id
+            .get_or_insert_with(|| po.vendor_id.clone())
+            .clone();
+        let price = PirBreak {
+            min_qty: Decimal::ONE,
+            unit_price_6dp: line.unit_cost.round_dp(6),
+            currency: po.currency,
+            lead_time_days: settings.pir_price_breaks.first().and_then(|tier| tier.lead_time_days),
+        };
+        if usual == po.vendor_id && settings.pir_price_breaks.len() <= 1 {
+            settings.pir_price_breaks = vec![price];
+        }
+        if item != stored.data {
+            MasterStore::update(tx, &item, stored.version)?;
+        }
+    }
+    Ok(())
 }
 
 fn is_confirmed_vendor_ack(status: Option<&str>) -> bool {
@@ -1327,6 +1371,130 @@ mod tests {
             },
         )
         .expect("create issued PO");
+    }
+
+    #[test]
+    fn an_issued_order_keeps_its_supplier_and_price_on_the_item() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        let actor = Actor::system_admin("buyer-1");
+        let caller = ProcureCaller {
+            actor: &actor,
+            display_name: "Buyer One",
+            is_agent: false,
+        };
+        seed_procure_master(&db, &co);
+        db.with_writer_tx(|tx| {
+            let blank: ItemRecord = serde_json::from_value(json!({
+                "id": "BLANK-6061", "company": "US01", "sku": "BLANK-6061", "name": "6061 blank",
+                "kind": "purchased", "base_unit": "ea",
+                "standard_unit_cost_6dp": "9.25", "default_sell_price": "0",
+            }))
+            .expect("item");
+            MasterStore::create(tx, &blank)?;
+            MasterStore::create(
+                tx,
+                &VendorRecord {
+                    id: VendorId::new("V-MILLER"),
+                    company: co.clone(),
+                    code: "V-MILLER".into(),
+                    name: "Miller Metals".into(),
+                    email: None,
+                    phone: None,
+                    address: None,
+                    currency: Currency::USD,
+                    payment_terms_days: 30,
+                    tax_id_tin: None,
+                    legal_entity_type: None,
+                    track_1099: false,
+                    form_1099_type: Form1099Type::None,
+                    default_expense_account: None,
+                    is_subcontractor: false,
+                    intercompany_partner: None,
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed blank and supplier");
+        let buy = |id: &str, vendor: &str, price: &str, status: &str| {
+            create_po(
+                &db,
+                caller,
+                CreatePoRequest {
+                    id: Some(id.into()),
+                    company: Some("US01".into()),
+                    plant_id: Some("P100".into()),
+                    vendor_id: vendor.into(),
+                    order_date: Some("2026-12-16".into()),
+                    expected_date: None,
+                    currency: None,
+                    status: Some(status.into()),
+                    is_subcontract: false,
+                    parent_wo_id: None,
+                    lines: vec![CreatePoLineInput {
+                        line_no: None,
+                        item_id: "BLANK-6061".into(),
+                        description: None,
+                        unit_cost: FlexDec::Str(price.into()),
+                        unit: "ea".into(),
+                        qty_ordered: FlexDec::Int(4),
+                        require_mtr_cert: false,
+                        item_category: None,
+                        expense_account: None,
+                        cost_center: None,
+                        vendor_promise_date: None,
+                        work_order_id: Some("WO-2026-0001".into()),
+                        wbs_id: None,
+                        required_date: None,
+                    }],
+                },
+            )
+            .expect("create PO");
+        };
+        let kept = || {
+            let item = db
+                .with_reader(|c| MasterStore::get::<ItemRecord>(c, "BLANK-6061"))
+                .unwrap()
+                .unwrap()
+                .data;
+            let settings = item.plant_mrp.get("P100").cloned().unwrap_or_default();
+            let prices: Vec<String> = settings
+                .pir_price_breaks
+                .iter()
+                .map(|tier| format!("{} from {}", tier.unit_price_6dp.normalize(), tier.min_qty))
+                .collect();
+            (settings.preferred_vendor_id.map(|v| v.as_str().to_string()), prices)
+        };
+
+        buy("PO-DRAFT", "V-STEEL", "8.00", "draft");
+        assert_eq!(kept(), (None, vec![]));
+        buy("PO-1", "V-MILLER", "9.25", "issued");
+        assert_eq!(kept(), (Some("V-MILLER".into()), vec!["9.25 from 1".into()]));
+        buy("PO-2", "V-MILLER", "9.75", "issued");
+        assert_eq!(kept(), (Some("V-MILLER".into()), vec!["9.75 from 1".into()]));
+        buy("PO-3", "V-STEEL", "8.50", "issued");
+        issue_po(&db, caller, "PO-DRAFT", IssuePoRequest { company: Some("US01".into()) })
+            .expect("issue the draft");
+        assert_eq!(kept(), (Some("V-MILLER".into()), vec!["9.75 from 1".into()]));
+
+        db.with_writer_tx(|tx| {
+            let mut stored = MasterStore::get::<ItemRecord>(tx, "BLANK-6061")?.expect("item");
+            let settings = stored.data.plant_mrp.get_mut("P100").expect("plant");
+            settings.pir_price_breaks.push(PirBreak {
+                min_qty: Decimal::from(50),
+                unit_price_6dp: Decimal::new(850, 2),
+                currency: Currency::USD,
+                lead_time_days: None,
+            });
+            MasterStore::update(tx, &stored.data, stored.version)?;
+            Ok(())
+        })
+        .expect("set a quantity tier");
+        buy("PO-4", "V-MILLER", "9.10", "issued");
+        assert_eq!(
+            kept(),
+            (Some("V-MILLER".into()), vec!["9.75 from 1".into(), "8.5 from 50".into()])
+        );
     }
 
     #[test]
