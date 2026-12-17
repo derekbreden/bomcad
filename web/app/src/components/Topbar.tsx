@@ -25,7 +25,8 @@ function subscribeAddress(refresh: () => void) {
 function GetBomcad({ stockCopy }: { stockCopy: boolean }) {
   const { destination, activeTenant } = useAppState();
   const hash = useSyncExternalStore(subscribeAddress, () => window.location.hash);
-  const query = stockCopy ? "?studio=bom&start=inventory&stock-copy"
+  const copy = new URLSearchParams(window.location.search).get("stock-copy");
+  const query = stockCopy ? "?studio=bom&start=inventory&stock-copy" + (copy === "personal" ? "=personal" : "")
     : sampleDownload(destination, activeTenant, hash, new URLSearchParams(window.location.search));
   return <a className="btn btn-primary start-own" href={`../${query}#get`}>Get Bomcad</a>;
 }

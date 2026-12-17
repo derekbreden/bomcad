@@ -1,8 +1,9 @@
-import type { QueryClient } from "@tanstack/react-query";
+import { notifyManager, type QueryClient } from "@tanstack/react-query";
 import type { MultiPlantPartDto } from "./InventoryRemnantsView";
 import type { ItemRecord, StockMovementDto } from "../../types/domain";
 import { refreshSampleSupply } from "./SalesSampleOrders";
 import { todayIsoDate } from "../../lib/format";
+import { saveStockCopy, stockCopyStatus } from "../../lib/stockCopy";
 
 export interface SamplePosition {
   part_id: string;
@@ -89,7 +90,7 @@ export function restoreSamplePositions(client: QueryClient, tenant: string, comp
     if (position.bucket.kind === "unrestricted") {
       delta.unrestricted += quantity;
       unrestrictedValue += cost;
-    } else delta.quarantine += quantity;
+    } else if (position.bucket.kind === "quarantine") delta.quarantine += quantity;
     value += cost;
     byPlant.set(position.plant, delta);
     balances.set(position.part_id, byPlant);
@@ -117,6 +118,98 @@ export function restoreSamplePositions(client: QueryClient, tenant: string, comp
     total_value: (value / 100).toFixed(2), unrestricted_value: (unrestrictedValue / 100).toFixed(2),
   });
   client.setQueryData(stockKey, { ...stock, parts });
+}
+
+interface ShelfTransfer {
+  tenant: string;
+  company: string;
+  currency: string;
+  part: string;
+  plant: string;
+  shelf: string;
+  bench: string;
+  quantity: string;
+  release: boolean;
+}
+
+export function activeShelfHold(movements: StockMovementDto[], part: string, plant: string, shelf: string) {
+  const last = movements.find(row => row.part_id === part && row.plant === plant && !row.reversed
+    && row.movement_type === "StorageTransfer" && row.shelf_hold_from === shelf);
+  return last?.reason === "Set aside" && last.reference ? { bench: last.reference, quantity: last.qty } : undefined;
+}
+
+export function transferSampleShelfStock(client: QueryClient, move: ShelfTransfer) {
+  const { tenant, company, currency, part, plant, shelf, release } = move;
+  const bench = move.bench.trim();
+  const quantity = Number(move.quantity);
+  if (!/^\d+$/.test(move.quantity) || !Number.isSafeInteger(quantity) || quantity <= 0 || !bench || bench.length > 80) {
+    throw new Error("Check the quantity and where the stock is set aside.");
+  }
+  if (stockCopyStatus() !== "ready") throw new Error("Reopen your stock copy to try again.");
+  const ledgerKey = ["ledger-stock", tenant];
+  const stockKey = ["ops-multi-plant-stock", tenant, company];
+  const historyKey = ["ledger-movements", tenant, ""];
+  const ledger = read<SampleLedger>(client, ledgerKey);
+  const stock = read<SampleStock>(client, stockKey);
+  const currentHistory = read<{ company: string; movements: StockMovementDto[]; count: number }>(client, historyKey);
+  const history = currentHistory?.movements ?? [];
+  const hold = activeShelfHold(history, part, plant, shelf);
+  const matches = hold?.bench === bench && hold.quantity === move.quantity;
+  if (release ? !matches : hold) {
+    throw new Error("The hold changed. Close this and check the current count.");
+  }
+  const supply = stock.parts.find(row => row.part_id === part)?.by_plant.find(row => row.plant_id === plant);
+  const rows = ledger.positions.filter(row => row.part_id === part && row.plant === plant
+    && row.base_unit === "ea" && !row.lot_id && !row.serial_no && !row.layers?.length);
+  const free = rows.find(row => row.storage_location === shelf && row.bucket.kind === "unrestricted");
+  const kept = rows.find(row => row.storage_location === bench && row.bucket.kind === "blocked");
+  const source = release ? kept : free;
+  const limit = release ? Number(source?.on_hand) :
+    Math.min(Number(source?.available), Number(supply?.transferable_qty ?? source?.available));
+  if (!release && kept && Number(kept.on_hand) > 0) {
+    throw new Error("Stock is already blocked at that location. Choose where you’re putting these units.");
+  }
+  if (!source || release && Number(source.on_hand) !== quantity || !Number.isFinite(limit) || quantity > limit) {
+    throw new Error("The shelf balance changed. Close this and check the current count.");
+  }
+  const destination = release ? free : kept;
+  const cost = Math.round(cents(Number(source.total_value)) * quantity / Number(source.on_hand));
+  const sourceValue = cents(Number(source.total_value)) - cost;
+  const destinationValue = cents(Number(destination?.total_value ?? 0)) + cost;
+  const sourceCount = Number(source.on_hand) - quantity;
+  const destinationCount = Number(destination?.on_hand ?? 0) + quantity;
+  const sourceRow = {
+    ...source, on_hand: String(sourceCount), total_value: (sourceValue / 100).toFixed(2),
+    available: release ? "0" : String(Number(source.available) - quantity),
+  };
+  const destinationRow = {
+    ...(destination ?? source), storage_location: release ? shelf : bench,
+    bucket: { kind: release ? "unrestricted" : "blocked" },
+    on_hand: String(destinationCount), total_value: (destinationValue / 100).toFixed(2),
+    available: release ? String(Number(destination?.available ?? 0) + quantity) : "0",
+  };
+  const seq = history.reduce((greatest, row) => Math.max(greatest, row.seq), 0) + 1;
+  const movement: StockMovementDto = {
+    id: "TRANSFER-" + crypto.randomUUID(), seq, date: todayIsoDate(), recorded_at: new Date().toISOString(),
+    movement_type: "StorageTransfer", sap_code: "311", part_id: part, plant, sloc: destinationRow.storage_location,
+    qty: move.quantity, unit: "ea", unit_cost: (cost / quantity / 100).toFixed(6), total_value: (cost / 100).toFixed(2),
+    currency, reference: bench, reason: release ? "Put back on the shelf" : "Set aside",
+    actor: "Stock copy", shelf_hold_from: shelf, reversed: false,
+  };
+  notifyManager.batch(() => {
+    try {
+      restoreSamplePositions(client, tenant, company, [sourceRow, destinationRow]);
+      client.setQueryData(historyKey, { company, movements: [movement, ...history], count: history.length + 1 });
+      if (!saveStockCopy(client)) throw new Error("Couldn’t save this change. Reopen your stock copy to try again.");
+    } catch (error) {
+      client.setQueryData(ledgerKey, ledger);
+      client.setQueryData(stockKey, stock);
+      if (currentHistory) client.setQueryData(historyKey, currentHistory);
+      else client.removeQueries({ queryKey: historyKey, exact: true });
+      throw error;
+    }
+  });
+  refreshSampleSupply(client, tenant, company);
 }
 
 interface Movement {

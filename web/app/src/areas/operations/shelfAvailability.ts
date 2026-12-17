@@ -42,7 +42,7 @@ export function shelfLocations(positions: StockPositionRow[]) {
 
 export function shelfBalance(positions: StockPositionRow[], supply: Supply) {
   const plants = new Map<string, { plant: string; available: number; onHand: number }>();
-  let onHand = 0, quarantined = 0, totalValue = 0;
+  let onHand = 0, quarantined = 0, blocked = 0, totalValue = 0;
   for (const pos of positions) {
     const plant = pos.plant || "Default";
     const count = plants.get(plant) ?? { plant, onHand: 0, available: 0 };
@@ -50,7 +50,9 @@ export function shelfBalance(positions: StockPositionRow[], supply: Supply) {
     onHand += qty;
     count.onHand += qty;
     totalValue += parseDecimal(pos.totalValue);
-    if (pos.bucket === "Quarantine" || pos.bucket === "QualityInspection" || pos.bucket === "Blocked") {
+    if (pos.bucket === "Blocked") {
+      blocked += qty;
+    } else if (pos.bucket === "Quarantine" || pos.bucket === "QualityInspection") {
       quarantined += qty;
     } else {
       count.available += parseDecimal(pos.available);
@@ -60,5 +62,5 @@ export function shelfBalance(positions: StockPositionRow[], supply: Supply) {
   const plantBreakdown = [...plants.values()].sort((a, b) =>
     a.plant.localeCompare(b.plant, undefined, { numeric: true, sensitivity: "base" }));
   const availability = shelfAvailability(plantBreakdown, supply);
-  return { onHand, quarantined, totalValue, plantBreakdown, availability, available: availability.free };
+  return { onHand, quarantined, blocked, totalValue, plantBreakdown, availability, available: availability.free };
 }

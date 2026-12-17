@@ -1,12 +1,12 @@
 import type { QueryClient } from "@tanstack/react-query";
-import { initialSample } from "./browserSample";
+import { initialSample, personalStockCompany, personalStockRequested } from "./browserSample";
 import { resolveRouteTarget } from "./routing";
 import { sampleCompanies } from "./studios";
 
 type Status = "off" | "ready" | "busy" | "unavailable" | "unreadable" | "unsaved";
 
-const storageKey = "bomcad.inventory.copy";
-const tenant = sampleCompanies.enterprise_mfg.slug;
+const stockCopyKey = "bomcad.inventory.copy";
+const exampleCompany = sampleCompanies.enterprise_mfg;
 const listeners = new Set<() => void>();
 const writers = new WeakMap<QueryClient, () => boolean>();
 let status: Status = "off";
@@ -41,14 +41,16 @@ export function stockCopyNotice() {
 }
 
 export function wantsStockCopy(activeTenant: string) {
-  return activeTenant === tenant && new URLSearchParams(location.search).has("stock-copy");
+  const params = new URLSearchParams(location.search);
+  const company = personalStockRequested(params) ? personalStockCompany : exampleCompany;
+  return params.has("stock-copy") && activeTenant === company.slug;
 }
 
 export function saveStockCopy(client: QueryClient) {
   return writers.get(client)?.() ?? false;
 }
 
-function claimStockCopy() {
+function claimStockCopy(storageKey: string) {
   return new Promise<(() => void) | null>((claimed, failed) => {
     void navigator.locks.request(storageKey, { ifAvailable: true, mode: "exclusive" }, lock => {
       if (!lock) {
@@ -62,7 +64,10 @@ function claimStockCopy() {
 
 export async function openStockCopy(client: QueryClient) {
   const params = new URLSearchParams(location.search);
-  if (!params.has("stock-copy") || initialSample(params).slug !== tenant) return;
+  const personal = personalStockRequested(params);
+  const company = personal ? personalStockCompany : exampleCompany;
+  const storageKey = personal ? stockCopyKey + ".personal" : stockCopyKey;
+  if (!params.has("stock-copy") || initialSample(params).slug !== company.slug) return;
   const page = resolveRouteTarget(location.hash).destination;
   if (page && page !== "ops.inventory" && page !== "ops.sales") return;
 
@@ -74,7 +79,7 @@ export async function openStockCopy(client: QueryClient) {
       showStatus("unavailable");
       return;
     }
-    release = await claimStockCopy();
+    release = await claimStockCopy(storageKey);
     if (!release) {
       showStatus("busy");
       return;
@@ -99,8 +104,8 @@ export async function openStockCopy(client: QueryClient) {
   }
   let written: string;
   try {
-    if (stored !== null) records.restoreStockCopyRecords(client, records.parseStockCopy(stored));
-    written = JSON.stringify(records.readStockCopyRecords(client));
+    if (stored !== null) records.restoreStockCopyRecords(client, records.parseStockCopy(stored, company), company);
+    written = JSON.stringify(records.readStockCopyRecords(client, company));
   } catch {
     release();
     showStatus("unreadable");
@@ -118,12 +123,12 @@ export async function openStockCopy(client: QueryClient) {
   const save = () => {
     if (!active) return false;
     try {
-      const next = JSON.stringify(records.readStockCopyRecords(client));
+      const next = JSON.stringify(records.readStockCopyRecords(client, company));
       if (next === written) return true;
       if (storage.getItem(storageKey) !== stored) {
         throw new Error("The saved copy changed");
       }
-      records.parseStockCopy(next);
+      records.parseStockCopy(next, company);
       storage.setItem(storageKey, next);
       stored = next;
       written = next;
@@ -136,7 +141,7 @@ export async function openStockCopy(client: QueryClient) {
   };
   const unsubscribe = client.getQueryCache().subscribe(event => {
     if (event.type !== "updated" || event.action.type !== "success" || pending ||
-        !records.isStockCopyRecordKey(event.query.queryKey)) return;
+        !records.isStockCopyRecordKey(event.query.queryKey, company)) return;
     pending = true;
     queueMicrotask(() => { pending = false; save(); });
   });

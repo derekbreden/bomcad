@@ -10,6 +10,22 @@ export const samplePages: DestinationId[] = [
   "work.projects", "ops.inventory", "ops.planning", "ops.sales", "ops.quotes",
 ];
 
+export const personalStockCompany = { slug: "personal-stock", code: "US01", name: "Your stock" };
+
+export function personalStockRequested(params: URLSearchParams) {
+  return params.get("stock-copy") === "personal";
+}
+
+function personalStockPage(page?: DestinationId) {
+  return page === "ops.inventory" || page === "ops.sales";
+}
+
+function personalStockTenant(): TenantSummary {
+  const { slug, name, code } = personalStockCompany;
+  return { slug, legal_name: name, companies: [code], business_profile: "smb_general",
+    schema_version: 2, last_seq: 0, event_count: 0, wal_mode: false, reader_pool_size: 0 };
+}
+
 export function browserStart(params: URLSearchParams) {
   const page = resolveRouteTarget(window.location.hash).destination;
   if (page && samplePages.includes(page)) return studioFor(page) ?? studios[0];
@@ -17,6 +33,7 @@ export function browserStart(params: URLSearchParams) {
 }
 
 export function sampleAt(page: DestinationId, tenant?: string | null, project?: string) {
+  if (tenant === personalStockCompany.slug && personalStockPage(page)) return personalStockTenant();
   if (page === "ops.quotes" && tenant === sampleCompanies.local_service.slug) return sampleCompany("local_service");
   if (tenant === sampleCompanies.smb_general.slug &&
       ["ops.inventory", "ops.sales", "ops.quotes", "books.money-in", "books.reports", "work.jobs", "work.issues", "work.projects"].includes(page)) {
@@ -33,12 +50,14 @@ export function sampleAt(page: DestinationId, tenant?: string | null, project?: 
 }
 
 export function linkedSample(page: DestinationId, params: URLSearchParams) {
+  if (personalStockRequested(params) && personalStockPage(page)) return personalStockCompany.slug;
   const task = requestedStart(params);
   return params.get("sample") ?? (task?.page === page && params.has("start") ? sampleCompanies[task.sample].slug : null);
 }
 
 export function initialSample(params: URLSearchParams) {
   const { destination: page, navHints } = resolveRouteTarget(window.location.hash);
+  if (personalStockRequested(params) && (!page || personalStockPage(page))) return personalStockTenant();
   return page && samplePages.includes(page)
     ? sampleAt(page, linkedSample(page, params), navHints?.["bomcad.issues.focusProjectKey"])
     : sampleCompany(requestedStart(params)?.sample ?? browserStart(params).sample);

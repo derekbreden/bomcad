@@ -42,12 +42,14 @@ if (screens.length) {
 }
 
 const params = new URLSearchParams(location.search);
-function hasStockCopy() {
-  try { return !!localStorage.getItem("bomcad.inventory.copy"); } catch { return false; }
+function hasStockCopy(personal = false) {
+  try { return !!localStorage.getItem("bomcad.inventory.copy" + (personal ? ".personal" : "")); } catch { return false; }
 }
 
 const stockCopyLabel = document.getElementById("stock-copy-label");
-if (stockCopyLabel && hasStockCopy()) stockCopyLabel.textContent = "Reopen your stock copy";
+if (stockCopyLabel && hasStockCopy()) stockCopyLabel.textContent = stockCopyLabel.dataset.savedLabel || "Reopen your stock copy";
+const personalStockCopyLabel = document.getElementById("personal-stock-copy-label");
+if (personalStockCopyLabel && hasStockCopy(true)) personalStockCopyLabel.textContent = "Reopen your stock copy";
 
 const chosen = params.get("studio");
 const starts = JSON.parse(document.getElementById("starts")?.textContent || "{}");
@@ -62,12 +64,13 @@ if (heading && task?.studio === chosen) {
   const back = document.querySelector(".back-to-sample");
   const query = new URLSearchParams({ studio: chosen, start: choice });
   const stockCopy = choice === "inventory" && params.has("stock-copy");
-  if (stockCopy) query.set("stock-copy", "");
+  const personal = stockCopy && params.get("stock-copy") === "personal";
+  if (stockCopy) query.set("stock-copy", personal ? "personal" : "");
   back.href = "try/?" + query + "#" + task.route;
   const from = document.referrer ? new URL(document.referrer) : null;
   const sample = new URL(back.href);
   if (stockCopy) {
-    back.textContent = hasStockCopy() ? "Return to your stock copy →" : "Open a stock copy →";
+    back.textContent = hasStockCopy(personal) ? "Return to your stock copy →" : personal ? "Start with your own stock →" : "Open a stock copy →";
   } else if (from?.origin === sample.origin && from.pathname === sample.pathname) {
     back.textContent = "Return to " + task.company + " →";
   }

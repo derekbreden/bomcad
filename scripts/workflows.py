@@ -358,7 +358,7 @@ WORKFLOWS = {
     ),
     "parts-inventory": Workflow(
         "bom", "Parts inventory", "See how many parts you can sell",
-        "Add a part, count what’s on the shelf, and set some aside on a sales order. See how many you can still promise the next customer.",
+        "Count what’s on the shelf. See how many you can still promise after you set some aside.",
         "parts inventory spreadsheet replacement count reserve available stock bin receipt material shelf transfer stock MMBE",
         (
             ("ops-inventory", "Find the spool cores", "Midwest has 46 spool cores across two plants. Milwaukee holds 18 and Stuttgart holds 28. Look at what Stuttgart can spare after its own commitments."),

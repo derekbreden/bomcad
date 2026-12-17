@@ -34,7 +34,8 @@ import {
 } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
 import { nonStock } from "./SalesQuoteModel";
-import { initialSampleParts, recordSampleMovement } from "./InventorySample";
+import { activeShelfHold, initialSampleParts, recordSampleMovement } from "./InventorySample";
+import { ShelfTransfer } from "./ShelfTransfer";
 import { ReceivingAddress } from "./ReceivingAddress";
 import { InventoryCount, type CountItem } from "./InventoryCount";
 import { OpeningStock } from "./OpeningStock";
@@ -680,6 +681,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     : liveAuthenticated && canTakePayment(caps);
   const canHold = inBrowserSample ? canSellHere : liveAuthenticated && caps.can_write_sales && !caps.is_agent;
   const [selling, setSelling] = useState<(CounterItem & { hold?: boolean; credit?: AvailableCredit }) | null>(null);
+  const [benchPart, setBenchPart] = useState<string>();
   const [tagPart, setTagPart] = useState<string>();
   const [replacement, setReplacement] = useState<string>();
   const [counting, setCounting] = useState<CountItem | "new" | null>(null);
@@ -3408,13 +3410,14 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
             ...(row.quarantined > 0
               ? [
                   {
-                    label: "Quarantined / Blocked",
+                    label: "Quarantined",
                     value: `${formatQty(row.quarantined)} ${row.unit}`,
                     mono: true,
                     tone: "amber" as StatusTone,
                   },
                 ]
               : []),
+            ...(row.blocked > 0 ? [{ label: "Blocked", value: `${formatQty(row.blocked)} ${row.unit}` }] : []),
             { label: "On Order", value: `${formatQty(row.onOrder)} ${row.unit}`, mono: true },
             {
               label:
@@ -3708,9 +3711,27 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       }}
     />
   );
+  const benchTransfer = (row: ShelfPartRow) => {
+    if (!inBrowserSample || !wantsStockCopy(activeTenant) || row.unit !== "ea" || !sampleParts.has(row.partId)) return;
+    const shelves = row.positions.filter(position => position.bucket === "Unrestricted" && !position.lotId && !position.serialNo);
+    if (shelves.length !== 1) return;
+    const shelf = shelves[0];
+    const hold = activeShelfHold(movementsQuery.data?.movements ?? [], row.partId, shelf.plant, shelf.storageLocation);
+    const kept = hold && row.positions.find(position => position.plant === shelf.plant
+      && position.bucket === "Blocked" && position.storageLocation === hold.bench
+      && Number(position.onHand) === Number(hold.quantity));
+    const available = Math.min(row.available, Number(shelf.available));
+    if (available < 1 && !kept) return;
+    return { name: row.name, part: row.partId, plant: shelf.plant, shelf: shelf.storageLocation, available,
+      kept: kept ? { quantity: kept.onHand, bench: kept.storageLocation } : undefined };
+  };
+  const benchRow = benchPart ? shelfRows.find(row => row.partId === benchPart) : undefined;
+  const benchDrawer = benchRow && benchTransfer(benchRow);
 
   return (
     <>
+      {benchDrawer && <ShelfTransfer key={benchDrawer.part} {...benchDrawer}
+        tenant={activeTenant} company={activeCompany} currency={companyCurrency} onClose={() => setBenchPart(undefined)} />}
       <div className="page-header">
         <div className="page-header-left">
           <h1 className="page-title">{section === "purchasing" ? "Purchasing" : "Parts & Inventory"}</h1>
@@ -4143,9 +4164,17 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                       const hold: RowActionItem | undefined = canHold && stockedItem && row.available > 0 ? {
                         label: "Hold", title: "Hold for pickup", testId: `shelf-hold-${row.partId}`, onClick: () => atCounter(true),
                       } : undefined;
-                      const front = hold && (!primary || (activeTenantProfile === "smb_general" && !row.isManufactured))
+                      const bench = benchTransfer(row);
+                      const benchAction: RowActionItem | undefined = bench ? {
+                        label: bench.kept ? "Put back" : "Set aside", testId: `shelf-bench-${row.partId}`,
+                        onClick: () => setBenchPart(row.partId),
+                      } : undefined;
+                      const formerPrimary = hold && (!primary || (activeTenantProfile === "smb_general" && !row.isManufactured))
                         ? hold : primary;
-                      if (hold && primary) overflow.push(front === hold ? primary : hold);
+                      const front = benchAction ?? formerPrimary;
+                      if (benchAction && formerPrimary) overflow.push(formerPrimary);
+                      if (hold && primary) overflow.push(formerPrimary === hold ? primary : hold);
+                      const blocked = row.blocked - Number(bench?.kept?.quantity ?? 0);
                       if (pickup && sell && !counter) overflow.push(sell);
                       if (!pickup && openOrders) overflow.push(openOrders);
                       if (price) overflow.push(priceTagAction(row.partId));
@@ -4216,7 +4245,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                             <div style={{ fontWeight: 650, whiteSpace: "nowrap" }}>
                               {formatQty(row.available)} {row.unit}
                             </div>
-                            {(needed > 0 || buffer > 0) && (
+                            {(needed > 0 || buffer > 0 || row.blocked > 0) && (
                               <div className="cell-muted" style={{ fontSize: "var(--text-xs)", whiteSpace: "normal" }}>
                                 {formatQty(row.onHand)} {row.unit} on hand
                                 <br />{[
@@ -4224,6 +4253,8 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                                   orders.length > 1 && `${formatQty(needed - other)} on sales orders`,
                                   other > 0 && `${formatQty(other)} needed`,
                                   buffer > 0 && `${formatQty(buffer)} safety stock`,
+                                  bench?.kept && `${bench.kept.quantity} set aside at ${bench.kept.bench}`,
+                                  blocked > 0 && `${formatQty(blocked)} blocked`,
                                 ].filter(Boolean).join(" · ")}
                               </div>
                             )}
@@ -4282,7 +4313,8 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                               row.status !== "in_stock" ||
                               row.ecoWarnings.length > 0 ||
                               topTransferRec ||
-                              row.positions.some((p) => p.bucket !== "Unrestricted" && !(p.bucket === "Quarantine" && row.quarantined > 0))
+                              row.positions.some((p) => p.bucket !== "Unrestricted" && p.bucket !== "Blocked"
+                                && !(p.bucket === "Quarantine" && row.quarantined > 0))
                                 ? "Notes"
                                 : undefined
                             }
@@ -4295,7 +4327,8 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                               </span>
                             )}
                             {row.positions
-                              .filter((p) => p.bucket !== "Unrestricted" && !(p.bucket === "Quarantine" && row.quarantined > 0))
+                              .filter((p) => p.bucket !== "Unrestricted" && !(p.bucket === "Quarantine" && row.quarantined > 0)
+                                && p.bucket !== "Blocked")
                               .map((p) => (
                                 <div key={p.id} className="cell-muted">
                                   {BUCKET_META[p.bucket].plainLabel}
