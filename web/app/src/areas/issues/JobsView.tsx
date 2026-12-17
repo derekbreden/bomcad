@@ -61,6 +61,11 @@ function CompanyJobs({ work }: { work: ReturnType<typeof useWork> }) {
     : day ? "#work/jobs?" + day
     : selected && active ? "#work/jobs/" + encodeURIComponent(selected) : "#work/jobs");
   const changeFilter = (next: typeof filter) => { setSelected(""); setFilter(next); };
+  const openAgreement = (job: Job, id: string) => {
+    const visitAddress = "#work/jobs/" + encodeURIComponent(job.visit.visit_id);
+    if (window.location.hash !== visitAddress) window.history.replaceState(window.history.state, "", visitAddress);
+    window.location.hash = "#work/jobs?tab=recurring&agreement=" + encodeURIComponent(id);
+  };
   return (
     <div className="work-view">
       <div className="view-header jobs-heading">
@@ -122,7 +127,9 @@ function CompanyJobs({ work }: { work: ReturnType<typeof useWork> }) {
             </div>
             {active && <div className="work-selection">
               <button className="btn-link work-back" onClick={() => setSelected("")}><ArrowLeft size={14} />Jobs</button>
-              <JobDetail key={active.visit.visit_id} work={work} job={active} openJob={openJob} openAgreement={setAgreement} onSchedule={() => setSchedule({previous:active})} onComplete={() => { setSelected(active.visit.visit_id); setFilter(!active.visit.appointment?.sales_line && Number(active.total) > 0 ? "To invoice" : "All jobs"); }} />
+              <JobDetail key={active.visit.visit_id} work={work} job={active} openJob={openJob}
+                openAgreement={id => openAgreement(active, id)} onSchedule={() => setSchedule({previous:active})}
+                onComplete={() => { setSelected(active.visit.visit_id); setFilter(!active.visit.appointment?.sales_line && Number(active.total) > 0 ? "To invoice" : "All jobs"); }} />
             </div>}
           </div>
         )}
