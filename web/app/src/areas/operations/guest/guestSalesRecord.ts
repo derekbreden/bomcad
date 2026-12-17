@@ -1,4 +1,5 @@
 import { formatMoney, todayIsoDate } from "../../../lib/format";
+import { blankAddress, type PostalAddress } from "../../../lib/postalAddress";
 import { stockUnit } from "../../../lib/stockUnits";
 import { declareKind, newWork, readWork, reviseWork, type KeptWork, type WorkRevision } from "../../../kept/work";
 import { decimal, lineMinorUnits, moneyString } from "../../books/receiptAmounts";
@@ -15,6 +16,8 @@ export interface GuestSalesLine {
 export interface GuestSalesFields {
   seller: string;
   customer: string;
+  /** Where the customer gets mail; blank parts when the estimate isn't mailed. */
+  address: PostalAddress;
   job: string;
   date: string;
   dueDate: string;
@@ -74,11 +77,21 @@ function object(value: unknown): Record<string, unknown> | null {
 
 const text = (value: unknown): value is string => typeof value === "string";
 
+/** The address a record holds, blank in every part when the record names none. */
+function postalAddress(value: unknown): PostalAddress | undefined {
+  if (value === undefined) return blankAddress();
+  const address = object(value);
+  if (!address) return;
+  const { street, city, state, postalCode } = address;
+  return text(street) && text(city) && text(state) && text(postalCode) ? { street, city, state, postalCode } : undefined;
+}
+
 function salesFields(value: unknown): GuestSalesFields | undefined {
   const fields = object(value);
   if (!fields) return;
   const { seller, customer, job, date, dueDate, notes, tax, lines } = fields;
-  if (!text(seller) || !text(customer) || !text(job) || !text(date) || !text(dueDate) || !text(notes) || !text(tax)
+  const address = postalAddress(fields.address);
+  if (!text(seller) || !text(customer) || !address || !text(job) || !text(date) || !text(dueDate) || !text(notes) || !text(tax)
     || !Array.isArray(lines) || !lines.length) return;
   const cleanLines: GuestSalesLine[] = [];
   for (const raw of lines) {
@@ -88,12 +101,16 @@ function salesFields(value: unknown): GuestSalesFields | undefined {
     if (!text(description) || !text(quantity) || !text(unitPrice) || !text(unit) || stockUnit(unit) !== unit) return;
     cleanLines.push({ description, quantity, unitPrice, unit });
   }
-  return { seller, customer, job, date, dueDate, notes, tax, lines: cleanLines };
+  return { seller, customer, address, job, date, dueDate, notes, tax, lines: cleanLines };
 }
 
 function revisedSale(fields: GuestSalesFields): GuestSalesFields {
   return {
     ...fields, seller: fields.seller.trim(), customer: fields.customer.trim(),
+    address: {
+      street: fields.address.street.split("\n").map(line => line.trim()).filter(Boolean).join("\n"),
+      city: fields.address.city.trim(), state: fields.address.state.trim(), postalCode: fields.address.postalCode.trim(),
+    },
     job: fields.job.trim(), notes: fields.notes.trim(), tax: cleanDecimal(fields.tax),
     lines: fields.lines.map(line => ({
       description: line.description.trim(), quantity: cleanDecimal(line.quantity),
@@ -125,7 +142,8 @@ export const readSalesWork = (value: unknown) => readWork(value, salesKinds);
 export function newGuestSale(kind: GuestSalesKind, estimate?: GuestSalesRecord): GuestSalesRecord {
   const fields = estimate?.revisions.at(-1)?.fields;
   return newWork(salesKind(kind), {
-    seller: fields?.seller ?? "", customer: fields?.customer ?? "", job: fields?.job ?? "",
+    seller: fields?.seller ?? "", customer: fields?.customer ?? "",
+    address: fields ? { ...fields.address } : blankAddress(), job: fields?.job ?? "",
     date: todayIsoDate(), dueDate: todayIsoDate(30), notes: fields?.notes ?? "", tax: fields?.tax ?? "",
     lines: fields?.lines.map(line => ({ ...line })) ?? [emptySalesLine()],
   }, estimate);

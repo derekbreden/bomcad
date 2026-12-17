@@ -20,37 +20,59 @@ function base64(text: string) {
   return btoa(binary);
 }
 
+type PageDefinition = Omit<TDocumentDefinitions, "pageMargins"> & { pageMargins: [number, number, number, number] };
+
 /**
- * The definition with the record attached and, given a link, the code, its words and the link on
- * every page. Work that mustn't travel in an address, such as bank rows, is attached alone.
+ * One record a PDF carries: what kind it is, the record, and the link its code opens. Work that
+ * mustn't travel in an address, such as bank rows, has no link and is attached alone.
  */
-export function carryWork<Fields>(
-  definition: Omit<TDocumentDefinitions, "pageMargins"> & { pageMargins: [number, number, number, number] },
-  kind: WorkKind<Fields>,
-  work: KeptWork<Fields>,
-  link?: string,
+export interface CarriedWork<Fields> {
+  kind: WorkKind<Fields>;
+  work: KeptWork<Fields>;
+  link?: string;
+}
+
+/** The definition with the record attached and, given a link, the code, its words and the link on every page. */
+export function carryWork<Fields>(definition: PageDefinition, kind: WorkKind<Fields>, work: KeptWork<Fields>, link?: string) {
+  return carryWorks(definition, [{ kind, work, link }], () => 0);
+}
+
+/**
+ * The definition with every record attached, each page printing the code, words and link of the
+ * record `carriedOn` names for that page (counted from 1), such as each estimate in a PDF of several.
+ */
+export function carryWorks<Fields>(
+  definition: PageDefinition,
+  carried: CarriedWork<Fields>[],
+  carriedOn: (page: number) => number,
 ): TDocumentDefinitions {
-  const name = work.id + ".bomcad.json";
-  const files = {
-    ...definition.files,
-    [name]: { src: "data:application/json;base64," + base64(workFile(work)), name, description: `Editable ${kind.noun} ${work.id}` },
-  };
-  const code = link && qrCode(link);
-  if (!link || !code) return { ...definition, files };
-  const [left, top, right, bottom] = definition.pageMargins;
-  const side = (code.size + 8) * modulePoints;
-  const words = codeWords(kind.noun, link);
-  const svg = qrSvg(code);
-  const footer = (): Content => ({
-    columns: [
-      { stack: [
-        { text: words.title, link, fontSize: 9 },
-        { text: words.address, link, fontSize: 8, color: muted, margin: [0, 2, 0, 0] },
-      ], width: "*", margin: [0, side / 2 - 11, 0, 0] },
-      { svg, width: side, link },
-    ],
-    margin: [left, 12, right - 4 * modulePoints, 0],
+  const files = { ...definition.files };
+  for (const { kind, work } of carried) {
+    const name = work.id + ".bomcad.json";
+    files[name] = { src: "data:application/json;base64," + base64(workFile(work)), name, description: `Editable ${kind.noun} ${work.id}` };
+  }
+  const codes = carried.map(({ kind, link }) => {
+    const code = link ? qrCode(link) : undefined;
+    return link && code ? { link, words: codeWords(kind.noun, link), svg: qrSvg(code), side: (code.size + 8) * modulePoints } : undefined;
   });
+  const side = Math.max(0, ...codes.map(code => code ? code.side : 0));
+  if (!side) return { ...definition, files };
+  const [left, top, right, bottom] = definition.pageMargins;
+  const footer = (page: number): Content => {
+    const code = codes[carriedOn(page)];
+    if (!code) return "";
+    const { link, words, svg } = code;
+    return {
+      columns: [
+        { stack: [
+          { text: words.title, link, fontSize: 9 },
+          { text: words.address, link, fontSize: 8, color: muted, margin: [0, 2, 0, 0] },
+        ], width: "*", margin: [0, code.side / 2 - 11, 0, 0] },
+        { svg, width: code.side, link },
+      ],
+      margin: [left, 12, right - 4 * modulePoints, 0],
+    };
+  };
   const margins: Margins = [left, top, right, Math.max(bottom, side + 48)];
   return { ...definition, files, pageMargins: margins, footer };
 }

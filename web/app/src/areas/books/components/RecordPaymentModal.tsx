@@ -57,7 +57,7 @@ export function RecordPaymentModal({
     if (!open || !invoice) return;
     setPaymentId(`PAY-${invoice.id}-${Date.now().toString().slice(-4)}`);
     setDate(invoice.issueDate && invoice.issueDate > todayIsoDate() ? invoice.issueDate : todayIsoDate());
-    setAmount(linkOnly || sampleWork ? parseDecimal(invoice.balanceDue || invoice.total).toFixed(2) : "");
+    setAmount(parseDecimal(invoice.balanceDue || invoice.total).toFixed(2));
     setTipAmount("0.00");
     setReference(`Payment for ${invoice.id}`);
     setGeneratedLink(invoice.paymentLinkUrl ?? null);

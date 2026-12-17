@@ -1,14 +1,16 @@
+import { readFileSync } from "node:fs";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { workLink } from "../../../kept/link";
 import { keptWorkOf } from "../../../kept/store";
-import { workFile } from "../../../kept/work";
+import { newWork, workFile } from "../../../kept/work";
 import { GuestSales } from "./GuestSales";
+import { customerLists, keepCustomers, keptCustomers } from "./customerList";
 import {
   estimates, formatSalesAmount, guestLineAmount, invoices, newGuestSale, readSalesWork, reviewGuestSale,
 } from "./guestSalesRecord";
 
-vi.mock("./GuestSalesPdf", () => ({ customerCopyPdf: () => new Promise(() => {}) }));
+vi.mock("./GuestSalesPdf", () => ({ customerCopyPdf: () => new Promise(() => {}), customerCopiesPdf: () => new Promise(() => {}) }));
 
 beforeEach(async () => {
   window.history.replaceState(null, "", "/quoting-software/");
@@ -52,6 +54,7 @@ it("comes back to the same estimate after the tab closes, lists the others and r
   render(<GuestSales kind="estimate" onOpenKind={onOpenKind} />);
   expect(await screen.findByRole("article", { name: "Customer estimate" })).toHaveTextContent("Morgan Ellis");
   fireEvent.click(screen.getByRole("button", { name: /New estimate/ }));
+  expect(screen.getByLabelText("Your business name")).toHaveValue("Blue Cable Electric");
   await writeEstimate("Riley Park", "Porch light", "1");
   await waitFor(async () => expect(await keptWorkOf(estimates)).toHaveLength(2));
   fireEvent.click(screen.getByRole("button", { name: "Saved estimates" }));
@@ -124,6 +127,97 @@ it("opens an estimate from a chosen file and says so when a file holds none", as
   fireEvent.change(open, { target: { files: [new File([workFile(record)], record.id + ".bomcad.json")] } });
   expect(await screen.findByRole("article", { name: "Customer estimate" })).toHaveTextContent("Sam Ortiz");
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it("addresses the estimate to where the customer gets mail", async () => {
+  render(<GuestSales kind="estimate" />);
+  await screen.findByLabelText("Customer");
+  await writeEstimate("John Smith", "Porch light", "2");
+  fireEvent.click(screen.getByText("Customer address"));
+  fill("Street", "48 Elm Avenue");
+  fill("City", "Allston");
+  fill("State", "MA");
+  fill("ZIP", "2134");
+  expect(screen.getByText("· 48 Elm Avenue, Allston, MA 02134")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Review estimate" }));
+  const copy = screen.getByRole("article", { name: "Customer estimate" });
+  expect(copy).toHaveTextContent("Prepared for John Smith48 Elm AvenueAllston, MA 02134Valid through");
+  await waitFor(async () => expect((await keptWorkOf(estimates))[0]?.revisions[0]?.fields.address)
+    .toEqual({ street: "48 Elm Avenue", city: "Allston", state: "MA", postalCode: "2134" }));
+});
+
+it("keeps each customer an estimate was written to and offers them by name for the next job", async () => {
+  await keepCustomers([
+    { name: "Maria Russo", address: { street: "210 Elm St", city: "Rye", state: "NY", postalCode: "10580" }, phone: "", email: "" },
+  ]);
+  render(<GuestSales kind="estimate" />);
+  await screen.findByLabelText("Customer");
+  await writeEstimate("Maria Russo", "Freezer circuit", "2");
+  fireEvent.click(screen.getByText("Customer address"));
+  fill("Street", "46 Spring St");
+  fill("City", "Port Chester");
+  fireEvent.click(screen.getByRole("button", { name: "Review estimate" }));
+  await waitFor(async () => expect(await keptCustomers()).toHaveLength(2));
+
+  fireEvent.click(await screen.findByRole("button", { name: /Customers/ }));
+  expect(await screen.findByRole("heading", { name: "Customers (2)" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: /210 Elm St/ }));
+  expect(await screen.findByLabelText("Customer")).toHaveValue("Maria Russo");
+  expect(screen.getByLabelText("Your business name")).toHaveValue("Blue Cable Electric");
+  expect(screen.getByLabelText("Street")).toHaveValue("210 Elm St");
+
+  fill("Customer", "mar");
+  const choices = screen.getByRole("listbox");
+  expect(within(choices).getAllByRole("option").map(option => option.textContent)).toEqual([
+    "Maria Russo210 Elm St, Rye, NY 10580", "Maria Russo46 Spring St, Port Chester",
+  ]);
+  fireEvent.mouseDown(within(choices).getAllByRole("option")[1]);
+  expect(screen.getByLabelText("Customer")).toHaveValue("Maria Russo");
+  expect(screen.getByLabelText("Street")).toHaveValue("46 Spring St");
+  expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
+  await waitFor(async () => expect((await keptWorkOf(estimates)).map(kept => kept.draft.address.street)).toContain("46 Spring St"));
+});
+
+it("opens a customer list someone sent as a link", async () => {
+  const list = newWork(customerLists, { customers: [
+    { id: "0A1B2C3D", name: "Dana Whitlock", address: { street: "41 Maple Ave", city: "Port Chester", state: "NY", postalCode: "10573" }, phone: "", email: "" },
+  ] });
+  window.history.replaceState(null, "", "/quoting-software/" + new URL(await workLink(customerLists, list)).hash);
+  render(<GuestSales kind="estimate" />);
+  expect(await screen.findByRole("heading", { name: /^Customers \(\d+\)$/ })).toBeVisible();
+  expect(screen.getByRole("button", { name: /Dana Whitlock/ })).toHaveTextContent("41 Maple Ave, Port Chester, NY 10573");
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(window.location.hash).toBe("");
+});
+
+it("makes an estimate for each customer in a spreadsheet and keeps them as customers", async () => {
+  render(<GuestSales kind="estimate" />);
+  const workbook = new File([readFileSync("../../bars/ux/files/customers.xlsx")], "customers.xlsx");
+  fireEvent.change(await screen.findByLabelText("From a spreadsheet"), { target: { files: [workbook] } });
+  const rows = await screen.findByRole("table", { name: "Customers in customers.xlsx" });
+  expect(within(rows).getAllByRole("row")).toHaveLength(25);
+  expect(within(rows).getByText("92 Shore Rd, Old Greenwich, CT 06870")).toBeVisible();
+  expect(within(rows).getByText("Add a job")).toBeVisible();
+
+  fill("Your business name", "Blue Cable Electric");
+  fill("Description 1", "Visit, inspection and written scope");
+  fireEvent.change(screen.getByTestId("quote-price-0"), { target: { value: "95" } });
+  fireEvent.click(screen.getByRole("button", { name: "Make 24 estimates" }));
+  expect(screen.getByRole("alert")).toHaveTextContent("Row 19 · Add a job");
+  fill("Job for row 19", "Outdoor outlet by the patio");
+  fireEvent.click(screen.getByRole("button", { name: "Make 24 estimates" }));
+
+  const made = await screen.findByRole("heading", { name: "24 estimates for the customers in customers.xlsx" });
+  expect(made).toBeVisible();
+  const kept = await keptWorkOf(estimates);
+  expect(kept).toHaveLength(24);
+  expect(kept.every(estimate => estimate.revisions.length === 1 && estimate.draft.lines[0].unitPrice === "95")).toBe(true);
+  expect(kept.filter(estimate => estimate.draft.customer === "Maria Russo").map(estimate => estimate.draft.address.street).sort())
+    .toEqual(["210 Elm St", "46 Spring St"]);
+  expect(kept.find(estimate => estimate.draft.customer === "Irene Papadakis")?.draft.job).toBe("Outdoor outlet by the patio");
+  await waitFor(async () => expect(await keptCustomers()).toHaveLength(24));
+  fireEvent.click(screen.getByRole("button", { name: /Print labels/ }));
+  expect(await screen.findByText("24 labels · 1 sheet")).toBeVisible();
 });
 
 it("keeps exact half-cent pricing", () => {

@@ -8,6 +8,7 @@ import { needsSalesReview, readCustomerDocument, saveWorkspaceSale, workspaceSal
 const fields = {
   seller: "Willow Electric",
   customer: "Morgan Ellis",
+  address: { street: "48 Elm Avenue\nUnit 2", city: "Allston", state: "MA", postalCode: "2134" },
   job: "Garage outlet",
   date: "2026-10-12",
   dueDate: "2026-11-11",
@@ -36,8 +37,14 @@ describe("workspace sales copies", () => {
       customer_name: fields.customer,
       estimated_tax: "8.50",
       lines: [{ description: "Install outlet", quantity: "2.250000", unit_price: "100.00" }],
-      customer_document: { job: fields.job, notes: fields.notes, units: ["hr"], editable_copy: estimate },
+      customer_document: {
+        job: fields.job, notes: fields.notes, units: ["hr"], editable_copy: estimate,
+        address: { street: "48 Elm Avenue", street2: "Unit 2", city: "Allston", state: "MA", postal_code: "02134", country_iso2: "US" },
+      },
     });
+    const { address: _, ...unaddressed } = fields;
+    const older = { ...estimate, draft: unaddressed, revisions: [{ revision: 1, savedAt, fields: unaddressed }] };
+    expect(workspaceSalesRequest(workspaceSalesCopy(older), "US01").payload.customer_document).not.toHaveProperty("address");
     expect(readCustomerDocument(payload.customer_document)?.editable_copy).toEqual(estimate);
     expect(readCustomerDocument({ ...payload.customer_document, editable_copy: { ...estimate, revisions: [] } })?.editable_copy)
       .toEqual({ ...estimate, revisions: [] });

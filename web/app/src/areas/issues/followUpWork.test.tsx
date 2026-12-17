@@ -49,6 +49,7 @@ it("starts from the ticket link, keeps the note and brings it back as paper with
   const paper = await screen.findByRole("article", { name: "follow-up note" });
   expect(paper).toHaveTextContent("SUP-12 follow-up");
   await waitFor(() => expect(paper.querySelector(".work-code")).not.toBeNull());
+  expect(await screen.findByRole("button", { name: "Download PDF" }, { timeout: 20_000 })).toBeEnabled();
   first.unmount();
 
   render(<LocalSupportNote />);

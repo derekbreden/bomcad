@@ -289,3 +289,34 @@ it("reports net sales and the cost of the items kept after a browser pickup retu
   expect(orderBatch(sale, settled, true)).toMatchObject({ cash: 200, sales: 200, result: 88 });
   expect(settled.entries).toContainEqual(expect.objectContaining({ kind: "credit", reference: "CM-17", amount: "-100" }));
 });
+
+it("records the customer's payment from the order for the invoice's open balance", async () => {
+  const writes: { path: string; body: Record<string, unknown> }[] = [];
+  const receivable = (open: string) => ({ total: "462.00", open_amount: open, due_date: "2027-01-16", credits: [] });
+  const billed = (open: string) => ({ ...view, invoiced: "462", delivered_value: "462", lines: [{...view.lines[0], unbilled: "0"}],
+    entries: [{kind: "invoice", reference: "INV-SO-17-1", date: "2026-12-18", detail: "PO D-84", amount: "462", receivable: receivable(open)},
+      ...open === "0.00" ? [{kind: "receipt", reference: "PAY-1", date: "2026-12-21", detail: "INV-SO-17-1", amount: "462"}] : []],
+  });
+  let paid = false;
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const path = new URL(String(input), "http://localhost").pathname;
+    if (path.endsWith("/books.accounts.list")) return ok([{ code: "1100", name: "Checking", role: "bank", active: true }]);
+    if (init?.method === "POST") {
+      writes.push({ path, body: JSON.parse(String(init.body)) });
+      paid = true;
+    }
+    if (path.endsWith("/orders/SO-17/margin")) return ok(billed(paid ? "0.00" : "462.00"));
+    return ok({});
+  });
+  renderLive("hollis", "cnc_job_shop", <OrderMargin order={{ ...sale, status: "shipped" }} />,
+    { capabilities: { can_post_invoice: true } });
+  fireEvent.click(await screen.findByRole("button", { name: "Record payment" }));
+  const drawer = within(await screen.findByTestId("record-payment-drawer"));
+  await waitFor(() => expect(drawer.getByLabelText("Amount Received ($)")).toHaveValue("462.00"));
+  fireEvent.click(drawer.getByTestId("submit-record-payment-btn"));
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]).toMatchObject({ path: expect.stringMatching(/\/books\/op\/books\.payments\.collect$/),
+    body: { invoice_id: "INV-SO-17-1", amount: "462.00", deposit_account: "1100" } });
+  expect(await screen.findByText("Settled")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Record payment" })).toBeNull();
+});

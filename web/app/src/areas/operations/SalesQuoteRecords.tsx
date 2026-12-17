@@ -2,12 +2,72 @@ import { useState } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
-import type { CustomerRecord, ItemKind } from "../../types/domain";
+import type { CustomerRecord, ItemKind, PostalAddress } from "../../types/domain";
 import type { SalesCustomer, SalesItem } from "./SalesQuoteModel";
 import { normalizeOrderUnit, VALID_UNITS } from "./SalesQuoteModel";
+import { partNumber } from "./InventoryCount";
 
 export function salesCustomersKey(tenant: string, company: string, live: boolean) {
   return live ? ["master-customers-cpq", tenant, company] : ["master-customers-cpq", tenant];
+}
+
+type Address = Pick<PostalAddress, "street" | "city" | "state" | "postal_code" | "country_iso2">;
+const blankAddress: Address = {street: "", city: "", state: "", postal_code: "", country_iso2: "US"};
+const addressFields = [["street", "Street"], ["city", "City"], ["state", "State or province"],
+  ["postal_code", "Postal code"], ["country_iso2", "Country code"]] as const;
+
+function AddressFields({ value, onChange }: { value: Address; onChange: (address: Address) => void }) {
+  return <>{addressFields.map(([field, title]) => <label key={field} className="sq-field">{title}
+    <input className="input" value={value[field]} maxLength={field === "country_iso2" ? 2 : undefined}
+      onChange={e => onChange({...value, [field]: e.target.value})}/>
+  </label>)}</>;
+}
+
+/** A customer's first shipment asks where it goes, once, and keeps the address on the customer. */
+export function DeliveryAddress({ tenant, customer, onClose, onSaved }: {
+  tenant: string;
+  customer: { id: string; version: number; data: CustomerRecord };
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const client = useQueryClient();
+  const saved = customer.data.shipping_address ?? customer.data.billing_address;
+  const [address, setAddress] = useState<Address>({...blankAddress, ...saved});
+  const [billHere, setBillHere] = useState(!customer.data.billing_address);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const ready = !!(address.street.trim() || address.city.trim());
+  const save = async () => {
+    if (!ready || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await bomcadApi.updateMaster(tenant, "customers", customer.id, customer.version, {
+        ...customer.data, shipping_address: address, ...(billHere ? {billing_address: address} : {}),
+      });
+      await Promise.all([["master-customers-cpq", tenant], ["master", tenant, "customers"], ["sales-customer-360", tenant],
+        ["sales-order-diagnostics", tenant], ["sales-orders-readiness", tenant]]
+        .map(queryKey => client.invalidateQueries({ queryKey })));
+      onSaved();
+    } catch (err) {
+      setError(formatApiError(err).message);
+      setBusy(false);
+    }
+  };
+  return (
+    <DrawerModal open onClose={() => !busy && onClose()} title="Delivery address" subtitle={customer.data.name} width="sm" testId="delivery-address">
+      <form className="sq-section" onSubmit={(e) => { e.preventDefault(); void save(); }}>
+        <AddressFields value={address} onChange={setAddress}/>
+        {!customer.data.billing_address &&
+          <label><input type="checkbox" checked={billHere} onChange={e => setBillHere(e.target.checked)}/> Use for billing too</label>}
+        {error && <p role="alert">{error}</p>}
+        <div className="sq-actions">
+          <button type="button" className="btn" disabled={busy} onClick={onClose}>Cancel</button>
+          <button type="submit" className="btn btn-primary" disabled={busy || !ready}>{busy ? "Saving…" : "Save address"}</button>
+        </div>
+      </form>
+    </DrawerModal>
+  );
 }
 
 async function addRecord<T extends { id: string; company: string }>(
@@ -45,7 +105,7 @@ export function NewCustomer({ live, sender, customers, tenant, company, onClose,
   const [name, setName] = useState(sender?.name ?? "");
   const [email, setEmail] = useState(sender?.email ?? "");
   const [phone, setPhone] = useState("");
-  const [address, setAddress] = useState({street: "", city: "", state: "", postal_code: "", country_iso2: "US"});
+  const [address, setAddress] = useState<Address>(blankAddress);
   const [billHere, setBillHere] = useState(false);
   const [terms, setTerms] = useState(pickup ? "0" : "30");
   const [code, setCode] = useState(() => {
@@ -96,11 +156,7 @@ export function NewCustomer({ live, sender, customers, tenant, company, onClose,
                 <input className="input" required type="number" min="0" max="365" value={terms} onChange={(e) => setTerms(e.target.value)} />
               </label>
             </div>
-            {([["street", "Street"], ["city", "City"], ["state", "State or province"], ["postal_code", "Postal code"], ["country_iso2", "Country code"]] as const)
-              .map(([field, title]) => <label key={field} className="sq-field">{title}
-                <input className="input" value={address[field]} maxLength={field === "country_iso2" ? 2 : undefined}
-                  onChange={e => setAddress({...address, [field]: e.target.value})}/>
-              </label>)}
+            <AddressFields value={address} onChange={setAddress}/>
             <label><input type="checkbox" checked={billHere} onChange={e => setBillHere(e.target.checked)}/> Use for billing too</label>
           </div>
         </details>}
@@ -121,7 +177,7 @@ export function NewQuoteItem({ live, tenant, company, name, price, unit, estimat
 }) {
   const client = useQueryClient();
   const [label, setLabel] = useState(name);
-  const [sku, setSku] = useState("");
+  const [sku, setSku] = useState(() => partNumber(name));
   const [kind, setKind] = useState<ItemKind | "">("");
   const [cost, setCost] = useState(estimate ?? "");
   const [sell, setSell] = useState(price ?? "");

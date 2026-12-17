@@ -56,6 +56,7 @@ it("keeps the decision, brings it back after the tab closes and saves it as pape
   expect(paper).toHaveTextContent("Over budget$50.00");
   await waitFor(() => expect(paper.querySelector(".work-code")).not.toBeNull());
   expect(screen.getByText("Open in your workspace")).toBeVisible();
+  expect(await screen.findByRole("button", { name: "Download PDF" }, { timeout: 20_000 })).toBeEnabled();
   first.unmount();
 
   render(<LocalPurchaseDecision />);

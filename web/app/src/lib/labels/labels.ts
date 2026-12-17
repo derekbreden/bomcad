@@ -1,3 +1,5 @@
+import { mailable, postalLines, type PostalAddress } from "../postalAddress";
+
 /** A sheet of address labels as it is sold, measured in inches from the page's top left corner. */
 export interface LabelSheet {
   id: string;
@@ -20,29 +22,11 @@ export const labelSheets: LabelSheet[] = [
   { id: "5163", name: "10 per sheet · 2 × 4 in · Avery 5163", columns: 2, rows: 5, width: 4, height: 2, left: 0.15625, top: 0.5, across: 4.1875, down: 2 },
 ];
 
-export interface MailingAddress {
-  name: string;
-  street?: string;
-  city?: string;
-  state?: string;
-  postalCode?: string;
-  country?: string;
-}
+export type MailingAddress = Partial<PostalAddress> & { name: string };
 
-/**
- * The lines of a mailing label, or none when there is no street or city to send to. A US ZIP code
- * that lost its leading zero in a spreadsheet gets it back.
- */
-export function addressLines({ name, street = "", city = "", state = "", postalCode = "", country = "" }: MailingAddress) {
-  if (!street.trim() || !city.trim()) return [];
-  const domestic = !country.trim() || /^(us|usa|united states( of america)?)$/i.test(country.trim());
-  const code = postalCode.trim();
-  const zip = !domestic ? code
-    : /^\d{3,4}$/.test(code) ? code.padStart(5, "0")
-    : /^\d{7,8}$/.test(code) ? `${code.slice(0, -4).padStart(5, "0")}-${code.slice(-4)}`
-    : code;
-  const place = [city.trim(), [state.trim(), zip].filter(Boolean).join(" ")].filter(Boolean).join(", ");
-  return [name, ...street.split("\n"), place, domestic ? "" : country].map(line => line.trim()).filter(Boolean);
+/** The lines of a mailing label, or none when there is no street or city to send to. */
+export function addressLines(address: MailingAddress) {
+  return mailable(address) ? [address.name.trim(), ...postalLines(address)].filter(Boolean) : [];
 }
 
 /** A label's lines placed on a page, in points from the top left, at the type size that fits them. */

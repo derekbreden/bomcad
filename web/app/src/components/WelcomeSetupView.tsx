@@ -61,7 +61,7 @@ const SAMPLES: Array<{ profile: SampleProfile; detail: string; icon: React.React
 ];
 
 const starts = studios.flatMap(startsFor);
-const firstTasks = ["estimate-billing", "billing", "books", "inventory", "cad", "tickets", "bom"]
+const firstTasks = ["estimate-billing", "quotes", "billing", "books", "inventory", "cad", "tickets", "bom"]
   .flatMap(id => starts.filter(start => start.id === id));
 
 export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {

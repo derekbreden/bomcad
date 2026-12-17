@@ -161,6 +161,23 @@ describe("first run", () => {
     expect(sessionStorage.getItem("bomcad.books.newEstimate")).toBe("1");
   });
 
+  it("opens Quotes for a shop that makes things, beside the service estimate", async () => {
+    window.history.replaceState({}, "", "/");
+    const requests: CapturedRequest[] = [];
+    serve({ auth_mode: "local_single_owner" }, requests);
+    renderWelcome("onboarding");
+    expect(screen.getByRole("button", { name: "Estimate and bill a job" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Price a quote" }));
+    expect(screen.getByLabelText("Open in")).toHaveValue("quotes");
+    fireEvent.change(screen.getByLabelText("Company name"), { target: { value: "Hollis Machine Works" } });
+    fireEvent.change(screen.getByLabelText("Business type"), { target: { value: "cnc_job_shop" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create company" }));
+    await waitFor(() => expect(window.location.hash).toBe("#operations/quotes"));
+    expect(requests.find(r => r.path === "/api/tenants" && r.method === "POST")?.body).toMatchObject({
+      legal_name: "Hollis Machine Works", business_profile: "cnc_job_shop",
+    });
+  });
+
   it("continues the invited owner's saved estimate after creating a company", async () => {
     window.history.replaceState({}, "", "/?route=books%2Fmoney-in%3Ftab%3Dinvoices&studio=books&start=estimate-billing&handoff=copy");
     const requests: CapturedRequest[] = [];

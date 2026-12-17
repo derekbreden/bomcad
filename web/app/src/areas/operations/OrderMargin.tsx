@@ -7,9 +7,10 @@ import { inBrowserSample } from "../../lib/browserSample";
 import { currencyMinorUnits, formatMoney, formatShortDate, todayIsoDate } from "../../lib/format";
 import { InvoiceBalance, useOpenInvoice } from "./InvoiceBalance";
 import { pickupHold } from "./counterCheckout";
-import { useAppState } from "../../state/AppStateContext";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { SalesOrderRecord } from "../../types/domain";
 import { CreateInvoiceModal, type DeliveryInvoice } from "../books/components/InvoiceModals";
+import { RecordPaymentModal } from "../books/components/RecordPaymentModal";
 import { nonStock, serviceVisitId } from "./SalesQuoteModel";
 import { sampleMargin, type SampleDelivery } from "./sampleMargin";
 import { BatchHistory, MarginChange } from "./BatchHistory";
@@ -35,6 +36,17 @@ export function OrderMargin({ order, history, kinds }: { order: SalesOrderRecord
   if (inBrowserSample) return <SampleMargin kinds={kinds} order={order} history={history} tenant={activeTenant} />;
   if (!liveAuthenticated) return null;
   return <PostedMargin kinds={kinds} order={order} history={history} tenant={activeTenant} />;
+}
+
+/** Where a delivered order stands with its customer: invoiced, and whether its invoices are paid. */
+export function OrderStanding({ order, label }: { order: SalesOrderRecord; label: string }) {
+  const { activeTenant, liveAuthenticated } = useAppState();
+  const margin = useQuery({ ...postedMargin(activeTenant, order).options, enabled: liveAuthenticated && !inBrowserSample });
+  const bills = margin.data?.entries?.filter(entry => entry.receivable) ?? [];
+  const open = bills.reduce((sum, entry) => sum + Number(entry.receivable?.open_amount ?? 0), 0);
+  const [tone, text] = !bills.length ? ["neutral", label]
+    : open > 0 ? ["warn", `Invoiced · ${formatMoney(open, order.currency)} open`] : ["ok", "Paid"];
+  return <span className={`status-signal ${tone}`}><span className="dot" /><span>{text}</span></span>;
 }
 
 interface Props {
@@ -93,7 +105,8 @@ function PostedMargin({ order, tenant, history, kinds }: Props) {
   }
   return <MarginPanel kinds={kinds} order={order} history={history} view={view}
     save={change => post(path, { ...change, expected_version: version, company: order.company } satisfies Change)}
-    postDelivery={body => post(invoicePath, { ...body, expected_version: version, currency: order.currency })} />;
+    postDelivery={body => post(invoicePath, { ...body, expected_version: version, currency: order.currency })}
+    onPaid={() => void query.refetch()} />;
 }
 
 type PostDelivery = DeliveryInvoice["order"]["post"];
@@ -123,8 +136,9 @@ function ratio(value: number, sales: number) {
   return sales > 0 ? ` · ${(100 * value / sales).toFixed(1)}%` : "";
 }
 
-function MarginPanel({ order, view, history, save, kinds, postDelivery }: {
+function MarginPanel({ order, view, history, save, kinds, postDelivery, onPaid }: {
   postDelivery?: PostDelivery;
+  onPaid?: () => void;
   kinds?: CatalogKinds;
   history?: History;
   order: SalesOrderRecord;
@@ -132,8 +146,10 @@ function MarginPanel({ order, view, history, save, kinds, postDelivery }: {
   save: (change: Input) => Promise<void>;
 }) {
   const openBook = useOpenInvoice();
+  const caps = useCapabilities();
   const [expanded, setExpanded] = useState<boolean>();
   const [invoice, setInvoice] = useState<DeliveryInvoice>();
+  const [paying, setPaying] = useState<Entry>();
   const [form, setForm] = useState<"cost" | "link" | null>(null);
   const [selected, setSelected] = useState("");
   const [category, setCategory] = useState("freight");
@@ -276,6 +292,11 @@ function MarginPanel({ order, view, history, save, kinds, postDelivery }: {
               {bookKinds.includes(entry.kind) ? linkButton(entry) : entry.reference}
               <small>{[formatShortDate(entry.date, true), expenses.includes(entry.kind) ? null : entry.detail].filter(Boolean).join(" · ")}</small>
               {entry.receivable && <InvoiceBalance account={entry.receivable} currency={order.currency} records={records}/>}
+              {entry.receivable && Number(entry.receivable.open_amount) > 0 && onPaid &&
+                (caps.can_post_invoice || caps.can_post_journal) &&
+                <button type="button" className="btn btn-sm om-pay" disabled={pending} onClick={() => setPaying(entry)}>
+                  Record payment
+                </button>}
             </div>
             <div>
               <span>{money(entry.amount)}</span>
@@ -376,6 +397,10 @@ function MarginPanel({ order, view, history, save, kinds, postDelivery }: {
         onClose={() => setInvoice(undefined)}
         onPosted={() => setExpanded(true)}
       />, document.body)}
+      {paying?.receivable && createPortal(<RecordPaymentModal open invoice={{
+        id: paying.reference, customer: view.customer_name || order.customer_id, customerId: order.customer_id,
+        total: paying.receivable.total, balanceDue: paying.receivable.open_amount, issueDate: paying.date,
+      }} onClose={() => setPaying(undefined)} onPosted={() => onPaid?.()} />, document.body)}
     </section>
   );
 }

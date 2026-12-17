@@ -6,26 +6,25 @@ import { invalidateProduction } from "../../api/invalidateWorkOrders";
 import { remainingUnits } from "./productionReceipt";
 import { RecordLink } from "../../components/RecordLink";
 import { inBrowserSample } from "../../lib/browserSample";
-import { countOf, formatMoney, formatSignedMoney, todayIsoDate } from "../../lib/format";
+import { countOf, formatMoney, formatShortDate, formatSignedMoney, todayIsoDate } from "../../lib/format";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
-  BomRecord, ItemRecord, SalesOrderRecord, WorkOrderComponentAvailability, WorkOrderRecord,
+  BomRecord, ItemRecord, SalesOrderRecord, VendorRecord, WorkOrderComponentAvailability, WorkOrderRecord,
 } from "../../types/domain";
-import { effectiveOn, materialQty } from "../engineering/buildPlan";
+import { effectiveOn } from "../engineering/buildPlan";
 import type { QuoteStudy } from "../engineering/quoteStudy";
-import { validCost } from "./orderBuild";
 import { MaterialTrace } from "./MaterialTrace";
+import { BuyMaterial, CountMaterial, MadeFrom, ReceivePurchase, type Post, type ShelfPosition } from "./OrderMaterials";
 import { ShopLayout } from "./ShopLayout";
 import "./orderBuild.css";
 
-type Post = (action: () => Promise<unknown>) => void;
 const open = (job: WorkOrderRecord) => !["closed", "completed", "cancelled"].includes(job.status ?? "");
 
 async function loadJobs(tenant: string, order: SalesOrderRecord) {
   const jobs = await bomcadApi.listWorkOrders(tenant, {company: order.company, plant: order.plant_id});
   const linked = jobs.work_orders.filter(job => job.sales_order_id === order.id && job.status !== "cancelled") as unknown as WorkOrderRecord[];
   const parent = linked.find(job => job.item_id === order.lines[0].item_id);
-  if (!parent) return;
+  if (!parent) return null;
   const path = [parent];
   let job = parent;
   for (;;) {
@@ -37,65 +36,6 @@ async function loadJobs(tenant: string, order: SalesOrderRecord) {
   }
   const availability = open(job) ? await bomcadApi.getWorkOrderAvailability(tenant, job.id, order.company) : undefined;
   return { parent, path, linked, job, availability };
-}
-
-function ReceiveMaterial({ part, item, job, location, post }: {
-  part: WorkOrderComponentAvailability;
-  item: ItemRecord;
-  job: WorkOrderRecord;
-  location: string;
-  post: Post;
-}) {
-  const { activeTenant } = useAppState();
-  const reserve = part.unit === item.base_unit ? Number(item.plant_mrp?.[job.plant_id]?.safety_stock ?? 0) : 0;
-  const short = Number(part.shortfall);
-  const [quantity, setQuantity] = useState(String(materialQty(short + reserve)));
-  const [reference, setReference] = useState("");
-  const [lot, setLot] = useState("");
-  const [bin, setBin] = useState(location);
-  const cost = Number(item.standard_unit_cost_6dp);
-  const [price, setPrice] = useState(cost > 0 ? cost.toFixed(6).replace(/(\.\d\d\d*?)0+$/, "$1") : "");
-  const [expanded, setExpanded] = useState(false);
-  if (part.next_po_id) return <p>
-    {part.incoming_qty} incoming · <RecordLink kind="purchase_order" id={part.next_po_id} />
-  </p>;
-  if (!expanded) return <button type="button" className="btn-link" onClick={() => setExpanded(true)}>
-    Receive {item.name}
-  </button>;
-  const valid = validCost(price) && validCost(quantity) && !!bin.trim() && !!reference.trim();
-  return <div className="build-receipt">
-    {reserve > 0 && <label className="build-reserve">
-      <input type="checkbox" checked={Number(quantity) >= short + reserve}
-        onChange={e => setQuantity(String(materialQty(short + (e.target.checked ? reserve : 0))))} />
-      Keep {reserve} in safety stock
-    </label>}
-    <div className="production-entry">
-      <label>Quantity received ({part.unit})
-        <input className="input" inputMode="decimal" value={quantity} onChange={e => setQuantity(e.target.value)} />
-      </label>
-      <label>Unit cost
-        <input className="input" inputMode="decimal" value={price} onChange={e => setPrice(e.target.value)} />
-      </label>
-      <label>Storage location
-        <input className="input" value={bin} onChange={e => setBin(e.target.value)} />
-      </label>
-      <label>Lot (optional)
-        <input className="input" value={lot} onChange={e => setLot(e.target.value)} />
-      </label>
-      <label>Supplier reference
-        <input className="input" value={reference} onChange={e => setReference(e.target.value)} />
-      </label>
-    </div>
-    <div className="build-buy">
-      <span>{validCost(price) && validCost(quantity) && formatMoney(Number(quantity) * Number(price))}</span>
-      <button type="button" className="btn btn-primary" disabled={!valid} onClick={() => post(() =>
-        bomcadApi.postStockMovement(activeTenant, {
-          company: job.company, plant: job.plant_id, movement_type: "101", storage_location: bin.trim(),
-          part_id: part.part_id, unit: part.unit, qty: quantity, unit_cost: price, posting_date: todayIsoDate(),
-          reference: reference.trim(), lot_id: lot.trim() || undefined, reason: "Materials for " + job.id,
-        }))}>Receive {quantity}</button>
-    </div>
-  </div>;
 }
 
 function PlanMaterial({ job, part, options, post }: {
@@ -127,7 +67,15 @@ function PlanMaterial({ job, part, options, post }: {
   </div>;
 }
 
-function Production({ order, study }: { order: SalesOrderRecord; study: QuoteStudy }) {
+function matchesStudy(parent: WorkOrderRecord, order: SalesOrderRecord, study: QuoteStudy) {
+  return parent.item_id !== study.partId && parent.item_id === order.lines[0].configured_sku &&
+    parent.revision === study.toRevision && Number(parent.qty_ordered) === study.quantity &&
+    study.components.length === parent.components?.length && study.components.every(c => parent.components?.some(p =>
+      p.part_id === c.part_id && Number(p.qty_required) === Number(c.qty_required)
+      && Number(p.qty_fixed ?? 0) === Number(c.qty_fixed ?? 0) && p.unit === c.unit));
+}
+
+function Production({ order, study }: { order: SalesOrderRecord; study?: QuoteStudy }) {
   const { activeTenant: tenant } = useAppState();
   const caps = useCapabilities();
   const client = useQueryClient();
@@ -137,7 +85,7 @@ function Production({ order, study }: { order: SalesOrderRecord; study: QuoteStu
   const { company, plant_id: plant } = order;
   const work = useQuery({
     queryKey: ["ops-work-orders", tenant, company, plant, order.id],
-    queryFn: async () => await loadJobs(tenant, order) ?? null, retry: false,
+    queryFn: () => loadJobs(tenant, order), retry: false,
   });
   const items = useQuery({
     queryKey: ["master", tenant, "items"],
@@ -147,32 +95,40 @@ function Production({ order, study }: { order: SalesOrderRecord; study: QuoteStu
     queryKey: ["master", tenant, "boms"],
     queryFn: () => bomcadApi.listMaster<BomRecord>(tenant, "boms", { include_archived: false }), retry: false,
   });
+  const vendors = useQuery({
+    queryKey: ["master", tenant, "vendors"],
+    queryFn: () => bomcadApi.listMaster<VendorRecord>(tenant, "vendors", { include_archived: false }), retry: false,
+  });
   const stock = useQuery({
     queryKey: ["ledger-stock", tenant, company, plant],
     queryFn: () => bomcadApi.getStockLedger(tenant, { company, plant }), retry: false,
   });
-  const failure = work.error || items.error || boms.error || stock.error;
-  if (failure) return <p role="alert">{formatApiError(failure).message}</p>;
-  if (work.isPending || items.isPending || boms.isPending || stock.isPending) return <p role="status">Checking production…</p>;
-  if (!work.data) return <p>No production order for {order.lines[0].item_id}.</p>;
+  const failure = work.error || items.error || boms.error || stock.error || vendors.error;
+  if (failure) return study ? <p role="alert">{formatApiError(failure).message}</p> : null;
+  if (work.isPending || items.isPending || boms.isPending || stock.isPending || vendors.isPending) {
+    return study ? <p role="status">Checking production…</p> : null;
+  }
+  if (!work.data) return study ? <p>No production order for {order.lines[0].item_id}.</p> : null;
   const { parent, job, path, linked, availability } = work.data;
-  const item = (id: string) => items.data?.items.find(row => row.id === id && row.data.company === company)?.data;
-  const positions = stock.data?.positions as { plant: string; storage_location: string }[] | undefined;
-  const location = place ?? positions?.find(p => p.plant === plant)?.storage_location ?? "";
+  const catalog = items.data.items.filter(row => row.data.company === company).map(row => row.data);
+  const item = (id: string) => catalog.find(row => row.id === id);
+  const suppliers = vendors.data.items.filter(row => !row.archived && row.data.company === company).map(row => row.data);
+  const positions = (stock.data.positions ?? []) as ShelfPosition[];
+  const location = place ?? positions.find(p => p.plant === plant)?.storage_location ?? "";
   const actionDate = todayIsoDate();
   const canRelease = !caps.is_agent && caps.can_release_production;
   const canPlan = !caps.is_agent && caps.can_write_draft && (canRelease || caps.can_edit_planning_params);
   const canPost = !caps.is_agent && caps.can_post_stock;
+  const canBuy = !caps.is_agent && caps.can_approve_po;
+  const canDescribe = !caps.is_agent && caps.can_edit_engineering_master && canRelease;
   const received = Number(job.qty_completed ?? 0);
   const remaining = remainingUnits(Number(job.qty_ordered), received, Number(job.qty_scrapped ?? 0), Number(job.qty_remake ?? 0));
   const units = countOf(remaining, "unit");
   const planned = job.status === "planned";
   const done = !open(parent);
-  const matched = parent.item_id !== study.partId && parent.item_id === order.lines[0].configured_sku &&
-    parent.revision === study.toRevision && Number(parent.qty_ordered) === study.quantity &&
-    study.components.length === parent.components?.length && study.components.every(c => parent.components?.some(p =>
-      p.part_id === c.part_id && Number(p.qty_required) === Number(c.qty_required)
-      && Number(p.qty_fixed ?? 0) === Number(c.qty_fixed ?? 0) && p.unit === c.unit));
+  const matched = !study || matchesStudy(parent, order, study);
+  const name = job.id === parent.id ? study?.partName ?? item(job.item_id)?.name ?? order.lines[0].description : item(job.item_id)?.name || job.item_id;
+  const unknown = !study && availability?.components.length === 0;
   const post: Post = async action => {
     if (busy) return;
     setBusy(true);
@@ -182,43 +138,66 @@ function Production({ order, study }: { order: SalesOrderRecord; study: QuoteStu
     } catch (err) {
       setProblem(formatApiError(err).message);
     } finally {
-      await invalidateProduction(client, tenant);
+      await Promise.all([
+        invalidateProduction(client, tenant),
+        ...["items", "boms", "vendors", "purchase-orders"].map(kind =>
+          client.invalidateQueries({ queryKey: ["master", tenant, kind] })),
+        client.invalidateQueries({ queryKey: ["master-items-sales", tenant] }),
+      ]);
       setBusy(false);
     }
   };
   const actual = Number(parent.actual_material_cost);
+  const status = [
+    received > 0 ? `${received} received · ${units} left` : study ? units : null,
+    name, job.status?.replaceAll("_", " "),
+    !study && received === 0 && job.start_date ? "starts " + formatShortDate(job.start_date) : null,
+  ].filter(Boolean).join(" · ");
   return <section className="order-build" aria-label="Build for this order">
     <div className="build-heading">
       <h3>{done ? <><Check size={16} /> {countOf(Number(parent.qty_completed), "unit")} built</> :
-        <><Hammer size={16} /> Build revision {study.toRevision}</>}</h3>
+        <><Hammer size={16} /> {study ? "Build revision " + study.toRevision : "Build " + countOf(Number(parent.qty_ordered), "unit")}</>}</h3>
       <span>{path.map((wo, index) => <span key={wo.id}>{index > 0 && " → "}
         <RecordLink kind="work_order" id={wo.id} /></span>)}</span>
     </div>
-    {matched && <ShopLayout order={order} study={study} jobId={parent.id}/>}
+    {study && matched && <ShopLayout order={order} study={study} jobId={parent.id}/>}
     {!matched ? <p role="alert">Check the work order against the reviewed revision, batch and parts.</p> :
       done ? <><p role="status">{parent.item_id} · {formatMoney(actual)} materials
-        {study.materialCost !== null && " · " + formatSignedMoney(actual - study.materialCost) + " vs. estimate"}</p>
-        <MaterialTrace study={study} actual={actual} currency={order.currency} plant={plant} root={parent.id} jobs={linked} />
+        {study?.materialCost != null && " · " + formatSignedMoney(actual - study.materialCost) + " vs. estimate"}</p>
+        {study && <MaterialTrace study={study} actual={actual} currency={order.currency} plant={plant} root={parent.id} jobs={linked} />}
       </> :
       <fieldset className="production-action" disabled={busy || work.isFetching}>
-        <p>{received > 0 ? `${received} received · ${units} left` : units} · {job.id === parent.id ? study.partName : item(job.item_id)?.name || job.item_id} · {job.status?.replaceAll("_", " ")}</p>
+        <p>{status}</p>
+        {unknown ? canDescribe
+          ? <MadeFrom job={job} name={name} unit={order.lines[0].unit} items={catalog} location={location}
+              boms={boms.data.items.map(row => row.data)} positions={positions} post={post} />
+          : <p>Bill of materials needed.</p> : <>
         <div className="build-lines">
           {availability?.components.map(part => {
             const record = item(part.part_id);
             const missing = Number(part.shortfall);
-            const options = boms.data?.items.filter(({ data }) => data.parent_item_id === part.part_id &&
-              data.company === company && data.plant_id === plant && effectiveOn(data, actionDate)).map(row => row.data) ?? [];
+            const stocked = positions.some(p => p.part_id === part.part_id);
+            const options = boms.data.items.filter(({ data }) => data.parent_item_id === part.part_id &&
+              data.company === company && data.plant_id === plant && effectiveOn(data, actionDate)).map(row => row.data);
             return <div className="build-part" key={job.id + part.part_id + missing}>
               <div className="build-part-info">
                 <div><strong>{part.description || part.part_id}</strong>
                   <span>{part.qty_remaining} needed · {part.available} available</span></div>
                 <span className={missing > 0 ? "build-short" : "build-covered"}>{missing > 0 ? missing + " short" : "Covered"}</span>
               </div>
-              {missing > 0 && (options.length > 0 ? canPlan
-                ? <PlanMaterial job={job} part={part} options={options} post={post} />
-                : <p>Production planning needed.</p>
-                : canPost && record ? <ReceiveMaterial part={part} item={record} job={job} location={location} post={post} />
-                : <p>Stock receipt needed.</p>)}
+              {missing > 0 && (part.next_po_id
+                ? <ReceivePurchase part={{ ...part, next_po_id: part.next_po_id }} job={job} vendors={suppliers}
+                    location={location} canPost={canPost} post={post} />
+                : options.length > 0 ? canPlan
+                  ? <PlanMaterial job={job} part={part} options={options} post={post} />
+                  : <p>Production planning needed.</p>
+                : <>
+                  {!stocked && canPost && record && <CountMaterial item={record} job={job} location={location} post={post} />}
+                  {canBuy && record
+                    ? <BuyMaterial key={record.id + missing} part={part} item={record} job={job} vendors={suppliers}
+                        currency={order.currency} post={post} />
+                    : <p>Purchase needed.</p>}
+                </>)}
             </div>;
           })}
         </div>
@@ -229,24 +208,26 @@ function Production({ order, study }: { order: SalesOrderRecord; study: QuoteStu
             <p>Issue the remaining parts and receive {units} into lot {job.id}.</p>
             <div className="build-buy">
               <label>Storage location
-                <input className="input" value={location} onChange={event => setPlace(event.target.value)} />
+                <input className="input" value={location || "MAIN"} onChange={event => setPlace(event.target.value)} />
               </label>
-              <button type="button" className="btn btn-primary" disabled={!location.trim() || remaining <= 0} onClick={() => post(() =>
+              <button type="button" className="btn btn-primary" disabled={remaining <= 0} onClick={() => post(() =>
                 bomcadApi.completeWorkOrder(tenant, job.id, {
-                  company, good_qty: String(remaining), storage_location: location.trim(), lot_id: job.id,
+                  company, good_qty: String(remaining), storage_location: (location || "MAIN").trim(), lot_id: job.id,
                   backflush_remaining: true, close_when_complete: true, completion_date: actionDate,
                 }))}>Complete {units}</button>
             </div>
           </> : <p>Stock posting needed.</p>)}
+        </>}
       </fieldset>}
     {problem && <p role="alert">{problem}</p>}
   </section>;
 }
 
+/** The build behind an order: what it needs, what is short and how each part reaches the shelf. */
 export function ProductionBuild({ order }: { order: SalesOrderRecord }) {
   const { activeTenant, activeCompany, liveAuthenticated } = useAppState();
   const study = order.lines[0]?.configuration_json?.study as QuoteStudy | undefined;
-  if (inBrowserSample || !liveAuthenticated || !study || activeTenant !== study.tenant ||
-      order.company !== activeCompany || study.company !== activeCompany) return null;
+  if (inBrowserSample || !liveAuthenticated || order.company !== activeCompany || !order.lines.length) return null;
+  if (study && (activeTenant !== study.tenant || study.company !== activeCompany)) return null;
   return <Production key={order.id} order={order} study={study} />;
 }

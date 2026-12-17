@@ -1,4 +1,5 @@
 use bomcad_erp_core::{Currency, ErpError, ErpResult, Unit};
+use bomcad_master::PostalAddress;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -11,6 +12,9 @@ pub struct CustomerDocument {
     #[serde(default)]
     pub notes: String,
     pub units: Vec<Unit>,
+    /// Where the customer gets mail, as the copy addressed them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<PostalAddress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editable_copy: Option<Value>,
 }
@@ -75,6 +79,7 @@ impl CustomerDocument {
             job: self.job.clone(),
             notes: self.notes.clone(),
             units,
+            address: self.address.clone(),
             editable_copy: None,
         }
     }
@@ -174,6 +179,14 @@ mod tests {
             job: "Garage outlet".to_owned(),
             notes: "Includes testing".to_owned(),
             units: vec![Unit::Hr],
+            address: Some(PostalAddress {
+                street: "48 Elm Avenue".to_owned(),
+                city: "Allston".to_owned(),
+                state: "MA".to_owned(),
+                postal_code: "02134".to_owned(),
+                country_iso2: "US".to_owned(),
+                ..Default::default()
+            }),
             editable_copy: Some(record),
         }
     }
@@ -244,6 +257,7 @@ mod tests {
         assert_eq!(posted.lines, current.lines);
         let copy = posted.customer_document.as_ref().unwrap();
         assert_eq!(copy.units, vec![Unit::Hr]);
+        assert_eq!(copy.address.as_ref().map(|address| address.postal_code.as_str()), Some("02134"));
         assert_eq!(copy.job, "Garage outlet");
         assert_eq!(copy.notes, "Includes testing");
         assert_eq!(

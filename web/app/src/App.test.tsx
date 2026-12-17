@@ -736,6 +736,33 @@ describe("Bomcad", () => {
     expect(document.body.textContent).not.toMatch(/Ask your agent/i);
   });
 
+  it("opens the Mac app's own company welcome on first run instead of asking for an account", async () => {
+    window.__BOMCAD_NATIVE__ = { host: "macos", apiPrefix: "/api" } as unknown as NonNullable<Window["__BOMCAD_NATIVE__"]>;
+    const requestedPaths: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      requestedPaths.push(url.pathname);
+      if (url.pathname === "/api/status") {
+        return jsonResp({ ok: true, data: { status: "ok", version: "2.4.31", auth_mode: "local_single_owner",
+          loopback_enabled: true, needs_setup: true } });
+      }
+      if (url.pathname === "/api/auth/me") {
+        return jsonResp({ ok: true, data: { user_id: "local-owner", email: "", display_name: "Owner", memberships: [] } });
+      }
+      if (url.pathname === "/api/tenants") return jsonResp({ ok: true, data: { tenants: [] } });
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    try {
+      renderApp();
+      expect(await screen.findByTestId("welcome-onboarding-view")).toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: "Create your account" })).toBeNull();
+      expect(requestedPaths).not.toContain("/api/auth/loopback-exchange");
+    } finally {
+      delete window.__BOMCAD_NATIVE__;
+    }
+  });
+
   it("opens Connect AI agent from the account menu", () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline preview"));
     renderApp();

@@ -1,6 +1,7 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { bomcadApi } from "../../api/client";
 import { latestRevision, sameFields, workLimit } from "../../kept/work";
+import { zipCode } from "../../lib/postalAddress";
 import {
   guestSaleTotals,
   readSalesWork,
@@ -14,6 +15,8 @@ export interface CustomerDocument {
   seller: string;
   notes: string;
   units: string[];
+  /** Where the customer gets mail, as the estimate or invoice was addressed. */
+  address?: { street: string; street2?: string; city: string; state: string; postal_code: string; country_iso2: string };
   /** The estimate or invoice as the person kept it, the same record its PDF and link carry. */
   editable_copy?: GuestSalesRecord;
 }
@@ -69,6 +72,8 @@ export function workspaceSalesRequest(record: GuestSalesRecord, company: string,
     if (units === null) throw new Error("Check the line quantities and prices.");
     return moneyString(units, digits);
   };
+  const [street = "", ...more] = fields.address.street.split("\n");
+  const addressed = Object.values(fields.address).some(part => part.trim());
   const payload = {
     company,
     date: fields.date,
@@ -85,6 +90,10 @@ export function workspaceSalesRequest(record: GuestSalesRecord, company: string,
       seller: fields.seller.trim(),
       notes: fields.notes.trim(),
       units: fields.lines.map(line => line.unit),
+      ...(addressed && { address: {
+        street: street.trim(), ...(more.length && { street2: more.join(", ").trim() }), city: fields.address.city.trim(),
+        state: fields.address.state.trim(), postal_code: zipCode(fields.address.postalCode), country_iso2: "US",
+      } }),
       editable_copy: record,
     },
   };

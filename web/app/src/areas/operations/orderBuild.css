@@ -52,10 +52,11 @@
 .production-action > .btn { justify-self: end; }
 .production-action .build-part > button,
 .production-action .plan-material { margin-top: 8px; }
-.production-entry { display: grid; gap: 7px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.production-entry label { display: grid; gap: 4px; }
-.production-entry label:last-child { grid-column: 1 / -1; }
-.production-entry input { min-width: 0; }
+.made-from { display: grid; gap: 9px; }
+.material-entry { display: flex; flex-wrap: wrap; gap: 7px; }
+.material-entry label { display: grid; gap: 4px; flex: 1 1 88px; min-width: 0; }
+.material-entry label:first-child { flex: 3 1 170px; }
+.material-entry .input { width: 100%; min-width: 0; }
 .production-action .build-buy .input { width: 105px; }
 .production-action .build-buy label { flex-wrap: wrap; }
 .production-action .build-buy .select { width: auto; max-width: 100%; }

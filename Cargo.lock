@@ -1087,6 +1087,7 @@ dependencies = [
  "flate2",
  "proptest",
  "regex",
+ "rusqlite",
  "rust_decimal",
  "serde",
  "serde_json",
