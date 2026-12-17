@@ -64,6 +64,9 @@ export function GuestSalesReview({ record, revision, invitation, actionsRef, onD
       <button type="button" className="btn" onClick={() => {
         setError(printDocument(salesCopyHtml(copy), stem) ? "" : "Open the PDF to print your customer copy.");
       }}><Printer size={15} /> {pdf?.failed ? "Print or save PDF" : "Print"}</button>
+      <button type="button" className="btn" onClick={onRevise}>
+        {editing ? "Back to draft" : currentRevision ? `Revise ${record.kind}` : "Edit latest draft"}
+      </button>
       {record.revisions.length > 1 && <label className="gs-revision-select">
         Revision <select className="select" value={revision.revision} onChange={e => onSelectRevision(Number(e.target.value))}>
           {[...record.revisions].reverse().map(version => <option key={version.revision} value={version.revision}>
@@ -76,9 +79,6 @@ export function GuestSalesReview({ record, revision, invitation, actionsRef, onD
       <article className="sq-paper customer-copy" aria-label={`Customer ${record.kind}`}
         dangerouslySetInnerHTML={{ __html: salesCopyBody(copy) }} />
       <aside className="sq-summary gs-review-actions">
-        <button type="button" className="btn" onClick={onRevise}>
-          {editing ? "Back to draft" : currentRevision ? `Revise ${record.kind}` : "Edit latest draft"}
-        </button>
         {currentRevision && <>
           {onConvert && <button type="button" className="btn" onClick={onConvert}>Make invoice <ArrowRight size={14} /></button>}
           <button type="button" className="btn" onClick={onDownload}>
