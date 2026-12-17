@@ -21,6 +21,15 @@ After saving, she read [twelve available for this order](evidence/inventory-sear
 and used the order’s shelf link to verify [five available at the fulfillment plant](evidence/inventory-search/shelf-at-fulfillment-plant.png).
 She returned to Square and the shared sheet for work both clerks can update.
 
+On the next paid visit, Jo tried Set up Bomcad when the guide said the stock was
+temporary. She came back to the sample, rebuilt the order, and [received six at the
+same shelf](evidence/inventory-search/packing-slip-receipt.png). It showed 18 on
+hand, seven still held for the same customer and 11 available. A separate scripted
+receipt showed the packing slip in Stock Movements. A [page reload cleared the
+trial records](evidence/inventory-search/stock-after-reload.png). For shared work
+Jo kept Square and the sheet. Check whether she can keep the count, hold and receipt
+when she closes the browser.
+
 | Search | First useful result the reader reached | Next check |
 | --- | --- | --- |
 | `free electrician estimate template printable` | Ray filled in a garage job at phone width and opened Nell Testwood’s $1,100 PDF by name in the study viewer. | On a return through the same search, Ray found the recreated estimate beside another draft. He scrolled past the [customer sheet](evidence/estimates/estimate-before-revise.png) to revise it. A fresh reader used [Revise estimate beside Print](evidence/estimates/revise-by-download.png) without scrolling, changed eight hours to nine and reopened the separate $1,190 PDF. Both copies opened in the browser study. Observe the named download in Files on a phone. |
