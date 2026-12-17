@@ -6,7 +6,7 @@ import "./guestSales.css";
 import { ServiceSaleEditor } from "../ServiceSaleEditor";
 import type { Invitation } from "../../../kept/workspace";
 import { OpenInWorkspace } from "../../../kept/OpenInWorkspace";
-import { readWorkInput, workFileTypes } from "../../../kept/open";
+import { readWorkChoices, readWorkInput, workFileTypes } from "../../../kept/open";
 import { keepOpened, keptWork, keptWorkOf } from "../../../kept/store";
 import { useKeptWork, useWorkDrop } from "../../../kept/useKeptWork";
 import { findRevision, latestRevision } from "../../../kept/work";
@@ -22,7 +22,7 @@ import {
   type GuestSalesKind, type GuestSalesRecord,
 } from "./guestSalesRecord";
 
-type View = "edit" | "saved" | "customers" | "sheet" | number;
+type View = "edit" | "saved" | "packet" | "customers" | "sheet" | number;
 
 const invoiceFor = async (estimateId: string) =>
   (await keptWorkOf(invoices)).find(invoice => invoice.from === estimateId);
@@ -97,19 +97,26 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
     setSheet({ file, seller: (await keptWorkOf(estimates))[0]?.draft.seller ?? "" });
     setView("sheet");
   };
+  const accept = async (choice: GuestSalesRecord) => {
+    const result = await kept.accept(choice);
+    const shown = result.shown ?? recordView(result.work);
+    askedForReview.current = typeof shown === "number";
+    setView(shown);
+    if (result.work.kind !== kind) onOpenKind?.(result.work, result.stored);
+  };
   const openFrom = async (input: File | string) => {
     setIssue("");
     if (typeof input !== "string" && kind === "estimate" && /\.(xlsx|xlsm|csv|tsv)$/i.test(input.name)) {
       await startSheet(input);
       return;
     }
-    const result = await kept.open(input).catch(() => undefined);
-    if (!result) {
-      if (!await openList(input)) setIssue("Choose the PDF of an estimate or invoice made here.");
-      return;
-    }
-    setView(result.shown ?? recordView(result.work));
-    if (result.work.kind !== kind) onOpenKind?.(result.work, result.stored);
+    const choices = await readWorkChoices(input, salesKinds).catch(() => []);
+    if (choices.length > 1) {
+      setSearch("");
+      setSaved(choices);
+      setView("packet");
+    } else if (choices.length) await accept(choices[0]);
+    else if (!await openList(input)) setIssue("Choose the PDF of an estimate or invoice made here.");
   };
   const holding = useWorkDrop(input => void openFrom(input));
 
@@ -205,15 +212,15 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
     </p>}
     {kept.unread && !listOpened && <p className="gs-issue" role="alert">This link couldn’t be opened. Ask for the PDF or a new link.</p>}
     {issue && <p className="gs-issue" role="alert">{issue}</p>}
-    {waitingForCopy ? <div className="gs-storage">
+    {waitingForCopy && view !== "packet" ? <div className="gs-storage">
       <p>Open the PDF of <strong>{invitation.recordId}</strong> to continue it in {invitation.host}.</p>
       <a className="btn-link" href={invitation.address}>Open the workspace on its own</a>
     </div> : view === "sheet" && sheet ? <GuestSheet key={`${sheet.file.name}:${sheet.file.lastModified}`} file={sheet.file}
       seller={sheet.seller} onOpen={open} onMade={() => void refreshCustomers()} />
     : view === "customers" ? <GuestCustomers customers={customers} list={customerList}
       onEstimate={customer => void estimateFor(customer)} />
-    : view === "saved" ? <section className="gs-saved" aria-labelledby="gs-saved-heading">
-      <h2 id="gs-saved-heading">Saved {noun}s</h2>
+    : view === "saved" || view === "packet" ? <section className="gs-saved" aria-labelledby="gs-saved-heading">
+      <h2 id="gs-saved-heading">{view === "packet" ? `Choose one of ${saved.length} jobs in this PDF` : `Saved ${noun}s`}</h2>
       {saved.length ? <>
         <label className="sq-field">Find by customer, job or address
           <span className="gs-search">
@@ -221,8 +228,8 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
             <input className="input" type="search" value={search} onChange={e => setSearch(e.target.value)} />
           </span>
         </label>
-        {matching.length === 0 && <p>No {noun}s match that search.</p>}
-        <GuestSalesList records={matching} onOpen={open} />
+        {matching.length === 0 && <p>{view === "packet" ? "No jobs match that search." : `No ${noun}s match that search.`}</p>}
+        <GuestSalesList records={matching} onOpen={view === "packet" ? accept : open} />
       </> : <p>{`Your ${noun}s will appear here as you write them.`}</p>}
     </section> : revision ? <GuestSalesReview record={record} revision={revision} actionsRef={reviewActions} aside={workspace} invoice={invoice}
       onRevise={() => setView("edit")}

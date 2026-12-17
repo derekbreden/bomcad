@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { keptWork } from "../kept/store";
+import * as pdf from "../kept/pdf";
 import { newWork, workFile, type WorkKind } from "../kept/work";
 import { ReceiveFrame, type ReceiverProps } from "./frame";
 import { openReceiver } from "./opening";
@@ -48,6 +49,24 @@ afterEach(() => {
   sessionStorage.clear();
   vi.unstubAllGlobals();
   delete receivers.wish;
+});
+
+it("chooses a single job from a PDF before passing it to a company", async () => {
+  const wishes = arrivingKinds.find(kind => kind.name === "wish") as WorkKind<Wish>;
+  const first = newWork(wishes, { item: "Truck 3" });
+  const second = newWork(wishes, { item: "Truck 6" });
+  const reader = vi.spyOn(pdf, "readWorkPdf").mockResolvedValueOnce([first, second]);
+  render(<QueryClientProvider client={new QueryClient()}><ReceiveWork /></QueryClientProvider>);
+  act(() => openReceiver());
+  fireEvent.change(await screen.findByLabelText("PDF or file to bring in"), {
+    target: { files: [new File(["%PDF-"], "trucks.pdf")] },
+  });
+  expect(await screen.findByText("Choose one job from the PDF")).toBeVisible();
+  reader.mockRestore();
+  expect(await keptWork(first.id, [wishes])).toBeUndefined();
+  fireEvent.click(screen.getByRole("button", { name: "Truck 6" }));
+  await waitFor(async () => expect(await keptWork(second.id, [wishes])).toEqual(second));
+  expect(await keptWork(first.id, [wishes])).toBeUndefined();
 });
 
 it("shows work no receiver takes in yet, keeps it, and brings it in once its receiver is declared", async () => {

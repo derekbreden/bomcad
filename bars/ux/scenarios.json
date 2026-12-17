@@ -82,11 +82,11 @@
       "description": "Open a spreadsheet on your device, check each estimate and save the customer PDFs.",
       "follow": "A customer changes the job. Revise their price without changing the others."
     },
-    "question": "Can a reader share just one customer’s estimate without exposing the other 23?",
+    "question": "If the phone has a newer price, can the reader recover the version the customer accepted?",
     "study": {
-      "image": "sheet.png",
-      "source": "Simulated visit · Phone width",
-      "result": "Ray entered prices for different jobs, supplied one missing description and reopened a 24-page packet. Two households shared a name."
+      "image": "spring.png",
+      "source": "Simulated return · Phone width",
+      "result": "Ray priced 24 jobs from Excel. On a replacement phone he searched the PDF by street, passed over another Maria Russo and saved just the $480 freezer job. Its one attachment matched page 13."
     }
   },
   {

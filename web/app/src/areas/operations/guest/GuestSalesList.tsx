@@ -9,7 +9,7 @@ export function GuestSalesList({ records, onOpen }: {
     {records.map(record => {
       const fields = record.draft;
       const address = postalLines(fields.address).join(", ");
-      return <li key={record.id}>
+      return <li key={record.id + "/" + record.revisions.length}>
         <button type="button" className="gs-saved-row" onClick={() => onOpen(record)}>
           <span><strong>{fields.customer.trim() || "Untitled customer"}</strong>{address && <small>{address}</small>}</span>
           <span>{fields.job.trim() || `Untitled ${salesKind(record.kind).noun}`}</span>

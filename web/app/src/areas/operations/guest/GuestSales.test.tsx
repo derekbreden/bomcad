@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { workLink } from "../../../kept/link";
+import * as pdf from "../../../kept/pdf";
 import { keptWorkOf } from "../../../kept/store";
 import { newWork, workFile } from "../../../kept/work";
 import { GuestSales } from "./GuestSales";
@@ -198,6 +199,28 @@ it("opens a customer list someone sent as a link", async () => {
   expect(screen.getByRole("button", { name: /Dana Whitlock/ })).toHaveTextContent("41 Maple Ave, Port Chester, NY 10573");
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   expect(window.location.hash).toBe("");
+});
+
+it("lets the reader choose by address in a batch PDF and keeps only that estimate", async () => {
+  const job = (street: string, description: string) => {
+    const record = newGuestSale("estimate");
+    return reviewGuestSale({ ...record, draft: {
+      ...record.draft, customer: "Maria Russo", address: { ...record.draft.address, street },
+      job: description, seller: "Ray's Electric", lines: [{ description, quantity: "1", unit: "ea", unitPrice: "480" }],
+    } });
+  };
+  const freezer = job("46 Spring St", "Freezer circuit");
+  const reader = vi.spyOn(pdf, "readWorkPdf").mockResolvedValueOnce([job("210 Elm St", "Car charger"), freezer]);
+  render(<GuestSales kind="estimate" />);
+  fireEvent.change(await screen.findByLabelText("Open PDF"), { target: { files: [new File(["%PDF-"], "quotes.pdf")] } });
+  expect(await screen.findByText("Choose one of 2 jobs in this PDF")).toBeVisible();
+  reader.mockRestore();
+  expect(await keptWorkOf(estimates)).toHaveLength(0);
+  fill("Find by customer, job or address", "46 Spring");
+  expect(screen.queryByText(/210 Elm/)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: /Maria Russo.*46 Spring St/ }));
+  expect(await screen.findByRole("button", { name: "Download PDF" })).toBeEnabled();
+  expect(await keptWorkOf(estimates)).toEqual([freezer]);
 });
 
 it("makes an estimate for each customer in a spreadsheet and keeps them as customers", async () => {

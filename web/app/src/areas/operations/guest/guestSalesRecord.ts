@@ -131,7 +131,7 @@ function revisedSale(fields: GuestSalesFields): GuestSalesFields {
 }
 
 const saleTitle = (noun: string) => (fields: GuestSalesFields) =>
-  fields.job.trim() || fields.customer.trim() || "Untitled " + noun;
+  [fields.customer, fields.address.street, fields.job].map(s => s.trim()).filter(Boolean).join(" · ") || "Untitled " + noun;
 
 export const estimates = declareKind<GuestSalesFields>({
   name: "estimate", noun: "estimate", prefix: "EST", page: "quoting-software/", arena: "estimate-billing",

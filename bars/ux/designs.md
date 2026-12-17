@@ -34,7 +34,26 @@ The file picker and document viewer belonged to the study.
   One reader applied a $95 minimum to all 24. With prices editable per job,
   another used [different amounts](evidence/search-jobs/sheet.png), filled
   one missing job and reopened a 24-page PDF. He checked the first page.
-  Two households shared a name. Can he send just one the right estimate?
+  Two households shared a name.
+
+### A call about the freezer
+
+Maria Russo at 46 Spring Street asks for her original estimate. Ray has a
+replacement phone, the spreadsheet and the 24-page PDF. Open PDF gave the
+first reader Janelle's lights. He found Maria on page 3, but that was a
+charger on Elm Street. He reached the freezer on page 13 and stopped without
+a separate copy.
+
+With the same files in a fresh browser, another reader chose Open PDF and
+got [24 jobs](evidence/search-jobs/choose.png). He passed over the charger,
+searched for [46 Spring](evidence/search-jobs/spring.png), opened the
+[$480 freezer estimate](evidence/search-jobs/freezer.png) and reopened his
+one-page download by name. A separate check matched every page's printed
+customer, address and number to its link and attachment. The single PDF
+carried exactly the original record from page 13. Nothing was sent.
+
+What if a newer price for that job is already on this phone? Which copy
+would Ray send when Maria asks what they agreed to?
 
 ### Decisions made elsewhere
 

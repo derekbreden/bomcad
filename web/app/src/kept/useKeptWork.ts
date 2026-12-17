@@ -71,9 +71,7 @@ export function useKeptWork<Fields>(kinds: readonly WorkKind<Fields>[], kind: Wo
     void keptWork(work.id, setup.current.kinds).then(found => remember(found && work.id));
   }, []);
 
-  const open = useCallback(async (input: File | string) => {
-    const incoming = await readWorkInput(input, setup.current.kinds);
-    if (!incoming) return undefined;
+  const accept = useCallback(async (incoming: KeptWork<Fields>) => {
     const { work, shown, stored } = await keepOpened(incoming, setup.current.kinds);
     setOpened({ work, shown });
     setUnkept(!stored);
@@ -82,7 +80,12 @@ export function useKeptWork<Fields>(kinds: readonly WorkKind<Fields>[], kind: Wo
     return { work, shown, stored };
   }, []);
 
-  return { opened, unkept, unread, keep, show, open };
+  const open = useCallback(async (input: File | string) => {
+    const incoming = await readWorkInput(input, setup.current.kinds);
+    if (incoming) return accept(incoming);
+  }, [accept]);
+
+  return { opened, unkept, unread, keep, show, open, accept };
 }
 
 /** Opens a PDF, a kept file or a link dropped anywhere on the page. True while one is held over it. */

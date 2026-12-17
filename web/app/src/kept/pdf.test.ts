@@ -2,7 +2,7 @@ import { beforeAll, expect, it } from "vitest";
 import { salesPapersPdf, serviceSalePdf } from "../areas/operations/guest/guestSalesCopy";
 import { newGuestSale, reviewGuestSale, salesKinds, type GuestSalesRecord } from "../areas/operations/guest/guestSalesRecord";
 import { readWorkLink } from "./link";
-import { readWorkInput } from "./open";
+import { readWorkChoices, readWorkInput } from "./open";
 import { workAt } from "./work";
 
 beforeAll(async () => {
@@ -38,13 +38,17 @@ it("opens the estimate, its number and its revisions from the PDF the tool made"
   expect(await readWorkInput(new File([earlier.bytes], earlier.filename), salesKinds)).toEqual(workAt(record, 1));
 }, 30_000);
 
-it("opens it from the link on the page when something saved the PDF again without its attachment", async () => {
-  const record = estimate();
-  const { bytes, filename } = await pdfFile(record, 2);
+function withoutAttachments(bytes: Uint8Array, filename: string) {
   const text = new TextDecoder("latin1").decode(bytes);
   expect(text).toContain("/EmbeddedFiles");
   const stripped = Uint8Array.from(text.replace("/EmbeddedFiles", "/EmbeddedFilez").replace(/\/AF \[/g, "/AZ ["), character => character.charCodeAt(0));
-  expect(await readWorkInput(new File([stripped], filename), salesKinds)).toEqual(record);
+  return new File([stripped], filename);
+}
+
+it("opens it from the link on the page when something saved the PDF again without its attachment", async () => {
+  const record = estimate();
+  const { bytes, filename } = await pdfFile(record, 2);
+  expect(await readWorkInput(withoutAttachments(bytes, filename), salesKinds)).toEqual(record);
 }, 30_000);
 
 it("prints each estimate's own code and link on its own pages in one PDF of several, and carries them all", async () => {
@@ -57,7 +61,14 @@ it("prints each estimate's own code and link on its own pages in one PDF of seve
   const { blob, copies } = await salesPapersPdf(records);
   expect(copies.map(copy => copy.customer)).toEqual(["Dana Whitlock", "Maria Russo", "Tom Okafor"]);
   const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
-  const pdf = await pdfjs.getDocument({ data: new Uint8Array(await new File([blob], "estimates.pdf").arrayBuffer()) }).promise;
+  const packet = new File([blob], "estimates.pdf");
+  const bytes = new Uint8Array(await packet.arrayBuffer());
+  expect(await readWorkInput(packet, salesKinds)).toBeUndefined();
+  const choices = await readWorkChoices(packet, salesKinds);
+  expect(choices).toHaveLength(3);
+  expect(choices).toEqual(expect.arrayContaining(records));
+  expect(await readWorkChoices(withoutAttachments(bytes, packet.name), salesKinds)).toEqual(records);
+  const pdf = await pdfjs.getDocument({ data: bytes }).promise;
   const opened: string[] = [];
   for (let number = 1; number <= pdf.numPages; number++) {
     const links = (await (await pdf.getPage(number)).getAnnotations() as { url?: string }[]).flatMap(note => note.url ? [note.url] : []);

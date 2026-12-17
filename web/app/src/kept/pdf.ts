@@ -84,31 +84,34 @@ async function pdfReader() {
   return pdfjs;
 }
 
-/** The record a PDF carries, from its attachment or else the link on its pages. */
+/** A batch carries one attachment per job. A job can repeat its link on several pages. */
 export async function readWorkPdf<Fields>(bytes: Uint8Array, kinds: readonly WorkKind<Fields>[]) {
   const pdfjs = await pdfReader();
   const loading = pdfjs.getDocument({ data: bytes.slice() });
   try {
     const pdf = await loading.promise;
+    const records = new Map<string, KeptWork<Fields>>();
+    const add = (work: KeptWork<Fields>) => records.set(work.id + "/" + work.revisions.at(-1)?.revision, work);
     for (const [id, attachment] of await pdf.getAttachments() ?? []) {
       const content = attachment.content ?? await pdf.getAttachmentContent(id);
       if (!content || content.length > workLimit) continue;
       try {
         const work = readWork(JSON.parse(new TextDecoder().decode(content)), kinds);
-        if (work) return work;
+        if (work) add(work);
       } catch {
         // Another attachment: keep looking.
       }
     }
+    if (records.size) return [...records.values()];
     for (let number = 1; number <= pdf.numPages; number++) {
       const page = await pdf.getPage(number);
       for (const annotation of await page.getAnnotations() as { url?: string }[]) {
         if (!annotation.url || !carriesWork(annotation.url)) continue;
         const work = await readWorkLink(annotation.url, kinds);
-        if (work) return work;
+        if (work) add(work);
       }
     }
-    return undefined;
+    return [...records.values()];
   } finally {
     await loading.destroy();
   }
