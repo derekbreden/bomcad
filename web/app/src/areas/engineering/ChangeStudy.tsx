@@ -319,6 +319,11 @@ export function ChangeStudy({ bom, selected, initialMovingSolid, data: input, so
     onDraft();
   }
 
+  const openBracket = !quoteMode && !pair && part === selected && !changed ? initialMovingSolid : undefined;
+  const clearance = model && !plate ? <LinkedModelSpacing key={[model.file_id, source, target, qty].join("/")} file={model}
+    pair={pair} initialMovingSolid={openBracket}
+    recorded={measurement || undefined} saved={layout} onChange={setMeasurement} /> : null;
+
   return (
     <DrawerModal open title="Preview change" subtitle={[describe(bom.parent_item_id, data), location].join(" · ")}
       width="lg" onClose={onClose} footer={quoteMode ? undefined : showOptions ? <>
@@ -356,6 +361,7 @@ export function ChangeStudy({ bom, selected, initialMovingSolid, data: input, so
             <input className="input" aria-label="New revision" value={revision} onChange={event => setRevision(event.target.value)} />
           </label>
         </div>
+        {openBracket && clearance}
         <div className="study-components">
           <label>Current component
             <select className="select" aria-label="Current component" value={source} disabled={!!plate}
@@ -466,9 +472,7 @@ export function ChangeStudy({ bom, selected, initialMovingSolid, data: input, so
         </section>
         {!model && measurement &&
           <p>Recorded clearance · {measurement} <button type="button" className="btn-link" onClick={() => setMeasurement("")}>Remove</button></p>}
-        {model && !plate && <LinkedModelSpacing key={[model.file_id, source, target, qty].join("/")} file={model}
-          pair={pair} initialMovingSolid={!pair && part === selected && !changed ? initialMovingSolid : undefined}
-          recorded={measurement || undefined} saved={layout} onChange={setMeasurement} />}
+        {!openBracket && clearance}
         <label>Reason for the change
           <textarea className="input" rows={2} value={note} onChange={event => setNote(event.target.value)} />
         </label>

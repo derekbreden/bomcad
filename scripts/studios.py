@@ -470,7 +470,7 @@ def tour_page(slug):
   </section>"""
     elif slug == "change-preview":
         entry = f"""<div class="actions">
-      <a class="button" href="../{trial(start)}&amp;example=bracket">Open the bracket example</a>
+      <a class="button" href="../{trial(start)}&amp;example=bracket">Move the sample bracket</a>
       {workspace_entry(start)}
       <a class="text-link" href="../{invitation(start)}#get">Set up Bomcad</a>
     </div>

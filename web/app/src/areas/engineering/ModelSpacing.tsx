@@ -45,7 +45,7 @@ export function alignment(distance: number) {
 }
 
 export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, initialMovingSolid, pair = false }: Props) {
-  const [opened, setOpened] = useState(false);
+  const [opened, setOpened] = useState(Boolean(initialMovingSolid));
   const [layout, setLayout] = useState<Layout>();
   const [move, setMove] = useState<Move>();
   const origin = pair ? clampCenters : 0;
@@ -58,7 +58,7 @@ export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, in
   const [error, setError] = useState("");
   const worker = useRef<Worker | undefined>(undefined);
   const request = useRef(0);
-  const opening = useRef<{ text: string; layout?: LayoutRecord }>({ text: "" });
+  const opening = useRef<{ text: string; layout?: LayoutRecord }>({ text: recorded ?? "", layout: saved });
   const section = useRef<HTMLElement>(null);
 
   useEffect(() => {
