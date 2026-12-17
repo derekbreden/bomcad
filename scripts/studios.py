@@ -527,6 +527,22 @@ def tour_page(slug):
       <img src="../images/app/change-mount-light.webp" width="338" height="184" alt="The mounting bracket beneath the monitor housing, outlined in gold">
       <figcaption>Mounting bracket · SP-CLAMP-01 Mount</figcaption>
     </figure>"""
+    elif slug == "job-scheduling":
+        heading = "Move one visit in a recurring schedule"
+        lead = "Change one crew or time and check the rest of the series."
+        entry = f'''<div class="actions record-options">
+      <div>
+        {workspace_entry(start, summary="Open your Bomcad schedule")}
+        <p class="free">Use the workspace where the visit was scheduled. If the visit is in another app, make the change in that app’s calendar.</p>
+      </div>
+    </div>
+    <div class="actions record-options">
+      <div>
+        <a class="button" href="../{trial(start)}">Try moving one sample visit</a>
+        <p class="free">Temporary records in your browser.</p>
+      </div>
+      <a class="text-link" href="../{invitation(start)}#get">Set up Bomcad</a>
+    </div>'''
     elif slug == "supplier-bills":
         entry = f'<div class="actions">{workspace_entry(start, tour.workspace)} <a class="text-link" href="../{invitation(start)}#get">Set up Bomcad</a></div>'
     elif slug == "checkbook":
