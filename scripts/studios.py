@@ -160,15 +160,15 @@ def record_options(paths):
     return f'<div class="actions record-options">{options}</div>'
 
 
-def workspace_entry(key, route=""):
+def workspace_entry(key, route="", *, summary="Open in your workspace", address_label="Workspace address"):
     task = STARTS[key]
     destination = route or task.get("workspaceRoute", task["route"])
     start = "" if route else (f' data-workspace-start="{escape(key)}"'
                              f' data-workspace-studio="{task["studio"].lower()}"')
     return f"""<details class="workspace-entry">
-      <summary>Open in your workspace</summary>
+      <summary>{escape(summary)}</summary>
       <form data-workspace-route="{escape(destination)}"{start}>
-        <label>Workspace address <input name="address" type="text" inputmode="url" placeholder="shop.example.com" required></label>
+        <label>{escape(address_label)} <input name="address" type="text" inputmode="url" placeholder="shop.example.com" required></label>
         <button type="submit" class="button">Open workspace</button>
         <span role="status"></span>
       </form>
@@ -479,18 +479,20 @@ def tour_page(slug):
     {try_it(start)}
   </section>"""
     elif slug == "customer-support":
-        entry = f"""<div class="actions">
-      <a class="button" href="#follow-up-note">Write a follow-up note</a>
-      <a class="button quiet" href="../{trial(start)}">Trace the sample print issue</a>
-    </div>
-    <div class="actions">
-      {workspace_entry(start)}
-      <a class="text-link" href="../{invitation(start)}#get">Set up Bomcad</a>
-    </div>"""
+        entry = ""
         before_steps = f"""
   <div id="follow-up-note">
     {workflow_tool(tour.tool, "the follow-up note")}
-  </div>"""
+  </div>
+  <section aria-label="Sample and workspace choices" class="tour-intro">
+    <div class="actions">
+      <a class="button quiet" href="../{trial(start)}">Trace the sample print issue</a>
+    </div>
+    <div class="actions">
+      {workspace_entry(start, summary="Open a Bomcad workspace", address_label="Bomcad workspace address")}
+      <a class="text-link" href="../{invitation(start)}#get">Set up Bomcad</a>
+    </div>
+  </section>"""
     elif slug == "change-preview":
         entry = f"""<div class="actions">
       <a class="button" href="../{trial(start)}&amp;example=bracket">Move the sample bracket</a>
@@ -526,11 +528,11 @@ def tour_page(slug):
     <p class="free">No sign-up or installation · Files stay on this device</p>'''
     else:
         entry = try_it(start)
+    entry_html = f"\n    {entry}" if entry else ""
     intro = f"""<header class="tour-intro">
     <p class="crumbs"><a href="../{key}/">{icon(key, "../")}Bomcad {studio.name}</a><span>/</span>{escape(tour.title)}</p>
     <h1>{escape(tour.heading)}</h1>
-    <p class="lead">{escape(lead)}</p>
-    {entry}
+    <p class="lead">{escape(lead)}</p>{entry_html}
   </header>"""
     sections = []
     step_count = len(tour.steps) - (slug == "machining-quote")

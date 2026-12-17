@@ -79,7 +79,9 @@ function OriginalTicketLink({url}: {url: string}) {
 export function LocalSupportNote() {
   const [draft, setDraft] = useState(blank);
   const [notes, setNotes] = useState(readSavedNotes);
-  const [editing, setEditing] = useState(notes.length === 0);
+  const [view, setView] = useState<"saved" | "new" | "edit">(notes.length ? "saved" : "new");
+  const [ticketLink, setTicketLink] = useState("");
+  const [entryError, setEntryError] = useState("");
   const [error, setError] = useState("");
   const [result, setResult] = useState<{ note: Note; status: string; focus: boolean }>();
   const savedCard = useRef<HTMLElement>(null);
@@ -109,12 +111,37 @@ export function LocalSupportNote() {
     },
   });
 
-  function openNote(key?: string) {
-    const saved = key ? readNote(key) : undefined;
-    setEditing(true);
-    setDraft(saved?.note ?? blank);
+  function editNote(note: Note, saved = false) {
+    setView("edit");
+    setDraft(note);
     setError("");
-    setResult(saved ? {note: saved.note, status: "Saved on this device.", focus: false} : undefined);
+    setResult(saved ? {note, status: "Saved on this device.", focus: false} : undefined);
+  }
+
+  function openSavedNote(key: string) {
+    const saved = readNote(key);
+    if (saved) editNote(saved.note, true);
+    else setNotes(readSavedNotes());
+  }
+
+  function writeNewNote() {
+    setTicketLink("");
+    setEntryError("");
+    setView("new");
+  }
+
+  function startFromLink(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const original = originalTicketUrl(ticketLink.trim());
+    if (!original || original.length > limits.original) {
+      setEntryError("Enter a full http:// or https:// ticket link.");
+      return;
+    }
+    const references = new Set(new URL(original).pathname.split("/")
+      .filter(part => part.length <= limits.ticket && /^[a-z][a-z0-9]*-\d+$/i.test(part))
+      .map(part => part.toUpperCase()));
+    const ticket = references.size === 1 ? [...references][0] : "";
+    editNote({...blank, original, ticket});
   }
 
   function save(event: FormEvent<HTMLFormElement>) {
@@ -142,14 +169,31 @@ export function LocalSupportNote() {
     setError("");
   }
 
-  const showSaved = notes.length > 0 && !editing;
+  const showSaved = view === "saved" && notes.length > 0;
+  if (view !== "edit" && !showSaved) return <section className="local-support-note" aria-labelledby="local-support-note-heading">
+    <h2 id="local-support-note-heading">Start with your ticket link</h2>
+    <p>Keep the note on this device, then take a text copy back to your tracker.</p>
+    {notes.length > 0 && <button type="button" className="btn-link local-support-saved" onClick={() => setView("saved")}>Back to saved notes</button>}
+    <form onSubmit={startFromLink}>
+      <label>Ticket link <input className="input" type="url" inputMode="url" required
+        maxLength={limits.original} placeholder="https://…" value={ticketLink} onChange={event => {
+          setTicketLink(event.currentTarget.value);
+          setEntryError("");
+        }} /></label>
+      {entryError && <p className="local-support-error" role="alert">{entryError}</p>}
+      <div className="local-support-actions">
+        <button className="button" type="submit">Write the follow-up</button>
+        <button className="btn-link" type="button" onClick={() => editNote(blank)}>Start without a link</button>
+      </div>
+    </form>
+  </section>;
   return <section className="local-support-note" aria-labelledby="local-support-note-heading">
     <h2 id="local-support-note-heading">Follow-up note</h2>
     <p>Keep a note on this device or take a text copy back to the original ticket.</p>
     {showSaved ? <section className="local-support-collection" aria-labelledby="local-support-saved-heading">
       <div className="local-support-saved-heading">
         <h3 id="local-support-saved-heading">Saved on this device</h3>
-        <button type="button" className="button" onClick={() => openNote()}>Write a new note</button>
+        <button type="button" className="button" onClick={writeNewNote}>Write a new note</button>
       </div>
       <ul>
         {notes.map(({key, note}) => <li key={key} className="local-support-result">
@@ -159,13 +203,13 @@ export function LocalSupportNote() {
           {note.original && <small className="local-support-source">{note.original}</small>}
           <p className="local-support-preview-reply">{note.reply}</p>
           <div className="local-support-actions">
-            <button type="button" className="btn" onClick={() => openNote(key)} aria-label={"Open " + note.ticket + " note"}>Open note</button>
+            <button type="button" className="btn" onClick={() => openSavedNote(key)} aria-label={"Open " + note.ticket + " note"}>Open note</button>
             <OriginalTicketLink url={note.original} />
           </div>
         </li>)}
       </ul>
     </section> : <>
-    {notes.length > 0 && <button type="button" className="btn-link local-support-saved" onClick={() => setEditing(false)}>Back to saved notes</button>}
+    {notes.length > 0 && <button type="button" className="btn-link local-support-saved" onClick={() => setView("saved")}>Back to saved notes</button>}
     <form onSubmit={save}>
       <label>Ticket reference <input className="input" {...bind("ticket")} maxLength={limits.ticket} required /></label>
       <label>Original ticket link <input className="input" {...bind("original")} type="url" inputMode="url" maxLength={limits.original} placeholder="Optional" /></label>
