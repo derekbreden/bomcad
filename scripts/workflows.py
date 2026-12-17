@@ -294,8 +294,8 @@ WORKFLOWS = {
         start="recurring",
     ),
     "software-issues": Workflow(
-        "tickets", "Software issue tracking", "Two customer reports. One bug?",
-        "Follow duplicate photos from a support ticket to the team working on Friday’s mobile app release.",
+        "tickets", "Software issue tracking", "Can QA start yet?",
+        "An upload bug cropped up before Friday’s mobile release. Open a waiting QA task and check the status of the fix it depends on.",
         "jira issues kanban scrum sprint board bug tracker software developer github linear tasks backlog release duplicate ticket project manager",
         (
             ("software-board", "Start with Friday’s release", "The mobile team is fixing photo uploads and offline check-ins. Find the Oakridge report in To do. Another photo bug is already in progress."),

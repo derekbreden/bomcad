@@ -202,9 +202,17 @@ def try_it(key):
     if key == "compare":
         files = bracket_link("A") + bracket_link("B")
         return f'<div class="actions">{button}{files}</div><p class="free">No sign-up or installation</p>'
-    return f"""<div class="actions">
+    sample = ""
+    label = "Try the sample"
+    if key == "software":
+        task = f"../try/{invitation(key)}#work/issues/APP-4?project=APP"
+        sample = record_options([
+            (task, 'Open the waiting QA task <span aria-hidden="true">→</span>', "Temporary records in your browser."),
+        ])
+        label = "Browse the release board"
+    return f"""{sample}<div class="actions">
       {workspace_entry(key)}
-      <a class="text-link" href="{link}">Try the sample →</a>
+      <a class="text-link" href="{link}">{label} →</a>
       <a class="text-link" href="../{invitation(key)}#get">Set up Bomcad</a>
     </div>"""
 
