@@ -9,23 +9,20 @@ import { OpenInWorkspace } from "../../../kept/OpenInWorkspace";
 import { readWorkInput, workFileTypes } from "../../../kept/open";
 import { keepOpened, keptWork, keptWorkOf } from "../../../kept/store";
 import { useKeptWork, useWorkDrop } from "../../../kept/useKeptWork";
-import { findRevision, latestRevision, sameFields } from "../../../kept/work";
+import { findRevision, latestRevision } from "../../../kept/work";
 import { spreadsheetFiles } from "../../../lib/table/table";
 import { GuestCustomers } from "./GuestCustomers";
+import { GuestSalesList } from "./GuestSalesList";
+import { postalLines } from "../../../lib/postalAddress";
 import { GuestSheet } from "./GuestSheet";
 import { GuestSalesReview } from "./GuestSalesReview";
 import { customerLists, keepCustomers, keptCustomers, type CustomerList, type KeptCustomer } from "./customerList";
 import {
-  estimates, formatSalesAmount, guestSaleTotals, invoices, newGuestSale, reviewGuestSale, salesKind, salesKinds,
+  estimates, invoices, newGuestSale, recordView, reviewGuestSale, salesKind, salesKinds,
   type GuestSalesKind, type GuestSalesRecord,
 } from "./guestSalesRecord";
 
 type View = "edit" | "saved" | "customers" | "sheet" | number;
-
-function recordView(record: GuestSalesRecord): View {
-  const latest = latestRevision(record);
-  return latest && sameFields(latest.fields, record.draft) ? latest.revision : "edit";
-}
 
 export function GuestSales({ kind, invitation, onOpenKind }: {
   kind: GuestSalesKind;
@@ -112,7 +109,7 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
 
   if (!record) return <p className="tool-opening" role="status">{kind === "estimate" ? "Opening electrical estimate…" : "Opening invoice maker…"}</p>;
   const noun = salesKind(record.kind).noun;
-  const matching = saved.filter(entry => [entry.draft.customer, entry.draft.job, entry.id]
+  const matching = saved.filter(entry => [entry.draft.customer, entry.draft.job, entry.id, ...postalLines(entry.draft.address)]
     .some(value => value.toLowerCase().includes(search.trim().toLowerCase())));
 
   const open = (next: GuestSalesRecord) => {
@@ -212,25 +209,14 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
     : view === "saved" ? <section className="gs-saved" aria-labelledby="gs-saved-heading">
       <h2 id="gs-saved-heading">Saved {noun}s</h2>
       {saved.length ? <>
-        <label className="sq-field">Find by customer or job
+        <label className="sq-field">Find by customer, job or address
           <span className="gs-search">
             <Search size={15} aria-hidden="true" />
             <input className="input" type="search" value={search} onChange={e => setSearch(e.target.value)} />
           </span>
         </label>
         {matching.length === 0 && <p>No {noun}s match that search.</p>}
-        <ul className="gs-saved-list">
-          {matching.map(entry => {
-            const fields = entry.draft;
-            return <li key={entry.id}>
-              <button type="button" className="gs-saved-row" onClick={() => open(entry)}>
-                <strong>{fields.customer.trim() || "Untitled customer"}</strong>
-                <span>{fields.job.trim() || `Untitled ${noun}`}</span>
-                <span className="gs-saved-state">{recordView(entry) === "edit" ? "Draft" : formatSalesAmount(guestSaleTotals(fields).total)}</span>
-              </button>
-            </li>;
-          })}
-        </ul>
+        <GuestSalesList records={matching} onOpen={open} />
       </> : <p>{`Your ${noun}s will appear here as you write them.`}</p>}
     </section> : revision ? <GuestSalesReview record={record} revision={revision} actionsRef={reviewActions} aside={workspace}
       onRevise={() => setView("edit")}

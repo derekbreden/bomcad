@@ -35,3 +35,43 @@ it("finds the columns under the lines a bank prints above them and names the she
   ]);
   expect(() => readBankFile(readTable(statement + "12/15,oops,403"), "Bank export")).toThrow("Bank export, row 7 needs");
 });
+
+it.each([
+  ["Payment", "Deposit"],
+  ["Debit", "Credit"],
+  ["Debit Amount ($)", "Credit Amount ($)"],
+  ["Withdrawals", "Deposits"],
+  ["Money Out", "Money In"],
+])("takes money out of %s and money in from %s, in either column order", (out, incoming) => {
+  const rows = readBankFile(readTable([
+    `Post Date,Num,Payee,${incoming},${out},Balance`,
+    '11/12,1046,South,"$1,052.30",0,2222',
+    "11/13,1047,West,0.00,93.50,2128.50",
+    "11/14,1048,East,,186.40,1942.10",
+    "11/15,,North,12.50,,1954.60",
+  ].join("\n")), "Checking");
+  expect(rows.map(row => row.amount)).toEqual([105230n, -9350n, -18640n, 1250n]);
+  expect(rows[1]).toMatchObject({ date: "11/13", reference: "1047", description: "West" });
+});
+
+it.each(["", ",0", "0,0.00", "4,4", "1,2", "-4,", ",($4)", "3,x", "x,3", "0,1.123"])(
+  "names the original row when a split amount is ambiguous or missing (%s)", cells => {
+    const table = readTable("November\nDate,Debit,Credit\n11/11,10,\n\n11/12," + cells);
+    expect(() => readBankFile(table, "Register")).toThrow(/Register, row 5 .*Debit.*Credit/);
+  });
+
+it.each(["Payment", "Credit", "Amount,Deposit,Payment", "Debit,Credit,Payment", "Amount,Amount USD", "Num,Check #,Amount"])(
+  "asks for unambiguous columns before comparing Date,%s", headers => {
+    expect(() => readBankFile(readTable("Date," + headers + "\n11/14,10"), "Checking")).toThrow(/Checking .*columns?/);
+  });
+
+it("keeps repeated references, placeholders, payment methods and opposite signs on both review lists", () => {
+  const bank = readBankFile(readTable("Date,Check #,Amount\n11/11,002,-10\n11/12,2,-12\n11/13,0000,20\n11/14,3,22\n11/15,ACH,-8"), "Checking");
+  const register = readBankFile(readTable("Date,Num,Payment,Deposit\n11/10,2,10\n11/13,0,,20\n11/14,3,22\n11/15,ACH,8"), "Register");
+  expect(compareBankFiles(bank, register)).toEqual({ pairs: [], bank, register });
+});
+
+it("stops when the type of transaction contradicts the sign on the amount", () => {
+  const bank = readTable("Post Date,Details,Amount,Description\n11/13,DEBIT,42,Supply");
+  expect(() => readBankFile(bank, "Bank")).toThrow(/Bank, row 2 .*conflicts/);
+});

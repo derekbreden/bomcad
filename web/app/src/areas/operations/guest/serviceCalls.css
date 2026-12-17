@@ -1,0 +1,43 @@
+.gs-service {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.gs-service .gs-toolbar, .gs-service .gs-output-actions { margin: 0; gap: 8px 14px; }
+.gs-service .gs-toolbar { color: var(--ink-secondary); font-size: 13px; }
+.gs-service .gs-output-actions { margin-top: 6px; }
+.gs-service h2 { margin: 0 auto 0 0; font-size: 18px; }
+.gs-service .select { min-width: 0; width: 100%; height: 36px; }
+.gs-call-filters {
+  display: grid;
+  grid-template-columns: repeat(3,minmax(0,1fr)) auto;
+  gap: 12px;
+  align-items: end;
+}
+.gs-call-filters .sq-filters { min-height: 36px; }
+.gs-calls tbody tr { cursor: auto; }
+.gs-calls .btn-link { font-size: inherit; }
+.gs-calls td { line-height: 1.45; font-variant-numeric: tabular-nums; }
+@media (min-width: 641px) {
+  .gs-calls tbody td { padding-block: 13px; }
+  .gs-calls td:last-child { min-width: 8.5em; }
+  .gs-calls td:nth-child(2) { min-width: 10.5em; }
+}
+@media (max-width: 800px) {
+  .gs-call-filters { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .gs-call-filters .sq-filters { gap: 0; }
+  .gs-call-filters .sq-filters button { padding-inline: 6px; }
+}
+@media (max-width: 680px) {
+  .gs-call-filters .sq-filters button, .gs-service .btn-link { min-height: 44px; }
+  .gs-service .select { height: 44px; font-size: 16px; }
+}
+@media (max-width: 640px) {
+  .gs-calls.stack-on-phone tr { padding-inline: 0; }
+  .gs-calls.stack-on-phone td.lead-on-phone { width: auto; flex: 1; align-self: center; }
+  .gs-calls .btn-link { font-size: 16px; }
+}
+@media (max-width: 480px) {
+  .gs-service h2 { width: 100%; }
+}

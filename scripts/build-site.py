@@ -122,7 +122,7 @@ def footer(prefix, current, route=None, tool=False):
         return f"""<footer class="tool-site tool-footer"><nav class="bar" aria-label="Bomcad">
   <a href="{prefix}{current}/">Bomcad {studio}</a>
   <a href="{prefix}{get}">Download Bomcad</a>
-  <a href="{prefix}privacy/">Privacy</a>
+  <a href="{prefix}privacy/#this-site">Privacy</a>
 </nav><script type="module" src="{prefix}site.js"></script></footer>"""
 
     return (

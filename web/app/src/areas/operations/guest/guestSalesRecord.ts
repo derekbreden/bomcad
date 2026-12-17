@@ -1,7 +1,7 @@
 import { formatMoney, todayIsoDate } from "../../../lib/format";
 import { blankAddress, type PostalAddress } from "../../../lib/postalAddress";
 import { stockUnit } from "../../../lib/stockUnits";
-import { declareKind, newWork, readWork, reviseWork, type KeptWork, type WorkRevision } from "../../../kept/work";
+import { declareKind, latestRevision, newWork, readWork, reviseWork, sameFields, type KeptWork, type WorkRevision } from "../../../kept/work";
 import { decimal, lineMinorUnits, moneyString } from "../../books/receiptAmounts";
 
 export type GuestSalesKind = "estimate" | "invoice";
@@ -24,6 +24,11 @@ export interface GuestSalesFields {
   notes: string;
   tax: string;
   lines: GuestSalesLine[];
+}
+
+export function recordView(record: GuestSalesRecord): number | "edit" {
+  const latest = latestRevision(record);
+  return latest && sameFields(latest.fields, record.draft) ? latest.revision : "edit";
 }
 
 export type GuestSalesRevision = WorkRevision<GuestSalesFields>;

@@ -7,18 +7,17 @@ import { newWork, reviseWork } from "../../../kept/work";
 import { countOf, formatMoney, todayIsoDate } from "../../../lib/format";
 import { blankAddress, postalLines } from "../../../lib/postalAddress";
 import { printDocument } from "../../../lib/printDocument";
-import { readTableFile } from "../../../lib/table/table";
 import { salesCopyHtml, type SalesCustomerCopy } from "../SalesCustomerCopy";
 import { ServiceSaleLines } from "../ServiceSaleEditor";
 import { keepCustomers } from "./customerList";
-import { customerSheet, sheetCustomer, sheetEstimate, sheetFields, type CustomerSheet, type SheetCustomer, type SheetField } from "./customerSheet";
+import { sheetCustomer, sheetEstimate, type SheetCustomer } from "./customerSheet";
+import { GuestSalesList } from "./GuestSalesList";
+import { useCustomerSheet } from "./useCustomerSheet";
 import { salesPapersPdf } from "./guestSalesCopy";
 import {
   emptySalesLine, estimates, formatSalesAmount, guestSaleTotals, salesReviewProblem,
   type GuestSalesFields, type GuestSalesRecord,
 } from "./guestSalesRecord";
-
-const chosenFields: SheetField[] = ["name", "street", "city", "state", "zip", "job", "price", "phone", "email"];
 
 /**
  * What in the row itself keeps it from becoming an estimate: its name, job or price. A row in a
@@ -39,9 +38,7 @@ export function GuestSheet({ file, seller, onOpen, onMade }: {
   onOpen: (record: GuestSalesRecord) => void;
   onMade: () => void;
 }) {
-  const [chosenSheet, setChosenSheet] = useState<string>();
-  const [read, setRead] = useState<{ sheet: CustomerSheet; name?: string; names?: string[] }>();
-  const [error, setError] = useState("");
+  const { sheet, controls } = useCustomerSheet(file, true);
   const [jobs, setJobs] = useState<Record<number, string>>({});
   const [leftOut, setLeftOut] = useState<ReadonlySet<number>>(new Set());
   const [shared, setShared] = useState<GuestSalesFields>(() => ({
@@ -54,24 +51,14 @@ export function GuestSheet({ file, seller, onOpen, onMade }: {
   const rowIds = useId();
 
   useEffect(() => {
-    let live = true;
-    setError("");
-    readTableFile(file, chosenSheet).then(table => {
-      if (!live) return;
-      setRead({ sheet: customerSheet(table), name: table.sheet, names: table.sheets });
-      setJobs({});
-      setLeftOut(new Set());
-    }).catch(problem => { if (live) setError(problem instanceof Error ? problem.message : "Couldn’t read this spreadsheet."); });
-    return () => { live = false; };
-  }, [file, chosenSheet]);
-
-  const customers = useMemo(() => read ? read.sheet.rows.map((_, index) =>
-    sheetCustomer(read.sheet, index, jobs[read.sheet.numbers[index]])) : [], [read, jobs]);
+    setJobs({});
+    setLeftOut(new Set());
+  }, [sheet?.rows]);
+  const customers = useMemo(() => sheet ? sheet.rows.map((_, index) =>
+    sheetCustomer(sheet, index, jobs[sheet.numbers[index]])) : [], [sheet, jobs]);
   if (made) return <MadeEstimates records={made} source={file.name} onOpen={onOpen} />;
-  if (error) return <section className="gs-sheet"><h2>{file.name}</h2><p className="gs-issue" role="alert">{error}</p></section>;
-  if (!read) return <p className="tool-opening" role="status">Reading {file.name}…</p>;
+  if (!sheet) return controls;
 
-  const { sheet } = read;
   const priced = sheet.mapping.price !== undefined;
   const included = customers.filter(customer => !leftOut.has(customer.number));
   const sharedProblem = salesReviewProblem({ ...shared, customer: "Customer", job: "Job",
@@ -85,16 +72,15 @@ export function GuestSheet({ file, seller, onOpen, onMade }: {
   const totals = included.map(customer => guestSaleTotals(sheetEstimate(shared, customer)).total);
   const least = totals.reduce((low, total) => total < low ? total : low, totals[0] ?? 0n);
   const most = totals.reduce((high, total) => total > high ? total : high, totals[0] ?? 0n);
-  const remap = (field: SheetField, column: string) => {
-    setRead({ ...read, sheet: { ...sheet, mapping: { ...sheet.mapping, [field]: column === "" ? undefined : Number(column) } } });
-  };
   const make = async () => {
     setTried(true);
     if (problem || making) return;
     setMaking(true);
     const records = included.map(customer => reviseWork(estimates, newWork(estimates, sheetEstimate(shared, customer))));
     for (const record of records) await keepWork(record);
-    await keepCustomers(included.map(({ name, address, phone, email }) => ({ name, address, phone, email })));
+    await keepCustomers(sheet.mapping.lastVisit === undefined && sheet.mapping.performed === undefined
+      ? included.map(({ name, address, phone, email }) => ({ name, address, phone, email }))
+      : included);
     setMade(records);
     setMaking(false);
     onMade();
@@ -102,24 +88,7 @@ export function GuestSheet({ file, seller, onOpen, onMade }: {
 
   return <section className="gs-sheet" aria-labelledby="gs-sheet-heading">
     <h2 id="gs-sheet-heading">Estimates for the customers in {file.name}</h2>
-    {read.names && read.names.length > 1 && <label className="sq-field gs-sheet-choice">Sheet
-      <select className="select" value={read.name} onChange={event => setChosenSheet(event.target.value)}>
-        {read.names.map(name => <option key={name}>{name}</option>)}
-      </select>
-    </label>}
-    <details className="sq-inquiry gs-details" open={sheet.mapping.name === undefined && sheet.mapping.first === undefined || undefined}>
-      <summary>Match columns</summary>
-      <div className="gs-columns">
-        {chosenFields.map(field => <label className="sq-field" key={field}>{sheetFields[field]}
-          <select className="select" value={sheet.mapping[field] ?? ""} onChange={event => remap(field, event.target.value)}>
-            <option value="">{field === "price" ? "No price column" : "None"}</option>
-            {sheet.headings.map((heading, column) => <option key={column} value={column}>
-              {heading || `Column ${column + 1}`}{sheet.rows[0]?.[column] ? ` · ${sheet.rows[0][column]}` : ""}
-            </option>)}
-          </select>
-        </label>)}
-      </div>
-    </details>
+    {controls}
     <div className="table-wrap">
       <table className="data-table stack-on-phone gs-sheet-rows" aria-label={`Customers in ${file.name}`}>
         <thead><tr>
@@ -213,15 +182,7 @@ function MadeEstimates({ records, source, onOpen }: { records: GuestSalesRecord[
       <button type="button" className="btn" onClick={() => setLabels(true)}><Tag size={15} /> Print labels</button>
     </div>
     {issue && <p className="gs-issue" role="alert">{issue}</p>}
-    <ul className="gs-saved-list">
-      {records.map(record => <li key={record.id}>
-        <button type="button" className="gs-saved-row" onClick={() => onOpen(record)}>
-          <strong>{record.draft.customer}</strong>
-          <span>{record.draft.job}</span>
-          <span className="gs-saved-state">{formatSalesAmount(guestSaleTotals(record.draft).total)}</span>
-        </button>
-      </li>)}
-    </ul>
+    <GuestSalesList records={records} onOpen={onOpen} />
     {labels && <MailingLabels addresses={addresses} onClose={() => setLabels(false)} />}
   </section>;
 }

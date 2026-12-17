@@ -132,6 +132,12 @@ class Workflow(NamedTuple):
 
 
 WORKFLOWS = {
+    "delivery-check": Workflow(
+        "bom", "Check a delivery against a packing slip", "What arrived?",
+        "Open a CSV or Excel inventory sheet on your phone or computer. Check for shortages and get updated shelf counts from the quantities in the box.",
+        "stock delivery receiving shipment slip shortage on hand inventory count quantities SKU",
+        (), start="inventory", tool="delivery-check", image="ops-inventory",
+    ),
     "change-preview": Workflow(
         "bom", "Design change", "Check the bracket before building twenty",
         "Move the mounting bracket on a sample Ranch Water Monitor. Check for overlap with the housing and save the change with the material cost for twenty units.",
@@ -245,8 +251,8 @@ WORKFLOWS = {
         ),
     ),
     "bank-file-check": Workflow(
-        "books", "Compare bank and register CSVs", "Which bank and register rows need a look?",
-        "Compare two exports on this device. Pair unique references with matching amounts and download the rows you still need to review.",
+        "books", "Compare bank and register files in Excel or CSV", "Which bank and register rows need a look?",
+        "Check a bank statement against a register on this device. Match check numbers and amounts, then download the rows to review.",
         "compare bank statement check register csv excel unmatched transactions check number reconciliation two files",
         (), tool="bank-file-check", image="books-reconcile",
     ),
@@ -328,7 +334,7 @@ WORKFLOWS = {
     ),
     "invoice-maker": Workflow(
         "books", "Free printable invoice maker", "Invoice maker",
-        "Bill a finished job. Download a customer PDF and keep an editable invoice without an account.",
+        "Start fresh or turn a saved Bomcad estimate PDF into an invoice. Add any extra work and download the customer PDF without an account.",
         "free invoice maker no sign up printable PDF invoice template electrical electrician contractor labor materials billing finished job phone browser",
         (), start="billing", tool="invoice", image="open-service-invoice",
     ),
@@ -387,6 +393,12 @@ WORKFLOWS = {
             ("sales-orders", "Check availability", "Milwaukee has 14 valves on hand. The shop is making another 12 in time for this delivery. Four more valves still need a plan."),
             ("sales-split", "Agree on two dates", "In the installed app, choose Split line. Keep 26 on the first line and put the remaining four on a second line. Give the balance its own requested date after checking the schedule."),
         ),
+    ),
+    "service-calls": Workflow(
+        "sales", "Find customers due for service from a spreadsheet", "Who’s due for service?",
+        "Use an Excel or CSV list or the customers you’ve already quoted. Choose a job, town and last visit date to make a call list.",
+        "annual service reminders repeat customers visits overdue phone list",
+        (), start="estimate-billing", tool="service-calls", image="service-quote",
     ),
     "quoting-software": Workflow(
         "sales", "Free printable electrical estimate template", "Electrical estimate",

@@ -27,7 +27,8 @@ it("keeps two people with the same name as two customers and the same person onc
 
 it("travels in a link and a file, and gathers a list from another device into the device's own", async () => {
   await keepCustomers([maria("210 Elm St", "Rye")]);
-  const theirs = { ...newWork(customerLists, { customers: [{ ...maria("9 Lakeview Drive", "Denver"), id: "0A1B2C3D", name: "John Smith" }] }),
+  const visits = [{ job: "Generator", lastVisit: "2025-01-15" }, { job: "Annual service", lastVisit: "" }];
+  const theirs = { ...newWork(customerLists, { customers: [{ ...maria("9 Lakeview Drive", "Denver"), id: "0A1B2C3D", name: "John Smith", visits }] }),
     updatedAt: "2099-01-01T00:00:00.000Z" };
   const arrived = await readWorkLink(await workLink(customerLists, theirs), [customerLists]);
   expect(arrived).toEqual(theirs);
@@ -37,5 +38,6 @@ it("travels in a link and a file, and gathers a list from another device into th
   const gathered = await keepCustomers([]);
   expect(gathered?.id).toBe(theirs.id);
   expect(gathered?.draft.customers.map(customer => customer.name)).toEqual(["John Smith", "Maria Russo"]);
+  expect(gathered?.draft.customers[0].visits).toEqual(visits);
   expect(await keptWorkOf(customerLists)).toHaveLength(2);
 });

@@ -84,16 +84,3 @@ export function checkSheet(work: KeptWork<BankCheck>): Sheet {
     ],
   };
 }
-
-/** The date a statement row gives, as YYYY-MM-DD, or "" when it doesn't read as one. */
-export function isoDate(text: string) {
-  const value = text.trim();
-  const iso = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(value);
-  const us = /^(\d{1,2})\/(\d{1,2})\/(\d{2}|\d{4})$/.exec(value);
-  const parts = iso ? [iso[1], iso[2], iso[3]] : us ? [us[3].length === 2 ? "20" + us[3] : us[3], us[1], us[2]] : undefined;
-  if (!parts) return "";
-  const [year, month, day] = parts;
-  const date = `${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`;
-  const parsed = new Date(date + "T00:00:00Z");
-  return Number.isFinite(parsed.valueOf()) && parsed.toISOString().slice(0, 10) === date ? date : "";
-}

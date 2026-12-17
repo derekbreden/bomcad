@@ -99,6 +99,7 @@
   cursor: pointer;
   overflow-wrap: anywhere;
 }
+.gs-saved-row small { display: block; color: var(--ink-secondary); }
 .gs-saved-row:hover, .gs-saved-row:focus-visible { background: var(--bg-subtle); }
 .gs-saved-state { color: var(--ink-secondary); font-size: 13px; }
 .guest-sales .sq-paper { min-width: 0; }

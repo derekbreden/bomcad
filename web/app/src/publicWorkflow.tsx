@@ -34,6 +34,14 @@ async function workflow(target: HTMLElement) {
       const { PublicCad } = await import("./areas/engineering/PublicCad");
       return <PublicCad tool={tool}/>;
     }
+    case "delivery-check": {
+      const { PackingSlipCheck } = await import("./areas/operations/PackingSlipCheck");
+      return <PackingSlipCheck/>;
+    }
+    case "service-calls": {
+      const { ServiceCalls } = await import("./areas/operations/guest/ServiceCalls");
+      return <ServiceCalls/>;
+    }
     case "bank-file-check": {
       const { BankFileReview } = await import("./areas/books/BankFileReview");
       return <BankFileReview/>;

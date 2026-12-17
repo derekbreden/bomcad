@@ -43,8 +43,8 @@ if (screens.length) {
 
 const params = new URLSearchParams(location.search);
 
-/** The records of one kind of kept work this device holds, read without creating the store. */
-export function keptOf(kind) {
+/** Read the index without creating a store on a first visit. */
+function readKept(read) {
   return new Promise(resolve => {
     try {
       const request = indexedDB.open("bomcad-kept");
@@ -53,9 +53,8 @@ export function keptOf(kind) {
       request.onsuccess = () => {
         const db = request.result;
         try {
-          const records = db.transaction("work").objectStore("work").index("kind").getAll(kind);
-          records.onsuccess = () => resolve(records.result);
-          records.onerror = () => resolve([]);
+          const index = db.transaction("work").objectStore("work").index("kind");
+          read(index, resolve).onerror = () => resolve([]);
         } catch {
           resolve([]);
         }
@@ -64,6 +63,38 @@ export function keptOf(kind) {
     } catch {
       resolve([]);
     }
+  });
+}
+
+export function keptOf(kind) {
+  return readKept((index, resolve) => {
+    const records = index.getAll(kind);
+    records.onsuccess = () => resolve(records.result);
+    return records;
+  });
+}
+
+const savedWork = document.getElementById("saved-work");
+if (savedWork) {
+  const refresh = async () => {
+    const kinds = await readKept((index, resolve) => {
+      const names = [];
+      const scan = index.openKeyCursor(null, "nextunique");
+      scan.onsuccess = () => {
+        const cursor = scan.result;
+        if (!cursor) return resolve(names);
+        names.push(cursor.key);
+        cursor.continue();
+      };
+      return scan;
+    });
+    const links = [...savedWork.querySelectorAll("[data-kept]")];
+    for (const link of links) link.hidden = !kinds.includes(link.dataset.kept);
+    savedWork.hidden = links.every(link => link.hidden);
+  };
+  addEventListener("pageshow", refresh);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") refresh();
   });
 }
 

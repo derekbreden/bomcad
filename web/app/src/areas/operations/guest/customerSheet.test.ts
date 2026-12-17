@@ -10,7 +10,7 @@ const workbook = async (path: string) => {
 
 it("understands the customers.xlsx a reader brings, traps included", async () => {
   const sheet = customerSheet(await workbook("../../bars/ux/files/customers.xlsx"));
-  expect(sheet.mapping).toEqual({ name: 0, street: 1, city: 2, state: 3, zip: 4, phone: 5, job: 6 });
+  expect(sheet.mapping).toEqual({ name: 0, street: 1, city: 2, state: 3, zip: 4, phone: 5, job: 6, lastVisit: 7 });
   const customers = sheet.rows.map((_, index) => sheetCustomer(sheet, index));
   expect(customers).toHaveLength(24);
   expect(customers.find(customer => customer.name === "Grace Lindqvist")).toMatchObject({
@@ -35,12 +35,13 @@ it("reads a sheet under its title and two rows of merged headings, with a price 
 
 it("reads an address written in one cell and a name split in two", () => {
   const sheet = customerSheet(readTable([
-    "First name\tLast name\tAddress\tWork requested\tQuote",
-    "Priya\tNatarajan\t1200 W Main St, Apt 3B, Hoboken, NJ 7030\tMulch beds\t$1,250.00",
+    "First name\tLast name\tAddress\tWork requested\tQuote\tLast visit",
+    "Priya\tNatarajan\t1200 W Main St, Apt 3B, Hoboken, NJ 7030\tMulch beds\t$1,250.00\t03/15/2025",
     "Tom\tBecker\tRR 2 Box 14\tSpring cleanup\tcall me",
   ].join("\n")));
   expect(sheetCustomer(sheet, 0)).toMatchObject({
     name: "Priya Natarajan", job: "Mulch beds", price: "1250.00", problem: "",
+    visit: { job: "", lastVisit: "2025-03-15" },
     address: { street: "1200 W Main St, Apt 3B", city: "Hoboken", state: "NJ", postalCode: "07030" },
   });
   expect(sheetCustomer(sheet, 1)).toMatchObject({ address: { street: "RR 2 Box 14", city: "" }, problem: "Check the price" });

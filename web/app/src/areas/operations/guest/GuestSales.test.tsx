@@ -5,6 +5,7 @@ import { workLink } from "../../../kept/link";
 import { keptWorkOf } from "../../../kept/store";
 import { newWork, workFile } from "../../../kept/work";
 import { GuestSales } from "./GuestSales";
+import { ServiceCalls } from "./ServiceCalls";
 import { customerLists, keepCustomers, keptCustomers } from "./customerList";
 import {
   estimates, formatSalesAmount, guestLineAmount, invoices, newGuestSale, readSalesWork, reviewGuestSale,
@@ -62,7 +63,7 @@ it("comes back to the same estimate after the tab closes, lists the others and r
   expect(within(list).getAllByRole("button").map(row => row.textContent)).toEqual([
     expect.stringContaining("Riley Park"), expect.stringContaining("Morgan Ellis"),
   ]);
-  fill("Find by customer or job", "garage outlet");
+  fill("Find by customer, job or address", "garage outlet");
   fireEvent.click(screen.getByRole("button", { name: /Morgan Ellis/ }));
   fireEvent.click(screen.getByRole("button", { name: "Revise estimate" }));
   fill("Qty · hr", "5");
@@ -191,7 +192,7 @@ it("opens a customer list someone sent as a link", async () => {
 });
 
 it("makes an estimate for each customer in a spreadsheet and keeps them as customers", async () => {
-  render(<GuestSales kind="estimate" />);
+  const quotes = render(<GuestSales kind="estimate" />);
   const workbook = new File([readFileSync("../../bars/ux/files/customers.xlsx")], "customers.xlsx");
   fireEvent.change(await screen.findByLabelText("From a spreadsheet"), { target: { files: [workbook] } });
   const rows = await screen.findByRole("table", { name: "Customers in customers.xlsx" });
@@ -209,6 +210,9 @@ it("makes an estimate for each customer in a spreadsheet and keeps them as custo
 
   const made = await screen.findByRole("heading", { name: "24 estimates for the customers in customers.xlsx" });
   expect(made).toBeVisible();
+  for (const street of ["210 Elm St", "46 Spring St"]) {
+    expect(screen.getByRole("button", { name: new RegExp("Maria Russo.*" + street) })).toBeVisible();
+  }
   const kept = await keptWorkOf(estimates);
   expect(kept).toHaveLength(24);
   expect(kept.every(estimate => estimate.revisions.length === 1 && estimate.draft.lines[0].unitPrice === "95")).toBe(true);
@@ -218,6 +222,66 @@ it("makes an estimate for each customer in a spreadsheet and keeps them as custo
   await waitFor(async () => expect(await keptCustomers()).toHaveLength(24));
   fireEvent.click(screen.getByRole("button", { name: /Print labels/ }));
   expect(await screen.findByText("24 labels · 1 sheet")).toBeVisible();
+  quotes.unmount();
+  render(<ServiceCalls />);
+  fireEvent.click(await screen.findByRole("button", { name: "Any date" }));
+  fill("Job", "EV charger");
+  expect(screen.getByText("210 Elm St, Rye, NY 10580")).toBeVisible();
+  expect(screen.getByText("Sep 14, 2026")).toBeVisible();
+  expect(screen.getByRole("link", { name: "(914) 555-0103" })).toHaveAttribute("href", "tel:9145550103");
+  expect(screen.queryByText("46 Spring St, Port Chester, NY 10573")).toBeNull();
+  fill("Job", "Outdoor outlet by the patio");
+  expect(screen.getByText("0 customers to call")).toBeVisible();
+});
+
+it("a new quote without visit dates leaves the customer's last service intact", async () => {
+  const prior = await keepCustomers([{
+    name: "Sam Lee", address: { street: "3 Brook St", city: "Rye", state: "", postalCode: "" },
+    phone: "914-555-0142", email: "", visit: { job: "Generator", lastVisit: "2024-10-01" },
+  }]);
+  render(<GuestSales kind="estimate" />);
+  const file = new File(["Customer,Street,City,Job,Price\nSam Lee,3 Brook St,Rye,Generator,100"], "quotes.csv");
+  fireEvent.change(await screen.findByLabelText("From a spreadsheet"), { target: { files: [file] } });
+  await screen.findByRole("table", { name: "Customers in quotes.csv" });
+  fill("Your business name", "Blue Cable Electric");
+  fireEvent.click(screen.getByRole("button", { name: "Make 1 estimate" }));
+  await screen.findByRole("heading", { name: "1 estimate for the customers in quotes.csv" });
+  fireEvent.click(await screen.findByRole("button", { name: /Customers/ }));
+  expect(await screen.findByRole("link", { name: "Service call list" })).toHaveAttribute("href", "../service-calls/");
+  expect(await keptCustomers()).toEqual(prior!.draft.customers);
+});
+
+it.each([true, false])("quotes the requested work and calls for the last service, requested column first = %s", async first => {
+  const jobs = (request: string, service: string) => first ? [request, service] : [service, request];
+  const file = new File([[
+    ["Customer", "Phone", ...jobs("Work requested", "Last service performed"), "Last visit", "Price"],
+    ["Ada", "914-555-0141", ...jobs("Generator installation", "Panel upgrade"), "2025-01-15", "200"],
+    ["Bea", "914-555-0142", ...jobs("Panel upgrade", "Generator service"), "2025-01-15", "400"],
+  ].map(row => row.join(",")).join("\n")], "work.csv");
+  const calls = async () => {
+    fireEvent.change(await screen.findByRole("searchbox", { name: "Job" }), { target: { value: "generator" } });
+    fill("Last visit on or before", "2025-01-15");
+    const table = screen.getByRole("table", { name: "Call list" });
+    expect(table).toHaveTextContent("Bea");
+    expect(table).not.toHaveTextContent("Ada");
+    expect(table).toHaveTextContent("Generator service");
+  };
+  const direct = render(<ServiceCalls />);
+  fireEvent.change(await screen.findByLabelText("Open spreadsheet"), { target: { files: [file] } });
+  await calls();
+  direct.unmount();
+  const quotes = render(<GuestSales kind="estimate" />);
+  fireEvent.change(await screen.findByLabelText("From a spreadsheet"), { target: { files: [file] } });
+  await screen.findByRole("table", { name: "Customers in work.csv" });
+  fill("Your business name", "Blue Cable Electric");
+  fireEvent.click(screen.getByRole("button", { name: "Make 2 estimates" }));
+  await screen.findByRole("heading", { name: "2 estimates for the customers in work.csv" });
+  const work = await keptWorkOf(estimates);
+  expect(work.find(entry => entry.draft.customer === "Ada")?.draft.job).toBe("Generator installation");
+  expect(work.find(entry => entry.draft.customer === "Bea")?.draft.job).toBe("Panel upgrade");
+  quotes.unmount();
+  render(<ServiceCalls />);
+  await calls();
 });
 
 it("keeps exact half-cent pricing", () => {

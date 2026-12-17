@@ -1,11 +1,14 @@
 import { headerRow, headings, type Table } from "../../../lib/table/table";
 import { blankAddress, zipCode, type PostalAddress } from "../../../lib/postalAddress";
+import { isoDate } from "../../../lib/format";
+import type { Visit } from "./customerList";
 import { guestLineAmount, type GuestSalesFields } from "./guestSalesRecord";
 
 /** What a column of a customer spreadsheet can hold, in the words its heading is chosen by. */
 export const sheetFields = {
   name: "Customer", first: "First name", last: "Last name", street: "Street", street2: "Street line 2",
-  city: "City", state: "State", zip: "ZIP", job: "Job", price: "Price", phone: "Phone", email: "Email",
+  city: "City", state: "State", zip: "ZIP", job: "Job", requested: "Work requested", performed: "Last service performed",
+  price: "Price", phone: "Phone", email: "Email", lastVisit: "Last visit",
 } as const;
 
 export type SheetField = keyof typeof sheetFields;
@@ -23,7 +26,13 @@ const synonyms: Record<SheetField, string[]> = {
   state: ["state", "st", "province", "region", "billingstate", "stateprovince"],
   zip: ["zip", "zipcode", "postalcode", "postcode", "zippostalcode", "billingzip", "billingpostalcode"],
   job: ["job", "jobname", "jobdescription", "work", "service", "services", "project", "task", "scope", "description",
-    "request", "workrequested"],
+    "servicetype", "jobtype"],
+  requested: ["request", "workrequested", "requestedwork", "jobrequested", "requestedjob", "servicerequested",
+    "requestedservice", "servicerequest", "newjob", "nextjob", "jobtoquote"],
+  performed: ["lastserviceperformed", "serviceperformed", "workperformed", "lastworkperformed", "lastjob", "lastjobdescription",
+    "completedjob", "jobperformed", "jobcompleted", "lastservicetype", "lastvisitjob", "workcompleted", "servicecompleted"],
+  lastVisit: ["lastvisit", "lastvisitdate", "visitdate", "lastservice", "lastserviced", "lastservicedate", "servicedate",
+    "lastjobdate", "dateofservice", "datelastserviced", "lastmaintenance", "completeddate"],
   price: ["price", "amount", "quote", "quoteamount", "estimate", "estimateamount", "total", "fee", "bid"],
   phone: ["phone", "phonenumber", "telephone", "tel", "mobile", "cell", "cellphone", "mobilephone"],
   email: ["email", "emailaddress"],
@@ -60,6 +69,7 @@ export interface SheetCustomer {
   phone: string;
   email: string;
   job: string;
+  visit: Visit;
   /** The price in the row, as a unit price an estimate line holds. */
   price: string;
   /** What keeps the row from becoming an estimate, or "". */
@@ -90,9 +100,14 @@ export function sheetCustomer({ rows, numbers, mapping }: CustomerSheet, index: 
     : { street, city: cell("city"), state: cell("state"), postalCode: cell("zip") };
   const raw = cell("price");
   const price = raw ? unitPrice(raw) : "";
-  const work = (job ?? cell("job")).trim();
+  const work = (job ?? cell(mapping.requested === undefined ? "job" : "requested")).trim();
+  const date = cell("lastVisit");
+  const visit = {
+    job: cell(mapping.performed === undefined ? "job" : "performed"),
+    lastVisit: isoDate(date.replace(/[ T]\d\d:\d\d(?::\d\d)?$/, "")) || date,
+  };
   return {
-    number: numbers[index], name, phone: cell("phone"), email: cell("email"), job: work, price: price ?? raw,
+    number: numbers[index], name, phone: cell("phone").replace(/^'(?=\+)/, ""), email: cell("email"), job: work, visit, price: price ?? raw,
     address: { ...address, postalCode: zipCode(address.postalCode) },
     problem: !name ? "Add the customer’s name" : !work ? "Add a job" : price === undefined ? "Check the price" : "",
   };

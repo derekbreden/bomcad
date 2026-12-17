@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Download, Printer, Search } from "lucide-react";
+import { Download, Phone, Printer, Search } from "lucide-react";
 import { MailingLabels } from "../../../components/MailingLabels";
 import { workLink } from "../../../kept/link";
 import { OpenInWorkspace } from "../../../kept/OpenInWorkspace";
@@ -33,6 +33,7 @@ export function GuestCustomers({ customers, list, onEstimate }: {
   return <section className="gs-saved gs-customers" aria-labelledby="gs-customers-heading">
     <h2 id="gs-customers-heading">Customers ({customers.length})</h2>
     <div className="gs-output-actions">
+      <a href="../service-calls/" className="btn"><Phone size={15} /> Service call list</a>
       <button type="button" className="btn" disabled={!matching.length} onClick={() => setLabels(true)}>
         <Printer size={15} /> Print labels
       </button>

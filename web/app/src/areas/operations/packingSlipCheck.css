@@ -1,0 +1,25 @@
+.receiving-sheet {
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.receiving-actions {
+  display: flex;
+  gap: 10px 16px;
+  align-items: center;
+  flex-wrap: wrap;
+  color: var(--ink-secondary);
+}
+.receiving-sheet h2 { margin: 0; font-size: 18px; }
+.receiving-sheet .btn, .receiving-sheet .btn-link { min-height: 36px; }
+.receiving-sheet table :is(th, td):not(:first-child) { text-align: right; }
+.receiving-sheet td .input {
+  max-width: 7em;
+  min-width: 4em;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.receiving-sheet input[aria-invalid=true] { border-color: var(--err-ink); }
+@media (max-width: 720px) {
+  .receiving-sheet .btn, .receiving-sheet .btn-link { min-height: 44px; }
+  .receiving-sheet td .input { justify-self: end; min-height: 38px; }
+}

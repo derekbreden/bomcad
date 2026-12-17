@@ -147,6 +147,17 @@ export function validDate(value: unknown): value is string {
   return Number.isFinite(date.valueOf()) && date.toISOString().startsWith(value);
 }
 
+export function isoDate(text: string) {
+  const value = text.trim();
+  const iso = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(value);
+  const us = /^(\d{1,2})\/(\d{1,2})\/(\d{2}|\d{4})$/.exec(value);
+  const parts = iso ? [iso[1], iso[2], iso[3]] : us ? [us[3].length === 2 ? "20" + us[3] : us[3], us[1], us[2]] : undefined;
+  if (!parts) return "";
+  const [year, month, day] = parts;
+  const date = `${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`;
+  return validDate(date) ? date : "";
+}
+
 export function todayIsoDate(daysAhead = 0): string {
   const today = new Date();
   if (daysAhead) today.setDate(today.getDate() + daysAhead);

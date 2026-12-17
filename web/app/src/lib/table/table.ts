@@ -84,6 +84,16 @@ export async function readTableFile(file: { name: string; arrayBuffer(): Promise
   }
 }
 
+/** Carry imported text back to a spreadsheet without interpreting it as a formula. */
+function csvCell(value: string) {
+  const text = /^[=+@\-＝＋－＠]/.test(value.trimStart()) ? "'" + value : value;
+  return /[";,\r\n\t]/.test(text) ? '"' + text.replaceAll('"', '""') + '"' : text;
+}
+
+export function tableCsv(rows: string[][]) {
+  return "\uFEFF" + rows.map(row => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
+}
+
 /** Tab-separated text that reads back as the same table, each row on its own row number. */
 export function tableText({ rows, numbers }: Table) {
   const special = rows.every(row => row.length < 2) ? /[\t\n",;]/ : /[\t\n"]/;

@@ -42,6 +42,8 @@ def first_jobs():
         ("invoice-maker", "Make an invoice", "Bill a finished job by labor and materials. Download a customer PDF."),
         ("step-viewer", "Open a STEP file", "Turn the part over and check dimensions with your own file."),
         ("mounting-plate", "Design a mounting plate", "Lay out the holes, take the DXF to the shop and keep the editable drawing."),
+        ("service-calls", "Find customers due for service", "Make a call list from your spreadsheet or the customers you’ve already quoted."),
+        ("delivery-check", "Check a delivery", "Compare the box with the packing slip and get the new shelf counts."),
     ]
     cards = []
     for slug, title, detail in jobs:
@@ -82,6 +84,19 @@ def home():
     <div class="welcome-intro">
       <h1 id="studios">Quotes, drawings, stock and books</h1>
       <p class="lead">Use your own files and job details in the browser. These tools open without an account.</p>
+      <nav id="saved-work" class="actions" aria-label="Saved work" hidden>
+        <strong>On this device</strong>
+        <a class="text-link" data-kept="estimate" href="quoting-software/">Estimates</a>
+        <a class="text-link" data-kept="invoice" href="invoice-maker/">Invoices</a>
+        <a class="text-link" data-kept="customer-list" href="service-calls/">Customer call list</a>
+        <a class="text-link" data-kept="bank-check" href="bank-file-check/">Bank checks</a>
+        <a class="text-link" data-kept="stock-count" href="parts-inventory/">Stock counts</a>
+        <a class="text-link" data-kept="machining-quote" href="machining-quote/">Machining quotes</a>
+        <a class="text-link" data-kept="fit-check" href="step-viewer/">Fit checks</a>
+        <a class="text-link" data-kept="plate" href="mounting-plate/">Mounting plates</a>
+        <a class="text-link" data-kept="purchase-decision" href="capital-requests/">Purchase decisions</a>
+        <a class="text-link" data-kept="follow-up" href="customer-support/">Support notes</a>
+      </nav>
     </div>
     {first_jobs()}
     <p class="actions workspace-links"><a href="erp/" class="text-link">Find more jobs</a><a href="#get" class="text-link">Get Bomcad for your company</a><a href="samples/" class="text-link">Explore a sample company</a></p>
@@ -449,9 +464,9 @@ def eco_review():
     </section>"""
 
 
-def workflow_tool(tool, heading):
+def workflow_tool(tool):
     return f"""<div data-public-workflow="{escape(tool)}">
-    <p class="tool-opening" role="status">Opening {escape(heading.lower())}…</p>
+    <p class="tool-opening" role="status">Opening…</p>
   </div>
   <noscript><p>Turn on JavaScript to use this tool.</p></noscript>"""
 
@@ -471,7 +486,7 @@ def tour_page(slug):
     <h1>{escape(tour.heading)}</h1>
     <p>{escape(lead)}</p>
   </header>
-  {workflow_tool(tour.tool, tour.heading)}
+  {workflow_tool(tour.tool)}
 </main>"""
 
     before_steps = ""
@@ -497,7 +512,7 @@ def tour_page(slug):
     elif slug == "capital-requests":
         entry = f'<p class="actions"><a class="text-link" href="../{trial(start)}">Open the worked lift request</a></p>'
         before_steps = f"""
-  {workflow_tool(tour.tool, "the decision form")}
+  {workflow_tool(tour.tool)}
   <section class="tour-intro">
     <h2>Would you still approve the lift?</h2>
     <p class="lead">Truck 6 needs a new lift by Monday. Compare two bids from the same supplier and see how the fleet budget changes.</p>
@@ -510,7 +525,7 @@ def tour_page(slug):
         entry = ""
         before_steps = f"""
   <div id="follow-up-note">
-    {workflow_tool(tour.tool, "the follow-up note")}
+    {workflow_tool(tour.tool)}
   </div>
   <section aria-label="Sample and workspace choices" class="tour-intro">
     <div class="actions">
@@ -552,7 +567,7 @@ def tour_page(slug):
         entry = f'<div class="actions">{workspace_entry(start, tour.workspace)} <a class="text-link" href="../{invitation(start)}#get">Set up Bomcad</a></div>'
     elif slug == "checkbook":
         entry = f'<div class="actions">{workspace_entry(start)}</div>' + record_options([
-            ("../bank-file-check/", "Compare two CSVs", "Keep the bank and register files on this device."),
+            ("../bank-file-check/", WORKFLOWS["bank-file-check"].title, "Keep the bank and register files on this device."),
             (f"../{invitation(start)}#get", "Get the desktop app", "Your register stays on your computer."),
             ("#bank-matching", "See the worked example", "Two equal checks and one bank debit."),
         ])
@@ -561,7 +576,7 @@ def tour_page(slug):
         entry = f'<div class="actions">{workspace_entry(start)}</div>' + record_options([
             ("../" + trial(start), "Open sample Schedule F", "On line 21b, open the interest account. See the whole payment under Journal lines."),
             ("../" + trial("books"), "Open the sample checkbook", "Choose Write check to try a farm and household split."),
-            ("../bank-file-check/", "Compare bank and register CSVs", "Check a statement against your register on this device."),
+            ("../bank-file-check/", WORKFLOWS["bank-file-check"].title, "Check a statement against your register on this device."),
         ])
         linked_workflows = ("bank-file-check",)
     elif slug == "machining-quote":
