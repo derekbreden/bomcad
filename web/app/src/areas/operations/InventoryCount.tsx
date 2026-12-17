@@ -33,7 +33,7 @@ interface CountProps {
   onSaved: (part: string, name: string, location: string, qty: string, unit: string, changed: boolean) => void;
 }
 
-function partNumber(name: string) {
+export function partNumber(name: string) {
   return name.toUpperCase().replace(/[^A-Z0-9]+/g, "-").slice(0, 40).replace(/^-|-$/g, "");
 }
 

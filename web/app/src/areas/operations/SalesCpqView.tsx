@@ -94,7 +94,7 @@ import { ReviewReply } from "./buyer/ReviewReply";
 import { SalesQuotes } from "./SalesQuotes";
 import { useJobs, visitWhen } from "../issues/work";
 import { serviceVisitId, nonStock, normalizeOrderUnit, type QuoteSeed, type QuoteStart, type UnifiedQuoteRow } from "./SalesQuoteModel";
-import { NewQuoteItem, salesCustomersKey } from "./SalesQuoteRecords";
+import { DeliveryAddress, NewQuoteItem, salesCustomersKey } from "./SalesQuoteRecords";
 import { quoteStudyKey, type QuoteStudy } from "../engineering/quoteStudy";
 import { usePageAddress } from "../../lib/usePageAddress";
 import { reviewForStudy } from "../issues/StudyReview";
@@ -106,7 +106,7 @@ import { SalesQuoteEditor } from "./SalesQuoteEditor";
 import { changeSampleHold, recordSampleQuote, sampleQuoteOrder, saveSampleOrder } from "./SalesSampleOrders";
 import { SampleShipment } from "./SampleShipment";
 import { repeatOrderKey } from "./repeatOffer";
-import { OrderMargin } from "./OrderMargin";
+import { OrderMargin, OrderStanding } from "./OrderMargin";
 import { SalesService } from "./SalesService";
 import { SampleBuild } from "./SampleBuild";
 import { ProductionBuild } from "./ProductionBuild";
@@ -1983,6 +1983,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   const [awardCustomerPo, setAwardCustomerPo] = useState("");
   const [awardCreateWo, setAwardCreateWo] = useState(false);
   const [awardDate, setAwardDate] = useState<string>();
+  const [addressFor, setAddressFor] = useState<{ id: string; version: number; data: ExtendedCustomerRecord } | null>(null);
   const [awardStart, setAwardStart] = useState(todayIsoDate);
   const awardShip = awardDate ?? (awardQuoteTarget
     ? addDaysIso(todayIsoDate(), leadDays(awardQuoteTarget, awardSelectedQty)) : "");
@@ -4804,7 +4805,13 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     setAwardStart(todayIsoDate());
     setAwardDepositPct("0");
     setAwardSelectedQty(q.qtyOptions.find(o => o.selected)?.qty ?? q.qtyOptions[0]?.qty ?? q.lines[0]?.qty ?? "1");
-    setAwardCreateWo(!!studyOf(q));
+    setAwardCreateWo(!!studyOf(q) || (!inBrowserSample && kinds.get(q.lines[0]?.item_id ?? "") === "manufactured"));
+  };
+  const chooseAwardPart = (lineNo: number, id: string, kind = kinds.get(id)) => {
+    setAwardParts(parts => ({ ...parts, [lineNo]: id }));
+    if (awardQuoteTarget && (tierAward || lineNo === awardQuoteTarget.lines[0]?.line_no)) {
+      setAwardCreateWo(!!studyOf(awardQuoteTarget) || (!inBrowserSample && kind === "manufactured"));
+    }
   };
 
   const handleAwardQuote = async (e: React.FormEvent) => {
@@ -6399,6 +6406,15 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             const statusMeta = humanOrderStatus(activeSelectedOrder.status);
             const shipClosed = isOrderClosedStatus(activeSelectedOrder.status);
             const hold = pickups.get(activeSelectedOrder.id);
+            const pickupFirst = !!pickup?.pending || !(Number(activeSelectedOrder.payment_terms_days ?? 0) > 0);
+            const pickupButton = pickup?.offer && (
+              <button type="button" className={pickupFirst ? "btn btn-primary" : "btn"} data-testid="sales-order-pickup"
+                disabled={diagnosticsQuery.isFetching}
+                onClick={() => setPickupTarget(pickup.offer ?? null)}>
+                <ShoppingCart size={13} />
+                <span>{pickup.pending ? "Check pickup payment" : "Collect payment at pickup"}</span>
+              </button>
+            );
             const margin = <OrderMargin kinds={kinds} key={activeSelectedOrder.id} order={activeSelectedOrder} history={{
               orders: salesOrderEntries.map(e => e.data), quotes: unifiedQuotes, onOrder: openOrder, onQuote: openQuote,
             }}/>;
@@ -6551,6 +6567,11 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               setSoPrefill(null);
               setSoModalOpen(true);
             };
+            const addAddress = () => {
+              const account = liveCustomers.find(entry => entry.id === activeSelectedOrder.customer_id);
+              if (account && !activeSelectedOrder.ship_to && !activeSelectedOrder.bill_to) setAddressFor(account);
+              else openEditSelectedOrder();
+            };
 
             const primaryErrorBlocker = awaitingBuild ? openErrors.find(b => b.line_no !== buildLine) : openErrors[0];
             const primaryBlockerCode = primaryErrorBlocker?.code.toUpperCase() ?? "";
@@ -6584,7 +6605,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                   kind: "edit",
                   label: "Add ship-to",
                   testId: "so-action-next-step",
-                  onClick: openEditSelectedOrder,
+                  onClick: addAddress,
                 };
               }
               if (primaryBlockerCode === "MISSING_BILL_TO" && caps.can_write_sales) {
@@ -6592,7 +6613,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                   kind: "edit",
                   label: "Add bill-to",
                   testId: "so-action-next-step",
-                  onClick: openEditSelectedOrder,
+                  onClick: addAddress,
                 };
               }
               if (
@@ -6756,7 +6777,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                         </div>
                         {pickup?.pending ? (
                           <span className="status-signal warn"><span className="dot" />Check payment</span>
-                        ) : pickup?.current ? (
+                        ) : pickup?.current && pickupFirst ? (
                           <span className="status-signal ok"><span className="dot" />Ready for pickup</span>
                         ) : onlyVisits ? (
                           <span className="status-signal neutral"><span className="dot" />Visit scheduled</span>
@@ -6803,6 +6824,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                               {detailWarnCount} warning{detailWarnCount === 1 ? "" : "s"}
                             </span>
                           </span>
+                        ) : shipClosed ? (
+                          <OrderStanding order={activeSelectedOrder} label={statusMeta.label} />
                         ) : (
                           <span className="status-signal neutral">
                             <span className="dot" />
@@ -6830,20 +6853,13 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                       </div>
                     ) : (
                     <div className="drawer-actions-row">
-                      {pickup?.offer && (
-                        <button type="button" className="btn btn-primary" data-testid="sales-order-pickup"
-                          disabled={diagnosticsQuery.isFetching}
-                          onClick={() => setPickupTarget(pickup.offer ?? null)}>
-                          <ShoppingCart size={13} />
-                          <span>{pickup.pending ? "Check pickup payment" : "Collect payment at pickup"}</span>
-                        </button>
-                      )}
+                      {pickupFirst && pickupButton}
                       {inBrowserSample && !shipClosed && !shipBlocked && activeDiagnostics?.can_ship && activeSelectedOrder.status === "confirmed" &&
                         <SampleShipment key={activeSelectedOrder.id} tenant={activeTenant} order={activeSelectedOrder}/>}
                       {!inBrowserSample && !pickup?.pending && !shipClosed && !shipBlocked && activeDiagnostics?.can_ship && caps.can_post_stock && (
                         <button
                           type="button"
-                          className={pickup?.offer ? "btn" : "btn btn-primary"}
+                          className={pickup?.offer && pickupFirst ? "btn" : "btn btn-primary"}
                           data-testid="so-action-ship"
                           title={shipTooltip}
                           onClick={() => openShipDrawerFor(activeSelectedOrder)}
@@ -6852,11 +6868,12 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                           <span>{includesWork(activeSelectedOrder) ? "Record delivery" : "Ship order"}</span>
                         </button>
                       )}
+                      {!pickupFirst && pickupButton}
 
                       {!shipClosed && shipBlocked && primaryNextStep && (
                         <button
                           type="button"
-                          className={pickup?.offer ? "btn" : "btn btn-primary"}
+                          className={pickup?.offer && pickupFirst ? "btn" : "btn btn-primary"}
                           data-testid={primaryNextStep.testId}
                           onClick={primaryNextStep.onClick}
                         >
@@ -7031,8 +7048,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                     {service && <SalesService order={activeSelectedOrder} kinds={kinds} customer={custName}
                       key={"service-" + activeSelectedOrder.id} location={formatPostalAddress(activeSelectedOrder.ship_to ?? custObj?.shipping_address)}/>}
                     {inBrowserSample ? <SampleBuild order={activeSelectedOrder}/> :
-                      !shipClosed && !!activeSelectedOrder.lines[0]?.configuration_json?.study &&
-                        <ProductionBuild key={"build-" + activeSelectedOrder.id} order={activeSelectedOrder}/>}
+                      !shipClosed && <ProductionBuild key={"build-" + activeSelectedOrder.id} order={activeSelectedOrder}/>}
                     {margin}
                     {stagedApprovalBanner &&
                       stagedApprovalBanner.orderId === activeSelectedOrder.id && (() => {
@@ -7376,7 +7392,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                                             : code === "MISSING_BILL_TO"
                                               ? "Add bill-to →"
                                               : "Edit order →",
-                                        run: () => {
+                                        run: code === "MISSING_SHIP_TO" || code === "MISSING_BILL_TO" ? addAddress : () => {
                                           setEditingOrderEntry({
                                             id: selectedSoEntry.id,
                                             version: selectedSoEntry.version,
@@ -11190,11 +11206,13 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         </form>
       </DrawerModal>
 
+      {addressFor && <DeliveryAddress tenant={activeTenant} customer={addressFor}
+        onClose={() => setAddressFor(null)} onSaved={() => setAddressFor(null)} />}
       {newAwardItem && <NewQuoteItem live={isLiveServerConnected} lockUnit tenant={activeTenant} company={activeCompany}
         name={newAwardItem.description} unit={newAwardItem.unit} price={newAwardItem.unit_price}
         estimate={String(newAwardItem.configuration_json?.estimated_unit_cost ?? "")}
         onClose={() => setAddAwardPart(null)} onCreated={(item) => {
-          setAwardParts(parts => ({ ...parts, [newAwardItem.line_no]: item.id }));
+          chooseAwardPart(newAwardItem.line_no, item.id, item.kind);
           setAddAwardPart(null);
         }} />}
       <DrawerModal
@@ -11240,7 +11258,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             <div className="field" key={line.line_no} style={{ gridColumn: "1 / -1", minWidth: 0 }}>
               <label htmlFor={`award-part-${line.line_no}`}>Catalog item for {line.description}</label>
               <select id={`award-part-${line.line_no}`} className="select" required value={awardParts[line.line_no] ?? ""}
-                onChange={e => setAwardParts({ ...awardParts, [line.line_no]: e.target.value })}>
+                onChange={e => chooseAwardPart(line.line_no, e.target.value)}>
                 <option value="">Choose an item sold in {line.unit}…</option>
                 {liveItems.filter(it => !it.archived && it.data.base_unit === line.unit)
                   .map(({ id, data }) => <option key={id} value={id}>{id} · {data.name}</option>)}
