@@ -75,13 +75,16 @@ ${copy.label !== "Invoice" ? "<footer>Customer signature ______________________ã
 ${copy.link ? workCodeHtml(copy.label.toLowerCase(), copy.link) : ""}`;
 }
 
-export function salesCopyHtml(copy: SalesCustomerCopy) {
+/** A page to print one customer copy or several, each starting on a new sheet. */
+export function salesCopyHtml(...copies: SalesCustomerCopy[]) {
+  const title = copies.length === 1 ? salesCopyHeading(copies[0]) : `${copies.length} ${copies[0].label.toLowerCase()}s`;
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>${escape(salesCopyHeading(copy))}</title><style>${stylesheet}
+<title>${escape(title)}</title><style>${stylesheet}
 ${keptStylesheet}
 body{max-width:740px;margin:6% auto;padding:0 4%;background:#fff;color:#102d43}
+body>section+section{margin-top:12%}
 @page{size:auto;margin:15mm}
-@media print{body{margin:0;padding:0}}
-</style></head><body class="customer-copy">${salesCopyBody(copy)}</body></html>`;
+@media print{body{margin:0;padding:0}body>section+section{margin-top:0;break-before:page}}
+</style></head><body class="customer-copy">${copies.map(copy => `<section>${salesCopyBody(copy)}</section>`).join("")}</body></html>`;
 }

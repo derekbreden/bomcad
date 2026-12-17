@@ -29,9 +29,6 @@ export function ServiceSaleEditor({ record, onChange, onReview, actions, custome
     onChange({ ...draft, ...changes });
   };
   const changeAddress = (changes: Partial<PostalAddress>) => update({ address: { ...draft.address, ...changes } });
-  const changeLine = (index: number, changes: Partial<GuestSalesLine>) => {
-    update({ lines: draft.lines.map((line, i) => i === index ? { ...line, ...changes } : line) });
-  };
   const estimate = record.kind === "estimate";
   return <form className="sq-editor gs-editor" onSubmit={event => {
     event.preventDefault();
@@ -76,44 +73,7 @@ export function ServiceSaleEditor({ record, onChange, onReview, actions, custome
         </div>
       </details>
       {customerChoice}
-      <div className="sq-line-heading"><h2>Work and materials</h2></div>
-      {draft.lines.map((line, index) => {
-        const amount = totals.amounts[index];
-        return <div className="sq-line sq-service-line" role="group" aria-label={`Line ${index + 1}`} key={index}>
-          <QuoteLineDescription index={index} value={line.description} labeled
-            placeholder="Labor, materials or other work" onChange={description => changeLine(index, { description })} />
-          <QuoteLinePriceFields index={index} unit={line.unit} quantity={line.quantity} unitPrice={line.unitPrice}
-            total={amount !== null ? formatSalesAmount(amount) : "—"}
-            onQuantity={quantity => changeLine(index, { quantity })}
-            onUnitPrice={unitPrice => changeLine(index, { unitPrice })}
-            onRemove={draft.lines.length > 1 ? () => update({ lines: draft.lines.filter((_, i) => i !== index) }) : undefined} />
-          <div className="sq-source sq-unlisted">
-            <QuoteLineUnit index={index} value={line.unit} onChange={unit => changeLine(index, { unit })} />
-          </div>
-        </div>;
-      })}
-      <div><button type="button" className="btn" onClick={() => update({ lines: [...draft.lines, emptySalesLine()] })}>
-        <Plus size={14} /> Add a line
-      </button></div>
-      <details className="sq-inquiry gs-details">
-        <summary>Dates, tax and notes</summary>
-        <div className="gs-parties">
-          <label className="sq-field">Issue date
-            <input className="input" type="date" value={draft.date} onChange={e => update({ date: e.target.value })} />
-          </label>
-          <label className="sq-field">{estimate ? "Valid until" : "Payment due"}
-            <input className="input" type="date" value={draft.dueDate}
-              onChange={e => update({ dueDate: e.target.value })} />
-          </label>
-          <label className="sq-field">Sales tax amount ($)
-            <input className="input" inputMode="decimal" placeholder="0.00" value={draft.tax}
-              onChange={e => update({ tax: e.target.value })} />
-          </label>
-        </div>
-        <label className="sq-field">{estimate ? "Notes for the customer" : "Notes or payment instructions"}
-          <textarea className="input" rows={3} value={draft.notes} onChange={e => update({ notes: e.target.value })} />
-        </label>
-      </details>
+      <ServiceSaleLines draft={draft} estimate={estimate} update={update} />
     </fieldset>
     <aside className="sq-summary gs-editor-summary">
       <div className="gs-amount" role="status">
@@ -128,4 +88,56 @@ export function ServiceSaleEditor({ record, onChange, onReview, actions, custome
       {actions}
     </aside>
   </form>;
+}
+
+/** The work and materials lines with Add a line, then the dates, tax and notes, as every estimate and invoice has them. */
+export function ServiceSaleLines({ draft, estimate, update }: {
+  draft: GuestSalesFields;
+  estimate: boolean;
+  update: (changes: Partial<GuestSalesFields>) => void;
+}) {
+  const totals = guestSaleTotals(draft);
+  const changeLine = (index: number, changes: Partial<GuestSalesLine>) => {
+    update({ lines: draft.lines.map((line, i) => i === index ? { ...line, ...changes } : line) });
+  };
+  return <>
+    <div className="sq-line-heading"><h2>Work and materials</h2></div>
+    {draft.lines.map((line, index) => {
+      const amount = totals.amounts[index];
+      return <div className="sq-line sq-service-line" role="group" aria-label={`Line ${index + 1}`} key={index}>
+        <QuoteLineDescription index={index} value={line.description} labeled
+          placeholder="Labor, materials or other work" onChange={description => changeLine(index, { description })} />
+        <QuoteLinePriceFields index={index} unit={line.unit} quantity={line.quantity} unitPrice={line.unitPrice}
+          total={amount !== null ? formatSalesAmount(amount) : "—"}
+          onQuantity={quantity => changeLine(index, { quantity })}
+          onUnitPrice={unitPrice => changeLine(index, { unitPrice })}
+          onRemove={draft.lines.length > 1 ? () => update({ lines: draft.lines.filter((_, i) => i !== index) }) : undefined} />
+        <div className="sq-source sq-unlisted">
+          <QuoteLineUnit index={index} value={line.unit} onChange={unit => changeLine(index, { unit })} />
+        </div>
+      </div>;
+    })}
+    <div><button type="button" className="btn" onClick={() => update({ lines: [...draft.lines, emptySalesLine()] })}>
+      <Plus size={14} /> Add a line
+    </button></div>
+    <details className="sq-inquiry gs-details">
+      <summary>Dates, tax and notes</summary>
+      <div className="gs-parties">
+        <label className="sq-field">Issue date
+          <input className="input" type="date" value={draft.date} onChange={e => update({ date: e.target.value })} />
+        </label>
+        <label className="sq-field">{estimate ? "Valid until" : "Payment due"}
+          <input className="input" type="date" value={draft.dueDate}
+            onChange={e => update({ dueDate: e.target.value })} />
+        </label>
+        <label className="sq-field">Sales tax amount ($)
+          <input className="input" inputMode="decimal" placeholder="0.00" value={draft.tax}
+            onChange={e => update({ tax: e.target.value })} />
+        </label>
+      </div>
+      <label className="sq-field">{estimate ? "Notes for the customer" : "Notes or payment instructions"}
+        <textarea className="input" rows={3} value={draft.notes} onChange={e => update({ notes: e.target.value })} />
+      </label>
+    </details>
+  </>;
 }

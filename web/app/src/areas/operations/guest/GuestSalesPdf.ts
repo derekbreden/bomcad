@@ -1,7 +1,7 @@
 import type { Content, TableCell, TDocumentDefinitions } from "pdfmake/interfaces";
 import { formatShortDate } from "../../../lib/format";
 import { pdfDocument } from "../../../lib/pdf";
-import { carryWork } from "../../../kept/pdf";
+import { carryWork, carryWorks } from "../../../kept/pdf";
 import { salesCopyAddress, salesCopyHeading, type SalesCustomerCopy } from "../SalesCustomerCopy";
 import { salesKind, type GuestSalesRecord } from "./guestSalesRecord";
 
@@ -32,11 +32,14 @@ function salesTable(copy: SalesCustomerCopy): Content {
   };
 }
 
-/** The pages of a customer copy: who it is from, who it is for, the lines, totals, notes and signature. */
-export function customerCopyContent(copy: SalesCustomerCopy): Content[] {
+/**
+ * The pages of a customer copy: who it is from, who it is for, the lines, totals, notes and signature.
+ * `id` names its heading, so a PDF of several copies can tell which page each one starts on.
+ */
+export function customerCopyContent(copy: SalesCustomerCopy, id?: string): Content[] {
   const content: Content[] = [
     { text: copy.seller, bold: true, fontSize: 20, color: accent, margin: [0, 0, 0, 12] },
-    { text: `${salesCopyHeading(copy)} · ${formatShortDate(copy.date, true)}`, color: muted, fontSize: 9 },
+    { text: `${salesCopyHeading(copy)} · ${formatShortDate(copy.date, true)}`, color: muted, fontSize: 9, ...(id && { id }) },
   ];
   if (copy.job) content.push({ text: copy.job, bold: true, fontSize: 13, margin: [0, 14, 0, 6] });
   content.push({ text: salesCopyAddress(copy).join("\n"), margin: [0, 8, 0, 0] });
@@ -87,4 +90,30 @@ export async function customerCopyPdf(copy: SalesCustomerCopy, work?: GuestSales
   const definition = customerCopyPage(customerCopyContent(copy), salesCopyHeading(copy), copy.seller);
   const pdf = await pdfDocument(work && copy.link ? carryWork(definition, salesKind(work.kind), work, copy.link) : definition);
   return pdf.getBlob();
+}
+
+/**
+ * One PDF of several customer copies, each starting on a new page with its own code and link on
+ * each of its pages, and every record attached. Laying the pages out once first finds the page
+ * each copy starts on.
+ */
+export async function customerCopiesPdf(papers: { copy: SalesCustomerCopy; work: GuestSalesRecord }[]) {
+  const content: Content[] = papers.map(({ copy }, index) => ({
+    stack: customerCopyContent(copy, `copy-${index}`), ...(index && { pageBreak: "before" as const }),
+  }));
+  const [{ copy: first }] = papers;
+  const definition = customerCopyPage(content, `${papers.length} ${first.label.toLowerCase()}s`, first.seller);
+  const carried = papers.map(({ copy, work }) => ({ kind: salesKind(work.kind), work, link: copy.link ?? "" }));
+  const starts = papers.map(() => 1);
+  const layout = await pdfDocument({
+    ...carryWorks(definition, carried, () => 0),
+    pageBreakBefore: node => {
+      const copy = /^copy-(\d+)$/.exec(node.id ?? "");
+      if (copy) starts[Number(copy[1])] = node.pageNumbers[0];
+      return false;
+    },
+  });
+  await layout.getStream();
+  const carriedOn = (page: number) => starts.reduce((found, start, index) => start <= page ? index : found, 0);
+  return (await pdfDocument(carryWorks(definition, carried, carriedOn))).getBlob();
 }

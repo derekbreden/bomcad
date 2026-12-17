@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { FileUp, Plus, Search, Users } from "lucide-react";
+import { FileSpreadsheet, FileUp, Plus, Search, Users } from "lucide-react";
 import "../SalesQuotes.css";
 import "../SalesCustomerCopy.css";
 import "./guestSales.css";
@@ -9,7 +9,9 @@ import { readWorkInput, workFileTypes } from "../../../kept/open";
 import { keepOpened, keptWork, keptWorkOf } from "../../../kept/store";
 import { useKeptWork, useWorkDrop } from "../../../kept/useKeptWork";
 import { findRevision, latestRevision, sameFields } from "../../../kept/work";
+import { spreadsheetFiles } from "../../../lib/table/table";
 import { GuestCustomers } from "./GuestCustomers";
+import { GuestSheet } from "./GuestSheet";
 import { GuestSalesReview } from "./GuestSalesReview";
 import { customerLists, keepCustomers, keptCustomers, type CustomerList, type KeptCustomer } from "./customerList";
 import { GuestSalesWorkspace } from "./GuestSalesWorkspace";
@@ -18,7 +20,7 @@ import {
   type GuestSalesKind, type GuestSalesRecord,
 } from "./guestSalesRecord";
 
-type View = "edit" | "saved" | "customers" | number;
+type View = "edit" | "saved" | "customers" | "sheet" | number;
 
 function recordView(record: GuestSalesRecord): View {
   const latest = latestRevision(record);
@@ -39,6 +41,7 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
   const [customers, setCustomers] = useState<KeptCustomer[]>([]);
   const [customerList, setCustomerList] = useState<CustomerList>();
   const [listOpened, setListOpened] = useState(false);
+  const [sheet, setSheet] = useState<{ file: File; seller: string }>();
   const reviewActions = useRef<HTMLDivElement>(null);
   const askedForReview = useRef(false);
   const opened = kept.opened;
@@ -85,8 +88,18 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
     return () => { live = false; };
   }, [record?.from]);
 
+  /** Starts estimates for the customers in a spreadsheet, with the business name of the latest estimate. */
+  const startSheet = async (file: File) => {
+    setIssue("");
+    setSheet({ file, seller: (await keptWorkOf(estimates))[0]?.draft.seller ?? "" });
+    setView("sheet");
+  };
   const openFrom = async (input: File | string) => {
     setIssue("");
+    if (typeof input !== "string" && kind === "estimate" && /\.(xlsx|xlsm|csv|tsv)$/i.test(input.name)) {
+      await startSheet(input);
+      return;
+    }
     const result = await kept.open(input).catch(() => undefined);
     if (!result) {
       if (!await openList(input)) setIssue("Choose the PDF of an estimate or invoice made here.");
@@ -154,7 +167,7 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
         : <button className="btn btn-ghost" type="button" onClick={() => void showSaved()}>Saved {noun}s</button>)}
       {!invitation && customers.length > 0 && view !== "customers" && <button className="btn btn-ghost" type="button"
         onClick={() => void showCustomers()}><Users size={15} /> Customers</button>}
-      {!invitation && view === "customers" && <button className="btn" type="button"
+      {!invitation && (view === "customers" || view === "sheet") && <button className="btn" type="button"
         onClick={() => setView(recordView(record))}>Back to current {noun}</button>}
       {!invitation && (view === "saved" || revision) && <button className="btn" type="button"
         onClick={() => open(newGuestSale(record.kind === "invoice" ? "invoice" : "estimate"))}>
@@ -162,6 +175,15 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
       </button>}
       {view === "edit" && latest && <button className="btn btn-ghost" type="button"
         onClick={() => setView(latest.revision)}>Last customer copy</button>}
+      {!invitation && record.kind === "estimate" && <label className="btn btn-ghost sq-file">
+        <FileSpreadsheet size={15} /> From a spreadsheet
+        <input type="file" accept={spreadsheetFiles} aria-label="From a spreadsheet"
+          onChange={event => {
+            const file = event.currentTarget.files?.[0];
+            event.currentTarget.value = "";
+            if (file) void startSheet(file);
+          }} />
+      </label>}
       <label className="btn btn-ghost sq-file">
         <FileUp size={15} /> Open PDF
         <input type="file" accept={workFileTypes} aria-label="Open PDF"
@@ -180,7 +202,9 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
     {waitingForCopy ? <div className="gs-storage">
       <p>Open the PDF of <strong>{invitation.recordId}</strong> to continue it in {invitation.host}.</p>
       <a className="btn-link" href={invitation.address}>Open the workspace on its own</a>
-    </div> : view === "customers" ? <GuestCustomers customers={customers} list={customerList}
+    </div> : view === "sheet" && sheet ? <GuestSheet key={`${sheet.file.name}:${sheet.file.lastModified}`} file={sheet.file}
+      seller={sheet.seller} onOpen={open} onMade={() => void refreshCustomers()} />
+    : view === "customers" ? <GuestCustomers customers={customers} list={customerList}
       onEstimate={customer => void estimateFor(customer)} />
     : view === "saved" ? <section className="gs-saved" aria-labelledby="gs-saved-heading">
       <h2 id="gs-saved-heading">Saved {noun}s</h2>

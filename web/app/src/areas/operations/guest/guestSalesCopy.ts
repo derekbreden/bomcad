@@ -54,3 +54,10 @@ export function savedServiceSalePdf(record?: GuestSalesRecord) {
   const revision = record?.revisions.at(-1);
   return record && revision ? serviceSalePdf(record, revision) : undefined;
 }
+
+/** One PDF of each record's latest revision in turn, each with its own code and link, and the copies it prints. */
+export async function salesPapersPdf(records: GuestSalesRecord[]) {
+  const papers = await Promise.all(records.map(record => salesPaper(record, record.revisions.at(-1)!)));
+  const { customerCopiesPdf } = await import("./GuestSalesPdf");
+  return { blob: await customerCopiesPdf(papers), copies: papers.map(paper => paper.copy) };
+}

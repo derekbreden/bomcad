@@ -1,6 +1,7 @@
 import { beforeAll, expect, it } from "vitest";
-import { serviceSalePdf } from "../areas/operations/guest/guestSalesCopy";
+import { salesPapersPdf, serviceSalePdf } from "../areas/operations/guest/guestSalesCopy";
 import { newGuestSale, reviewGuestSale, salesKinds, type GuestSalesRecord } from "../areas/operations/guest/guestSalesRecord";
+import { readWorkLink } from "./link";
 import { readWorkInput } from "./open";
 import { workAt } from "./work";
 
@@ -45,3 +46,24 @@ it("opens it from the link on the page when something saved the PDF again withou
   const stripped = Uint8Array.from(text.replace("/EmbeddedFiles", "/EmbeddedFilez").replace(/\/AF \[/g, "/AZ ["), character => character.charCodeAt(0));
   expect(await readWorkInput(new File([stripped], filename), salesKinds)).toEqual(record);
 }, 30_000);
+
+it("prints each estimate's own code and link on its own pages in one PDF of several, and carries them all", async () => {
+  const customer = (name: string, lines: number) => {
+    const blank = newGuestSale("estimate");
+    return reviewGuestSale({ ...blank, draft: { ...blank.draft, seller: "Ray's Electric", customer: name, job: "Spring check",
+      lines: Array.from({ length: lines }, (_, line) => ({ description: `Circuit ${line + 1}`, quantity: "1", unit: "ea", unitPrice: "40" })) } });
+  };
+  const records = [customer("Dana Whitlock", 1), customer("Maria Russo", 40), customer("Tom Okafor", 2)];
+  const { blob, copies } = await salesPapersPdf(records);
+  expect(copies.map(copy => copy.customer)).toEqual(["Dana Whitlock", "Maria Russo", "Tom Okafor"]);
+  const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  const pdf = await pdfjs.getDocument({ data: new Uint8Array(await new File([blob], "estimates.pdf").arrayBuffer()) }).promise;
+  const opened: string[] = [];
+  for (let number = 1; number <= pdf.numPages; number++) {
+    const links = (await (await pdf.getPage(number)).getAnnotations() as { url?: string }[]).flatMap(note => note.url ? [note.url] : []);
+    opened.push((await readWorkLink(links[0], salesKinds))!.draft.customer);
+  }
+  expect(opened.length).toBeGreaterThan(3);
+  expect(opened).toEqual(["Dana Whitlock", ...Array(opened.length - 2).fill("Maria Russo"), "Tom Okafor"]);
+  expect([...await pdf.getAttachments() ?? []]).toHaveLength(3);
+}, 60_000);
