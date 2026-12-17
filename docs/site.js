@@ -25,6 +25,9 @@ document.addEventListener("submit", event => {
     if ((destination.protocol !== "https:" && !(local && destination.protocol === "http:")) ||
         destination.username || destination.password) throw new Error();
     const access = new URLSearchParams(destination.hash.slice(1)).get("access");
+    const issue = form.dataset.workspaceRoute.split("?")[0] === "work/issues" &&
+      /^#work\/issues\/([A-Z][A-Z0-9]{1,9})-\d+\?project=\1$/.test(destination.hash)
+      ? destination.hash : "";
     const tenant = destination.searchParams.get("tenant");
     destination.search = new URLSearchParams({ route: form.dataset.workspaceRoute });
     if (form.dataset.workspaceStart) {
@@ -32,7 +35,7 @@ document.addEventListener("submit", event => {
       destination.searchParams.set("studio", form.dataset.workspaceStudio);
     }
     if (tenant) destination.searchParams.set("tenant", tenant);
-    destination.hash = access ? new URLSearchParams({ access }).toString() : "";
+    destination.hash = access ? new URLSearchParams({ access }).toString() : issue;
     window.location.assign(destination);
   } catch {
     status.textContent = "Enter the HTTPS address for your Bomcad workspace.";
