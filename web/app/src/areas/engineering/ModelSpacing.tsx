@@ -97,7 +97,7 @@ export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, in
           const base = data.layout.move;
           const selected = !pair && initialMovingSolid ? data.layout.names.indexOf(initialMovingSolid) : -1;
           const initial = selected >= 0 && selected !== base.fixed ? { ...base, moving: selected } : base;
-          const start = previous && previous.fileId === fileId && previous.pair === pair && sameSolids(data.layout, previous)
+          const start = previous && previous.fileId === (fileId ?? "") && previous.pair === pair && sameSolids(data.layout, previous)
             ? previous.move : initial;
           setDistance(String(origin + start.distance));
           setMove(start);

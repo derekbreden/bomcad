@@ -180,18 +180,20 @@ function StepViewer() {
         </div>
       </div>
       <input ref={picker} type="file" hidden aria-label="STEP file" accept=".step,.stp" onChange={event => {
-        const files = event.currentTarget.files;
+        const chosen = [...event.currentTarget.files ?? []];
         event.currentTarget.value = "";
-        if (files?.length !== 1 || !isModel(files[0].name)) {
-          if (files?.length) setError("Choose one STEP file (.step or .stp).");
+        const [model] = chosen;
+        if (!model) return;
+        if (chosen.length !== 1 || !isModel(model.name)) {
+          setError("Choose one STEP file (.step or .stp).");
           return;
         }
         void (async () => {
-          if (missing && await fileDigest(files[0]) !== digest) {
-            setError(`${files[0].name} isn’t the model this fit check measured. Open ${check.model.name} as it was checked.`);
+          if (missing && await fileDigest(model) !== digest) {
+            setError(`${model.name} isn’t the model this fit check measured. Open ${check.model.name} as it was checked.`);
             return;
           }
-          await openModel(files[0]);
+          await openModel(model);
         })();
       }} />
       {error && <p className="public-step-error" role="alert">{error}</p>}
