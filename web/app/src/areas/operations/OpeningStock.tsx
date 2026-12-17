@@ -8,6 +8,7 @@ import { sampleCompanies } from "../../lib/studios";
 import { countOf, formatMoney, todayIsoDate, triggerBlobDownload } from "../../lib/format";
 import { recordSampleMovement } from "./InventorySample";
 import { columns, fields, readSheet, reviewSheet, sheetError, template, type Sheet } from "./stockSheet";
+import { readTable, readTableFile, spreadsheetFiles, tableText } from "../../lib/table/table";
 import "./OpeningStock.css";
 
 interface Props {
@@ -50,7 +51,7 @@ export function OpeningStock({ tenant, company, currency, plants, plantNames, in
     setError("");
     setPage(0);
     try {
-      const next = readSheet(source);
+      const next = readSheet(readTable(source));
       if (sheet && next.headers.length === sheet.headers.length && next.headers.every((name, i) => sheet.headers[i] === name)) {
         next.mapping = sheet.mapping;
       }
@@ -64,15 +65,11 @@ export function OpeningStock({ tenant, company, currency, plants, plantNames, in
   async function chooseFile(file: File) {
     setBusy(true);
     try {
-      const source = await file.text();
-      if (source.includes("\0") || source.includes("\uFFFD")) {
-        setError("Save your spreadsheet as CSV UTF-8 or paste the cells here.");
-        return;
-      }
+      const source = tableText(await readTableFile(file));
       setText(source);
       preview(source);
-    } catch {
-      setError("Couldn’t read this file. Try pasting the cells.");
+    } catch (e) {
+      setError((e as Error).message);
     } finally {
       setBusy(false);
     }
@@ -194,8 +191,8 @@ export function OpeningStock({ tenant, company, currency, plants, plantNames, in
         )}
         <p>{inBrowserSample ? "Your sheet stays in this tab. Reloading clears the sample." : "Start with the items you already own."} Include a part number, item name, quantity and unit cost for each new item.</p>
         <div className="opening-actions">
-          <button className="btn" disabled={busy} onClick={() => input.current?.click()}><Upload size={14} />Choose CSV or TSV</button>
-          <input type="file" ref={input} hidden accept=".csv,.tsv,text/csv,text/tab-separated-values" onChange={e => {
+          <button className="btn" disabled={busy} onClick={() => input.current?.click()}><Upload size={14} />Choose CSV or Excel</button>
+          <input type="file" ref={input} hidden accept={spreadsheetFiles} onChange={e => {
             const file = e.target.files?.[0];
             e.target.value = "";
             if (file) void chooseFile(file);

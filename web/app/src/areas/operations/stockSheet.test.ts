@@ -1,5 +1,9 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { readSheet, reviewSheet, sheetError, template } from "./stockSheet";
+import { readTable, readTableFile } from "../../lib/table/table";
+import { readSheet as readStock, reviewSheet, sheetError, template } from "./stockSheet";
+
+const readSheet = (text: string) => readStock(readTable(text));
 
 const review = (text: string, currency = "USD") => reviewSheet(readSheet(text), new Set(["old"]), currency, "A");
 const paste = "SKU\tDescription\tOn hand\tCost\tShelf\tRetail\n";
@@ -57,7 +61,7 @@ describe("Opening inventory", () => {
     expect(result.errors[0]).toMatchObject({ number: 5, issue: "Repeats row 3" });
     expect(sheetError("Row 2 (A) · This item also appears in row 1.", sheet))
       .toBe("Row 5 (A) · This item also appears in row 3.");
-    expect(() => readSheet(paste + '\nA\t"Box')).toThrow(/row 3/);
+    expect(() => readSheet(paste + '\nA\t"Box')).toThrow("Check the quotation marks in row 3.");
   });
 
   it.each(["", "-7", "3.4.00", "2e6", "2,50", "=3+1", ".0000001", "$"])("rejects an unclear cost %s", (bad) => {
@@ -65,9 +69,19 @@ describe("Opening inventory", () => {
   });
 
   it("does not discard broken rows", () => {
-    expect(() => readSheet(paste + 'Q\t"Bell\t5\t4')).toThrow(/quote/);
-    expect(() => readSheet(paste + 'Q\t"Bell"x\t5\t4')).toThrow(/quote/);
+    expect(() => readSheet(paste + 'Q\t"Bell\t5\t4')).toThrow("Check the quotation marks in row 2.");
+    expect(() => readSheet(paste + 'Q\t"Bell"x\t5\t4')).toThrow("Check the quotation marks in row 2.");
     expect(review(paste + "Q\tBell\t1\t3\tA\t12\ttoo many").errors[0].issue).toContain("More cells");
     expect(review(paste + "Q\tBell\t0\t3").errors[0].issue).toContain("positive");
+  });
+
+  it("reads a stock sheet kept in Excel, under its title, with part numbers held in a 0000 format", async () => {
+    const bytes = new Uint8Array(readFileSync("src/lib/table/fixtures/opening-stock.xlsx"));
+    const sheet = readStock(await readTableFile({ name: "Stock.xlsx", arrayBuffer: async () => bytes.buffer }));
+    const result = reviewSheet(sheet, new Set(), "USD", "A");
+    expect(result.entries.map(({ item, number }) => [number, item.part_id, item.unit_cost, item.sell_price])).toEqual([
+      [3, "0012", "13.5", "24.00"], [4, "AV-26", "4.25", "11.50"],
+    ]);
+    expect(result.total).toBe("62.50");
   });
 });

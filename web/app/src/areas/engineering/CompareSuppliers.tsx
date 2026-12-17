@@ -7,6 +7,7 @@ import { inBrowserSample } from "../../lib/browserSample";
 import { formatMoney, formatShortDate, todayIsoDate } from "../../lib/format";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import { priceBid, readSupplierReply, validDay, type RequestedPart, type SupplierBid } from "./supplierOffers";
+import { readTableFile, spreadsheetFiles } from "../../lib/table/table";
 
 interface Props {
   parts: RequestedPart[];
@@ -84,8 +85,8 @@ export function CompareSuppliers({ parts, vendors, plant, currency, storageKey }
   async function importReply(file: File, i: number) {
     busy(true);
     try {
-      if (file.size > 2_000_000) throw new Error("Choose a CSV under 2 MB.");
-      edit(i, { lines: readSupplierReply(await file.text(), parts, currency) });
+      if (file.size > 2_000_000) throw new Error("Choose a file under 2 MB.");
+      edit(i, { lines: readSupplierReply(await readTableFile(file), parts, currency) });
     } catch (e) { setError(e instanceof Error ? e.message : "Couldn’t read this reply."); }
     finally { busy(false); }
   }
@@ -146,8 +147,8 @@ export function CompareSuppliers({ parts, vendors, plant, currency, storageKey }
             {!chosen && <button type="button" className="btn-link" onClick={() =>
               save({ ...data, offers: offers.filter(b => b !== bid) })}>Remove</button>}
           </div>
-          {!chosen && <label className="supplier-file">{price ? "Replace from CSV" : "Load completed CSV"}
-            <input type="file" accept=".csv,.tsv,.txt" aria-label={"Load supplier " + (i + 1) + " CSV"} onChange={event => {
+          {!chosen && <label className="supplier-file">{price ? "Replace from sheet" : "Load completed sheet"}
+            <input type="file" accept={spreadsheetFiles} aria-label={"Load supplier " + (i + 1) + " sheet"} onChange={event => {
               const file = event.target.files?.[0];
               event.target.value = "";
               if (file) void importReply(file, i);

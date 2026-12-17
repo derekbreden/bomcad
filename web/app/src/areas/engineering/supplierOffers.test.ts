@@ -1,6 +1,10 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { ItemRecord } from "../../types/domain";
-import { priceBid, readSupplierReply, supplierHeaders, supplierCell, validDay } from "./supplierOffers";
+import { readTable, readTableFile } from "../../lib/table/table";
+import { priceBid, readSupplierReply as readReply, supplierHeaders, supplierCell, validDay, type RequestedPart } from "./supplierOffers";
+
+const readSupplierReply = (text: string, parts: RequestedPart[], currency: string) => readReply(readTable(text), parts, currency);
 
 const lines = [
   { item: { id: "0012", name: "Control, brass", base_unit: "ea" } as ItemRecord, order: 2 },
@@ -36,5 +40,10 @@ describe("matching a supplier reply to the parts a shop needs", () => {
     expect(priceBid(lines, [{price: "1", date: "2027-01-02"}], "USD")).toBeUndefined();
     expect(validDay("2026-02-29")).toBe(false);
     expect(validDay("99/0/11")).toBe(false);
+  });
+  it("reads the reply a supplier filled in and saved from Excel, dates and all", async () => {
+    const bytes = new Uint8Array(readFileSync("src/lib/table/fixtures/supplier-reply.xlsx"));
+    const reply = await readTableFile({ name: "Parts-to-quote.xlsx", arrayBuffer: async () => bytes.buffer });
+    expect(readReply(reply, lines, "USD")).toEqual([{ price: "1", date: "2028-02-18" }, { price: "0.00425", date: "2028-02-29" }]);
   });
 });

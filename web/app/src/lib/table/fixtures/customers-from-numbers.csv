@@ -1,0 +1,30 @@
+Spring cleanup customers,,,,,,,
+,,,,,,,
+Customer,Mailing address,,,,Job,Visit,Price
+,Street,City,State,ZIP,,,
+Maria Alvarez,12 Oak Street,Springfield,IL,62704,Spring cleanup,3/15/27,$180.00
+John Smith,48 Elm Avenue,Allston,MA,02134,Gutter cleaning,3/16/27,$145.00
+Priya Natarajan,"1200 W Main St, Apt 3B",Hoboken,NJ,07030,Mulch beds,3/16/27,$320.50
+O'Connor Family,7 Harbor View Rd,Portsmouth,NH,03801,Spring cleanup,3/17/27,$210.00
+Dana & Lee Whitfield,233 Birch Lane,Burlington,VT,05401,Hedge trimming,3/17/27,$95.00
+John Smith,9 Lakeview Drive,Denver,CO,80202,Spring cleanup,3/18/27,$180.00
+Nguyễn Văn An,501 Pine St,Seattle,WA,98101,Gutter cleaning,3/18/27,$145.00
+Bob Johnson,77 Cedar Ct,Hartford,CT,06103,,3/19/27,
+Grace Kim,64 Willow Way,Amherst,MA,01002,Mulch beds,3/19/27,$412.50
+Tom Becker,1800 Ridge Rd,Austin,TX,78701,Spring cleanup,3/22/27,$180.00
+Alicia Moreno,15 Sunset Blvd,Princeton,NJ,08540,Hedge trimming,3/22/27,$95.00
+Henry Walsh,"3 Old Mill Road
+Unit 2",Concord,NH,03301,Spring cleanup,3/23/27,$180.00
+Fatima Hassan,902 Maple Ave,Portland,OR,97201,Gutter cleaning,3/23/27,$145.00
+,,,,,,,
+Ruth Feld,41 Prospect St,Providence,RI,02903,Mulch beds,3/24/27,$260.00
+Carlos Ruiz,2200 Bay Shore Dr,Miami,FL,33131,Spring cleanup,3/24/27,$180.00
+Emily Chen,18 Garden Pl,Brooklyn,NY,11201,Hedge trimming,3/25/27,$120.00
+Sam Okafor,650 Commerce St,Nashville,TN,37203,Gutter cleaning,3/25/27,$145.00
+Linda Park,7 Quarry Ln,Montpelier,VT,05602,Spring cleanup,3/26/27,$180.00
+Jerry Lindqvist,RR 2 Box 14,York,NE,68467,Spring cleanup,3/26/27,$180.00
+"Westbrook Church, Attn: Facilities",100 Church St,Westbrook,ME,04092,Mulch beds,3/29/27,$540.00
+Kim & Jo Abernathy-Castellanos,12345 North Westminster Boulevard Apt 1207,Rancho Cucamonga,CA,91730,Spring cleanup,3/29/27,$180.00
+Ana Souza,5 Ocean Ave,Newport,RI,02840,Hedge trimming,3/30/27,$95.00
+Mike Russo,88 Federal St,Boston,MA,02110-1234,Gutter cleaning,3/30/27,$145.00
+Beth Ward,27 School St,Augusta,ME,04330,Spring cleanup,3/31/27,$180.00

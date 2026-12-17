@@ -1,6 +1,6 @@
 import { currencyMinorUnits } from "../../lib/format";
 import { decimal, inventoryValue, moneyString } from "../books/receiptAmounts";
-import { readSheet } from "../operations/stockSheet";
+import { headerRow, headings, type Table } from "../../lib/table/table";
 import type { ItemRecord } from "../../types/domain";
 
 export type RequestedPart = { item: ItemRecord; order: number };
@@ -31,11 +31,13 @@ export function priceBid(parts: RequestedPart[], lines: BidLine[], currency: str
   return { total: moneyString(total, digits), last };
 }
 
-export function readSupplierReply(text: string, parts: RequestedPart[], currency: string) {
-  const { rows, headers, numbers } = readSheet(text);
+export function readSupplierReply(table: Table, parts: RequestedPart[], currency: string) {
   const required = supplierHeaders(currency);
+  const at = headerRow(table, heading => required.includes(heading));
+  const headers = headings(table, at);
+  const rows = table.rows.slice(at + 1), numbers = table.numbers.slice(at + 1);
   const columns = required.map(heading => headers.indexOf(heading));
-  if (columns.includes(-1) || new Set(headers).size !== headers.length) {
+  if (at < 0 || columns.includes(-1) || new Set(headers).size !== headers.length) {
     throw new Error("Use the supplier CSV with the original headings and prices in " + currency + ".");
   }
   const offers = new Map<string, BidLine>();

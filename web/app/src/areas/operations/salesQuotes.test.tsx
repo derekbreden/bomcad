@@ -49,7 +49,9 @@ it("reads spreadsheet columns, escaped CSV cells and explicit prices without los
   expect(readQuoteSheet("VA-10\t25", [valve])[0]).toMatchObject({ part: valve.id, quantity: "25", price: null });
   expect(() => readQuoteSheet("SKU,qty\nVA-10,1\nVA-10,-1", [valve])).toThrow(/Row 3/);
   expect(() => readQuoteSheet("VA-10,3,$oops", [valve])).toThrow(/unit price/);
-  expect(() => readQuoteSheet('VA-10,3,"50', [valve])).toThrow(/quotation mark/);
+  expect(() => readQuoteSheet('VA-10,3,"50', [valve])).toThrow("Check the quotation marks in row 1.");
+  expect(readQuoteSheet("Quote for Northstar\n\nSKU\tQty\nVA-10\t2", [valve])).toMatchObject([{ part: valve.id, quantity: "2" }]);
+  expect(() => readQuoteSheet("SKU\tQty\n\nVA-10\t0", [valve])).toThrow("Row 3 needs a positive quantity.");
 });
 
 it("recognizes exact customer and part references without turning shipping dates into quantities", () => {

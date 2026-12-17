@@ -1,5 +1,5 @@
 import type { SalesCustomer, SalesItem } from "./SalesQuoteModel";
-import { delimitedRows } from "../../lib/delimitedRows";
+import { headerRow, headings, readTable } from "../../lib/table/table";
 
 export interface QuoteEntry {
   previousLine?: number;
@@ -21,19 +21,25 @@ function decimal(value: string) {
   return value.replaceAll(",", "");
 }
 
+const quantities = ["qty", "quantity", "units", "count"];
+const key = (heading: string) => heading.toLowerCase().replace(/[^a-z]/g, "");
+
 export function readQuoteSheet(source: string, items: SalesItem[]): QuoteEntry[] {
-  const rows = delimitedRows(source);
-  const header = rows[0].map((cell) => cell.toLowerCase().replace(/[^a-z]/g, ""));
+  const table = readTable(source);
+  if (!table.rows.length) throw new Error("Enter at least one row.");
+  const at = headerRow(table, (heading) => quantities.includes(key(heading)));
+  const headed = at >= 0;
+  const header = headed ? headings(table, at).map(key) : [];
   const column = (...keys: string[]) => header.findIndex((h) => keys.includes(h));
-  const qty = column("qty", "quantity", "units", "count");
-  const headed = qty !== -1;
+  const qty = column(...quantities);
   const part = headed ? column("sku", "part", "partid", "partnumber", "itemid", "item", "product") : 0;
   const desc = headed ? column("description", "name", "itemdescription", "productname") : 3;
   const price = headed ? column("price", "unitprice", "each", "unitpriceusd", "priceeach") : 2;
   if (part < 0 && desc < 0) throw new Error("Add an item, SKU or description column.");
-  if (headed && rows.length === 1) throw new Error("Add an item below the column names.");
-  return rows.slice(headed ? 1 : 0).map((row, i) => {
-    const number = i + (headed ? 2 : 1);
+  const first = headed ? at + 1 : 0;
+  if (first === table.rows.length) throw new Error("Add an item below the column names.");
+  return table.rows.slice(first).map((row, i) => {
+    const number = table.numbers[first + i];
     const code = row[part] ?? "";
     const item = !code ? undefined : items.find((it) => [it.id, it.sku].some((id) => id?.toLowerCase() === code.toLowerCase()));
     const quantity = decimal(row[headed ? qty : 1] ?? "");

@@ -1,6 +1,7 @@
 import { countedUnit, stockUnit } from "../../lib/stockUnits";
 import { currencyMinorUnits } from "../../lib/format";
 import { decimal, inventoryValue, moneyString } from "../books/receiptAmounts";
+import { headerRow, headings, type Table } from "../../lib/table/table";
 
 export const fields = {
   part_id: "Part number", name: "Item name", qty: "Quantity", unit_cost: "Unit cost",
@@ -12,7 +13,7 @@ export type Mapping = Partial<Record<Column, number>>;
 export const columns = Object.keys(fields) as Column[];
 export const template = Object.values(fields).join(",") + "\r\n";
 
-const headings: Record<Column, string[]> = {
+const synonyms: Record<Column, string[]> = {
   part_id: ["partid", "partno", "part", "sku", "itemnumber", "itemno", "itemid", "productcode", "code"],
   name: ["name", "description", "item", "product", "productname", "itemdescription", "partname"],
   qty: ["qty", "count", "onhand", "quantityonhand", "qtyonhand", "stock"],
@@ -28,51 +29,20 @@ function match(headingsRow: string[]) {
   for (const field of columns) {
     const title = fields[field].toLowerCase().replaceAll(" ", "");
     const exact = names.indexOf(title);
-    const index = exact >= 0 ? exact : names.findIndex(h => headings[field].includes(h));
+    const index = exact >= 0 ? exact : names.findIndex(h => synonyms[field].includes(h));
     if (index >= 0) mapping[field] = index;
   }
   return mapping;
 }
 
-export function readSheet(text: string) {
-  const input = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
-  if (!input || input.includes("\0")) throw new Error("Choose a CSV or tab-separated file, or paste the cells with their headings.");
-  const first = input.trimStart().split("\n", 1)[0].replace(/"(?:[^"]|"")*"/g, "");
-  const separator = first.includes("\t") ? "\t" : first.includes(";") && !first.includes(",") ? ";" : ",";
-  const records: string[][] = [];
-  const numbers: number[] = [];
-  let number = 1;
-  let row: string[] = [], field = "", quoted = false, closed = false;
-  for (let i = 0; i <= input.length; i++) {
-    const c = input[i] ?? "\n";
-    if (quoted) {
-      if (c !== '"') field += c;
-      else if (input[i + 1] === '"') { field += '"'; i++; }
-      else { quoted = false; closed = true; }
-    } else if (c === separator || c === "\n") {
-      row.push(field.trim());
-      field = "";
-      closed = false;
-      if (c === "\n") {
-        if (row.some(Boolean)) {
-          if (records.length) numbers.push(number);
-          records.push(row);
-        }
-        number++;
-        row = [];
-      }
-    } else if (closed) {
-      if (c.trim()) throw new Error("Unexpected text after a closing quote in row " + number + ".");
-    } else if (c === '"' && !field.trim()) {
-      quoted = true;
-    } else field += c;
-  }
-  if (quoted) throw new Error("Unclosed quote in row " + number + ".");
-  const [headers, ...rows] = records;
-  if (!headers || headers.length < 4 || !rows.length) {
+export function readSheet(table: Table) {
+  const at = Math.max(0, headerRow(table, heading => Object.keys(match([heading])).length > 0));
+  const headers = headings(table, at);
+  const rows = table.rows.slice(at + 1);
+  if (headers.length < 4 || !rows.length) {
     throw new Error("Include headings and at least one item with a part number, name, quantity and unit cost.");
   }
-  return { headers, rows, numbers, mapping: match(headers) };
+  return { headers, rows, numbers: table.numbers.slice(at + 1), mapping: match(headers) };
 }
 
 export type Sheet = ReturnType<typeof readSheet>;

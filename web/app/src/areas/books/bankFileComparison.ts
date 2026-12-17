@@ -1,4 +1,4 @@
-import { delimitedRows } from "../../lib/delimitedRows";
+import { headerRow, headings, type Table } from "../../lib/table/table";
 import { decimal } from "./receiptAmounts";
 
 export interface BankFileRow {
@@ -8,22 +8,27 @@ export interface BankFileRow {
   amount: bigint;
 }
 
-export function readBankFile(text: string, name: string): BankFileRow[] {
-  const [head, ...lines] = delimitedRows(text);
-  const headers = head.map(cell => cell.toLowerCase().replace(/[^a-z]/g, ""));
+const dates = ["date", "transactiondate", "postingdate", "posteddate"];
+const amounts = ["amount", "amountusd", "netamount"];
+const key = (heading: string) => heading.toLowerCase().replace(/[^a-z]/g, "");
+
+export function readBankFile(table: Table, name: string): BankFileRow[] {
+  const at = headerRow(table, heading => [...dates, ...amounts].includes(key(heading)));
+  const headers = headings(table, at).map(key);
   const column = (...labels: string[]) => headers.findIndex(header => labels.includes(header));
-  const date = column("date", "transactiondate", "postingdate", "posteddate");
-  const amount = column("amount", "amountusd", "netamount");
+  const date = column(...dates);
+  const amount = column(...amounts);
   const reference = column("reference", "referencenumber", "check", "checknumber", "checkno", "number");
   const description = column("description", "memo", "payee");
-  if (date < 0 || amount < 0) throw new Error(name + " needs Date and Amount columns.");
+  const lines = table.rows.slice(at + 1);
+  if (at < 0 || date < 0 || amount < 0) throw new Error(name + " needs Date and Amount columns.");
   if (!lines.length) throw new Error(name + " has no transaction rows.");
   return lines.map((row, index) => {
     const raw = row[amount] ?? "";
     const signed = raw.replace(/^\((.+)\)$/, "-$1").replace(/^(-?)\$\s*/, "$1");
     const valid = /^-?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(signed);
     const absolute = valid ? decimal(signed.replace(/^-/, "").replaceAll(",", ""), 2) : null;
-    if (absolute === null || !row[date]) throw new Error(`${name}, row ${index + 2} needs a date and a dollar amount.`);
+    if (absolute === null || !row[date]) throw new Error(`${name}, row ${table.numbers[at + 1 + index]} needs a date and a dollar amount.`);
     return {
       date: row[date], reference: row[reference] ?? "", description: row[description] ?? "",
       amount: signed.startsWith("-") ? -absolute : absolute,

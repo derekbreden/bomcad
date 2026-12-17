@@ -24,6 +24,7 @@ import { checkCorrection } from "./quoteCorrections";
 import { CorrectionTerms } from "./QuoteCorrection";
 import { normalizeOrderUnit, nonStock } from "./SalesQuoteModel";
 import { makeEntry, readInquiry, readQuoteSheet, type QuoteEntry } from "./SalesQuoteInput";
+import { readTableFile, spreadsheetFiles, tableText } from "../../lib/table/table";
 import type { QuoteSeed, QuoteStart, SalesCustomer, SalesItem, UnifiedQuoteRow } from "./SalesQuoteModel";
 import { QuoteLineDescription, QuoteLinePriceFields, QuoteLineUnit } from "./SalesLineFields";
 
@@ -292,7 +293,7 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
       <div className="sq-section">
         <h2>{isInquiry ? "Customer inquiry" : "Spreadsheet"}</h2>
         <label className="sq-field">
-          {isInquiry ? "Paste the customer’s message" : "Paste cells from Excel or Sheets, or open a CSV or TSV file"}
+          {isInquiry ? "Paste the customer’s message" : "Paste cells from Excel or Sheets, or open a spreadsheet"}
           <textarea className="input" rows={8} placeholder={sample} value={paste} data-testid="quote-paste"
             onChange={(e) => { setPaste(e.target.value); setError(""); }} />
         </label>
@@ -303,11 +304,11 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
         <div className="sq-actions">
           {!isInquiry && <label className="btn sq-file">
             <FileUp size={14} /> Open file
-            <input type="file" accept=".csv,.tsv,text/csv,text/tab-separated-values" onChange={async (event) => {
+            <input type="file" accept={spreadsheetFiles} onChange={async (event) => {
               const file = event.target.files?.[0];
               if (!file) return;
-              try { setPaste(await file.text()); setError(""); }
-              catch { setError("Couldn’t open this file. Try pasting the cells."); }
+              try { setPaste(tableText(await readTableFile(file))); setError(""); }
+              catch (err) { setError(err instanceof Error ? err.message : "Couldn’t open this file. Try pasting the cells."); }
             }} />
           </label>}
           <button className="btn-link" type="button" onClick={() => { setPaste(sample); setError(""); }}>Use example</button>

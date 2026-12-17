@@ -1,6 +1,7 @@
 import { useRef, useState, type FormEvent } from "react";
 import { formatMoney } from "../../lib/format";
 import { exportRowsToCsv } from "./components/booksExportUtils";
+import { readTableFile, spreadsheetFiles } from "../../lib/table/table";
 import { compareBankFiles, readBankFile, type BankFileRow } from "./bankFileComparison";
 import { moneyString } from "./receiptAmounts";
 
@@ -42,7 +43,7 @@ export function BankFileReview() {
     setReview(undefined);
     setError("");
     try {
-      const [statement, ledger] = await Promise.all([bank.text(), register.text()]);
+      const [statement, ledger] = await Promise.all([readTableFile(bank), readTableFile(register)]);
       const result = compareBankFiles(readBankFile(statement, bank.name), readBankFile(ledger, register.name));
       if (reading.current === sequence) setReview(result);
     } catch (issue) {
@@ -52,9 +53,9 @@ export function BankFileReview() {
 
   return <section className="bank-file-review">
     <form onSubmit={event => void compare(event)}>
-      <label>Bank statement CSV<input type="file" accept=".csv,text/csv" required
+      <label>Bank statement · CSV or Excel<input type="file" accept={spreadsheetFiles} required
         onChange={event => choose(event.currentTarget.files?.[0], setBank)}/></label>
-      <label>Check register CSV<input type="file" accept=".csv,text/csv" required
+      <label>Check register · CSV or Excel<input type="file" accept={spreadsheetFiles} required
         onChange={event => choose(event.currentTarget.files?.[0], setRegister)}/></label>
       <p>Use the same account and period. Include Date, Amount and a check or reference number if available. Use negative amounts for withdrawals.</p>
       <button className="btn btn-primary" type="submit" disabled={!bank || !register}>Compare files</button>
