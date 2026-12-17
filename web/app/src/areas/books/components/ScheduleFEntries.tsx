@@ -6,7 +6,7 @@ import { countOf, formatMoney, formatShortDate, parseDecimal } from "../../../li
 import { useAppState } from "../../../state/AppStateContext";
 import type { JournalEntryView } from "../../../types/domain";
 import { resolveRegisterPayeeAndMemo, type RegisterEntryWithPayee } from "./checkbookRecords";
-import { cleanCheckbookText, formatCheckbookRef, getHumanEntryDescription } from "./booksExportUtils";
+import { cleanCheckbookMemo, cleanCheckbookText, formatCheckbookRef, getHumanEntryDescription } from "./booksExportUtils";
 
 export interface AccountTrace {
   line: string;
@@ -53,12 +53,14 @@ function samplePostings(sample: Orchard, account: string, basis: Basis, dates: {
   return rows.sort((a, b) => b.entry.date.localeCompare(a.entry.date));
 }
 
-function JournalLines({ entry, account }: { entry: JournalEntryView; account: string }) {
+function JournalLines({ entry, account, description }: { entry: JournalEntryView; account: string; description?: string }) {
+  const summary = description?.toLowerCase().split(" · ") ?? [];
   return <dl>
     {entry.lines.map((line, i) => {
       const debit = parseDecimal(line.debit) > 0;
+      const memo = cleanCheckbookMemo(line.memo, line.account_name);
       return <div key={i} className={line.account === account ? "is-source" : undefined}>
-        <dt>{line.account} · {line.account_name}</dt>
+        <dt>{line.account} · {line.account_name}{memo && !summary.includes(memo.toLowerCase()) && <small>{memo}</small>}</dt>
         <dd className="num">{debit ? "Debit" : "Credit"} {formatMoney(debit ? line.debit : line.credit)}</dd>
       </div>;
     })}
@@ -70,25 +72,26 @@ function PostedEntry({ row, account }: { row: Posting; account: string }) {
   const reference = formatCheckbookRef(entry.reference).replace(/^CHK-/, "Check #");
   const { payee, memo } = resolveRegisterPayeeAndMemo(entry, entry.lines.filter(l => l.account === account));
   const description = memo?.replace(/^Pay AP Bill\s+/i, "Payment for bill ").replace(/\s*\(Check #\d+\)$/i, "");
+  const sourceRows = sources.map(source => ({ ...source, description: cleanCheckbookText(getHumanEntryDescription(source.entry)) }));
   return (
     <article className="report-posting">
       <small>{formatShortDate(entry.date, true)}{reference !== "—" && ` · ${reference}`}</small>
       <h3>{payee}<span className="num">{formatMoney(amount)}</span></h3>
       {description && <span className="cell-muted">{description}</span>}
-      {sources.map(({ entry: source, amount: applied }) => (
+      {sourceRows.map(({ entry: source, amount: applied, description }) => (
         <div className="posting-source" key={source.id}>
           <small>Original entry · {formatShortDate(source.date, true)}</small>
-          <div>{cleanCheckbookText(getHumanEntryDescription(source))}</div>
+          <div>{description}</div>
           {(sources.length > 1 || parseDecimal(applied) !== parseDecimal(source.total_debit)) &&
             <div>Included here · {formatMoney(applied)}</div>}
         </div>
       ))}
       <details>
         <summary>Journal lines</summary>
-        <JournalLines entry={entry} account={account} />
-        {sources.map(({ entry: source }) => <div key={source.id}>
+        <JournalLines entry={entry} account={account} description={description} />
+        {sourceRows.map(({ entry: source, description }) => <div key={source.id}>
           <small>Original entry · {formatShortDate(source.date, true)}</small>
-          <JournalLines entry={source} account={account} />
+          <JournalLines entry={source} account={account} description={description} />
         </div>)}
       </details>
     </article>
