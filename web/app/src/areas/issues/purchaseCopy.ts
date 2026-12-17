@@ -3,13 +3,13 @@ import { cost, currentApproval, total, type Offer } from "./purchase";
 
 export type PurchaseCopyAudience = "supplier" | "internal";
 
-function purchaseDocument(name: string, phone: boolean) {
+function purchaseDocument(name: string, responsive: boolean) {
   const page = document.implementation.createHTMLDocument(name);
   page.documentElement.lang = "en";
   const encoding = page.createElement("meta");
   encoding.setAttribute("charset", "utf-8");
   page.head.prepend(encoding);
-  if (phone) {
+  if (responsive) {
     const viewport = page.createElement("meta");
     viewport.name = "viewport";
     viewport.content = "width=device-width, initial-scale=1";
@@ -22,6 +22,11 @@ function purchaseDocument(name: string, phone: boolean) {
     "h1{font-size:28px;line-height:1.15;margin:28px 0}h2{font-size:20px;margin-bottom:5px}",
     "p{margin:4px 0 16px;white-space:pre-wrap}section{display:flex;justify-content:space-between;gap:16px;padding:12px 0;border-bottom:1px solid #c8d3d2}",
     "section:last-of-type{font-size:22px;font-weight:650;color:#14564d}footer{border-top:1px solid #c8d3d2;margin-top:40px;padding-top:12px}",
+    ...(responsive ? [
+      "section{align-items:baseline;flex-wrap:wrap;row-gap:4px}",
+      "section span{flex:1 1 8em;min-width:0}",
+      "section strong{flex:none;margin-inline-start:auto;white-space:nowrap}",
+    ] : []),
     "@media print{body{margin:0;padding:0}}",
   ].join("");
   page.head.append(style);

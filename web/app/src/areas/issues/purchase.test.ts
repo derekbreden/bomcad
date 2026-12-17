@@ -27,6 +27,7 @@ describe("Capital purchases", () => {
     const html = localPurchaseCopy("Replace the lift", offer, 1000000, decision, reason);
     const page = new DOMParser().parseFromString(html, "text/html");
     expect(page.head.querySelector('meta[name="viewport"]')?.getAttribute("content")).toContain("width=device-width");
+    expect(page.head.querySelector("style")?.textContent).toMatch(/section strong\{[^}]*white-space:nowrap/);
     for (const fact of ["MK-402", "$9,750.00", "$500.00", "$10,250.00", "$10,000.00", "Over budget", "$250.00", decision, reason]) {
       expect(page.body.textContent).toContain(fact);
     }
@@ -117,6 +118,7 @@ describe("Capital purchases", () => {
     expect(proposal.quote).toBe("CF-1057");
     const supplierCopy = purchaseCopy(original, original, true)!;
     expect(supplierCopy).not.toMatch(/CF-1057|Private decision|Available before approval|Available after approval/);
+    expect(supplierCopy).not.toContain("white-space:nowrap");
     const internalCopy = purchaseCopy(original, original, true, "internal")!;
     for (const fact of ["CF-1048", "Private decision", "Fleet equipment", "$5,000.00", "$200.00"]) {
       expect(internalCopy).toContain(fact);
