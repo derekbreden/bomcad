@@ -27,21 +27,26 @@
 <main id="content" class="wrap tone-books">
   <header class="tour-intro">
     <p class="crumbs"><a href="../books/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="../brand/studios.svg#books"/></svg>Bomcad Books</a><span>/</span>Service invoices and unpaid balances</p>
-    <h1>Invoice the visits your crew finished</h1>
-    <p class="lead">Start from completed work, check the amount and payment terms, and review the invoice. Find unpaid balances when you follow up.</p>
-    <div class="actions record-options"><div>
-            <a class="button" href="../try/?studio=books&amp;start=billing#books/money-in?tab=invoices">Try a completed visit</a>
-            <p class="free">Temporary records in your browser.</p>
-          </div></div>
-    <div class="actions">
-      <details class="workspace-entry">
-      <summary>Open in your workspace</summary>
+    <h1>Invoices for recurring service visits</h1>
+    <p class="lead">Find an invoice you sent or bill a completed visit.</p>
+    <div class="actions record-options">
+      <div>
+        <details class="workspace-entry">
+      <summary>Find a sent invoice in Bomcad</summary>
       <form data-workspace-route="books/money-in?tab=invoices" data-workspace-start="billing" data-workspace-studio="books">
         <label>Workspace address <input name="address" type="text" inputmode="url" placeholder="shop.example.com" required></label>
         <button type="submit" class="button">Open workspace</button>
         <span role="status"></span>
       </form>
     </details>
+        <p class="free">Use the Bomcad workspace where it was sent. For an invoice sent elsewhere, open that app’s invoice history.</p>
+      </div>
+    </div>
+    <div class="actions record-options">
+      <div>
+        <a class="button" href="../try/?studio=books&amp;start=billing#books/money-in?tab=invoices">Draft a sample invoice</a>
+        <p class="free">Temporary records in your browser.</p>
+      </div>
       <a class="text-link" href="../?studio=books&amp;start=billing#get">Get the desktop app</a>
     </div>
   </header>

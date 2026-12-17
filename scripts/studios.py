@@ -179,16 +179,26 @@ def try_it(key):
     link = "../" + trial(key)
     action = STARTS[key]["action"]
     button = f'<a class="button" href="{link}">{escape(action)} <span aria-hidden="true">→</span></a>'
-    if key in ("billing", "capex"):
-        label, note, setup = {
-            "billing": ("Try a completed visit", "Temporary records in your browser.", "Get the desktop app"),
-            "capex": ("Open the lift request", "Temporary sample records with downloadable copies.", "Set up Bomcad"),
-        }[key]
-        sample = record_options([(link, label, note)])
+    if key == "billing":
+        return f'''<div class="actions record-options">
+      <div>
+        {workspace_entry(key, summary="Find a sent invoice in Bomcad")}
+        <p class="free">Use the Bomcad workspace where it was sent. For an invoice sent elsewhere, open that app’s invoice history.</p>
+      </div>
+    </div>
+    <div class="actions record-options">
+      <div>
+        <a class="button" href="{link}">Draft a sample invoice</a>
+        <p class="free">Temporary records in your browser.</p>
+      </div>
+      <a class="text-link" href="../{invitation(key)}#get">Get the desktop app</a>
+    </div>'''
+    if key == "capex":
+        sample = record_options([(link, "Open the lift request", "Temporary sample records with downloadable copies.")])
         return sample + f'''
     <div class="actions">
       {workspace_entry(key)}
-      <a class="text-link" href="../{invitation(key)}#get">{setup}</a>
+      <a class="text-link" href="../{invitation(key)}#get">Set up Bomcad</a>
     </div>'''
     if key == "inventory":
         copy = link.replace("#", "&amp;stock-copy#", 1)
@@ -448,7 +458,10 @@ def tour_page(slug):
     key = tour.studio
     studio = STUDIOS[key]
     start = tour.start or key
-    lead = tour.summary
+    heading, lead = tour.heading, tour.summary
+    if slug == "service-invoices":
+        heading = "Invoices for recurring service visits"
+        lead = "Find an invoice you sent or bill a completed visit."
     if tour.tool and not tour.steps:
         return f"""<main id="content" class="tool-page">
   <header class="tool-intro">
@@ -534,7 +547,7 @@ def tour_page(slug):
     entry_html = f"\n    {entry}" if entry else ""
     intro = f"""<header class="tour-intro">
     <p class="crumbs"><a href="../{key}/">{icon(key, "../")}Bomcad {studio.name}</a><span>/</span>{escape(tour.title)}</p>
-    <h1>{escape(tour.heading)}</h1>
+    <h1>{escape(heading)}</h1>
     <p class="lead">{escape(lead)}</p>{entry_html}
   </header>"""
     sections = []
