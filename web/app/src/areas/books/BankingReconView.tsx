@@ -1,6 +1,6 @@
 import { chartAccount, paymentRoles } from "./components/PostingAccountSelect";
 import { useRegisterAccounts } from "./components/useRegisterAccounts";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import {
@@ -182,6 +182,7 @@ export function BankingReconView() {
     liveAuthenticated,
     authUser,
     setAuthModalOpen,
+    navigate,
     inspect,
     inspected,
     inspectorOpen,
@@ -206,6 +207,8 @@ export function BankingReconView() {
   const [request, setRequest] = useState<BankRecordLink | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedRegisterId, setSelectedRegisterId] = useState<string | null>(null);
+  const matchLookup = useRef<AbortController | null>(null);
+  useEffect(() => () => matchLookup.current?.abort(), [activeTenant, activeCompany, selectedAccount, selectedId, activeTab, inspectorOpen]);
   const [submitting, setSubmitting] = useState(false);
 
   // Checkbook Register filters, pagination, quick-entry & action drawers
@@ -754,7 +757,46 @@ export function BankingReconView() {
     });
   };
 
+  async function openMatchedEntry(line: BankFeedLine, journalId: string) {
+    matchLookup.current?.abort();
+    const lookup = new AbortController();
+    matchLookup.current = lookup;
+    const { account } = line;
+    try {
+      const register = await findBankRecord(activeTenant, activeCompany,
+        { kind: "register", account, id: journalId }, [account], lookup.signal);
+      if (lookup.signal.aborted) return;
+      const bankRecord = await findBankRecord(activeTenant, activeCompany,
+        { kind: "feed", account, id: line.id }, [account], lookup.signal);
+      if (lookup.signal.aborted) return;
+      if (bankRecord?.kind !== "feed" || bankRecord.line.matchedJournalId !== journalId) {
+        void queryClient.invalidateQueries({ queryKey: ["books-statements", activeTenant, activeCompany, account] });
+        if (bankRecord?.kind === "feed") {
+          inspectFeedLine(bankRecord.line);
+          pushToast({ tone: "warn", title: bankRecord.line.matchedJournalId
+            ? "This match has changed. Check the updated entry."
+            : "This bank transaction is no longer matched." });
+        } else {
+          clearInspected();
+          setSelectedId(null);
+          pushToast({ tone: "warn", title: "This bank transaction couldn’t be found in this account." });
+        }
+        return;
+      }
+      if (register?.kind !== "register") {
+        pushToast({ tone: "warn", title: "The matched entry couldn’t be found in this account." });
+        return;
+      }
+      navigate(bankingRecordPath("register", register.entry.id, account));
+    } catch (error) {
+      if (!lookup.signal.aborted) reportApiError("Open matched entry", error);
+    } finally {
+      if (matchLookup.current === lookup) matchLookup.current = null;
+    }
+  }
+
   const inspectFeedLine = (line: BankFeedLine) => {
+    const { matchedJournalId } = line;
     setSelectedId(line.id);
     inspect({
       id: line.id,
@@ -774,11 +816,13 @@ export function BankingReconView() {
             { label: "Account", value: line.account, mono: true },
             { label: "Amount", value: formatMoney(line.amount), mono: true },
             { label: "Memo", value: line.memo || "—" },
-            ...(line.matchedJournalId
-              ? [{ label: "Matched Journal", value: line.matchedJournalId, mono: true }]
-              : []),
+            ...(matchedJournalId ? [{ label: "Matched Journal", value: matchedJournalId, mono: true }] : []),
             ...(line.suggestedRule ? [{ label: "Suggestion", value: line.suggestedRule }] : []),
           ],
+          ...(liveAuthenticated && matchedJournalId && { actions: [{
+            label: "Open matched entry",
+            onClick: () => void openMatchedEntry(line, matchedJournalId),
+          }] }),
         },
       ],
     });

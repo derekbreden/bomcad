@@ -4,6 +4,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { AppStateProvider, useAppState } from "../../state/AppStateContext";
 import { Sidebar } from "../../components/Sidebar";
+import { PropertiesInspector } from "../../components/PropertiesInspector";
 import { getUserInitials } from "../../components/Topbar";
 import { ToastStack } from "../../components/ToastStack";
 import { BankingReconView } from "./BankingReconView";
@@ -561,6 +562,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
 
   it("BankingReconView switches accounts (2050/2310), imports with format+raw_content+source_label (NOT content_base64), and sends line_id on match/unmatch", async () => {
     const requests: CapturedRequest[] = [];
+    let matchedEntryAvailable = false;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
       const method = init?.method ?? "GET";
@@ -619,6 +621,14 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
           },
         });
       }
+      if (url.pathname.endsWith("/finance/journal")) {
+        const entries = matchedEntryAvailable && url.searchParams.get("q") === "JE-490" ? [{
+          id: "JE-490", date: "2026-06-08", description: "Wire settlement", reference: "WIRE-490",
+          account_delta: "1500.00", running_balance: "1500.00", cleared_on: "2026-06-08",
+          lines: [{ account: "2050", account_name: "Chase Business Card", debit: "1500.00", credit: "0.00", memo: "Wire settlement" }],
+        }] : [];
+        return jsonResp({ ok: true, data: { entries, total: entries.length } });
+      }
       if (url.pathname.endsWith("/books/op/books.statements.import")) {
         return jsonResp({ ok: true, data: { imported_count: 2 } });
       }
@@ -631,7 +641,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       return jsonResp({ ok: true, data: {} });
     });
 
-    const { container } = renderLiveView("callahan-farm", "ag_farm", <BankingReconView />);
+    const { container } = renderLiveView("callahan-farm", "ag_farm", <><BankingReconView /><PropertiesInspector /></>);
 
     // Default Screen 1 is Checkbook Register; switch to Bank Feed & Recon tab to test statement matching
     expect(screen.getByTestId("tab-checkbook-register")).toHaveAttribute("aria-selected", "true");
@@ -654,6 +664,25 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
           (r.body as Record<string, unknown>)?.account_code === "2050",
       ),
     ).toBe(true);
+
+    fireEvent.click(screen.getByText("Matched Wire Deposit"));
+    const inspector = await screen.findByTestId("properties-inspector");
+    fireEvent.click(within(inspector).getByRole("button", { name: "Open matched entry" }));
+    await screen.findByText("The matched entry couldn’t be found in this account.");
+    expect(within(inspector).getByText("Bank Statement Line")).toBeVisible();
+    expect(screen.getByTestId("tab-bank-feed-recon")).toHaveAttribute("aria-selected", "true");
+    matchedEntryAvailable = true;
+    fireEvent.click(within(inspector).getByRole("button", { name: "Open matched entry" }));
+    await screen.findByText("Checkbook Register Entry");
+    expect(screen.getByTestId("inspector-record-id")).toHaveTextContent("JE-490");
+    expect(acctSelect).toHaveValue("2050");
+    expect(requests.some(request => {
+      const params = new URLSearchParams(request.search);
+      return request.path.endsWith("/finance/journal") && params.get("company") === "US01" &&
+        params.get("account") === "2050" && params.get("q") === "JE-490";
+    })).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Close Properties Inspector" }));
+    fireEvent.click(screen.getByTestId("tab-bank-feed-recon"));
 
     // Upload CSV statement into 2050 -> assert exact C9 payload (format + raw_content + source_label, NO content_base64)
     const csvContent = "Date,Description,Amount\n2026-06-11,Frontier Diesel,-182.40\n";
