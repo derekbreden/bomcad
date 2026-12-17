@@ -3,7 +3,7 @@
   "$id": "https://bomcad.com/contracts/events_v2.json",
   "title": "Bomcad EventEnvelope Canonical Catalog",
   "description": "Canonical catalog of EventEnvelope structure, aggregate_type, and event_type across Master, Finance/Books, Banking, Ledger (including 541/543 outside processing and bar remnants), MRP, Procure, Ops, MES, Quality, Maintenance, ECM/ETO/Field/CAD, Sales/Quotes, Proposals, and Integrations/Migrations.",
-  "contract_version": "2.4.34",
+  "contract_version": "2.4.35",
   "schema_version": 2,
   "storage_architecture": {
     "primary": "database_per_tenant_sqlite_wal",

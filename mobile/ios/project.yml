@@ -26,7 +26,7 @@ targets:
       base:
         PRODUCT_NAME: BomcadMobile
         PRODUCT_BUNDLE_IDENTIFIER: com.bomcad.ios.app
-        MARKETING_VERSION: "2.4.34"
+        MARKETING_VERSION: "2.4.35"
         CURRENT_PROJECT_VERSION: "1"
         TARGETED_DEVICE_FAMILY: "1,2"
         SUPPORTS_MACCATALYST: NO
