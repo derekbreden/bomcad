@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "npm --prefix ../../web/app run dev",
     "devUrl": "http://127.0.0.1:5173",
-    "beforeBuildCommand": "npm --prefix ../../web/app run build",
+    "beforeBuildCommand": "npm --prefix ../../web/app run build -- --mode desktop",
     "frontendDist": "../../../web/app/dist"
   },
   "app": {

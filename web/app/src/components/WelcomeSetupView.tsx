@@ -6,7 +6,7 @@ import { StudioIcon } from "./StudioIcon";
 import { useServerStatus } from "../api/useServerStatus";
 import { forgetInvitation, invitation } from "../lib/invitation";
 import { supportAddress } from "./WriteToDerek";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, ArrowRight, Box, Building2, Cpu, Factory, KeyRound, ShoppingBasket, Sprout, Truck } from "lucide-react";
 import { bomcadApi, formatApiError, getStoredBearerToken, setStoredBearerToken } from "../api/client";
@@ -16,6 +16,8 @@ import { returnPage } from "../lib/returnPage";
 import { hasSalesWorkspaceCopy, salesWorkspaceTenant } from "../lib/salesWorkspaceTransfer";
 import { hasExplicitInitialRoute, useAppState } from "../state/AppStateContext";
 import { YourNameField } from "./YourNameField";
+import { ModelPreview } from "../areas/engineering/ModelPreview";
+import { previewFormats } from "../areas/engineering/modelFile";
 import type { BusinessProfile, TenantSummary } from "../types/domain";
 
 export interface WelcomeSetupViewProps {
@@ -66,6 +68,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
   const queryClient = useQueryClient();
   const {
     authUser,
+    theme,
     needsSetup,
     setNeedsSetup,
     hydrateAuthSession,
@@ -85,6 +88,9 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
   const [authError, setAuthError] = useState<string | null>(null);
 
   const [path, setPath] = useState<StartPath>("choose");
+  const modelAction = useRef<HTMLButtonElement>(null);
+  const modelPicker = useRef<HTMLInputElement>(null);
+  const [model, setModel] = useState<File>();
   const [companyName, setCompanyName] = useState("");
   const [first, setFirst] = useState(() => requestedStart(new URLSearchParams(window.location.search)));
   const [invoiceSetup, setInvoiceSetup] = useState<"short" | "full">();
@@ -102,6 +108,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
   const authMode = String(serverStatusQuery.data?.auth_mode ?? "").trim().toLowerCase();
   const teamServer =
     (authMode !== "" && authMode !== "local_single_owner") || serverStatusQuery.data?.loopback_enabled === false;
+  const canOpenLocalModel = authUser?.localOwner === true && !hosted && !teamServer;
   const invoiceNameOnly = invoiceSetup === "short" && first?.id === "billing" && chosenProfile === undefined
     && authMode === "local_single_owner" && !hosted && !teamServer;
 
@@ -369,17 +376,33 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
           <>
             {authUser && !authUser.display_name && <YourNameField />}
             <div className="welcome-first-tasks">
-              {firstTasks.map(start => (
-                <button type="button" key={start.id} className="sample-card" onClick={() => {
-                  setFirst(start);
-                  setInvoiceSetup(start.id === "billing" ? "short" : undefined);
-                  setPath("own");
-                }}>
-                  <StudioIcon id={studioFor(start.page)?.id ?? "bom"} size={30} />
-                  <span>{start.action}</span>
-                  <ArrowRight size={15} />
-                </button>
-              ))}
+              {firstTasks.map(start => {
+                const opensModel = start.id === "cad" && canOpenLocalModel;
+                return (
+                  <button type="button" key={start.id} className="sample-card" ref={opensModel ? modelAction : undefined}
+                    onClick={() => {
+                      if (opensModel) {
+                        modelPicker.current?.click();
+                        return;
+                      }
+                      setFirst(start);
+                      setInvoiceSetup(start.id === "billing" ? "short" : undefined);
+                      setPath("own");
+                    }}>
+                    <StudioIcon id={studioFor(start.page)?.id ?? "bom"} size={30} />
+                    <span>{start.action}</span>
+                    <ArrowRight size={15} />
+                  </button>
+                );
+              })}
+              {canOpenLocalModel && (
+                <input type="file" ref={modelPicker} accept={previewFormats} hidden aria-label="Open a model on this device"
+                  onChange={event => {
+                    const file = event.currentTarget.files?.[0];
+                    if (file) setModel(file);
+                    event.currentTarget.value = "";
+                  }} />
+              )}
             </div>
             <div className="welcome-start-links">
               <button type="button" className="btn-link" data-testid="onboarding-choice-own" onClick={() => {
@@ -393,6 +416,10 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
               </button>
             </div>
             <p className="welcome-note">{where}</p>
+            {model && <ModelPreview file={model} theme={theme} choosePart onClose={() => {
+              setModel(undefined);
+              modelAction.current?.focus();
+            }} />}
           </>
         )}
 
