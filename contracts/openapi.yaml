@@ -7118,7 +7118,7 @@ components:
       type: apiKey
 info:
   title: Bomcad HTTP API
-  version: "2.4.33"
+  version: "2.4.34"
 openapi: "3.1.0"
 paths:
   /api/auth/login:
