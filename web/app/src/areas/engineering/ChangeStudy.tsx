@@ -323,16 +323,18 @@ export function ChangeStudy({ bom, selected, initialMovingSolid, data: input, so
   const clearance = model && !plate ? <LinkedModelSpacing key={[model.file_id, source, target, qty].join("/")} file={model}
     pair={pair} initialMovingSolid={openBracket}
     recorded={measurement || undefined} saved={layout} onChange={setMeasurement} /> : null;
+  const briefWithMaterials = !!(openBracket && clearance);
+  const briefAction = <button type="button" className="btn study-save" disabled={!canUseStudy} onClick={saveBrief}
+    title="Save brief" aria-label="Save brief">
+    <Download size={14} /><span>Save brief</span>
+  </button>;
 
   return (
     <DrawerModal open title="Preview change" subtitle={[describe(bom.parent_item_id, data), location].join(" · ")}
       width="lg" onClose={onClose} footer={quoteMode ? undefined : showOptions ? <>
         <button className="btn" type="button" onClick={() => setComparing(false)}>Keep {countOf(requested, "unit")}</button>
       </> : <>
-        <button type="button" className="btn study-save" disabled={!canUseStudy} onClick={saveBrief}
-          title="Save brief" aria-label="Save brief">
-          <Download size={14} /><span>Save brief</span>
-        </button>
+        {!briefWithMaterials && briefAction}
         {inBrowserSample && <a className="btn" target="_blank" rel="noreferrer" href="../?studio=bom&start=change#get">Use my own parts</a>}
         {canDraft && !plate && <button type="button" className={canQuote ? "btn" : "btn btn-primary"} disabled={!ready}
           onClick={draftEco}><GitBranch size={14} /> Draft ECO</button>}
@@ -460,6 +462,7 @@ export function ChangeStudy({ bom, selected, initialMovingSolid, data: input, so
               </tr>)}</tbody>
           </table>}
         </section>}
+        {briefWithMaterials && !showOptions && <div className="study-brief-actions">{briefAction}</div>}
         {!showOptions && fields && valid && proposed && <StudyPricing {...fields} showSetup={!!plate}
           suggested={suggested} description={wording ?? suggested} onDescription={setWording} />}
         <section>

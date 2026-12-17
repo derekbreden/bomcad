@@ -153,6 +153,8 @@
 .study-terms small { font-size: 13px; color: var(--accent-ink); }
 .study-terms .study-loss :is(strong, small), .study-price-warning { color: var(--warn-ink); }
 .study-save { margin-right: auto; }
+.study-brief-actions { display: flex; }
+.study-brief-actions .study-save { min-height: 44px; }
 .study-model {
   padding: 12px 0;
   border-block: 1px solid var(--line-subtle);
@@ -193,7 +195,7 @@
 @media (max-width: 540px) {
   .study-terms { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 10px; }
   .study-terms strong { font-size: 15px; }
-  .study-save span { display: none; }
+  .modal-footer .study-save span { display: none; }
   .modal-footer:has(.study-quote) { flex-wrap: wrap; gap: 6px; padding-inline: 10px; }
   .modal-footer:has(.study-quote) .btn { padding-inline: 8px; min-height: 36px; }
   .change-study { gap: 12px; }
