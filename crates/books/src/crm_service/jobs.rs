@@ -191,6 +191,8 @@ pub struct CompleteVisit {
 pub struct Job {
     pub revision: u64,
     pub visit: RouteVisit,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crew_key: Option<&'static str>,
     pub name: String,
     pub customer: String,
     pub location: String,
@@ -835,6 +837,23 @@ pub fn list_jobs(ws: &BooksWorkspace) -> ErpResult<Vec<Job>> {
     let mut jobs = Vec::new();
     let currency = ws.currency();
     let (visits, versions) = visit_snapshot(ws)?;
+    let sparkline_sample = visits
+        .iter()
+        .any(|visit| visit.crew_id.as_deref() == Some("CREW-NORTH"))
+        && ws
+            .store()
+            .query(&EventFilter {
+                company: Some(ws.company().clone()),
+                aggregate_type: Some("company".into()),
+                aggregate_id: Some(ws.company().to_string()),
+                event_type: Some("company.created".into()),
+                limit: Some(1),
+                ..EventFilter::default()
+            })?
+            .first()
+            .is_some_and(|event| {
+                event.payload["sample_workspace"].as_str() == Some("local_service")
+            });
     for visit in visits {
         let Some(customer) = customers.get(&visit.customer_id) else {
             continue;
@@ -870,6 +889,8 @@ pub fn list_jobs(ws: &BooksWorkspace) -> ErpResult<Vec<Job>> {
         let tax_amount = round_ccy(taxable * rate, currency);
         jobs.push(Job {
             revision: versions[&visit.visit_id],
+            crew_key: (sparkline_sample && visit.crew_id.as_deref() == Some("CREW-NORTH"))
+                .then_some("North crew"),
             name,
             customer: customer.name.clone(),
             terms_days: customer.payment_terms_days,

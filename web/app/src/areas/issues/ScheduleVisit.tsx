@@ -269,7 +269,7 @@ export function ScheduleVisit({ work, previous, callback, sale, onClose, onSaved
           <button className="btn-link" type="button" onClick={() => setEnd(end === undefined ? last ?? "" : undefined)}>
             {end === undefined ? "Set an end date" : "Set a visit count"}</button>
         </div>}
-        <CrewField crews={work.crews} initial={previous?.visit.crew_id ?? crew} placeholder="Person or crew" disabled={busy} />
+        <CrewField crews={work.crews} crewKeys={work.crewKeys} initial={previous?.visit.crew_id ?? crew} placeholder="Person or crew" disabled={busy} />
         <label className="field">Crew instructions<textarea className="textarea" name="instructions" rows={2} defaultValue={initialCadence ? previous?.visit.appointment?.crew_instructions : undefined} /></label>
         <details>
           <summary>Private visit notes</summary>

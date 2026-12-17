@@ -58,7 +58,7 @@ export function EditVisit({ work, job, onClose, assigning }: { work: Work; job: 
       onSubmit={e => { e.preventDefault(); void save(new FormData(e.currentTarget)); }}>
       <label className="field">Visit date<input className="input" type="date" name="date" defaultValue={visit.visit_date} required disabled={busy} /></label>
       <label className="field">Start time (optional)<input className="input" type="time" name="time" defaultValue={visit.appointment?.start_time?.slice(0,5)} disabled={busy} /></label>
-      <CrewField crews={work.crews} initial={visit.crew_id} required={assigning} disabled={busy} />
+      <CrewField crews={work.crews} crewKeys={work.crewKeys} initial={visit.crew_id} required={assigning} disabled={busy} />
       <label className="field">Crew instructions<textarea className="textarea" name="instructions" rows={3} defaultValue={visit.appointment?.crew_instructions} disabled={busy} /></label>
       {stale ? <div className="work-note" role="alert">
         <strong className="work-hold">This visit changed. Your edits are unsaved.</strong>

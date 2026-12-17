@@ -95,6 +95,7 @@ export interface Visit {
 export interface Job {
   revision: number;
   visit: Visit;
+  crew_key?: string;
   name: string;
   customer: string;
   location: string;
@@ -167,7 +168,14 @@ export function useWork() {
   const caps = useCapabilities();
   const queryClient = useQueryClient();
   const jobs = useJobs();
-  const crews = [...new Set(jobs.data?.flatMap(({ visit }) => visit.crew_id ? [visit.crew_id] : []))].sort();
+  const storedCrews = new Set<string>();
+  const crewKeys = new Map<string, string>();
+  for (const { visit, crew_key } of jobs.data ?? []) {
+    if (!visit.crew_id) continue;
+    storedCrews.add(visit.crew_id);
+    if (crew_key) crewKeys.set(visit.crew_id, crew_key);
+  }
+  const crews = [...storedCrews].sort();
   const projects = useQuery({
     queryKey: ["issues", activeTenant, "projects"],
     queryFn: () => workBoard.listProjects(activeTenant),
@@ -210,7 +218,7 @@ export function useWork() {
     }
   };
   return {
-    tenant: activeTenant, company: activeCompany, jobs, crews, projects, refresh, openBoard, openProject, reviewInvoice, crewNotes,
+    tenant: activeTenant, company: activeCompany, jobs, crews, crewKeys, projects, refresh, openBoard, openProject, reviewInvoice, crewNotes,
     canEditIssues: inBrowserSample || !caps.is_agent && caps.can_write_draft,
     canSchedule: inBrowserSample || !caps.is_agent && (caps.can_write_sales || caps.can_post_invoice || caps.can_post_journal),
     canFinish: inBrowserSample || !caps.is_agent && caps.can_post_journal,

@@ -153,7 +153,7 @@ function ChangeVisits({ season, work, close }: { season: Season; work: Work; clo
         {Object.entries(actions).map(([key,label]) => <option key={key} value={key}>{label}</option>)}
       </select></label>
       {action === "assign" && <div className="form-grid">
-        <CrewField crews={work.crews} initial={crew} label="New crew" empty="Keep each crew" disabled={busy} onChange={setCrew} />
+        <CrewField crews={work.crews} crewKeys={work.crewKeys} initial={crew} label="New crew" empty="Keep each crew" disabled={busy} onChange={setCrew} />
         <label className="field">New start time<input className="input" type="time" disabled={busy} value={time} onChange={e => setTime(e.target.value)} /></label>
       </div>}
       <label className="field">Reason · private<input className="input" value={reason} maxLength={300} disabled={busy}
