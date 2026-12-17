@@ -1,7 +1,7 @@
 import { PriceTags } from "./PriceTags";
 import { priceUnit, unitOptions } from "../../lib/stockUnits";
 import { sampleCompanies } from "../../lib/studios";
-import { inBrowserSample } from "../../lib/browserSample";
+import { inBrowserSample, personalStockCompany } from "../../lib/browserSample";
 import { saveStockCopy, wantsStockCopy } from "../../lib/stockCopy";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -677,9 +677,10 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   const canPostStock = !inBrowserSample && (!isLiveServerConnected || caps.can_post_stock);
   const canCount = liveAuthenticated && canPostStock && !caps.is_agent;
   const canAddItem = inBrowserSample || (canCount && (caps.can_edit_engineering_master || caps.is_admin));
+  const personalCopy = inBrowserSample && activeTenant === personalStockCompany.slug;
   const canSellHere = inBrowserSample ? activeTenant === sampleCompanies.smb_general.slug
     : liveAuthenticated && canTakePayment(caps);
-  const canHold = inBrowserSample ? canSellHere : liveAuthenticated && caps.can_write_sales && !caps.is_agent;
+  const canHold = inBrowserSample ? canSellHere || personalCopy : liveAuthenticated && caps.can_write_sales && !caps.is_agent;
   const [selling, setSelling] = useState<(CounterItem & { hold?: boolean; credit?: AvailableCredit }) | null>(null);
   const [benchPart, setBenchPart] = useState<string>();
   const [tagPart, setTagPart] = useState<string>();
@@ -4144,7 +4145,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                       });
                       const sell: RowActionItem | undefined = inBrowserSample || (liveAuthenticated && caps.can_write_sales && !caps.is_agent)
                         ? {
-                            label: counter && waitingPart === row.partId ? "Check payment" : "Sell",
+                            label: personalCopy ? "Customer order" : counter && waitingPart === row.partId ? "Check payment" : "Sell",
                             testId: `shelf-sell-${row.partId}`,
                             title: counter ? `Sell ${row.name} at the counter` : `Start a sales order for ${row.name}`,
                             onClick: () => {
@@ -4160,22 +4161,25 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                         onClick: () => singleOrder ? openShelfOrder(singleOrder) : inspectShelfRow(row),
                       } : undefined;
                       const unavailable = counter && row.available <= 0 && waitingPart !== row.partId;
-                      const counterAction = pickup && waitingPart !== row.partId ? openOrders : unavailable ? undefined : sell;
                       const hold: RowActionItem | undefined = canHold && stockedItem && row.available > 0 ? {
-                        label: "Hold", title: "Hold for pickup", testId: `shelf-hold-${row.partId}`, onClick: () => atCounter(true),
+                        label: personalCopy ? "Hold for pickup" : "Hold", title: "Hold for pickup",
+                        testId: `shelf-hold-${row.partId}`, onClick: () => atCounter(true),
                       } : undefined;
+                      const pickupOrder = personalCopy ? hold : undefined;
+                      const counterAction = pickup && waitingPart !== row.partId ? openOrders
+                        : unavailable ? undefined : pickupOrder ?? sell;
                       const bench = benchTransfer(row);
                       const benchAction: RowActionItem | undefined = bench ? {
                         label: bench.kept ? "Put back" : "Set aside", testId: `shelf-bench-${row.partId}`,
                         onClick: () => setBenchPart(row.partId),
                       } : undefined;
-                      const formerPrimary = hold && (!primary || (activeTenantProfile === "smb_general" && !row.isManufactured))
+                      const formerPrimary = !pickupOrder && hold && (!primary || (activeTenantProfile === "smb_general" && !row.isManufactured))
                         ? hold : primary;
                       const front = benchAction ?? formerPrimary;
                       if (benchAction && formerPrimary) overflow.push(formerPrimary);
-                      if (hold && primary) overflow.push(formerPrimary === hold ? primary : hold);
+                      if (!pickupOrder && hold && primary) overflow.push(formerPrimary === hold ? primary : hold);
                       const blocked = row.blocked - Number(bench?.kept?.quantity ?? 0);
-                      if (pickup && sell && !counter) overflow.push(sell);
+                      if ((pickup || pickupOrder) && sell && !counter) overflow.push(sell);
                       if (!pickup && openOrders) overflow.push(openOrders);
                       if (price) overflow.push(priceTagAction(row.partId));
                       const topTransferRec = mpPart?.transfer_recommendations?.[0] ?? null;

@@ -48,7 +48,12 @@ counted twelve and set seven aside. She [reopened five available](evidence/inven
 She entered a test cost to record opening stock and kept the sheet for shift changes.
 A separate browser check put the seven back and made a $63 pickup order in that copy.
 [The reopened shelf](evidence/inventory-search/personal-order-after-reopen.png) kept twelve
-on hand, seven for Leah and five available. The example and personal copies reopened
+on hand, seven for Leah and five available. A reader first put the pickup details
+in the location field. The full order asked for a shipping plant and credit terms.
+With a purchase invoice in hand, a fresh reader used [Hold for pickup](evidence/inventory-search/pickup-hold-entry.png)
+to record Leah, seven tubes and the pickup date and terms. A browser check reopened
+the unpaid order and verified five available. A separate reader [left at opening unit cost](evidence/inventory-search/count-needs-purchase-cost.png)
+when she had no invoice to price the count. The example and personal copies reopened
 separately. Shared access still takes a team workspace.
 
 | Search | First useful result the reader reached | Next check |
