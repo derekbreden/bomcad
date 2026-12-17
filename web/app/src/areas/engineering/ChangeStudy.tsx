@@ -23,10 +23,13 @@ import { BatchComparison } from "./BatchComparison";
 import { batchPlan, initialSizes, type BatchSources } from "./batchOptions";
 import { batchPrice, batchSize, quoteStudyKey, type PriceChoice, type QuoteStudy } from "./quoteStudy";
 import { StudyPricing } from "./StudyPricing";
+import { SupplierQuotePreview } from "./SupplierQuotePreview";
 import { changeIdentity, StudyReview, useRestoredStudy } from "../issues/StudyReview";
 import { fitProblem } from "../issues/engineeringReview";
 import type { MachineTime } from "./machineTime";
 import "./changeStudy.css";
+
+const supplierQuote = "#supplier-quote";
 
 export const monitorMountExample = {
   bom: "BOM-SP-UNIT-01",
@@ -150,6 +153,7 @@ export function ChangeStudy({ bom, selected, initialMovingSolid, data: input, so
   const original = components[source] ?? components[0];
   const part = original.component_item_id;
   const [substitute, setSubstitute] = useState(restored?.proposedPart ?? "");
+  const [quoteMode, setQuoteMode] = useState(false);
   const [enteredQty, setEnteredQty] = useState(restored?.proposedQty);
   const [batch, setBatch] = useState(String(restored?.quantity ?? proposal?.quantity ?? buildQty));
   const [comparing, setComparing] = useState(false);
@@ -317,7 +321,7 @@ export function ChangeStudy({ bom, selected, initialMovingSolid, data: input, so
 
   return (
     <DrawerModal open title="Preview change" subtitle={[describe(bom.parent_item_id, data), location].join(" · ")}
-      width="lg" onClose={onClose} footer={showOptions ? <>
+      width="lg" onClose={onClose} footer={quoteMode ? undefined : showOptions ? <>
         <button className="btn" type="button" onClick={() => setComparing(false)}>Keep {countOf(requested, "unit")}</button>
       </> : <>
         <button type="button" className="btn study-save" disabled={!canUseStudy} onClick={saveBrief}
@@ -355,7 +359,9 @@ export function ChangeStudy({ bom, selected, initialMovingSolid, data: input, so
         <div className="study-components">
           <label>Current component
             <select className="select" aria-label="Current component" value={source} disabled={!!plate}
-              onChange={event => { setSource(Number(event.target.value)); setEnteredQty(undefined); setSubstitute(""); setMeasurement(""); }}>
+              onChange={event => {
+                setSource(Number(event.target.value)); setEnteredQty(undefined); setSubstitute(""); setMeasurement(""); setQuoteMode(false);
+              }}>
               {components.map((line, index) => <option key={index} value={index}>
                 {describe(line.component_item_id, data)}{line.fixed_qty ? " · Per batch" : ""}
                 {line.operation_seq ? " · Op " + line.operation_seq : ""}
@@ -366,11 +372,21 @@ export function ChangeStudy({ bom, selected, initialMovingSolid, data: input, so
             <strong>{original.qty_per} {original.unit}{original.fixed_qty ? " including waste" : ""}</strong>
           </label>
           <label>Proposed component
-            <select className="select" aria-label="Proposed component" disabled={!!plate} value={unavailable ? "" : target}
-              onChange={event => { setSubstitute(event.target.value); setMeasurement(""); }}>
+            <select className="select" aria-label="Proposed component" disabled={!!plate} value={quoteMode ? supplierQuote : unavailable ? "" : target}
+              onChange={event => {
+                if (event.target.value === supplierQuote) {
+                  setQuoteMode(true);
+                  setComparing(false);
+                  return;
+                }
+                setQuoteMode(false);
+                setSubstitute(event.target.value);
+                setMeasurement("");
+              }}>
               {unavailable && <option disabled value="">Choose a component</option>}
               <option value={part}>{describe(part, data)}</option>
               {alternatives.map(item => <option key={item.id} value={item.id}>{describe(item.id, data)}</option>)}
+              {inBrowserSample && !ambiguous && <option value={supplierQuote}>Enter a supplier quote…</option>}
             </select>
           </label>
           <div className="study-quantity">
@@ -381,6 +397,13 @@ export function ChangeStudy({ bom, selected, initialMovingSolid, data: input, so
               onClick={() => { setEnteredQty(String(Number((newQty + 1).toFixed(6)))); setMeasurement(""); }}>+1</button>
           </div>
         </div>
+        {quoteMode && <>
+          {!validBatch && <p role="alert">Choose 1 to 100,000 whole assemblies.</p>}
+          {!validQty && <p role="alert">Enter a positive proposed quantity.</p>}
+          <SupplierQuotePreview bom={bom} replacedLine={original} units={requested} proposedQty={qty}
+            quantityReady={validBatch && validQty} data={data} currentCost={currentCost} />
+        </>}
+        {!quoteMode && <>
         {plate && validBatch && <PlateBrief plate={plate} job={{ qty: requested, label: heading + " · " + part }}/>}
         {(allowPlate || plate) && !layout && !measurement && <div className="plate-line">
           <button type="button" className="btn-link" disabled={!validBatch} onClick={() => editPlate(true)}>
@@ -453,6 +476,7 @@ export function ChangeStudy({ bom, selected, initialMovingSolid, data: input, so
           {needsFit && measurement !== null && <p role="alert">Check clearance at the clamp centers before resubmitting.</p>}
           <StudyReview study={study} enabled={ready} onOpen={onClose} onTicket={setTicketId} previousTicket={restored?.ticketId} />
         </div>}
+        </>}
       </div>
     </DrawerModal>
   );

@@ -213,3 +213,26 @@
   .study-table { font-size: 12px; }
   .study-model .btn { min-height: 36px; }
 }
+
+.study-supplier-quote {
+  display: grid;
+  gap: 10px;
+}
+.study-quote-inputs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.study-quote-form {
+  display: grid;
+  gap: 8px;
+}
+
+.study-quote-form .btn {
+  justify-self: start;
+}
+
+.study-supplier-quote .study-table thead {
+  overflow-wrap: normal;
+}
