@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { loadBrowserRecords } from "../../data/browserRecords";
+import * as format from "../../lib/format";
 import { sampleCompanies } from "../../lib/studios";
 import { AppStateProvider } from "../../state/AppStateContext";
 import type { BomRecord, ItemRecord } from "../../types/domain";
@@ -25,8 +26,9 @@ function cells(section: ReturnType<typeof within>, row: RegExp) {
   return within(section.getByRole("row", { name: row })).getAllByRole("cell").map(cell => cell.textContent);
 }
 
-it("compares a supplier quote only on request and preserves the released BOM and catalog selection", async () => {
+it("compares and saves a supplier quote without changing the released BOM or catalog", async () => {
   const requests = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected network call"));
+  const download = vi.spyOn(format, "triggerBlobDownload").mockImplementation(() => {});
   const { slug } = sampleCompanies.hardware_d2c;
   window.history.replaceState(null, "", "/try/?studio=bom&sample=" + slug);
   const client = new QueryClient();
@@ -58,6 +60,21 @@ it("compares a supplier quote only on request and preserves the released BOM and
   expect(cells(first, /SP-CLAMP-02/)).toEqual(["50 ea", "Unknown", "Check stock"]);
   expect(cells(first, /SP-PCBA-01/)).toEqual(["50 ea", "3 ea", "47 ea"]);
   expect(cells(first, /SP-ENC-01/)).toEqual(["50 ea", "40 ea", "10 ea"]);
+  fireEvent.click(first.getByRole("button", { name: "Save buy list" }));
+  expect(download).toHaveBeenCalledExactlyOnceWith(expect.any(Blob), "Buy-list-SP-UNIT-01-50.txt");
+  const text = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsText(download.mock.calls[0][0]);
+  });
+  expect(text).toContain("Replace SP-CLAMP-01 with SP-CLAMP-02");
+  expect(text).toContain("Quoted unit price · $12.40 USD / ea");
+  expect(text).toContain("Current materials · $2,812.50\nWith quoted part · $2,945.00\nChange for 50 units · +$132.50");
+  expect(text).toContain("SP-CLAMP-02 · SP-US01\nRequired 50 ea · Usable on hand Unknown\nCheck stock before ordering");
+  expect(text).toContain("SP-PCBA-01 · SP-US01\nRequired 50 ea · Usable on hand 3 ea\nTo buy 47 ea");
+  expect(text).toContain("SP-ENC-01 · SP-US01\nRequired 50 ea · Usable on hand 40 ea\nTo buy 10 ea");
+  expect(text).not.toMatch(/\nSP-CLAMP-01 ·|To buy 50 ea/);
 
   fireEvent.change(price, { target: { value: "13.00" } });
   expect(drawer.queryByRole("region", { name: "Quote comparison" })).toBeNull();
@@ -66,6 +83,7 @@ it("compares a supplier quote only on request and preserves the released BOM and
   fireEvent.change(proposed, { target: { value: "SP-WP-BLANK" } });
   expect(drawer.queryByRole("heading", { name: "Supplier quote" })).toBeNull();
   expect(drawer.getByText("$2,825.00")).toBeVisible();
+  expect(drawer.getByRole("button", { name: "Save brief" })).toBeVisible();
   const key = ["master", slug, "items"];
   const catalog = client.getQueryData<{ items: { id: string; data: ItemRecord }[] }>(key)!;
   expect(catalog.items.some(item => item.id === "SP-CLAMP-02")).toBe(false);
