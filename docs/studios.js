@@ -42,6 +42,13 @@ if (screens.length) {
 }
 
 const params = new URLSearchParams(location.search);
+function hasStockCopy() {
+  try { return !!localStorage.getItem("bomcad.inventory.copy"); } catch { return false; }
+}
+
+const stockCopyLabel = document.getElementById("stock-copy-label");
+if (stockCopyLabel && hasStockCopy()) stockCopyLabel.textContent = "Reopen your stock copy";
+
 const chosen = params.get("studio");
 const starts = JSON.parse(document.getElementById("starts")?.textContent || "{}");
 const choice = params.get("start") || chosen;
@@ -54,10 +61,14 @@ if (heading && task?.studio === chosen) {
   }
   const back = document.querySelector(".back-to-sample");
   const query = new URLSearchParams({ studio: chosen, start: choice });
+  const stockCopy = choice === "inventory" && params.has("stock-copy");
+  if (stockCopy) query.set("stock-copy", "");
   back.href = "try/?" + query + "#" + task.route;
   const from = document.referrer ? new URL(document.referrer) : null;
   const sample = new URL(back.href);
-  if (from?.origin === sample.origin && from.pathname === sample.pathname) {
+  if (stockCopy) {
+    back.textContent = hasStockCopy() ? "Return to your stock copy →" : "Open a stock copy →";
+  } else if (from?.origin === sample.origin && from.pathname === sample.pathname) {
     back.textContent = "Return to " + task.company + " →";
   }
   back.hidden = false;

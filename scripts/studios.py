@@ -191,10 +191,11 @@ def try_it(key):
       <a class="text-link" href="../{invitation(key)}#get">{setup}</a>
     </div>'''
     if key == "inventory":
+        copy = link.replace("#", "&amp;stock-copy#", 1)
         return f'''<div class="actions">
-      <a class="button" href="{link}">Try the stock sample <span aria-hidden="true">→</span></a>
+      <a class="button" href="{copy}"><span id="stock-copy-label">Open a stock copy</span> <span aria-hidden="true">→</span></a>
     </div>
-    <p>Opens in your browser with temporary sample stock.</p>
+    <p>Starts with example stock and keeps your changes in this browser. Two clerks can work from one shelf in a team workspace.</p>
     <div class="actions">
       {workspace_entry(key)}
       <a class="text-link" href="../{invitation(key)}#get">Set up Bomcad</a>

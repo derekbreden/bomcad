@@ -40,6 +40,10 @@ async function start() {
   if (inBrowserSample) {
     const { loadBrowserRecords } = await import("./data/browserRecords");
     loadBrowserRecords(queryClient);
+    if (new URLSearchParams(location.search).has("stock-copy")) {
+      const { openStockCopy } = await import("./lib/stockCopy");
+      await openStockCopy(queryClient);
+    }
   }
   ReactDOM.createRoot(document.getElementById("root")!).render(
     <React.StrictMode>

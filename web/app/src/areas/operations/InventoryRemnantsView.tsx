@@ -2,6 +2,7 @@ import { PriceTags } from "./PriceTags";
 import { priceUnit, unitOptions } from "../../lib/stockUnits";
 import { sampleCompanies } from "../../lib/studios";
 import { inBrowserSample } from "../../lib/browserSample";
+import { saveStockCopy, wantsStockCopy } from "../../lib/stockCopy";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
@@ -3695,10 +3696,14 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
           if (!countItem) void queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "items"] });
           void invalidateInventoryQueries();
         }
+        let detail = changed ? inBrowserSample ? "Sample updated for this visit." : "Inventory updated." : "No stock moved.";
+        if (changed && inBrowserSample && wantsStockCopy(activeTenant)) {
+          detail = saveStockCopy(queryClient) ? "Saved in this browser." : "Updated for this visit.";
+        }
         pushToast({
           tone: "ok",
           title: changed ? `${name} · ${qty} ${unit} at ${location}` : "Count matches the shelf",
-          detail: changed ? inBrowserSample ? "Sample updated for this visit." : "Inventory updated." : "No stock moved.",
+          detail,
         });
       }}
     />

@@ -4,7 +4,7 @@ import type { ItemRecord, StockMovementDto } from "../../types/domain";
 import { refreshSampleSupply } from "./SalesSampleOrders";
 import { todayIsoDate } from "../../lib/format";
 
-interface SamplePosition {
+export interface SamplePosition {
   part_id: string;
   plant: string;
   storage_location: string;
@@ -29,6 +29,35 @@ interface SampleStock {
   parts: MultiPlantPartDto[];
 }
 
+type PlantStock = MultiPlantPartDto["by_plant"][number];
+
+function emptyPlantStock(plant_id: string, plant_name: string): PlantStock {
+  return {
+    plant_id, plant_name, unrestricted: "0", available: "0", net_atp: "0",
+    transferable_qty: "0", quarantined: "0", reserved: "0", in_transit_in: "0",
+    in_transit_out: "0", open_po_qty: "0", open_wo_qty: "0", open_demand_qty: "0", safety_stock: "0",
+  };
+}
+
+function changePlantStock(plant: PlantStock, unrestricted: number, quarantine: number) {
+  const add = (qty: string, change: number) => change ? String(roundQty(Number(qty) + change)) : qty;
+  return {
+    ...plant,
+    unrestricted: add(plant.unrestricted, unrestricted),
+    available: add(plant.available, unrestricted),
+    net_atp: add(plant.net_atp, unrestricted),
+    transferable_qty: add(plant.transferable_qty, unrestricted),
+    quarantined: add(plant.quarantined, quarantine),
+  };
+}
+
+export function samplePositionKey(position: SamplePosition) {
+  return JSON.stringify([
+    position.part_id, position.plant, position.storage_location, position.bucket.kind,
+    position.lot_id ?? "", position.serial_no ?? "",
+  ]);
+}
+
 function read<T>(client: QueryClient, key: string[]) {
   return client.getQueryData<T>(key) ?? client.getQueryDefaults(key).initialData as T;
 }
@@ -36,6 +65,58 @@ function read<T>(client: QueryClient, key: string[]) {
 export function initialSampleParts(client: QueryClient, tenant: string) {
   const original = client.getQueryDefaults(["master", tenant, "items"]).initialData as { items: { id: string }[] } | undefined;
   return new Set(original?.items.map(row => row.id));
+}
+
+export function restoreSamplePositions(client: QueryClient, tenant: string, company: string, changes: SamplePosition[]) {
+  if (!changes.length) return;
+  const ledgerKey = ["ledger-stock", tenant];
+  const stockKey = ["ops-multi-plant-stock", tenant, company];
+  const ledger = read<SampleLedger>(client, ledgerKey);
+  const stock = read<SampleStock>(client, stockKey);
+  const catalog = read<{ items: { data: ItemRecord }[] }>(client, ["master", tenant, "items"]);
+  const original = new Map(ledger.positions.map(position => [samplePositionKey(position), position]));
+  const changedKeys = new Set(changes.map(samplePositionKey));
+  const balances = new Map<string, Map<string, { unrestricted: number; quarantine: number }>>();
+  let value = cents(Number(ledger.total_value));
+  let unrestrictedValue = cents(Number(ledger.unrestricted_value));
+
+  for (const position of changes) {
+    const before = original.get(samplePositionKey(position));
+    const quantity = Number(position.on_hand) - Number(before?.on_hand ?? 0);
+    const cost = cents(Number(position.total_value)) - cents(Number(before?.total_value ?? 0));
+    const byPlant = balances.get(position.part_id) ?? new Map<string, { unrestricted: number; quarantine: number }>();
+    const delta = byPlant.get(position.plant) ?? { unrestricted: 0, quarantine: 0 };
+    if (position.bucket.kind === "unrestricted") {
+      delta.unrestricted += quantity;
+      unrestrictedValue += cost;
+    } else delta.quarantine += quantity;
+    value += cost;
+    byPlant.set(position.plant, delta);
+    balances.set(position.part_id, byPlant);
+  }
+
+  const positions = [...ledger.positions.filter(position => !changedKeys.has(samplePositionKey(position))), ...changes];
+  const parts = stock.parts.filter(part => !balances.has(part.part_id));
+  for (const [id, byPlant] of balances) {
+    const original = stock.parts.find(part => part.part_id === id);
+    const name = catalog.items.find(({ data }) => data.id === id)?.data.name ?? id;
+    const by_plant = stock.plants.map(plant => {
+      const current = original?.by_plant.find(row => row.plant_id === plant.plant_id)
+        ?? emptyPlantStock(plant.plant_id, plant.name);
+      const delta = byPlant.get(plant.plant_id);
+      return delta ? changePlantStock(current, delta.unrestricted, delta.quarantine) : current;
+    });
+    parts.push({
+      total_in_transit: "0", transfer_recommendations: [], ...original, part_id: id, name, by_plant,
+      total_unrestricted: String(roundQty(by_plant.reduce((sum, plant) => sum + Number(plant.unrestricted), 0))),
+      total_quarantined: String(roundQty(by_plant.reduce((sum, plant) => sum + Number(plant.quarantined), 0))),
+    });
+  }
+  client.setQueryData(ledgerKey, {
+    ...ledger, positions, unified_positions: positions, position_count: positions.length,
+    total_value: (value / 100).toFixed(2), unrestricted_value: (unrestrictedValue / 100).toFixed(2),
+  });
+  client.setQueryData(stockKey, { ...stock, parts });
 }
 
 interface Movement {
@@ -154,19 +235,14 @@ function stockUpdate(count: Movement, ledger: SampleLedger, stock: SampleStock, 
     const prev = available?.by_plant.find(p => p.plant_id === plant_id);
     if (prev) {
       if (plant_id !== plant) return prev;
-      const add = (qty: string) => String(roundQty(Number(qty) + Number(difference)));
-      if (returned?.quarantine) return { ...prev, quarantined: add(prev.quarantined) };
-      return { ...prev, unrestricted: add(prev.unrestricted), available: add(prev.available),
-        net_atp: add(prev.net_atp), transferable_qty: add(prev.transferable_qty) };
+      return returned?.quarantine
+        ? changePlantStock(prev, 0, Number(difference))
+        : changePlantStock(prev, Number(difference), 0);
     }
     const elsewhere = newItem ? 0 : ledger.positions.reduce((sum, p) =>
       p !== prior && p.part_id === part && p.plant === plant_id && p.bucket.kind === "unrestricted" ? sum + Number(p.on_hand) : sum, 0);
-    const onHand = String(roundQty(elsewhere + (plant === plant_id ? Number(quantity) : 0)));
-    return {
-      plant_id, plant_name: name, unrestricted: onHand, available: onHand, net_atp: onHand,
-      transferable_qty: onHand, quarantined: "0", reserved: "0", in_transit_in: "0",
-      in_transit_out: "0", open_po_qty: "0", open_wo_qty: "0", open_demand_qty: "0", safety_stock: "0",
-    };
+    const onHand = elsewhere + (plant === plant_id ? Number(quantity) : 0);
+    return changePlantStock(emptyPlantStock(plant_id, name), onHand, 0);
   });
   const summary = {
     total_in_transit: "0", transfer_recommendations: [], ...available,

@@ -27,8 +27,14 @@ same shelf](evidence/inventory-search/packing-slip-receipt.png). It showed 18 on
 hand, seven still held for the same customer and 11 available. A separate scripted
 receipt showed the packing slip in Stock Movements. A [page reload cleared the
 trial records](evidence/inventory-search/stock-after-reload.png). For shared work
-Jo kept Square and the sheet. Check whether she can keep the count, hold and receipt
-when she closes the browser.
+Jo kept Square and the sheet.
+
+On the same ad, a fresh Jo used [Return to your stock copy](evidence/inventory-search/reopen-stock-copy.png)
+from setup, found the original seven held and received the next box. A separate
+tab-close and reload check kept the [18 on hand, seven held and 11 available](evidence/inventory-search/held-stock-after-reload.png)
+with one PB-016 receipt. A second open tab had temporary records. In an already
+configured team workspace, a separate clerk sign-in [found that same receipt](evidence/inventory-search/receipt-after-new-sign-in.png).
+Jo kept the shared sheet for today because both clerks need access.
 
 | Search | First useful result the reader reached | Next check |
 | --- | --- | --- |
