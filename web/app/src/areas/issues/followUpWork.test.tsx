@@ -67,13 +67,14 @@ it("opens a note again from its PDF and from its link", async () => {
   expect(await readWorkInput(new File([pdf], "SUP-12 - follow-up.pdf"), [followUps])).toEqual(saved);
 }, 30_000);
 
-it("records the reply on the ticket and reopens it", async () => {
+it("reopens the closed ticket and records the customer's reply on it", async () => {
   const saved = reviseWork(followUps, newWork(followUps, note));
   const calls: { path: string; body: unknown }[] = [];
   vi.stubGlobal("fetch", vi.fn(async (url: string, options?: RequestInit) => {
     const path = String(url).split("?")[0];
     calls.push({ path, body: options?.body ? JSON.parse(String(options.body)) : undefined });
-    const issue = { key: "SUP-12", project_key: "SUP", version: 3, status: "resolved", title: "Invoice address clipped", custom_fields: {} };
+    const issue = { key: "SUP-12", project_key: "SUP", version: 3, status: "closed", status_category: "done",
+      title: "Invoice address clipped", custom_fields: {} };
     const data = { issue, comments: [], links: [], attachments: [], children: [], activity: [],
       allowed_transitions: [{ name: "Reopen", from: ["resolved"], to: "open" }] };
     return new Response(JSON.stringify({ ok: true, data }), { headers: { "Content-Type": "application/json" } });
@@ -85,12 +86,14 @@ it("records the reply on the ticket and reopens it", async () => {
     </FrameContext.Provider>
   </QueryClientProvider>);
   expect(await screen.findByText(/Invoice address clipped/)).toBeVisible();
-  fireEvent.click(screen.getByRole("button", { name: "Record and reopen" }));
+  fireEvent.click(screen.getByRole("button", { name: "Reopen and record" }));
   await waitFor(() => expect(finish).toHaveBeenCalled());
+  const posts = calls.filter(call => call.body !== undefined).map(call => call.path.split("/").pop());
+  expect(posts).toEqual(["transition", "contacts"]);
+  expect(calls.find(call => call.path.endsWith("/SUP-12/transition"))?.body).toMatchObject({ action: "Reopen", comment: note.reply });
   expect(calls.find(call => call.path.endsWith("/SUP-12/contacts"))?.body).toMatchObject({
-    expected_version: 3, action: "reply", note: expect.stringContaining(note.reply),
+    action: "reply", note: expect.stringContaining(note.reply),
   });
-  expect(calls.find(call => call.path.endsWith("/SUP-12/transition"))?.body).toMatchObject({ action: "Reopen" });
   expect(navigate).toHaveBeenCalledWith("work.issues");
 });
 

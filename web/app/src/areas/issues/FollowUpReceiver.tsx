@@ -18,9 +18,10 @@ const contactNote = (note: FollowUp) => [
 ].filter(Boolean).join("\n\n");
 
 /**
- * Brings a follow-up note onto its support ticket: the customer's reply is recorded as contact,
- * and a decision to reopen reopens it. A note for a ticket this workspace doesn't have becomes a
- * new ticket on the support board.
+ * Brings a follow-up note onto its support ticket. On an open ticket the customer's reply is
+ * recorded as contact; a closed one is reopened first when that was the decision, and otherwise
+ * keeps the note as a comment. A note for a ticket this workspace doesn't have becomes a new
+ * ticket on the support board.
  */
 export function FollowUpReceiver({ work, tenant, company, finish }: ReceiverProps<FollowUp>) {
   const { navigate } = useAppState();
@@ -39,7 +40,8 @@ export function FollowUpReceiver({ work, tenant, company, finish }: ReceiverProp
   const found = ticket.data;
   const board = projects.data?.find(project =>
     project.company === company.code && !project.archived && followsPreset(project.workflow, "support"));
-  const reopen = note.decision === "Reopen" && found?.allowed_transitions.find(transition => transition.name === "Reopen");
+  const closed = found?.issue.status_category === "done";
+  const reopen = closed && note.decision === "Reopen" ? found?.allowed_transitions.find(transition => transition.name === "Reopen") : undefined;
 
   async function bringIn() {
     if (busy || (!found && !board)) return;
@@ -47,13 +49,19 @@ export function FollowUpReceiver({ work, tenant, company, finish }: ReceiverProp
     setError("");
     try {
       let issue;
-      if (found) {
-        issue = (await workBoard.recordContact(tenant, found.issue.key, {
-          expected_version: found.issue.version, action: "reply", note: contactNote(note),
-        })).issue;
+      if (found && closed && !reopen) {
+        issue = found.issue;
+        await workBoard.addComment(tenant, issue.key, { body: contactNote(note) });
+      } else if (found) {
+        issue = found.issue;
         if (reopen) {
-          issue = (await workBoard.transitionIssue(tenant, issue.key, { expected_version: issue.version, action: reopen.name })).issue;
+          issue = (await workBoard.transitionIssue(tenant, issue.key, {
+            expected_version: issue.version, action: reopen.name, comment: note.reply.trim(),
+          })).issue;
         }
+        issue = (await workBoard.recordContact(tenant, issue.key, {
+          expected_version: issue.version, action: "reply", note: contactNote(note),
+        })).issue;
       } else {
         issue = (await workBoard.createIssue(tenant, {
           project_key: board!.key, title: note.ticket.trim() + " follow-up", description: contactNote(note),
@@ -72,7 +80,7 @@ export function FollowUpReceiver({ work, tenant, company, finish }: ReceiverProp
   const looking = (key && ticket.isPending) || ((!key || ticket.isError) && projects.isPending);
   return <ReceiveFrame busy={busy} actions={(found || board) &&
     <button type="button" className="btn btn-primary" disabled={busy || Boolean(looking)} onClick={() => void bringIn()}>
-      {busy ? "Saving…" : found ? (reopen ? "Record and reopen" : "Record follow-up") : "Create ticket"}
+      {busy ? "Saving…" : !found ? "Create ticket" : reopen ? "Reopen and record" : closed ? "Add to ticket" : "Record follow-up"}
     </button>}>
     <section className="receive-summary" aria-label="Follow-up note">
       <h3>{note.ticket.trim() || "Untitled"} follow-up</h3>

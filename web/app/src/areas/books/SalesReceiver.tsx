@@ -149,7 +149,7 @@ export function SalesReceiver({ work, tenant, company, finish }: ReceiverProps<G
             setError("");
           }}>Use {assigned.name}</button>
         </div>}
-      </div> : <fieldset disabled={busy}>
+      </div> : <fieldset className="receive-fields" disabled={busy}>
         <ContactPickerField kind="customers" company={company.code} label="Customer in Books"
           testId="workspace-sales-customer" selectedId={selectedCustomer?.id}
           emptyOption={copy.customer.trim() ? `Use ${copy.customer} from the copy` : "Enter the customer in the editor"} allowCreate={false}

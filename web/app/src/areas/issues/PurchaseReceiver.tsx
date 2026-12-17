@@ -73,7 +73,7 @@ export function PurchaseReceiver({ work, tenant, company, finish }: ReceiverProp
     {projects.isPending ? <p role="status">Finding the capital requests board…</p>
       : projects.isError ? <p role="alert">Couldn’t open the ticket boards.</p>
       : !board ? <p role="alert">Add a capital requests board in Tickets to bring purchases in.</p>
-      : <fieldset disabled={busy}>
+      : <fieldset className="receive-fields" disabled={busy}>
         {boards.length > 1 && <label className="field">Board
           <select className="select" value={board.key} onChange={event => setBoard(event.target.value)}>
             {boards.map(project => <option key={project.key} value={project.key}>{project.name}</option>)}
