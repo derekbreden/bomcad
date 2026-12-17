@@ -1,22 +1,24 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { FileUp, Plus, Search } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { FileUp, Plus, Search, Users } from "lucide-react";
 import "../SalesQuotes.css";
 import "../SalesCustomerCopy.css";
 import "./guestSales.css";
 import { ServiceSaleEditor } from "../ServiceSaleEditor";
 import type { SalesInvitation } from "../../../lib/salesWorkspaceTransfer";
-import { workFileTypes } from "../../../kept/open";
-import { keptWork, keptWorkOf } from "../../../kept/store";
+import { readWorkInput, workFileTypes } from "../../../kept/open";
+import { keepOpened, keptWork, keptWorkOf } from "../../../kept/store";
 import { useKeptWork, useWorkDrop } from "../../../kept/useKeptWork";
 import { findRevision, latestRevision, sameFields } from "../../../kept/work";
+import { GuestCustomers } from "./GuestCustomers";
 import { GuestSalesReview } from "./GuestSalesReview";
+import { customerLists, keepCustomers, keptCustomers, type CustomerList, type KeptCustomer } from "./customerList";
 import { GuestSalesWorkspace } from "./GuestSalesWorkspace";
 import {
   estimates, formatSalesAmount, guestSaleTotals, invoices, newGuestSale, reviewGuestSale, salesKind, salesKinds,
   type GuestSalesKind, type GuestSalesRecord,
 } from "./guestSalesRecord";
 
-type View = "edit" | "saved" | number;
+type View = "edit" | "saved" | "customers" | number;
 
 function recordView(record: GuestSalesRecord): View {
   const latest = latestRevision(record);
@@ -34,6 +36,9 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
   const [search, setSearch] = useState("");
   const [saved, setSaved] = useState<GuestSalesRecord[]>([]);
   const [originating, setOriginating] = useState<GuestSalesRecord>();
+  const [customers, setCustomers] = useState<KeptCustomer[]>([]);
+  const [customerList, setCustomerList] = useState<CustomerList>();
+  const [listOpened, setListOpened] = useState(false);
   const reviewActions = useRef<HTMLDivElement>(null);
   const askedForReview = useRef(false);
   const opened = kept.opened;
@@ -46,6 +51,33 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
     reviewActions.current?.focus();
   }, [view]);
 
+  const refreshCustomers = useCallback(async (list?: CustomerList) => {
+    setCustomers(await keptCustomers());
+    setCustomerList(list ?? (await keptWorkOf(customerLists))[0]);
+  }, []);
+  useEffect(() => { void refreshCustomers(); }, [refreshCustomers]);
+
+  /** Keeps a customer list someone sent as a file or a link, and shows it. */
+  const openList = useCallback(async (input: File | string) => {
+    const list = await readWorkInput(input, [customerLists]).catch(() => undefined);
+    if (!list) return false;
+    await keepOpened(list, [customerLists]);
+    await refreshCustomers(await keepCustomers([]));
+    setView("customers");
+    return true;
+  }, [refreshCustomers]);
+
+  useEffect(() => {
+    if (!kept.unread) return;
+    void openList(window.location.href).then(opened => {
+      if (!opened) return;
+      setListOpened(true);
+      const address = new URL(window.location.href);
+      address.hash = "";
+      window.history.replaceState(window.history.state, "", address);
+    });
+  }, [kept.unread, openList]);
+
   useEffect(() => {
     let live = true;
     setOriginating(undefined);
@@ -57,7 +89,7 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
     setIssue("");
     const result = await kept.open(input).catch(() => undefined);
     if (!result) {
-      setIssue("Choose the PDF of an estimate or invoice made here.");
+      if (!await openList(input)) setIssue("Choose the PDF of an estimate or invoice made here.");
       return;
     }
     setView(result.shown ?? recordView(result.work));
@@ -77,6 +109,17 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
     askedForReview.current = typeof shown === "number";
     setView(shown);
     if (next.kind !== record.kind) void keptWork(next.id, salesKinds).then(found => onOpenKind?.(next, Boolean(found)));
+  };
+  const showCustomers = async () => {
+    setIssue("");
+    await refreshCustomers(await keepCustomers([]));
+    setView("customers");
+  };
+  const estimateFor = async (customer: KeptCustomer) => {
+    const seller = (await keptWorkOf(estimates))[0]?.draft.seller ?? "";
+    const next = newGuestSale("estimate");
+    open({ ...next, draft: { ...next.draft, seller, customer: customer.name, address: { ...customer.address } } });
+    setView("edit");
   };
   const showSaved = async () => {
     setIssue("");
@@ -109,6 +152,10 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
       {!invitation && (view === "saved"
         ? <button className="btn" type="button" onClick={() => setView(recordView(record))}>Back to current {noun}</button>
         : <button className="btn btn-ghost" type="button" onClick={() => void showSaved()}>Saved {noun}s</button>)}
+      {!invitation && customers.length > 0 && view !== "customers" && <button className="btn btn-ghost" type="button"
+        onClick={() => void showCustomers()}><Users size={15} /> Customers</button>}
+      {!invitation && view === "customers" && <button className="btn" type="button"
+        onClick={() => setView(recordView(record))}>Back to current {noun}</button>}
       {!invitation && (view === "saved" || revision) && <button className="btn" type="button"
         onClick={() => open(newGuestSale(record.kind === "invoice" ? "invoice" : "estimate"))}>
         <Plus size={15} /> New {noun}
@@ -128,12 +175,14 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
     {kept.unkept && <p className="gs-storage" role="status">
       This {noun} couldn’t be kept on this device. {revision ? "Download its PDF to keep it." : "Review it to download its PDF."}
     </p>}
-    {kept.unread && <p className="gs-issue" role="alert">This link couldn’t be opened. Ask for the PDF or a new link.</p>}
+    {kept.unread && !listOpened && <p className="gs-issue" role="alert">This link couldn’t be opened. Ask for the PDF or a new link.</p>}
     {issue && <p className="gs-issue" role="alert">{issue}</p>}
     {waitingForCopy ? <div className="gs-storage">
       <p>Open the PDF of <strong>{invitation.recordId}</strong> to continue it in {invitation.host}.</p>
       <a className="btn-link" href={invitation.address}>Open the workspace on its own</a>
-    </div> : view === "saved" ? <section className="gs-saved" aria-labelledby="gs-saved-heading">
+    </div> : view === "customers" ? <GuestCustomers customers={customers} list={customerList}
+      onEstimate={customer => void estimateFor(customer)} />
+    : view === "saved" ? <section className="gs-saved" aria-labelledby="gs-saved-heading">
       <h2 id="gs-saved-heading">Saved {noun}s</h2>
       {saved.length ? <>
         <label className="sq-field">Find by customer or job
@@ -160,12 +209,16 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
       onRevise={() => setView("edit")}
       onConvert={!invitation && record.kind === "estimate" && revision.revision === latest?.revision ? () => void convert() : undefined}
       onSelectRevision={setView} /> :
-      <ServiceSaleEditor record={record} key={record.id} actions={workspace} onChange={draft => {
+      <ServiceSaleEditor record={record} key={record.id} actions={workspace}
+        customers={customers.map(customer => ({ key: customer.id, name: customer.name, address: customer.address }))}
+        onChange={draft => {
         void kept.keep({ ...record, draft, updatedAt: new Date().toISOString() }, record);
       }} onReview={() => {
         try {
           const reviewed = reviewGuestSale(record);
           void kept.keep(reviewed, record);
+          void keepCustomers([{ name: reviewed.draft.customer, address: reviewed.draft.address, phone: "", email: "" }])
+            .then(list => refreshCustomers(list));
           askedForReview.current = true;
           setView(latestRevision(reviewed)?.revision ?? "edit");
         } catch (error) {
