@@ -18,7 +18,7 @@ def stage(dest, app):
         shutil.copytree(app / name, dest / name, dirs_exist_ok=True)
     shutil.copyfile(app / "icon.svg", dest / "icon.svg")
     index = (app / "index.html").read_text()
-    sample = index.replace("<html ", "<html data-sample ", 1)
+    sample = index.replace("<html ", '<html data-sample data-tool-assets="./" ', 1)
     (dest / "index.html").write_text(
         "\n".join(line for line in sample.splitlines() if 'rel="manifest"' not in line) + "\n"
     )

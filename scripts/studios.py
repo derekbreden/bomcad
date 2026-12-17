@@ -200,14 +200,13 @@ def try_it(key):
       <a class="text-link" href="../{invitation(key)}#get">Set up Bomcad</a>
     </div>'''
     if key == "inventory":
-        copy = link.replace("#", "&amp;stock-copy#", 1)
-        personal = link.replace("#", "&amp;stock-copy=personal#", 1)
+        own = link.replace("#", "&amp;stock#", 1)
         return f'''<div class="actions">
-      <a class="button" href="{personal}"><span id="personal-stock-copy-label">Start with your own stock</span> <span aria-hidden="true">→</span></a>
+      <a class="button" href="{own}"><span id="your-stock-label">Start with your own stock</span> <span aria-hidden="true">→</span></a>
     </div>
-    <p>Your counts stay in this browser.</p>
+    <p>Your counts stay on this device. Print a count sheet or send the link to whoever works the next shift.</p>
     <div class="actions">
-      <a class="text-link" href="{copy}"><span id="stock-copy-label" data-saved-label="Reopen your example stock copy">Open example stock</span></a>
+      <a class="text-link" href="{link}">Open example stock</a>
     </div>
     <p>The example shows how a sales order holds stock for a customer. Two clerks can work from one shelf in a team workspace.</p>
     <div class="actions">

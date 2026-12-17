@@ -7,7 +7,12 @@
 .shelf-price-tag header { font-size: 9pt; font-weight: 600; }
 .shelf-price-tag .shelf-tag-name { font-weight: 600; font-size: 14pt; }
 .shelf-price-tag .shelf-tag-price { font-size: 25pt; font-weight: 700; letter-spacing: -.03em; }
-.shelf-price-tag footer { border-top: .7pt solid; padding-top: 2mm; font: 10pt ui-monospace, monospace; }
+.shelf-price-tag footer {
+  border-top: .7pt solid; padding-top: 2mm; font: 10pt ui-monospace, monospace;
+  display: flex; align-items: flex-end; justify-content: space-between; gap: 3mm;
+}
+.shelf-tag-code { flex: none; width: 15mm; height: 15mm; margin: -1mm -1mm -1mm 0; }
+.shelf-tag-code svg { display: block; width: 100%; height: 100%; }
 
 @media print {
   @page price-tags { margin: 10mm; }

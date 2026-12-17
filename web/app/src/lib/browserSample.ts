@@ -12,8 +12,9 @@ export const samplePages: DestinationId[] = [
 
 export const personalStockCompany = { slug: "personal-stock", code: "US01", name: "Your stock" };
 
+/** The address asks for the person's own stock, kept on this device. */
 export function personalStockRequested(params: URLSearchParams) {
-  return params.get("stock-copy") === "personal";
+  return params.has("stock");
 }
 
 function personalStockPage(page?: DestinationId) {

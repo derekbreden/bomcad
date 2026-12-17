@@ -11,6 +11,7 @@ import { PickupDateField, StaffNote, StaffNoteField, usePickupContact } from "./
 import { pickupSummary, type PickupReceipts } from "./orderAmounts";
 import { useOpenInvoice } from "./InvoiceBalance";
 import { useAppState } from "../../state/AppStateContext";
+import { yourStockLink } from "../../lib/yourStock";
 import { pickupDate, printPickupTag } from "./pickupTag";
 import "./StockEntry.css";
 
@@ -157,7 +158,7 @@ export function PickupDetails({ tenant, order, version, name, customer, offer, p
             setEdit({ version, day: order.requested_date ?? todayIsoDate(), note: hold.staffNote ?? "" });
           }}>Edit pickup</button>}
           <button type="button" className="btn" disabled={busy} onClick={() => {
-            if (!printPickupTag(order, contact?.name || name)) pushToast({
+            if (!printPickupTag(order, contact?.name || name, yourStockLink({ order: order.id }))) pushToast({
               tone: "warn", title: "Couldn’t open the tag", detail: "Allow pop-ups and try again.",
             });
           }}>Print pickup tag</button>

@@ -3,7 +3,7 @@ import type { MultiPlantPartDto } from "./InventoryRemnantsView";
 import type { ItemRecord, StockMovementDto } from "../../types/domain";
 import { refreshSampleSupply } from "./SalesSampleOrders";
 import { todayIsoDate } from "../../lib/format";
-import { saveStockCopy, stockCopyStatus } from "../../lib/stockCopy";
+import { yourStockStatus } from "../../lib/yourStock";
 
 export interface SamplePosition {
   part_id: string;
@@ -145,7 +145,7 @@ export function transferSampleShelfStock(client: QueryClient, move: ShelfTransfe
   if (!/^\d+$/.test(move.quantity) || !Number.isSafeInteger(quantity) || quantity <= 0 || !bench || bench.length > 80) {
     throw new Error("Check the quantity and where the stock is set aside.");
   }
-  if (stockCopyStatus() !== "ready") throw new Error("Reopen your stock copy to try again.");
+  if (!["ready", "elsewhere"].includes(yourStockStatus())) throw new Error("Reopen your stock to try again.");
   const ledgerKey = ["ledger-stock", tenant];
   const stockKey = ["ops-multi-plant-stock", tenant, company];
   const historyKey = ["ledger-movements", tenant, ""];
@@ -194,20 +194,11 @@ export function transferSampleShelfStock(client: QueryClient, move: ShelfTransfe
     movement_type: "StorageTransfer", sap_code: "311", part_id: part, plant, sloc: destinationRow.storage_location,
     qty: move.quantity, unit: "ea", unit_cost: (cost / quantity / 100).toFixed(6), total_value: (cost / 100).toFixed(2),
     currency, reference: bench, reason: release ? "Put back on the shelf" : "Set aside",
-    actor: "Stock copy", shelf_hold_from: shelf, reversed: false,
+    actor: "Sample", shelf_hold_from: shelf, reversed: false,
   };
   notifyManager.batch(() => {
-    try {
-      restoreSamplePositions(client, tenant, company, [sourceRow, destinationRow]);
-      client.setQueryData(historyKey, { company, movements: [movement, ...history], count: history.length + 1 });
-      if (!saveStockCopy(client)) throw new Error("Couldn’t save this change. Reopen your stock copy to try again.");
-    } catch (error) {
-      client.setQueryData(ledgerKey, ledger);
-      client.setQueryData(stockKey, stock);
-      if (currentHistory) client.setQueryData(historyKey, currentHistory);
-      else client.removeQueries({ queryKey: historyKey, exact: true });
-      throw error;
-    }
+    restoreSamplePositions(client, tenant, company, [sourceRow, destinationRow]);
+    client.setQueryData(historyKey, { company, movements: [movement, ...history], count: history.length + 1 });
   });
   refreshSampleSupply(client, tenant, company);
 }

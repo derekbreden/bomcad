@@ -42,14 +42,35 @@ if (screens.length) {
 }
 
 const params = new URLSearchParams(location.search);
-function hasStockCopy(personal = false) {
-  try { return !!localStorage.getItem("bomcad.inventory.copy" + (personal ? ".personal" : "")); } catch { return false; }
+
+/** How many records of a kind of kept work this device holds, read without creating the store. */
+function keptCount(kind) {
+  return new Promise(resolve => {
+    try {
+      const request = indexedDB.open("bomcad-kept");
+      request.onupgradeneeded = () => request.transaction.abort();
+      request.onerror = () => resolve(0);
+      request.onsuccess = () => {
+        const db = request.result;
+        try {
+          const count = db.transaction("work").objectStore("work").index("kind").count(kind);
+          count.onsuccess = () => resolve(count.result);
+          count.onerror = () => resolve(0);
+        } catch {
+          resolve(0);
+        }
+        db.close();
+      };
+    } catch {
+      resolve(0);
+    }
+  });
 }
 
-const stockCopyLabel = document.getElementById("stock-copy-label");
-if (stockCopyLabel && hasStockCopy()) stockCopyLabel.textContent = stockCopyLabel.dataset.savedLabel || "Reopen your stock copy";
-const personalStockCopyLabel = document.getElementById("personal-stock-copy-label");
-if (personalStockCopyLabel && hasStockCopy(true)) personalStockCopyLabel.textContent = "Reopen your stock copy";
+const yourStockLabel = document.getElementById("your-stock-label");
+if (yourStockLabel) keptCount("stock-count").then(count => {
+  if (count) yourStockLabel.textContent = "Reopen your stock";
+});
 
 const chosen = params.get("studio");
 const starts = JSON.parse(document.getElementById("starts")?.textContent || "{}");
@@ -63,14 +84,13 @@ if (heading && task?.studio === chosen) {
   }
   const back = document.querySelector(".back-to-sample");
   const query = new URLSearchParams({ studio: chosen, start: choice });
-  const stockCopy = choice === "inventory" && params.has("stock-copy");
-  const personal = stockCopy && params.get("stock-copy") === "personal";
-  if (stockCopy) query.set("stock-copy", personal ? "personal" : "");
+  const stock = choice === "inventory" && params.has("stock") ? params.get("stock") : null;
+  if (stock !== null) query.set("stock", stock);
   back.href = "try/?" + query + "#" + task.route;
   const from = document.referrer ? new URL(document.referrer) : null;
   const sample = new URL(back.href);
-  if (stockCopy) {
-    back.textContent = hasStockCopy(personal) ? "Return to your stock copy →" : personal ? "Start with your own stock →" : "Open a stock copy →";
+  if (stock !== null) {
+    back.textContent = stock ? "Return to your stock →" : "Start with your own stock →";
   } else if (from?.origin === sample.origin && from.pathname === sample.pathname) {
     back.textContent = "Return to " + task.company + " →";
   }

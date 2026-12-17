@@ -1,8 +1,9 @@
 import { PriceTags } from "./PriceTags";
+import { StockCountActions } from "./StockCountActions";
 import { priceUnit, unitOptions } from "../../lib/stockUnits";
 import { sampleCompanies } from "../../lib/studios";
 import { inBrowserSample, personalStockCompany } from "../../lib/browserSample";
-import { saveStockCopy, wantsStockCopy } from "../../lib/stockCopy";
+import { keepYourStock, yourStockLink } from "../../lib/yourStock";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
@@ -3691,7 +3692,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         return stock.filter((p) => p.plant === plant && p.partId === part_id);
       }}
       onClose={first ? undefined : () => setCounting(null)}
-      onSaved={(id, name, location, qty, unit, changed) => {
+      onSaved={async (id, name, location, qty, unit, changed) => {
         setCounting(null);
         setSelectedId(id);
         setShelfFilter("all");
@@ -3700,20 +3701,17 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
           if (!countItem) void queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "items"] });
           void invalidateInventoryQueries();
         }
-        let detail = changed ? inBrowserSample ? "Sample updated for this visit." : "Inventory updated." : "No stock moved.";
-        if (changed && inBrowserSample && wantsStockCopy(activeTenant)) {
-          detail = saveStockCopy(queryClient) ? "Saved in this browser." : "Updated for this visit.";
-        }
+        const kept = changed && personalCopy && await keepYourStock();
         pushToast({
           tone: "ok",
           title: changed ? `${name} · ${qty} ${unit} at ${location}` : "Count matches the shelf",
-          detail,
+          detail: !changed ? "No stock moved." : kept ? undefined : inBrowserSample ? "Sample updated for this visit." : "Inventory updated.",
         });
       }}
     />
   );
   const benchTransfer = (row: ShelfPartRow) => {
-    if (!inBrowserSample || !wantsStockCopy(activeTenant) || row.unit !== "ea" || !sampleParts.has(row.partId)) return;
+    if (!personalCopy || row.unit !== "ea" || !sampleParts.has(row.partId)) return;
     const shelves = row.positions.filter(position => position.bucket === "Unrestricted" && !position.lotId && !position.serialNo);
     if (shelves.length !== 1) return;
     const shelf = shelves[0];
@@ -3818,6 +3816,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               )}
             </>
           )}
+          {subtab === "shelf" && personalCopy && <StockCountActions />}
           {subtab === "purchasing" && (purchaseOrders.length > 0 || openRequisitions.length > 0) && (
             <>
               {canCreateReq && (
@@ -3969,6 +3968,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
           {tagged && sellingPrice(tagged.partId) && <PriceTags
             name={tagged.name} sku={tagged.sku} shop={activeTenantObj?.legal_name?.trim() || activeTenant}
             price={formatMoney(sellingPrice(tagged.partId), companyCurrency)} unit={tagged.unit}
+            link={personalCopy ? yourStockLink({ part: tagged.partId }) : undefined}
             onClose={() => setTagPart(undefined)} />}
           {selling && (selling.hold ? canHold : canSellHere) && <CounterSaleDrawer key={activeTenant} item={selling} hold={selling.hold}
             replacementCredit={selling.credit} find={findForSale}

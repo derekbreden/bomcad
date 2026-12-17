@@ -1,6 +1,7 @@
-import { inBrowserSample } from "../lib/browserSample";
+import { inBrowserSample, personalStockCompany } from "../lib/browserSample";
+import { carriedWorkUnread } from "../lib/carriedWork";
 import { sampleDownload, studioFor } from "../lib/studios";
-import { stockCopyNotice, stockCopyStatus, subscribeStockCopy, wantsStockCopy } from "../lib/stockCopy";
+import { subscribeYourStock, yourStock, yourStockNotice, yourStockStatus } from "../lib/yourStock";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { HardDrive, Info, Moon, PanelLeft, PanelRight, Rows3, Search, Sun, Terminal, User, UserCheck } from "lucide-react";
 import { useAppState, useCapabilities } from "../state/AppStateContext";
@@ -22,11 +23,10 @@ function subscribeAddress(refresh: () => void) {
   return () => events.forEach(event => window.removeEventListener(event, refresh));
 }
 
-function GetBomcad({ stockCopy }: { stockCopy: boolean }) {
+function GetBomcad({ stock }: { stock?: string }) {
   const { destination, activeTenant } = useAppState();
   const hash = useSyncExternalStore(subscribeAddress, () => window.location.hash);
-  const copy = new URLSearchParams(window.location.search).get("stock-copy");
-  const query = stockCopy ? "?studio=bom&start=inventory&stock-copy" + (copy === "personal" ? "=personal" : "")
+  const query = stock !== undefined ? "?" + new URLSearchParams({ studio: "bom", start: "inventory", stock })
     : sampleDownload(destination, activeTenant, hash, new URLSearchParams(window.location.search));
   return <a className="btn btn-primary start-own" href={`../${query}#get`}>Get Bomcad</a>;
 }
@@ -120,12 +120,14 @@ export function Topbar({ offlineSync, isColdStartGate = false, onOpenBackupResto
     (caps.can_download_backup || caps.can_restore_backup) &&
     isLiveServerConnected &&
     Boolean(onOpenBackupRestore);
-  const copyStatus = useSyncExternalStore(subscribeStockCopy, stockCopyStatus);
-  const copyRequested = inBrowserSample && wantsStockCopy(activeTenant);
-  const stockCopy = copyRequested && copyStatus === "ready";
-  const copyNotice = copyRequested && stockCopyNotice();
-  const sampleLabel = stockCopy ? "Stock copy in this browser" : "Temporary sample";
-  const sampleHint = stockCopy ? "Changes stay in this browser" : "Changes clear when you reload or leave the sample";
+  const stockStatus = useSyncExternalStore(subscribeYourStock, yourStockStatus);
+  const stock = useSyncExternalStore(subscribeYourStock, yourStock);
+  const ownStock = inBrowserSample && activeTenant === personalStockCompany.slug;
+  const kept = ownStock && (stockStatus === "ready" || stockStatus === "elsewhere");
+  const notice = carriedWorkUnread() ? "This link couldn’t be opened. Ask for the PDF or a new link."
+    : ownStock ? yourStockNotice() : "";
+  const sampleLabel = kept ? "" : "Temporary sample";
+  const sampleHint = kept ? undefined : "Changes clear when you reload or leave the sample";
 
   return <>
     <header className="topbar">
@@ -148,11 +150,11 @@ export function Topbar({ offlineSync, isColdStartGate = false, onOpenBackupResto
                 aria-label={`Open navigation for ${company}`} aria-expanded={sidebarOpen}
                 onClick={() => setSidebarOpen(v => !v)}>
                 <small>{company}</small>
-                <span>{studio?.title ?? "Company"}{inBrowserSample && <small title={sampleHint}>{sampleLabel}</small>}</span>
+                <span>{studio?.title ?? "Company"}{inBrowserSample && sampleLabel && <small title={sampleHint}>{sampleLabel}</small>}</span>
               </button>
             )}
             {inBrowserSample ? (
-              <span className="sample-label">{studio?.title} <small title={sampleHint}>{sampleLabel}</small></span>
+              <span className="sample-label">{studio?.title} {sampleLabel && <small title={sampleHint}>{sampleLabel}</small>}</span>
             ) : (
             <button
               type="button"
@@ -220,7 +222,7 @@ export function Topbar({ offlineSync, isColdStartGate = false, onOpenBackupResto
         )}
         <WriteToDerek destination={isColdStartGate ? undefined : destination} />
         {teamOpen && <TeamMembersModal open onClose={() => setTeamOpen(false)} />}
-        {inBrowserSample && <GetBomcad stockCopy={stockCopy} />}
+        {inBrowserSample && <GetBomcad stock={ownStock ? stock?.id ?? "" : undefined} />}
         {!isColdStartGate && !inBrowserSample && (
           <div className="topbar-menu-wrap" ref={userMenuRef}>
             <button
@@ -379,6 +381,6 @@ export function Topbar({ offlineSync, isColdStartGate = false, onOpenBackupResto
         )}
       </div>
     </header>
-    {copyNotice && <div className="banner banner-warn" role="alert">{copyNotice}</div>}
+    {notice && <div className="banner banner-warn" role="alert">{notice}</div>}
   </>;
 }

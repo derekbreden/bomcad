@@ -6,7 +6,7 @@ import { estimateRequestKind, estimateRequestsKey } from "../areas/operations/Sa
 import { dayAfter } from "../areas/issues/visitDates";
 import type { QueryClient } from "@tanstack/react-query";
 import { sampleCompanies } from "../lib/studios";
-import { personalStockCompany, personalStockRequested } from "../lib/browserSample";
+import { personalStockCompany } from "../lib/browserSample";
 import { todayIsoDate } from "../lib/format";
 import sunpulse from "./sunpulse.json";
 import midwest from "./midwest.json";
@@ -16,27 +16,25 @@ export function loadBrowserRecords(client: QueryClient) {
     client.setQueryDefaults(key, { initialData: data, staleTime: Infinity, gcTime: Infinity });
   }
 
-  if (personalStockRequested(new URLSearchParams(location.search))) {
-    const { slug, code } = personalStockCompany;
-    const place = { company: code, plant_id: "US01-01", name: "Your shop",
-      country_iso2: "US", timezone: "America/Chicago", calendar_code: "STD" };
-    const plants = { items: [{ id: place.plant_id, version: 1, data: place }] };
-    for (const name of ["items", "boms", "vendors", "purchase-orders", "work-orders"]) {
-      supply(["master", slug, name], { items: [], total: 0 });
-    }
-    supply(["master", slug, "plants"], plants);
-    supply(["master-plants", slug], plants);
-    supply(["ledger-stock", slug], { company: code, positions: [], total_value: "0.00", unrestricted_value: "0.00" });
-    supply(["ledger-movements", slug, ""], { company: code, movements: [], count: 0 });
-    supply(["ops-multi-plant-stock", slug, code], { company: code, plants: [place], parts: [] });
-    supply(["master-customers-cpq", slug], { items: [] });
-    supply(["master-sales-orders", slug], { items: [] });
-    supply(["sales-orders-readiness", slug, code], {
-      company: code, by_order: {}, open_orders: 0, open_order_value: "0.00", needs_attention: 0, ready_to_ship: 0,
-    });
-    supply(["sales-quotes", slug, code], { quotes: [] });
-    client.setQueryDefaults(["sales-order-diagnostics", slug], { gcTime: Infinity });
+  const own = personalStockCompany;
+  const shop = { company: own.code, plant_id: "US01-01", name: "Your shop",
+    country_iso2: "US", timezone: "America/Chicago", calendar_code: "STD" };
+  const shops = { items: [{ id: shop.plant_id, version: 1, data: shop }] };
+  for (const name of ["items", "boms", "vendors", "purchase-orders", "work-orders"]) {
+    supply(["master", own.slug, name], { items: [], total: 0 });
   }
+  supply(["master", own.slug, "plants"], shops);
+  supply(["master-plants", own.slug], shops);
+  supply(["ledger-stock", own.slug], { company: own.code, positions: [], total_value: "0.00", unrestricted_value: "0.00" });
+  supply(["ledger-movements", own.slug, ""], { company: own.code, movements: [], count: 0 });
+  supply(["ops-multi-plant-stock", own.slug, own.code], { company: own.code, plants: [shop], parts: [] });
+  supply(["master-customers-cpq", own.slug], { items: [] });
+  supply(["master-sales-orders", own.slug], { items: [] });
+  supply(["sales-orders-readiness", own.slug, own.code], {
+    company: own.code, by_order: {}, open_orders: 0, open_order_value: "0.00", needs_attention: 0, ready_to_ship: 0,
+  });
+  supply(["sales-quotes", own.slug, own.code], { quotes: [] });
+  client.setQueryDefaults(["sales-order-diagnostics", own.slug], { gcTime: Infinity });
 
   for (const [company, records] of [
     [sampleCompanies.hardware_d2c, sunpulse],
