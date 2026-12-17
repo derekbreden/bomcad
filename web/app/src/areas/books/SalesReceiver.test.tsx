@@ -46,7 +46,7 @@ function sale() {
   } });
 }
 
-async function bringIn(record: GuestSalesRecord, saved?: GuestSalesRecord, books = [
+async function bringIn(record: GuestSalesRecord, saved?: GuestSalesRecord, books: { id: string; data: Record<string, unknown> }[] = [
   { id: "CUST-HAWTHORN", data: { name: "Hawthorn Homes" } },
   { id: "CUST-HAWTHORN-LLC", data: { name: "Hawthorn Homes LLC" } },
 ]) {
