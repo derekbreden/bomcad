@@ -173,6 +173,28 @@ function extractUndepositedReceipts(raw: unknown): UndepositedReceiptItem[] {
     }));
 }
 
+function findSampleBankRecord(
+  link: BankRecordLink,
+  accounts: CoaAccountOption[],
+  register: JournalEntryView[],
+  statement: BankFeedLine[],
+) {
+  const codes = accounts.map(account => account.code).filter(code => !link.account || code === link.account);
+  if (link.kind === "feed") {
+    const lines = statement.filter(line => line.id === link.id && codes.includes(line.account));
+    if (lines.length > 1) return { kind: "choose" as const, accounts: lines.map(line => line.account) };
+    const [line] = lines;
+    return line ? { kind: "feed" as const, account: line.account, line } : null;
+  }
+
+  const entry = register.find(record => record.id === link.id);
+  if (!entry) return null;
+  const matches = codes.filter(code => entry.lines.some(posting => posting.account === code));
+  if (matches.length > 1) return { kind: "choose" as const, accounts: matches };
+  const [account] = matches;
+  return account ? { kind: "register" as const, account, entry } : null;
+}
+
 export function BankingReconView() {
   const {
     activeTenant,
@@ -543,7 +565,12 @@ export function BankingReconView() {
     [undepositedQuery.data],
   );
 
+  const sampleLines = useMemo(
+    () => extractLiveBankLines(sample?.bankFeed, activeAccountCode) ?? [],
+    [sample?.bankFeed, activeAccountCode],
+  );
   const lines = useMemo<BankFeedLine[]>(() => {
+    if (inBrowserSample) return sampleLines.filter(line => line.account === activeAccountCode);
     if (isLiveServerConnected) {
       const live = extractLiveBankLines(statementsQuery.data, activeAccountCode);
       return live ?? [];
@@ -552,7 +579,7 @@ export function BankingReconView() {
       return previewLines;
     }
     return previewLines.filter((l) => l.account.startsWith(selectedAccount));
-  }, [isLiveServerConnected, statementsQuery.data, activeAccountCode, selectedAccount, previewLines]);
+  }, [sampleLines, isLiveServerConnected, statementsQuery.data, activeAccountCode, selectedAccount, previewLines]);
 
   const selectedAccountMeta = reconcilableAccounts.find((a) => a.code === activeAccountCode);
   const registerAccountMeta =
@@ -758,6 +785,21 @@ export function BankingReconView() {
   };
 
   async function openMatchedEntry(line: BankFeedLine, journalId: string) {
+    if (sample) {
+      const match = findSampleBankRecord(
+        { kind: "register", account: line.account, id: journalId },
+        reconcilableAccounts,
+        sample.register,
+        sampleLines,
+      );
+      if (match?.kind !== "register") {
+        pushToast({ tone: "warn", title: "The matched entry couldn’t be found in this account." });
+        return;
+      }
+      navigate(bankingRecordPath("register", match.entry.id, match.account));
+      return;
+    }
+
     matchLookup.current?.abort();
     const lookup = new AbortController();
     matchLookup.current = lookup;
@@ -819,7 +861,7 @@ export function BankingReconView() {
             ...(matchedJournalId ? [{ label: "Matched Journal", value: matchedJournalId, mono: true }] : []),
             ...(line.suggestedRule ? [{ label: "Suggestion", value: line.suggestedRule }] : []),
           ],
-          ...(liveAuthenticated && matchedJournalId && { actions: [{
+          ...((liveAuthenticated || sample) && matchedJournalId && { actions: [{
             label: "Open matched entry",
             onClick: () => void openMatchedEntry(line, matchedJournalId),
           }] }),
@@ -835,9 +877,15 @@ export function BankingReconView() {
     enabled: liveAuthenticated && Boolean(request) && accountsQuery.isSuccess,
     retry: false,
   });
-  const match = linked.data;
+  const sampleMatch = useMemo(
+    () => sample && request
+      ? findSampleBankRecord(request, reconcilableAccounts, sample.register, sampleLines)
+      : undefined,
+    [sample, reconcilableAccounts, sampleLines, request],
+  );
+  const match = sample ? sampleMatch : linked.data;
   useEffect(() => {
-    if (!request || !liveAuthenticated || linked.isFetching) return;
+    if (!request || (!liveAuthenticated && !sample) || linked.isFetching) return;
     if (accountsQuery.isError || linked.isError || match === null) {
       pushToast({
         tone: "warn",
@@ -864,16 +912,16 @@ export function BankingReconView() {
       inspectFeedLine(match.line);
     }
     setRequest(null);
-  }, [request, liveAuthenticated, accountsQuery.isError, linked.isFetching, linked.isError, match,
+  }, [request, sample, liveAuthenticated, accountsQuery.isError, linked.isFetching, linked.isError, match,
     registerAccountCode, checksLookupQuery.isLoading]);
 
   const viewing = inspectorOpen && (activeTab === "register" && inspected?.kind === "Checkbook Register Entry"
     ? selectedRegisterId : activeTab === "feed" && inspected?.kind === "Bank Statement Line" ? selectedId : null);
   const bankPage = activeTab === "feed" ? "feed" : "register";
   usePageAddress(activeTenant, !liveAuthenticated && !sample || request || !registerAccountCode ? undefined
-    : sample ? activeTab === "cash" ? "#books/banking?tab=cash" : "#books/banking"
-    : activeTab === "cash" ? "#books/banking?tab=cash&account=" + encodeURIComponent(registerAccountCode)
+    : activeTab === "cash" ? sample ? "#books/banking?tab=cash" : "#books/banking?tab=cash&account=" + encodeURIComponent(registerAccountCode)
     : viewing ? "#" + bankingRecordPath(bankPage, viewing, registerAccountCode)
+    : sample && activeTab === "register" ? "#books/banking"
     : activeTab === "register" || activeTab === "feed"
       ? `#books/banking?tab=${bankPage}&account=${encodeURIComponent(registerAccountCode)}`
       : "#books/banking");
@@ -1739,6 +1787,13 @@ export function BankingReconView() {
         meta: { align: "right" },
         cell: ({ row }) => {
           const l = row.original;
+          if (sample) {
+            const journalId = l.matchedJournalId;
+            return journalId ? <RowActionMenu primary={{
+              label: "Open matched entry",
+              onClick: () => void openMatchedEntry(l, journalId),
+            }} /> : null;
+          }
           const canBatch1120Live =
             isLiveServerConnected &&
             l.status === "Unmatched" &&
@@ -1842,6 +1897,7 @@ export function BankingReconView() {
       },
     ],
     [
+      sample,
       isLiveServerConnected,
       activeTenant,
       allCoaAccounts,
@@ -2060,7 +2116,7 @@ export function BankingReconView() {
             )}
           </div>}
         </div>
-        {activeTab !== "cash" && <div className="page-actions">
+        {activeTab !== "cash" && !(sample && activeTab === "feed") && <div className="page-actions">
           {(sample || caps.can_post_journal) && (
               <button
                 type="button"
@@ -2171,7 +2227,7 @@ export function BankingReconView() {
         {(liveAuthenticated || sample) && <button type="button" role="tab"
           aria-selected={activeTab === "cash"} className={`subtab${activeTab === "cash" ? " active" : ""}`}
           onClick={() => { leaveRecord(); setActiveTab("cash"); }}>Cash plan</button>}
-        {!sample && <><button
+        {!sample && <button
           type="button"
           role="tab"
           aria-selected={activeTab === "paper"}
@@ -2180,8 +2236,8 @@ export function BankingReconView() {
           data-testid="tab-paper-reconcile"
         >
           Reconcile
-        </button>
-        <button
+        </button>}
+        {(!inBrowserSample || lines.length > 0) && <button
           type="button"
           role="tab"
           aria-selected={activeTab === "feed"}
@@ -2195,8 +2251,8 @@ export function BankingReconView() {
               {unmatchedCount}
             </span>
           )}
-        </button>
-        <button
+        </button>}
+        {!sample && <button
           type="button"
           role="tab"
           aria-selected={activeTab === "checks"}
@@ -2210,7 +2266,7 @@ export function BankingReconView() {
               {queuedChecks.length}
             </span>
           )}
-        </button></>}
+        </button>}
       </div>
 
       {activeTab === "cash" && (registerAccountMeta?.role === "bank" ?
@@ -3123,7 +3179,7 @@ export function BankingReconView() {
               <h2 className="card-title">
                 <Landmark size={14} />
                 <span>
-                  {activeAccountCode === "ALL"
+                  {sample ? `${selectedAccountMeta?.name ?? activeAccountCode} statement · ${formatShortDate(sample.bankFeed.statementDate, true)}` : activeAccountCode === "ALL"
                     ? "Bank, Credit Card & LOC Feed (1100 · 2050 · 2310 · 2510)"
                     : `Statement Feed — ${activeAccountCode}${selectedAccountMeta ? ` ${selectedAccountMeta.name}` : ""}`}
                 </span>

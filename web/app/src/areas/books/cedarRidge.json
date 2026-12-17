@@ -71,10 +71,46 @@
     { "payment": "CHK-JE-CHK-1100-1418", "source": "AP-INV-V-COOP::BILL-CRO-2000" },
     { "payment": "AR-REC-PAY-CRO-1000", "source": "AR-INV-INV-CRO-1000" }
   ],
+  "bankFeed": {
+    "statementDate": "2026-12-14",
+    "lines": [
+      {
+        "line_id": "CRO-GREENSTONE-2026-12-14",
+        "date": "2026-12-14",
+        "account_code": "1100",
+        "description": "GreenStone Farm Credit",
+        "memo": "Equipment loan payment",
+        "status": "matched",
+        "amount": "-1322.55",
+        "matched_journal_id": "LOAN-PAY-LPAY-CRO-001"
+      },
+      {
+        "line_id": "CRO-HEARTLAND-2026-12-11",
+        "date": "2026-12-11",
+        "account_code": "1100",
+        "description": "Heartland Ag Co-op",
+        "memo": "Cash patronage",
+        "status": "matched",
+        "amount": "1450.00",
+        "matched_journal_id": "PATR-PATR-CRO-001"
+      },
+      {
+        "line_id": "CRO-GRANDELEV-2026-12-10",
+        "date": "2026-12-10",
+        "account_code": "1100",
+        "description": "Grand Traverse Grain Elevator",
+        "memo": "Net elevator settlement",
+        "status": "matched",
+        "amount": "6432.60",
+        "matched_journal_id": "GRAIN-TKT-GTKT-CRO-001"
+      }
+    ]
+  },
   "register": [
     {
       "id": "LOAN-PAY-LPAY-CRO-001",
       "date": "2026-12-12",
+      "cleared_on": "2026-12-14",
       "reference": "LOAN-PAY:LOAN-CRO-JD5100:LPAY-CRO-001",
       "description": "Principal repayment — LOAN-CRO-JD5100 (LPAY-CRO-001)",
       "is_reversed": false,
@@ -109,6 +145,7 @@
     {
       "id": "PATR-PATR-CRO-001",
       "date": "2026-12-11",
+      "cleared_on": "2026-12-11",
       "reference": "PATR:PATR-CRO-001",
       "description": "1099-PATR cash patronage — Heartland Ag Co-op (PATR-CRO-001)",
       "is_reversed": false,
@@ -143,6 +180,7 @@
     {
       "id": "GRAIN-TKT-GTKT-CRO-001",
       "date": "2026-12-10",
+      "cleared_on": "2026-12-10",
       "reference": "GRAIN-TKT:GTKT-CRO-001",
       "description": "Net elevator settlement GTKT-CRO-001 (Grand Traverse Grain Elevator) — 1420 bu corn",
       "is_reversed": false,

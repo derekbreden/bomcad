@@ -14,6 +14,19 @@ const deposit: JournalEntryView = {
 };
 
 describe("Cedar Ridge checkbook", () => {
+  it("ties each recorded bank match to a cleared entry in the same account", () => {
+    for (const line of seed.bankFeed.lines) {
+      const account = seed.accounts.find(account => account.code === line.account_code);
+      const entry = seed.register.find(entry => entry.id === line.matched_journal_id);
+      expect(account?.role).toBe("bank");
+      expect(line.date <= seed.bankFeed.statementDate).toBe(true);
+      expect(line.status).toBe("matched");
+      expect(entry).toMatchObject({ account_delta: line.amount, cleared_on: line.date });
+      const posting = entry?.lines.find(posting => posting.account === line.account_code);
+      expect(posting && (Number(posting.debit) - Number(posting.credit)).toFixed(2)).toBe(line.amount);
+    }
+  });
+
   it("carries a dated deposit and its fee into later balances and both annual reports", () => {
     const updated = postOrchardEntry(seed, deposit);
     expect(updated.register[0].running_balance).toBe("59174.80");
