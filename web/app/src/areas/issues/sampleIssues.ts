@@ -497,18 +497,22 @@ export function sampleIssues(today: string, profile: SampleProfile = "local_serv
     activity(detail, "contact", action);
     refreshActions();
   }
-  const restoreHeldMachiningReview = (project: IssueProject, detail: IssueDetail) => {
-    const existing = projectFor(project.key);
-    if (profile !== "hardware_d2c" || project.company !== company || detail.issue.company !== company ||
-        details.some(entry => entry.issue.project_key === project.key) ||
-        existing && (existing.next_issue_number !== 1 || !isReviewWorkflow(existing.workflow))) {
-      throw new Error("The saved review conflicts with the current sample.");
-    }
-    if (existing) Object.assign(existing, structuredClone(project));
-    else projects.push(structuredClone(project));
-    details.push(structuredClone(detail));
-    linkId = Math.max(linkId, ...detail.links.map(link => Number(link.id) || 0));
+  /** Brings back engineering reviews of kept quotes, each once, and numbers the next review after them. */
+  const restoreReviews = (project: IssueProject, restored: IssueDetail[]) => {
+    const existing = projects.find(p => p.key === project.key);
+    if (profile !== "hardware_d2c" || project.company !== company || !isReviewWorkflow(project.workflow)
+        || existing && !isReviewWorkflow(existing.workflow)) return;
+    const fresh = restored.filter((detail, index) => detail.issue.company === company && detail.issue.project_key === project.key
+      && !details.some(entry => entry.issue.key === detail.issue.key)
+      && restored.findIndex(other => other.issue.key === detail.issue.key) === index);
+    if (!fresh.length) return;
+    const target = existing ?? structuredClone(project);
+    if (!existing) projects.push(target);
+    target.next_issue_number = Math.max(target.next_issue_number, project.next_issue_number,
+      ...fresh.map(detail => Number(detail.issue.key.split("-").at(-1)) + 1 || 0));
+    details.push(...structuredClone(fresh));
+    linkId = Math.max(linkId, ...fresh.flatMap(detail => detail.links.map(link => Number(link.id) || 0)));
     refreshActions();
   };
-  return { issues, members, details, addProject, addIssue, addComment, recordReturn, restoreHeldMachiningReview };
+  return { issues, members, details, addProject, addIssue, addComment, recordReturn, restoreReviews };
 }

@@ -96,6 +96,7 @@ import { useJobs, visitWhen } from "../issues/work";
 import { serviceVisitId, nonStock, normalizeOrderUnit, type QuoteSeed, type QuoteStart, type UnifiedQuoteRow } from "./SalesQuoteModel";
 import { DeliveryAddress, NewQuoteItem, salesCustomersKey } from "./SalesQuoteRecords";
 import { quoteStudyKey, type QuoteStudy } from "../engineering/quoteStudy";
+import { OpenShopCopy } from "./OpenShopCopy";
 import { usePageAddress } from "../../lib/usePageAddress";
 import { reviewForStudy } from "../issues/StudyReview";
 import { approvedChange } from "../issues/engineeringReview";
@@ -4338,6 +4339,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     selectedQty?: string,
     offerKey?: string,
     buyerName?: string,
+    acceptedOn?: string,
   ) => {
     if (inBrowserSample) {
       const next = { send: "sent", accept: "approved", expire: "expired" };
@@ -4359,7 +4361,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         });
         pushToast({ tone: "ok", title: `Marked quote ${quoteId} as sent` });
       } else if (action === "accept") {
-        await bomcadApi.acceptQuote(activeTenant, quoteId, { company: activeCompany, customer_po:notes, selected_qty:selectedQty, offer_key:offerKey, notes:buyerName });
+        await bomcadApi.acceptQuote(activeTenant, quoteId, { company: activeCompany, customer_po:notes, selected_qty:selectedQty,
+          offer_key:offerKey, notes:buyerName, accepted_on:acceptedOn });
         pushToast({ tone: "ok", title: `Quote ${quoteId} accepted` });
       } else {
         await bomcadApi.expireQuote(activeTenant, quoteId, { company: activeCompany, notes });
@@ -4835,8 +4838,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     setSubmittingAward(true);
     try {
       let createdSoId = "";
-      let createdWoId = "";
-      let createdWoStatus = "";
+      let createdWos: Record<string, unknown>[] = [];
 
       const isMasterPersisted = (quotesQuery.data?.quotes ?? []).some(
         (q) => String(q.id ?? "") === awardQuoteTarget.id,
@@ -4876,9 +4878,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             (res.sales_order as Record<string, unknown> | undefined)?.id ??
             "",
         );
-        const woRecord = res.work_order as Record<string, unknown> | undefined;
-        createdWoId = String(res.work_order_id ?? woRecord?.id ?? "");
-        createdWoStatus = String(woRecord?.status ?? "").toLowerCase();
+        createdWos = (res.work_orders ?? []) as Record<string, unknown>[];
       } else {
         // Books-only estimate not yet mirrored: route through backend estimate converter so catalog service SKUs are auto-ensured
         const custObj = customerMap.get(awardQuoteTarget.customerId);
@@ -4920,10 +4920,12 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
       ]);
 
-      const woToastSegment = createdWoId
-        ? createdWoStatus === "planned"
-          ? `Created Planned Work Order ${createdWoId} (ready for Production release)`
-          : `Released Work Order ${createdWoId}`
+      const woIds = createdWos.map(wo => String(wo.id ?? "")).filter(Boolean).join(", ");
+      const planned = createdWos.some(wo => String(wo.status ?? "").toLowerCase() === "planned");
+      const woToastSegment = woIds
+        ? planned
+          ? `Created Planned Work Order${createdWos.length > 1 ? "s" : ""} ${woIds} (ready for Production release)`
+          : `Released Work Order${createdWos.length > 1 ? "s" : ""} ${woIds}`
         : "";
 
       pushToast({
@@ -5554,6 +5556,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
           </h1>
         </div>
         <div className="sq-actions">
+          {subtab === "quotes" && !editingQuote && !focusedQuoteId && <OpenShopCopy />}
           {subtab !== "customers" && !editingQuote && !focusedQuoteId && !inBrowserSample && (
             <button type="button" className="btn" data-testid="sales-tab-customers" onClick={() => setSubtab("customers")}>
               <Users size={14} /> Customers
@@ -8472,7 +8475,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               canCreateItem={inBrowserSample || canEditCatalog}
               kinds={kinds}
               busy={quoteLifecycleBusyId === focusedQuote.id}
-              onRecord={(action, email, notes, qty) => handleQuoteLifecycleAction(focusedQuote.id, action, email, notes, qty, focusedQuote.offerKey)}
+              onRecord={(action, email, notes, qty, acceptedOn) =>
+                handleQuoteLifecycleAction(focusedQuote.id, action, email, notes, qty, focusedQuote.offerKey, undefined, acceptedOn)}
               onRevise={() => openQuoteReviseModal(focusedQuote)}
               onHistory={() => setQuoteRevisionsModalId(focusedQuote.id)}
               plants={livePlants.filter((p) => !p.archived).map(({id, data}) => ({ id: data.plant_id || id, name: data.name || id }))}

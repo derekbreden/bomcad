@@ -56,7 +56,7 @@ test("a checked ship date reaches the customer and open production, including a 
     const body = await response.json();
     expect(response.ok(), JSON.stringify(body.error)).toBe(true);
     const order = body.data.sales_order_record;
-    const work = body.data.work_order;
+    const [work] = body.data.work_orders;
     expect(order).toMatchObject({ order_date: today, requested_date: ship, lines: [{ requested_date: ship }] });
     expect(work).toMatchObject({ start_date: start, due_date: ship, sales_order_id: order.id });
     await expect(id("sales-order-detail-panel")).toContainText(order.id);

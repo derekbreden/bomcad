@@ -11,6 +11,8 @@ import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
   BomRecord, ItemRecord, SalesOrderRecord, VendorRecord, WorkOrderComponentAvailability, WorkOrderRecord,
 } from "../../types/domain";
+
+type SalesOrderLine = SalesOrderRecord["lines"][number];
 import { effectiveOn } from "../engineering/buildPlan";
 import type { QuoteStudy } from "../engineering/quoteStudy";
 import { MaterialTrace } from "./MaterialTrace";
@@ -20,10 +22,12 @@ import "./orderBuild.css";
 
 const open = (job: WorkOrderRecord) => !["closed", "completed", "cancelled"].includes(job.status ?? "");
 
-async function loadJobs(tenant: string, order: SalesOrderRecord) {
+async function loadJobs(tenant: string, order: SalesOrderRecord, line: SalesOrderLine) {
   const jobs = await bomcadApi.listWorkOrders(tenant, {company: order.company, plant: order.plant_id});
   const linked = jobs.work_orders.filter(job => job.sales_order_id === order.id && job.status !== "cancelled") as unknown as WorkOrderRecord[];
-  const parent = linked.find(job => job.item_id === order.lines[0].item_id);
+  const twins = order.lines.filter(row => row.item_id === line.item_id);
+  const parent = linked.filter(job => job.item_id === line.item_id)
+    .sort((a, b) => a.id.localeCompare(b.id))[twins.indexOf(line)];
   if (!parent) return null;
   const path = [parent];
   let job = parent;
@@ -75,7 +79,7 @@ function matchesStudy(parent: WorkOrderRecord, order: SalesOrderRecord, study: Q
       && Number(p.qty_fixed ?? 0) === Number(c.qty_fixed ?? 0) && p.unit === c.unit));
 }
 
-function Production({ order, study }: { order: SalesOrderRecord; study?: QuoteStudy }) {
+function Production({ order, line, study }: { order: SalesOrderRecord; line: SalesOrderLine; study?: QuoteStudy }) {
   const { activeTenant: tenant } = useAppState();
   const caps = useCapabilities();
   const client = useQueryClient();
@@ -84,8 +88,8 @@ function Production({ order, study }: { order: SalesOrderRecord; study?: QuoteSt
   const [place, setPlace] = useState<string>();
   const { company, plant_id: plant } = order;
   const work = useQuery({
-    queryKey: ["ops-work-orders", tenant, company, plant, order.id],
-    queryFn: () => loadJobs(tenant, order), retry: false,
+    queryKey: ["ops-work-orders", tenant, company, plant, order.id, line.line_no],
+    queryFn: () => loadJobs(tenant, order, line), retry: false,
   });
   const items = useQuery({
     queryKey: ["master", tenant, "items"],
@@ -108,7 +112,7 @@ function Production({ order, study }: { order: SalesOrderRecord; study?: QuoteSt
   if (work.isPending || items.isPending || boms.isPending || stock.isPending || vendors.isPending) {
     return study ? <p role="status">Checking production…</p> : null;
   }
-  if (!work.data) return study ? <p>No production order for {order.lines[0].item_id}.</p> : null;
+  if (!work.data) return study ? <p>No production order for {line.item_id}.</p> : null;
   const { parent, job, path, linked, availability } = work.data;
   const catalog = items.data.items.filter(row => row.data.company === company).map(row => row.data);
   const item = (id: string) => catalog.find(row => row.id === id);
@@ -127,7 +131,7 @@ function Production({ order, study }: { order: SalesOrderRecord; study?: QuoteSt
   const planned = job.status === "planned";
   const done = !open(parent);
   const matched = !study || matchesStudy(parent, order, study);
-  const name = job.id === parent.id ? study?.partName ?? item(job.item_id)?.name ?? order.lines[0].description : item(job.item_id)?.name || job.item_id;
+  const name = job.id === parent.id ? study?.partName ?? item(job.item_id)?.name ?? line.description : item(job.item_id)?.name || job.item_id;
   const unknown = !study && availability?.components.length === 0;
   const post: Post = async action => {
     if (busy) return;
@@ -169,7 +173,7 @@ function Production({ order, study }: { order: SalesOrderRecord; study?: QuoteSt
       <fieldset className="production-action" disabled={busy || work.isFetching}>
         <p>{status}</p>
         {unknown ? canDescribe
-          ? <MadeFrom job={job} name={name} unit={order.lines[0].unit} items={catalog} location={location}
+          ? <MadeFrom job={job} name={name} unit={line.unit} items={catalog} location={location}
               boms={boms.data.items.map(row => row.data)} positions={positions} post={post} />
           : <p>Bill of materials needed.</p> : <>
         <div className="build-lines">
@@ -223,11 +227,13 @@ function Production({ order, study }: { order: SalesOrderRecord; study?: QuoteSt
   </section>;
 }
 
-/** The build behind an order: what it needs, what is short and how each part reaches the shelf. */
+/** The builds behind an order, one for each line it makes: what each needs, what is short and how
+ * each part reaches the shelf. */
 export function ProductionBuild({ order }: { order: SalesOrderRecord }) {
   const { activeTenant, activeCompany, liveAuthenticated } = useAppState();
   const study = order.lines[0]?.configuration_json?.study as QuoteStudy | undefined;
   if (inBrowserSample || !liveAuthenticated || order.company !== activeCompany || !order.lines.length) return null;
   if (study && (activeTenant !== study.tenant || study.company !== activeCompany)) return null;
-  return <Production key={order.id} order={order} study={study} />;
+  return <>{order.lines.map((line, index) => <Production key={order.id + "-" + line.line_no} order={order} line={line}
+    study={index === 0 ? study : undefined} />)}</>;
 }

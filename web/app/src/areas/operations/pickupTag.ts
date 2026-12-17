@@ -1,3 +1,4 @@
+import { qrCode, qrSvg } from "../../kept/qr";
 import { escapeHtml, printDocument } from "../../lib/printDocument";
 import type { SalesOrderRecord } from "../../types/domain";
 
@@ -7,12 +8,14 @@ export function pickupDate(day?: string) {
   }) : "";
 }
 
-export function printPickupTag(order: SalesOrderRecord, name: string) {
+/** Prints the tag for held stock, with a code that opens the hold again when `link` says where it lives. */
+export function printPickupTag(order: SalesOrderRecord, name: string, link?: string) {
   const line = order.lines[0];
   const [first, ...rest] = name.trim().split(/\s+/);
   const initial = Array.from(rest.at(-1) ?? "")[0];
   const customer = initial ? first + " " + initial + "." : first;
   const date = pickupDate(order.requested_date);
+  const code = link ? qrCode(link) : undefined;
   return printDocument(`<!doctype html>
 <html lang="en">
 <head>
@@ -27,7 +30,9 @@ export function printPickupTag(order: SalesOrderRecord, name: string) {
     b { border:1.5pt solid; padding:1mm 2mm; letter-spacing:.12em; font-size:10pt; }
     h1 { margin:4mm 0 1.5mm; font-size:23pt; line-height:1.1; letter-spacing:-.02em; }
     p { margin:0 0 4mm; font-size:14pt; }
-    footer { padding-top:3mm; border-top:.6pt solid; font:10pt ui-monospace, monospace; }
+    footer { padding-top:3mm; border-top:.6pt solid; font:10pt ui-monospace, monospace; align-items:flex-end; }
+    footer div { flex:1; display:flex; flex-wrap:wrap; gap:1mm 6mm; justify-content:space-between; }
+    footer svg { display:block; width:16mm; height:16mm; margin:-1mm -1mm -1mm 0; }
   </style>
 </head>
 <body>
@@ -35,7 +40,7 @@ export function printPickupTag(order: SalesOrderRecord, name: string) {
     <header><b>HOLD</b>Pickup ${escapeHtml(date)}</header>
     <h1>${escapeHtml(customer)}</h1>
     <p>${escapeHtml(line.qty_ordered)}${line.unit === "ea" ? " × " : " " + escapeHtml(line.unit) + " · "}${escapeHtml(line.description)}</p>
-    <footer><span>${escapeHtml(line.item_id)}</span><span>${escapeHtml(order.id)}</span></footer>
+    <footer><div><span>${escapeHtml(line.item_id)}</span><span>${escapeHtml(order.id)}</span></div>${code ? qrSvg(code) : ""}</footer>
   </article>
 </body>
 </html>`);

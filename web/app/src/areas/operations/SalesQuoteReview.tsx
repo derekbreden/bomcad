@@ -7,14 +7,15 @@ import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, Check, Download, FileText, History, Mail, Printer, Share2 } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../api/client";
-import { formatMoney, formatShortDate, triggerBlobDownload } from "../../lib/format";
+import { formatMoney, formatShortDate, todayIsoDate, triggerBlobDownload } from "../../lib/format";
 import { printDocument } from "../../lib/printDocument";
 import { nonStock, type UnifiedQuoteRow } from "./SalesQuoteModel";
 import { SourceOrder } from "./PreviousOrder";
 import { DeliveryCheck } from "./DeliveryCheck";
 import { quoteStudyWithCosts, requiredParts, requestedShipDate, studyOf } from "./SalesStudy";
 import { prepareReviewInBom, StudyReview, useStudyDecision } from "../issues/StudyReview";
-import { canKeepHeldMachiningCopy } from "../issues/heldMachiningCopy";
+import { editableReturn, machiningCompany, quoteStudies } from "./machiningQuotes";
+import { ShopCopy } from "./ShopCopy";
 import { useAppState } from "../../state/AppStateContext";
 import { quoteStage, salesQuoteLabel } from "./SalesQuotes";
 import { OptionDelivery, QuotedChoices } from "./BatchOffer";
@@ -47,7 +48,7 @@ interface ReviewProps {
   canCreateItem: boolean;
   kinds?: ReadonlyMap<string, string>;
   busy: boolean;
-  onRecord: (action: RecordAction, email?: string, notes?: string, quantity?: string) => Promise<boolean>;
+  onRecord: (action: RecordAction, email?: string, notes?: string, quantity?: string, acceptedOn?: string) => Promise<boolean>;
   onOrder: (plant: string, reference: string, date?: string) => void;
   plants: {id: string; name: string}[];
   onCheck: (part: string, quantity: number, plant: string, byDate?: string,
@@ -71,6 +72,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
   });
   const accepted = quote.qtyOptions.find(o => o.selected);
   const [notes, setNotes] = useState("");
+  const [acceptedOn, setAcceptedOn] = useState(todayIsoDate);
   const [reference, setReference] = useState("");
   const [selectedPlant, setSelectedPlant] = useState("");
   const [checkedDate, setCheckedDate] = useState<string>();
@@ -82,7 +84,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
   const decision = useStudyDecision(tenant, study);
   const held = study && quote.source === "sales_quote" && quote.status.toLowerCase() === "draft" && !quote.convertedSoId &&
     decision.data && !decision.isFetching && !decision.isError && reviewMatches(decision.data.issue, study) &&
-    canKeepHeldMachiningCopy(tenant, decision.data, quote.id) ? decision.data.issue : undefined;
+    editableReturn(tenant, decision.data, quote.id) ? decision.data.issue : undefined;
   const approved = study && decision.data && approvedChange(decision.data.issue, study) && !decision.isFetching && !decision.isError;
   const shipDate = requestedShipDate(quote);
   const [notice, setNotice] = useState("");
@@ -103,6 +105,8 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
   const active = live && !estimate;
   const shareable = !correction && portable(quote) && (stage === "draft" || stage === "sent");
   const address = (recipient ?? email).trim();
+  const machining = !live && tenant === machiningCompany.slug && quote.source === "sales_quote"
+    && quoteStudies({ lines: quote.lines, qty_options: quote.qtyOptions }).length > 0;
   const doc = useQuery({
     queryKey: ["sales-quote-document", tenant, company, quote.source, quote.id, quote.status, quote.offerKey, estimateRevision],
     queryFn: async () => !live ? sampleQuoteDocument(quote, seller) : estimate
@@ -158,6 +162,8 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
     : undefined;
   const steps = ["draft", "sent", "accepted", "converted"];
   const printable = !live && saved && "html" in saved ? saved : undefined;
+  const sampleNote = browserEstimate ? "Keep a copy before closing the browser. The draft is temporary."
+    : shareable && stage === "draft" ? "Mark the sample sent to try both sides of the reply." : machining ? "" : "This quote stays in the sample.";
   const printCopy = printable && <button type="button" className={browserEstimate ? "btn btn-primary" : "btn"} onClick={() => {
     const title = browserEstimate ? printable.filename.replace(/\.html$/, "") : undefined;
     setError(printDocument(printable.html, title) ? "" : "Download the printable file to save a copy.");
@@ -284,8 +290,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
         )}
         {printable && <>
           {!browserEstimate && printCopy}
-          <small>{browserEstimate ? "Keep a copy before closing the browser. The draft is temporary."
-            : shareable && stage === "draft" ? "Mark the sample sent to try both sides of the reply." : "This quote stays in the sample."}</small>
+          {sampleNote && <small>{sampleNote}</small>}
         </>}
         {error && <p role="alert">{error}</p>}
         {!customerEstimate && !correction && canWrite && (stage === "draft" || stage === "sent") && (
@@ -314,20 +319,27 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
                     {o.qty} {o.batch?.unit ?? "ea"}<strong>{formatMoney(o.totalPrice)}</strong>
                   </label>)}
                 </fieldset>}
+                {confirm === "accept" && <label className="sq-field">Accepted on
+                  <input className="input" type="date" value={acceptedOn} min={quote.date} max={todayIsoDate()} required
+                    onChange={(e) => setAcceptedOn(e.target.value)} />
+                </label>}
                 <label className="sq-field">{confirm === "accept" ? "Customer reference or PO" : confirm === "send" ? "Delivery details" : "Reason for closing"}
                   <input className="input" placeholder="Optional" value={notes} onChange={(e) => setNotes(e.target.value)} />
                 </label>
                 <button type="button" className="btn btn-primary" disabled={busy ||
-                  (confirm === "accept" && quote.qtyOptions.length > 0 && !quantity)} onClick={async () => {
+                  (confirm === "accept" && (quote.qtyOptions.length > 0 && !quantity || !acceptedOn))} onClick={async () => {
                   const delivery = confirm === "send" ? [channel, notes.trim()].filter(Boolean).join(" · ") : notes.trim();
                   const recorded = await onRecord(confirm, confirm === "send" && channel === "Email" ? address : undefined, delivery || undefined,
-                    confirm === "accept" ? quantity || undefined : undefined);
+                    confirm === "accept" ? quantity || undefined : undefined,
+                    confirm === "accept" && acceptedOn !== todayIsoDate() ? acceptedOn : undefined);
                   if (!recorded) return;
                   if (confirm === "accept") setReference(notes.trim());
                   setNotes("");
                   setConfirm(null);
                 }}><Check size={14}/>{confirm === "send" ? "I sent this quote" : confirm === "accept" ? "Customer accepted" : "Expire this quote"}</button>
-                <button className="btn-link" disabled={busy} onClick={() => { setConfirm(null); setNotes(""); setQuantity(""); }}>Cancel</button>
+                <button className="btn-link" disabled={busy} onClick={() => {
+                  setConfirm(null); setNotes(""); setQuantity(""); setAcceptedOn(todayIsoDate());
+                }}>Cancel</button>
               </>
             ) : stage === "draft" ? (
               <button className="btn" data-testid={`quote-send-${quote.id}`} onClick={() => setConfirm("send")}>Record as sent</button>
@@ -341,6 +353,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
         )}
         {canWrite && !confirm && <MachineSummary lines={quote.qtyOptions.length && !accepted ?
           quote.qtyOptions.flatMap(o => o.batch ? [o.batch] : []) : quote.lines}/>}
+        {machining && !confirm && <ShopCopy quote={quote.id} status={quote.status} review={decision.data?.issue.version} />}
         {study && !confirm && <div className="sq-study">
           <strong>{study.partId} · Rev {study.toRevision}</strong>
           {accepted && !orderQty && <small>Accepted · {accepted.qty} {study.unit} at {formatMoney(accepted.unitPrice)} each · {formatMoney(accepted.totalPrice)}</small>}

@@ -87,3 +87,32 @@ fn the_order_uses_the_buyers_po_and_terms_recorded_at_acceptance() {
     assert_eq!(order["customer_po"], "PO-91");
     assert_eq!(order["payment_terms_days"], 14);
 }
+
+#[test]
+fn the_order_is_dated_the_day_the_customer_accepted() {
+    let id = "QT-TUE";
+    let db = seed_quote_fixture(id);
+    let today = business_date(Utc::now(), Some(0));
+    let tuesday = today - chrono::Duration::days(2);
+    db.with_writer_tx(|tx| {
+        let mut quote = MasterStore::get::<QuoteEstimateRecord>(tx, id)?.unwrap();
+        quote.data.valid_until = Some(tuesday);
+        MasterStore::update(tx, &quote.data, quote.version)?;
+        Ok(())
+    })
+    .unwrap();
+    let accepted_at = tuesday.and_hms_opt(12, 0, 0).unwrap().and_utc();
+    db.append(&[EventEnvelope::new(
+        CompanyCode::new("US01"), None, "shari", "crm", CRM_QUOTE_LIFECYCLE_AGG, id,
+        CRM_EV_QUOTE_LIFECYCLE_CHANGED,
+        json!({"quote_id": id, "to_status": "accepted", "occurred_at": accepted_at}),
+    )]).unwrap();
+    let owner = Actor::system_admin("derek");
+    let caller = SalesOrdersCaller { actor: &owner, is_agent: false };
+    let created = award_quote(&db, caller, id, AwardSalesQuoteRequest {
+        utc_offset_minutes: Some(0),
+        ..default_award_req()
+    })
+    .unwrap();
+    assert_eq!(created.data["sales_order_record"]["order_date"], json!(tuesday));
+}

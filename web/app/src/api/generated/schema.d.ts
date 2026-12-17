@@ -7168,6 +7168,7 @@ export type components = {
             payload_json?: unknown | null;
         };
         QuoteActionRequest: {
+            accepted_on?: string | null;
             company?: string | null;
             customer_po?: string | null;
             notes?: string | null;

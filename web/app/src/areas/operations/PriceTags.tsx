@@ -1,6 +1,7 @@
 import { Fragment, useState } from "react";
 import { DrawerModal } from "../../components/DrawerModal";
 import { PrintSheet } from "../../components/PrintSheet";
+import { qrCode, qrSvg } from "../../kept/qr";
 import { priceUnit } from "../../lib/stockUnits";
 import "./priceTags.css";
 
@@ -10,10 +11,12 @@ interface Props {
   shop: string;
   price: string;
   unit: string;
+  /** Where the tag's code opens this item again, when the item lives somewhere it can be opened. */
+  link?: string;
   onClose: () => void;
 }
 
-export function PriceTags({ name, sku, shop, price, unit, onClose }: Props) {
+export function PriceTags({ name, sku, shop, price, unit, link, onClose }: Props) {
   const [copies, setCopies] = useState("1");
   const [blocked, setBlocked] = useState(false);
   const count = Number(copies);
@@ -27,11 +30,15 @@ export function PriceTags({ name, sku, shop, price, unit, onClose }: Props) {
       setBlocked(true);
     }
   };
+  const code = link ? qrCode(link) : undefined;
   const tag = <div className="shelf-price-tag">
     <header>{shop}</header>
     <div className="shelf-tag-name">{name}</div>
     <div className="shelf-tag-price">{priceUnit(price, unit)}</div>
-    <footer>{sku}</footer>
+    <footer>
+      <span>{sku}</span>
+      {code && <span className="shelf-tag-code" dangerouslySetInnerHTML={{ __html: qrSvg(code) }} />}
+    </footer>
   </div>;
   return <DrawerModal open title="Price tags" width="sm" onClose={onClose}
     footer={<>

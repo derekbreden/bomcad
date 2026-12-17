@@ -1,4 +1,4 @@
-import { inBrowserSample } from "./lib/browserSample";
+import { inBrowserSample, personalStockRequested } from "./lib/browserSample";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -38,16 +38,16 @@ if (
 
 async function start() {
   if (inBrowserSample) {
+    const { carriesWork } = await import("./kept/link");
+    const carried = carriesWork(location.href)
+      ? await import("./lib/carriedWork").then(({ openCarriedWork }) => openCarriedWork()) : undefined;
     const { loadBrowserRecords } = await import("./data/browserRecords");
     loadBrowserRecords(queryClient);
-    const heldQuote = new URLSearchParams(location.search).get("machining-copy");
-    if (heldQuote) {
-      const { openHeldMachiningCopy } = await import("./areas/issues/heldMachiningCopy");
-      await openHeldMachiningCopy(queryClient, heldQuote);
-    }
-    if (new URLSearchParams(location.search).has("stock-copy")) {
-      const { openStockCopy } = await import("./lib/stockCopy");
-      await openStockCopy(queryClient);
+    const { openMachiningQuotes } = await import("./areas/operations/keepMachiningQuotes");
+    await openMachiningQuotes(queryClient, carried);
+    if (personalStockRequested(new URLSearchParams(location.search))) {
+      const { openYourStock } = await import("./lib/yourStock");
+      await openYourStock(queryClient, carried);
     }
   }
   ReactDOM.createRoot(document.getElementById("root")!).render(

@@ -98,7 +98,7 @@ test("a shop offers three quantities, makes twelve reviewed plates and prices ei
     await button("Use with BOM").click();
     await expect(field("Plate assembly")).toHaveValue("BOM-SP-WP-MOUNT");
     await expect(field("Component to machine")).toHaveValue("SP-WP-BLANK");
-    await plate.getByRole("button", {name:"Preview change"}).click();
+    await page.getByRole("dialog", {name: "Choose a stock blank"}).getByRole("button", {name: "Preview change"}).click();
     const preview = page.getByRole("dialog", {name: "Preview change"});
     await expect(preview.getByLabel("Study batch")).toHaveValue("12");
     await expect(preview).toContainText("Motor mount · Rev C");
@@ -158,7 +158,7 @@ test("a shop offers three quantities, makes twelve reviewed plates and prices ei
     const body = await response.json();
     expect(response.ok(), JSON.stringify(body.error)).toBe(true);
     const order = body.data.sales_order_record;
-    const work = body.data.work_order;
+    const [work] = body.data.work_orders;
     const configuration = order.lines[0].configuration_json;
     expect(configuration.study.evidence.plate).toEqual(proposed);
     expect(configuration.study).not.toHaveProperty("machineTime");

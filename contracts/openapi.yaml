@@ -4789,6 +4789,11 @@ components:
       type: object
     QuoteActionRequest:
       properties:
+        accepted_on:
+          anyOf:
+            - format: date
+              type: string
+            - type: "null"
         company:
           anyOf:
             - type: string

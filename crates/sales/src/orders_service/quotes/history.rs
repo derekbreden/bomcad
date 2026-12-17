@@ -5,6 +5,7 @@ use super::*;
 pub(crate) struct History {
     pub(super) accepted_terms: Option<reply::AcceptedTerms>,
     pub status: String,
+    accepted_at: Option<DateTime<Utc>>,
     customer_po: Option<String>,
     sent_by: Option<String>,
     buyer_note: Option<String>,
@@ -14,6 +15,11 @@ pub(crate) struct History {
 }
 
 impl History {
+    /// The day the customer accepted, in the caller's time zone.
+    pub(super) fn accepted_on(&self, utc_offset_minutes: Option<i16>) -> Option<NaiveDate> {
+        self.accepted_at.map(|at| business_date(at, utc_offset_minutes))
+    }
+
     pub(super) fn apply_to_order(
         &self,
         reference: &mut Option<String>,
@@ -102,6 +108,8 @@ pub(super) fn read(db: &TenantDb, company: &CompanyCode) -> ErpResult<BTreeMap<S
                             .transpose()?;
                         row.customer_po = field("customer_po").map(String::from);
                         row.buyer_note = field("notes").map(String::from);
+                        row.accepted_at = event.payload.get("occurred_at").cloned()
+                            .and_then(|at| serde_json::from_value(at).ok());
                     }
                 }
             }

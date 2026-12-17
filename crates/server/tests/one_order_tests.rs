@@ -4,7 +4,7 @@ use axum::Router;
 use axum::http::{Method, StatusCode};
 use bomcad_erp_core::accounts;
 use bomcad_server::{ServerConfig, boot_local_workspace, build_router, openapi_json, route_table};
-use chrono::{Duration, Utc};
+use chrono::{Duration, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
@@ -73,10 +73,10 @@ impl Shop {
         report["components"][0].clone()
     }
 
-    /// Quotes 12 pump adapters at $38.50, records the customer's acceptance and makes the order.
-    /// A first quote describes the item in words; the order names the catalog item.
-    async fn quote(&self, catalog: bool, po: &str, start: &str, ship: &str) -> (String, String) {
-        let today = Utc::now().date_naive();
+    /// Quotes 12 pump adapters at $38.50, records the customer's acceptance on the day it came and
+    /// makes the order. A first quote describes the item in words; the order names the catalog item.
+    async fn quote(&self, catalog: bool, po: &str, accepted: NaiveDate, start: &str, ship: &str) -> (String, String) {
+        let quoted = accepted - Duration::days(1);
         let mut line = json!({ "line_no": 10, "description": "Pump adapter", "qty": "12", "unit": "ea",
             "unit_price": "38.50", "line_total": "462.00", "taxable": true });
         if catalog {
@@ -84,21 +84,22 @@ impl Shop {
         }
         let quote = self.post("/sales/quotes", json!({
             "company": "US01", "customer_id": "CUST-101", "title": "Pump adapters",
-            "quote_date": today.to_string(), "valid_until": (today + Duration::days(30)).to_string(),
+            "quote_date": quoted.to_string(), "valid_until": (quoted + Duration::days(30)).to_string(),
             "mode": "standard_lines", "lines": [line],
         })).await;
         let id = quote["quote"]["id"].as_str().unwrap().to_string();
         self.post(&format!("/crm/quotes/{id}/send"), json!({ "company": "US01" })).await;
         self.post(&format!("/crm/quotes/{id}/accept"), json!({
-            "company": "US01", "customer_po": po, "notes": "Dana Ruiz",
+            "company": "US01", "customer_po": po, "notes": "Dana Ruiz", "accepted_on": accepted, "utc_offset_minutes": 0,
         })).await;
         let parts = if catalog { json!({}) } else { json!({ "10": "PA-100" }) };
         let award = self.post(&format!("/sales/quotes/{id}/award"), json!({
-            "company": "US01", "selected_qty": "12", "customer_po": po, "line_parts": parts,
+            "company": "US01", "selected_qty": "12", "customer_po": po, "line_parts": parts, "utc_offset_minutes": 0,
             "create_work_order": true, "requested_ship_date": ship, "production_start": start,
         })).await;
+        assert_eq!(award["sales_order_record"]["order_date"], json!(accepted), "the order is dated the day of acceptance");
         let order = award["sales_order_record"]["id"].as_str().unwrap().to_string();
-        let job = award["work_order"]["id"].as_str().unwrap().to_string();
+        let job = award["work_orders"][0]["id"].as_str().unwrap().to_string();
         (order, job)
     }
 }
@@ -119,7 +120,7 @@ async fn one_order_runs_from_quote_to_payment_in_an_empty_company() {
     })))).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let shop = Shop { router, auth, spec: openapi_json(&route_table()) };
-    let today = Utc::now().date_naive();
+    let today = bomcad_erp_core::calendar::business_date(Utc::now(), Some(0));
     let start = (today + Duration::days(2)).to_string();
     let ship = (today + Duration::days(14)).to_string();
 
@@ -132,7 +133,8 @@ async fn one_order_runs_from_quote_to_payment_in_an_empty_company() {
         "id": "PA-100", "company": "US01", "sku": "PA-100", "name": "Pump adapter", "kind": "manufactured",
         "base_unit": "ea", "standard_unit_cost_6dp": "12.00", "default_sell_price": "38.50",
     })).await;
-    let (order, job) = shop.quote(false, "RI-4471", &start, &ship).await;
+    let tuesday = today - Duration::days(2);
+    let (order, job) = shop.quote(false, "RI-4471", tuesday, &start, &ship).await;
     let plant = shop.get(&format!("/master/sales-orders/{order}")).await["data"]["plant_id"]
         .as_str().unwrap().to_string();
     assert!(shop.needs(&job).await.is_null(), "the work order knows no parts yet");
@@ -239,7 +241,7 @@ async fn one_order_runs_from_quote_to_payment_in_an_empty_company() {
         "company": "US01", "customer_id": "CUST-101", "part_id": "PA-100", "qty": "12",
     })).await;
     assert_eq!(amount(&price["net_unit_price"]), Decimal::new(3850, 2));
-    let (_, next) = shop.quote(true, "RI-4502", &start, &ship).await;
+    let (_, next) = shop.quote(true, "RI-4502", today, &start, &ship).await;
     let again = shop.needs(&next).await;
     assert_eq!((again["part_id"].as_str(), amount(&again["shortfall"])), (Some("6061-BLANK"), Decimal::from(12)));
     let blank = shop.get("/master/items/6061-BLANK").await["data"].clone();

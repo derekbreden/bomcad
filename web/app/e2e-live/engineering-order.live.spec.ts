@@ -97,7 +97,7 @@ test("the reviewed batch reaches a new production order without consuming the pr
     expect(order.lines[0].configuration_json?.estimated_unit_cost).toBe("120.000000");
     expect(order.requested_date).toBe(ship);
     expect(order.customer_po).toBe("HPR-834");
-    const build = body.data.work_order;
+    const [build] = body.data.work_orders;
     expect(build).toMatchObject({ item_id: order.lines[0].item_id, sales_order_id: order.id, due_date: ship });
     expect(build.id).toMatch(/^WO-/);
     expect(Number(build.qty_ordered)).toBe(20);
@@ -137,10 +137,10 @@ test("the reviewed batch reaches a new production order without consuming the pr
     await page.getByLabel("Total cost (USD)").fill("312.50");
     await page.getByLabel("Receipt or reference").fill("Ranch delivery 834");
     await button("Save cost").click();
-    await expect(margin).toContainText("$1,155.60");
-    await expect(margin).toContainText("$127.00");
+    await expect(margin).toContainText("$1,178.10");
+    await expect(margin).toContainText("$149.50");
     await page.reload();
-    await expect(margin).toContainText("$1,155.60");
+    await expect(margin).toContainText("$1,178.10");
     await margin.scrollIntoViewIfNeeded();
     await page.screenshot({path: info.outputPath("result.png")});
     const number = await invoiceLink.innerText();
