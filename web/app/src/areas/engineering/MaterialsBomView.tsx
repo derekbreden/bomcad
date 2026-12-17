@@ -172,7 +172,7 @@ export function MaterialsBomView() {
   const [selectedBomId, setSelectedBomId] = useState<string>("");
   const [bomSelectionTouched, setBomSelectionTouched] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [study, setStudy] = useState<{ tenant: string; component?: string; mountExample?: boolean }>();
+  const [study, setStudy] = useState<{ tenant: string; bomId?: string; component?: string; mountExample?: boolean }>();
   const [poModalOpen, setPoModalOpen] = useState(false);
   const [queueTenant, setQueueTenant] = useState("");
   const queueOpen = !!queueTenant && queueTenant === activeTenant;
@@ -281,7 +281,7 @@ export function MaterialsBomView() {
         setSelectedBomId(bom);
         setBomSelectionTouched(true);
       }
-      setStudy({ tenant: activeTenant,
+      setStudy({ tenant: activeTenant, bomId: bom || undefined,
         component: mountExample ? monitorMountExample.component : component || undefined, mountExample });
     }
   });
@@ -316,6 +316,9 @@ export function MaterialsBomView() {
     return map;
   }, [liveBoms, itemById, datuv]);
 
+  const requestedStudyBomId = study?.tenant === activeTenant ? study.bomId : undefined;
+  const requestedStudyBom = requestedStudyBomId ? liveBomEntries.find(entry =>
+    entry.data.id === requestedStudyBomId && entry.data.company === activeCompany) : undefined;
   const preferredBom = useMemo(() => {
     const chosen = ctxSelectedPartId && bomByParent.get(ctxSelectedPartId);
     if (chosen) return chosen;
@@ -327,11 +330,15 @@ export function MaterialsBomView() {
   );
 
   useEffect(() => {
+    if (requestedStudyBomId) {
+      if (requestedStudyBom && selectedBomId !== requestedStudyBomId) setSelectedBomId(requestedStudyBomId);
+      return;
+    }
     if (!preferredBom) { if (selectedBomId !== "") setSelectedBomId(""); return; }
     if (!liveBoms.some((b) => b.id === selectedBomId) || (!bomSelectionTouched && selectedBomId !== preferredBom.id)) {
       setSelectedBomId(preferredBom.id);
     }
-  }, [bomSelectionTouched, liveBoms, preferredBom, selectedBomId]);
+  }, [bomSelectionTouched, liveBoms, preferredBom, requestedStudyBom, requestedStudyBomId, selectedBomId]);
 
   const stockByPart = useMemo(
     () => parseMultiPlantStock(multiPlantQuery.data as Record<string, unknown> | undefined),
@@ -342,7 +349,7 @@ export function MaterialsBomView() {
     () => liveBomEntries.find((b) => b.data.id === (selectedBomId || preferredBom?.id)) ?? liveBomEntries[0] ?? null,
     [liveBomEntries, preferredBom?.id, selectedBomId],
   );
-  const activeBom = activeBomEntry?.data ?? null;
+  const activeBom = (requestedStudyBomId ? requestedStudyBom : activeBomEntry)?.data ?? null;
   const mountStudy = study?.mountExample && activeBom?.id === monitorMountExample.bom;
   const buildKey = ["bom-build-quantity", activeTenant, activeCompany, activeBom?.id] as const;
   const { data: buildQty = 1 } = useQuery<number>({
@@ -906,6 +913,10 @@ export function MaterialsBomView() {
           </div>
         )}
       </div>
+      {requestedStudyBomId && !requestedStudyBom && !bomLoading && <p role="alert">
+        The bill of materials for this change is unavailable in the current company.{" "}
+        <button className="btn-link" type="button" onClick={() => setStudy(undefined)}>Back to materials</button>
+      </p>}
       {study?.tenant === activeTenant && activeBom && studyLines?.length && !bomLoading ? (
         <ChangeStudy
           key={activeTenant + ":" + activeBom.id + (mountStudy ? ":mount" : "")}
