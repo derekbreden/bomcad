@@ -479,6 +479,15 @@ def tour_page(slug):
       {workspace_entry(start)}
       <a class="text-link" href="../{invitation(start)}#get">Set up Bomcad</a>
     </div>"""
+    elif slug == "sales-orders":
+        lead = ("After a receipt posts, reopen the sales line where you keep the order. "
+                "Check what’s confirmed by the requested date and how much production is still open after the receipt.")
+        entry = f"""<p class="free">For an order in SAP, make that check in SAP. The Northstar quantities below are from the Bomcad sample.</p>
+    <div class="actions">
+      <a class="button" href="../{trial(start)}/SO-MH-8001">Open Northstar’s sample order</a>
+      {workspace_entry(start)}
+      <a class="text-link" href="../{invitation(start)}#get">Set up Bomcad</a>
+    </div>"""
     elif slug == "engineering-change-orders":
         entry = eco_review() + f'<div class="actions">{workspace_entry(start, tour.workspace)}</div>'
     elif slug == "capital-requests":
