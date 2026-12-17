@@ -40,6 +40,7 @@ import {
 import { DrawerModal } from "../../components/DrawerModal";
 import { RecordLink } from "../../components/RecordLink";
 import { RowActionMenu } from "../../components/RowActionMenu";
+import { actorName } from "../../lib/actors";
 import { formatEnumLabel, formatPdmState, formatStatusLabel } from "../../lib/enumLabels";
 import {
   arrayBufferToBase64,
@@ -204,7 +205,7 @@ function formatEcoActor(
   }
   const candidate = (typeof rawId === "string" ? rawId.trim() : "") || cleanName;
   if (!candidate) return "";
-  const resolved = memberLookup?.get(candidate.toLowerCase());
+  const resolved = actorName(candidate, (id) => memberLookup?.get(id.toLowerCase()));
   if (resolved) return resolved;
   if (UUID_LIKE_PATTERN.test(candidate)) return "Team member";
   return candidate;

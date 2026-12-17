@@ -2,6 +2,7 @@ import { Fragment, useMemo, useState } from "react";
 import { Clock } from "lucide-react";
 import { RecordLink } from "../../components/RecordLink";
 import { RowActionMenu } from "../../components/RowActionMenu";
+import { actorName } from "../../lib/actors";
 import { formatEnumLabel } from "../../lib/enumLabels";
 import { formatLocalTimestamp, todayIsoDate } from "../../lib/format";
 import { useShowSapCodes } from "../../lib/preferences";
@@ -347,7 +348,7 @@ export function EcoQueue({
     const drafter = (eco.drafted_by ?? "").trim();
     return (
       <div className="eco-queue-from">
-        {drafter ? (memberNames.get(drafter.toLowerCase()) ?? "Engineering") : "Engineering"}
+        {drafter ? (actorName(drafter, (id) => memberNames.get(id.toLowerCase())) ?? "Engineering") : "Engineering"}
       </div>
     );
   };

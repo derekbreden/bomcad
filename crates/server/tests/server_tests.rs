@@ -853,6 +853,12 @@ async fn end_to_end_local_session_cors_envelopes_and_issue_tracking_workflow() {
     assert_eq!(st, StatusCode::CREATED);
     assert_matches_openapi(&spec, "/api/tenants/{tenant}/issues", Method::POST, st, &eng1);
     assert_eq!(eng1["data"]["issue"]["key"], "ENG-1");
+    // What the agent files is recorded as the owner's agent, by id and by name.
+    let owner_id = me["data"]["user_id"].as_str().expect("owner id");
+    assert_eq!(eng1["data"]["issue"]["reporter_id"], format!("agent:{owner_id}"));
+    let created = &eng1["data"]["activity"][0];
+    assert_eq!(created["actor_id"], format!("agent:{owner_id}"));
+    assert_eq!(created["actor_name"], "Dana Whitfield (Agent)");
 
     let (st, _, eng2) = send_json(
         &router,

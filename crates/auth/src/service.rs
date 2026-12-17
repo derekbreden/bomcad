@@ -665,13 +665,16 @@ impl AuthService {
                 None => (tok.allowed_companies, tok.allowed_plants),
             };
 
-            let actor = Actor {
+            let mut actor = Actor {
                 id: user.user_id.clone(),
                 display_name: user.display_name.clone(),
                 roles: effective_roles,
                 allowed_companies,
                 allowed_plants,
             };
+            if tok.is_agent {
+                actor = acting_as_agent(actor);
+            }
             return Ok(AuthenticatedPrincipal {
                 user_id: user.user_id,
                 email: user.email,
@@ -706,13 +709,16 @@ impl AuthService {
                         claims.sub.clone()
                     }
                 });
-            let actor = Actor {
+            let mut actor = Actor {
                 id: claims.sub.clone(),
                 display_name: display_name.clone(),
                 roles: claims.roles,
                 allowed_companies: claims.companies,
                 allowed_plants: claims.plants,
             };
+            if is_agent {
+                actor = acting_as_agent(actor);
+            }
             return Ok(AuthenticatedPrincipal {
                 user_id: claims.sub,
                 email,
@@ -998,6 +1004,31 @@ fn dedup_vec<T: PartialEq>(items: Vec<T>) -> Vec<T> {
         }
     }
     out
+}
+
+/// The id a record carries when a person's agent acted for them.
+pub fn agent_actor_id(person_id: &str) -> String {
+    format!("agent:{person_id}")
+}
+
+/// The person an agent acted for, when `actor_id` is an agent's.
+pub fn agent_person_id(actor_id: &str) -> Option<&str> {
+    actor_id.strip_prefix("agent:")
+}
+
+/// How a person's name reads on what their agent did.
+pub fn agent_display_name(person: &str) -> String {
+    format!("{person} (Agent)")
+}
+
+/// A person's actor as their agent: the same grant, under an id and a name that say an agent
+/// acted, so every record it leaves says so.
+fn acting_as_agent(person: Actor) -> Actor {
+    Actor {
+        id: agent_actor_id(&person.id),
+        display_name: agent_display_name(&person.display_name),
+        ..person
+    }
 }
 
 fn validate_label(label: &str) -> ErpResult<String> {

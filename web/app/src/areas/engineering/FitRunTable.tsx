@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { bomcadApi } from "../../api/client";
 import { RecordLink } from "../../components/RecordLink";
+import { actorName } from "../../lib/actors";
 import { formatLocalTimestamp } from "../../lib/format";
 import { useAppState } from "../../state/AppStateContext";
 import type { CadFitRunDto, TenantFileMeta } from "../../types/domain";
@@ -23,9 +24,10 @@ export function FitRunTable({ runs, files }: { runs: CadFitRunDto[]; files: Tena
         <tbody>
           {runs.map(run => {
             const model = files.find(file => file.file_id === run.file_id)?.filename || "Unavailable model";
-            const reader = members.data?.members.find(person =>
-              person.user_id === run.actor_id || person.email === run.actor_id);
-            const by = reader?.display_name || reader?.email || (run.actor_id === "local-owner" ? "Owner" : "—");
+            const by = actorName(run.actor_id, (id) => {
+              const reader = members.data?.members.find(person => person.user_id === id || person.email === id);
+              return reader?.display_name || reader?.email || (id === "local-owner" ? "Owner" : undefined);
+            }) ?? "—";
             const when = formatLocalTimestamp(run.created_at, true);
             const result = fitRecord(run);
             const show = () => inspect({

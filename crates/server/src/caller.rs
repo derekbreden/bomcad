@@ -10,7 +10,8 @@ use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::http::request::Parts;
 use bomcad_auth::{
     AuthMethod, AuthMode, AuthenticatedPrincipal, TenantMemberRecord, TenantMembership, UserRecord,
-    extract_bearer_token, extract_session_cookie,
+    agent_actor_id, agent_display_name, agent_person_id, extract_bearer_token,
+    extract_session_cookie,
 };
 use bomcad_cad_bridge::service::CadHostRoots;
 use bomcad_erp_core::{
@@ -333,22 +334,29 @@ impl TenantContext {
         &self.principal.actor
     }
 
+    /// The name records carry for whoever is acting: the person, or "Name (Agent)" when their
+    /// agent is.
     pub fn display_name(&self) -> &str {
-        &self.principal.display_name
+        &self.principal.actor.display_name
     }
 
     pub fn email(&self) -> &str {
         &self.principal.email
     }
 
+    /// The name and email for a person's id, or "Name (Agent)" for their agent's.
     pub fn resolve_user_display_name(&self, user_id: &str) -> Option<(String, String)> {
+        let person = agent_person_id(user_id);
         self.app
             .auth()
             .store()
-            .get_user_by_id(user_id)
+            .get_user_by_id(person.unwrap_or(user_id))
             .ok()
             .flatten()
-            .map(|u| (u.display_name, u.email))
+            .map(|u| match person {
+                Some(_) => (agent_display_name(&u.display_name), u.email),
+                None => (u.display_name, u.email),
+            })
     }
 
     pub fn is_agent(&self) -> bool {
@@ -422,6 +430,11 @@ impl TenantContext {
         {
             map.insert(owner_user_id.clone(), label);
         }
+        let agents: Vec<(String, String)> = map
+            .iter()
+            .map(|(id, name)| (agent_actor_id(id), agent_display_name(name)))
+            .collect();
+        map.extend(agents);
         map
     }
 
