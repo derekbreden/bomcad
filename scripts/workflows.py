@@ -409,12 +409,12 @@ WORKFLOWS = {
     ),
     "customer-support": Workflow(
         "tickets", "Customer support", "Did the customer get the fix?",
-        "Trace a printing problem from the first report to the release that addressed it, then check back with the customer.",
+        "Got a new reply on an existing ticket? Keep what the customer checked, what they see now, and what to do next.",
         "customer service help desk support ticket incident release delivery response follow up",
         (
             ("support", "Pick up a report", "Find the invoice with the clipped address. Compare it with the scheduling question, which may only need an answer."),
             ("support-delivery", "Check the result", "Record the version the customer has received. Keep the ticket open for follow-up until the customer confirms the printout looks right."),
         ),
-        start="support",
+        start="support", tool="support-follow-up",
     ),
 }

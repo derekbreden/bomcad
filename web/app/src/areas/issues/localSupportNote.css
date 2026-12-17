@@ -1,0 +1,24 @@
+#follow-up-note { scroll-margin-top: 1rem; }
+
+.local-support-note { max-width: 43rem; margin: 1.9rem auto 3.1rem; padding-bottom: 1.3rem; }
+.local-support-note h2 { margin: 0; }
+.local-support-note > p { margin: .35rem 0 1.1rem; color: var(--soft); }
+.local-support-note form, .local-support-note label { display: grid; gap: .75rem; }
+.local-support-note label { gap: .25rem; min-width: 0; font-weight: 620; }
+.local-support-note :is(.input, .textarea, .select) { width: 100%; min-width: 0; min-height: 2.65rem; font-size: 1rem; }
+.local-support-note .textarea { resize: vertical; }
+.local-support-note .local-support-saved { margin-bottom: 1rem; }
+.local-support-decision { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); gap: .75rem; }
+.local-support-error { margin: 0; color: var(--alert); }
+.local-support-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .55rem 1rem; }
+.local-support-actions :is(.button, .btn) { min-height: 2.75rem; }
+.local-support-result {
+  margin-top: .95rem; padding: .85rem; border-top: 1px solid var(--rule-strong);
+  background: var(--sunk); border-radius: .45rem; scroll-margin-block: .6rem;
+}
+.local-support-result h3 { margin: 0; overflow-wrap: anywhere; }
+.local-support-result p { margin: .2rem 0 .48rem; color: var(--soft); }
+
+@media (max-width: 27rem) {
+  .local-support-decision { grid-template-columns: 1fr; }
+}

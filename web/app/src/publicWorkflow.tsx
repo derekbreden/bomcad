@@ -42,6 +42,10 @@ async function workflow(target: HTMLElement) {
       const { LocalPurchaseDecision } = await import("./areas/issues/LocalPurchaseDecision");
       return <LocalPurchaseDecision/>;
     }
+    case "support-follow-up": {
+      const { LocalSupportNote } = await import("./areas/issues/LocalSupportNote");
+      return <LocalSupportNote/>;
+    }
     default:
       throw new Error("Unknown public workflow");
   }

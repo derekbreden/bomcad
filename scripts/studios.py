@@ -468,6 +468,19 @@ def tour_page(slug):
     <p class="lead">Truck 6 needs a new lift by Monday. Compare two bids from the same supplier and see how the fleet budget changes.</p>
     {try_it(start)}
   </section>"""
+    elif slug == "customer-support":
+        entry = f"""<div class="actions">
+      <a class="button" href="#follow-up-note">Write a follow-up note</a>
+      <a class="button quiet" href="../{trial(start)}">Trace the sample print issue</a>
+    </div>
+    <div class="actions">
+      {workspace_entry(start)}
+      <a class="text-link" href="../{invitation(start)}#get">Set up Bomcad</a>
+    </div>"""
+        before_steps = f"""
+  <div id="follow-up-note">
+    {workflow_tool(tour.tool, "the follow-up note")}
+  </div>"""
     elif slug == "change-preview":
         entry = f"""<div class="actions">
       <a class="button" href="../{trial(start)}&amp;example=bracket">Move the sample bracket</a>
