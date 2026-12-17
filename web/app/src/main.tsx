@@ -40,6 +40,11 @@ async function start() {
   if (inBrowserSample) {
     const { loadBrowserRecords } = await import("./data/browserRecords");
     loadBrowserRecords(queryClient);
+    const heldQuote = new URLSearchParams(location.search).get("machining-copy");
+    if (heldQuote) {
+      const { openHeldMachiningCopy } = await import("./areas/issues/heldMachiningCopy");
+      await openHeldMachiningCopy(queryClient, heldQuote);
+    }
     if (new URLSearchParams(location.search).has("stock-copy")) {
       const { openStockCopy } = await import("./lib/stockCopy");
       await openStockCopy(queryClient);

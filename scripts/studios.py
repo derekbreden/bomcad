@@ -682,6 +682,8 @@ def write_pages(docs, page):
             extra += f'<link rel="stylesheet" href="{prefix}public-workflow.css">'
         else:
             extra += f'<link rel="stylesheet" href="{prefix}studios.css">\n<script type="module" src="{prefix}studios.js"></script>'
+        if path == "machining-quote/":
+            extra += '\n<script type="module" src="./saved-quote.js"></script>'
         (out / "index.html").write_text(page(title, description, prefix, current, body, extra, route, standalone))
         routes.append(path)
 

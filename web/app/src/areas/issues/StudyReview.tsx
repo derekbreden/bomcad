@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, ClipboardCheck } from "lucide-react";
 import type { IssueDetail, IssueLinkTarget, IssueProject, IssueRecord } from "../../api/issuesClient";
 import { formatApiError } from "../../api/client";
@@ -26,10 +26,21 @@ export function useSalesAccess() {
 export const restoreKey = (tenant: string, company: string, bomId: string) =>
   ["restore-study", tenant, company, bomId] as const;
 
+export function prepareReviewInBom(client: QueryClient, study: QuoteStudy, issue: IssueRecord, openPlate = false) {
+  const evidence = study.evidence;
+  if (!evidence) return false;
+  client.setQueryData(restoreKey(study.tenant, study.company, study.bomId), {
+    ...study, ticketId: issue.key, feedback: needsRevision(issue) ? reviewEntries(issue).at(-1) : undefined, openPlate,
+  });
+  emitNavHints({ "bomcad.materials.tab": "change", "bomcad.materials.assembly": study.bomId,
+    "bomcad.materials.component": evidence.currentPart });
+  return true;
+}
+
 export function useRestoredStudy(tenant: string, company: string, bomId: string) {
   const client = useQueryClient();
   const access = useSalesAccess();
-  const [source] = useState(() => client.getQueryData<QuoteStudy & { feedback?: ReviewEntry }>(restoreKey(tenant, company, bomId)));
+  const [source] = useState(() => client.getQueryData<QuoteStudy & { feedback?: ReviewEntry; openPlate?: boolean }>(restoreKey(tenant, company, bomId)));
   useEffect(() => {
     client.removeQueries({ queryKey: restoreKey(tenant, company, bomId) });
   }, [client, tenant, company, bomId]);
@@ -38,7 +49,7 @@ export function useRestoredStudy(tenant: string, company: string, bomId: string)
   const { fromRevision, toRevision, quantity, description, unitPrice, targetMargin, additionalBatchCost, machineTime, ticketId } = source;
   const { currentPart, proposedPart, proposedQty, reason, measurement, layout, plate } = e;
   return { fromRevision, toRevision, quantity, ...(access ? { description, unitPrice, targetMargin, additionalBatchCost, machineTime } : {}), ticketId,
-    currentPart, proposedPart, proposedQty, reason, measurement, layout, plate, feedback: source.feedback,
+    currentPart, proposedPart, proposedQty, reason, measurement, layout, plate, feedback: source.feedback, openPlate: source.openPlate,
     repeatRequest: e.repeatRequest, revisionOf: source.feedback ? ticketId : e.revisionOf };
 }
 

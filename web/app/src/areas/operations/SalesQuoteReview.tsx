@@ -4,7 +4,7 @@ import { BuyerCopy, ImportReply, type ReplyInput } from "./buyer/BuyerCopy";
 import { buyerDocument } from "./buyer/document";
 import { portable } from "./buyer/offer";
 import { useEffect, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, Check, Download, FileText, History, Mail, Printer, Share2 } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { formatMoney, formatShortDate, triggerBlobDownload } from "../../lib/format";
@@ -12,13 +12,15 @@ import { printDocument } from "../../lib/printDocument";
 import { nonStock, type UnifiedQuoteRow } from "./SalesQuoteModel";
 import { SourceOrder } from "./PreviousOrder";
 import { DeliveryCheck } from "./DeliveryCheck";
-import { requiredParts, requestedShipDate, studyOf } from "./SalesStudy";
-import { StudyReview, useStudyDecision } from "../issues/StudyReview";
+import { quoteStudyWithCosts, requiredParts, requestedShipDate, studyOf } from "./SalesStudy";
+import { prepareReviewInBom, StudyReview, useStudyDecision } from "../issues/StudyReview";
+import { canKeepHeldMachiningCopy } from "../issues/heldMachiningCopy";
+import { useAppState } from "../../state/AppStateContext";
 import { quoteStage, salesQuoteLabel } from "./SalesQuotes";
 import { OptionDelivery, QuotedChoices } from "./BatchOffer";
 import { quoteDraft, sampleQuoteDocument } from "./SalesQuoteDocument";
 import type { QuoteStudy } from "../engineering/quoteStudy";
-import { approvedChange } from "../issues/engineeringReview";
+import { approvedChange, reviewMatches } from "../issues/engineeringReview";
 import type { Correction } from "./quoteCorrections";
 import { CorrectionTerms, QuoteCorrection } from "./QuoteCorrection";
 import { downloadWorkspaceSalesCopy, workspaceSalesCopy } from "../books/workspaceSalesCopy";
@@ -57,6 +59,8 @@ interface ReviewProps {
 }
 
 export function SalesQuoteReview({ tenant, company, seller, quote, original, correction, onOpenQuote, onCorrect, email, live, canWrite, canRevise, canReviseEstimate, canOrder, canCreateItem, kinds, busy, onRecord, onOrder, plants, onCheck, onOpenOrder, onRevise, onHistory, onReply }: ReviewProps) {
+  const client = useQueryClient();
+  const { navigate } = useAppState();
   const [channel, setChannel] = useState("");
   const [recipient, setRecipient] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<RecordAction | null>(null);
@@ -76,6 +80,9 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
   for (const id of demand.keys()) if (nonStock(kinds?.get(id))) demand.delete(id);
   const study = studyOf(quote);
   const decision = useStudyDecision(tenant, study);
+  const held = study && quote.source === "sales_quote" && quote.status.toLowerCase() === "draft" && !quote.convertedSoId &&
+    decision.data && !decision.isFetching && !decision.isError && reviewMatches(decision.data.issue, study) &&
+    canKeepHeldMachiningCopy(tenant, decision.data, quote.id) ? decision.data.issue : undefined;
   const approved = study && decision.data && approvedChange(decision.data.issue, study) && !decision.isFetching && !decision.isError;
   const shipDate = requestedShipDate(quote);
   const [notice, setNotice] = useState("");
@@ -342,8 +349,14 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
           <strong>{study.partId} · Rev {study.toRevision}</strong>
           {accepted && !orderQty && <small>Accepted · {accepted.qty} {study.unit} at {formatMoney(accepted.unitPrice)} each · {formatMoney(accepted.totalPrice)}</small>}
           <small>Build {study.quantity} {study.unit}{shipDate && " · Requested " + formatShortDate(shipDate, true)}</small>
-          {study.evidence?.plate && <PlateLink plate={study.evidence.plate} job={{ qty: study.quantity,
-            label: [quote.id, study.evidence.proposedPart, study.partId, "Rev " + study.toRevision].join(" · ") }}/>}
+          {held && study.evidence?.plate && <button type="button" className="btn btn-primary" onClick={() => {
+            const line = quote.lines[0] ?? quote.qtyOptions[0]?.batch;
+            const priced = quoteStudyWithCosts(study, line?.configuration_json);
+            if (prepareReviewInBom(client, priced, held, true)) navigate("eng.materials");
+          }}>Edit a copy of Rev {study.toRevision}</button>}
+          {study.evidence?.plate && <PlateLink plate={study.evidence.plate}
+            label={held ? "View Rev " + study.toRevision + " drawing" : undefined} job={{ qty: study.quantity,
+              label: [quote.id, study.evidence.proposedPart, study.partId, "Rev " + study.toRevision].join(" · ") }}/>}
           <StudyReview study={study} quoteId={quote.id}/>
         </div>}
         {!correction && !confirm && stage !== "closed" && stage !== "converted" && !estimate && (demand.size > 0 || (study && !routing && plants.length > 1)) && (

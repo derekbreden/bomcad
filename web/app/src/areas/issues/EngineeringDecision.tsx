@@ -1,12 +1,14 @@
 import { PlateBrief } from "../engineering/plate/PlateFiles";
 import { useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
+import { canKeepHeldMachiningCopy, keepHeldMachiningCopy } from "./heldMachiningCopy";
 import { ArrowRight, ArrowUpRight, CheckCircle2, RotateCcw, XCircle } from "lucide-react";
 import type { IssueDetail } from "../../api/issuesClient";
 import { formatMoney, formatShortDate, formatSignedMoney } from "../../lib/format";
 import { emitNavHints } from "../../lib/navHints";
 import { useAppState } from "../../state/AppStateContext";
 import type { QuoteStudy } from "../engineering/quoteStudy";
-import { restoreKey } from "./StudyReview";
+import { prepareReviewInBom } from "./StudyReview";
 import { useReviewQuotes } from "./reviewQuotes";
 import { affectedOrders, fitProblem, needsRevision, reviewEntries, reviewStatus } from "./engineeringReview";
 import { alignment, dimension } from "../engineering/ModelSpacing";
@@ -43,20 +45,18 @@ export function EngineeringDecision({ detail, study, lead, onSelect }: Props) {
   const { activeTenant, navigate } = useAppState();
   const { id: quote, ids, select, restored, prior, sender } = useReviewQuotes(issue.key, study);
   const {
-    bomId, company, currentMaterialCost, materialCost, partId, fromRevision, toRevision, quantity, evidence: e,
+    currentMaterialCost, materialCost, partId, fromRevision, toRevision, quantity, evidence: e,
   } = study;
   const signed = reviewEntries(issue);
   const returned = needsRevision(issue);
+  const [copyNotice, setCopyNotice] = useState("");
+  const showWorkingCopy = canKeepHeldMachiningCopy(activeTenant, detail, quote);
+  const editablePlate = showWorkingCopy && e?.plate;
   const fit = fitProblem(study);
   const layout = e?.layout;
   const author = activity.find(entry => entry.action === "created")?.actor_name;
-  const goToStudy = () => {
-    if (!e) return;
-    client.setQueryData(restoreKey(activeTenant, company, bomId), {
-      ...restored, ticketId: issue.key, feedback: returned ? signed.at(-1) : undefined,
-    });
-    emitNavHints({ "bomcad.materials.tab": "change", "bomcad.materials.assembly": bomId, "bomcad.materials.component": e.currentPart });
-    navigate("eng.materials");
+  const goToStudy = (openPlate = false) => {
+    if (prepareReviewInBom(client, restored, issue, openPlate)) navigate("eng.materials");
   };
   const goToQuote = () => {
     if (!quote) return;
@@ -103,8 +103,14 @@ export function EngineeringDecision({ detail, study, lead, onSelect }: Props) {
       <p>{prior.signature.note}</p>
       {prior.study.evidence?.measurement && <small>Rev {prior.study.toRevision} · {prior.study.evidence.measurement}</small>}
     </div>}
-    {e?.plate && <PlateBrief plate={e.plate} previous={prior?.study.evidence?.plate} job={{ qty: quantity,
-      label: [study.partId, "Rev " + study.toRevision, e.proposedPart].join(" · ") }}/>}
+    {editablePlate && <div className="work-row">
+      <button type="button" className="btn btn-primary" onClick={() => goToStudy(true)}>
+        Edit a copy of Rev {editablePlate.revision} <ArrowUpRight size={13} />
+      </button>
+    </div>}
+    {e?.plate && <PlateBrief plate={e.plate} previous={prior?.study.evidence?.plate}
+      viewLabel={editablePlate ? "View Rev " + editablePlate.revision + " drawing" : undefined}
+      job={{ qty: quantity, label: [study.partId, "Rev " + study.toRevision, e.proposedPart].join(" · ") }}/>}
     {layout?.pair ? <div className="review-fit" data-problem={!!fit}>
       <div><strong>{dimension(layout.gap)}</strong><span>Housing walls</span></div>
       <div><strong>{Number((clampCenters + layout.move.distance).toFixed(3))} mm centers</strong>
@@ -114,6 +120,18 @@ export function EngineeringDecision({ detail, study, lead, onSelect }: Props) {
     {quote && (returned || prior) && <div className="work-row">
       <span>Sales follow-up · {quote}{sender && " · " + sender}</span>
       {returned && <span className="work-hold">Order on hold</span>}
+    </div>}
+    {showWorkingCopy && quote && <div className="work-row">
+      <button type="button" className="btn" onClick={async () => {
+        try {
+          await keepHeldMachiningCopy(client, detail, quote);
+          setCopyNotice("Saved in this browser. Reopen it from the machining quote guide.");
+        } catch (error) {
+          setCopyNotice(error instanceof DOMException ? "This browser couldn’t save the quote. Keep this tab open." :
+            error instanceof Error ? error.message : "The quote couldn’t be saved.");
+        }
+      }}>Keep editable quote</button>
+      {copyNotice && <span role="status">{copyNotice}</span>}
     </div>}
     {e?.shortages && <p><strong className="work-hold">Supply to check</strong> · {e.shortages}</p>}
     {e && <p>{[e.orderImpact, ...affectedOrders(study)].filter(Boolean).join(" · ")}</p>}
@@ -125,7 +143,7 @@ export function EngineeringDecision({ detail, study, lead, onSelect }: Props) {
             ? " per batch" : " including " + c.qty_fixed + " per batch")}</dd>
         </div>)}</dl>
       </details>
-      {e && <button type="button" className={returned ? "btn btn-primary" : "btn-link"} onClick={goToStudy}>
+      {e && !editablePlate && <button type="button" className={returned ? "btn btn-primary" : "btn-link"} onClick={() => goToStudy()}>
         {returned ? "Revise in BOM" : "Open change study"} <ArrowUpRight size={13} />
       </button>}
     </div>

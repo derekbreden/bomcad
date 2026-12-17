@@ -1,10 +1,18 @@
 import type { QuoteStudy } from "../engineering/quoteStudy";
+import { savedMachine } from "../engineering/machineTime";
 import type { QuoteLineRecord, SalesOrderRecord } from "../../types/domain";
 import type { UnifiedQuoteRow } from "./SalesQuoteModel";
 
 export function studyOf(quote: UnifiedQuoteRow | SalesOrderRecord | null | undefined) {
   const study = quote?.lines[0]?.configuration_json?.study as QuoteStudy | undefined;
   return study?.partId && study.toRevision && study.quantity > 0 && Array.isArray(study.components) ? study : undefined;
+}
+
+export function quoteStudyWithCosts(study: QuoteStudy, configuration?: Record<string, unknown> | null): QuoteStudy {
+  const extra = configuration?.additional_batch_cost;
+  const additionalBatchCost = typeof extra === "string" || typeof extra === "number" && Number.isFinite(extra)
+    ? String(extra) : study.additionalBatchCost;
+  return { ...study, additionalBatchCost, machineTime: savedMachine(configuration) ?? study.machineTime };
 }
 
 export function requestedShipDate(quote: UnifiedQuoteRow) {

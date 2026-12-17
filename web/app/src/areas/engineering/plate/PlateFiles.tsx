@@ -121,7 +121,7 @@ export function PlateLink({ plate, job, label = "Open plate drawing" }: { plate:
   </>;
 }
 
-export function PlateBrief({ plate, job, previous }: { plate: Plate; job: Job; previous?: Plate }) {
+export function PlateBrief({ plate, job, previous, viewLabel }: { plate: Plate; job: Job; previous?: Plate; viewLabel?: string }) {
   const problem = cuttingProblem(plate);
   if (problem) return <p role="alert">{problem}</p>;
   const edits = previous ? revisions(previous, plate) : [];
@@ -130,6 +130,6 @@ export function PlateBrief({ plate, job, previous }: { plate: Plate; job: Job; p
       <span>{size(plate)} · {countOf(plate.holes.length, "through hole")}</span>
       {edits.length > 0 && <ul>{edits.map((v, i) => <li key={i}>{v}</li>)}</ul>}
     </div>
-    <PlateLink plate={plate} job={job}/>
+    <PlateLink plate={plate} job={job} label={viewLabel}/>
   </section>;
 }

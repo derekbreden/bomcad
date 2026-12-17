@@ -166,7 +166,7 @@ export function ChangeStudy({ bom, selected, initialMovingSolid, data: input, so
   const [drawing, setDrawing] = useState(proposal ? { plate: proposal.plate, component: proposal.component }
     : restored?.plate ? { plate: restored.plate, component: restored.currentPart } : undefined);
   const plate = drawing?.plate;
-  const [editingPlate, editPlate] = useState(false);
+  const [editingPlate, editPlate] = useState(() => !!restored?.openPlate && !!restored?.plate);
   const [measurement, setReading] = useState<string | null>(restored?.measurement ?? "");
   const [layout, setLayout] = useState(restored?.layout);
   const setMeasurement = useCallback((text: string | null, record?: LayoutRecord) => {

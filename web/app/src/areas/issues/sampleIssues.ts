@@ -497,5 +497,18 @@ export function sampleIssues(today: string, profile: SampleProfile = "local_serv
     activity(detail, "contact", action);
     refreshActions();
   }
-  return { issues, members, details, addProject, addIssue, addComment, recordReturn };
+  const restoreHeldMachiningReview = (project: IssueProject, detail: IssueDetail) => {
+    const existing = projectFor(project.key);
+    if (profile !== "hardware_d2c" || project.company !== company || detail.issue.company !== company ||
+        details.some(entry => entry.issue.project_key === project.key) ||
+        existing && (existing.next_issue_number !== 1 || !isReviewWorkflow(existing.workflow))) {
+      throw new Error("The saved review conflicts with the current sample.");
+    }
+    if (existing) Object.assign(existing, structuredClone(project));
+    else projects.push(structuredClone(project));
+    details.push(structuredClone(detail));
+    linkId = Math.max(linkId, ...detail.links.map(link => Number(link.id) || 0));
+    refreshActions();
+  };
+  return { issues, members, details, addProject, addIssue, addComment, recordReturn, restoreHeldMachiningReview };
 }
