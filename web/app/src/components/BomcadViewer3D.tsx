@@ -89,8 +89,9 @@ export interface BomcadViewerElement extends HTMLElement {
   readonly pick?: BomcadViewerPickDetail | null;
   loadBytes?: (
     bytes: Uint8Array | ArrayBuffer,
-    options?: { file?: string; name?: string; inputUnit?: "mm" | "m" | "in" },
+    options?: { file?: string; name?: string; inputUnit?: "mm" | "m" | "in"; keepView?: boolean },
   ) => Promise<void> | void;
+  showMoveDirection?: (name: string | undefined, axis: number | undefined) => void;
   select?: (name: string | null) => void;
   xray?: (names: string[]) => void;
   only?: (names: string[]) => void;
@@ -120,6 +121,8 @@ export interface BomcadViewer3DProps {
   theme?: ThemeMode | "auto";
   /** Optional solid name to highlight/select programmatically. */
   selectedSolid?: string | null;
+  moveDirection?: { solid: string; axis: number };
+  keepView?: boolean;
   /** Only this solid is visible. Pass null to restore the surrounding solids. */
   isolatedSolid?: string | null;
   /** When true, switches non-selected solids (or all solids) to x-ray inspection mode. */
@@ -345,6 +348,8 @@ export function BomcadViewer3D({
   mode = "select",
   theme = "auto",
   selectedSolid,
+  moveDirection,
+  keepView = false,
   isolatedSolid,
   xray = false,
   hideBuiltinToolbar = false,
@@ -385,6 +390,8 @@ export function BomcadViewer3D({
     !useLocalBytes && resolvedSrc && isAuthenticatedApiUrl(resolvedSrc),
   );
   const hasModelSource = Boolean(useLocalBytes || resolvedSrc);
+  const movingSolid = moveDirection?.solid;
+  const moveAxis = moveDirection?.axis;
 
   // Store latest callbacks in refs so DOM event listeners never churn on re-renders.
   const callbacksRef = useRef({ onLoad, onSelectSolid, onPick, onPickFaceEdge, onError });
@@ -540,7 +547,7 @@ export function BomcadViewer3D({
       if (cancelled || typeof el.loadBytes !== "function") return;
       const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
       const safeName = resolveLoadBytesName(fileName, u8);
-      await el.loadBytes(u8, { name: safeName, file: safeName, inputUnit });
+      await el.loadBytes(u8, { name: safeName, file: safeName, inputUnit, keepView });
     };
 
     void load().catch((err: unknown) => {
@@ -552,7 +559,11 @@ export function BomcadViewer3D({
     return () => {
       cancelled = true;
     };
-  }, [bytes, fileName, inputUnit, scriptReady, useLocalBytes, webglReady]);
+  }, [bytes, fileName, inputUnit, keepView, scriptReady, useLocalBytes, webglReady]);
+
+  useEffect(() => {
+    if (webglReady && scriptReady) viewerRef.current?.showMoveDirection?.(movingSolid, moveAxis);
+  }, [movingSolid, moveAxis, webglReady, scriptReady]);
 
   // Authenticated binary fetch for `/api/...` CAD model endpoints so Bearer & Tauri sessions work cleanly.
   useEffect(() => {

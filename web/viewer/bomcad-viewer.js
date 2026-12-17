@@ -41,6 +41,12 @@ const STYLE = `
 :host([transparent]) { --cv-bg: transparent; }
 .stage { position: absolute; inset: 0; background: var(--cv-bg); }
 canvas { display: block; width: 100%; height: 100%; touch-action: none; outline: none; }
+.move-guide { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; color: var(--cv-accent); }
+.move-guide[hidden] { display: none; }
+.move-guide path { fill: none; stroke: currentColor; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; }
+.move-guide circle { fill: var(--cv-bg); stroke: currentColor; stroke-width: 2; }
+.move-guide text { fill: currentColor; font-size: 13px; font-weight: 700; paint-order: stroke;
+  stroke: var(--cv-bg); stroke-width: 4; stroke-linejoin: round; }
 .bar { position: absolute; top: 10px; right: 10px; display: flex; gap: 8px; }
 .seg, .btn { display: flex; padding: 2px; background: var(--cv-panel); border: 1px solid var(--cv-line);
   border-radius: 18px; box-shadow: 0 2px 7px #15343a14;
@@ -75,6 +81,7 @@ class BomcadViewer extends HTMLElement {
     const root = this.attachShadow({ mode: "open" });
     root.innerHTML = `<style>${STYLE}</style>
       <div class="stage" part="stage"></div>
+      <svg class="move-guide" aria-hidden="true" hidden><path></path><circle r="3.5"></circle><text dominant-baseline="central"></text></svg>
       <div class="bar" part="toolbar">
         <div class="seg" role="group" aria-label="Click mode">
           <button data-mode="select" title="Click a body to select it">Select</button>
@@ -204,6 +211,7 @@ class BomcadViewer extends HTMLElement {
         this.needsRender = false;
         this.#fitDepth();
         this.renderer.render(this.world, this.camera);
+        if (this.moveDirection) this.#paintMoveGuide();
       }
       this.frameId = requestAnimationFrame(tick);
     };
@@ -255,13 +263,14 @@ class BomcadViewer extends HTMLElement {
     if (options.file) this.setAttribute("file", options.file);
     else if (options.name) this.setAttribute("file", options.name);
     const ticket = ++this.loadTicket;
+    const keepView = options.keepView && label === this.viewSource;
     this.#reset();
     this.dataset.loading = "";
     delete this.dataset.failed;
     this.#status("Reading…");
     try {
       const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
-      await this.#decodeBytes(bytes, label, ticket, options.inputUnit);
+      await this.#decodeBytes(bytes, label, ticket, options.inputUnit, keepView);
       return this.scene;
     } catch (error) {
       if (ticket !== this.loadTicket) return null;
@@ -270,14 +279,14 @@ class BomcadViewer extends HTMLElement {
     }
   }
 
-  async #decodeBytes(bytes, label, ticket, inputUnit) {
+  async #decodeBytes(bytes, label, ticket, inputUnit, keepView) {
     this.#status("Reading…");
     const [digest, decoded] = await Promise.all([
       sha256Hex(bytes),
       Promise.resolve().then(() => decodeSceneFile(bytes, { name: label, inputUnit })),
     ]);
     if (ticket !== this.loadTicket) return;
-    this.#build(decoded, digest, label);
+    this.#build(decoded, digest, label, keepView);
     delete this.dataset.loading;
     this.#status("");
     const b = this.scene.bounds;
@@ -285,7 +294,7 @@ class BomcadViewer extends HTMLElement {
       digest, solids: this.solids.map((s) => s.name), triangles: this.scene.triangles,
       bounds: { min: b.min.slice(), max: b.max.slice() }, format: decoded.format,
     } }));
-    this.#applyFindAndView();
+    if (!keepView) this.#applyFindAndView();
     this.#computeEdges(ticket);
   }
 
@@ -340,10 +349,11 @@ class BomcadViewer extends HTMLElement {
     this.state = { xray: new Set(), hidden: new Set(), lit: new Set() };
     this.layers = null;
     this.$(".info").textContent = "";
+    this.$(".move-guide").setAttribute("hidden", "");
     this.#dirty();
   }
 
-  #build(decoded, digest, src) {
+  #build(decoded, digest, src, keepView) {
     const bounds = sceneBounds(decoded.solids);
     this.scene = { digest, format: decoded.format, meta: decoded.meta, triangles: triangleCount(decoded.solids), bounds, src };
     decoded.solids.forEach((data, index) => {
@@ -374,7 +384,11 @@ class BomcadViewer extends HTMLElement {
     });
     this.$(".info").textContent = `sha256 ${digest.slice(0, 12)} · ${this.solids.length} solid${this.solids.length === 1 ? "" : "s"} · ${this.scene.triangles.toLocaleString("en-US")} triangles`;
     this.$(".info").title = `SHA-256 ${digest}`;
-    this.#view(ISO_AZ, ISO_EL, this.#allBox());
+    this.viewSource = src;
+    if (keepView) {
+      this.radius = Math.max(this.#allBox().getSize(new THREE.Vector3()).length() / 2, 1e-3);
+      this.#dirty();
+    } else this.#view(ISO_AZ, ISO_EL, this.#allBox());
   }
 
   // Edge chains come from a worker when the page allows one, and from this thread otherwise.
@@ -521,6 +535,52 @@ class BomcadViewer extends HTMLElement {
       this.camera.far = far;
       this.camera.updateProjectionMatrix();
     }
+  }
+
+  #paintMoveGuide() {
+    const guide = this.$(".move-guide");
+    const { name, axis } = this.moveDirection;
+    const body = this.solids.find(solid => solid.name === name);
+    if (!body || body.index !== this.selected || !body.mesh.visible) {
+      guide.setAttribute("hidden", "");
+      return;
+    }
+    const center = body.box.getCenter(new THREE.Vector3());
+    const start = center.clone().project(this.camera);
+    if ([start.x, start.y, start.z].some(value => !Number.isFinite(value) || Math.abs(value) >= 1)) {
+      guide.setAttribute("hidden", "");
+      return;
+    }
+    const ahead = center.clone().setComponent(axis, center.getComponent(axis) + this.camera.position.distanceTo(center) * 0.12)
+      .project(this.camera);
+    const width = this.clientWidth, height = this.clientHeight;
+    const x = (start.x + 1) * width / 2, y = (1 - start.y) * height / 2;
+    const dx = (ahead.x - start.x) * width / 2, dy = (start.y - ahead.y) * height / 2;
+    const length = Math.hypot(dx, dy);
+    const span = Math.min(50, width / 5, height / 3);
+    const ux = length === 0 ? 0 : dx / length, uy = length === 0 ? 0 : dy / length;
+    const endX = x + ux * span, endY = y + uy * span;
+    const arrow = guide.querySelector("path"), origin = guide.querySelector("circle"), label = guide.querySelector("text");
+    const toward = this.camera.position.getComponent(axis) > center.getComponent(axis);
+    const axisName = "+" + "XYZ"[axis];
+    origin.setAttribute("cx", x);
+    origin.setAttribute("cy", y);
+    if (length < 3) {
+      arrow.setAttribute("d", "");
+      label.textContent = axisName + (toward ? " toward you" : " away");
+      label.setAttribute("x", Math.max(8, Math.min(width - 96, x + 10)));
+      label.setAttribute("y", Math.min(height - 12, y + 13));
+      label.setAttribute("text-anchor", "start");
+    } else {
+      arrow.setAttribute("d", `M ${x} ${y} L ${endX} ${endY}
+        M ${endX - 8 * ux + 5 * uy} ${endY - 8 * uy - 5 * ux} L ${endX} ${endY}
+        L ${endX - 8 * ux - 5 * uy} ${endY - 8 * uy + 5 * ux}`);
+      label.textContent = axisName;
+      label.setAttribute("x", Math.max(18, Math.min(width - 18, endX + ux * 13)));
+      label.setAttribute("y", Math.max(12, Math.min(height - 12, endY + uy * 12)));
+      label.setAttribute("text-anchor", "middle");
+    }
+    guide.removeAttribute("hidden");
   }
 
   // Scales the camera and its target about `point`, so the point under the cursor stays put.
@@ -1173,6 +1233,12 @@ class BomcadViewer extends HTMLElement {
   }
 
   // --- public methods ---
+
+  showMoveDirection(name, axis) {
+    this.moveDirection = name && [0, 1, 2].includes(axis) ? { name, axis } : null;
+    if (!this.moveDirection) this.$(".move-guide").setAttribute("hidden", "");
+    this.#dirty();
+  }
 
   // Frames the named bodies, or everything.
   frame(names) {

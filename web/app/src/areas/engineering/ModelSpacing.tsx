@@ -63,6 +63,9 @@ export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, in
 
   useEffect(() => {
     if (!opened) return;
+    setLayout(undefined);
+    setMove(undefined);
+    setLast(undefined);
     let cancelled = false;
     const start = async () => {
       const scene = await load();
@@ -203,6 +206,8 @@ export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, in
           <div className="study-viewer" aria-busy={!reading}>
             {last && <BomcadViewer3D bytes={view === "One core" ? original : last.preview} fileName="preview.mesh"
               selectedSolid={!pair ? layout.names[last.move.moving] : view === "Clamp" ? layout.names[0] : null}
+              moveDirection={!pair && last.move.moving === move.moving ? { solid: layout.names[move.moving], axis: move.axis } : undefined}
+              keepView={!pair}
               xray={view === "Clamp"} hideBuiltinToolbar height={pair ? 248 : 184} />}
           </div>
           <div className="study-result" aria-live="polite">
