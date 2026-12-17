@@ -8,6 +8,13 @@
 .local-support-note :is(.input, .textarea, .select) { width: 100%; min-width: 0; min-height: 2.65rem; font-size: 1rem; }
 .local-support-note .textarea { resize: vertical; }
 .local-support-note .local-support-saved { margin-bottom: 1rem; }
+.local-support-saved-heading, .local-support-preview-heading {
+  display: flex; align-items: baseline; flex-wrap: wrap; justify-content: space-between; gap: .4rem .75rem;
+}
+.local-support-saved-heading h3, .local-support-preview-heading h4 { margin: 0; overflow-wrap: anywhere; }
+.local-support-collection ul { padding: 0; margin: 0; list-style: none; }
+.local-support-source { display: block; color: var(--soft); overflow-wrap: anywhere; }
+.local-support-preview-reply { overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
 .local-support-decision { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); gap: .75rem; }
 .local-support-error { margin: 0; color: var(--alert); }
 .local-support-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .55rem 1rem; }

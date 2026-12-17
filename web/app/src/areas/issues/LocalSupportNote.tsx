@@ -69,10 +69,17 @@ function downloadNote(note: Note) {
   return filename;
 }
 
+function OriginalTicketLink({url}: {url: string}) {
+  if (!url) return null;
+  return <a className="text-link" href={url} rel="noreferrer">
+    Open original ticket <span aria-hidden="true">↗</span>
+  </a>;
+}
+
 export function LocalSupportNote() {
   const [draft, setDraft] = useState(blank);
   const [notes, setNotes] = useState(readSavedNotes);
-  const [selected, setSelected] = useState("");
+  const [editing, setEditing] = useState(notes.length === 0);
   const [error, setError] = useState("");
   const [result, setResult] = useState<{ note: Note; status: string; focus: boolean }>();
   const savedCard = useRef<HTMLElement>(null);
@@ -102,9 +109,9 @@ export function LocalSupportNote() {
     },
   });
 
-  function chooseSaved(key: string) {
+  function openNote(key?: string) {
     const saved = key ? readNote(key) : undefined;
-    setSelected(saved?.key ?? "");
+    setEditing(true);
     setDraft(saved?.note ?? blank);
     setError("");
     setResult(saved ? {note: saved.note, status: "Saved on this device.", focus: false} : undefined);
@@ -127,7 +134,6 @@ export function LocalSupportNote() {
     try {
       const key = noteKey(note);
       localStorage.setItem(key, JSON.stringify(note));
-      setSelected(key);
       setNotes(readSavedNotes());
       setResult({note, status: "Saved on this device.", focus: true});
     } catch {
@@ -136,18 +142,30 @@ export function LocalSupportNote() {
     setError("");
   }
 
+  const showSaved = notes.length > 0 && !editing;
   return <section className="local-support-note" aria-labelledby="local-support-note-heading">
     <h2 id="local-support-note-heading">Follow-up note</h2>
     <p>Keep a note on this device or take a text copy back to the original ticket.</p>
-    {notes.length > 0 && <label className="local-support-saved">
-      Saved notes
-      <select className="select" value={selected} onChange={event => chooseSaved(event.currentTarget.value)}>
-        <option value="">New note</option>
-        {notes.map(({key, note}) => <option key={key} value={key}>
-          {note.ticket}{note.original && " · " + note.original}
-        </option>)}
-      </select>
-    </label>}
+    {showSaved ? <section className="local-support-collection" aria-labelledby="local-support-saved-heading">
+      <div className="local-support-saved-heading">
+        <h3 id="local-support-saved-heading">Saved on this device</h3>
+        <button type="button" className="button" onClick={() => openNote()}>Write a new note</button>
+      </div>
+      <ul>
+        {notes.map(({key, note}) => <li key={key} className="local-support-result">
+          <div className="local-support-preview-heading">
+            <h4>{note.ticket}</h4><strong>{note.decision}</strong>
+          </div>
+          {note.original && <small className="local-support-source">{note.original}</small>}
+          <p className="local-support-preview-reply">{note.reply}</p>
+          <div className="local-support-actions">
+            <button type="button" className="btn" onClick={() => openNote(key)} aria-label={"Open " + note.ticket + " note"}>Open note</button>
+            <OriginalTicketLink url={note.original} />
+          </div>
+        </li>)}
+      </ul>
+    </section> : <>
+    {notes.length > 0 && <button type="button" className="btn-link local-support-saved" onClick={() => setEditing(false)}>Back to saved notes</button>}
     <form onSubmit={save}>
       <label>Ticket reference <input className="input" {...bind("ticket")} maxLength={limits.ticket} required /></label>
       <label>Original ticket link <input className="input" {...bind("original")} type="url" inputMode="url" maxLength={limits.original} placeholder="Optional" /></label>
@@ -158,7 +176,7 @@ export function LocalSupportNote() {
           <option value="">Choose a decision</option>
           {decisions.map(decision => <option key={decision}>{decision}</option>)}
         </select></label>
-        <label>Next step <input className="input" {...bind("next")} maxLength={limits.next} placeholder="Optional" /></label>
+        <label>Next step <textarea className="textarea" {...bind("next")} rows={4} maxLength={limits.next} placeholder="Optional" /></label>
       </div>
       {error && <p className="local-support-error" role="alert">{error}</p>}
       <div className="local-support-actions">
@@ -172,10 +190,9 @@ export function LocalSupportNote() {
         <button className="btn" type="button" onClick={() => setResult({
           note: result.note, status: "Downloaded " + downloadNote(result.note), focus: false,
         })}>Download text note</button>
-        {result.note.original && <a className="text-link" href={result.note.original} rel="noreferrer">
-          Open original ticket <span aria-hidden="true">↗</span>
-        </a>}
+        <OriginalTicketLink url={result.note.original} />
       </div>
     </section>}
+    </>}
   </section>;
 }
