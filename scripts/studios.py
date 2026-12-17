@@ -191,7 +191,6 @@ def try_it(key):
         <a class="button" href="{link}">Draft a sample invoice</a>
         <p class="free">Temporary records in your browser.</p>
       </div>
-      <a class="text-link" href="../{invitation(key)}#get">Get the desktop app</a>
     </div>'''
     if key == "capex":
         sample = record_options([(link, "Open the lift request", "Temporary sample records with downloadable copies.")])
