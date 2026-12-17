@@ -46,7 +46,10 @@ function sale() {
   } });
 }
 
-async function bringIn(record: GuestSalesRecord, saved?: GuestSalesRecord) {
+async function bringIn(record: GuestSalesRecord, saved?: GuestSalesRecord, books = [
+  { id: "CUST-HAWTHORN", data: { name: "Hawthorn Homes" } },
+  { id: "CUST-HAWTHORN-LLC", data: { name: "Hawthorn Homes LLC" } },
+]) {
   const savedPayload = saved && workspaceSalesRequest(saved, "WEST", {
     id: "CUST-HAWTHORN-LLC", name: "Hawthorn Homes LLC",
   }).payload;
@@ -61,10 +64,7 @@ async function bringIn(record: GuestSalesRecord, saved?: GuestSalesRecord) {
     } else if (path.endsWith("/books.invoices.list")) {
       data = { invoices: saved?.kind === "invoice" ? [savedPayload] : [] };
     } else if (path.endsWith("/master/customers")) {
-      data = { items: [
-        { id: "CUST-HAWTHORN", data: { name: "Hawthorn Homes" } },
-        { id: "CUST-HAWTHORN-LLC", data: { name: "Hawthorn Homes LLC" } },
-      ] };
+      data = { items: books };
     } else if (path.endsWith("/books.estimates.create") || path.endsWith("/books.invoices.create")) {
       posted(JSON.parse(String(options?.body)));
     }
@@ -141,4 +141,17 @@ it("opens a draft in the workspace editor to finish before anything reaches Book
   expect(editor).toBeVisible();
   expect(screen.getByRole("textbox", { name: "Job" })).toHaveValue("Garage outlet and lights");
   expect(posted).not.toHaveBeenCalled();
+});
+
+it("finds the customer at the estimate's address, and only there", async () => {
+  const estimate = sale();
+  const addressed = reviewGuestSale({ ...estimate, draft: { ...estimate.draft,
+    address: { street: "12 Oak Street", city: "Springfield", state: "IL", postalCode: "62704" } } });
+  const { posted } = await bringIn(addressed, undefined, [
+    { id: "CUST-HAWTHORN", data: { name: "Hawthorn Homes", billing_address: { street: "9 Elm Road", city: "Peoria", state: "IL", postal_code: "61602" } } },
+    { id: "CUST-HAWTHORN-2", data: { name: "Hawthorn Homes", billing_address: { street: "12 Oak Street", city: "Springfield", state: "IL", postal_code: "62704" } } },
+  ]);
+  expect(await screen.findByText("Customer at this address")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Save estimate" }));
+  await waitFor(() => expect(posted).toHaveBeenCalledWith(expect.objectContaining({ customer_id: "CUST-HAWTHORN-2" })));
 });

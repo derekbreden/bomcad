@@ -8,7 +8,9 @@ import { ReceiveFrame, type ReceiverProps } from "../../receive/frame";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import { WorkspaceServiceSale } from "../operations/WorkspaceServiceSale";
 import { formatSalesAmount, guestSaleTotals, type GuestSalesFields, type GuestSalesRecord } from "../operations/guest/guestSalesRecord";
-import { ContactPickerField } from "./components/ContactsBookPanel";
+import { mailable } from "../../lib/postalAddress";
+import { ContactPickerField, useMasterContacts } from "./components/ContactsBookPanel";
+import { contactKey, personKey } from "./customerMatch";
 import { needsSalesReview, readCustomerDocument, saveWorkspaceSale, workspaceSalesCopy, type WorkspaceSalesCustomer } from "./workspaceSalesCopy";
 
 interface WorkspaceSaleRow {
@@ -74,9 +76,13 @@ export function SalesReceiver({ work, tenant, company, finish }: ReceiverProps<G
     enabled: Boolean(record) && available && company.currency === "USD",
     retry: false,
   });
-  const assigned = customerLookup.data?.assigned;
-  const choosingCustomer = customerLookup.isSuccess && !customerLookup.isFetching;
+  const books = useMasterContacts("customers", Boolean(record) && available, company.code);
   const copy = record?.draft;
+  const addressed = copy && mailable(copy.address) ? books.data?.filter(contact =>
+    contactKey(contact) === personKey(copy.customer, copy.address)) : undefined;
+  const known = addressed?.length === 1 ? { id: addressed[0].id, name: addressed[0].name, from: "address" } : undefined;
+  const assigned = customerLookup.data?.assigned ?? known;
+  const choosingCustomer = customerLookup.isSuccess && !customerLookup.isFetching && !books.isPending;
   const needsCustomerConfirmation = assigned && (selectedCustomer
     ? selectedCustomer.id !== assigned.id
     : assigned.name !== copy?.customer.trim());
@@ -135,7 +141,7 @@ export function SalesReceiver({ work, tenant, company, finish }: ReceiverProps<G
       </p>
       {customerLookup.isFetching && !customerLookup.data && <p role="status">Checking the customer in Books…</p>}
       {choosingCustomer && !issue && (assigned ? <div className="field">
-        <span>Customer from the saved {assigned.from}</span>
+        <span>{assigned.from === "address" ? "Customer at this address" : "Customer from the saved " + assigned.from}</span>
         <strong>{assigned.name}</strong>
         {needsCustomerConfirmation && <div>
           <button type="button" className="btn" disabled={busy} onClick={() => {
