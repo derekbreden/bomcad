@@ -17,9 +17,9 @@ pub use members::{
 };
 pub use service::{
     AuthMethod, AuthMode, AuthService, AuthenticatedPrincipal, AuthenticatedSession,
-    DEFAULT_SESSION_TTL_SECS, SESSION_COOKIE_NAME, computer_account_full_name,
-    extract_bearer_token, extract_session_cookie, format_clear_session_cookie,
-    format_session_set_cookie,
+    DEFAULT_SESSION_TTL_SECS, SESSION_COOKIE_NAME, agent_actor_id, agent_display_name,
+    agent_person_id, computer_account_full_name, extract_bearer_token, extract_session_cookie,
+    format_clear_session_cookie, format_session_set_cookie,
 };
 pub use store::{
     AUTH_DB_FILENAME, ApiTokenRecord, AuthStore, MintedApiToken, MintedSession, SessionRecord,
@@ -308,6 +308,12 @@ mod tests {
         assert!(principal.is_agent);
         assert_eq!(principal.auth_method, AuthMethod::AgentToken);
         assert_eq!(principal.actor.roles, vec![Role::Agent]);
+        // What the agent does is recorded as the admin's agent, and the grant stays the admin's.
+        assert_eq!(principal.actor.id, format!("agent:{}", admin.user_id));
+        assert_eq!(principal.actor.display_name, "Admin (Agent)");
+        assert_eq!(agent_person_id(&principal.actor.id), Some(admin.user_id.as_str()));
+        assert_eq!(principal.user_id, admin.user_id);
+        assert_eq!(principal.display_name, "Admin");
 
         let co = CompanyCode::new("US01");
         // Non-posting agent capabilities are permitted.

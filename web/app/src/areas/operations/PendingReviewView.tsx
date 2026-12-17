@@ -18,6 +18,7 @@ import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { DEMO_PROPOSALS, type DemoProposal } from "../../data/demoWorkspace";
+import { actorName } from "../../lib/actors";
 import { formatEnumLabel } from "../../lib/enumLabels";
 import { fileToBase64, formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
 import { emitNavHints } from "../../lib/navHints";
@@ -818,6 +819,16 @@ export function PendingReviewView() {
     enabled: liveAuthenticated,
     retry: false,
   });
+  const membersQuery = useQuery({
+    queryKey: ["tenant-members", activeTenant],
+    queryFn: () => bomcadApi.listTenantMembers(activeTenant),
+    enabled: liveAuthenticated && Boolean(activeTenant),
+    retry: false,
+  });
+  const fromName = (source: string) => actorName(source, (id) => {
+    const member = membersQuery.data?.members.find((m) => m.user_id === id);
+    return member?.display_name || member?.email || undefined;
+  }) ?? source;
 
   const pendingEcosQuery = useQuery({
     queryKey: ["pending-review-ecos", activeTenant, activeCompany],
@@ -951,7 +962,7 @@ export function PendingReviewView() {
         {
           title: "Request",
           items: [
-            { label: "From", value: p.sourceHarness },
+            { label: "From", value: fromName(p.sourceHarness) },
             {
               label: "Checks",
               value: `${p.checksPassed} of ${p.checksTotal} passed`,

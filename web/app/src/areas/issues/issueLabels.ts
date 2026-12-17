@@ -1,4 +1,5 @@
 import presets from "../../../../../crates/issues/workflows.json";
+import { actorName, agentOf, asAgent } from "../../lib/actors";
 import { formatShortDate, todayIsoDate } from "../../lib/format";
 import type {
   BoardKind,
@@ -357,8 +358,10 @@ export function resolveIssueMemberName(
 ): string {
   const clean = (userId ?? "").trim();
   if (!clean) return fallback;
-  const known = memberNames.get(clean) ?? memberNames.get(clean.toLowerCase());
+  const known = actorName(clean, (id) => memberNames.get(id) ?? memberNames.get(id.toLowerCase()));
   if (known) return known;
+  const person = agentOf(clean);
+  if (person !== undefined) return asAgent(UUID_REGEX.test(person) ? "Team member" : person);
   if (UUID_REGEX.test(clean)) return "Team member";
   return clean;
 }

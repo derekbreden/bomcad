@@ -1,3 +1,4 @@
+import { agentOf, asAgent } from "../../lib/actors";
 import { formatLocalTimestamp, formatMoney, formatShortDate } from "../../lib/format";
 import { emitNavHints } from "../../lib/navHints";
 import type { Customer360Response } from "../../types/domain";
@@ -11,6 +12,8 @@ const resolveAuditActor = (ev: Record<string, unknown>) => {
   if (actorName && !looksLikeUuid(actorName)) return actorName;
   const actorId = asStr(ev.actor_id, "");
   if (!actorId) return "—";
+  const person = agentOf(actorId);
+  if (person !== undefined) return asAgent(looksLikeUuid(person) ? "Team member" : person);
   return looksLikeUuid(actorId) ? "Team member" : actorId;
 };
 
