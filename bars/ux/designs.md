@@ -1,10 +1,89 @@
-# First-visit design experiments
+# Design experiments
+
+## The next job
+
+**Will Ray trust the three numbers when a fourth record needs checking?** Two
+readers went back to check whether a warning applied to someone they were about
+to call. Try the decision when a familiar customer has moved, a number has
+changed or the sheet is older than a visit on the calendar. Who gets called?
+
+These December 17 trials used independent simulated readers, a controlled search
+and fictional records. People starting by name chose the whole situation. For the
+other starts, a separate reader supplied a need, then a fresh reader chose the
+search and what would be enough. Matched repeats held those choices steady. The
+phone trials used Chrome at phone size and a study file picker and PDF viewer.
+Native file recovery, real search placement and contact with customers remain open.
+
+### A morning between calls
+
+Ray started by name and looked for “free electrical estimate maker on phone PDF”.
+He downloaded and reopened [Pat’s $600 estimate](evidence/next-job/garage-price.png).
+On a different browser with that PDF, the extra outlet Pat agreed to made the bill
+$685. The Mac offer gave him pause. With the same search, “turn PDF estimate into
+invoice on phone free”, the next reader chose Invoice a saved estimate, checked
+the original two lines and [added $85 to the bill](evidence/next-job/garage-bill.png).
+He reopened the downloaded copy. Another start by name independently produced
+[one ordinary estimate](evidence/next-job/ordinary-price.png). The carbon pad still
+works without a signal.
+
+The [service sheet](files/service-calls.csv) gave Ray a different reason to look.
+“Find customers due for annual service by town from spreadsheet” first led him to
+another provider. With that same search he opened the sheet, filtered for generator
+and downloaded three customers in Rye. Another reader chose “find annual service
+calls due near each other from spreadsheet” and went looking for privacy details
+before opening it. On the repeat he picked [two on Ash Court](evidence/next-job/same-street.png)
+straight from the four older visits, skipping the panel upgrade. He would text
+them himself. A download would have been extra work.
+
+For the same-device trials a script made [eight estimates](evidence/next-job/estimates.png)
+through the form, then closed Chrome. Each reader had that browser profile, the
+original spreadsheet and a reason to come back. All three searched “Bomcad”.
+Two tried Download first, returned to the estimates and found
+[Customers](evidence/next-job/customers.png). Adding more tools below the first
+screen left that detour intact. With [On this device](evidence/next-job/return.png)
+the next reader chose Customer call list straight from home, filtered for generator
+and downloaded [three contacts](evidence/next-job/three-calls.png). No one needed to
+reopen the spreadsheet. A first visit with an empty browser had no saved-work links.
+
+In a separate browser check, [the calls in Rye](evidence/next-job/service-calls.png)
+used a cutoff of December 17, 2025. The two Avery Lin addresses stayed separate.
+Jules had no date and stayed out of the download. A two-row check in both column
+orders puts Ada's generator installation on her estimate and Bea's past generator
+service on the call list. Using whichever job column came first called Ada instead.
+
+### One decision inside a working business
+
+- **Ruth** searched “compare bank CSV to Excel check register find unmatched
+  transactions” before payroll. The [register](files/florist-register.xlsx) split
+  payments and deposits. Her first visit [stopped at Amount](evidence/next-job/missing-amount.png).
+  With the same [statement](files/florist-checking.csv) a fresh reader
+  [found the ACH](evidence/next-job/bank-row.png) and [kept check 1048 separate](evidence/next-job/bank-check.png) even
+  though each was $186.40. One reader reopened the report and another stopped at
+  the answer. She still needs the owner to confirm whether the debit was intended.
+  Try a register with reused references before relying on a match.
+- **Jo** searched “Square update inventory counts CSV on phone”. She already had
+  [the counts](files/tube-counts.csv) and left a blank sheet and a bank comparison.
+  On repeat she found [two tubes missing](evidence/next-job/short-box.png) and
+  located her checked copy in Downloads. A later reader stopped at the three totals.
+  She would update Square by hand. In a separate check, reopening the
+  [checked delivery](evidence/next-job/shelf-counts.png) and correcting ten received
+  to twelve put thirteen on the shelf. Try a sheet after the other clerk has sold
+  one. The opening count may no longer be current.
+- **Nia** had to choose a live invoice export or a prepared sample for a customer.
+  She sought GitHub deployment history and left at search. A merged fix couldn't
+  establish what the customer was running. She chose the sample. Try the same
+  decision with the actual release evidence a support lead would have on hand.
+
+Two independent starts by name also ended at search. [Mateo](#mateo-needs-to-recover-a-rained-out-morning)
+wanted to move several rain delays in Jobber. [Max](#max-needs-to-remember-which-print-cleared-the-curve)
+wanted a test log for the pin that fit. Neither reached a tool. Keep those starts
+with the earlier work on those decisions.
+
+## Paid-search scenario visits
 
 The [paid-search scenarios](scenarios.json) name the exact query and the task a person
 expects to complete. Each visit places a simulated sponsored offer among the results
 captured for that query. The result is what the person actually did.
-
-## Paid-search scenario visits
 
 ### Parts inventory spreadsheet replacement
 
