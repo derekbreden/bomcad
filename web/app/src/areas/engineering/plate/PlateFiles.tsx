@@ -51,6 +51,13 @@ export function PlateSolid({ plate }: { plate: Plate }) {
     : <p className="plate-loading" role="status">{error || "Opening the STEP solid…"}</p>;
 }
 
+/**
+ * The link the drawing prints. A browser keeps no link from a printed page back to that same page,
+ * and the drawing prints from the designer's own page, so its link names the page with an empty
+ * query.
+ */
+const printedLink = (link: string) => link.replace("#", "?#");
+
 export function WorkSheet({ plate, job, link }: { plate: Plate; job: Job; link?: string }) {
   const { edge, web } = plateChecks(plate);
   return <article className="plate-sheet">
@@ -71,7 +78,7 @@ export function WorkSheet({ plate, job, link }: { plate: Plate; job: Job; link?:
         <tr key={h.id}><th>{h.id}</th><td>{h.x}</td><td>{h.y}</td><td>{h.diameter}</td><td>{roundMm(wall(h, plate))}</td></tr>)}</tbody>
     </table>
     <footer>{title(plate)} · {job.label || "Nominal dimensions"} · {job.approval || "Draft"}</footer>
-    {link && <div dangerouslySetInnerHTML={{ __html: workCodeHtml(plates.noun, link) }} />}
+    {link && <div dangerouslySetInnerHTML={{ __html: workCodeHtml(plates.noun, printedLink(link)) }} />}
   </article>;
 }
 
