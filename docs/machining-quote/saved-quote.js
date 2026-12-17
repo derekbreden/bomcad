@@ -1,42 +1,37 @@
-const prefix = "bomcad.held-machining-copy:";
+import { keptOf } from "../studios.js";
+
 const actions = document.querySelector(".tour-intro .actions");
 const start = actions?.querySelector(".button");
 const shown = new Map();
 
-function refreshSavedQuotes() {
+/** Lists the quotes this device keeps from the sample machine shop, newest first, before the sample start. */
+async function refreshSavedQuotes() {
   if (!start) return;
-  const ids = new Set();
-  try {
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
-      if (!key?.startsWith(prefix)) continue;
-      const id = key.slice(prefix.length);
-      if (!/^QT-\d+(?:-R\d+)?$/.test(id)) continue;
-      try {
-        const record = JSON.parse(localStorage.getItem(key));
-        if (record?.format === "bomcad-held-machining-copy" && record.quote?.id === id &&
-            record.detail?.issue?.status === "returned") ids.add(id);
-      } catch {}
-    }
-  } catch {}
+  const quotes = new Map();
+  for (const record of (await keptOf("machining-quote")).sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))) {
+    const quote = record?.draft?.quote;
+    if (/^QT-\d+(?:-R\d+)?$/.test(quote?.id ?? "") && !quotes.has(quote.id)) quotes.set(quote.id, record.draft.customer?.name);
+  }
   for (const [id, link] of shown) {
-    if (!ids.has(id)) {
+    if (!quotes.has(id)) {
       link.remove();
       shown.delete(id);
     }
   }
-  for (const id of ids) {
+  for (const [id, customer] of quotes) {
     if (shown.has(id)) continue;
     const link = document.createElement("a");
     link.className = "button";
-    link.href = "../try/?studio=sales&sample=sunpulse-telemetry&machining-copy=" + id + "#operations/quotes/" + id;
-    link.textContent = "Open saved " + id;
+    link.href = "../try/?studio=sales&sample=sunpulse-telemetry#operations/quotes/" + id;
+    link.textContent = "Reopen " + id + (customer ? " for " + customer : "");
     shown.set(id, link);
     start.before(link);
   }
-  start.className = ids.size ? "text-link" : "button";
+  start.className = quotes.size ? "text-link" : "button";
 }
 
 refreshSavedQuotes();
-addEventListener("storage", refreshSavedQuotes);
 addEventListener("pageshow", refreshSavedQuotes);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") refreshSavedQuotes();
+});

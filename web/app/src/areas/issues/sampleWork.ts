@@ -16,7 +16,7 @@ export function browserWork(profile: Parameters<typeof sampleIssues>[1] = "local
     payments: { date: string; amount: string }[];
   }>();
   const today = todayIsoDate();
-  const { issues, members, details, addProject, addIssue, addComment, recordReturn, restoreHeldMachiningReview } = sampleIssues(today, profile);
+  const { issues, members, details, addProject, addIssue, addComment, recordReturn, restoreReviews } = sampleIssues(today, profile);
   const customers = new Map<string, LiveServiceCustomer>();
   const checkSlot = (job: Job, date: string, existing = jobs) => {
     const ref = job.visit.appointment?.return_visit;
@@ -207,7 +207,7 @@ export function browserWork(profile: Parameters<typeof sampleIssues>[1] = "local
   }
 
   return {
-    issues, members, schedule, move, complete, revise, cancelReturn, restoreHeldMachiningReview,
+    issues, members, schedule, move, complete, revise, cancelReturn, restoreReviews,
     invoices: () => structuredClone([...bills.values()].reverse()),
     invoice(id: string, date: string) {
       const job = jobs.find(({ visit }) => visit.visit_id === id);

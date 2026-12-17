@@ -43,33 +43,33 @@ if (screens.length) {
 
 const params = new URLSearchParams(location.search);
 
-/** How many records of a kind of kept work this device holds, read without creating the store. */
-function keptCount(kind) {
+/** The records of one kind of kept work this device holds, read without creating the store. */
+export function keptOf(kind) {
   return new Promise(resolve => {
     try {
       const request = indexedDB.open("bomcad-kept");
       request.onupgradeneeded = () => request.transaction.abort();
-      request.onerror = () => resolve(0);
+      request.onerror = () => resolve([]);
       request.onsuccess = () => {
         const db = request.result;
         try {
-          const count = db.transaction("work").objectStore("work").index("kind").count(kind);
-          count.onsuccess = () => resolve(count.result);
-          count.onerror = () => resolve(0);
+          const records = db.transaction("work").objectStore("work").index("kind").getAll(kind);
+          records.onsuccess = () => resolve(records.result);
+          records.onerror = () => resolve([]);
         } catch {
-          resolve(0);
+          resolve([]);
         }
         db.close();
       };
     } catch {
-      resolve(0);
+      resolve([]);
     }
   });
 }
 
 const yourStockLabel = document.getElementById("your-stock-label");
-if (yourStockLabel) keptCount("stock-count").then(count => {
-  if (count) yourStockLabel.textContent = "Reopen your stock";
+if (yourStockLabel) keptOf("stock-count").then(records => {
+  if (records.length) yourStockLabel.textContent = "Reopen your stock";
 });
 
 const chosen = params.get("studio");

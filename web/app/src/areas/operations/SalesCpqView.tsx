@@ -96,6 +96,7 @@ import { useJobs, visitWhen } from "../issues/work";
 import { serviceVisitId, nonStock, normalizeOrderUnit, type QuoteSeed, type QuoteStart, type UnifiedQuoteRow } from "./SalesQuoteModel";
 import { DeliveryAddress, NewQuoteItem, salesCustomersKey } from "./SalesQuoteRecords";
 import { quoteStudyKey, type QuoteStudy } from "../engineering/quoteStudy";
+import { OpenShopCopy } from "./OpenShopCopy";
 import { usePageAddress } from "../../lib/usePageAddress";
 import { reviewForStudy } from "../issues/StudyReview";
 import { approvedChange } from "../issues/engineeringReview";
@@ -5555,6 +5556,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
           </h1>
         </div>
         <div className="sq-actions">
+          {subtab === "quotes" && !editingQuote && !focusedQuoteId && <OpenShopCopy />}
           {subtab !== "customers" && !editingQuote && !focusedQuoteId && !inBrowserSample && (
             <button type="button" className="btn" data-testid="sales-tab-customers" onClick={() => setSubtab("customers")}>
               <Users size={14} /> Customers

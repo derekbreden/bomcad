@@ -39,7 +39,8 @@ export function StockCountActions() {
       return;
     }
     const { work: opened } = await keepOpened(incoming, [stockCounts]);
-    window.location.assign(new URL(stockAddress(opened.id), window.location.href));
+    window.history.replaceState(window.history.state, "", new URL(stockAddress(opened.id), window.location.href));
+    window.location.reload();
   };
   const holding = useWorkDrop(input => void open(input));
   useEffect(() => {

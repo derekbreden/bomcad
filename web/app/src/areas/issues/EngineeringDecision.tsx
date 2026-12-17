@@ -1,7 +1,6 @@
 import { PlateBrief } from "../engineering/plate/PlateFiles";
 import { useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
-import { canKeepHeldMachiningCopy, keepHeldMachiningCopy } from "./heldMachiningCopy";
+import { editableReturn } from "../operations/machiningQuotes";
 import { ArrowRight, ArrowUpRight, CheckCircle2, RotateCcw, XCircle } from "lucide-react";
 import type { IssueDetail } from "../../api/issuesClient";
 import { formatMoney, formatShortDate, formatSignedMoney } from "../../lib/format";
@@ -49,9 +48,7 @@ export function EngineeringDecision({ detail, study, lead, onSelect }: Props) {
   } = study;
   const signed = reviewEntries(issue);
   const returned = needsRevision(issue);
-  const [copyNotice, setCopyNotice] = useState("");
-  const showWorkingCopy = canKeepHeldMachiningCopy(activeTenant, detail, quote);
-  const editablePlate = showWorkingCopy && e?.plate;
+  const editablePlate = editableReturn(activeTenant, detail, quote) && e?.plate;
   const fit = fitProblem(study);
   const layout = e?.layout;
   const author = activity.find(entry => entry.action === "created")?.actor_name;
@@ -120,18 +117,6 @@ export function EngineeringDecision({ detail, study, lead, onSelect }: Props) {
     {quote && (returned || prior) && <div className="work-row">
       <span>Sales follow-up · {quote}{sender && " · " + sender}</span>
       {returned && <span className="work-hold">Order on hold</span>}
-    </div>}
-    {showWorkingCopy && quote && <div className="work-row">
-      <button type="button" className="btn" onClick={async () => {
-        try {
-          await keepHeldMachiningCopy(client, detail, quote);
-          setCopyNotice("Saved in this browser. Reopen it from the machining quote guide.");
-        } catch (error) {
-          setCopyNotice(error instanceof DOMException ? "This browser couldn’t save the quote. Keep this tab open." :
-            error instanceof Error ? error.message : "The quote couldn’t be saved.");
-        }
-      }}>Keep editable quote</button>
-      {copyNotice && <span role="status">{copyNotice}</span>}
     </div>}
     {e?.shortages && <p><strong className="work-hold">Supply to check</strong> · {e.shortages}</p>}
     {e && <p>{[e.orderImpact, ...affectedOrders(study)].filter(Boolean).join(" · ")}</p>}

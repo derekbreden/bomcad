@@ -567,6 +567,7 @@ def tour_page(slug):
         entry = f'''<div class="actions">
       <a class="button" href="{link}&amp;open=flange">Start the sample flange quote <span aria-hidden="true">→</span></a>
       <a class="text-link" href="{link}&amp;open=design">Open your own drawing</a>
+      <a class="text-link" href="../try/?studio=sales&amp;sample=sunpulse-telemetry#operations/quotes">Open a shop copy</a>
     </div>
     <p class="free">No sign-up or installation · Files stay on this device</p>'''
     else:

@@ -14,7 +14,8 @@ import { SourceOrder } from "./PreviousOrder";
 import { DeliveryCheck } from "./DeliveryCheck";
 import { quoteStudyWithCosts, requiredParts, requestedShipDate, studyOf } from "./SalesStudy";
 import { prepareReviewInBom, StudyReview, useStudyDecision } from "../issues/StudyReview";
-import { canKeepHeldMachiningCopy } from "../issues/heldMachiningCopy";
+import { editableReturn, machiningCompany, quoteStudies } from "./machiningQuotes";
+import { ShopCopy } from "./ShopCopy";
 import { useAppState } from "../../state/AppStateContext";
 import { quoteStage, salesQuoteLabel } from "./SalesQuotes";
 import { OptionDelivery, QuotedChoices } from "./BatchOffer";
@@ -83,7 +84,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
   const decision = useStudyDecision(tenant, study);
   const held = study && quote.source === "sales_quote" && quote.status.toLowerCase() === "draft" && !quote.convertedSoId &&
     decision.data && !decision.isFetching && !decision.isError && reviewMatches(decision.data.issue, study) &&
-    canKeepHeldMachiningCopy(tenant, decision.data, quote.id) ? decision.data.issue : undefined;
+    editableReturn(tenant, decision.data, quote.id) ? decision.data.issue : undefined;
   const approved = study && decision.data && approvedChange(decision.data.issue, study) && !decision.isFetching && !decision.isError;
   const shipDate = requestedShipDate(quote);
   const [notice, setNotice] = useState("");
@@ -104,6 +105,8 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
   const active = live && !estimate;
   const shareable = !correction && portable(quote) && (stage === "draft" || stage === "sent");
   const address = (recipient ?? email).trim();
+  const machining = !live && tenant === machiningCompany.slug && quote.source === "sales_quote"
+    && quoteStudies({ lines: quote.lines, qty_options: quote.qtyOptions }).length > 0;
   const doc = useQuery({
     queryKey: ["sales-quote-document", tenant, company, quote.source, quote.id, quote.status, quote.offerKey, estimateRevision],
     queryFn: async () => !live ? sampleQuoteDocument(quote, seller) : estimate
@@ -159,6 +162,8 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
     : undefined;
   const steps = ["draft", "sent", "accepted", "converted"];
   const printable = !live && saved && "html" in saved ? saved : undefined;
+  const sampleNote = browserEstimate ? "Keep a copy before closing the browser. The draft is temporary."
+    : shareable && stage === "draft" ? "Mark the sample sent to try both sides of the reply." : machining ? "" : "This quote stays in the sample.";
   const printCopy = printable && <button type="button" className={browserEstimate ? "btn btn-primary" : "btn"} onClick={() => {
     const title = browserEstimate ? printable.filename.replace(/\.html$/, "") : undefined;
     setError(printDocument(printable.html, title) ? "" : "Download the printable file to save a copy.");
@@ -285,8 +290,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
         )}
         {printable && <>
           {!browserEstimate && printCopy}
-          <small>{browserEstimate ? "Keep a copy before closing the browser. The draft is temporary."
-            : shareable && stage === "draft" ? "Mark the sample sent to try both sides of the reply." : "This quote stays in the sample."}</small>
+          {sampleNote && <small>{sampleNote}</small>}
         </>}
         {error && <p role="alert">{error}</p>}
         {!customerEstimate && !correction && canWrite && (stage === "draft" || stage === "sent") && (
@@ -349,6 +353,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
         )}
         {canWrite && !confirm && <MachineSummary lines={quote.qtyOptions.length && !accepted ?
           quote.qtyOptions.flatMap(o => o.batch ? [o.batch] : []) : quote.lines}/>}
+        {machining && !confirm && <ShopCopy quote={quote.id} status={quote.status} review={decision.data?.issue.version} />}
         {study && !confirm && <div className="sq-study">
           <strong>{study.partId} · Rev {study.toRevision}</strong>
           {accepted && !orderQty && <small>Accepted · {accepted.qty} {study.unit} at {formatMoney(accepted.unitPrice)} each · {formatMoney(accepted.totalPrice)}</small>}

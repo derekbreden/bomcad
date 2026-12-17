@@ -43,11 +43,8 @@ async function start() {
       ? await import("./lib/carriedWork").then(({ openCarriedWork }) => openCarriedWork()) : undefined;
     const { loadBrowserRecords } = await import("./data/browserRecords");
     loadBrowserRecords(queryClient);
-    const heldQuote = new URLSearchParams(location.search).get("machining-copy");
-    if (heldQuote) {
-      const { openHeldMachiningCopy } = await import("./areas/issues/heldMachiningCopy");
-      await openHeldMachiningCopy(queryClient, heldQuote);
-    }
+    const { openMachiningQuotes } = await import("./areas/operations/keepMachiningQuotes");
+    await openMachiningQuotes(queryClient, carried);
     if (personalStockRequested(new URLSearchParams(location.search))) {
       const { openYourStock } = await import("./lib/yourStock");
       await openYourStock(queryClient, carried);
