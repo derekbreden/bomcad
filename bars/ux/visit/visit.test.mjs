@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { digest, prepare } from "./build.mjs";
 import { results, origin, search, searchPage, download, readSearchCapture, readSponsoredOffer, recordedSearchCaptures } from "./search.mjs";
 import { finding, readVisit, report } from "./report.mjs";
@@ -372,6 +373,77 @@ test("A repeat starts with the files the earlier reader brought, not the ones th
   assert.throws(() => bring({ earlier, place: "Files" }), /no longer has customers\.xlsx/);
 });
 
+test("A visit can start with a link someone sent, to open or leave", async t => {
+  const brought = bring({ link: "https://www.bomcad.com/quoting-software/#estimate=EST-1216", place: "Files" });
+  assert.deepEqual(brought, { files: [], link: origin + "quoting-software/#estimate=EST-1216" });
+  assert.equal(situation(brought), "Someone sent you this link: https://bomcad.com/quoting-software/#estimate=EST-1216");
+  for (const elsewhere of ["https://bomcad.com.example/", "http://127.0.0.1:8787/", "https://bomcad.com:8443/", "file:///tmp/estimate.html", "EST-1216"])
+    assert.throws(() => bring({ link: elsewhere, place: "Files" }), /link to a page on bomcad\.com/, elsewhere);
+
+  const room = newRoom(t, { brought });
+  mkdirSync(join(room.site, "quoting-software"), { recursive: true });
+  writeFileSync(join(room.site, "quoting-software", "index.html"), "<h1>Estimate</h1>");
+  const opened = [];
+  room.context = { newPage: async () => ({ goto: async url => { opened.push(url); } }) };
+  room.inApp = true;
+  await room.act("open link");
+  assert.deepEqual(opened, [brought.link]);
+  assert.equal(room.inApp, false);
+  assert.equal(room.notice, "Opened the link.");
+  const page = await room.route({ request: () => ({ method: () => "GET", url: () => brought.link, isNavigationRequest: () => true }),
+    fulfill: response => response });
+  assert.equal(readFileSync(page.path, "utf8"), "<h1>Estimate</h1>");
+
+  const unsent = newRoom(t, {});
+  unsent.context = room.context;
+  await assert.rejects(unsent.act("open link"), /No such file/);
+  assert.deepEqual(opened, [brought.link]);
+});
+
+test("A return holds every file from the earlier visit and can choose the PDF saved there", async t => {
+  const first = newRoom(t, { brought: bring({ paths: [customers], place: "Files" }) });
+  const site = new URL(origin).origin;
+  const pdf = "%PDF-1.7 EST-1216 revision 1";
+  await first.keepDownload(downloaded("Nell Testwood estimate.pdf", "blob:" + site + "/estimate", pdf), site);
+  first.save();
+  const earlier = { visit: readVisit(first.dir), dir: first.dir };
+
+  const returned = bring({ earlier, returning: true, place: "Files" });
+  assert.deepEqual(returned.files.map(({ name, place }) => [name, place]),
+    [["customers.xlsx", "Files"], ["Nell Testwood estimate.pdf", "Downloads"]]);
+  assert.equal(situation(returned), "Your files: customers.xlsx in Files; Nell Testwood estimate.pdf in Downloads.");
+  const room = newRoom(t, { brought: returned });
+  const chooser = chooserOn(room);
+  await chooser.open(".pdf,application/pdf");
+  assert.match((await chooser.browse()).body,
+    /<h2>Files<\/h2><ul><li><span aria-disabled="true">customers\.xlsx<\/span><\/li><\/ul><h2>Downloads<\/h2><ul><li><a href="[^"]+">Nell Testwood estimate\.pdf<\/a>/);
+  await room.act("choose Nell Testwood estimate.pdf");
+  await room.finishFilePicker();
+  assert.deepEqual(chooser.supplied, [{ name: "Nell Testwood estimate.pdf", mimeType: "application/pdf", buffer: Buffer.from(pdf) }]);
+
+  const out = folder(t);
+  const back = { ...reader(["Search", "Site", "Site"], "done"), brought: room.state.brought, saved: [], continues: basename(first.dir),
+    intent: { today: "A week later Nell calls to add a fifth outlet.", query: "Parts", enough: "The revised PDF", fallback: "Carbon copy" } };
+  assert(!sameQuestion({ ...back, brought: { files: [] } }, back));
+  assert(handoff(back, "back").gaps.includes("The return opened in a fresh browser. Coming back to the same browser is untested."));
+  const html = readFileSync(report(out, [{ dir: record(out, back) }]), "utf8");
+  assert.match(html, /<h1>Jo’s return<\/h1>/);
+  assert.match(html, /Brought · <a href="Jo-[^/"]+\/files\/1\/customers\.xlsx">customers\.xlsx<\/a> in Files · <a href="Jo-[^/"]+\/files\/2\/Nell%20Testwood%20estimate\.pdf">Nell Testwood estimate\.pdf<\/a> in Downloads/);
+});
+
+test("A returning reader commits only to what the return leaves open", async t => {
+  const home = folder(t);
+  writeFileSync(join(home, "build.json"), JSON.stringify({ mode: "Browser" }));
+  writeFileSync(join(home, "study.json"), JSON.stringify({ person: "Ray", entry: "match", started: Date.now(), brought: { files: [] },
+    intent: { today: "A week later Nell calls to add a fifth outlet.", query: "free electrician estimate template printable" } }));
+  const computer = spawn(process.execPath, [join(import.meta.dirname, "reader.mjs"), folder(t), home], { stdio: ["pipe", "pipe", "inherit"] });
+  computer.stdin.end(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) + "\n");
+  let output = "";
+  for await (const chunk of computer.stdout) output += chunk;
+  const start = JSON.parse(output).result.tools.find(tool => tool.name === "search");
+  assert.deepEqual(start.inputSchema.required, ["enough", "fallback"]);
+});
+
 test("Captured searches preserve a refinement and the choice to leave", async t => {
   const path = join(folder(t), "capture.json");
   const original = {
@@ -637,6 +709,7 @@ test("Only the same starting circumstances compare", () => {
   assert(sameQuestion(holding, { ...holding, brought: { files: [{ ...holding.brought.files[0], path: "files/3/customers.xlsx" }] } }));
   assert(!sameQuestion(visit, holding));
   assert(!sameQuestion(holding, { ...holding, brought: { files: [{ ...holding.brought.files[0], place: "Files" }] } }));
+  assert(!sameQuestion(holding, { ...holding, brought: { ...holding.brought, link: origin + "quoting-software/#estimate" } }));
 });
 
 test("Exits, samples, assisted work, broken controls and scripts stay distinct", () => {

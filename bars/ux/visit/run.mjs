@@ -72,7 +72,7 @@ async function read(work, home, dir, profile, study, signal) {
 }
 
 export async function visit(person, { out, entry = "match", intent, series, searchCaptures, searchBrowser, sponsoredOffers,
-  scenario, earlier, fixture, mac = true, phone = false, pinnedSite, brought = { files: [] } }) {
+  scenario, earlier, fixture, mac = true, phone = false, pinnedSite, brought = { files: [] }, continues }) {
   const profile = people[names.indexOf(person)];
   if (!fixture && !profile) throw Error("Choose " + names.join(", "));
   const started = Date.now();
@@ -98,7 +98,7 @@ export async function visit(person, { out, entry = "match", intent, series, sear
     const code = await reader;
     const path = join(dir, "visit.json");
     if (!existsSync(path)) throw Error("No visit recorded. Reader exit " + code);
-    const state = JSON.parse(readFileSync(path));
+    const state = { ...JSON.parse(readFileSync(path)), continues };
     state.build = build;
     state.totalMs = Date.now() - started;
     const priority = handoff(state, dir, earlier);

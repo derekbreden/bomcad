@@ -61,7 +61,7 @@ side by side and link to the earlier pictures, so keep the evidence directories 
   can reconsider, go back, search again or stop. External destinations and unsupported actions
   can stop the study. A file linked for download on the staged site comes from that build.
   `open NAME` displays one of the reader's HTML, PDF or plain-text files in a separate study
-  tab. HTML scripts are blocked. The study PDF viewer displays pages for reading with no live
+  tab, with HTML scripts blocked. `open link` follows a link someone sent them in a new tab. The study PDF viewer displays pages for reading with no live
   document controls. When a page on the site opens a file chooser, Study Files lists every
   file the reader holds under the place they keep it. Those the input accepts, by extension
   or type, can be chosen. The rest are greyed out, as on the device. When names repeat, tap
@@ -72,16 +72,22 @@ side by side and link to the earlier pictures, so keep the evidence directories 
   failure to the product. A sample, a guided continuation and a verified personal record answer
   different questions.
 
-## Starting with the reader's files
+## What the reader brings
 
-A person often arrives holding a file of their own: the spreadsheet they keep their customers
-in, or a PDF someone sent. Pass `--file PATH` once for each file, or list names under `files`
-in a [scenario](../scenarios.json) to take them from [the shared files](../files). The reader
-is told they keep them in Documents on a Mac or in Files on a phone. Study Files offers each
-one wherever a page's input accepts it. `--again` gives the next reader the same files.
+A person often arrives holding something of their own: the spreadsheet they keep their
+customers in, or a link someone sent them. Pass `--file PATH` once for each file, or list
+names under `files` in a [scenario](../scenarios.json) to take them from
+[the shared files](../files). The reader is told they keep them in Documents on a Mac or in
+Files on a phone. Study Files offers each one wherever a page's input accepts it.
+
+`--link URL` gives the reader a link to a page on bomcad.com that someone sent them, such as a
+shared estimate. They can open it or leave it. The study serves the page from the staged site,
+and everything after `#` stays in the browser, as it does on the web. `--again` gives the next
+reader the same files and link.
 
 ```sh
 node bars/ux/visit.mjs Ray --phone --file bars/ux/files/customers.xlsx
+node bars/ux/visit.mjs Shari --link "https://bomcad.com/quoting-software/#..."
 ```
 
 [customers.xlsx](../files/customers.xlsx) holds 24 customers as Excel saved them. Three ZIP
@@ -90,6 +96,22 @@ at different addresses, one row has no job, and the last visits are Excel date s
 
 When a reader holds no file a page accepts, they meet the chooser as they would on their
 own device. Only a reader who brought no files of their own is recorded as a study limit.
+
+## Coming back later
+
+Give a return its own reason. `--again VISIT_DIRECTORY --return REASON` brings the same person
+back holding every file from that visit: what they brought and what they saved. The reason
+replaces what brought them the first time and the search stays the same. The reader decides
+again what would be enough and when they would stop. A return opens in a fresh browser, as on
+another device or after the browser cleared the site's data, so say which in the reason.
+`--file` and `--link` add to what a returning reader holds.
+
+```sh
+node bars/ux/visit.mjs --again .local/visits/Ray-XXXXXX --return "A week later Nell calls to add a fifth outlet. You're on your new phone."
+```
+
+The replay shows the return on its own, with the files it carried. Its handoff still leads
+with any stop left open in the earlier visits. `--again` on a return repeats the return.
 
 ## Replaying a live search
 

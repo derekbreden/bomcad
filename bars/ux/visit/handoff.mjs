@@ -83,9 +83,10 @@ function stopped(visit, dir, paid) {
   return { step: stopAt(visit), visit: basename(dir), screen: frame.id, decision, reason, ...(paid ? { paid } : {}) };
 }
 
-function limits({ frames, entry, supplied, build, report, problems }) {
+function limits({ frames, entry, supplied, build, report, problems, continues }) {
   const list = [];
   if (supplied) list.push("The reason and first search were supplied.");
+  if (continues) list.push("The return opened in a fresh browser. Coming back to the same browser is untested.");
   if (entry === "home") list.push("The home page was placed in the results.");
   const launch = frames.find(f => f.surface === "Mac" || f.surface === "Preview");
   if (launch?.surface === "Mac")

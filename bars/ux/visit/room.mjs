@@ -314,6 +314,14 @@ export class Room {
         return;
       }
     }
+    const { link } = this.state.brought;
+    if (op === "open" && link && (value === "link" || value === link)) {
+      this.inApp = false;
+      this.page = await this.context.newPage();
+      await this.page.goto(link, { waitUntil: "domcontentloaded" });
+      this.notice = "Opened the link.";
+      return;
+    }
     const held = op === "open" && this.files.findLast(file => file.name === value);
     if (held) {
       if (!readOnlyDocument.test(value)) {

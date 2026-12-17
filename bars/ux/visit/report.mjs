@@ -65,10 +65,13 @@ function column(v, title, path, priority) {
     return `<aside>${label} ${position} · ${html(choice.title)}</aside>`;
   });
   const pathTo = f => html([path, f.file].filter(Boolean).join("/"));
-  const held = (label, files, where) => files.length ? `<aside>${label} · ${files.map(file => {
+  const link = v.brought.link && new URL(v.brought.link);
+  const listed = (label, files, where) => files.length ? `${label} · ${files.map(file => {
     const href = html([path, ...file.path.split("/").map(encodeURIComponent)].filter(Boolean).join("/"));
     return `<a href="${href}">${html(file.name)}</a>${where ? " in " + html(file.place) : ""}`;
-  }).join(" · ")}</aside>` : "";
+  }).join(" · ")}` : "";
+  const held = [listed("Brought", v.brought.files, true), link && "Link · " + html(link.hostname + link.pathname),
+    listed("Saved", v.saved, false)].filter(Boolean);
   const first = frames.find(f => f.downloaded);
   const app = frames.find(f => f.surface === build.mode);
   const assisted = app && build.mode === "Preview" && build.launch !== "browser";
@@ -103,7 +106,7 @@ function column(v, title, path, priority) {
       ${offerTerms.join("")}
       ${searchLabels.join("")}
       ${choices.join("")}
-      ${held("Brought", v.brought.files, true)}${held("Saved", v.saved, false)}
+      ${held.length ? `<aside>${held.join("<br>")}</aside>` : ""}
       ${conditional ? `<aside><strong>Conditional</strong> · ${html(priority.gaps.join(" "))}</aside>` : ""}
     </div>
     <nav>${points.map(f => button(f, label(f))).join('<span>›</span>')}</nav>
@@ -152,13 +155,13 @@ export function report(output, sources) {
     <strong>${html(next)}</strong> &nbsp; ${html(base.person)} ${html(action)} on screen ${html(first.screen)}${source && visits.length === 1 ? "" : " · " + html(source || first.visit)}
     <p>${html(first.reason)}</p><small>${keepFirst}</small></div>` : "";
   const intent = base.intent;
-  const title = base.kind === "script" ? "Check the route" : base.person + "’s search";
+  const title = base.kind === "script" ? "Check the route" : base.person + (base.continues ? "’s return" : "’s search");
   const intro = base.kind === "script" ? "Scripted actions. No reader verdict." : intent.today;
   const content = `<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>${html(title)} · Bomcad</title>
 <style>${readFileSync(join(import.meta.dirname, "report.css"))}</style>
 <main style="--count:${sources.length}"><header>
-  <div class="caption">Bomcad &nbsp; / &nbsp; First visits &nbsp; / &nbsp; ${visits.length === 1 ? "One visit" : "Same need, separate readers"}</div>
+  <div class="caption">Bomcad &nbsp; / &nbsp; ${base.continues ? "Returns" : "First visits"} &nbsp; / &nbsp; ${visits.length === 1 ? "One visit" : "Same need, separate readers"}</div>
   <h1>${html(title)}</h1>${focus}<p class="story">${html(intro)}</p>
   <div class="intent"><div><b>Search</b>${html(intent.query)}</div>
   ${intent.enough ? `<div><b>Enough for today</b>${html(intent.enough)}</div><div><b>Fallback</b>${html(intent.fallback)}</div>` : ""}</div>

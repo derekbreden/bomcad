@@ -21,16 +21,18 @@ function tool(name, description, properties) {
   return { name, description, inputSchema: { type: "object", properties,
     additionalProperties: false, required: Object.keys(properties) } };
 }
-const start = tool("search", "Begin your search.", study.intent ? {} : {
+const circumstances = {
   today: string("How do you usually handle things? When do you sit down to look, and why is a change worth considering now?"),
   query: string("Exactly what you would type into search."),
   enough: string("What's the first thing you could see or do that would make this worth your time?"),
   fallback: string("How far would you go before stopping? What would you do instead?"),
-});
+};
+const start = tool("search", "Begin your search.",
+  Object.fromEntries(Object.entries(circumstances).filter(([key]) => !study.intent?.[key])));
 const drive = tool("use_screen", "Use the current screen. Record your decision before moving.", {
   note: string("In your own words, what here helped or put you off? What do you expect next?"),
   actions: { type: "array", minItems: 1, maxItems: 16, items: string("One input"),
-    description: "click x y | scroll pixels [x y] | type text (YYYY-MM-DD for dates) | key Enter/Tab/SelectAll/Backspace/Escape/ArrowDown/digit | choose visible label or filename | back | search words | wait | open filename | switch | relaunch. Use one move or fill a single visible form." },
+    description: "click x y | scroll pixels [x y] | type text (YYYY-MM-DD for dates) | key Enter/Tab/SelectAll/Backspace/Escape/ArrowDown/digit | choose visible label or filename | back | search words | wait | open filename | open link | switch | relaunch. Use one move or fill a single visible form." },
 });
 const finish = tool("finish", "End the visit for good. Reference screen numbers. Use zero for a moment you never reached.", {
   outcome: pick("done", "sample only", "left", "stuck", "study limit"),
@@ -69,7 +71,7 @@ async function call(name, args) {
     return [text("Your report is saved. No further browsing. Use reflect once to say what you had looked for and missed, if anything.\n" + catalogue)];
   }
   let result;
-  if (name === "search") result = await room.start(study.intent ?? args);
+  if (name === "search") result = await room.start({ ...args, ...study.intent });
   else if (name === "use_screen") {
     state.feedbackMs ??= elapsed();
     result = await room.turn(args.actions, args.note);
