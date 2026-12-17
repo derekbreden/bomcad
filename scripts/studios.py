@@ -160,7 +160,7 @@ def record_options(paths):
     return f'<div class="actions record-options">{options}</div>'
 
 
-def workspace_entry(key, route="", *, summary="Open in your workspace", address_label="Workspace address"):
+def workspace_entry(key, route="", *, summary="Open in your workspace"):
     task = STARTS[key]
     destination = route or task.get("workspaceRoute", task["route"])
     start = "" if route else (f' data-workspace-start="{escape(key)}"'
@@ -168,7 +168,7 @@ def workspace_entry(key, route="", *, summary="Open in your workspace", address_
     return f"""<details class="workspace-entry">
       <summary>{escape(summary)}</summary>
       <form data-workspace-route="{escape(destination)}"{start}>
-        <label>{escape(address_label)} <input name="address" type="text" inputmode="url" placeholder="shop.example.com" required></label>
+        <label>Workspace address <input name="address" type="text" inputmode="url" placeholder="shop.example.com" required></label>
         <button type="submit" class="button">Open workspace</button>
         <span role="status"></span>
       </form>
@@ -502,7 +502,10 @@ def tour_page(slug):
   <section class="tour-intro">
     <h2>Would you still approve the lift?</h2>
     <p class="lead">Truck 6 needs a new lift by Monday. Compare two bids from the same supplier and see how the fleet budget changes.</p>
-    {try_it(start)}
+    {record_options([("../" + trial(start), "Open the lift request", "Temporary sample records with downloadable copies.")])}
+    <div class="actions">
+      <a class="text-link" href="../{invitation(start)}#get">Set up Bomcad</a>
+    </div>
   </section>"""
     elif slug == "customer-support":
         entry = ""
@@ -515,7 +518,6 @@ def tour_page(slug):
       <a class="button quiet" href="../{trial(start)}">Trace the sample print issue</a>
     </div>
     <div class="actions">
-      {workspace_entry(start, summary="Open a Bomcad workspace", address_label="Bomcad workspace address")}
       <a class="text-link" href="../{invitation(start)}#get">Set up Bomcad</a>
     </div>
   </section>"""
