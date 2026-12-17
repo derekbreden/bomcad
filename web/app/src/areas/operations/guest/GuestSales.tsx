@@ -1,142 +1,140 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { FileUp, Plus, Search } from "lucide-react";
 import "../SalesQuotes.css";
 import "../SalesCustomerCopy.css";
 import "./guestSales.css";
 import { ServiceSaleEditor } from "../ServiceSaleEditor";
 import type { SalesInvitation } from "../../../lib/salesWorkspaceTransfer";
+import { workFileTypes } from "../../../kept/open";
+import { keptWork, keptWorkOf } from "../../../kept/store";
+import { useKeptWork, useWorkDrop } from "../../../kept/useKeptWork";
+import { findRevision, latestRevision, sameFields } from "../../../kept/work";
 import { GuestSalesReview } from "./GuestSalesReview";
-import { downloadEditableSale } from "./guestSalesCopy";
+import { GuestSalesWorkspace } from "./GuestSalesWorkspace";
 import {
-  formatSalesAmount, guestSaleTotals, newGuestSale, parseGuestSalesFile, reviewGuestSale, salesFieldsEqual,
+  estimates, formatSalesAmount, guestSaleTotals, invoices, newGuestSale, reviewGuestSale, salesKind, salesKinds,
   type GuestSalesKind, type GuestSalesRecord,
 } from "./guestSalesRecord";
-import { openRecentGuestSale, readGuestSale, rememberOpenGuestSale, savedGuestSales, writeGuestSale } from "./guestSalesStore";
 
 type View = "edit" | "saved" | number;
 
 function recordView(record: GuestSalesRecord): View {
-  const latest = record.revisions.at(-1);
-  return latest && salesFieldsEqual(latest.fields, record.draft) ? latest.revision : "edit";
+  const latest = latestRevision(record);
+  return latest && sameFields(latest.fields, record.draft) ? latest.revision : "edit";
 }
 
 export function GuestSales({ kind, invitation, onOpenKind }: {
   kind: GuestSalesKind;
   invitation?: SalesInvitation;
-  onOpenKind?: (record: GuestSalesRecord, persisted: boolean) => void;
+  onOpenKind?: (record: GuestSalesRecord, kept: boolean) => void;
 }) {
-  const [record, setRecord] = useState(() => openRecentGuestSale(kind));
-  const [view, setView] = useState<View>(() => recordView(record));
-  const [storageIssue, setStorageIssue] = useState(false);
+  const kept = useKeptWork(salesKinds, salesKind(kind), () => newGuestSale(kind));
+  const [chosenView, setView] = useState<View>();
   const [issue, setIssue] = useState("");
   const [search, setSearch] = useState("");
   const [saved, setSaved] = useState<GuestSalesRecord[]>([]);
-  const [lastDownload, setLastDownload] = useState<{ recordId: string; name: string; from: "record" | "storage" }>();
-  const editablePicker = useRef<HTMLInputElement>(null);
+  const [originating, setOriginating] = useState<GuestSalesRecord>();
   const reviewActions = useRef<HTMLDivElement>(null);
-  const previousView = useRef(view);
-  const originatingEstimate = record.sourceEstimate && readGuestSale(record.sourceEstimate);
+  const askedForReview = useRef(false);
+  const opened = kept.opened;
+  const record = opened?.work;
+  const view = chosenView ?? (opened && (opened.shown ?? recordView(opened.work)));
+
+  useLayoutEffect(() => {
+    if (typeof view !== "number" || !askedForReview.current) return;
+    askedForReview.current = false;
+    reviewActions.current?.focus();
+  }, [view]);
+
+  useEffect(() => {
+    let live = true;
+    setOriginating(undefined);
+    if (record?.from) void keptWork(record.from, [estimates]).then(found => { if (live) setOriginating(found); });
+    return () => { live = false; };
+  }, [record?.from]);
+
+  const openFrom = async (input: File | string) => {
+    setIssue("");
+    const result = await kept.open(input).catch(() => undefined);
+    if (!result) {
+      setIssue("Choose the PDF of an estimate or invoice made here.");
+      return;
+    }
+    setView(result.shown ?? recordView(result.work));
+    if (result.work.kind !== kind) onOpenKind?.(result.work, result.stored);
+  };
+  const holding = useWorkDrop(input => void openFrom(input));
+
+  if (!record) return <p className="tool-opening" role="status">{kind === "estimate" ? "Opening electrical estimate…" : "Opening invoice maker…"}</p>;
+  const noun = salesKind(record.kind).noun;
   const matching = saved.filter(entry => [entry.draft.customer, entry.draft.job, entry.id]
     .some(value => value.toLowerCase().includes(search.trim().toLowerCase())));
 
-  useLayoutEffect(() => {
-    if (typeof view === "number" && typeof previousView.current !== "number") reviewActions.current?.focus();
-    previousView.current = view;
-  }, [view]);
-
-  const persist = (next: GuestSalesRecord, previous?: GuestSalesRecord) => {
-    const stored = writeGuestSale(next, previous);
-    setStorageIssue(!stored);
-    setRecord(next);
-    if (next.kind !== record.kind) onOpenKind?.(next, stored);
-  };
   const open = (next: GuestSalesRecord) => {
     setIssue("");
-    setStorageIssue(false);
-    setLastDownload(undefined);
-    setRecord(next);
-    setView(recordView(next));
-    rememberOpenGuestSale(next);
-    if (next.kind !== record.kind) onOpenKind?.(next, Boolean(readGuestSale(next.id)));
+    kept.show(next);
+    const shown = recordView(next);
+    askedForReview.current = typeof shown === "number";
+    setView(shown);
+    if (next.kind !== record.kind) void keptWork(next.id, salesKinds).then(found => onOpenKind?.(next, Boolean(found)));
   };
-  const showSaved = () => {
+  const showSaved = async () => {
     setIssue("");
     setSearch("");
-    setSaved(savedGuestSales(record.kind));
+    setSaved(await keptWorkOf(salesKind(record.kind)));
     setView("saved");
   };
-  const importEditable = async (file: File) => {
-    setIssue("");
-    try {
-      const imported = parseGuestSalesFile(await file.text());
-      if (invitation && imported.id !== invitation.recordId) {
-        throw new Error("Choose the editable copy for " + invitation.recordId + ".");
-      }
-      persist(imported);
-      setLastDownload(undefined);
-      setView(recordView(imported));
-    } catch (error) {
-      setIssue(error instanceof Error ? error.message : "Couldn’t open this file. Try another copy.");
-    }
-  };
-  const downloadCopy = (from: "record" | "storage") => {
-    setLastDownload({ recordId: record.id, name: downloadEditableSale(record), from });
-  };
-  const convert = () => {
-    const existing = savedGuestSales("invoice").find(invoice => invoice.sourceEstimate === record.id);
+  const convert = async () => {
+    const existing = (await keptWorkOf(invoices)).find(invoice => invoice.from === record.id);
     if (existing) {
       open(existing);
       return;
     }
     const invoice = newGuestSale("invoice", record);
-    persist(invoice);
     setView("edit");
+    onOpenKind?.(invoice, await kept.keep(invoice));
   };
 
-  const revision = typeof view === "number" ? record.revisions[view - 1] : undefined;
+  const latest = latestRevision(record);
+  const revision = typeof view === "number" ? findRevision(record, view) : undefined;
   const waitingForCopy = invitation && record.id !== invitation.recordId;
-  const copyDetails = lastDownload?.recordId === record.id ? <div className="gs-copy-details">
-    <button type="button" className="btn" onClick={() => editablePicker.current?.click()}>
-      <FileUp size={15} /> Open editable file
-    </button>
-    <span role="status">Look in Downloads for <strong>{lastDownload.name}</strong></span>
-  </div> : null;
-  const recordCopyDetails = lastDownload?.from === "record" ? copyDetails : null;
-  return <section className="guest-sales" aria-label={record.kind === "estimate" ? "Electrical estimate" : "Invoice maker"}>
+  const workspace = (record.draft.customer.trim() || record.draft.job.trim()) &&
+    <GuestSalesWorkspace key={record.id} record={record} invitation={invitation} />;
+  return <section className={"guest-sales" + (holding ? " kept-holding" : "")}
+    aria-label={record.kind === "estimate" ? "Electrical estimate" : "Invoice maker"}>
     <div className="gs-toolbar">
-      {originatingEstimate && <button className="btn btn-ghost" type="button" onClick={() => open(originatingEstimate)}>
+      {originating && <button className="btn btn-ghost" type="button" onClick={() => open(originating)}>
         Back to estimate
       </button>}
       {!invitation && (view === "saved"
-        ? <button className="btn" type="button" onClick={() => setView(recordView(record))}>Back to current {record.kind}</button>
-        : <button className="btn btn-ghost" type="button" onClick={showSaved}>Saved {record.kind}s</button>)}
-      {!invitation && (view === "saved" || revision) && <button className="btn" type="button" onClick={() => open(newGuestSale(record.kind))}>
-        <Plus size={15} /> New {record.kind}
+        ? <button className="btn" type="button" onClick={() => setView(recordView(record))}>Back to current {noun}</button>
+        : <button className="btn btn-ghost" type="button" onClick={() => void showSaved()}>Saved {noun}s</button>)}
+      {!invitation && (view === "saved" || revision) && <button className="btn" type="button"
+        onClick={() => open(newGuestSale(record.kind === "invoice" ? "invoice" : "estimate"))}>
+        <Plus size={15} /> New {noun}
       </button>}
-      {view === "edit" && record.revisions.length > 0 && <button className="btn btn-ghost" type="button"
-        onClick={() => setView(record.revisions.length)}>Last customer copy</button>}
+      {view === "edit" && latest && <button className="btn btn-ghost" type="button"
+        onClick={() => setView(latest.revision)}>Last customer copy</button>}
       <label className="btn btn-ghost sq-file">
-        <FileUp size={15} /> Open editable file
-        <input ref={editablePicker} type="file" accept=".bomcad.json,.json,application/json" aria-label="Open editable file"
+        <FileUp size={15} /> Open PDF
+        <input type="file" accept={workFileTypes} aria-label="Open PDF"
           onChange={event => {
             const file = event.currentTarget.files?.[0];
             event.currentTarget.value = "";
-            if (file) void importEditable(file);
+            if (file) void openFrom(file);
           }} />
       </label>
     </div>
-    {storageIssue && <div className="gs-storage">
-      <p><span role="status">This copy couldn’t be saved to the device.</span>{" "}
-        <button type="button" className="btn-link" onClick={() => downloadCopy("storage")}>Download an editable copy</button>
-      </p>
-      {lastDownload?.from === "storage" && copyDetails}
-    </div>}
+    {kept.unkept && <p className="gs-storage" role="status">
+      This {noun} couldn’t be kept on this device. {revision ? "Download its PDF to keep it." : "Review it to download its PDF."}
+    </p>}
+    {kept.unread && <p className="gs-issue" role="alert">This link couldn’t be opened. Ask for the PDF or a new link.</p>}
     {issue && <p className="gs-issue" role="alert">{issue}</p>}
     {waitingForCopy ? <div className="gs-storage">
-      <p>Open editable copy <strong>{invitation.recordId}</strong> to continue it in {invitation.host}.</p>
+      <p>Open the PDF of <strong>{invitation.recordId}</strong> to continue it in {invitation.host}.</p>
       <a className="btn-link" href={invitation.address}>Open the workspace on its own</a>
     </div> : view === "saved" ? <section className="gs-saved" aria-labelledby="gs-saved-heading">
-      <h2 id="gs-saved-heading">Saved {record.kind}s</h2>
+      <h2 id="gs-saved-heading">Saved {noun}s</h2>
       {saved.length ? <>
         <label className="sq-field">Find by customer or job
           <span className="gs-search">
@@ -144,33 +142,32 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
             <input className="input" type="search" value={search} onChange={e => setSearch(e.target.value)} />
           </span>
         </label>
-        {matching.length === 0 && <p>No {record.kind}s match that search.</p>}
+        {matching.length === 0 && <p>No {noun}s match that search.</p>}
         <ul className="gs-saved-list">
           {matching.map(entry => {
             const fields = entry.draft;
-            const selected = recordView(entry);
             return <li key={entry.id}>
               <button type="button" className="gs-saved-row" onClick={() => open(entry)}>
                 <strong>{fields.customer.trim() || "Untitled customer"}</strong>
-                <span>{fields.job.trim() || `Untitled ${entry.kind}`}</span>
-                <span className="gs-saved-state">{selected === "edit" ? "Draft" : formatSalesAmount(guestSaleTotals(fields).total)}</span>
+                <span>{fields.job.trim() || `Untitled ${noun}`}</span>
+                <span className="gs-saved-state">{recordView(entry) === "edit" ? "Draft" : formatSalesAmount(guestSaleTotals(fields).total)}</span>
               </button>
             </li>;
           })}
         </ul>
-      </> : <p>{`Your ${record.kind}s will appear here as you write them.`}</p>}
-    </section> : revision ? <GuestSalesReview record={record} revision={revision} actionsRef={reviewActions} invitation={invitation}
-      onDownload={() => downloadCopy("record")} afterDownload={recordCopyDetails}
+      </> : <p>{`Your ${noun}s will appear here as you write them.`}</p>}
+    </section> : revision ? <GuestSalesReview record={record} revision={revision} actionsRef={reviewActions} aside={workspace}
       onRevise={() => setView("edit")}
-      onConvert={!invitation && record.kind === "estimate" && revision.revision === record.revisions.length ? convert : undefined}
+      onConvert={!invitation && record.kind === "estimate" && revision.revision === latest?.revision ? () => void convert() : undefined}
       onSelectRevision={setView} /> :
-      <ServiceSaleEditor record={record} key={record.id} onDownload={() => downloadCopy("record")} afterDownload={recordCopyDetails} onChange={draft => {
-        persist({ ...record, draft, updatedAt: new Date().toISOString() }, record);
+      <ServiceSaleEditor record={record} key={record.id} actions={workspace} onChange={draft => {
+        void kept.keep({ ...record, draft, updatedAt: new Date().toISOString() }, record);
       }} onReview={() => {
         try {
           const reviewed = reviewGuestSale(record);
-          persist(reviewed, record);
-          setView(reviewed.revisions.length);
+          void kept.keep(reviewed, record);
+          askedForReview.current = true;
+          setView(latestRevision(reviewed)?.revision ?? "edit");
         } catch (error) {
           setIssue(error instanceof Error ? error.message : "Check the customer and lines.");
         }

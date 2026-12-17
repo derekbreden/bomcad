@@ -6,12 +6,12 @@ import {
   type GuestSalesFields, type GuestSalesLine, type GuestSalesRecord,
 } from "./guest/guestSalesRecord";
 
-export function ServiceSaleEditor({ record, onChange, onReview, onDownload, afterDownload, customerChoice, customerLocked, submitLabel, busy = false }: {
+export function ServiceSaleEditor({ record, onChange, onReview, actions, customerChoice, customerLocked, submitLabel, busy = false }: {
   record: GuestSalesRecord;
   onChange: (fields: GuestSalesFields) => void;
   onReview: () => void;
-  onDownload?: () => void;
-  afterDownload?: ReactNode;
+  /** Shown under the review button. */
+  actions?: ReactNode;
   customerChoice?: ReactNode;
   customerLocked?: boolean;
   submitLabel?: string;
@@ -99,9 +99,7 @@ export function ServiceSaleEditor({ record, onChange, onReview, onDownload, afte
       <button className="btn btn-primary" type="submit" disabled={busy}>
         {busy ? "Saving…" : submitLabel ?? (estimate ? "Review estimate" : "Review invoice")} <ArrowRight size={15} />
       </button>
-      {onDownload && (draft.customer.trim() || draft.job.trim()) && <button type="button" className="btn-link" disabled={busy}
-        onClick={onDownload}>Download editable draft</button>}
-      {afterDownload}
+      {actions}
     </aside>
   </form>;
 }

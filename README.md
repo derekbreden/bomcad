@@ -2,7 +2,7 @@
 
 [Bomcad](https://bomcad.com) is open-source software for designing, building and getting paid. Start with the job in front of you.
 
-- [Write an electrical estimate](https://bomcad.com/quoting-software/) or [make an invoice](https://bomcad.com/invoice-maker/). Keep a customer PDF and an editable copy. Bring the same job into your workspace when you need it there.
+- [Write an electrical estimate](https://bomcad.com/quoting-software/) or [make an invoice](https://bomcad.com/invoice-maker/). The customer PDF opens again to revise, and a link or QR code shares it. Bring the same job into your workspace when you need it there.
 - [Open and measure a STEP file](https://bomcad.com/step-viewer/) on your device.
 - [Design a mounting plate](https://bomcad.com/mounting-plate/). Download the DXF to cut it and keep the drawing to edit it again.
 

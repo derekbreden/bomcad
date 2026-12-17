@@ -1,5 +1,6 @@
 import { formatMoney, todayIsoDate } from "../../../lib/format";
 import { stockUnit } from "../../../lib/stockUnits";
+import { declareKind, newWork, readWork, reviseWork, type KeptWork, type WorkRevision } from "../../../kept/work";
 import { decimal, lineMinorUnits, moneyString } from "../../books/receiptAmounts";
 
 export type GuestSalesKind = "estimate" | "invoice";
@@ -22,45 +23,11 @@ export interface GuestSalesFields {
   lines: GuestSalesLine[];
 }
 
-export interface GuestSalesRevision {
-  revision: number;
-  savedAt: string;
-  fields: GuestSalesFields;
-}
-
-export interface GuestSalesRecord {
-  id: string;
-  kind: GuestSalesKind;
-  sourceEstimate?: string;
-  updatedAt: string;
-  draft: GuestSalesFields;
-  revisions: GuestSalesRevision[];
-}
-
-const format = "bomcad-sales";
-const documentId = /^(EST|INV)-\d{8}-[0-9A-F]{8}$/;
+export type GuestSalesRevision = WorkRevision<GuestSalesFields>;
+export type GuestSalesRecord = KeptWork<GuestSalesFields>;
 
 export function emptySalesLine(): GuestSalesLine {
   return { description: "", quantity: "1", unit: "ea", unitPrice: "" };
-}
-
-export function newGuestSale(kind: GuestSalesKind, estimate?: GuestSalesRecord): GuestSalesRecord {
-  const date = todayIsoDate();
-  const suffix = crypto.getRandomValues(new Uint32Array(1))[0].toString(16).toUpperCase().padStart(8, "0");
-  const prefix = kind === "estimate" ? "EST" : "INV";
-  const draft = estimate?.revisions.at(-1)?.fields;
-  return {
-    id: `${prefix}-${date.replaceAll("-", "")}-${suffix}`,
-    kind,
-    ...(estimate && { sourceEstimate: estimate.id }),
-    updatedAt: new Date().toISOString(),
-    draft: {
-      seller: draft?.seller ?? "", customer: draft?.customer ?? "", job: draft?.job ?? "",
-      date, dueDate: todayIsoDate(30), notes: draft?.notes ?? "", tax: draft?.tax ?? "",
-      lines: draft?.lines.map(line => ({ ...line })) ?? [emptySalesLine()],
-    },
-    revisions: [],
-  };
 }
 
 const cleanDecimal = (input: string) => input.trim().replace(/^\.(?=\d)/, "0.");
@@ -101,94 +68,64 @@ export function salesReviewProblem(fields: GuestSalesFields) {
   return "";
 }
 
-export function salesFieldsEqual(a: GuestSalesFields, b: GuestSalesFields) {
-  return a === b || (a.seller === b.seller && a.customer === b.customer
-    && a.job === b.job && a.date === b.date && a.dueDate === b.dueDate
-    && a.notes === b.notes && a.tax === b.tax && a.lines.length === b.lines.length
-    && a.lines.every((line, index) => {
-      const other = b.lines[index];
-      return line.description === other.description && line.quantity === other.quantity
-        && line.unitPrice === other.unitPrice && line.unit === other.unit;
-    }));
-}
-
-export function reviewGuestSale(record: GuestSalesRecord): GuestSalesRecord {
-  const problem = salesReviewProblem(record.draft);
-  if (problem) throw new Error(problem);
-  const existing = record.revisions.at(-1);
-  if (existing && salesFieldsEqual(existing.fields, record.draft)) return record;
-  const savedAt = new Date().toISOString();
-  const fields = {
-    ...record.draft, seller: record.draft.seller.trim(), customer: record.draft.customer.trim(),
-    job: record.draft.job.trim(), notes: record.draft.notes.trim(),
-    tax: cleanDecimal(record.draft.tax),
-    lines: record.draft.lines.map(line => ({
-      description: line.description.trim(), quantity: cleanDecimal(line.quantity),
-      unitPrice: cleanDecimal(line.unitPrice), unit: line.unit,
-    })),
-  };
-  return {
-    ...record,
-    draft: fields,
-    updatedAt: savedAt,
-    revisions: [...record.revisions, { revision: record.revisions.length + 1, savedAt, fields }],
-  };
-}
-
-export function guestSalesFile(record: GuestSalesRecord): string {
-  return JSON.stringify({ format, record });
-}
-
 function object(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
 
 const text = (value: unknown): value is string => typeof value === "string";
-const timestamp = (value: unknown): value is string => text(value)
-  && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value) && Number.isFinite(Date.parse(value));
 
-function salesFields(value: unknown): GuestSalesFields | null {
+function salesFields(value: unknown): GuestSalesFields | undefined {
   const fields = object(value);
-  if (!fields) return null;
+  if (!fields) return;
   const { seller, customer, job, date, dueDate, notes, tax, lines } = fields;
   if (!text(seller) || !text(customer) || !text(job) || !text(date) || !text(dueDate) || !text(notes) || !text(tax)
-    || !Array.isArray(lines) || !lines.length) return null;
+    || !Array.isArray(lines) || !lines.length) return;
   const cleanLines: GuestSalesLine[] = [];
   for (const raw of lines) {
     const line = object(raw);
-    if (!line) return null;
+    if (!line) return;
     const { description, quantity, unitPrice, unit } = line;
-    if (!text(description) || !text(quantity) || !text(unitPrice) || !text(unit) || stockUnit(unit) !== unit) return null;
+    if (!text(description) || !text(quantity) || !text(unitPrice) || !text(unit) || stockUnit(unit) !== unit) return;
     cleanLines.push({ description, quantity, unitPrice, unit });
   }
   return { seller, customer, job, date, dueDate, notes, tax, lines: cleanLines };
 }
 
-export function parseGuestSalesFile(source: string): GuestSalesRecord {
-  const invalid = new Error("Choose an editable estimate or invoice saved by Bomcad.");
-  let envelope: Record<string, unknown> | null;
-  try {
-    envelope = object(JSON.parse(source));
-  } catch {
-    throw invalid;
-  }
-  if (envelope?.format !== format) throw invalid;
-  const record = object(envelope.record);
-  if (!record) throw invalid;
-  const { id, kind, sourceEstimate, updatedAt, draft, revisions } = record;
-  if (kind !== "estimate" && kind !== "invoice") throw invalid;
-  if (!text(id) || !documentId.test(id) || !id.startsWith(kind === "estimate" ? "EST-" : "INV-")
-    || !timestamp(updatedAt) || !Array.isArray(revisions)
-    || (sourceEstimate !== undefined && (kind !== "invoice" || !text(sourceEstimate)
-      || !sourceEstimate.startsWith("EST-") || !documentId.test(sourceEstimate)))) throw invalid;
-  const fields = salesFields(draft);
-  if (!fields) throw invalid;
-  const history: GuestSalesRevision[] = [];
-  for (const candidate of revisions) {
-    const row = object(candidate);
-    const reviewed = row && salesFields(row.fields);
-    if (!row || row.revision !== history.length + 1 || !timestamp(row.savedAt) || !reviewed || salesReviewProblem(reviewed)) throw invalid;
-    history.push({ revision: row.revision, savedAt: row.savedAt, fields: reviewed });
-  }
-  return { id, kind, ...(sourceEstimate && { sourceEstimate }), updatedAt, draft: fields, revisions: history };
+function revisedSale(fields: GuestSalesFields): GuestSalesFields {
+  return {
+    ...fields, seller: fields.seller.trim(), customer: fields.customer.trim(),
+    job: fields.job.trim(), notes: fields.notes.trim(), tax: cleanDecimal(fields.tax),
+    lines: fields.lines.map(line => ({
+      description: line.description.trim(), quantity: cleanDecimal(line.quantity),
+      unitPrice: cleanDecimal(line.unitPrice), unit: line.unit,
+    })),
+  };
 }
+
+export const estimates = declareKind<GuestSalesFields>({
+  name: "estimate", noun: "estimate", prefix: "EST", page: "quoting-software/",
+  fields: salesFields, problem: salesReviewProblem, revised: revisedSale,
+});
+
+export const invoices = declareKind<GuestSalesFields>({
+  name: "invoice", noun: "invoice", prefix: "INV", page: "invoice-maker/", from: estimates,
+  fields: salesFields, problem: salesReviewProblem, revised: revisedSale,
+});
+
+export const salesKinds = [estimates, invoices] as const;
+
+export const salesKind = (kind: string) => kind === "invoice" ? invoices : estimates;
+
+/** An estimate or invoice from a stored or carried value, or undefined when it isn't one. */
+export const readSalesWork = (value: unknown) => readWork(value, salesKinds);
+
+export function newGuestSale(kind: GuestSalesKind, estimate?: GuestSalesRecord): GuestSalesRecord {
+  const fields = estimate?.revisions.at(-1)?.fields;
+  return newWork(salesKind(kind), {
+    seller: fields?.seller ?? "", customer: fields?.customer ?? "", job: fields?.job ?? "",
+    date: todayIsoDate(), dueDate: todayIsoDate(30), notes: fields?.notes ?? "", tax: fields?.tax ?? "",
+    lines: fields?.lines.map(line => ({ ...line })) ?? [emptySalesLine()],
+  }, estimate);
+}
+
+export const reviewGuestSale = (record: GuestSalesRecord) => reviseWork(salesKind(record.kind), record);

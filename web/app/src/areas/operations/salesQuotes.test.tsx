@@ -243,7 +243,7 @@ it("revises a Books estimate in place and prints the new customer copy", async (
     }
     if (path.endsWith("/books/op/books.estimates.create")) {
       writes.push(data);
-      const updated = data.customer_document.editable_copy.record;
+      const updated = data.customer_document.editable_copy;
       estimate = { ...estimate, ...data, total: moneyString(guestSaleTotals(updated.draft).total, 2) };
       if (writes.length === 1) return jsonResp({ error: "Connection interrupted" }, 503);
       return ok(estimate);
@@ -260,7 +260,8 @@ it("revises a Books estimate in place and prints the new customer copy", async (
   fireEvent.click(await screen.findByTestId(`quote-row-${original.id}`));
   expect(await screen.findByText("Old note")).toBeVisible();
   const revise = await screen.findByRole("button", { name: "Revise estimate" });
-  await waitFor(() => expect(print).toHaveBeenCalledWith(expect.objectContaining({ revision: 1, notes: "Old note" })));
+  await waitFor(() => expect(print).toHaveBeenCalledWith(expect.objectContaining({ revision: 1, notes: "Old note" }),
+    expect.objectContaining({ id: original.id, revisions: original.revisions })));
   fireEvent.click(revise);
   const editor = within(screen.getByRole("dialog", { name: "Revise estimate" }));
   expect(editor.getByLabelText("Customer")).toHaveValue(customerName);
@@ -275,18 +276,19 @@ it("revises a Books estimate in place and prints the new customer copy", async (
   expect(await review.findByText(/Revision 2/)).toBeVisible();
   expect(review.getByText("$545.00")).toBeVisible();
   expect(review.getByText("Updated note")).toBeVisible();
-  await waitFor(() => expect(print).toHaveBeenCalledWith(expect.objectContaining({ revision: 2, notes: "Updated note" })));
+  await waitFor(() => expect(print).toHaveBeenCalledWith(expect.objectContaining({ revision: 2, notes: "Updated note" }),
+    expect.objectContaining({ id: original.id, revisions: [original.revisions[0], expect.objectContaining({ revision: 2 })] })));
   expect(writes).toHaveLength(2);
   expect(writes[0]).toEqual(writes[1]);
   expect(writes[1]).toMatchObject({
     company: "US01", customer_id: customerId, customer_name: customerName, estimate_id: original.id,
-    customer_document: { editable_copy: { record: {
+    customer_document: { editable_copy: {
       id: original.id,
       revisions: [
         original.revisions[0],
         { revision: 2, fields: { notes: "Updated note", lines: [{ quantity: "5" }, { quantity: "1" }] } },
       ],
-    } } },
+    } },
   });
   await waitFor(() => expect(review.getByRole("button", { name: "Download PDF" })).toBeEnabled());
   fireEvent.click(review.getByRole("button", { name: "Download PDF" }));

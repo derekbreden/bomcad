@@ -1,90 +1,133 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
+import { workLink } from "../../../kept/link";
+import { keptWorkOf } from "../../../kept/store";
+import { workFile } from "../../../kept/work";
 import { GuestSales } from "./GuestSales";
-import { formatSalesAmount, guestLineAmount, guestSalesFile, parseGuestSalesFile } from "./guestSalesRecord";
-import { openRecentGuestSale, savedGuestSales } from "./guestSalesStore";
+import {
+  estimates, formatSalesAmount, guestLineAmount, invoices, newGuestSale, readSalesWork, reviewGuestSale,
+} from "./guestSalesRecord";
 
 vi.mock("./GuestSalesPdf", () => ({ customerCopyPdf: () => new Promise(() => {}) }));
 
-beforeEach(() => {
-  localStorage.clear();
-  sessionStorage.clear();
-  window.history.replaceState(null, "", "/");
+beforeEach(async () => {
+  window.history.replaceState(null, "", "/quoting-software/");
+  await new Promise<void>(resolve => {
+    const request = indexedDB.deleteDatabase("bomcad-kept");
+    request.onsuccess = request.onerror = request.onblocked = () => resolve();
+  });
 });
 
-function fill(label: string | RegExp, value: string) {
+function fill(label: string, value: string) {
   fireEvent.change(screen.getByLabelText(label), { target: { value } });
 }
 
-it("finds a guest estimate after closing the tab and revises the same job into an invoice", () => {
-  const initial = render(<GuestSales kind="estimate" />);
-  expect(screen.getByLabelText("Customer")).toHaveValue("");
-  fill("Customer", "Morgan Ellis");
-  fill("Job", "Garage outlet");
+async function writeEstimate(customer: string, job: string, hours: string) {
+  fill("Customer", customer);
+  fill("Job", job);
   fill("Your business name", "Blue Cable Electric");
   fill("Description 1", "Labor");
-  fill("Unit for line 1", "hr");
-  fill("Qty · hr", "4");
+  fireEvent.change(screen.getByLabelText("Unit for line 1"), { target: { value: "hr" } });
+  fill("Qty · hr", hours);
   fireEvent.change(screen.getByTestId("quote-price-0"), { target: { value: "80" } });
+}
+
+it("comes back to the same estimate after the tab closes, lists the others and revises it into an invoice", async () => {
+  const first = render(<GuestSales kind="estimate" />);
+  expect(await screen.findByLabelText("Customer")).toHaveValue("");
+  await writeEstimate("Morgan Ellis", "Garage outlet", "4");
   fireEvent.click(screen.getByRole("button", { name: "Add a line" }));
-  expect(screen.getByRole("status")).toHaveTextContent("Subtotal$320.00");
   fill("Description 2", "Cable and outlets");
   fireEvent.change(screen.getByTestId("quote-price-1"), { target: { value: "145" } });
   fireEvent.click(screen.getByRole("button", { name: "Review estimate" }));
-  const estimate = screen.getByRole("article", { name: "Customer estimate" });
-  expect(estimate).toHaveTextContent("Blue Cable Electric");
-  expect(estimate).toHaveTextContent("$465.00");
-  const saved = savedGuestSales("estimate")[0];
-  expect(parseGuestSalesFile(guestSalesFile(saved))).toEqual(saved);
-  initial.unmount();
+  expect(screen.getByRole("article", { name: "Customer estimate" })).toHaveTextContent("$465.00");
+  await waitFor(async () => expect((await keptWorkOf(estimates))[0]?.revisions).toHaveLength(1));
+  const estimate = (await keptWorkOf(estimates))[0];
+  expect(readSalesWork(JSON.parse(workFile(estimate)))).toEqual(estimate);
+  expect(window.location.hash).toBe("#open=" + estimate.id);
+  first.unmount();
 
-  sessionStorage.clear();
+  window.history.replaceState(null, "", "/quoting-software/");
   const onOpenKind = vi.fn();
   render(<GuestSales kind="estimate" onOpenKind={onOpenKind} />);
+  expect(await screen.findByRole("article", { name: "Customer estimate" })).toHaveTextContent("Morgan Ellis");
+  fireEvent.click(screen.getByRole("button", { name: /New estimate/ }));
+  await writeEstimate("Riley Park", "Porch light", "1");
+  await waitFor(async () => expect(await keptWorkOf(estimates)).toHaveLength(2));
   fireEvent.click(screen.getByRole("button", { name: "Saved estimates" }));
+  const list = await screen.findByRole("list");
+  expect(within(list).getAllByRole("button").map(row => row.textContent)).toEqual([
+    expect.stringContaining("Riley Park"), expect.stringContaining("Morgan Ellis"),
+  ]);
   fill("Find by customer or job", "garage outlet");
   fireEvent.click(screen.getByRole("button", { name: /Morgan Ellis/ }));
   fireEvent.click(screen.getByRole("button", { name: "Revise estimate" }));
   fill("Qty · hr", "5");
-  expect(savedGuestSales("estimate")[0]).toMatchObject({
+  await waitFor(async () => expect((await keptWorkOf(estimates)).find(kept => kept.id === estimate.id)).toMatchObject({
     draft: { lines: [{ quantity: "5" }, { quantity: "1" }] },
     revisions: [{ fields: { lines: [{ quantity: "4" }, { quantity: "1" }] } }],
-  });
+  }));
   fireEvent.click(screen.getByRole("button", { name: "Last customer copy" }));
   expect(screen.getByRole("article", { name: "Customer estimate" })).toHaveTextContent("$465.00");
-  expect(screen.queryByText("Save to a workspace")).not.toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Download editable copy" })).toBeVisible();
+  expect(screen.getByText("Save to a workspace")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Back to draft" }));
   expect(screen.getByLabelText("Qty · hr")).toHaveValue("5");
   fireEvent.click(screen.getByRole("button", { name: "Review estimate" }));
   expect(screen.getByRole("article", { name: "Customer estimate" })).toHaveTextContent("$545.00");
-  expect(screen.getByText("Save to a workspace")).toBeVisible();
-  fill("Revision", "1");
+  fireEvent.change(screen.getByLabelText("Revision"), { target: { value: "1" } });
   expect(screen.getByRole("article", { name: "Customer estimate" })).toHaveTextContent("$465.00");
-  fill("Revision", "2");
-  fireEvent.click(screen.getByRole("button", { name: "Make invoice" }));
-  expect(onOpenKind).toHaveBeenCalledWith(expect.objectContaining({
-    kind: "invoice", sourceEstimate: saved.id, draft: expect.objectContaining({ job: "Garage outlet" }),
-  }), true);
+  fireEvent.change(screen.getByLabelText("Revision"), { target: { value: "2" } });
+  fireEvent.click(screen.getByRole("button", { name: /Make invoice/ }));
+  await waitFor(() => expect(onOpenKind).toHaveBeenCalledWith(expect.objectContaining({
+    kind: "invoice", from: estimate.id, draft: expect.objectContaining({ job: "Garage outlet" }),
+  }), true));
   expect(screen.getByLabelText("Customer")).toHaveValue("Morgan Ellis");
   expect(screen.getByLabelText("Description 2")).toHaveValue("Cable and outlets");
   fireEvent.click(screen.getByRole("button", { name: "Review invoice" }));
   const invoice = screen.getByRole("article", { name: "Customer invoice" });
   expect(within(invoice).getByText("Total due")).toBeVisible();
   expect(invoice).toHaveTextContent("$545.00");
-  expect(savedGuestSales("invoice")[0].sourceEstimate).toBe(saved.id);
-  const invoiceId = savedGuestSales("invoice")[0].id;
-  fireEvent.click(screen.getByRole("button", { name: "Back to estimate" }));
-  fireEvent.click(screen.getByRole("button", { name: "Make invoice" }));
-  expect(savedGuestSales("invoice").map(sale => sale.id)).toEqual([invoiceId]);
-  window.history.replaceState(null, "", "/invoice-maker/#open=" + invoiceId);
-  sessionStorage.clear();
-  expect(openRecentGuestSale("invoice").id).toBe(invoiceId);
+  await waitFor(async () => expect((await keptWorkOf(invoices))[0]?.revisions).toHaveLength(1));
+  const invoiceId = (await keptWorkOf(invoices))[0].id;
+  fireEvent.click(await screen.findByRole("button", { name: "Back to estimate" }));
+  fireEvent.click(screen.getByRole("button", { name: /Make invoice/ }));
+  await waitFor(() => expect(screen.getByRole("article", { name: "Customer invoice" })).toBeVisible());
+  expect((await keptWorkOf(invoices)).map(sale => sale.id)).toEqual([invoiceId]);
 });
 
-it("keeps exact half-cent pricing and rejects an invalid editable file", () => {
+it("shows a shared link the way its recipient reads it and keeps it to revise", async () => {
+  const blank = newGuestSale("estimate");
+  const first = reviewGuestSale({ ...blank, draft: { ...blank.draft, seller: "Ray's Electric", customer: "Dana Whitfield",
+    job: "Garage subpanel", lines: [{ description: "Install 60 A subpanel", quantity: "1", unit: "ea", unitPrice: "1190" }] } });
+  const record = reviewGuestSale({ ...first, draft: { ...first.draft, notes: "Permit included" } });
+  const link = new URL(await workLink(estimates, record));
+  window.history.replaceState(null, "", "/quoting-software/" + link.hash);
+  render(<GuestSales kind="estimate" />);
+  const copy = await screen.findByRole("article", { name: "Customer estimate" });
+  expect(copy).toHaveTextContent("Ray's Electric");
+  expect(copy).toHaveTextContent("Revision 2");
+  await waitFor(() => expect(copy).toHaveTextContent("Scan to open this estimate"));
+  await waitFor(() => expect(window.location.hash).toBe("#open=" + record.id));
+  expect((await keptWorkOf(estimates))[0]).toEqual(record);
+  fireEvent.click(screen.getByRole("button", { name: "Revise estimate" }));
+  expect(screen.getByLabelText("Customer")).toHaveValue("Dana Whitfield");
+});
+
+it("opens an estimate from a chosen file and says so when a file holds none", async () => {
+  const blank = newGuestSale("estimate");
+  const record = reviewGuestSale({ ...blank, draft: { ...blank.draft, seller: "Ray's Electric", customer: "Sam Ortiz",
+    job: "Kitchen circuits", lines: [{ description: "Two 20 A circuits", quantity: "2", unit: "ea", unitPrice: "310" }] } });
+  render(<GuestSales kind="estimate" />);
+  const open = await screen.findByLabelText("Open PDF");
+  fireEvent.change(open, { target: { files: [new File(["not an estimate"], "notes.txt")] } });
+  expect(await screen.findByRole("alert")).toHaveTextContent("Choose the PDF of an estimate or invoice made here.");
+  fireEvent.change(open, { target: { files: [new File([workFile(record)], record.id + ".bomcad.json")] } });
+  expect(await screen.findByRole("article", { name: "Customer estimate" })).toHaveTextContent("Sam Ortiz");
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it("keeps exact half-cent pricing", () => {
   const line = { description: "Cable", unit: "ft", unitPrice: "0.05", quantity: ".5" };
   expect(formatSalesAmount(guestLineAmount(line)!)).toBe("$0.02");
   expect(formatSalesAmount(guestLineAmount({ ...line, unitPrice: "0.07" })!)).toBe("$0.04");
-  expect(() => parseGuestSalesFile('{"format":"bomcad-sales","record":{"revisions":[]}}')).toThrow("editable estimate or invoice");
 });

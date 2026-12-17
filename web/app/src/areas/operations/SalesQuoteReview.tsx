@@ -23,7 +23,7 @@ import type { QuoteStudy } from "../engineering/quoteStudy";
 import { approvedChange, reviewMatches } from "../issues/engineeringReview";
 import type { Correction } from "./quoteCorrections";
 import { CorrectionTerms, QuoteCorrection } from "./QuoteCorrection";
-import { downloadWorkspaceSalesCopy, workspaceSalesCopy } from "../books/workspaceSalesCopy";
+import { workspaceSalesCopy } from "../books/workspaceSalesCopy";
 import { WorkspaceServiceSale } from "./WorkspaceServiceSale";
 import { savedServiceSalePdf } from "./guest/guestSalesCopy";
 import type { GuestSalesRecord } from "./guest/guestSalesRecord";
@@ -94,9 +94,9 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
   const estimate = quote.source === "books_estimate";
   const customerDocument = quote.customerDocument;
   const editable = customerDocument?.editable_copy;
-  const estimateRevision = editable?.record?.revisions?.at(-1)?.revision;
+  const estimateRevision = editable?.revisions.at(-1)?.revision;
   const mayEditEstimate = live && estimate && canReviseEstimate && quote.customerId
-    && editable?.record?.kind === "estimate" && editable.record.id === quote.id
+    && editable?.kind === "estimate" && editable.id === quote.id
     && stage !== "converted" && ["open", "sent", "draft", "expired"].includes(quote.status.toLowerCase());
   const browserEstimate = !live && !!quote.seller;
   const customerEstimate = estimate || browserEstimate;
@@ -106,7 +106,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
   const doc = useQuery({
     queryKey: ["sales-quote-document", tenant, company, quote.source, quote.id, quote.status, quote.offerKey, estimateRevision],
     queryFn: async () => !live ? sampleQuoteDocument(quote, seller) : estimate
-      ? savedServiceSalePdf(editable?.record) ?? bomcadApi.downloadBooksEstimatePdf(tenant, quote.id, { company })
+      ? savedServiceSalePdf(editable) ?? bomcadApi.downloadBooksEstimatePdf(tenant, quote.id, { company })
       : bomcadApi.downloadSalesQuotePdf(tenant, quote.id, { company }),
     staleTime: Infinity, gcTime: 0, retry: false,
   });
@@ -178,7 +178,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
           {mayEditEstimate && <button type="button" className="btn-link" onClick={() => {
             setError("");
             try {
-              setEditingEstimate(workspaceSalesCopy(JSON.stringify(editable)));
+              setEditingEstimate(workspaceSalesCopy(editable));
             } catch (problem) {
               setError(formatApiError(problem).message);
             }
@@ -273,10 +273,6 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
               onClick={() => { if (saved) triggerBlobDownload(saved.blob, saved.filename); }}>
             <Download size={14} />{!saved ? "Preparing document…" : live ? "Download PDF" : browserEstimate ? "Download printable HTML" : "Download printable quote"}
           </button>}
-        {customerDocument?.editable_copy && <button type="button" className="btn"
-          onClick={() => downloadWorkspaceSalesCopy(customerDocument)}>
-          <Download size={14} /> Download editable copy
-        </button>}
         {!browserEstimate && shareable && !confirm && <BuyerCopy quote={quote} seller={seller} sample={!live} onMessage={() => setChannel("Message")}
           onReply={onReply && (content => onReply({content, quoteId:quote.id}))}/>}
         {active && !correction && stage === "draft" && !confirm && (

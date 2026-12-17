@@ -1,8 +1,10 @@
 import { salesCopyStem, type SalesCustomerCopy } from "../SalesCustomerCopy";
-import { formatMoney, triggerBlobDownload } from "../../../lib/format";
-import { formatSalesAmount, guestSaleTotals, guestSalesFile, type GuestSalesRecord, type GuestSalesRevision } from "./guestSalesRecord";
+import { formatMoney } from "../../../lib/format";
+import { workLink } from "../../../kept/link";
+import { workAt } from "../../../kept/work";
+import { formatSalesAmount, guestSaleTotals, salesKind, type GuestSalesRecord, type GuestSalesRevision } from "./guestSalesRecord";
 
-export function guestCustomerCopy(record: GuestSalesRecord, revision: GuestSalesRevision): SalesCustomerCopy {
+export function guestCustomerCopy(record: GuestSalesRecord, revision: GuestSalesRevision, link?: string): SalesCustomerCopy {
   const { fields } = revision;
   const amounts = guestSaleTotals(fields);
   const estimate = record.kind === "estimate";
@@ -17,31 +19,37 @@ export function guestCustomerCopy(record: GuestSalesRecord, revision: GuestSales
   return {
     label: estimate ? "Estimate" : "Invoice", number: record.id, seller: fields.seller,
     customer: fields.customer, job: fields.job, date: fields.date, dueDate: fields.dueDate,
-    notes: fields.notes, sourceEstimate: record.sourceEstimate, revision: revision.revision,
+    notes: fields.notes, sourceEstimate: record.from, revision: revision.revision,
     columns: ["Description", "Quantity", "Unit price", "Amount"],
     rows: fields.lines.map((line, index) => ({
       cells: [line.description, line.quantity + " " + line.unit, formatMoney(line.unitPrice),
         formatSalesAmount(amounts.amounts[index] ?? 0n)],
     })),
     totals,
+    ...(link && { link }),
   };
 }
 
-export function downloadEditableSale(record: GuestSalesRecord) {
-  const name = salesCopyStem(record.draft.customer, record.draft.job, record.id, record.revisions.length) + ".bomcad.json";
-  triggerBlobDownload(new Blob([guestSalesFile(record)], { type: "application/json" }), name);
-  return name;
+/** The paper of one revision: the record as it stood then, its customer copy with the link its code carries, and its file name. */
+export async function salesPaper(record: GuestSalesRecord, revision: GuestSalesRevision) {
+  const work = workAt(record, revision.revision);
+  const copy = guestCustomerCopy(record, revision, await workLink(salesKind(record.kind), work));
+  return { work, copy, filename: salesCopyStem(copy.customer, copy.job, copy.number, copy.revision) + ".pdf" };
 }
 
-export async function serviceSalePdf(copy: SalesCustomerCopy) {
+/** The paper as a PDF that carries its record. */
+export async function paperPdf({ copy, work }: { copy: SalesCustomerCopy; work: GuestSalesRecord }) {
   const { customerCopyPdf } = await import("./GuestSalesPdf");
-  return {
-    blob: await customerCopyPdf(copy),
-    filename: salesCopyStem(copy.customer, copy.job, copy.number, copy.revision) + ".pdf",
-  };
+  return customerCopyPdf(copy, work);
+}
+
+/** The customer PDF of a revision. */
+export async function serviceSalePdf(record: GuestSalesRecord, revision: GuestSalesRevision) {
+  const paper = await salesPaper(record, revision);
+  return { blob: await paperPdf(paper), filename: paper.filename };
 }
 
 export function savedServiceSalePdf(record?: GuestSalesRecord) {
   const revision = record?.revisions.at(-1);
-  return record && revision ? serviceSalePdf(guestCustomerCopy(record, revision)) : undefined;
+  return record && revision ? serviceSalePdf(record, revision) : undefined;
 }

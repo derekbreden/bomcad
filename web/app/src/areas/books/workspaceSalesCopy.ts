@@ -1,24 +1,21 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { bomcadApi } from "../../api/client";
-import { downloadEditableSale } from "../operations/guest/guestSalesCopy";
+import { latestRevision, sameFields, workLimit } from "../../kept/work";
 import {
   guestSaleTotals,
-  guestSalesFile,
-  parseGuestSalesFile,
-  salesFieldsEqual,
+  readSalesWork,
   salesReviewProblem,
   type GuestSalesRecord,
 } from "../operations/guest/guestSalesRecord";
 import { decimal, moneyString } from "./receiptAmounts";
-
-const workingCopyLimit = 1_000_000;
 
 export interface CustomerDocument {
   job: string;
   seller: string;
   notes: string;
   units: string[];
-  editable_copy?: { format: string; record: GuestSalesRecord };
+  /** The estimate or invoice as the person kept it, the same record its PDF and link carry. */
+  editable_copy?: GuestSalesRecord;
 }
 
 export function readCustomerDocument(raw: unknown): CustomerDocument | undefined {
@@ -26,21 +23,34 @@ export function readCustomerDocument(raw: unknown): CustomerDocument | undefined
   const document = raw as Partial<CustomerDocument>;
   if (typeof document.job !== "string" || typeof document.seller !== "string" ||
     typeof document.notes !== "string" || !Array.isArray(document.units)) return;
-  return document as CustomerDocument;
+  const { editable_copy, ...rest } = document as CustomerDocument;
+  const copy = readSalesWork(editable_copy);
+  return copy ? { ...rest, editable_copy: copy } : rest;
 }
 
-export function workspaceSalesCopy(source: string) {
-  if (new TextEncoder().encode(source).length > workingCopyLimit) {
-    throw new Error("This editable copy is too large to bring into a workspace.");
+/** Whether the draft has changes the latest revision doesn't hold yet. */
+export function needsSalesReview(record: GuestSalesRecord) {
+  const review = latestRevision(record);
+  return !review || !sameFields(record.draft, review.fields);
+}
+
+/**
+ * The estimate or invoice to bring into a workspace, checked. A draft is brought in to finish
+ * there when `allowDraft` is set; only a reviewed copy is saved to Books.
+ */
+export function workspaceSalesCopy(value: unknown, { allowDraft = false }: { allowDraft?: boolean } = {}) {
+  if (new TextEncoder().encode(JSON.stringify(value) ?? "").length > workLimit) {
+    throw new Error("This estimate is too large to bring into a workspace.");
   }
-  const record = parseGuestSalesFile(source);
-  const reviewed = record.revisions.at(-1);
-  if (!reviewed || !salesFieldsEqual(record.draft, reviewed.fields)) {
-    throw new Error("Review the latest changes in the browser tool and save its editable copy.");
+  const record = readSalesWork(value);
+  if (!record) throw new Error("Choose the PDF of an estimate or invoice made with Bomcad.");
+  if (needsSalesReview(record)) {
+    if (allowDraft) return record;
+    throw new Error("Review the latest changes before saving them to Books.");
   }
-  const problem = salesReviewProblem(reviewed.fields);
+  const problem = salesReviewProblem(record.draft);
   if (problem) throw new Error(problem);
-  if (record.kind === "invoice" && guestSaleTotals(reviewed.fields).total <= 0n) {
+  if (record.kind === "invoice" && guestSaleTotals(record.draft).total <= 0n) {
     throw new Error("Enter a total above $0 before posting the invoice to Books.");
   }
   return record;
@@ -56,14 +66,14 @@ export function workspaceSalesRequest(record: GuestSalesRecord, company: string,
   const tax = moneyString(guestSaleTotals(fields).tax ?? 0n, 2);
   const amount = (value: string, digits: number) => {
     const units = decimal(value.trim().replace(/^\./, "0."), digits);
-    if (units === null) throw new Error("Check the line quantities and prices in the editable copy.");
+    if (units === null) throw new Error("Check the line quantities and prices.");
     return moneyString(units, digits);
   };
   const payload = {
     company,
     date: fields.date,
     customer_name: customer?.name ?? fields.customer.trim(),
-    customer_id: customer?.id ?? "GUEST-" + (record.sourceEstimate ?? record.id),
+    customer_id: customer?.id ?? "GUEST-" + (record.from ?? record.id),
     lines: fields.lines.map(line => ({
       description: line.description.trim(),
       quantity: amount(line.quantity, 6),
@@ -75,7 +85,7 @@ export function workspaceSalesRequest(record: GuestSalesRecord, company: string,
       seller: fields.seller.trim(),
       notes: fields.notes.trim(),
       units: fields.lines.map(line => line.unit),
-      editable_copy: JSON.parse(guestSalesFile(record)),
+      editable_copy: record,
     },
   };
   return record.kind === "estimate"
@@ -84,16 +94,12 @@ export function workspaceSalesRequest(record: GuestSalesRecord, company: string,
     } }
     : { operation: "books.invoices.create", payload: {
       ...payload, invoice_id: record.id, due_date: fields.dueDate || undefined, tax_amount: tax,
-      estimate_id: record.sourceEstimate,
+      estimate_id: record.from,
     } };
 }
 
-export function downloadWorkspaceSalesCopy(document: CustomerDocument) {
-  if (document.editable_copy) downloadEditableSale(document.editable_copy.record);
-}
-
 export async function saveWorkspaceSale(client: QueryClient, tenant: string, company: string, record: GuestSalesRecord, customer?: WorkspaceSalesCustomer) {
-  workspaceSalesCopy(guestSalesFile(record));
+  workspaceSalesCopy(record);
   const { operation, payload } = workspaceSalesRequest(record, company, customer);
   await bomcadApi.booksOp(tenant, operation, payload);
   const keys = record.kind === "invoice"

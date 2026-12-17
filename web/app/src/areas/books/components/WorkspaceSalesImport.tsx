@@ -4,8 +4,10 @@ import { bomcadApi, formatApiError } from "../../../api/client";
 import { DrawerModal } from "../../../components/DrawerModal";
 import { formatShortDate } from "../../../lib/format";
 import { finishSalesWorkspaceCopy, requestSalesWorkspaceCopy } from "../../../lib/salesWorkspaceTransfer";
-import { formatSalesAmount, guestSaleTotals, type GuestSalesRecord } from "../../operations/guest/guestSalesRecord";
-import { readCustomerDocument, saveWorkspaceSale, workspaceSalesCopy, type WorkspaceSalesCustomer } from "../workspaceSalesCopy";
+import { readWorkInput, workFileTypes } from "../../../kept/open";
+import { WorkspaceServiceSale } from "../../operations/WorkspaceServiceSale";
+import { formatSalesAmount, guestSaleTotals, salesKinds, type GuestSalesRecord } from "../../operations/guest/guestSalesRecord";
+import { needsSalesReview, readCustomerDocument, saveWorkspaceSale, workspaceSalesCopy, type WorkspaceSalesCustomer } from "../workspaceSalesCopy";
 import { ContactPickerField } from "./ContactsBookPanel";
 
 interface WorkspaceSaleRow {
@@ -17,7 +19,7 @@ interface WorkspaceSaleRow {
 }
 
 async function checkAssignedCustomer(tenant: string, company: string, record: GuestSalesRecord) {
-  const estimateId = record.kind === "estimate" ? record.id : record.sourceEstimate;
+  const estimateId = record.kind === "estimate" ? record.id : record.from;
   const [estimates, { invoices }] = await Promise.all([
     estimateId ? bomcadApi.booksOp<WorkspaceSaleRow[]>(tenant, "books.estimates.list", { company }) : [],
     bomcadApi.booksOp<{ invoices: WorkspaceSaleRow[] }>(tenant, "books.invoices.list", { company, as_of: "9999-12-31" }),
@@ -25,7 +27,7 @@ async function checkAssignedCustomer(tenant: string, company: string, record: Gu
   const related = [
     ...estimates.filter(estimate => estimate.estimate_id === estimateId),
     ...invoices.filter(invoice => invoice.invoice_id === record.id || (estimateId && invoice.estimate_id === estimateId)),
-  ].filter(row => readCustomerDocument(row.customer_document)?.editable_copy?.format === "bomcad-sales");
+  ].filter(row => readCustomerDocument(row.customer_document)?.editable_copy);
   const first = related.find(row => (row.invoice_id ?? row.estimate_id) === record.id) ?? related[0];
   return {
     assigned: first && {
@@ -54,6 +56,7 @@ export function WorkspaceSalesImport({
 }: WorkspaceSalesImportProps) {
   const [record, setRecord] = useState<GuestSalesRecord>();
   const [selectedCustomer, setSelectedCustomer] = useState<WorkspaceSalesCustomer>();
+  const [editing, setEditing] = useState<{ record: GuestSalesRecord; customer?: WorkspaceSalesCustomer }>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const saving = useRef(false);
@@ -61,20 +64,25 @@ export function WorkspaceSalesImport({
   const picker = useRef<HTMLInputElement>(null);
   const queryClient = useQueryClient();
 
-  function load(source: string) {
+  function load(value: unknown) {
     fileRead.current++;
     setRecord(undefined);
+    setEditing(undefined);
     setSelectedCustomer(undefined);
     setError("");
     try {
-      setRecord(workspaceSalesCopy(source));
+      setRecord(workspaceSalesCopy(value, { allowDraft: true }));
     } catch (err) {
       setError(formatApiError(err).message);
     }
   }
 
   useEffect(() => requestSalesWorkspaceCopy(tenant, file => {
-    load(file);
+    try {
+      load(JSON.parse(file));
+    } catch {
+      load(undefined);
+    }
     onOpenChange(true);
   }, message => {
     setError(message);
@@ -86,16 +94,18 @@ export function WorkspaceSalesImport({
     finishSalesWorkspaceCopy();
     fileRead.current++;
     setRecord(undefined);
+    setEditing(undefined);
     setSelectedCustomer(undefined);
     setError("");
     onOpenChange(false);
   };
 
   const invoice = record?.kind === "invoice";
+  const needsReview = record && needsSalesReview(record);
   const available = invoice ? canPostInvoice : canSaveEstimate;
   const copy = record?.draft;
   const customerLookup = useQuery({
-    queryKey: ["workspace-sales-customer", tenant, company, record?.id, record?.sourceEstimate],
+    queryKey: ["workspace-sales-customer", tenant, company, record?.id, record?.from],
     queryFn: () => checkAssignedCustomer(tenant, company, record!),
     enabled: open && Boolean(record) && available && currency === "USD",
     retry: false,
@@ -112,17 +122,26 @@ export function WorkspaceSalesImport({
     customerLookup.data?.conflict ? "The saved estimate and invoice use different customer accounts in Books." : ""
   );
   const canSubmit = choosingCustomer && !issue && !needsCustomerConfirmation;
+  const finish = (saved: GuestSalesRecord) => {
+    finishSalesWorkspaceCopy();
+    setRecord(undefined);
+    setEditing(undefined);
+    onOpenChange(false);
+    onSaved(saved);
+  };
   const submit = async () => {
     if (!record || !canSubmit || saving.current) return;
+    const customer = assigned ?? selectedCustomer;
+    if (needsReview) {
+      setEditing({ record, customer });
+      return;
+    }
     saving.current = true;
     setBusy(true);
     setError("");
     try {
-      await saveWorkspaceSale(queryClient, tenant, company, record, assigned ?? selectedCustomer);
-      finishSalesWorkspaceCopy();
-      setRecord(undefined);
-      onOpenChange(false);
-      onSaved(record);
+      await saveWorkspaceSale(queryClient, tenant, company, record, customer);
+      finish(record);
     } catch (err) {
       setError(formatApiError(err).message);
       void customerLookup.refetch();
@@ -132,21 +151,24 @@ export function WorkspaceSalesImport({
     }
   };
 
+  if (editing) return <WorkspaceServiceSale open={open} tenant={tenant} company={company} record={editing.record}
+    customer={editing.customer} importing onClose={() => setEditing(undefined)} onSaved={finish} />;
+
   const totals = copy && guestSaleTotals(copy);
   return <DrawerModal
     open={open}
     onClose={close}
-    title={record ? (invoice ? "Bring in an invoice" : "Bring in an estimate") : "Open an editable copy"}
+    title={record ? (invoice ? "Bring in an invoice" : "Bring in an estimate") : "Bring in an estimate or invoice"}
     subtitle={companyName}
     testId="workspace-sales-import"
     footer={record && <>
       <button type="button" className="btn" disabled={busy} onClick={close}>Cancel</button>
       <button type="button" className="btn btn-primary" disabled={busy || !canSubmit} onClick={() => void submit()}>
-        {busy ? "Saving…" : invoice ? "Post invoice" : "Save estimate"}
+        {busy ? "Saving…" : needsReview ? "Continue editing" : invoice ? "Post invoice" : "Save estimate"}
       </button>
     </>}
   >
-    {!copy && <p>Choose a Bomcad estimate or invoice saved as an editable copy.</p>}
+    {!copy && <p>Choose the PDF of an estimate or invoice made with Bomcad.</p>}
     {copy && totals && <section aria-label={invoice ? "Invoice details" : "Estimate details"}>
       <h3>{copy.job || copy.customer}</h3>
       <p className="cell-muted">
@@ -166,7 +188,7 @@ export function WorkspaceSalesImport({
       </div> : <fieldset disabled={busy}>
         <ContactPickerField kind="customers" company={company} label="Customer in Books"
           testId="workspace-sales-customer" selectedId={selectedCustomer?.id}
-          emptyOption={`Use ${copy.customer} from the copy`} allowCreate={false}
+          emptyOption={copy.customer.trim() ? `Use ${copy.customer} from the copy` : "Enter the customer in the editor"} allowCreate={false}
           onSelect={customer => { setSelectedCustomer(customer); setError(""); }}
           onClear={() => { setSelectedCustomer(undefined); setError(""); }} />
       </fieldset>)}
@@ -177,19 +199,22 @@ export function WorkspaceSalesImport({
             {copy.lines.map((line, index) => <tr key={index}>
               <td data-label="Work">{line.description}</td>
               <td data-label="Quantity">{line.quantity} {line.unit}</td>
-              <td data-label="Amount" className="align-right money">{formatSalesAmount(totals.amounts[index] ?? 0n)}</td>
+              <td data-label="Amount" className="align-right money">{totals.amounts[index] === null
+                ? "—" : formatSalesAmount(totals.amounts[index] ?? 0n)}</td>
             </tr>)}
             {Boolean(totals.tax) && <tr><td colSpan={2}>Tax</td>
               <td className="align-right money">{formatSalesAmount(totals.tax ?? 0n)}</td></tr>}
-            <tr><th colSpan={2}>Total</th><td className="align-right money">{formatSalesAmount(totals.total)}</td></tr>
+            <tr><th colSpan={2}>{totals.complete ? "Total" : "Subtotal"}</th><td className="align-right money">
+              {totals.amounts.some(amount => amount !== null)
+                ? formatSalesAmount(totals.complete ? totals.total : totals.subtotal) : "—"}</td></tr>
           </tbody>
         </table>
       </div>
-      {invoice && <p>Posting adds the invoice to open balances in {companyName}.</p>}
+      {invoice && !needsReview && <p>Posting adds the invoice to open balances in {companyName}.</p>}
     </section>}
     {(issue || error) && <p role="alert">{issue || error}</p>}
     {customerLookup.isError && <button type="button" className="btn" onClick={() => void customerLookup.refetch()}>Try again</button>}
-    <input ref={picker} type="file" hidden accept=".bomcad.json,.json,application/json" aria-label="Bomcad editable copy"
+    <input ref={picker} type="file" hidden accept={workFileTypes} aria-label="Estimate or invoice PDF"
       onChange={e => {
         const file = e.currentTarget.files?.[0];
         e.currentTarget.value = "";
@@ -197,14 +222,14 @@ export function WorkspaceSalesImport({
         const reading = ++fileRead.current;
         setRecord(undefined);
         setError("");
-        void file.text().then(source => {
-          if (fileRead.current === reading) load(source);
+        void readWorkInput(file, salesKinds).then(work => {
+          if (fileRead.current === reading) load(work);
         }, () => {
           if (fileRead.current === reading) setError("The browser couldn’t read that file.");
         });
       }} />
     <button type="button" className="btn" disabled={busy} onClick={() => picker.current?.click()}>
-      {copy ? "Choose another file" : "Choose editable file"}
+      {copy ? "Choose another PDF" : "Choose PDF"}
     </button>
   </DrawerModal>;
 }

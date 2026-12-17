@@ -77,7 +77,7 @@ export function openSalesWorkspace(address: string, file: string) {
   url.hash = access ? new URLSearchParams({ access }).toString() : "";
   const origin = url.origin;
   const workspace = window.open(url.href, "_blank");
-  if (!workspace) throw new Error("Allow the workspace tab to open, or download the editable copy.");
+  if (!workspace) throw new Error("Allow the workspace tab to open, then try again.");
 
   const cleanup = () => {
     window.removeEventListener("message", request);
@@ -145,7 +145,7 @@ export function requestSalesWorkspaceCopy(
   const tenant = copy.tenant ?? activeTenant;
   if (tenant && tenant !== activeTenant) {
     finishSalesWorkspaceCopy();
-    unavailable("Switch to the company in your link, then choose your editable file.");
+    unavailable("Switch to the company in your link, then choose the PDF.");
     return;
   }
   if (!copy.tenant) {
@@ -154,7 +154,7 @@ export function requestSalesWorkspaceCopy(
   }
 
   const openFile = () => {
-    unavailable("Choose the editable copy saved from the browser tool.");
+    unavailable("Choose the PDF you saved from the estimate or invoice.");
   };
   const storageKey = copyStorageKey(nonce, tenant);
   try {

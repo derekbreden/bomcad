@@ -2559,7 +2559,7 @@ fn guest_estimate_version(
         .and_then(CustomerDocument::source_estimate) == Some(id);
     let imported_estimate = events.iter().any(|event| {
         event.event_type == "books.estimate_created"
-            && event.payload["customer_document"]["editable_copy"]["format"] == "bomcad-sales"
+            && event.payload["customer_document"]["editable_copy"]["format"] == "bomcad-work"
     });
     Ok((linked_from_guest || imported_estimate).then(|| (id.to_owned(), events.len() as u64)))
 }

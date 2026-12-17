@@ -1,5 +1,7 @@
 import { formatShortDate } from "../../lib/format";
 import { escapeHtml as escape } from "../../lib/printDocument";
+import { workCodeHtml } from "../../kept/paper";
+import keptStylesheet from "../../kept/kept.css?inline";
 import stylesheet from "./SalesCustomerCopy.css?inline";
 
 export interface SalesCustomerCopy {
@@ -19,6 +21,8 @@ export interface SalesCustomerCopy {
   columns: string[];
   rows: { cells: string[]; detail?: string }[];
   totals?: { label: string; amount: string }[];
+  /** The link that opens this copy's record, printed as a code with its words. */
+  link?: string;
 }
 
 function filenamePart(value: string) {
@@ -64,13 +68,15 @@ ${copy.section ? `<h2>${escape(copy.section)}</h2>` : ""}
 <div class="copy-table"><table><thead><tr>${copy.columns.map(column => `<th scope="col">${escape(column)}</th>`).join("")}</tr></thead>
 <tbody>${rows}</tbody>${totals ? `<tfoot>${totals}</tfoot>` : ""}</table></div>
 ${copy.notes ? `<p class="copy-notes">${escape(copy.notes)}</p>` : ""}
-${copy.label !== "Invoice" ? "<footer>Customer signature ______________________　 Date ___________</footer>" : ""}`;
+${copy.label !== "Invoice" ? "<footer>Customer signature ______________________　 Date ___________</footer>" : ""}
+${copy.link ? workCodeHtml(copy.label.toLowerCase(), copy.link) : ""}`;
 }
 
 export function salesCopyHtml(copy: SalesCustomerCopy) {
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>${escape(salesCopyHeading(copy))}</title><style>${stylesheet}
+${keptStylesheet}
 body{max-width:740px;margin:6% auto;padding:0 4%;background:#fff;color:#102d43}
 @page{size:auto;margin:15mm}
 @media print{body{margin:0;padding:0}}

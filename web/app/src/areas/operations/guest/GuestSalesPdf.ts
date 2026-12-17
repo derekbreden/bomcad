@@ -2,7 +2,9 @@ import regularFont from "../../../../../../crates/docs-pdf/fonts/LiberationSans-
 import boldFont from "../../../../../../crates/docs-pdf/fonts/LiberationSans-Bold.ttf?inline";
 import type { Content, TableCell } from "pdfmake";
 import { formatShortDate } from "../../../lib/format";
+import { carryWork } from "../../../kept/pdf";
 import { salesCopyAddress, salesCopyHeading, type SalesCustomerCopy } from "../SalesCustomerCopy";
+import { salesKind, type GuestSalesRecord } from "./guestSalesRecord";
 
 const accent = "#095d56";
 const ink = "#102d43";
@@ -31,7 +33,8 @@ function salesTable(copy: SalesCustomerCopy): Content {
   };
 }
 
-export async function customerCopyPdf(copy: SalesCustomerCopy) {
+/** The customer copy as a PDF, carrying the record the copy was made from when there is one. */
+export async function customerCopyPdf(copy: SalesCustomerCopy, work?: GuestSalesRecord) {
   const { default: pdfMake } = await import("pdfmake/build/pdfmake");
   pdfMake.addVirtualFileSystem({
     "LiberationSans-Regular.ttf": regularFont.split(",", 2)[1],
@@ -77,10 +80,11 @@ export async function customerCopyPdf(copy: SalesCustomerCopy) {
       unbreakable: true, margin: [0, 32, 0, 0],
     });
   }
-  return pdfMake.createPdf({
-    pageSize: "LETTER", pageMargins: [48, 48, 48, 48],
+  const definition = {
+    pageSize: "LETTER" as const, pageMargins: [48, 48, 48, 48] as [number, number, number, number],
     info: { title: heading, author: copy.seller },
     defaultStyle: { font: "LiberationSans", fontSize: 11, color: ink, lineHeight: 1.28 },
     content,
-  }).getBlob();
+  };
+  return pdfMake.createPdf(work && copy.link ? carryWork(definition, salesKind(work.kind), work, copy.link) : definition).getBlob();
 }

@@ -1,7 +1,8 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { guestSalesFile, newGuestSale, reviewGuestSale, type GuestSalesRecord } from "../../operations/guest/guestSalesRecord";
+import { workFile } from "../../../kept/work";
+import { newGuestSale, reviewGuestSale, type GuestSalesRecord } from "../../operations/guest/guestSalesRecord";
 import { workspaceSalesRequest } from "../workspaceSalesCopy";
 import { WorkspaceSalesImport } from "./WorkspaceSalesImport";
 
@@ -53,8 +54,8 @@ function renderImport(record: GuestSalesRecord, saved?: GuestSalesRecord) {
       tenant="shop" company="WEST" companyName="Marigold Electric" currency="USD"
       canSaveEstimate canPostInvoice />
   </QueryClientProvider>);
-  fireEvent.change(screen.getByLabelText("Bomcad editable copy"), {
-    target: { files: [{ text: async () => guestSalesFile(record) }] },
+  fireEvent.change(screen.getByLabelText("Estimate or invoice PDF"), {
+    target: { files: [new File([workFile(record)], record.id + ".bomcad.json", { type: "application/json" })] },
   });
   return { posted, fetch };
 }
@@ -80,7 +81,7 @@ it("uses a saved customer only after selection and preserves the editable copy",
     company: "WEST",
     customer_id: "CUST-HAWTHORN-LLC",
     customer_name: "Hawthorn Homes LLC",
-    customer_document: expect.objectContaining({ editable_copy: JSON.parse(guestSalesFile(estimate)) }),
+    customer_document: expect.objectContaining({ editable_copy: estimate }),
   })));
 });
 
@@ -101,4 +102,16 @@ it.each(["estimate", "invoice"] as const)("keeps the customer from an earlier %s
     customer_name: "Hawthorn Homes LLC",
     estimate_id: estimate.id,
   })));
+});
+
+it("opens a draft in the workspace editor to finish before anything reaches Books", async () => {
+  const estimate = sale();
+  const draft = { ...estimate, draft: { ...estimate.draft, job: "Garage outlet and lights" } };
+  const { posted } = renderImport(draft);
+  await screen.findByRole("option", { name: "Hawthorn Homes" });
+  fireEvent.click(screen.getByRole("button", { name: "Continue editing" }));
+  const editor = await screen.findByRole("dialog", { name: "Edit estimate" });
+  expect(editor).toBeVisible();
+  expect(screen.getByRole("textbox", { name: "Job" })).toHaveValue("Garage outlet and lights");
+  expect(posted).not.toHaveBeenCalled();
 });

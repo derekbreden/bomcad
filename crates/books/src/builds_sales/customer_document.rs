@@ -34,10 +34,9 @@ impl CustomerDocument {
                     "Bring this USD document into a USD workspace.".into(),
                 ));
             }
-            let record = &copy["record"];
-            if copy["format"] != "bomcad-sales"
-                || record["kind"] != kind
-                || record["id"] != id
+            if copy["format"] != "bomcad-work"
+                || copy["kind"] != kind
+                || copy["id"] != id
                 || serde_json::to_vec(copy)?.len() > 1_000_000
             {
                 return Err(ErpError::Validation(
@@ -53,7 +52,7 @@ impl CustomerDocument {
                 .and_then(|history| history.last())
                 .and_then(|reviewed| reviewed.get("fields"))
                 .filter(|fields| fields.is_object());
-            if reviewed.is_none() || reviewed != record.get("draft") {
+            if reviewed.is_none() || reviewed != copy.get("draft") {
                 return Err(ErpError::Validation(
                     "Review the working copy before saving it to this workspace.".into(),
                 ));
@@ -85,11 +84,11 @@ impl CustomerDocument {
     }
 
     pub(super) fn source_estimate(&self) -> Option<&str> {
-        self.editable_copy.as_ref()?["record"]["sourceEstimate"].as_str()
+        self.editable_copy.as_ref()?["from"].as_str()
     }
 
     fn revisions(&self) -> Option<&[Value]> {
-        self.editable_copy.as_ref()?["record"]["revisions"]
+        self.editable_copy.as_ref()?["revisions"]
             .as_array()
             .map(Vec::as_slice)
     }
@@ -164,18 +163,18 @@ mod tests {
             },
         })).collect();
         let mut record = json!({
-            "id": id, "kind": kind, "updatedAt": "2026-10-12T09:00:00.000Z",
+            "format": "bomcad-work", "kind": kind, "id": id, "updatedAt": "2026-10-12T09:00:00.000Z",
             "draft": revisions.last().unwrap()["fields"], "revisions": revisions,
         });
         if let Some(estimate_id) = source {
-            record["sourceEstimate"] = json!(estimate_id);
+            record["from"] = json!(estimate_id);
         }
         CustomerDocument {
             seller: "Willow Electric".to_owned(),
             job: "Garage outlet".to_owned(),
             notes: "Includes testing".to_owned(),
             units: vec![Unit::Hr],
-            editable_copy: Some(json!({ "format": "bomcad-sales", "record": record })),
+            editable_copy: Some(record),
         }
     }
 

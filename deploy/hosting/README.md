@@ -99,8 +99,8 @@ python3 desk.py invite 1 team.example.org
 The invitation opens the studio named in the request. Add `--studio quotes` to choose
 Quotes explicitly, for example if the person wrote without a studio. A request from the
 estimate or invoice tool carries its document number. That invitation reopens the saved
-job and lets the owner continue it into the new company. It offers the editable file
-picker on another device. The owner reviews the import after company setup.
+job and lets the owner continue it into the new company. On another device the owner
+opens the estimate's PDF to continue. The owner reviews the import after company setup.
 
 The printed link is a secret. Send it privately to the verified address. It expires
 after one hour, works once and replaces prior links. The register records when it was

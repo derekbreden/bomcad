@@ -6,9 +6,10 @@ import { ContactPickerField, contactIdForName } from "../books/components/Contac
 import { saveWorkspaceSale, type WorkspaceSalesCustomer } from "../books/workspaceSalesCopy";
 import { ServiceSaleEditor } from "./ServiceSaleEditor";
 import { salesCopyBody } from "./SalesCustomerCopy";
-import { downloadEditableSale, guestCustomerCopy } from "./guest/guestSalesCopy";
+import { guestCustomerCopy } from "./guest/guestSalesCopy";
+import { sameFields } from "../../kept/work";
 import {
-  formatSalesAmount, guestSaleTotals, reviewGuestSale, salesFieldsEqual,
+  formatSalesAmount, guestSaleTotals, reviewGuestSale,
   type GuestSalesFields, type GuestSalesRecord,
 } from "./guest/guestSalesRecord";
 import "./SalesQuotes.css";
@@ -21,12 +22,14 @@ interface Props {
   company: string;
   record: GuestSalesRecord;
   customer?: WorkspaceSalesCustomer;
+  /** A record brought in from the browser tool, finished here before it is saved. */
+  importing?: boolean;
   onClose: () => void;
   onSaved?: (record: GuestSalesRecord) => void;
   onQuantityQuote?: () => void;
 }
 
-export function WorkspaceServiceSale({ open = true, tenant, company, record, customer, onClose, onSaved, onQuantityQuote }: Props) {
+export function WorkspaceServiceSale({ open = true, tenant, company, record, customer, importing = false, onClose, onSaved, onQuantityQuote }: Props) {
   const [draft, setDraft] = useState(record.draft);
   const [selectedCustomer, setSelectedCustomer] = useState(customer);
   const [review, setReview] = useState<GuestSalesRecord>();
@@ -36,7 +39,7 @@ export function WorkspaceServiceSale({ open = true, tenant, company, record, cus
   const submitted = useRef<GuestSalesRecord>(undefined);
   const client = useQueryClient();
   const invoice = record.kind === "invoice";
-  const revising = record.revisions.length > 0;
+  const revising = !importing && record.revisions.length > 0;
   const editing = { ...record, draft };
   const close = () => { if (!saving.current) onClose(); };
 
@@ -54,9 +57,8 @@ export function WorkspaceServiceSale({ open = true, tenant, company, record, cus
     setError("");
     setBusy(true);
     try {
-      await saveWorkspaceSale(client, tenant, company, reviewed, selectedCustomer ?? {
-        id: contactIdForName("customers", reviewed.draft.customer),
-      });
+      const destination = selectedCustomer ?? (importing ? undefined : { id: contactIdForName("customers", reviewed.draft.customer) });
+      await saveWorkspaceSale(client, tenant, company, reviewed, destination);
       onSaved?.(reviewed);
       onClose();
     } catch (problem) {
@@ -68,7 +70,7 @@ export function WorkspaceServiceSale({ open = true, tenant, company, record, cus
   }
 
   function reviewEntries() {
-    if (revising && salesFieldsEqual(record.draft, draft)) {
+    if (revising && sameFields(record.draft, draft)) {
       close();
       return;
     }
@@ -86,7 +88,8 @@ export function WorkspaceServiceSale({ open = true, tenant, company, record, cus
 
   const version = review?.revisions.at(-1);
   const document = review && version && guestCustomerCopy(review, version);
-  const title = invoice ? (document ? "Review invoice" : "New invoice") : revising ? "Revise estimate" : "New estimate";
+  const title = document ? "Review invoice" : importing ? `Edit ${record.kind}`
+    : !invoice && revising ? "Revise estimate" : `New ${record.kind}`;
   return <DrawerModal open={open} title={title} subtitle={record.id} width="xl"
     testId={invoice ? "service-invoice-drawer" : revising ? undefined : "create-estimate-drawer"}
     onClose={close}
@@ -109,8 +112,7 @@ export function WorkspaceServiceSale({ open = true, tenant, company, record, cus
               setSelectedCustomer(contact);
             }}/>}
           submitLabel={invoice ? "Review invoice" : revising ? "Save revision" : "Save estimate"}
-          onDownload={() => downloadEditableSale(editing)}
-          afterDownload={onQuantityQuote && <button type="button" className="btn-link" disabled={busy}
+          actions={onQuantityQuote && <button type="button" className="btn-link" disabled={busy}
             onClick={onQuantityQuote}>Quote quantity options</button>} />}
     </div>
   </DrawerModal>;
