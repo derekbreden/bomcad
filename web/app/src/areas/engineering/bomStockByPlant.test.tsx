@@ -115,7 +115,7 @@ describe("BOM availability at the plant that builds it", () => {
     expect(within(usable).getByText("0")).toBeInTheDocument();
     expect(within(usable).getByText("9 short before build")).toBeInTheDocument();
     expect(within(usable).getByText("Suggested 9 from P200")).toBeInTheDocument();
-    expect(within(spool.closest("tr")!).getByText("Short 15").closest("td")).toHaveAttribute("data-label", "This build");
+    expect(within(spool.closest("tr")!).getByText("Short 15 ea").closest("td")).toHaveAttribute("data-label", "This build");
     const coil = within(screen.getByTestId("bom-stock-P100|COIL"));
     for (const label of ["59", "4 reserved", "20 safety stock", "2 on order", "1 in transit", "3 in production"]) {
       expect(coil.getByText(label)).toBeInTheDocument();
@@ -130,7 +130,8 @@ describe("BOM availability at the plant that builds it", () => {
       expect(detail.getByText(label)).toBeInTheDocument();
     }
     fireEvent.click(detail.getByRole("button", { name: /Close Properties Inspector/ }));
-    expect(document.body.textContent).toContain("1 of 2 components short");
+    expect(screen.getByText("1 of 2 BOM lines short")).toBeInTheDocument();
+    expect(screen.getByText("1 in-house line short")).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Build quantity"), { target: { value: "30" } });
     await waitFor(() => expect(screen.getByLabelText("Build quantity")).toHaveValue(30));
     fireEvent.click(screen.getByText("Switch view"));

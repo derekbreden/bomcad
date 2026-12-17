@@ -1027,14 +1027,15 @@ export function MaterialsBomView() {
               )}
               <span className="metric-sep">·</span>
               {shortageLines.length > 0 ? (
-                <span className="status-signal err">
+                <span className="status-signal err bom-shortages">
                   <span className="dot" />
-                  <span>
-                    {shortageLines.length} of {countOf(lines.length, "component")} short
-                    {buyShortageLines.length > 0 && (buyShortageValue === null
-                      ? " · Purchase cost pending" : ` · ${formatMoney(buyShortageValue)} to buy`)}
-                    {makeShortageLines.length > 0 ? ` · ${makeShortageLines.length} to make` : ""}
-                    {unsourcedCount > 0 ? ` · ${unsourcedCount} without a source` : ""}
+                  <span className="bom-shortage-details">
+                    <span>{shortageLines.length} of {countOf(lines.length, "BOM line")} short</span>
+                    {buyShortageLines.length > 0 && <span>
+                      {buyShortageValue === null ? "Purchase cost pending" : `${formatMoney(buyShortageValue)} to buy`}
+                    </span>}
+                    {makeShortageLines.length > 0 && <span>{countOf(makeShortageLines.length, "in-house line")} short</span>}
+                    {unsourcedCount > 0 && <span>{countOf(unsourcedCount, "line")} without a source</span>}
                   </span>
                 </span>
               ) : (
@@ -1208,7 +1209,7 @@ export function MaterialsBomView() {
                         {line.shortageQty > 0 ? (
                           <span className="status-signal err mono num">
                             <span className="dot" />
-                            <span>Short {line.shortageQty}</span>
+                            <span>Short {line.shortageQty} {line.unit}</span>
                           </span>
                         ) : (
                           <span className="status-signal ok">

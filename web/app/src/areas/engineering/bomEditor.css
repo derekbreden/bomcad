@@ -31,3 +31,18 @@
 @media (max-width: 640px) {
   .bom-edit-header { grid-template-columns: 1fr 1fr; }
 }
+
+.bom-summary .bom-summary-figures {
+  min-width: 0;
+}
+
+.bom-summary .bom-shortages {
+  align-items: baseline;
+}
+
+.bom-shortage-details {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  white-space: normal;
+}
