@@ -6,13 +6,21 @@ interface SaveFilePicker {
   }>;
 }
 
+function runsInstalled() {
+  const mode = (query: string) => typeof window.matchMedia === "function" && window.matchMedia(query).matches;
+  return mode("(display-mode: standalone)") || mode("(display-mode: window-controls-overlay)") ||
+    (navigator as Navigator & { standalone?: boolean }).standalone === true;
+}
+
 /**
- * Saves a file where the person chooses when the browser asks them, as an installed app or a
- * desktop browser with a save dialog does, and to Downloads or Files everywhere else. Resolves
- * false when they close the dialog without saving.
+ * Saves a file where the person chooses when Bomcad runs as an installed app whose browser has a
+ * save dialog, and to Downloads or Files from a browser tab, as any page's download does.
+ * Resolves false when they close the dialog without saving.
  */
 export async function saveFile(blob: Blob, name: string) {
-  const picker = (window as Window & { showSaveFilePicker?: SaveFilePicker }).showSaveFilePicker;
+  const picker = runsInstalled()
+    ? (window as Window & { showSaveFilePicker?: SaveFilePicker }).showSaveFilePicker
+    : undefined;
   if (!picker) {
     triggerBlobDownload(blob, name);
     return true;
