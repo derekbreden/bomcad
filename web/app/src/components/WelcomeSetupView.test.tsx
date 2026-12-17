@@ -162,7 +162,7 @@ describe("first run", () => {
   });
 
   it("continues the invited owner's saved estimate after creating a company", async () => {
-    window.history.replaceState({}, "", "/?route=books%2Fmoney-in%3Ftab%3Dinvoices&studio=books&start=billing&sales-copy=copy");
+    window.history.replaceState({}, "", "/?route=books%2Fmoney-in%3Ftab%3Dinvoices&studio=books&start=estimate-billing&handoff=copy");
     const requests: CapturedRequest[] = [];
     serve({ hosted: true, auth_mode: "multi_user" }, requests);
     renderWelcome("onboarding");
@@ -174,7 +174,7 @@ describe("first run", () => {
     });
     expect(sessionStorage.getItem("bomcad.books.moneyInTab")).toBe("invoices");
     expect(sessionStorage.getItem("bomcad.books.newEstimate")).toBeNull();
-    expect(new URLSearchParams(window.location.search).get("sales-copy")).toBe("copy");
+    expect(new URLSearchParams(window.location.search).get("handoff")).toBe("copy");
     window.history.replaceState({}, "", "/");
   });
 

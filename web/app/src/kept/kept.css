@@ -23,3 +23,15 @@ a.work-code:focus-visible { outline: 2px solid var(--accent-ring, rgba(9, 93, 86
 .kept-holding { outline: 2px dashed var(--accent-border); outline-offset: 10px; border-radius: 4px; }
 
 @media (max-width: 520px) { .kept-wide { display: none; } }
+
+.kept-workspace { display: grid; gap: 8px; justify-items: start; width: 100%; }
+.kept-workspace details { width: 100%; }
+.kept-workspace summary { color: var(--accent-ink); font-weight: 550; cursor: pointer; }
+.kept-workspace details[open] > summary { margin-bottom: 10px; }
+.kept-workspace-fields { display: grid; gap: 9px; justify-items: start; }
+.kept-workspace-fields label {
+  display: grid; gap: 6px; width: 100%; font-size: 12px; font-weight: 500; color: var(--ink-secondary);
+}
+.kept-workspace-fields .input { width: 100%; max-width: 28rem; }
+.kept-workspace .btn-link { white-space: normal; }
+.kept-workspace small { color: var(--ink-secondary); }

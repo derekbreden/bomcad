@@ -1,4 +1,5 @@
 import { todayIsoDate } from "../lib/format";
+import starts from "../lib/starts.json";
 
 /**
  * Kept work: the one record format for anything a person makes without an account. A record
@@ -40,8 +41,12 @@ export interface WorkKind<Fields> {
   prefix: string;
   /** The tool page that opens it, from the site's root: "quoting-software/". */
   page: string;
+  /** Where it lives in a workspace: the id of a starting point in lib/starts.json, such as "capex". */
+  arena: string;
   /** The kind a record of this kind can start from. */
   from?: WorkKind<unknown>;
+  /** What a person calls one piece of this work in a list or a heading, such as its job and customer. */
+  title(fields: Fields): string;
   /** The fields read from a stored or carried value, or undefined when they don't fit this kind. */
   fields(value: unknown): Fields | undefined;
   /** What keeps the fields from becoming a revision, or "" when they can. */
@@ -51,8 +56,9 @@ export interface WorkKind<Fields> {
 }
 
 export function declareKind<Fields>(kind: WorkKind<Fields>): WorkKind<Fields> {
-  if (!/^[A-Z]{2,5}$/.test(kind.prefix) || !/^[a-z]+(-[a-z]+)*$/.test(kind.name) || !kind.page.endsWith("/")) {
-    throw new Error(`The ${kind.name} kind needs a name, a prefix of capital letters and a page.`);
+  if (!/^[A-Z]{2,5}$/.test(kind.prefix) || !/^[a-z]+(-[a-z]+)*$/.test(kind.name) || !kind.page.endsWith("/")
+    || !starts.some(start => start.id === kind.arena)) {
+    throw new Error(`The ${kind.name} kind needs a name, a prefix of capital letters, a page and an arena.`);
   }
   return kind;
 }

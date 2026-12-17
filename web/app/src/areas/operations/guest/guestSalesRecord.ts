@@ -102,14 +102,17 @@ function revisedSale(fields: GuestSalesFields): GuestSalesFields {
   };
 }
 
+const saleTitle = (noun: string) => (fields: GuestSalesFields) =>
+  fields.job.trim() || fields.customer.trim() || "Untitled " + noun;
+
 export const estimates = declareKind<GuestSalesFields>({
-  name: "estimate", noun: "estimate", prefix: "EST", page: "quoting-software/",
-  fields: salesFields, problem: salesReviewProblem, revised: revisedSale,
+  name: "estimate", noun: "estimate", prefix: "EST", page: "quoting-software/", arena: "estimate-billing",
+  title: saleTitle("estimate"), fields: salesFields, problem: salesReviewProblem, revised: revisedSale,
 });
 
 export const invoices = declareKind<GuestSalesFields>({
-  name: "invoice", noun: "invoice", prefix: "INV", page: "invoice-maker/", from: estimates,
-  fields: salesFields, problem: salesReviewProblem, revised: revisedSale,
+  name: "invoice", noun: "invoice", prefix: "INV", page: "invoice-maker/", arena: "estimate-billing", from: estimates,
+  title: saleTitle("invoice"), fields: salesFields, problem: salesReviewProblem, revised: revisedSale,
 });
 
 export const salesKinds = [estimates, invoices] as const;

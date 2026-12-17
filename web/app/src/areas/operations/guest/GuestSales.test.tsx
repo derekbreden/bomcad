@@ -69,7 +69,7 @@ it("comes back to the same estimate after the tab closes, lists the others and r
   }));
   fireEvent.click(screen.getByRole("button", { name: "Last customer copy" }));
   expect(screen.getByRole("article", { name: "Customer estimate" })).toHaveTextContent("$465.00");
-  expect(screen.getByText("Save to a workspace")).toBeVisible();
+  expect(screen.getByText("Open in your workspace")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Back to draft" }));
   expect(screen.getByLabelText("Qty · hr")).toHaveValue("5");
   fireEvent.click(screen.getByRole("button", { name: "Review estimate" }));

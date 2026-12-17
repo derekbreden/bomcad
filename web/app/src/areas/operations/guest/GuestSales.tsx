@@ -4,13 +4,13 @@ import "../SalesQuotes.css";
 import "../SalesCustomerCopy.css";
 import "./guestSales.css";
 import { ServiceSaleEditor } from "../ServiceSaleEditor";
-import type { SalesInvitation } from "../../../lib/salesWorkspaceTransfer";
+import type { Invitation } from "../../../kept/workspace";
+import { OpenInWorkspace } from "../../../kept/OpenInWorkspace";
 import { workFileTypes } from "../../../kept/open";
 import { keptWork, keptWorkOf } from "../../../kept/store";
 import { useKeptWork, useWorkDrop } from "../../../kept/useKeptWork";
 import { findRevision, latestRevision, sameFields } from "../../../kept/work";
 import { GuestSalesReview } from "./GuestSalesReview";
-import { GuestSalesWorkspace } from "./GuestSalesWorkspace";
 import {
   estimates, formatSalesAmount, guestSaleTotals, invoices, newGuestSale, reviewGuestSale, salesKind, salesKinds,
   type GuestSalesKind, type GuestSalesRecord,
@@ -25,7 +25,7 @@ function recordView(record: GuestSalesRecord): View {
 
 export function GuestSales({ kind, invitation, onOpenKind }: {
   kind: GuestSalesKind;
-  invitation?: SalesInvitation;
+  invitation?: Invitation;
   onOpenKind?: (record: GuestSalesRecord, kept: boolean) => void;
 }) {
   const kept = useKeptWork(salesKinds, salesKind(kind), () => newGuestSale(kind));
@@ -99,7 +99,7 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
   const revision = typeof view === "number" ? findRevision(record, view) : undefined;
   const waitingForCopy = invitation && record.id !== invitation.recordId;
   const workspace = (record.draft.customer.trim() || record.draft.job.trim()) &&
-    <GuestSalesWorkspace key={record.id} record={record} invitation={invitation} />;
+    <OpenInWorkspace key={record.id} kind={salesKind(record.kind)} work={record} invitation={invitation} />;
   return <section className={"guest-sales" + (holding ? " kept-holding" : "")}
     aria-label={record.kind === "estimate" ? "Electrical estimate" : "Invoice maker"}>
     <div className="gs-toolbar">

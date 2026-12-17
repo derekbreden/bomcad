@@ -1,14 +1,15 @@
-import { useEffect, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { bomcadApi, formatApiError } from "../../../api/client";
-import { DrawerModal } from "../../../components/DrawerModal";
-import { formatShortDate } from "../../../lib/format";
-import { finishSalesWorkspaceCopy, requestSalesWorkspaceCopy } from "../../../lib/salesWorkspaceTransfer";
-import { readWorkInput, workFileTypes } from "../../../kept/open";
-import { WorkspaceServiceSale } from "../../operations/WorkspaceServiceSale";
-import { formatSalesAmount, guestSaleTotals, salesKinds, type GuestSalesRecord } from "../../operations/guest/guestSalesRecord";
-import { needsSalesReview, readCustomerDocument, saveWorkspaceSale, workspaceSalesCopy, type WorkspaceSalesCustomer } from "../workspaceSalesCopy";
-import { ContactPickerField } from "./ContactsBookPanel";
+import { bomcadApi, formatApiError } from "../../api/client";
+import { useOpenRecord } from "../../components/RecordLink";
+import { formatShortDate } from "../../lib/format";
+import { emitNavHints } from "../../lib/navHints";
+import { ReceiveFrame, type ReceiverProps } from "../../receive/frame";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
+import { WorkspaceServiceSale } from "../operations/WorkspaceServiceSale";
+import { formatSalesAmount, guestSaleTotals, type GuestSalesFields, type GuestSalesRecord } from "../operations/guest/guestSalesRecord";
+import { ContactPickerField } from "./components/ContactsBookPanel";
+import { needsSalesReview, readCustomerDocument, saveWorkspaceSale, workspaceSalesCopy, type WorkspaceSalesCustomer } from "./workspaceSalesCopy";
 
 interface WorkspaceSaleRow {
   estimate_id?: string;
@@ -39,95 +40,62 @@ async function checkAssignedCustomer(tenant: string, company: string, record: Gu
   };
 }
 
-interface WorkspaceSalesImportProps {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  onSaved: (record: GuestSalesRecord) => void;
-  tenant: string;
-  company: string;
-  companyName: string;
-  currency: string;
-  canSaveEstimate: boolean;
-  canPostInvoice: boolean;
-}
-
-export function WorkspaceSalesImport({
-  open, onOpenChange, onSaved, tenant, company, companyName, currency, canSaveEstimate, canPostInvoice,
-}: WorkspaceSalesImportProps) {
-  const [record, setRecord] = useState<GuestSalesRecord>();
+/**
+ * Brings an estimate or invoice into Books: an estimate is saved, an invoice is posted to open
+ * balances, each under the customer the person confirms. A draft opens in the workspace editor
+ * to finish first, so Books never takes a copy nobody reviewed.
+ */
+export function SalesReceiver({ work, tenant, company, finish }: ReceiverProps<GuestSalesFields>) {
+  const caps = useCapabilities();
+  const { navigate } = useAppState();
+  const openRecord = useOpenRecord();
+  const queryClient = useQueryClient();
   const [selectedCustomer, setSelectedCustomer] = useState<WorkspaceSalesCustomer>();
   const [editing, setEditing] = useState<{ record: GuestSalesRecord; customer?: WorkspaceSalesCustomer }>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const saving = useRef(false);
-  const fileRead = useRef(0);
-  const picker = useRef<HTMLInputElement>(null);
-  const queryClient = useQueryClient();
-
-  function load(value: unknown) {
-    fileRead.current++;
-    setRecord(undefined);
-    setEditing(undefined);
-    setSelectedCustomer(undefined);
-    setError("");
+  const checked = useMemo(() => {
     try {
-      setRecord(workspaceSalesCopy(value, { allowDraft: true }));
+      return { record: workspaceSalesCopy(work, { allowDraft: true }) };
     } catch (err) {
-      setError(formatApiError(err).message);
+      return { problem: formatApiError(err).message };
     }
-  }
+  }, [work]);
+  const record = checked.record;
 
-  useEffect(() => requestSalesWorkspaceCopy(tenant, file => {
-    try {
-      load(JSON.parse(file));
-    } catch {
-      load(undefined);
-    }
-    onOpenChange(true);
-  }, message => {
-    setError(message);
-    onOpenChange(true);
-  }), [onOpenChange, tenant]);
-
-  const close = () => {
-    if (saving.current) return;
-    finishSalesWorkspaceCopy();
-    fileRead.current++;
-    setRecord(undefined);
-    setEditing(undefined);
-    setSelectedCustomer(undefined);
-    setError("");
-    onOpenChange(false);
-  };
-
+  const canPostAr = caps.can_post_invoice || caps.can_post_journal;
   const invoice = record?.kind === "invoice";
   const needsReview = record && needsSalesReview(record);
-  const available = invoice ? canPostInvoice : canSaveEstimate;
-  const copy = record?.draft;
+  const available = invoice ? canPostAr : caps.can_write_sales || canPostAr;
   const customerLookup = useQuery({
-    queryKey: ["workspace-sales-customer", tenant, company, record?.id, record?.from],
-    queryFn: () => checkAssignedCustomer(tenant, company, record!),
-    enabled: open && Boolean(record) && available && currency === "USD",
+    queryKey: ["workspace-sales-customer", tenant, company.code, record?.id, record?.from],
+    queryFn: () => checkAssignedCustomer(tenant, company.code, record!),
+    enabled: Boolean(record) && available && company.currency === "USD",
     retry: false,
   });
   const assigned = customerLookup.data?.assigned;
   const choosingCustomer = customerLookup.isSuccess && !customerLookup.isFetching;
+  const copy = record?.draft;
   const needsCustomerConfirmation = assigned && (selectedCustomer
     ? selectedCustomer.id !== assigned.id
     : assigned.name !== copy?.customer.trim());
-  const issue = record && (
-    currency !== "USD" ? "Choose a workspace that uses USD." :
+  const issue = checked.problem || (record && (
+    company.currency !== "USD" ? "Choose a workspace that uses USD." :
     !available ? `Ask someone who can ${invoice ? "post invoices" : "save estimates"} in this workspace.` :
     customerLookup.isError ? "Couldn’t check the customer in Books." :
     customerLookup.data?.conflict ? "The saved estimate and invoice use different customer accounts in Books." : ""
-  );
+  ));
   const canSubmit = choosingCustomer && !issue && !needsCustomerConfirmation;
-  const finish = (saved: GuestSalesRecord) => {
-    finishSalesWorkspaceCopy();
-    setRecord(undefined);
-    setEditing(undefined);
-    onOpenChange(false);
-    onSaved(saved);
+
+  const done = (saved: GuestSalesRecord) => {
+    if (saved.kind === "invoice") {
+      emitNavHints({ "bomcad.books.focusInvoiceId": saved.id, "bomcad.books.invoiceDate": saved.draft.date });
+      navigate("books.money-in");
+    } else {
+      openRecord("quote", saved.id);
+    }
+    finish();
   };
   const submit = async () => {
     if (!record || !canSubmit || saving.current) return;
@@ -140,8 +108,8 @@ export function WorkspaceSalesImport({
     setBusy(true);
     setError("");
     try {
-      await saveWorkspaceSale(queryClient, tenant, company, record, customer);
-      finish(record);
+      await saveWorkspaceSale(queryClient, tenant, company.code, record, customer);
+      done(record);
     } catch (err) {
       setError(formatApiError(err).message);
       void customerLookup.refetch();
@@ -151,29 +119,19 @@ export function WorkspaceSalesImport({
     }
   };
 
-  if (editing) return <WorkspaceServiceSale open={open} tenant={tenant} company={company} record={editing.record}
-    customer={editing.customer} importing onClose={() => setEditing(undefined)} onSaved={finish} />;
+  if (editing) return <WorkspaceServiceSale open tenant={tenant} company={company.code} record={editing.record}
+    customer={editing.customer} importing onClose={() => setEditing(undefined)} onSaved={done} />;
 
   const totals = copy && guestSaleTotals(copy);
-  return <DrawerModal
-    open={open}
-    onClose={close}
-    title={record ? (invoice ? "Bring in an invoice" : "Bring in an estimate") : "Bring in an estimate or invoice"}
-    subtitle={companyName}
-    testId="workspace-sales-import"
-    footer={record && <>
-      <button type="button" className="btn" disabled={busy} onClick={close}>Cancel</button>
-      <button type="button" className="btn btn-primary" disabled={busy || !canSubmit} onClick={() => void submit()}>
-        {busy ? "Saving…" : needsReview ? "Continue editing" : invoice ? "Post invoice" : "Save estimate"}
-      </button>
-    </>}
-  >
-    {!copy && <p>Choose the PDF of an estimate or invoice made with Bomcad.</p>}
+  return <ReceiveFrame busy={busy} actions={record &&
+    <button type="button" className="btn btn-primary" disabled={busy || !canSubmit} onClick={() => void submit()}>
+      {busy ? "Saving…" : needsReview ? "Continue editing" : invoice ? "Post invoice" : "Save estimate"}
+    </button>}>
     {copy && totals && <section aria-label={invoice ? "Invoice details" : "Estimate details"}>
       <h3>{copy.job || copy.customer}</h3>
       <p className="cell-muted">
         {copy.job ? copy.customer + " · " : ""}{formatShortDate(copy.date, true)}
-        {record && record.revisions.length > 1 ? ` · Revision ${record.revisions.length}` : ""}
+        {record.revisions.length > 1 ? ` · Revision ${record.revisions.length}` : ""}
       </p>
       {customerLookup.isFetching && !customerLookup.data && <p role="status">Checking the customer in Books…</p>}
       {choosingCustomer && !issue && (assigned ? <div className="field">
@@ -186,7 +144,7 @@ export function WorkspaceSalesImport({
           }}>Use {assigned.name}</button>
         </div>}
       </div> : <fieldset disabled={busy}>
-        <ContactPickerField kind="customers" company={company} label="Customer in Books"
+        <ContactPickerField kind="customers" company={company.code} label="Customer in Books"
           testId="workspace-sales-customer" selectedId={selectedCustomer?.id}
           emptyOption={copy.customer.trim() ? `Use ${copy.customer} from the copy` : "Enter the customer in the editor"} allowCreate={false}
           onSelect={customer => { setSelectedCustomer(customer); setError(""); }}
@@ -210,26 +168,9 @@ export function WorkspaceSalesImport({
           </tbody>
         </table>
       </div>
-      {invoice && !needsReview && <p>Posting adds the invoice to open balances in {companyName}.</p>}
+      {invoice && !needsReview && <p>Posting adds the invoice to open balances in {company.name}.</p>}
     </section>}
     {(issue || error) && <p role="alert">{issue || error}</p>}
     {customerLookup.isError && <button type="button" className="btn" onClick={() => void customerLookup.refetch()}>Try again</button>}
-    <input ref={picker} type="file" hidden accept={workFileTypes} aria-label="Estimate or invoice PDF"
-      onChange={e => {
-        const file = e.currentTarget.files?.[0];
-        e.currentTarget.value = "";
-        if (!file) return;
-        const reading = ++fileRead.current;
-        setRecord(undefined);
-        setError("");
-        void readWorkInput(file, salesKinds).then(work => {
-          if (fileRead.current === reading) load(work);
-        }, () => {
-          if (fileRead.current === reading) setError("The browser couldn’t read that file.");
-        });
-      }} />
-    <button type="button" className="btn" disabled={busy} onClick={() => picker.current?.click()}>
-      {copy ? "Choose another PDF" : "Choose PDF"}
-    </button>
-  </DrawerModal>;
+  </ReceiveFrame>;
 }

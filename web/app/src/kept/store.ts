@@ -99,6 +99,21 @@ export async function keepWork<Fields>(work: KeptWork<Fields>, previous?: KeptWo
   }
 }
 
+/** Lets go of a record the device no longer needs to keep, such as work a workspace took in. */
+export async function forgetWork(id: string) {
+  try {
+    const db = await database();
+    await new Promise<void>((resolve, reject) => {
+      const transaction = db.transaction(storeName, "readwrite");
+      transaction.objectStore(storeName).delete(id);
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error);
+    });
+  } catch {
+    // Nothing kept, nothing to let go of.
+  }
+}
+
 /**
  * Keeps a record someone opened from a file or a link, unless the device holds a newer copy of
  * the same work. Returns the record to show, and the revision they opened when it has that one.

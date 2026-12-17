@@ -13,7 +13,7 @@ import { bomcadApi, formatApiError, getStoredBearerToken, setStoredBearerToken }
 import { BUSINESS_TYPES } from "../lib/businessTypes";
 import { slugifyTenant } from "../lib/format";
 import { returnPage } from "../lib/returnPage";
-import { hasSalesWorkspaceCopy, salesWorkspaceTenant } from "../lib/salesWorkspaceTransfer";
+import { arrivingTenant } from "../kept/workspace";
 import { hasExplicitInitialRoute, useAppState } from "../state/AppStateContext";
 import { YourNameField } from "./YourNameField";
 import { ModelPreview } from "../areas/engineering/ModelPreview";
@@ -96,7 +96,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
   const [invoiceSetup, setInvoiceSetup] = useState<"short" | "full">();
   const [chosenProfile, setProfile] = useState<BusinessProfile>();
   const serviceStart = first?.page === "work.jobs" || first?.id === "field" ||
-    first?.id === "estimate-billing" || hasSalesWorkspaceCopy();
+    first?.id === "estimate-billing";
   const profile = chosenProfile ?? (serviceStart ? "local_service" : "smb_general");
   const [openingStudio, setOpeningStudio] = useState<string>();
   const [creating, setCreating] = useState(false);
@@ -134,7 +134,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
     hydrateAuthSession(me);
     if (companies.length > 0) {
       setTenants(companies);
-      const requested = salesWorkspaceTenant() ?? activeTenant;
+      const requested = arrivingTenant() ?? activeTenant;
       const chosen = companies.find(t => t.slug === requested) ?? companies[0];
       setActiveTenant(chosen.slug);
       if (!hasExplicitInitialRoute()) {

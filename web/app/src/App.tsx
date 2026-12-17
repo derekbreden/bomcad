@@ -82,6 +82,7 @@ const QualityCertsView = page(() => import("./areas/operations/QualityCertsView"
 const SalesCpqView = page(() => import("./areas/operations/SalesCpqView"), "SalesCpqView");
 const MasterDataView = page(() => import("./areas/operations/MasterDataView"), "MasterDataView");
 const IntegrationsImportView = page(() => import("./areas/operations/IntegrationsImportView"), "IntegrationsImportView");
+const ReceiveWork = lazy(() => import("./receive/ReceiveWork").then(module => ({ default: module.ReceiveWork })));
 
 function WorkspaceShell() {
   const {
@@ -391,6 +392,9 @@ function WorkspaceShell() {
         />
       )}
       {!openingWorkspace && !inBrowserSample && <CommandPalette onOpenBackupRestore={() => setBackupRestoreOpen(true)} />}
+      {!isColdStartGate && liveAuthenticated && !inBrowserSample && activeTenant && <Suspense fallback={null}>
+        <ReceiveWork key={activeTenant} />
+      </Suspense>}
       <CreateTenantModal />
       <AuthModal />
       <AgentConnectModal />
