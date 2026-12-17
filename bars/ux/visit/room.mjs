@@ -206,7 +206,7 @@ export class Room {
         await picker.chooser.setFiles({ name, mimeType: mimeType(name) || undefined, buffer });
         this.notice = "Selected " + choice;
       } catch {
-        this.notice = this.documentLimit = "The selected download could not be supplied to the file chooser.";
+        this.notice = this.documentLimit = "The selected file could not be supplied to the file chooser.";
         return;
       }
     }
@@ -260,7 +260,7 @@ export class Room {
       return file ? route.fulfill({ path: join(this.dir, file.path), contentType, headers: {
         "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:",
         "X-Content-Type-Options": "nosniff",
-      } }) : route.fulfill({ status: 404, body: "Download not found" });
+      } }) : route.fulfill({ status: 404, body: "File not found" });
     }
     const installerComputer = installerComputers.get(url.href);
     if (installerComputer && req.isNavigationRequest() && (this.phone || url.href !== download)) {

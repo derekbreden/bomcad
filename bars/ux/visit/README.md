@@ -61,14 +61,14 @@ side by side and link to the earlier pictures, so keep the evidence directories 
   can reconsider, go back, search again or stop. External destinations and unsupported actions
   can stop the study. A file linked for download on the staged site comes from that build.
   `open NAME` displays one of the reader's HTML, PDF or plain-text files in a separate study
-  tab, with HTML scripts blocked. `open link` follows a link someone sent them in a new tab. The study PDF viewer displays pages for reading with no live
-  document controls. When a page on the site opens a file chooser, Study Files lists every
-  file the reader holds under the place they keep it. Those the input accepts, by extension
-  or type, can be chosen. The rest are greyed out, as on the device. When names repeat, tap
-  the copy you want using the save order and time. A phone's camera input and folder
-  choosers are outside the study. Native file choosers,
-  the phone’s Files app, Finder and system print dialogs each require a separate check.
-  Check the pictures and the recorded limitations before attributing any
+  tab, with HTML scripts blocked. `open link` follows a link someone sent them in a new tab.
+  The study PDF viewer displays pages for reading with no live document controls. When a
+  page on the site opens a file chooser, Study Files lists every file the reader holds under
+  the place they keep it. Those the input accepts, by extension or type, can be chosen. The
+  rest are greyed out, as on the device. When names repeat, tap the copy you want using the
+  save order and time. A phone's camera input and folder choosers are outside the study.
+  Native file choosers, the phone’s Files app, Finder and system print dialogs each require
+  a separate check. Check the pictures and the recorded limitations before attributing any
   failure to the product. A sample, a guided continuation and a verified personal record answer
   different questions.
 
