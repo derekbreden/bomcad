@@ -12,3 +12,6 @@
 .local-purchase-over { color: var(--warn-ink); }
 .local-purchase .btn-primary { justify-self: start; min-height: 44px; }
 .local-purchase-saved { margin: 0; overflow-wrap: anywhere; }
+.local-purchase-start { display: grid; gap: 6px; justify-items: start; }
+.local-purchase-start p { margin: 0; }
+.local-purchase-start p[role="alert"] { color: var(--warn-ink); }

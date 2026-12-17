@@ -1,8 +1,8 @@
-import { useState, type ChangeEvent, type FormEvent } from "react";
-import { Download } from "lucide-react";
+import { useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { Download, FolderOpen } from "lucide-react";
 import { triggerBlobDownload } from "../../lib/format";
 import { cents, cost, currencies, maxCents, total, type Offer } from "./purchase";
-import { localPurchaseCopy } from "./purchaseCopy";
+import { localDecisionActions, localPurchaseCopy, localPurchaseFilename, purchaseDecisionMaxBytes, readLocalPurchaseCopy } from "./purchaseCopy";
 import "./localPurchaseDecision.css";
 
 const blank = {
@@ -12,6 +12,37 @@ const blank = {
 export function LocalPurchaseDecision() {
   const [draft, setDraft] = useState(blank);
   const [filename, setFilename] = useState("");
+  const [previousCopy, setPreviousCopy] = useState<{ quote: string; filename: string } | null>(null);
+  const [openError, setOpenError] = useState("");
+  const [readingDecision, setReadingDecision] = useState(false);
+  const sourceFile = useRef<HTMLInputElement>(null);
+
+  async function openDecision(event: ChangeEvent<HTMLInputElement>) {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file) return;
+    setReadingDecision(true);
+    let prior: ReturnType<typeof readLocalPurchaseCopy> = null;
+    try {
+      if (file.size <= purchaseDecisionMaxBytes && /\.html?$/i.test(file.name)) {
+        prior = readLocalPurchaseCopy(await file.text());
+      }
+    } catch {
+      prior = null;
+    } finally {
+      setReadingDecision(false);
+    }
+    if (!prior) {
+      setOpenError("Choose a purchase decision file saved from this form.");
+      return;
+    }
+    const {title, supplier, quote, currency, available} = prior;
+    setDraft({...blank, title, supplier, currency, available});
+    setPreviousCopy({quote, filename: file.name});
+    setOpenError("");
+    setFilename("");
+  }
   const bind = (field: keyof typeof blank) => ({
     value: draft[field],
     onChange: (event: ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => {
@@ -32,16 +63,23 @@ export function LocalPurchaseDecision() {
 
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (available === null || !amountValid || !draft.title.trim() || !offer.supplier || !offer.quote ||
+    if (readingDecision || available === null || !amountValid || !draft.title.trim() || !offer.supplier || !offer.quote ||
       !draft.reason.trim() || !draft.decision) return;
-    const file = localPurchaseCopy(draft.title.trim(), offer, available, draft.decision, draft.reason.trim());
-    const reference = offer.quote.replace(/[^\p{L}\p{N} -]+/gu, "-").trim().slice(0, 60);
-    const name = ["Purchase decision", reference].filter(Boolean).join(" - ") + ".html";
+    const file = localPurchaseCopy(draft.title.trim(), offer, available, draft.decision, draft.reason.trim(), previousCopy?.quote);
+    const name = localPurchaseFilename(offer.quote, previousCopy);
     triggerBlobDownload(new Blob([file], {type: "text/html;charset=utf-8"}), name);
     setFilename(name);
   }
 
   return <form className="local-purchase" onSubmit={save}>
+    <div className="local-purchase-start">
+      <button className="btn btn-ghost" type="button" disabled={readingDecision} onClick={() => sourceFile.current?.click()}>
+        <FolderOpen size={15} /> Start from a saved decision
+      </button>
+      <input ref={sourceFile} type="file" accept=".html,text/html" hidden onChange={openDecision} />
+      {openError && <p role="alert">{openError}</p>}
+      {previousCopy && <p role="status">Earlier quote <strong>{previousCopy.quote}</strong>. Enter the revised quote and costs.</p>}
+    </div>
     <label>Purchase<input className="input" {...bind("title")} required maxLength={120} /></label>
     <div className="local-purchase-pair">
       <label>Supplier<input className="input" {...bind("supplier")} required maxLength={180} /></label>
@@ -65,12 +103,10 @@ export function LocalPurchaseDecision() {
     </div>}
     <label>Decision<select className="select" {...bind("decision")} required>
       <option value="">Choose a decision</option>
-      <option>Approve</option>
-      <option>Hold for review</option>
-      <option>Decline</option>
+      {localDecisionActions.map(action => <option key={action}>{action}</option>)}
     </select></label>
     <label>Reason<textarea className="textarea" rows={3} {...bind("reason")} required maxLength={2000} /></label>
-    <button className="btn btn-primary" type="submit" disabled={remaining === null}>
+    <button className="btn btn-primary" type="submit" disabled={readingDecision || remaining === null}>
       <Download size={15} /> Save decision file
     </button>
     {filename && <p role="status" className="local-purchase-saved">Decision file <strong>{filename}</strong></p>}

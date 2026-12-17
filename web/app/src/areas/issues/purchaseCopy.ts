@@ -1,5 +1,5 @@
 import type { IssueRecord } from "../../api/issuesClient";
-import { cost, currentApproval, total, type Offer } from "./purchase";
+import { cents, cost, currencies, currentApproval, maxCents, total, type Offer } from "./purchase";
 
 export type PurchaseCopyAudience = "supplier" | "internal";
 
@@ -75,9 +75,36 @@ export function purchaseCopy(current: IssueRecord, seen: IssueRecord, example: b
   return html();
 }
 
-export function localPurchaseCopy(title: string, offer: Offer, available: number, decision: string, reason: string) {
-  const {line, row, html} = purchaseDocument(offer.quote + " · Internal purchase decision", true);
-  line("header", "Internal purchase decision · " + new Date().toLocaleDateString());
+const decisionTitle = " · Internal purchase decision";
+const decisionDate = "Internal purchase decision · ";
+const earlierQuote = "Revises quote · ";
+export const localDecisionActions = ["Approve", "Hold for review", "Decline"];
+export const purchaseDecisionMaxBytes = 32_768;
+
+function purchaseBasename(quote: string) {
+  const reference = quote.replace(/[^\p{L}\p{N} -]+/gu, "-").trim().slice(0, 60);
+  return ["Purchase decision", reference].filter(Boolean).join(" - ");
+}
+
+export function localPurchaseFilename(quote: string, previous: { quote: string; filename: string } | null) {
+  const base = purchaseBasename(quote);
+  const filename = base + ".html";
+  if (!previous) return filename;
+  const fold = (name: string) => name.normalize("NFKC").toLowerCase();
+  const priorFile = fold(previous.filename);
+  if (fold(base) !== fold(purchaseBasename(previous.quote)) && fold(filename) !== priorFile) return filename;
+  const revised = base + " - revised";
+  const foldedRevised = fold(revised);
+  const priorSuffix = priorFile.startsWith(foldedRevised) ? priorFile.slice(foldedRevised.length) : "";
+  const revision = /^(?: ([1-9][0-9]{0,5}))?\.html?$/.exec(priorSuffix);
+  return revised + (revision ? " " + (Number(revision[1] ?? 1) + 1) : "") + ".html";
+}
+
+export function localPurchaseCopy(
+  title: string, offer: Offer, available: number, decision: string, reason: string, priorQuote = "",
+) {
+  const {line, row, html} = purchaseDocument(offer.quote + decisionTitle, true);
+  line("header", decisionDate + new Date().toLocaleDateString());
   line("h1", title);
   line("h2", offer.supplier + " · " + offer.quote);
   if (offer.terms) line("p", offer.terms);
@@ -90,5 +117,67 @@ export function localPurchaseCopy(title: string, offer: Offer, available: number
   row(difference < 0 ? "Over budget" : "Would remain after purchase", cost(offer, Math.abs(difference)));
   line("h2", decision);
   line("p", reason);
+  if (priorQuote) line("footer", earlierQuote + priorQuote);
   return html();
+}
+
+function plainText(element: Element | undefined, tag: string, length: number) {
+  if (element?.localName !== tag || element.children.length) return "";
+  const text = element.textContent ?? "";
+  return text && text.length <= length && text.trim() === text ? text : "";
+}
+
+function savedMoney(section: Element | undefined, label: string, offer: Offer) {
+  if (section?.localName !== "section" || section.children.length !== 2 ||
+    plainText(section.children[0], "span", 48) !== label) return null;
+  const displayed = plainText(section.children[1], "strong", 36);
+  const number = /[0-9][0-9,]*\.[0-9]{2}$/.exec(displayed)?.[0];
+  const amount = number ? cents(number) : null;
+  return amount !== null && cost(offer, amount) === displayed ? amount : null;
+}
+
+export function readLocalPurchaseCopy(source: string) {
+  if (source.length > purchaseDecisionMaxBytes) return null;
+  // The template remains inert. Only bounded text and verified amounts leave it.
+  const template = document.createElement("template");
+  template.innerHTML = source;
+  const nodes = [...template.content.children];
+  if (nodes.slice(0, 4).map(node => node.localName).join(" ") !== "meta title meta style") return null;
+  const reference = plainText(nodes[1], "title", 150);
+  const date = plainText(nodes[4], "header", 72);
+  const title = plainText(nodes[5], "h1", 120);
+  if (!reference.endsWith(decisionTitle) || !date.startsWith(decisionDate) ||
+    !date.slice(decisionDate.length) || !title) return null;
+  const quote = reference.slice(0, -decisionTitle.length);
+  const supplierAndQuote = plainText(nodes[6], "h2", 303);
+  const quoteSuffix = " · " + quote;
+  const supplier = supplierAndQuote.endsWith(quoteSuffix) ? supplierAndQuote.slice(0, -quoteSuffix.length) : "";
+  if (!quote || quote.length > 120 || quote.trim() !== quote ||
+    !supplier || supplier.length > 180 || supplier.trim() !== supplier) return null;
+
+  let index = 7;
+  const priceRow = nodes[index++];
+  const extrasRow = nodes[index]?.children[0]?.textContent === "Additional costs" ? nodes[index++] : undefined;
+  const totalRow = nodes[index++];
+  const totalLabel = plainText(totalRow?.children[0], "span", 48);
+  const currency = currencies.find(code => totalLabel === "Quote total · " + code);
+  if (!currency || plainText(nodes[index++], "h2", 6) !== "Budget") return null;
+  const budgetRow = nodes[index++];
+  const balanceRow = nodes[index++];
+  const decision = plainText(nodes[index++], "h2", 20);
+  const reason = plainText(nodes[index++], "p", 2000);
+  if (!localDecisionActions.includes(decision) || !reason) return null;
+  const revisedFrom = nodes.length > index ? plainText(nodes[index++], "footer", 140) : null;
+  if (nodes.length !== index || (revisedFrom !== null && !revisedFrom.startsWith(earlierQuote))) return null;
+
+  const offer: Offer = {supplier, quote, currency, account: "", terms: "", price_cents: 0, extras_cents: 0};
+  const price = savedMoney(priceRow, "Quoted price", offer);
+  const extras = extrasRow ? savedMoney(extrasRow, "Additional costs", offer) : 0;
+  const quoted = savedMoney(totalRow, totalLabel, offer);
+  const available = savedMoney(budgetRow, "Available before purchase", offer);
+  if (price === null || price <= 0 || extras === null || quoted === null ||
+    price + extras > maxCents || price + extras !== quoted || available === null) return null;
+  const balance = available - quoted;
+  if (savedMoney(balanceRow, balance < 0 ? "Over budget" : "Would remain after purchase", offer) !== Math.abs(balance)) return null;
+  return {title, supplier, quote, currency, available: (available / 100).toFixed(2)};
 }

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { IssueRecord } from "../../api/issuesClient";
-import { cents, purchase, signedSteps, supplierRevision } from "./purchase";
-import { localPurchaseCopy, purchaseCopy } from "./purchaseCopy";
+import { cents, currencies, purchase, signedSteps, supplierRevision } from "./purchase";
+import { localPurchaseCopy, localPurchaseFilename, purchaseCopy, purchaseDecisionMaxBytes, readLocalPurchaseCopy } from "./purchaseCopy";
 import { sampleIssues } from "./sampleIssues";
 import { purchaseDraft, purchaseFields } from "./PurchaseFields";
 
@@ -31,7 +31,62 @@ describe("Capital purchases", () => {
     for (const fact of ["MK-402", "$9,750.00", "$500.00", "$10,250.00", "$10,000.00", "Over budget", "$250.00", decision, reason]) {
       expect(page.body.textContent).toContain(fact);
     }
-    expect(page.body.textContent).not.toContain("Approved by");
+    expect(readLocalPurchaseCopy(html)).toEqual({
+      title: "Replace the lift", supplier: "Cedar", quote: "MK-402", currency: "USD", available: "10000.00",
+    });
+  });
+
+  it.each(currencies)("starts a new decision from a %s copy and retains the earlier reference", (currency) => {
+    const title = "Lift <north> & accessories";
+    const supplier = "Cedar · Equipment";
+    const quote = "Rev & 318";
+    const offer = {supplier, quote, currency, terms: "", account: "", price_cents: 1240000, extras_cents: 7500};
+    const bytes = localPurchaseCopy(title, offer, 1250000, "Approve", "Delivery brings the quote within budget.", "Rev & 314");
+    expect(readLocalPurchaseCopy(bytes)).toEqual({title, supplier, quote, currency, available: "12500.00"});
+    const page = new DOMParser().parseFromString(bytes, "text/html");
+    expect(page.body.querySelector("h2")?.textContent).toBe("Cedar · Equipment · Rev & 318");
+    expect(page.body.querySelector("footer")?.textContent).toBe("Revises quote · Rev & 314");
+  });
+
+  it("names a revised file separately when its quote reference or filename is reused", () => {
+    const previous = {quote: "PW-314", filename: "Purchase decision - PW-314.html"};
+    expect(localPurchaseFilename("PW-314", null)).toBe(previous.filename);
+    expect(localPurchaseFilename("PW-318", previous)).toBe("Purchase decision - PW-318.html");
+    expect(localPurchaseFilename("PW-314", previous)).toBe("Purchase decision - PW-314 - revised.html");
+    expect(localPurchaseFilename("pw-314", {...previous, filename: "Purchase decision - PW-314 - revised.html"}))
+      .toBe("Purchase decision - pw-314 - revised 2.html");
+    expect(localPurchaseFilename("PW-314", {...previous, filename: "Purchase decision - PW-314 - revised 2.html"}))
+      .toBe("Purchase decision - PW-314 - revised 3.html");
+    expect(localPurchaseFilename("PW/314", previous)).toBe("Purchase decision - PW-314 - revised.html");
+  });
+
+  it("reads an earlier decision with no extra charge and no prior quote reference", () => {
+    const archived = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>PW-314 · Internal purchase decision</title>
+      <meta name="viewport" content="width=device-width, initial-scale=1"><style></style></head><body>
+      <header>Internal purchase decision · 12/16/2026</header><h1>Shop lift</h1><h2>Plumwheel Equipment · PW-314</h2>
+      <section><span>Quoted price</span><strong>$12,400.00</strong></section>
+      <section><span>Quote total · USD</span><strong>$12,400.00</strong></section>
+      <h2>Budget</h2><section><span>Available before purchase</span><strong>$0.00</strong></section>
+      <section><span>Over budget</span><strong>$12,400.00</strong></section>
+      <h2>Hold for review</h2><p>Wait for a budget.</p></body></html>`;
+    expect(readLocalPurchaseCopy(archived)).toEqual({
+      title: "Shop lift", supplier: "Plumwheel Equipment", quote: "PW-314", currency: "USD", available: "0.00",
+    });
+  });
+
+  it("rejects inconsistent figures and documents outside the personal decision format", () => {
+    const offer = {supplier: "Cedar", quote: "MK-402", currency: "USD", terms: "", account: "",
+      price_cents: 975000, extras_cents: 50000};
+    const valid = localPurchaseCopy("Lift", offer, 1000000, "Hold for review", "Request a revised quote.");
+    for (const incompatible of [
+      "<title>Quote MK-402</title><h1>Lift</h1>",
+      valid.replace("<h2>Cedar · MK-402</h2>", "<h2>Cedar · MK-403</h2>"),
+      valid.replace("Quote total · USD", "Quote total · JPY"),
+      valid.replace("$10,250.00", "$10,249.00"),
+      valid.replace("$250.00", "$25.00"),
+      valid.replace("<h1>Lift</h1>", "<h1><em>Lift</em></h1>"),
+      valid.padEnd(purchaseDecisionMaxBytes + 1),
+    ]) expect(readLocalPurchaseCopy(incompatible)).toBeNull();
   });
 
   it("commits the winning request only, releases it once and signs a separate budget change", async () => {
@@ -120,6 +175,8 @@ describe("Capital purchases", () => {
     expect(supplierCopy).not.toMatch(/CF-1057|Private decision|Available before approval|Available after approval/);
     expect(supplierCopy).not.toContain("white-space:nowrap");
     const internalCopy = purchaseCopy(original, original, true, "internal")!;
+    expect(readLocalPurchaseCopy(supplierCopy)).toBeNull();
+    expect(readLocalPurchaseCopy(internalCopy)).toBeNull();
     for (const fact of ["CF-1048", "Private decision", "Fleet equipment", "$5,000.00", "$200.00"]) {
       expect(internalCopy).toContain(fact);
     }
