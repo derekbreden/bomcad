@@ -20,7 +20,7 @@ export async function check(dir, home) {
     }, null, { polling: 200, timeout: 6000 });
   };
   try {
-    if (!room.phone) await assert.rejects(room.act("open " + room.build.filename), /No such download/);
+    if (!room.phone) await assert.rejects(room.act("open " + room.build.filename), /No such file/);
     const first = await room.start({ query: "checkbook software mac" });
     if (room.phone) assert.equal(first.data.readUInt32BE(16), 375);
     const page = room.page;

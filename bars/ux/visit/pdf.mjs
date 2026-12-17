@@ -1,7 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { escape } from "./search.mjs";
 
-export const pdfViewer = "https://downloads.test/pdf/";
+export const pdfViewer = "https://files.test/pdf/";
 const viewerTabs = new WeakSet();
 const pdfjs = new URL("../../../web/app/node_modules/pdfjs-dist/build/", import.meta.url);
 const scripts = new Map([

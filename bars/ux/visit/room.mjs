@@ -1,5 +1,5 @@
 import { chromium } from "../../../web/app/node_modules/playwright/index.mjs";
-import { createReadStream, existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { basename, join, resolve, sep } from "node:path";
@@ -8,12 +8,12 @@ import { once } from "node:events";
 import { Desktop, Preview } from "./desktop.mjs";
 import { saveStaticDownload, watchStaticLinks } from "./downloads.mjs";
 import { isPdfViewer, openPdf, pdfReady } from "./pdf.mjs";
-import { canChooseCopy, downloadChoices, editableCopy, showDownloads } from "./picker.mjs";
+import { fileChoices, fileInput, mimeType, showFiles } from "./picker.mjs";
 import { search, searchPage, origin, results, download, hasProposedAd, matchesSponsoredOffer } from "./search.mjs";
 
 const chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const siteOrigin = new URL(origin).origin;
-const documents = "https://downloads.test/";
+const fileHost = "https://files.test/";
 const readOnlyDocument = /\.(?:html?|pdf|txt)$/i;
 const phoneViewport = { width: 375, height: 812 };
 const installerComputers = new Map([
@@ -40,14 +40,26 @@ export class Room {
     this.build = JSON.parse(readFileSync(join(home, "build.json")));
     this.phone = this.build.mode === "Browser";
     if (!this.phone) this.desktop = this.build.mode === "Mac" ? new Desktop(home) : new Preview(home);
-    this.documents = [];
     const paidSearch = sponsoredOffers.length > 0 || searchCaptures.some(hasProposedAd);
-    this.state = { frames: [], entry, build: this.build, problems: [], sponsoredOffers, ...(paidSearch ? { paidSearch } : {}) };
+    this.state = { frames: [], entry, build: this.build, problems: [], sponsoredOffers, saved: [],
+      ...(paidSearch ? { paidSearch } : {}) };
     this.started = performance.now();
   }
 
   save() {
     writeFileSync(join(this.dir, "visit.json"), JSON.stringify(this.state, null, 2));
+  }
+
+  get files() {
+    return this.state.saved;
+  }
+
+  // Each file the reader holds gets its own numbered folder in the visit's evidence, under its own name.
+  fileSlot(name) {
+    let number = 1;
+    while (existsSync(join(this.dir, "files", String(number)))) number++;
+    mkdirSync(join(this.dir, "files", String(number)), { recursive: true });
+    return join("files", String(number), basename(name));
   }
 
   async start(intent) {
@@ -147,25 +159,32 @@ export class Room {
       return;
     }
     const name = downloaded.suggestedFilename();
-    const path = await downloaded.path();
-    this.documents.push({ name, path, sourceOrigin, savedAt: Date.now() });
-    const supported = readOnlyDocument.test(name) || (sourceOrigin === siteOrigin && editableCopy.test(name));
-    this.notice = "Downloaded " + name + (supported ? "" : " · Opening this file is outside the study.");
+    const path = this.fileSlot(name);
+    await downloaded.saveAs(join(this.dir, path));
+    this.state.saved.push({ name, place: "Downloads", path, savedAt: Date.now() });
+    this.notice = "Downloaded " + name;
   }
 
   async showFilePicker() {
     const request = this.fileRequest;
     this.fileRequest = undefined;
-    if (!await canChooseCopy(request) || request.source !== this.page || this.inApp) {
+    const input = await fileInput(request);
+    if (!input || request.source !== this.page || this.inApp) {
       this.notice = this.documentLimit = "This file chooser is outside the study.";
       return;
     }
-    const files = downloadChoices(this.documents.filter(({ name, path, sourceOrigin }) =>
-      sourceOrigin === siteOrigin && editableCopy.test(name) && path && existsSync(path)));
+    if (input.capture && this.phone) {
+      this.notice = this.documentLimit = "Taking a photo is outside the study.";
+      return;
+    }
+    const choices = fileChoices(this.files, input.accept);
     const view = await this.context.newPage();
-    this.filePicker = { ...request, view, files };
-    await showDownloads(this.filePicker);
-    if (!files.size) this.notice = this.documentLimit = "No matching file from this visit is available in Study Downloads.";
+    this.filePicker = { ...request, view, choices };
+    await showFiles(this.filePicker);
+    if (![...choices.values()].some(file => file.accepted)) {
+      this.notice = "None of your files can be chosen here.";
+      this.documentLimit = "The reader held no file this chooser accepts.";
+    }
   }
 
   async finishFilePicker() {
@@ -173,13 +192,13 @@ export class Room {
     const choice = picker.choice;
     picker.choice = undefined;
     if (choice === null) this.notice = "File selection canceled.";
-    else if (!await canChooseCopy(picker)) {
+    else if (!await fileInput(picker)) {
       this.notice = this.documentLimit = "The original file chooser is no longer available.";
     } else {
       try {
-        const { name, path } = picker.files.get(choice);
-        const buffer = await readFile(path);
-        await picker.chooser.setFiles({ name, mimeType: "application/json", buffer });
+        const { name, path } = picker.choices.get(choice);
+        const buffer = await readFile(join(this.dir, path));
+        await picker.chooser.setFiles({ name, mimeType: mimeType(name) || undefined, buffer });
         this.notice = "Selected " + choice;
       } catch {
         this.notice = this.documentLimit = "The selected download could not be supplied to the file chooser.";
@@ -229,11 +248,11 @@ export class Room {
       const path = asset(this.site, url);
       return path ? route.fulfill({ path }) : route.fulfill({ status: 404, body: "Page not found" });
     }
-    if (url.origin + "/" === documents) {
+    if (url.origin + "/" === fileHost) {
       const name = decodeURIComponent(url.pathname.slice(1));
-      const path = /\.(?:html?|txt)$/i.test(name) && this.documents.findLast(file => file.name === name)?.path;
+      const file = /\.(?:html?|txt)$/i.test(name) && this.files.findLast(held => held.name === name);
       const contentType = /\.txt$/i.test(name) ? "text/plain; charset=utf-8" : "text/html; charset=utf-8";
-      return path ? route.fulfill({ path, contentType, headers: {
+      return file ? route.fulfill({ path: join(this.dir, file.path), contentType, headers: {
         "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:",
         "X-Content-Type-Options": "nosniff",
       } }) : route.fulfill({ status: 404, body: "Download not found" });
@@ -275,8 +294,10 @@ export class Room {
     const picker = this.filePicker;
     if (picker && picker.view === this.page) {
       if (op === "choose") {
-        if (picker.files.has(value)) picker.choice = value;
-        else this.notice = "Select a file shown in Study Downloads. If the name repeats, tap the copy you want.";
+        const file = picker.choices.get(value);
+        if (file?.accepted) picker.choice = value;
+        else this.notice = file ? value + " can’t be chosen here."
+          : "Select a file shown in Study Files. If the name repeats, tap the copy you want.";
         return;
       }
       if (op === "back" || action === "key Escape") {
@@ -288,31 +309,25 @@ export class Room {
         return;
       }
     }
-    const saved = op === "open" && this.documents.findLast(file => file.name === value);
-    if (saved) {
-      const { path, sourceOrigin } = saved;
-      if (editableCopy.test(value) && sourceOrigin === siteOrigin) {
-        this.documentLimit = this.notice = "Choose " + value + " from the site's file chooser.";
-        return;
-      }
-      if (!path || !readOnlyDocument.test(value)) {
-        this.documentLimit = "Opening " + value + " is outside the study.";
-        this.notice = this.documentLimit;
+    const held = op === "open" && this.files.findLast(file => file.name === value);
+    if (held) {
+      if (!readOnlyDocument.test(value)) {
+        this.notice = this.documentLimit = "Opening " + value + " is outside the study.";
         return;
       }
       this.inApp = false;
       this.page = await this.context.newPage();
       if (/\.pdf$/i.test(value)) {
-        await openPdf(this.page, value, path);
+        await openPdf(this.page, value, join(this.dir, held.path));
         this.notice = "Study PDF viewer · " + value;
       } else {
-        await this.page.goto(documents + encodeURIComponent(value), { waitUntil: "domcontentloaded" });
+        await this.page.goto(fileHost + encodeURIComponent(value), { waitUntil: "domcontentloaded" });
         this.notice = "Opened " + value;
       }
       return;
     }
     if (op === "open" || op === "relaunch") {
-      if (!this.downloaded || (op === "open" && value !== this.build.filename)) throw Error("No such download.");
+      if (!this.downloaded || (op === "open" && value !== this.build.filename)) throw Error("No such file.");
       if (!this.installed) {
         if (op !== "open") throw Error("No application is open.");
         this.desktop.install(this.downloaded, this.build.image);
@@ -436,7 +451,7 @@ export class Room {
       this.notice = this.documentLimit = "The saved PDF could not be displayed in the study viewer.";
     }
     const surface = this.inApp ? this.build.mode : url.startsWith(search) ? "Search" :
-      source.startsWith(origin + "try/") ? "Trial" : pdf || source.startsWith(documents) ? "Document" : "Site";
+      source.startsWith(origin + "try/") ? "Trial" : pdf || source.startsWith(fileHost) ? "Document" : "Site";
     const data = this.inApp && !this.desktop.page ? Buffer.from(await this.desktop.send({ look: true }), "base64")
       : await (this.inApp ? this.desktop.page : this.page).screenshot({ type: "png", timeout: 5000 });
     if (data.toString("ascii", 1, 4) !== "PNG") throw Error("No screenshot returned.");

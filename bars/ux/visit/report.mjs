@@ -73,7 +73,7 @@ function column(v, title, path, priority) {
   const { conditional } = priority;
   const result = lost(v) ? "stopped" : conditional ? "conditional" : "";
   const isDownload = f => f === first || f.installer;
-  const label = f => f.filePicker ? "Study Downloads" : isDownload(f) ? "Download" : f.surface;
+  const label = f => f.filePicker ? "Study Files" : isDownload(f) ? "Download" : f.surface;
   const points = frames.filter((f, i) => !i || f.surface !== frames[i - 1].surface || f.filePicker !== frames[i - 1].filePicker || isDownload(f));
   const button = (f, text) => `<button data-frame="${f.id}">${html(text)}</button>`;
   const issue = (id, name) => id ? button(frames[id - 1], name + " · " + id) : "";

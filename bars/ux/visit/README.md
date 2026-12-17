@@ -60,11 +60,13 @@ side by side and link to the earlier pictures, so keep the evidence directories 
   outside the viewport, arbitrary navigation, inspection tools and prior reports. The reader
   can reconsider, go back, search again or stop. External destinations and unsupported actions
   can stop the study. A file linked for download on the staged site comes from that build.
-  `open NAME` displays a saved HTML, PDF or plain-text brief from the trial or the Chrome
-  preview in a separate study tab. HTML scripts are blocked. The study PDF viewer displays
-  pages for reading with no live document controls. When the website asks for a `.bomcad.json`
-  working copy, Study Downloads lists eligible files from that site and visit. When names
-  repeat, tap the copy you want using the save order and time. Native file choosers,
+  `open NAME` displays one of the reader's HTML, PDF or plain-text files in a separate study
+  tab. HTML scripts are blocked. The study PDF viewer displays pages for reading with no live
+  document controls. When a page on the site opens a file chooser, Study Files lists every
+  file the reader holds under the place they keep it. Those the input accepts, by extension
+  or type, can be chosen. The rest are greyed out, as on the device. When names repeat, tap
+  the copy you want using the save order and time. A phone's camera input and folder
+  choosers are outside the study. Native file choosers,
   the phone’s Files app, Finder and system print dialogs each require a separate check.
   Check the pictures and the recorded limitations before attributing any
   failure to the product. A sample, a guided continuation and a verified personal record answer
@@ -160,6 +162,7 @@ site and trial fingerprints. In an `--again` visit the original search and reade
 circumstances still carry over.
 Normal Cargo build directories can speed up compilation. No run needs an earlier visit,
 distribution folder or installer. Temporary apps and workspaces are removed after the visit.
+The files a reader saves stay in the visit directory under `files`, beside the screens.
 
 `--build` keeps a new build without starting a reader. `--check` exercises search, trial,
 download, open and relaunch with scripted clicks. Neither supplies a verdict. Both support
