@@ -39,6 +39,7 @@ interface Props {
   load: () => Promise<ArrayBuffer>;
   actionHost?: HTMLElement | null;
   canSaveFitReport?: boolean;
+  openOnMount?: boolean;
   onChange?: (text: string | null, record?: LayoutRecord) => void;
 }
 
@@ -47,8 +48,10 @@ export function alignment(distance: number) {
     "Each core sits " + amount(Math.abs(distance) / 2) + " mm off its clamp holes";
 }
 
-export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, initialMovingSolid, pair = false, actionHost, canSaveFitReport = false }: Props) {
-  const [opened, setOpened] = useState(Boolean(initialMovingSolid));
+export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, initialMovingSolid, pair = false, actionHost, canSaveFitReport = false, openOnMount = false }: Props) {
+  const localFit = !pair && canSaveFitReport;
+  const viewerHeight = pair ? 248 : 184;
+  const [opened, setOpened] = useState(openOnMount || Boolean(initialMovingSolid));
   const [layout, setLayout] = useState<Layout>();
   const [move, setMove] = useState<Move>();
   const origin = pair ? clampCenters : 0;
@@ -56,8 +59,8 @@ export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, in
   const [original, setOriginal] = useState<ArrayBuffer>();
   const [view, setView] = useState("Two cores");
   const [last, setLast] = useState<Response["reading"]>();
-  const reading = last && move && last.move.moving === move.moving && last.move.fixed === move.fixed &&
-    last.move.axis === move.axis && last.move.distance === move.distance ? last : undefined;
+  const samePair = last && move && last.move.moving === move.moving && last.move.fixed === move.fixed ? last : undefined;
+  const reading = samePair && move && samePair.move.axis === move.axis && samePair.move.distance === move.distance ? samePair : undefined;
   const [error, setError] = useState("");
   const worker = useRef<Worker | undefined>(undefined);
   const request = useRef(0);
@@ -154,7 +157,7 @@ export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, in
   }
 
   function downloadFitReport() {
-    if (!reading || !layout) return;
+    if (!reading || !layout || error) return;
     const { moving, fixed, axis, distance } = reading.move;
     const offset = (distance > 0 ? "+" : "") + distance + " mm " + axes[axis];
     const text = [
@@ -169,6 +172,16 @@ export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, in
     const model = name.replace(/\.(step|stp)$/i, "").replace(/[^\p{L}\p{N} ._-]+/gu, "-").trim().slice(0, 80);
     triggerBlobDownload(new Blob([text], { type: "text/plain;charset=utf-8" }), "Fit check - " + (model || "STEP model") + ".txt");
   }
+
+  const fitReading = localFit && error ? undefined : reading;
+  const currentGap = localFit && !error ? samePair?.before : fitReading?.before;
+  const fitValues = <>
+    <div>Current<strong>{currentGap ? dimension(currentGap) : "—"}</strong></div>
+    <div>Proposed<strong className={fitReading?.after.intersection_volume_mm3 ? "study-clash" : ""}>
+      {fitReading ? dimension(fitReading.after) : error ? "—" :
+        move && Number.isFinite(move.distance) ? "Measuring…" : "Enter an offset."}
+    </strong></div>
+  </>;
 
   const clearanceAction = <button ref={actionHost ? entry : undefined} type="button" className="btn" disabled={openingClearance}
     aria-busy={openingClearance || undefined}
@@ -242,14 +255,14 @@ export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, in
           }}><Download size={13} /> Save layout</button>
         </div>}
         <div className="study-preview">
-          <div className="study-viewer" aria-busy={!reading}>
+          <div className="study-viewer" aria-busy={!reading} style={localFit ? { minHeight: viewerHeight } : undefined}>
             {last && <BomcadViewer3D bytes={view === "One core" ? original : last.preview} fileName="preview.mesh"
               selectedSolid={!pair ? layout.names[last.move.moving] : view === "Clamp" ? layout.names[0] : null}
               moveDirection={!pair && last.move.moving === move.moving ? { solid: layout.names[move.moving], axis: move.axis } : undefined}
               keepView={!pair}
-              xray={view === "Clamp"} hideBuiltinToolbar height={pair ? 248 : 184} />}
+              xray={view === "Clamp"} hideBuiltinToolbar height={viewerHeight} />}
           </div>
-          <div className="study-result" aria-live="polite">
+          <div className={localFit ? "study-result study-fit-result" : "study-result"} aria-live="polite">
             {pair && <>
               <div>Housing walls · Two cores
                 <strong className={reading?.after.intersection_volume_mm3 ? "study-clash" : ""}>
@@ -261,20 +274,16 @@ export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, in
                   onChange={event => changeDistance(event.target.value)} />
               </label>
             </>}
-            {!pair && reading && <>
-              <div>Current<strong>{dimension(reading.before)}</strong></div>
-              <div>Proposed<strong className={reading.after.intersection_volume_mm3 ? "study-clash" : ""}>
-                {dimension(reading.after)}
-              </strong></div>
-            </>}
-            {!error && !reading && <p>{Number.isFinite(move.distance) ? "Measuring…" : pair ? "Enter center spacing." : "Enter an offset."}</p>}
-            {!pair && canSaveFitReport && <button className="btn" type="button" disabled={!reading || !!error}
+            {!localFit && !pair && reading && fitValues}
+            {!localFit && !error && !reading && <p>{Number.isFinite(move.distance) ? "Measuring…" : pair ? "Enter center spacing." : "Enter an offset."}</p>}
+            {localFit && <button className="btn" type="button" disabled={!fitReading}
               onClick={downloadFitReport}><Download size={13} /> Save fit report</button>}
             <div className="study-offsets">
               <button className="btn" type="button" onClick={() => changeDistance(String((Number(distance) - 1).toFixed(3)))}>−1 mm</button>
               <button className="btn" type="button" onClick={() => changeDistance(String((Number(distance) + 1).toFixed(3)))}>+1 mm</button>
               <button className="btn" type="button" onClick={() => changeDistance(String(origin))}>{pair ? "Clamp centers" : "Reset"}</button>
             </div>
+            {localFit && <div className="study-fit-values">{fitValues}</div>}
             {pair && reading && <p className={move.distance ? "study-clash" : undefined}>{alignment(move.distance)}.</p>}
           </div>
         </div>

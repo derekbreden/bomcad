@@ -175,6 +175,13 @@
 .study-viewer { overflow: hidden; border-radius: 6px; background: var(--bg-subtle); }
 .study-viewer[aria-busy="true"] { opacity: .45; }
 .study-result { display: flex; flex-direction: column; justify-content: space-evenly; gap: 6px; }
+.study-fit-result { align-content: start; justify-content: flex-start; }
+.study-fit-values {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 16px;
+}
 .study-model .study-clash, .change-study [role="alert"] { color: var(--err-ink); }
 .study-offsets { justify-content: flex-start; }
 .study-offsets .btn { padding-inline: 8px; }

@@ -7,6 +7,7 @@ import motorBracketCover from "./motor-bracket-cover.png";
 import "./publicCad.css";
 
 function StepViewer() {
+  const openingForMove = new URLSearchParams(window.location.search).has("move");
   const picker = useRef<HTMLInputElement>(null);
   const modelName = useRef<HTMLHeadingElement>(null);
   const sampleRequest = useRef<AbortController>(null);
@@ -66,7 +67,7 @@ function StepViewer() {
       setDragging(false);
       if (event.dataTransfer.files.length) selectFile(event.dataTransfer.files);
     }}>
-    {!file && <section className="public-step-practice" aria-labelledby="step-practice-heading">
+    {!file && !openingForMove && <section className="public-step-practice" aria-labelledby="step-practice-heading">
       <img src={motorBracketCover} width={343} height={445} alt="Motor bracket with its cover highlighted in orange" />
       <div>
         <h2 id="step-practice-heading">Practice model</h2>
@@ -80,7 +81,7 @@ function StepViewer() {
       {file ? <h2 ref={modelName} tabIndex={-1}>{file.name}</h2> : <p>Drop a STEP file here. Your file stays on this device.</p>}
       <div className="public-step-actions">
         {file && <div ref={setClearanceActions} />}
-        <button className="btn" type="button" onClick={() => picker.current?.click()}>
+        <button className={openingForMove && !file ? "btn btn-primary" : "btn"} type="button" onClick={() => picker.current?.click()}>
           <FolderOpen size={16} /> {file ? "Open another STEP file" : "Open STEP file"}
         </button>
       </div>
@@ -91,7 +92,7 @@ function StepViewer() {
       event.currentTarget.value = "";
     }} />
     {error && <p className="public-step-error" role="alert">{error}</p>}
-    {file && <LocalModel file={file} choosePart clearanceActionHost={clearanceActions} />}
+    {file && <LocalModel file={file} choosePart clearanceActionHost={clearanceActions} openClearance={openingForMove} />}
   </div>;
 }
 

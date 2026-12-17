@@ -19,6 +19,7 @@ interface ModelProps {
   onCompare?: (unit?: ModelUnit) => void;
   choosePart?: boolean;
   clearanceActionHost?: HTMLElement | null;
+  openClearance?: boolean;
 }
 
 export function LocalModel({ file, ...props }: ModelProps) {
@@ -40,7 +41,7 @@ export function LocalModel({ file, ...props }: ModelProps) {
   return <MeasuredModel file={file} model={opened.model} {...props} />;
 }
 
-function MeasuredModel({ file, model, theme, onCompare, choosePart, clearanceActionHost }: ModelProps & { model: OpenedModel }) {
+function MeasuredModel({ file, model, theme, onCompare, choosePart, clearanceActionHost, openClearance }: ModelProps & { model: OpenedModel }) {
   const [info, setInfo] = useState<BomcadViewerLoadDetail>();
   const [selection, setSelection] = useState<BomcadViewerSelectDetail>();
   const [hideOtherParts, setHideOtherParts] = useState(false);
@@ -98,7 +99,8 @@ function MeasuredModel({ file, model, theme, onCompare, choosePart, clearanceAct
     </div>}
     {/\.mesh$/i.test(model.name) && solids.length > 1 &&
       <ModelSpacing name={file.name} load={loadCopy} actionHost={clearanceActionHost}
-        canSaveFitReport={/\.(?:step|stp)$/i.test(file.name)} />}
+        openOnMount={openClearance} canSaveFitReport={/\.(?:step|stp)$/i.test(file.name)} />}
+    {openClearance && info && solids.length === 1 && <p>Choose an assembly to check the clearance between two solids.</p>}
   </>;
 }
 
