@@ -19,7 +19,7 @@ use bomcad_master::{
     ItemRecord, MasterStore, WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
 };
 use bomcad_platform_db::TenantDb;
-use chrono::{NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -186,8 +186,48 @@ struct PlannedKitSlice {
     qty_base: Decimal,
 }
 
+/// What a kit can still draw from one stock position: its free quantity, and when each of its
+/// remaining layers arrived, oldest first.
+#[derive(Debug, Clone)]
+struct Shelf {
+    available: Decimal,
+    arrivals: Vec<(DateTime<Utc>, Decimal)>,
+}
+
+impl Shelf {
+    fn draw(&mut self, mut qty: Decimal) {
+        self.available -= qty;
+        while qty > Decimal::ZERO && !self.arrivals.is_empty() {
+            let layer = &mut self.arrivals[0];
+            let used = qty.min(layer.1);
+            layer.1 -= used;
+            qty -= used;
+            if layer.1 <= Decimal::ZERO {
+                self.arrivals.remove(0);
+            }
+        }
+    }
+}
+
+/// Every position's free stock at the plant, with its layers in the order they arrived.
+fn plant_shelves(ledger: &StockLedger, plant: &PlantId) -> BTreeMap<StockKey, Shelf> {
+    ledger
+        .positions()
+        .filter(|pos| pos.key.plant == *plant && pos.available() > Decimal::ZERO)
+        .map(|pos| {
+            let arrivals = pos.layers.iter()
+                .filter(|layer| layer.remaining_qty > Decimal::ZERO)
+                .map(|layer| (layer.received_at, layer.remaining_qty))
+                .collect();
+            (pos.key.clone(), Shelf { available: pos.available(), arrivals })
+        })
+        .collect()
+}
+
+/// Draws a kit quantity from one storage location oldest stock first, whether or not it carries a
+/// lot, so the build is costed with what arrived first. Stock with no recorded arrival goes last.
 fn try_take_kit_slices_at_sloc(
-    remaining_avail: &mut BTreeMap<StockKey, Decimal>,
+    shelves: &mut BTreeMap<StockKey, Shelf>,
     plant: &PlantId,
     part_id: &PartId,
     bucket: &StockBucket,
@@ -195,10 +235,10 @@ fn try_take_kit_slices_at_sloc(
     lot_opt: Option<&LotId>,
     qty_base: Decimal,
 ) -> Option<Vec<PlannedKitSlice>> {
-    let mut matching_keys: Vec<StockKey> = remaining_avail
+    let matching: Vec<StockKey> = shelves
         .iter()
-        .filter(|(k, v)| {
-            **v > Decimal::ZERO
+        .filter(|(k, shelf)| {
+            shelf.available > Decimal::ZERO
                 && k.plant == *plant
                 && k.part_id == *part_id
                 && k.bucket == *bucket
@@ -207,77 +247,64 @@ fn try_take_kit_slices_at_sloc(
         })
         .map(|(k, _)| k.clone())
         .collect();
-    if matching_keys.is_empty() {
+    let total: Decimal = matching.iter().map(|k| shelves[k].available).sum();
+    if matching.is_empty() || total < qty_base {
         return None;
     }
 
-    if lot_opt.is_none()
-        && let Some(unlotted_key) = matching_keys
-            .iter()
-            .find(|k| k.lot_id.is_none() && k.serial_no.is_none())
-            .cloned()
-        && remaining_avail
-            .get(&unlotted_key)
-            .copied()
-            .unwrap_or(Decimal::ZERO)
-            >= qty_base
-    {
-        if let Some(bal) = remaining_avail.get_mut(&unlotted_key) {
-            *bal -= qty_base;
+    let mut layers: Vec<(DateTime<Utc>, &StockKey, Decimal)> = Vec::new();
+    for key in &matching {
+        let shelf = &shelves[key];
+        let recorded: Decimal = shelf.arrivals.iter().map(|(_, qty)| *qty).sum();
+        layers.extend(shelf.arrivals.iter().map(|(at, qty)| (*at, key, *qty)));
+        if shelf.available > recorded {
+            layers.push((DateTime::<Utc>::MAX_UTC, key, shelf.available - recorded));
         }
-        return Some(vec![PlannedKitSlice {
-            bucket: bucket.clone(),
-            storage_location: sloc.clone(),
-            lot_id: None,
-            serial_no: None,
-            qty_base,
-        }]);
     }
+    layers.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
 
-    matching_keys.sort();
-    let total_avail: Decimal = matching_keys
-        .iter()
-        .filter_map(|k| remaining_avail.get(k).copied())
-        .sum();
-    if total_avail < qty_base {
-        return None;
-    }
-
-    let mut slices = Vec::new();
+    let mut drawn: Vec<(StockKey, Decimal)> = Vec::new();
     let mut rem = qty_base;
-    for key in matching_keys {
+    for (_, key, layer_qty) in layers {
         if rem <= Decimal::ZERO {
             break;
         }
-        let avail = remaining_avail.get(&key).copied().unwrap_or(Decimal::ZERO);
-        let take = rem.min(avail);
+        let so_far = drawn.iter().find(|(k, _)| k == key).map_or(Decimal::ZERO, |(_, qty)| *qty);
+        let take = rem.min(layer_qty).min(shelves[key].available - so_far);
         if take <= Decimal::ZERO {
             continue;
         }
-        if let Some(bal) = remaining_avail.get_mut(&key) {
-            *bal -= take;
+        match drawn.iter_mut().find(|(k, _)| k == key) {
+            Some((_, qty)) => *qty += take,
+            None => drawn.push((key.clone(), take)),
         }
-        slices.push(PlannedKitSlice {
+        rem -= take;
+    }
+
+    Some(drawn.into_iter().map(|(key, qty)| {
+        if let Some(shelf) = shelves.get_mut(&key) {
+            shelf.draw(qty);
+        }
+        PlannedKitSlice {
             bucket: bucket.clone(),
             storage_location: sloc.clone(),
             lot_id: key.lot_id,
             serial_no: key.serial_no,
-            qty_base: take,
-        });
-        rem -= take;
-    }
-    Some(slices)
+            qty_base: qty,
+        }
+    }).collect())
 }
 
 fn best_stocked_sloc_for_part(
-    remaining_avail: &BTreeMap<StockKey, Decimal>,
+    shelves: &BTreeMap<StockKey, Shelf>,
     plant: &PlantId,
     part_id: &PartId,
     bucket: &StockBucket,
     lot_opt: Option<&LotId>,
 ) -> Option<(StorageLocation, Decimal)> {
     let mut by_sloc: BTreeMap<String, Decimal> = BTreeMap::new();
-    for (k, v) in remaining_avail {
+    for (k, shelf) in shelves {
+        let v = &shelf.available;
         if *v <= Decimal::ZERO
             || k.plant != *plant
             || k.part_id != *part_id
@@ -301,7 +328,7 @@ fn best_stocked_sloc_for_part(
 
 #[allow(clippy::too_many_arguments)]
 fn plan_kit_line_slices(
-    remaining_avail: &mut BTreeMap<StockKey, Decimal>,
+    shelves: &mut BTreeMap<StockKey, Shelf>,
     stock: &KitStock,
     plant: &PlantId,
     wbs_id: Option<&WbsId>,
@@ -322,7 +349,7 @@ fn plan_kit_line_slices(
             continue;
         }
         if let Some(slices) = try_take_kit_slices_at_sloc(
-            remaining_avail,
+            shelves,
             plant,
             part_id,
             bucket,
@@ -334,10 +361,10 @@ fn plan_kit_line_slices(
         }
         if allow_auto_sloc
             && let Some((best_sloc, _)) =
-                best_stocked_sloc_for_part(remaining_avail, plant, part_id, bucket, lot_opt)
+                best_stocked_sloc_for_part(shelves, plant, part_id, bucket, lot_opt)
             && best_sloc != *requested_sloc
             && let Some(slices) = try_take_kit_slices_at_sloc(
-                remaining_avail,
+                shelves,
                 plant,
                 part_id,
                 bucket,
@@ -361,17 +388,17 @@ fn plan_kit_line_slices(
     let avail_at_requested: Decimal = candidate_buckets
         .iter()
         .map(|b| {
-            remaining_avail
+            shelves
                 .iter()
-                .filter(|(k, v)| {
-                    **v > Decimal::ZERO
+                .filter(|(k, shelf)| {
+                    shelf.available > Decimal::ZERO
                         && k.plant == *plant
                         && k.part_id == *part_id
                         && k.bucket == *b
                         && k.storage_location == *requested_sloc
                         && lot_opt.is_none_or(|lot| k.lot_id.as_ref() == Some(lot))
                 })
-                .map(|(_, v)| *v)
+                .map(|(_, shelf)| shelf.available)
                 .sum::<Decimal>()
         })
         .max()
@@ -380,7 +407,7 @@ fn plan_kit_line_slices(
     let best_in_plant = if allow_auto_sloc {
         candidate_buckets
             .iter()
-            .filter_map(|b| best_stocked_sloc_for_part(remaining_avail, plant, part_id, b, lot_opt))
+            .filter_map(|b| best_stocked_sloc_for_part(shelves, plant, part_id, b, lot_opt))
             .max_by(|(a_sloc, a_qty), (b_sloc, b_qty)| {
                 a_qty.cmp(b_qty).then_with(|| b_sloc.cmp(a_sloc))
             })
@@ -516,11 +543,7 @@ fn post_wo_issue_movements(
     let ledger = StockLedger::project(db, &order.company)?;
     let materials = MaterialPlan::new(Some(ops), &ledger, policy);
     let mut budgets = BTreeMap::new();
-    let mut remaining_avail: BTreeMap<StockKey, Decimal> = ledger
-        .positions()
-        .filter(|pos| pos.key.plant == order.plant && pos.available() > Decimal::ZERO)
-        .map(|pos| (pos.key.clone(), pos.available()))
-        .collect();
+    let mut shelves = plant_shelves(&ledger, &order.plant);
 
     let mut planned_movements: Vec<(usize, Unit, Vec<PlannedKitSlice>)> =
         Vec::with_capacity(targets.len());
@@ -531,7 +554,7 @@ fn post_wo_issue_movements(
             materials.for_job(wo_id_str, &order.plant, &t.part_id, order.wbs_id.as_ref())
         });
         let slices = plan_kit_line_slices(
-            &mut remaining_avail,
+            &mut shelves,
             stock,
             &order.plant,
             order.wbs_id.as_ref(),
@@ -1472,6 +1495,39 @@ mod tests {
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, day).expect("valid test date")
+    }
+
+    #[test]
+    fn a_kit_draws_the_oldest_stock_first_whether_or_not_it_has_a_lot() {
+        let plant = PlantId::new("P1");
+        let part = PartId::new("PCB");
+        let main = StorageLocation::new("MAIN");
+        let key = |lot: Option<&str>| StockKey::new(
+            CompanyCode::new("US01"), plant.clone(), main.clone(), part.clone(),
+            StockBucket::Unrestricted, lot.map(LotId::new), None,
+        );
+        let at = |day: u32| d(2026, 12, day).and_hms_opt(12, 0, 0).expect("noon").and_utc();
+        let shelf = |layers: &[(u32, i64)]| Shelf {
+            available: layers.iter().map(|(_, qty)| Decimal::from(*qty)).sum(),
+            arrivals: layers.iter().map(|(day, qty)| (at(*day), Decimal::from(*qty))).collect(),
+        };
+        let kit = |shelves: &mut BTreeMap<StockKey, Shelf>, qty: i64| {
+            try_take_kit_slices_at_sloc(shelves, &plant, &part, &StockBucket::Unrestricted, &main, None, Decimal::from(qty))
+                .expect("enough stock")
+                .into_iter()
+                .map(|slice| (slice.lot_id.map(|lot| lot.as_str().to_string()), slice.qty_base))
+                .collect::<Vec<_>>()
+        };
+        let lot = |name: &str, qty: i64| (Some(name.to_string()), Decimal::from(qty));
+        let loose = |qty: i64| (None, Decimal::from(qty));
+
+        let mut received_later = BTreeMap::from([(key(None), shelf(&[(17, 37)])), (key(Some("LOT-PCBA-2601")), shelf(&[(1, 18)]))]);
+        assert_eq!(kit(&mut received_later, 40), vec![lot("LOT-PCBA-2601", 18), loose(22)]);
+        assert_eq!(received_later[&key(None)].available, Decimal::from(15));
+        assert_eq!(kit(&mut received_later, 5), vec![loose(5)]);
+
+        let mut interleaved = BTreeMap::from([(key(None), shelf(&[(1, 5), (20, 10)])), (key(Some("HEAT-88")), shelf(&[(10, 8)]))]);
+        assert_eq!(kit(&mut interleaved, 15), vec![loose(7), lot("HEAT-88", 8)]);
     }
 
     fn seed_company_and_wo(

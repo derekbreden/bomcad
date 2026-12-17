@@ -43,7 +43,7 @@ export async function exerciseProduction(page: Page, server: LiveBomcadServer, o
   expect(quantity(cores, "SP-ENC-01")).toBe(0);
   await button("Complete 20 units").click();
   await expect(build).toContainText("20 units built");
-  await expect(build).toContainText("$1,960.50 materials");
+  await expect(build).toContainText("$1,938.00 materials");
   const movements = await server.apiFetch<{movements: {order_id: string}[]}>(
     "/tenants/telemetry/ledger/movements?company=" + order.company + "&order_id=" + encodeURIComponent(lot) + "&limit=2",
   );
@@ -51,8 +51,8 @@ export async function exerciseProduction(page: Page, server: LiveBomcadServer, o
   await button("Trace material costs").click();
   const costs = build.getByRole("region", {name: "Material costs"});
   await expect(costs).toContainText("−$150.00");
-  await expect(costs).toContainText("+$55.50");
-  await expect(costs).toContainText("−$94.50");
+  await expect(costs).toContainText("+$33.00");
+  await expect(costs).toContainText("−$117.00");
   const bought = await server.apiFetch<{data: {lines: {qty_received: string; work_order_id?: string}[]}}>(
     "/tenants/telemetry/master/purchase-orders/" + encodeURIComponent(purchase),
   );
@@ -64,7 +64,7 @@ export async function exerciseProduction(page: Page, server: LiveBomcadServer, o
   expect(quantity(made, "SP-CORE-01")).toBe(0);
   expect(quantity(made, "SP-CLAMP-01")).toBe(25);
   expect(quantity(made, sku)).toBe(20);
-  expect(Number(made.find(row => row.part_id === sku && row.lot_id === lot)?.total_value)).toBe(1960.5);
+  expect(Number(made.find(row => row.part_id === sku && row.lot_id === lot)?.total_value)).toBe(1938);
   await expect(ship).toBeEnabled();
   await page.screenshot({ path: info.outputPath("built.png") });
   await ship.click();
