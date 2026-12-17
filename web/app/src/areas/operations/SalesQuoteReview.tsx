@@ -137,6 +137,16 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
     }
   };
   const label = stage === "sent" ? "Awaiting reply" : salesQuoteLabel(quote);
+  const canConvert = canOrder && !correction && (!batches.length || (accepted && study))
+    && (!study || (approved && stage === "accepted")) && !confirm;
+  const createOrder = canConvert && (
+    study && !canCreateItem ? <p>A teammate who can add catalog items and create orders can start this build.</p> :
+    <button type="button" className={stage === "accepted" ? "btn btn-primary" : "btn-link"}
+      data-testid={`quote-award-${quote.id}`} onClick={() => onOrder(plant, reference || quote.customerPo || "", checkedDate)}>
+      Create order <ArrowRight size={14}/>
+    </button>
+  );
+  const orderBatch = study && canCreateItem && createOrder ? accepted : undefined;
   const steps = ["draft", "sent", "accepted", "converted"];
   const printable = !live && saved && "html" in saved ? saved : undefined;
   const printCopy = printable && <button type="button" className={browserEstimate ? "btn btn-primary" : "btn"} onClick={() => {
@@ -169,6 +179,13 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
             <FileText size={14}/>{preview ? "View details" : live ? "Preview PDF" : "Preview document"}
           </button>
         </div>
+        {study && orderBatch && <div className="sq-order-handoff">
+          <div>
+            <strong>{orderBatch.qty} {study.unit} · {formatMoney(orderBatch.totalPrice)}</strong>
+            <small>Rev {study.toRevision} approved</small>
+          </div>
+          {createOrder}
+        </div>}
         {correction && <QuoteCorrection quote={quote} change={correction} onOpen={onOpenQuote} onCorrect={canWrite ? onCorrect : undefined}/>}
         {study && original && !correction && <CorrectionTerms original={original} quote={quote} revised={study} price={formatMoney(quote.lines[0].unit_price)}
           total={quote.totalDisplay} shipDate={shipDate || ""} validUntil={quote.validUntil || ""}/>}
@@ -321,7 +338,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
           quote.qtyOptions.flatMap(o => o.batch ? [o.batch] : []) : quote.lines}/>}
         {study && !confirm && <div className="sq-study">
           <strong>{study.partId} · Rev {study.toRevision}</strong>
-          {accepted && <small>Accepted · {accepted.qty} {study.unit} at {formatMoney(accepted.unitPrice)} each · {formatMoney(accepted.totalPrice)}</small>}
+          {accepted && !orderBatch && <small>Accepted · {accepted.qty} {study.unit} at {formatMoney(accepted.unitPrice)} each · {formatMoney(accepted.totalPrice)}</small>}
           <small>Build {study.quantity} {study.unit}{shipDate && " · Requested " + formatShortDate(shipDate, true)}</small>
           {study.evidence?.plate && <PlateLink plate={study.evidence.plate} job={{ qty: study.quantity,
             label: [quote.id, study.evidence.proposedPart, study.partId, "Rev " + study.toRevision].join(" · ") }}/>}
@@ -350,11 +367,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
             ))}
           </section>
         )}
-        {canOrder && !correction && (!batches.length || (accepted && study)) && (!study || (approved && stage === "accepted")) && !confirm && (
-          study && !canCreateItem ? <p>A teammate who can add catalog items and create orders can start this build.</p> :
-          <button className={stage === "accepted" ? "btn btn-primary" : "btn-link"}
-            data-testid={`quote-award-${quote.id}`} onClick={() => onOrder(plant, reference || quote.customerPo || "", checkedDate)}>Create order <ArrowRight size={14}/></button>
-        )}
+        {!orderBatch && createOrder}
         {quote.convertedSoId && <button type="button" className="btn btn-primary" onClick={() => onOpenOrder(quote.convertedSoId!)}>
           Open {quote.convertedSoId} <ArrowRight size={14}/>
         </button>}

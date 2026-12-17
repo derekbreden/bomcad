@@ -194,6 +194,12 @@
 .sq-issue { text-align: center; }
 .sq-document-bar { justify-content: flex-end; gap: 12px; }
 .sq-document-bar .sq-status { margin-right: auto; }
+.sq-order-handoff {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px;
+  padding-block: 2px;
+}
+.sq-order-handoff small { display: block; margin-top: 3px; }
+.sq-order-handoff .btn { min-height: 36px; }
 .sq-paper {
   min-width: 0; padding: clamp(18px, 3.5vw, 52px); border: 1px solid var(--line-default); border-radius: 4px;
   background: var(--bg-ground); box-shadow: 0 3px 9px #0a254009;
@@ -268,6 +274,6 @@
 .sq-summary .sq-reprice { margin-top: 12px; text-align: left; white-space: normal; line-height: 1.4; }
 
 @media print {
-  .sq-summary, .sq-change, .sq-inquiry, .sq-import, .sq-cost { display: none !important; }
+  .sq-summary, .sq-order-handoff, .sq-change, .sq-inquiry, .sq-import, .sq-cost { display: none !important; }
 }
 .sq-shipment { width: 100%; display: grid; gap: 9px; font-size: 13px; white-space: normal; }
