@@ -1,7 +1,7 @@
 import { sampleCompanies } from "../../lib/studios";
 import { printShopCredit, printShopReceipt, shopInvoices } from "../operations/sampleCounter";
 import { inBrowserSample } from "../../lib/browserSample";
-import { sampleWork, useJobs } from "../issues/work";
+import { sampleWork, useJobs, type Job } from "../issues/work";
 import { downloadInvoicePdf } from "./invoicePdf";
 import type { CounterSale } from "../../types/counter";
 import { ReturnSale, remainingOnReceipt } from "./components/ReturnSale";
@@ -104,6 +104,15 @@ interface RichInvoiceRow extends Omit<DemoInvoice, "status"> {
   customerDocument?: CustomerDocument;
   taxAmount?: string;
   paymentLinkUrl?: string;
+}
+
+function invoiceVisitDates(visits: Job[]) {
+  const [first, second, ...otherDates] = [...new Set(visits.map(({visit}) => visit.visit_date))].sort();
+  if (!first) return "";
+  if (!second) return `Visit ${formatShortDate(first, true)}`;
+  if (otherDates.length) return `Visit ${formatShortDate(first, true)} + ${otherDates.length + 1} more dates`;
+  const differentYears = first.slice(0, 4) !== second.slice(0, 4);
+  return `Visits ${formatShortDate(first, differentYears)} and ${formatShortDate(second, true)}`;
 }
 
 function creditMemoActivity(memo: RichInvoiceRow, currency: string) {
@@ -494,6 +503,21 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
     });
   };
   const jobs = useJobs((!shop && subtab === "invoices") || (service && (subtab === "batch" || subtab === "visits")));
+  const jobsByInvoice = useMemo(() => {
+    const linked = new Map<string, Job[]>();
+    for (const job of Array.isArray(jobs.data) ? jobs.data : []) {
+      const invoiceId = job.visit.billed_invoice_id;
+      if (!invoiceId) continue;
+      const existing = linked.get(invoiceId);
+      if (existing) existing.push(job);
+      else linked.set(invoiceId, [job]);
+    }
+    return linked;
+  }, [jobs.data]);
+  const invoiceVisits = useCallback((invoice: RichInvoiceRow) => {
+    if (!invoice.customerId) return [];
+    return jobsByInvoice.get(invoice.id)?.filter(({ visit }) => visit.customer_id === invoice.customerId) ?? [];
+  }, [jobsByInvoice]);
   const routesQuery = useQuery({
     queryKey: ["books-routes", activeTenant],
     queryFn: () => bomcadApi.booksOp<LiveServiceRouteRaw[]>(activeTenant, "books.service.routes.list", {}),
@@ -606,8 +630,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
       setPostedInvoiceId(inv.id);
       return;
     }
-    const visits = jobs.data?.filter(({ visit }) =>
-      visit.billed_invoice_id === inv.id && visit.customer_id === inv.customerId) ?? [];
+    const visits = invoiceVisits(inv);
     const memo = parseDecimal(inv.total) < 0;
     const exchange = inv.status === "Exchanged";
     const replacement = canSell && memo && inv.status === "Credit available" && inv.issueDate <= todayIsoDate() &&
@@ -721,7 +744,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
         }] : []),
       ],
     });
-  }, [activeTenant, clearInspected, inspect, shop, jobs.data, jobs.isLoading, liveAuthenticated, openRecord, handleDownloadInvoicePdf, receiptActions, returnAction, invoices, resolvedCompanyMeta.currency, canSell, company, returned, openShelf]);
+  }, [activeTenant, clearInspected, inspect, shop, invoiceVisits, jobs.isLoading, liveAuthenticated, openRecord, handleDownloadInvoicePdf, receiptActions, returnAction, invoices, resolvedCompanyMeta.currency, canSell, company, returned, openShelf]);
   useEffect(() => {
     if (!postedInvoiceId || invoicesQuery.isFetching || invoicesQuery.isLoading || jobs.isLoading || (!liveAuthenticated && !inBrowserSample)) return;
     const posted = invoices.find((inv) => inv.id === postedInvoiceId);
@@ -879,15 +902,19 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
       {
         accessorKey: "dueDate",
         header: "Date",
-        cell: ({ row }) => (
-          <div className="date-cell">
-            {!row.original.counterSale && parseDecimal(row.original.total) > 0 &&
-              <div className="mono date-cell">Due {formatShortDate(row.original.dueDate, true)}</div>}
-            <div className="mono date-cell" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-              Issued {formatShortDate(row.original.issueDate, true)}
+        cell: ({ row: { original: invoice } }) => {
+          const visitDates = invoiceVisitDates(invoiceVisits(invoice));
+          return (
+            <div className="date-cell">
+              {visitDates && <div style={{ whiteSpace: "normal" }}>{visitDates}</div>}
+              {!invoice.counterSale && parseDecimal(invoice.total) > 0 &&
+                <div className="mono date-cell">Due {formatShortDate(invoice.dueDate, true)}</div>}
+              <div className="mono date-cell" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                Issued {formatShortDate(invoice.issueDate, true)}
+              </div>
             </div>
-          </div>
-        ),
+          );
+        },
       },
       {
         accessorKey: "balanceDue",
@@ -1040,7 +1067,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
         },
       },
     ],
-    [handleDownloadInvoicePdf, receiptActions, shop, counter, liveAuthenticated, isAgFarm, canPostCashReceipt, canIssueCreditNote, accounts, returnAction, resolvedCompanyMeta.currency],
+    [handleDownloadInvoicePdf, receiptActions, shop, counter, liveAuthenticated, isAgFarm, canPostCashReceipt, canIssueCreditNote, accounts, returnAction, resolvedCompanyMeta.currency, invoiceVisits],
   );
 
   return (

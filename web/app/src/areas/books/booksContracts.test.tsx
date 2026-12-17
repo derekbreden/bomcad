@@ -1024,6 +1024,51 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     expect(requests[1]).toEqual({ ...requests[0], preview: false, reviewed_invoices: [invoice] });
   });
 
+  it("shows billed visit dates on the matching invoice and keeps the due and issued dates", async () => {
+    const oakridge = {
+      customer_id: "CUST-OAKRIDGE", customer_name: "Oakridge Dental Plaza", grand_total: "220.00",
+    };
+    const invoices = [
+      { ...oakridge, invoice_id: "INV-VISIT", date: "2026-12-16", due_date: "2026-12-31" },
+      { ...oakridge, invoice_id: "INV-MULCH", date: "2026-12-13", due_date: "2026-12-28", grand_total: "680.00" },
+      { ...oakridge, invoice_id: "INV-BATCH", date: "2027-01-04", due_date: "2027-01-19" },
+    ];
+    const visits = [
+      { visit_id: "VIS-1", customer_id: oakridge.customer_id, visit_date: "2026-12-11", billed_invoice_id: "INV-VISIT" },
+      { visit_id: "VIS-2", customer_id: "CUST-OTHER", visit_date: "2026-12-10", billed_invoice_id: "INV-MULCH" },
+      { visit_id: "VIS-3", customer_id: oakridge.customer_id, visit_date: "2026-12-12" },
+      { visit_id: "VIS-4", customer_id: oakridge.customer_id, visit_date: "2027-01-02", billed_invoice_id: "INV-BATCH" },
+      { visit_id: "VIS-5", customer_id: oakridge.customer_id, visit_date: "2026-12-29", billed_invoice_id: "INV-BATCH" },
+      { visit_id: "VIS-6", customer_id: oakridge.customer_id, visit_date: "2027-01-02", billed_invoice_id: "INV-BATCH" },
+    ];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+      const path = new URL(String(input), "http://localhost").pathname;
+      if (path.endsWith("/books/op/books.invoices.list")) return jsonResp({ ok: true, data: invoices });
+      if (path.endsWith("/books/op/books.service.jobs.list")) {
+        return jsonResp({ ok: true, data: visits.map(visit => ({
+          visit: { ...visit, route_id: "RT-1", status: "completed" }, issues: [], total: "220.00",
+        })) });
+      }
+      return jsonResp({ ok: true, data: [] });
+    });
+
+    renderLiveView("greenline-lawn", "local_service", <MoneyInView offlineSync={makeMockOfflineSync()} />);
+    fireEvent.click(await screen.findByTestId("tab-money-in-invoices"));
+
+    const service = within(await screen.findByRole("row", { name: /INV-VISIT/ }));
+    expect(await service.findByText("Visit Dec 11, 2026")).toBeVisible();
+    expect(service.getByText("Due Dec 31, 2026")).toBeVisible();
+    expect(service.getByText("Issued Dec 16, 2026")).toBeVisible();
+
+    const mulch = within(screen.getByRole("row", { name: /INV-MULCH/ }));
+    expect(mulch.queryByText(/^Visits? /)).not.toBeInTheDocument();
+    expect(mulch.getByText("Due Dec 28, 2026")).toBeVisible();
+    expect(mulch.getByText("Issued Dec 13, 2026")).toBeVisible();
+
+    const batch = within(screen.getByRole("row", { name: /INV-BATCH/ }));
+    expect(batch.getByText("Visits Dec 29, 2026 and Jan 2, 2027")).toBeVisible();
+  });
+
   it("AssetsLoansTaxView posts payroll as the payroll import takes it, shows each loan's current balance and lists a farm's open CCC loans with its loans", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
