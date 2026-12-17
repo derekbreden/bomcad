@@ -1,8 +1,9 @@
 import React, { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Edit3, Plus, Search, UserCheck, Users } from "lucide-react";
+import { Edit3, Plus, Printer, Search, UserCheck, Users } from "lucide-react";
 import { bomcadApi } from "../../../api/client";
 import { DrawerModal } from "../../../components/DrawerModal";
+import { MailingLabels } from "../../../components/MailingLabels";
 import { countOf, paymentTermsLabel } from "../../../lib/format";
 import { getProfileConfig } from "../../../lib/profiles";
 import { useAppState } from "../../../state/AppStateContext";
@@ -183,6 +184,7 @@ export function ContactsBookPanel({ kind, title }: ContactsBookPanelProps) {
   );
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [editing, setEditing] = useState<MasterContactItem | null>(null);
+  const [labels, setLabels] = useState(false);
 
   // Form fields
   const [code, setCode] = useState("");
@@ -220,6 +222,9 @@ export function ContactsBookPanel({ kind, title }: ContactsBookPanelProps) {
         .includes(q),
     );
   }, [contacts, search]);
+  const addresses = useMemo(() => filtered.map((c) => ({
+    name: c.name, street: c.street, city: c.city, state: c.state, postalCode: c.postalCode,
+  })), [filtered]);
 
   const openAdd = () => {
     setEditing(null);
@@ -424,6 +429,12 @@ export function ContactsBookPanel({ kind, title }: ContactsBookPanelProps) {
               data-testid={`contacts-search-${kind}`}
             />
           </div>
+          {filtered.length > 0 && (
+            <button type="button" className="btn" onClick={() => setLabels(true)} data-testid={`contacts-labels-btn-${kind}`}>
+              <Printer size={13} />
+              <span>Print labels</span>
+            </button>
+          )}
           <button
             type="button"
             className="btn btn-primary"
@@ -803,6 +814,7 @@ export function ContactsBookPanel({ kind, title }: ContactsBookPanelProps) {
           )}
         </form>
       </DrawerModal>
+      {labels && <MailingLabels addresses={addresses} onClose={() => setLabels(false)} />}
     </div>
   );
 }
