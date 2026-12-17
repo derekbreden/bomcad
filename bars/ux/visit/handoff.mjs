@@ -32,10 +32,11 @@ export const outsidePaidPlacement = visit => Boolean(visit.paidSearch) && !usedA
     visit.sponsoredOffers?.some(offer => matchesSponsoredOffer(offer, search.query)));
 
 const circumstances = ["today", "query", "enough", "fallback"];
+const holding = ({ brought }) => JSON.stringify([(brought?.files ?? []).map(({ name, place }) => [name, place]), brought?.link]);
 
 export function sameQuestion(a, b) {
   return a.person === b.person && a.entry === b.entry && a.kind === "reader" && b.kind === "reader" &&
-    circumstances.every(key => a.intent[key] === b.intent[key]);
+    circumstances.every(key => a.intent[key] === b.intent[key]) && holding(a) === holding(b);
 }
 
 export function repeat(previous, dir, out, paid = false) {

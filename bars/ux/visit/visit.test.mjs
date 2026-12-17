@@ -6,9 +6,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { digest, prepare } from "./build.mjs";
 import { results, origin, search, searchPage, download, readSearchCapture, readSponsoredOffer, recordedSearchCaptures } from "./search.mjs";
-import { finding, report } from "./report.mjs";
+import { finding, readVisit, report } from "./report.mjs";
 import { brief, handoff, repeat, sameQuestion, stopAt } from "./handoff.mjs";
 import { Preview } from "./desktop.mjs";
+import { bring, situation } from "./files.mjs";
 import { pdfViewer } from "./pdf.mjs";
 import { accepts } from "./picker.mjs";
 import { Room } from "./room.mjs";
@@ -20,8 +21,17 @@ function folder(t) {
 }
 
 function studyRoom(t, extra = {}) {
-  return Object.assign(Object.create(Room.prototype), { dir: folder(t), state: { saved: [], problems: [] } }, extra);
+  return Object.assign(Object.create(Room.prototype),
+    { dir: folder(t), state: { brought: { files: [] }, saved: [], problems: [] } }, extra);
 }
+
+function newRoom(t, options, mode = "Browser") {
+  const home = folder(t);
+  writeFileSync(join(home, "build.json"), JSON.stringify({ mode }));
+  return new Room(folder(t), home, options);
+}
+
+const customers = join(import.meta.dirname, "../files/customers.xlsx");
 
 function downloaded(name, url, bytes) {
   return { url: () => url, cancel: async () => {}, suggestedFilename: () => name,
@@ -317,6 +327,51 @@ test("An accept list admits a file by its extension or type, as the browser read
   ]) assert.equal(accepts(accept, name), admitted, accept + " · " + name);
 });
 
+test("A fresh visit can start with customers.xlsx in the reader's files", async t => {
+  const spreadsheet = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+  assert.deepEqual(bring({ scenario: { files: ["customers.xlsx"] }, place: "Files" }),
+    { files: [{ name: "customers.xlsx", place: "Files", path: customers }] });
+  assert.throws(() => bring({ scenario: { files: ["../visit.mjs"] }, place: "Files" }), /bars\/ux\/files/);
+  assert.throws(() => bring({ paths: [join(folder(t), "customers.xlsx")], place: "Documents" }), /No file to bring/);
+  const brought = bring({ paths: [customers], place: "Documents" });
+  assert.equal(situation(brought), "Your files: customers.xlsx in Documents.");
+
+  const room = newRoom(t, { brought });
+  assert.deepEqual(room.state.brought, { files: [{ name: "customers.xlsx", place: "Documents", path: "files/1/customers.xlsx" }] });
+  assert.deepEqual(readFileSync(join(room.dir, "files/1/customers.xlsx")), readFileSync(customers));
+  const chooser = chooserOn(room, "opening-stock/");
+  await chooser.open(".csv,.tsv,text/csv,text/tab-separated-values");
+  assert.equal(room.notice, "None of your files can be chosen here.");
+  assert.equal(room.documentLimit, undefined);
+  assert.match((await chooser.browse()).body, /<h2>Documents<\/h2><ul><li><span aria-disabled="true">customers\.xlsx<\/span>/);
+  await room.act("key Escape");
+  await room.finishFilePicker();
+
+  await chooser.open(".csv,.xlsx," + spreadsheet);
+  assert.match((await chooser.browse()).body, /<h2>Documents<\/h2><ul><li><a href="[^"]+">customers\.xlsx<\/a>/);
+  await room.act("choose customers.xlsx");
+  await room.finishFilePicker();
+  assert.deepEqual(chooser.supplied, [{ name: "customers.xlsx", mimeType: spreadsheet, buffer: readFileSync(customers) }]);
+  assert.equal(room.notice, "Selected customers.xlsx");
+});
+
+test("A repeat starts with the files the earlier reader brought, not the ones they saved", async t => {
+  const first = newRoom(t, { brought: bring({ paths: [customers], place: "Files" }) });
+  const site = new URL(origin).origin;
+  await first.keepDownload(downloaded("Russo labels.pdf", "blob:" + site + "/labels", "%PDF labels"), site);
+  first.save();
+  const earlier = { visit: readVisit(first.dir), dir: first.dir };
+  assert.deepEqual(earlier.visit.saved.map(({ name, place }) => [name, place]), [["Russo labels.pdf", "Downloads"]]);
+
+  const repeated = bring({ earlier, place: "Documents" });
+  assert.deepEqual(repeated, { files: [{ name: "customers.xlsx", place: "Files", path: join(first.dir, "files/1/customers.xlsx") }] });
+  const next = newRoom(t, { brought: repeated });
+  assert(sameQuestion({ ...visit, ...earlier.visit }, { ...visit, ...next.state }));
+  assert.deepEqual(next.files.map(file => file.name), ["customers.xlsx"]);
+  rmSync(join(first.dir, "files/1"), { recursive: true });
+  assert.throws(() => bring({ earlier, place: "Files" }), /no longer has customers\.xlsx/);
+});
+
 test("Captured searches preserve a refinement and the choice to leave", async t => {
   const path = join(folder(t), "capture.json");
   const original = {
@@ -577,6 +632,11 @@ test("Only the same starting circumstances compare", () => {
   }
   for (const different of [{ person: "Jerry" }, { entry: "match" }, { kind: "script" }])
     assert(!sameQuestion(visit, { ...visit, ...different }));
+  const holding = { ...visit, brought: { files: [{ name: "customers.xlsx", place: "Documents", path: "files/1/customers.xlsx" }] } };
+  assert(sameQuestion(visit, { ...visit, brought: { files: [] } }));
+  assert(sameQuestion(holding, { ...holding, brought: { files: [{ ...holding.brought.files[0], path: "files/3/customers.xlsx" }] } }));
+  assert(!sameQuestion(visit, holding));
+  assert(!sameQuestion(holding, { ...holding, brought: { files: [{ ...holding.brought.files[0], place: "Files" }] } }));
 });
 
 test("Exits, samples, assisted work, broken controls and scripts stay distinct", () => {

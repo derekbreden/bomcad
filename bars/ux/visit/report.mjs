@@ -6,6 +6,8 @@ import { decisionFrame, handoff, keepFirst, lost, outsidePaidPlacement, sameQues
 export function readVisit(dir) {
   const { sponsoredOffer, ...visit } = JSON.parse(readFileSync(join(dir, "visit.json")));
   visit.sponsoredOffers ??= sponsoredOffer ? [sponsoredOffer] : [];
+  visit.brought ??= { files: [] };
+  visit.saved ??= [];
   for (const [i, frame] of visit.frames.entries()) {
     if (frame.file !== (i + 1) + ".png" || !existsSync(join(dir, frame.file)))
       throw Error("Missing or invalid screen " + (i + 1));
@@ -63,6 +65,10 @@ function column(v, title, path, priority) {
     return `<aside>${label} ${position} · ${html(choice.title)}</aside>`;
   });
   const pathTo = f => html([path, f.file].filter(Boolean).join("/"));
+  const held = (label, files, where) => files.length ? `<aside>${label} · ${files.map(file => {
+    const href = html([path, ...file.path.split("/").map(encodeURIComponent)].filter(Boolean).join("/"));
+    return `<a href="${href}">${html(file.name)}</a>${where ? " in " + html(file.place) : ""}`;
+  }).join(" · ")}</aside>` : "";
   const first = frames.find(f => f.downloaded);
   const app = frames.find(f => f.surface === build.mode);
   const assisted = app && build.mode === "Preview" && build.launch !== "browser";
@@ -97,6 +103,7 @@ function column(v, title, path, priority) {
       ${offerTerms.join("")}
       ${searchLabels.join("")}
       ${choices.join("")}
+      ${held("Brought", v.brought.files, true)}${held("Saved", v.saved, false)}
       ${conditional ? `<aside><strong>Conditional</strong> · ${html(priority.gaps.join(" "))}</aside>` : ""}
     </div>
     <nav>${points.map(f => button(f, label(f))).join('<span>›</span>')}</nav>

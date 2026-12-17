@@ -72,6 +72,25 @@ side by side and link to the earlier pictures, so keep the evidence directories 
   failure to the product. A sample, a guided continuation and a verified personal record answer
   different questions.
 
+## Starting with the reader's files
+
+A person often arrives holding a file of their own: the spreadsheet they keep their customers
+in, or a PDF someone sent. Pass `--file PATH` once for each file, or list names under `files`
+in a [scenario](../scenarios.json) to take them from [the shared files](../files). The reader
+is told they keep them in Documents on a Mac or in Files on a phone. Study Files offers each
+one wherever a page's input accepts it. `--again` gives the next reader the same files.
+
+```sh
+node bars/ux/visit.mjs Ray --phone --file bars/ux/files/customers.xlsx
+```
+
+[customers.xlsx](../files/customers.xlsx) holds 24 customers as Excel saved them. Three ZIP
+codes start with zero and are stored as numbers formatted `00000`. Two customers share a name
+at different addresses, one row has no job, and the last visits are Excel date serial numbers.
+
+When a reader holds no file a page accepts, they meet the chooser as they would on their
+own device. Only a reader who brought no files of their own is recorded as a study limit.
+
 ## Replaying a live search
 
 Use `--live-search BROWSER` to capture during a visit. Select your Mac’s Chrome from

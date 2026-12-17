@@ -5,6 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { prepare } from "./build.mjs";
+import { situation } from "./files.mjs";
 import { brief, handoff } from "./handoff.mjs";
 
 const here = import.meta.dirname;
@@ -45,7 +46,8 @@ async function read(work, home, dir, profile, study, signal) {
   const device = study.phone
     ? "You’re on your phone today. Follow the download choice as far as you would on your phone."
     : "You’re on your own Mac today.";
-  const prompt = device + "\n\n" + readFileSync(join(here, "prompt.md"), "utf8") + "\n## " + profile +
+  const prompt = [device, situation(study.brought)].filter(Boolean).join("\n") + "\n\n" +
+    readFileSync(join(here, "prompt.md"), "utf8") + "\n## " + profile +
     (intent ? "\nToday's circumstances\n" + JSON.stringify(intent) : "");
   const agent = spawn("codex", ["exec", "--ephemeral", "--skip-git-repo-check", "--trust", "--json", "-"],
     { cwd, env: { PATH: process.env.PATH, HOME: homedir(), TMPDIR: tmpdir(),
@@ -70,7 +72,7 @@ async function read(work, home, dir, profile, study, signal) {
 }
 
 export async function visit(person, { out, entry = "match", intent, series, searchCaptures, searchBrowser, sponsoredOffers,
-  scenario, earlier, fixture, mac = true, phone = false, pinnedSite }) {
+  scenario, earlier, fixture, mac = true, phone = false, pinnedSite, brought = { files: [] } }) {
   const profile = people[names.indexOf(person)];
   if (!fixture && !profile) throw Error("Choose " + names.join(", "));
   const started = Date.now();
@@ -86,7 +88,8 @@ export async function visit(person, { out, entry = "match", intent, series, sear
     const build = await prepare(home, mac, site => {
       console.log("Site and trial ready in " + site.browseMs + " ms");
       if (!fixture) {
-        reader = read(work, home, dir, profile, { person, entry, intent, searchCaptures, searchBrowser, sponsoredOffers, started, phone }, controller.signal);
+        reader = read(work, home, dir, profile,
+          { person, entry, intent, searchCaptures, searchBrowser, sponsoredOffers, started, phone, brought }, controller.signal);
         reader.catch(() => controller.abort());
       }
     }, phone, pinnedSite);

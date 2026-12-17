@@ -3,7 +3,7 @@ import { Room } from "./room.mjs";
 import { download, origin } from "./search.mjs";
 
 export async function check(dir, home) {
-  const room = new Room(dir, home, "home");
+  const room = new Room(dir, home, { entry: "home" });
   room.state.kind = "script";
   const click = async locator => {
     await locator.scrollIntoViewIfNeeded();

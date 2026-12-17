@@ -1,5 +1,5 @@
 import { chromium } from "../../../web/app/node_modules/playwright/index.mjs";
-import { createReadStream, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, createReadStream, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { basename, join, resolve, sep } from "node:path";
@@ -30,7 +30,7 @@ function asset(base, url) {
 }
 
 export class Room {
-  constructor(dir, home, entry = "match", searchCaptures = [], liveSearch, sponsoredOffers = []) {
+  constructor(dir, home, { entry = "match", searchCaptures = [], liveSearch, sponsoredOffers = [], brought = { files: [] } } = {}) {
     this.dir = dir;
     this.home = home;
     this.entry = entry;
@@ -41,7 +41,12 @@ export class Room {
     this.phone = this.build.mode === "Browser";
     if (!this.phone) this.desktop = this.build.mode === "Mac" ? new Desktop(home) : new Preview(home);
     const paidSearch = sponsoredOffers.length > 0 || searchCaptures.some(hasProposedAd);
-    this.state = { frames: [], entry, build: this.build, problems: [], sponsoredOffers, saved: [],
+    const files = brought.files.map(({ path, ...file }) => {
+      const kept = this.fileSlot(file.name);
+      copyFileSync(path, join(dir, kept));
+      return { ...file, path: kept };
+    });
+    this.state = { frames: [], entry, build: this.build, problems: [], sponsoredOffers, brought: { ...brought, files }, saved: [],
       ...(paidSearch ? { paidSearch } : {}) };
     this.started = performance.now();
   }
@@ -51,7 +56,7 @@ export class Room {
   }
 
   get files() {
-    return this.state.saved;
+    return [...this.state.brought.files, ...this.state.saved];
   }
 
   // Each file the reader holds gets its own numbered folder in the visit's evidence, under its own name.
@@ -183,7 +188,7 @@ export class Room {
     await showFiles(this.filePicker);
     if (![...choices.values()].some(file => file.accepted)) {
       this.notice = "None of your files can be chosen here.";
-      this.documentLimit = "The reader held no file this chooser accepts.";
+      if (!this.state.brought.files.length) this.documentLimit = "The reader brought no files of their own.";
     }
   }
 
