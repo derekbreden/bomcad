@@ -20,20 +20,23 @@ function base64(text: string) {
   return btoa(binary);
 }
 
-/** The definition with the record attached and the code, its words and its link on every page. */
+/**
+ * The definition with the record attached and, given a link, the code, its words and the link on
+ * every page. Work that mustn't travel in an address, such as bank rows, is attached alone.
+ */
 export function carryWork<Fields>(
   definition: Omit<TDocumentDefinitions, "pageMargins"> & { pageMargins: [number, number, number, number] },
   kind: WorkKind<Fields>,
   work: KeptWork<Fields>,
-  link: string,
+  link?: string,
 ): TDocumentDefinitions {
   const name = work.id + ".bomcad.json";
   const files = {
     ...definition.files,
     [name]: { src: "data:application/json;base64," + base64(workFile(work)), name, description: `Editable ${kind.noun} ${work.id}` },
   };
-  const code = qrCode(link);
-  if (!code) return { ...definition, files };
+  const code = link && qrCode(link);
+  if (!link || !code) return { ...definition, files };
   const [left, top, right, bottom] = definition.pageMargins;
   const side = (code.size + 8) * modulePoints;
   const words = codeWords(kind.noun, link);

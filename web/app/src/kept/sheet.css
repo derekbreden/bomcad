@@ -1,0 +1,39 @@
+.sheet {
+  font: 15px/1.55 system-ui, sans-serif;
+  overflow-wrap: anywhere;
+}
+.sheet small { color: var(--ink-secondary, #3c4d5e); }
+.sheet h2 {
+  margin: 8px 0 10px;
+  color: var(--accent-ink, #095d56);
+  font-size: 23px;
+  font-weight: 650;
+  line-height: 1.22;
+}
+.sheet h3 { margin: 22px 0 6px; font-size: 15px; }
+.sheet p { margin: 4px 0; }
+.sheet .sheet-text { white-space: pre-line; }
+.sheet-figures { margin: 16px 0 0; }
+.sheet-figures div {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--line-default, #d0d9e4);
+}
+.sheet-figures dt { margin: 0; }
+.sheet-figures dd { margin: 0; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.sheet-figures .sheet-strong { font-weight: 650; }
+.sheet-table { overflow-x: auto; }
+.sheet table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.sheet td, .sheet th {
+  border-bottom: 1px solid var(--line-default, #d0d9e4);
+  padding: 7px 5px;
+  text-align: left;
+  vertical-align: top;
+}
+.sheet .sheet-number { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+@media print {
+  .sheet .sheet-table { overflow: visible; }
+  .sheet tr, .sheet-figures div { break-inside: avoid; }
+}

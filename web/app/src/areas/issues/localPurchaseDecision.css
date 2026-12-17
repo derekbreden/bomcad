@@ -10,8 +10,5 @@
 .local-purchase-pair { display: grid; gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .local-purchase-summary { display: flex; flex-wrap: wrap; gap: 6px 20px; padding: 10px 0; border-block: 1px solid var(--line-default); }
 .local-purchase-over { color: var(--warn-ink); }
-.local-purchase .btn-primary { justify-self: start; min-height: 44px; }
-.local-purchase-saved { margin: 0; overflow-wrap: anywhere; }
-.local-purchase-start { display: grid; gap: 6px; justify-items: start; }
-.local-purchase-start p { margin: 0; }
-.local-purchase-start p[role="alert"] { color: var(--warn-ink); }
+.local-purchase-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.local-purchase-actions .btn { min-height: 44px; }
