@@ -37,6 +37,34 @@ describe("Bomcad", () => {
     await clearOfflineQueue();
   });
 
+  it("waits for the company before showing a workspace link's destination", async () => {
+    window.history.replaceState({}, "", "/?route=operations%2Forders&start=sales&studio=sales");
+    let finishCompanyList!: (response: Response) => void;
+    const companyList = new Promise<Response>(resolve => { finishCompanyList = resolve; });
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+      const path = new URL(String(input), "http://localhost").pathname;
+      if (path === "/api/status") return jsonResp({ ok: true, data: { status: "ok" } });
+      if (path === "/api/auth/me") return jsonResp({ ok: true, data: { email: "owner@example.test" } });
+      if (path === "/api/tenants") return companyList;
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    renderApp();
+    await waitFor(() => expect(fetch.mock.calls.some(([url]) => String(url).endsWith("/api/tenants"))).toBe(true));
+    expect(screen.getByText("Opening workspace…")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Open navigation for Apex/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open Command Palette" })).not.toBeInTheDocument();
+
+    await act(async () => {
+      finishCompanyList(jsonResp({ ok: true, data: { tenants: [{
+        slug: "midwest-live", legal_name: "Midwest Hydraulic Controls", business_profile: "enterprise_mfg",
+        companies: ["US01"], has_hana_sandbox: false,
+      }] } }));
+    });
+    expect(await screen.findByRole("button", { name: "Open navigation for Midwest Hydraulic Controls" })).toBeVisible();
+    expect(screen.queryByText("Opening workspace…")).not.toBeInTheDocument();
+  });
+
   it("offers five studios, a contextual inspector and independent theme and density controls", () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline preview"));
     renderApp();

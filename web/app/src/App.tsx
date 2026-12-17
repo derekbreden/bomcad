@@ -108,6 +108,9 @@ function WorkspaceShell() {
   } = useAppState();
 
   const [backupRestoreOpen, setBackupRestoreOpen] = useState(false);
+  const [openingWorkspace, setOpeningWorkspace] = useState(
+    () => !inBrowserSample && Boolean(new URLSearchParams(window.location.search).get("route")?.trim()),
+  );
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window === "undefined" ? 1280 : window.innerWidth,
   );
@@ -251,7 +254,9 @@ function WorkspaceShell() {
         setIsLiveServerConnected(true);
       }
     };
-    void bootstrap();
+    void bootstrap().finally(() => {
+      if (openingWorkspace && !cancelled) setOpeningWorkspace(false);
+    });
     return () => {
       cancelled = true;
     };
@@ -319,7 +324,7 @@ function WorkspaceShell() {
 
   const showAuthGate = isLiveServerConnected && !authUser;
   const showOnboardingGate = isLiveServerConnected && Boolean(authUser) && tenants.length === 0;
-  const isColdStartGate = showAuthGate || showOnboardingGate;
+  const isColdStartGate = openingWorkspace || showAuthGate || showOnboardingGate;
 
   const isMobileOverlayActive = !isColdStartGate && viewportWidth <= 780 && sidebarOpen;
   const isInspectorOverlayActive = !isColdStartGate && inspectorOpen;
@@ -350,7 +355,9 @@ function WorkspaceShell() {
             onOpenBackupRestore={() => setBackupRestoreOpen(true)}
           />
           <main key={activeTenant} className={`main-pane${isFullBleedStudio ? " main-pane--studio" : ""}`} tabIndex={-1}>
-            {showAuthGate ? (
+            {openingWorkspace ? (
+              <div className="card-body cell-muted" role="status">Opening workspace…</div>
+            ) : showAuthGate ? (
               <WelcomeSetupView mode="auth" />
             ) : showOnboardingGate ? (
               <WelcomeSetupView mode="onboarding" />
@@ -383,7 +390,7 @@ function WorkspaceShell() {
           onClose={() => setBackupRestoreOpen(false)}
         />
       )}
-      {!inBrowserSample && <CommandPalette onOpenBackupRestore={() => setBackupRestoreOpen(true)} />}
+      {!openingWorkspace && !inBrowserSample && <CommandPalette onOpenBackupRestore={() => setBackupRestoreOpen(true)} />}
       <CreateTenantModal />
       <AuthModal />
       <AgentConnectModal />
