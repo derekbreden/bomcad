@@ -9,21 +9,23 @@ const sharesBySheet = () => typeof navigator.share === "function" && window.matc
 
 /**
  * The link for someone else and its code: the share sheet on a phone, the link copied on a
- * computer, and the code shown large for someone in the room.
+ * computer, and the code shown large for someone in the room. Work nobody in the room could open
+ * on a phone, such as a fit check whose model stays on a computer, shares its link alone.
  */
-export function ShareWork({ link, title, subtitle, noun, codeOpen, onCodeOpen }: {
+export function ShareWork({ link, title, subtitle, noun, code: offersCode = true, codeOpen, onCodeOpen }: {
   link?: string;
   /** What the person calls this work, such as the job. */
   title: string;
   subtitle?: string;
   noun: string;
+  code?: boolean;
   codeOpen: boolean;
   onCodeOpen: (open: boolean) => void;
 }) {
   const [copied, setCopied] = useState(false);
   const [manual, setManual] = useState(false);
   const sheet = sharesBySheet();
-  const code = link ? qrCode(link) : undefined;
+  const code = link && offersCode ? qrCode(link) : undefined;
   useEffect(() => {
     setCopied(false);
     setManual(false);
@@ -56,11 +58,13 @@ export function ShareWork({ link, title, subtitle, noun, codeOpen, onCodeOpen }:
     {code && <button type="button" className="btn" aria-label="QR code" onClick={() => onCodeOpen(true)}>
       <QrCode size={15} /><span className="kept-wide"> QR code</span>
     </button>}
-    {codeOpen && code && link && <DrawerModal open variant="modal" width="sm" title={title} subtitle={subtitle}
+    {codeOpen && link && (code || manual) && <DrawerModal open variant="modal" width="sm" title={title} subtitle={subtitle}
       onClose={() => onCodeOpen(false)} footer={action}>
       <figure className="kept-code">
-        <div dangerouslySetInnerHTML={{ __html: qrSvg(code) }} />
-        <figcaption>{codeWords(noun, link).title}<br /><small>{codeWords(noun, link).address}</small></figcaption>
+        {code && <>
+          <div dangerouslySetInnerHTML={{ __html: qrSvg(code) }} />
+          <figcaption>{codeWords(noun, link).title}<br /><small>{codeWords(noun, link).address}</small></figcaption>
+        </>}
         {manual && <label className="sq-field">Select and copy the link
           <input className="input" readOnly autoFocus value={link} onFocus={event => event.currentTarget.select()} />
         </label>}

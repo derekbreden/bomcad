@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Download, Ruler } from "lucide-react";
 import { bomcadApi } from "../../api/client";
@@ -38,9 +38,11 @@ interface Props {
   initialMovingSolid?: string;
   load: () => Promise<ArrayBuffer>;
   actionHost?: HTMLElement | null;
-  canSaveFitReport?: boolean;
+  /** What a model opened on this device offers beside its clearance, such as its fit report. */
+  fitActions?: ReactNode;
   openOnMount?: boolean;
-  onChange?: (text: string | null, record?: LayoutRecord) => void;
+  /** The clearance as words, the moved layout and the clearance before the move. */
+  onChange?: (text: string | null, record?: LayoutRecord, before?: Gap) => void;
 }
 
 export function alignment(distance: number) {
@@ -48,8 +50,8 @@ export function alignment(distance: number) {
     "Each core sits " + amount(Math.abs(distance) / 2) + " mm off its clamp holes";
 }
 
-export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, initialMovingSolid, pair = false, actionHost, canSaveFitReport = false, openOnMount = false }: Props) {
-  const localFit = !pair && canSaveFitReport;
+export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, initialMovingSolid, pair = false, actionHost, fitActions, openOnMount = false }: Props) {
+  const localFit = !pair && Boolean(fitActions);
   const viewerHeight = pair ? 248 : 184;
   const [opened, setOpened] = useState(openOnMount || Boolean(initialMovingSolid));
   const [layout, setLayout] = useState<Layout>();
@@ -140,7 +142,7 @@ export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, in
     const shift = layout.names[moving] + " " + axes[axis] + " " + (distance > 0 ? "+" : "") + distance + " mm";
     onChange?.(distance === 0 ? "" : [
       name, shift + " against " + layout.names[fixed], dimension(reading.before) + " → " + dimension(reading.after),
-    ].join(" · "), distance ? reading.record : undefined);
+    ].join(" · "), distance ? reading.record : undefined, reading.before);
   }, [reading, layout, name, pair, onChange]);
 
   useEffect(() => {
@@ -154,23 +156,6 @@ export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, in
   function changeDistance(value: string) {
     setDistance(value);
     adjust({ distance: value.trim() ? Number(value) - origin : NaN });
-  }
-
-  function downloadFitReport() {
-    if (!reading || !layout || error) return;
-    const { moving, fixed, axis, distance } = reading.move;
-    const offset = (distance > 0 ? "+" : "") + distance + " mm " + axes[axis];
-    const text = [
-      "STEP fit check",
-      "Local file · " + name,
-      "Move solid · " + layout.names[moving],
-      "Check against · " + layout.names[fixed],
-      "Offset · " + offset,
-      "Original · " + dimension(reading.before),
-      "Proposed · " + dimension(reading.after),
-    ].join("\n") + "\n";
-    const model = name.replace(/\.(step|stp)$/i, "").replace(/[^\p{L}\p{N} ._-]+/gu, "-").trim().slice(0, 80);
-    triggerBlobDownload(new Blob([text], { type: "text/plain;charset=utf-8" }), "Fit check - " + (model || "STEP model") + ".txt");
   }
 
   const fitReading = localFit && error ? undefined : reading;
@@ -276,8 +261,7 @@ export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, in
             </>}
             {!localFit && !pair && reading && fitValues}
             {!localFit && !error && !reading && <p>{Number.isFinite(move.distance) ? "Measuring…" : pair ? "Enter center spacing." : "Enter an offset."}</p>}
-            {localFit && <button className="btn" type="button" disabled={!fitReading}
-              onClick={downloadFitReport}><Download size={13} /> Save fit report</button>}
+            {localFit && fitActions}
             <div className="study-offsets">
               <button className="btn" type="button" onClick={() => changeDistance(String((Number(distance) - 1).toFixed(3)))}>−1 mm</button>
               <button className="btn" type="button" onClick={() => changeDistance(String((Number(distance) + 1).toFixed(3)))}>+1 mm</button>
@@ -301,7 +285,7 @@ export async function loadModel(tenant: string, fileId: string) {
   return response.arrayBuffer();
 }
 
-export function LinkedModelSpacing({ file, ...props }: { file: TenantFileMeta } & Omit<Props, "name" | "load" | "fileId" | "canSaveFitReport">) {
+export function LinkedModelSpacing({ file, ...props }: { file: TenantFileMeta } & Omit<Props, "name" | "load" | "fileId" | "fitActions">) {
   const { activeTenant } = useAppState();
   const load = useCallback(() => loadModel(activeTenant, file.file_id), [activeTenant, file.file_id]);
   return <ModelSpacing name={[file.filename, file.revision && "Rev " + file.revision].filter(Boolean).join(" · ")}
