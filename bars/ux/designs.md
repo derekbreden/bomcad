@@ -1,5 +1,58 @@
 # Design experiments
 
+## What happens after a paid search?
+
+**Ray still took out his carbon pad.** His own search was “electrician estimate
+to invoice app for phone”. He priced two outlets in the browser, saw how the
+example became a bill and went looking for an app to install. The downloads
+were for Mac and Windows. Keep that stop separate from the printable PDF search.
+
+These December 17 studies used independent simulated readers in phone-width
+Chrome. For the matched searches, the reader got a task and a search. The
+study placed a draft ad among captured alternatives. No placement was bought.
+The file picker and document viewer belonged to the study.
+
+### What did they take away?
+
+- “Free electrician estimate template printable” led to a [named $855
+  PDF](evidence/search-jobs/estimate-billing.png) that Ray reopened. A reader
+  seeing the other headline got a download confirmation. Finding the file on
+  a physical phone, sharing it and reading the printout are still open.
+- For “open step file locally”, both readers opened the same [supplier
+  model](https://www.meanwell.com/upload/pdf/IRM-90/IRM-90-3D.zip). The
+  [19 solids together](evidence/search-jobs/cad.png) measured
+  109.00 × 52.13 × 33.50 mm. Neither needed to inspect a gap. Can someone
+  else tell which revision a saved measurement belongs to?
+- “Bill of materials cost calculator” led Austin to [his
+  workbook](files/Lark-Creek-bom.xlsx). He reopened the buy list for 50.
+  The [calculator view](evidence/search-jobs/bom.png) reproduces the $3,000
+  material cost and $1,936.40 to buy. A separate route through Materials & BOM
+  lost him in sample stock. With a direct way to open Excel there, another
+  reader checked the same amounts and stopped without a download. He would
+  check SAP for outstanding orders before purchasing.
+- “Generate quotes from Excel spreadsheet” turned up a sheet with no prices.
+  One reader applied a $95 minimum to all 24. With prices editable per job,
+  another used [different amounts](evidence/search-jobs/sheet.png), filled
+  one missing job and reopened a 24-page PDF. He checked the first page.
+  Two households shared a name. Can he send just one the right estimate?
+
+### Decisions made elsewhere
+
+Ray kept [three numbers in Rye](evidence/search-jobs/service.png) and left
+Jules for a paper check because the visit date was missing. Jo received ten
+tubes against twelve on the slip and reopened the [corrected count of
+eleven](evidence/search-jobs/delivery.png) to take back to the shop sheet.
+Ruth distinguished a [bank-only debit](evidence/search-jobs/bank.png) from
+check 1048 for the same $186.40. She wanted to ask the supplier about both.
+The exception report left out the matched check. A separate download check
+confirmed that both entries appear in the PDF. The next reader stopped at
+the answer on screen.
+
+Asked to contact the maker, Ray prepared an [unsent question about splitting
+the bill](evidence/search-jobs/feedback.png) without customer details. That
+trial says nothing about who would volunteer a report. A visitor can get
+the answer, leave and tell us nothing.
+
 ## The next job
 
 **Will Ray trust the three numbers when a fourth record needs checking?** Two
@@ -318,9 +371,8 @@ catalog and shipping. A separate disposable check saved a two-line estimate in B
 reopened it after restarting, and converted it to a $665.20 invoice with the same
 customer, labor, materials and $32.70 tax. Another check completed that route with a
 customer entered by name on the estimate.
-The [electrical estimate and invoice guide](../../docs/electrical-estimate-and-invoice/index.html)
-shows that example beside the signed Mac download and names Estimate and bill a job
-as the choice at first open.
+The [electrical estimate and invoice page](../../docs/electrical-estimate-and-invoice/index.html)
+opens the estimate form and offers a saved job for billing in the browser.
 
 With the same offer and results, a staged guide showed the same garage prices on an
 estimate and invoice. The reader chose Estimate and bill a job at first open and

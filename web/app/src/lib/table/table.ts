@@ -9,6 +9,17 @@ export interface Table {
   /** The worksheet that was read, and every visible worksheet, when the table came from a workbook. */
   sheet?: string;
   sheets?: string[];
+  /** Excel formula addresses in A1 notation. Rows contain saved results without recalculation. */
+  formulaCells?: Set<string>;
+}
+
+/** Convert a column index and the worksheet row number from Table.numbers to an Excel address. */
+export function cellAddress(column: number, row: number) {
+  let letters = "";
+  for (let i = column; i >= 0; i = Math.floor(i / 26) - 1) {
+    letters = String.fromCharCode(65 + i % 26) + letters;
+  }
+  return letters + row;
 }
 
 export const notATable = "Choose an Excel (.xlsx) or CSV file.";

@@ -97,6 +97,22 @@ describe("opening a chosen file", () => {
     });
   });
 
+  it("identifies Excel formulas by worksheet address even when the saved result is zero or missing", async () => {
+    const workbook = zipOf({
+      "xl/workbook.xml": '<workbook xmlns:r="urn:rel"><sheets><sheet name="Parts" r:id="sheet1"/></sheets></workbook>',
+      "xl/_rels/workbook.xml.rels": '<Relationships><Relationship Id="sheet1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
+      "xl/worksheets/sheet1.xml": `<worksheet><sheetData>
+        <row r="3"><c r="A3"><v>24</v></c><c><f>A3/2</f><v>0</v></c><c><v>0</v></c></row>
+        <row r="7"><c r="Z7"><v>10</v></c><c><f>Z7/2</f><v>5</v></c><c><f>Z7*2</f></c></row>
+      </sheetData></worksheet>`,
+    });
+    const table = await readTableFile(bytesFile("Parts.xlsx", workbook));
+    expect(table.numbers).toEqual([3, 7]);
+    expect(table.rows[0]).toEqual(["24", "0", "0"]);
+    expect(table.rows[1].slice(25)).toEqual(["10", "5"]);
+    expect(table.formulaCells).toEqual(new Set(["B3", "AA7", "AB7"]));
+  });
+
   it("reads the prefixed, unpositioned cells SAP-style exporters write", async () => {
     expect((await readTableFile(fixture("exporter.xlsx"))).rows).toEqual([
       ["Material", "Description", "Qty", "Changed on"],

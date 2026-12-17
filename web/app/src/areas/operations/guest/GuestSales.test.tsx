@@ -11,7 +11,7 @@ import {
   estimates, formatSalesAmount, guestLineAmount, invoices, newGuestSale, readSalesWork, reviewGuestSale,
 } from "./guestSalesRecord";
 
-vi.mock("./GuestSalesPdf", () => ({ customerCopyPdf: () => new Promise(() => {}), customerCopiesPdf: () => new Promise(() => {}) }));
+vi.mock("./GuestSalesPdf", () => ({ customerCopyPdf: async () => new Blob(["estimate"]), customerCopiesPdf: async () => new Blob(["packet"]) }));
 
 beforeEach(async () => {
   window.history.replaceState(null, "", "/quoting-software/");
@@ -67,6 +67,7 @@ it("comes back to the same estimate after the tab closes, lists the others and r
   fireEvent.click(screen.getByRole("button", { name: /Morgan Ellis/ }));
   fireEvent.click(screen.getByRole("button", { name: "Revise estimate" }));
   fill("Qty · hr", "5");
+  expect(screen.getByText("Change").nextElementSibling).toHaveTextContent("+$80.00");
   await waitFor(async () => expect((await keptWorkOf(estimates)).find(kept => kept.id === estimate.id)).toMatchObject({
     draft: { lines: [{ quantity: "5" }, { quantity: "1" }] },
     revisions: [{ fields: { lines: [{ quantity: "4" }, { quantity: "1" }] } }],
@@ -87,15 +88,23 @@ it("comes back to the same estimate after the tab closes, lists the others and r
   }), true));
   expect(screen.getByLabelText("Customer")).toHaveValue("Morgan Ellis");
   expect(screen.getByLabelText("Description 2")).toHaveValue("Cable and outlets");
+  fireEvent.click(screen.getByRole("button", { name: "Add a line" }));
+  fill("Description 3", "Extra outlet by the freezer");
+  expect(screen.queryByText("Change")).not.toBeInTheDocument();
+  fireEvent.change(screen.getByTestId("quote-price-2"), { target: { value: "85" } });
+  expect((await screen.findByText("Latest estimate")).nextElementSibling).toHaveTextContent("$545.00");
+  expect(screen.getByText("Change").nextElementSibling).toHaveTextContent("+$85.00");
   fireEvent.click(screen.getByRole("button", { name: "Review invoice" }));
   const invoice = screen.getByRole("article", { name: "Customer invoice" });
   expect(within(invoice).getByText("Total due")).toBeVisible();
-  expect(invoice).toHaveTextContent("$545.00");
+  expect(invoice).toHaveTextContent("$630.00");
   await waitFor(async () => expect((await keptWorkOf(invoices))[0]?.revisions).toHaveLength(1));
   const invoiceId = (await keptWorkOf(invoices))[0].id;
   fireEvent.click(await screen.findByRole("button", { name: "Back to estimate" }));
-  fireEvent.click(screen.getByRole("button", { name: /Make invoice/ }));
-  await waitFor(() => expect(screen.getByRole("article", { name: "Customer invoice" })).toBeVisible());
+  expect(screen.getByRole("article", { name: "Customer estimate" })).toHaveTextContent("$545.00");
+  fireEvent.click(await screen.findByRole("button", { name: "Open invoice · $630.00" }));
+  expect(await screen.findByRole("article", { name: "Customer invoice" })).toHaveTextContent("$630.00");
+  expect(await screen.findByRole("button", { name: "Back to estimate" })).toBeVisible();
   expect((await keptWorkOf(invoices)).map(sale => sale.id)).toEqual([invoiceId]);
 });
 
@@ -210,6 +219,7 @@ it("makes an estimate for each customer in a spreadsheet and keeps them as custo
 
   const made = await screen.findByRole("heading", { name: "24 estimates for the customers in customers.xlsx" });
   expect(made).toBeVisible();
+  expect(made).toHaveFocus();
   for (const street of ["210 Elm St", "46 Spring St"]) {
     expect(screen.getByRole("button", { name: new RegExp("Maria Russo.*" + street) })).toBeVisible();
   }
@@ -232,6 +242,32 @@ it("makes an estimate for each customer in a spreadsheet and keeps them as custo
   expect(screen.queryByText("46 Spring St, Port Chester, NY 10573")).toBeNull();
   fill("Job", "Outdoor outlet by the patio");
   expect(screen.getByText("0 customers to call")).toBeVisible();
+});
+
+it("prices two jobs for the same name separately without a price column, then adds a shared visit", async () => {
+  render(<GuestSales kind="estimate" />);
+  const file = new File([readFileSync("../../bars/ux/files/customers.xlsx")], "customers.xlsx");
+  fireEvent.change(await screen.findByLabelText("From a spreadsheet"), { target: { files: [file] } });
+  expect(await screen.findByText("24 unpriced")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Clear selection" }));
+  for (const row of [4, 14]) fireEvent.click(screen.getByLabelText(`Make an estimate for row ${row}`));
+  fill("Your business name", "Blue Cable Electric");
+  fill("Job price for row 4", "$1,250");
+  fireEvent.click(screen.getByRole("button", { name: "Make 2 estimates" }));
+  expect(screen.getByRole("alert")).toHaveTextContent("Row 14 · Add a price");
+  fill("Job price for row 14", "240");
+  expect(screen.getByText("$240.00 to $1,250.00")).toBeVisible();
+  fill("Description 1", "Service call");
+  fireEvent.change(screen.getByTestId("quote-price-0"), { target: { value: "95" } });
+  expect(screen.getByText("$335.00 to $1,345.00")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Make 2 estimates" }));
+  expect(await screen.findByRole("button", { name: /Maria Russo.*210 Elm St/ })).toHaveTextContent("$1,345.00");
+  const freezer = screen.getByRole("button", { name: /Maria Russo.*46 Spring St/ });
+  expect(freezer).toHaveTextContent("$335.00");
+  expect(await screen.findByRole("button", { name: "Download all 2 as PDF" })).toBeEnabled();
+  fireEvent.click(freezer);
+  expect(await screen.findByRole("button", { name: "Download PDF" })).toBeEnabled();
+  expect(screen.queryByText(/210 Elm St/)).toBeNull();
 });
 
 it("a new quote without visit dates leaves the customer's last service intact", async () => {

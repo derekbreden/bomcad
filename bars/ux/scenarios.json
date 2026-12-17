@@ -10,7 +10,156 @@
         "Free printable electrical estimate",
         "Fill in labor and materials and save a PDF"
       ],
-      "follow": "Find the editable job at the next call, change the hours and reopen the revised PDF. If the owner chooses hosting, bring the job into that company and make the invoice."
+      "follow": "Find the editable job at the next call, change the hours and reopen the revised PDF. When the garage is done, add an outlet and make the invoice from the saved estimate.",
+      "description": "Fill in labor and materials on your phone and download a customer PDF. No sign-up."
+    },
+    "question": "Find the named PDF in Files on a physical phone and print it. Can the customer read it?",
+    "study": {
+      "image": "estimate-billing.png",
+      "source": "Simulated visit · Phone width",
+      "result": "Ray opened the named $855 estimate in the study viewer. A second reader got a download confirmation. Neither could check the phone’s Files app."
+    }
+  },
+  {
+    "key": "cad",
+    "query": "open step file locally",
+    "expectation": "Open my supplier’s STEP file without uploading it and check its outside dimensions.",
+    "hosting": {
+      "start": "cad",
+      "page": "step-viewer",
+      "ads": [
+        "Measure a STEP part in your browser",
+        "Check a supplier’s drawing in inches"
+      ],
+      "follow": "Open a second model and measure a gap between two solids.",
+      "description": "Open a STEP file on this device, measure parts and check gaps without uploading it."
+    },
+    "question": "Can a second person verify the measurement from a saved report with a different CAD file revision?",
+    "study": {
+      "image": "cad.png",
+      "source": "Simulated visit · Phone width",
+      "result": "Two readers opened the supplier’s local model and read 109.00 × 52.13 × 33.50 mm. They only needed the overall size."
+    }
+  },
+  {
+    "key": "bom",
+    "query": "bill of materials cost calculator",
+    "expectation": "Use my parts list to price fifty units and keep a list of what I need to buy.",
+    "hosting": {
+      "start": "bom",
+      "page": "assembly-costing",
+      "ads": [
+        "What would fifty units cost?",
+        "Which parts are you short?"
+      ],
+      "follow": "Try the next batch using a different part.",
+      "description": "Open your Excel or CSV parts list. Price a batch and save what to buy. Files stay local."
+    },
+    "question": "Can the buyer trust quantities and costs on an unfamiliar workbook without preparing it first?",
+    "study": {
+      "image": "bom.png",
+      "source": "Simulated visit · Phone width · Scripted view",
+      "result": "Austin priced fifty units from Excel at $3,000 in materials and reopened the $1,936.40 buy list. He would check open orders in SAP before buying."
+    },
+    "files": [
+      "Lark-Creek-bom.xlsx"
+    ]
+  },
+  {
+    "key": "sheet",
+    "query": "generate quotes from excel spreadsheet",
+    "expectation": "Make separate estimates for the customers on my sheet and keep their copies.",
+    "files": [
+      "customers.xlsx"
+    ],
+    "hosting": {
+      "start": "estimate-billing",
+      "page": "quoting-software",
+      "ads": [
+        "Make quotes from Excel",
+        "One estimate per customer"
+      ],
+      "description": "Open a spreadsheet on your device, check each estimate and save the customer PDFs.",
+      "follow": "A customer changes the job. Revise their price without changing the others."
+    },
+    "question": "Can a reader share just one customer’s estimate without exposing the other 23?",
+    "study": {
+      "image": "sheet.png",
+      "source": "Simulated visit · Phone width",
+      "result": "Ray entered prices for different jobs, supplied one missing description and reopened a 24-page packet. Two households shared a name."
+    }
+  },
+  {
+    "key": "service",
+    "query": "find customers due for service from spreadsheet",
+    "expectation": "Find the customers due for generator service in Rye and take away their phone numbers.",
+    "files": [
+      "service-calls.csv"
+    ],
+    "hosting": {
+      "start": "estimate-billing",
+      "page": "service-calls",
+      "ads": [
+        "Who is due for service?",
+        "Plan calls from your spreadsheet"
+      ],
+      "description": "Use visit dates, work and town to find who to call. Keep the list on this device.",
+      "follow": "Two households have similar names. Check which customer moved before calling."
+    },
+    "question": "How does a missing or stale date affect who gets called?",
+    "study": {
+      "image": "service.png",
+      "source": "Simulated visit · Phone width",
+      "result": "Ray reopened a list of three calls. A fourth customer lacked a service date, so he kept that one for a paper check."
+    }
+  },
+  {
+    "key": "bank",
+    "query": "compare bank csv to excel check register",
+    "expectation": "Find the entry that explains the $186.40 difference before the owner signs payroll.",
+    "files": [
+      "florist-checking.csv",
+      "florist-register.xlsx"
+    ],
+    "hosting": {
+      "start": "books",
+      "page": "bank-file-check",
+      "ads": [
+        "Compare a bank CSV with Excel",
+        "Which payment is missing?"
+      ],
+      "description": "Match your statement to your register on this device. Check differences before updating your books.",
+      "follow": "Try the next statement with a reused check reference."
+    },
+    "question": "Can the reader distinguish the check from an equal debit without disclosing bank details?",
+    "study": {
+      "image": "bank.png",
+      "source": "Simulated visit · Phone width",
+      "result": "Ruth separated the $186.40 bank-only debit from check 1048 for the same amount. She would ask about the debit before changing the books."
+    }
+  },
+  {
+    "key": "delivery",
+    "query": "check delivery against packing slip",
+    "expectation": "The box has ten tubes instead of twelve. Check the shortage and keep corrected shelf counts.",
+    "files": [
+      "tube-counts.csv"
+    ],
+    "hosting": {
+      "start": "inventory",
+      "page": "delivery-check",
+      "ads": [
+        "Check a delivery against the slip",
+        "Count what actually arrived"
+      ],
+      "description": "Open a stock sheet, check what came in and take corrected counts back to your shop.",
+      "follow": "A clerk sold one while the box was being counted. Check the starting count."
+    },
+    "question": "Can the clerk use the result with the system they already keep?",
+    "study": {
+      "image": "delivery.png",
+      "source": "Simulated visit · Phone width",
+      "result": "Jo found two tubes missing and reopened the count of eleven. The shared shop register still needs updating."
     }
   },
   {
@@ -24,7 +173,13 @@
         "How many can you sell today?",
         "Count parts without a production setup"
       ],
-      "follow": "Receive the next box and check the same shelf."
+      "follow": "Receive the next box and check the same shelf.",
+      "description": "Count stock and hold a pickup on this device. See what remains available."
+    },
+    "question": "Can the next clerk see a new hold before promising that part?",
+    "study": {
+      "source": "Earlier simulated visit",
+      "result": "Jo held seven out of twelve tubes. She kept her shared sheet for the other clerk."
     }
   },
   {
@@ -38,7 +193,13 @@
         "Rain tomorrow? Move the route",
         "Keep next week’s visits in place"
       ],
-      "follow": "Record the work on a phone and invoice only completed visits."
+      "follow": "Record the work on a phone and invoice only completed visits.",
+      "description": "Try a crew change on a sample schedule or open an existing Bomcad calendar."
+    },
+    "question": "Can someone who keeps the schedule elsewhere solve today's rain delay?",
+    "study": {
+      "source": "Earlier simulated visit",
+      "result": "Mateo changed one visit in a sample. For his own crew he returned to Jobber."
     }
   },
   {
@@ -52,7 +213,13 @@
         "Can QA start yet?",
         "See what’s blocking this release"
       ],
-      "follow": "Bring a disputed fix back to the team for another review."
+      "follow": "Bring a disputed fix back to the team for another review.",
+      "description": "Follow a blocked issue to its dependency on a sample board or your Bomcad board."
+    },
+    "question": "Would a team with issues in another system bring one real decision here?",
+    "study": {
+      "source": "Earlier simulated visit",
+      "result": "Nia found the blocker in a sample. She chose her existing tracker for today’s work."
     }
   },
   {
@@ -66,21 +233,13 @@
         "Trace farm income to the checkbook",
         "Find what made up that interest figure"
       ],
-      "follow": "Check the next statement with a bank match already recorded."
-    }
-  },
-  {
-    "key": "bom",
-    "query": "bill of materials cost calculator",
-    "expectation": "Change the run size to fifty. Identify the cost and the quantity to buy.",
-    "hosting": {
-      "start": "bom",
-      "page": "assembly-costing",
-      "ads": [
-        "What would fifty units cost?",
-        "Which parts are you short?"
-      ],
-      "follow": "Try the next batch using a different part."
+      "follow": "Check the next statement with a bank match already recorded.",
+      "description": "Check the orchard example or compare your own bank and register files locally."
+    },
+    "question": "Can someone check their own figures without moving the whole checkbook?",
+    "study": {
+      "source": "Earlier simulated visit",
+      "result": "Jerry traced the interest in a sample. He wanted to keep his current farm records."
     }
   },
   {
@@ -94,21 +253,13 @@
         "Quote one part or a batch",
         "Keep your margin off the customer copy"
       ],
-      "follow": "Check what can ship against the same order."
-    }
-  },
-  {
-    "key": "cad",
-    "query": "open step file locally",
-    "expectation": "Open the practice model, isolate the cover and measure it on the device.",
-    "hosting": {
-      "start": "cad",
-      "page": "step-viewer",
-      "ads": [
-        "Measure a STEP part in your browser",
-        "Check a supplier’s drawing in inches"
-      ],
-      "follow": "Open a second model and measure a gap between two solids."
+      "follow": "Check what can ship against the same order.",
+      "description": "Compare batch prices on the sample flange or open your own part drawing."
+    },
+    "question": "Can a shop price a real drawing, save the quote and recover the same revision?",
+    "study": {
+      "source": "Earlier simulated visit",
+      "result": "Austin reopened the saved quote and located the matching drawing. The order alone did not establish what could ship."
     }
   },
   {
@@ -122,7 +273,13 @@
         "Will the new bracket fit?",
         "Cost a revision before you release it"
       ],
-      "follow": "Review a revision with another person and start a change order in the company."
+      "follow": "Review a revision with another person and start a change order in the company.",
+      "description": "Test a fit on your own assembly or review costs on a sample build."
+    },
+    "question": "When does the decision need live costs from the company?",
+    "study": {
+      "source": "Earlier simulated visit",
+      "result": "Kelly checked the fit using a supplied assembly. Her company’s actual costs remain open."
     }
   },
   {
@@ -136,7 +293,13 @@
         "Can the fleet afford a new lift?",
         "Keep the reason with the purchase decision"
       ],
-      "follow": "Find the evidence for the decision and review the next request."
+      "follow": "Find the evidence for the decision and review the next request.",
+      "description": "Check a supplier quote against your budget and keep a dated decision."
+    },
+    "question": "Can another reviewer distinguish a revised price from the original decision?",
+    "study": {
+      "source": "Earlier simulated visit",
+      "result": "Ruth kept a purchase decision with a reason, then considered a revised price."
     }
   },
   {
@@ -150,7 +313,13 @@
         "Which fixes reached the customer?",
         "Follow an invoice problem past release day"
       ],
-      "follow": "Record the customer’s response and choose whether to reopen the ticket."
+      "follow": "Record the customer’s response and choose whether to reopen the ticket.",
+      "description": "Keep a follow-up note and the next thing to check. Reopen it when the customer replies."
+    },
+    "question": "Can the person verify the release their customer actually received?",
+    "study": {
+      "source": "Earlier simulated visit",
+      "result": "The example helped a reader identify a fix. A support lead still needed to verify which release was installed."
     }
   },
   {
@@ -164,7 +333,13 @@
         "Bill the jobs the crew finished",
         "Leave next week’s work off this invoice"
       ],
-      "follow": "Record the payment and check the outstanding balance."
+      "follow": "Record the payment and check the outstanding balance.",
+      "description": "Try billing a completed service visit on a sample schedule or open your Bomcad records."
+    },
+    "question": "Can a crew lead get a real bill to the customer when their calendar lives elsewhere?",
+    "study": {
+      "source": "Earlier simulated visit",
+      "result": "A reader reviewed a sample invoice and went back to Jobber for a real customer."
     }
   },
   {
@@ -178,7 +353,13 @@
         "Can we promise Friday?",
         "Check the shortfall before you promise a date"
       ],
-      "follow": "Check the delivery after a receipt changes the available quantity."
+      "follow": "Check the delivery after a receipt changes the available quantity.",
+      "description": "See how commitments and expected deliveries affect a sample order or open your company."
+    },
+    "question": "Can the person see a receipt posted since the last stock check?",
+    "study": {
+      "source": "Earlier simulated visit",
+      "result": "Shari checked the sample order and returned to SAP for the latest receipt."
     }
   }
 ]

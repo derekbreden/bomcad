@@ -24,6 +24,9 @@ import {
 
 type View = "edit" | "saved" | "customers" | "sheet" | number;
 
+const invoiceFor = async (estimateId: string) =>
+  (await keptWorkOf(invoices)).find(invoice => invoice.from === estimateId);
+
 export function GuestSales({ kind, invitation, onOpenKind }: {
   kind: GuestSalesKind;
   invitation?: Invitation;
@@ -34,7 +37,7 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
   const [issue, setIssue] = useState("");
   const [search, setSearch] = useState("");
   const [saved, setSaved] = useState<GuestSalesRecord[]>([]);
-  const [originating, setOriginating] = useState<GuestSalesRecord>();
+  const [related, setRelated] = useState<GuestSalesRecord>();
   const [customers, setCustomers] = useState<KeptCustomer[]>([]);
   const [customerList, setCustomerList] = useState<CustomerList>();
   const [listOpened, setListOpened] = useState(false);
@@ -44,6 +47,9 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
   const opened = kept.opened;
   const record = opened?.work;
   const view = chosenView ?? (opened && (opened.shown ?? recordView(opened.work)));
+  const billingId = record?.kind === "estimate" && typeof view === "number" ? record.id : undefined;
+  const originating = related?.id === record?.from ? related : undefined;
+  const invoice = related?.from === record?.id ? related : undefined;
 
   useLayoutEffect(() => {
     if (typeof view !== "number" || !askedForReview.current) return;
@@ -80,10 +86,10 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
 
   useEffect(() => {
     let live = true;
-    setOriginating(undefined);
-    if (record?.from) void keptWork(record.from, [estimates]).then(found => { if (live) setOriginating(found); });
+    const other = record?.from ? keptWork(record.from, [estimates]) : billingId ? invoiceFor(billingId) : undefined;
+    void other?.then(found => { if (live) setRelated(found); });
     return () => { live = false; };
-  }, [record?.from]);
+  }, [record?.from, billingId]);
 
   /** Starts estimates for the customers in a spreadsheet, with the business name of the latest estimate. */
   const startSheet = async (file: File) => {
@@ -138,7 +144,7 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
     setView("saved");
   };
   const convert = async () => {
-    const existing = (await keptWorkOf(invoices)).find(invoice => invoice.from === record.id);
+    const existing = await invoiceFor(record.id);
     if (existing) {
       open(existing);
       return;
@@ -162,6 +168,15 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
       {!invitation && (view === "saved"
         ? <button className="btn" type="button" onClick={() => setView(recordView(record))}>Back to current {noun}</button>
         : <button className="btn btn-ghost" type="button" onClick={() => void showSaved()}>Saved {noun}s</button>)}
+      <label className="btn btn-ghost sq-file">
+        <FileUp size={15} /> Open PDF
+        <input type="file" accept={workFileTypes} aria-label="Open PDF"
+          onChange={event => {
+            const file = event.currentTarget.files?.[0];
+            event.currentTarget.value = "";
+            if (file) void openFrom(file);
+          }} />
+      </label>
       {!invitation && customers.length > 0 && view !== "customers" && <button className="btn btn-ghost" type="button"
         onClick={() => void showCustomers()}><Users size={15} /> Customers</button>}
       {!invitation && (view === "customers" || view === "sheet") && <button className="btn" type="button"
@@ -184,15 +199,6 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
             if (file) void startSheet(file);
           }} />
       </label>}
-      <label className="btn btn-ghost sq-file">
-        <FileUp size={15} /> Open PDF
-        <input type="file" accept={workFileTypes} aria-label="Open PDF"
-          onChange={event => {
-            const file = event.currentTarget.files?.[0];
-            event.currentTarget.value = "";
-            if (file) void openFrom(file);
-          }} />
-      </label>
     </div>
     {kept.unkept && <p className="gs-storage" role="status">
       This {noun} couldn’t be kept on this device. {revision ? "Download its PDF to keep it." : "Review it to download its PDF."}
@@ -218,11 +224,11 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
         {matching.length === 0 && <p>No {noun}s match that search.</p>}
         <GuestSalesList records={matching} onOpen={open} />
       </> : <p>{`Your ${noun}s will appear here as you write them.`}</p>}
-    </section> : revision ? <GuestSalesReview record={record} revision={revision} actionsRef={reviewActions} aside={workspace}
+    </section> : revision ? <GuestSalesReview record={record} revision={revision} actionsRef={reviewActions} aside={workspace} invoice={invoice}
       onRevise={() => setView("edit")}
       onConvert={!invitation && record.kind === "estimate" && revision.revision === latest?.revision ? () => void convert() : undefined}
       onSelectRevision={setView} /> :
-      <ServiceSaleEditor record={record} key={record.id} actions={workspace}
+      <ServiceSaleEditor record={record} key={record.id} actions={workspace} originating={originating}
         customers={customers.map(customer => ({ key: customer.id, name: customer.name, address: customer.address }))}
         onChange={draft => {
         void kept.keep({ ...record, draft, updatedAt: new Date().toISOString() }, record);

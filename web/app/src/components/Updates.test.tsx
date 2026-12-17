@@ -40,6 +40,27 @@ it("keeps the studio and screen optional and out of the message body", async () 
   }
 });
 
+it("lets a visitor draft a short response without including the tool, URL or work", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  const previous = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  try {
+    render(<WriteToDerek tool="Electrical estimate" />);
+    expect(screen.getByText("Open email")).toBeDisabled();
+    fireEvent.click(screen.getByText("I got stuck"));
+    fireEvent.click(screen.getByText("Copy message"));
+    expect(writeText).toHaveBeenLastCalledWith("Bomcad\n\nI got stuck");
+    fireEvent.change(screen.getByLabelText("Add a note (optional)"), { target: { value: "Split the bill?" } });
+    fireEvent.click(screen.getByLabelText(/Include Electrical estimate/));
+    fireEvent.click(screen.getByText("Copy message"));
+    expect(writeText).toHaveBeenLastCalledWith(`Bomcad · Electrical estimate · ${version}\n\nI got stuck\n\nSplit the bill?`);
+    await screen.findByText(/Copied/);
+  } finally {
+    if (previous) Object.defineProperty(navigator, "clipboard", previous);
+    else Reflect.deleteProperty(navigator, "clipboard");
+  }
+});
+
 it("only checks on demand, waits for sync and asks before installing the selected version", async () => {
   vi.spyOn(client, "isTauriRuntime").mockReturnValue(true);
   const invoke = vi.spyOn(client, "tauriInvoke").mockResolvedValue("20.0.0");

@@ -4,13 +4,13 @@
   color: var(--ink-primary);
 }
 
-.gs-toolbar, .gs-output-actions {
+.gs-toolbar, .gs-output-actions, .gs-link-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  margin-bottom: 16px;
 }
+.gs-toolbar, .gs-output-actions { margin-bottom: 16px; }
 .gs-toolbar .btn, .gs-output-actions .btn { min-height: 36px; }
 .gs-parties {
   display: grid;
@@ -114,9 +114,13 @@
 }
 .gs-columns .select { width: 100%; min-width: 0; }
 .gs-sheet-rows { font-variant-numeric: tabular-nums; }
+.gs-selected { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; font-size: 13px; }
+.gs-selected .btn-link { margin-left: auto; }
 .gs-sheet-rows td { vertical-align: top; overflow-wrap: anywhere; }
 .gs-sheet-rows td:nth-child(2) { color: var(--ink-secondary); }
-.gs-sheet-rows .input { width: 100%; min-width: 9em; height: 32px; padding: 6px 8px; }
+.gs-sheet-rows .input { width: 100%; min-width: 0; height: 36px; padding: 6px 8px; }
+.gs-sheet-rows .gs-price { max-width: 10em; text-align: right; font-variant-numeric: tabular-nums; }
+.gs-sheet-rows .gs-total { display: block; margin-top: 3px; color: var(--ink-secondary); }
 .gs-sheet-rows b { display: block; margin-top: 4px; color: var(--err-ink); font-weight: 500; font-size: 12px; }
 .gs-sheet-rows .gs-left-out td:not(:first-child) { color: var(--ink-muted, var(--ink-secondary)); text-decoration: line-through; }
 .gs-every { border-top: 1px solid var(--line-default); padding-top: 18px; }
@@ -128,9 +132,12 @@
 
 @media (min-width: 641px) {
   .gs-sheet-rows td:first-child { width: 28px; }
+  .gs-sheet-rows td:last-child { width: 11em; }
 }
 @media (max-width: 640px) {
   .gs-sheet-rows td.inline-on-phone { order: -2; }
+  .gs-sheet-rows .input { height: 44px; }
+  .gs-sheet-rows td:has(.input)::before { line-height: 42px; }
   .gs-sheet-rows td.lead-on-phone { font-weight: 600; width: auto; flex: 1; }
 }
 
@@ -142,7 +149,9 @@
     min-height: 44px;
     font-size: 16px;
   }
-  .gs-toolbar .btn, .gs-output-actions .btn, .guest-sales .sq-line .sq-remove { min-height: 44px; }
+  .gs-toolbar .btn, .gs-output-actions .btn, .gs-link-actions .btn, .guest-sales .sq-line .sq-remove,
+  .gs-editor .btn, .gs-revision-select .select { min-height: 44px; }
+  .gs-toolbar .btn, .gs-output-actions .btn { padding-inline: 8px; }
   .gs-saved-row { grid-template-columns: minmax(0, 1fr) auto; }
   .gs-saved-row > span:nth-child(2) { grid-row: 2; grid-column: 1; }
   .gs-saved-state { grid-row: 1; grid-column: 2; }

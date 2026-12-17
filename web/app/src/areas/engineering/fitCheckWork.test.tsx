@@ -55,10 +55,24 @@ it("opens a fit check from its link and asks for the same model, refusing anothe
   const work = newWork(fitChecks, await check());
   window.history.replaceState(null, "", "/step-viewer/" + new URL(await workLink(fitChecks, work)).hash);
   render(<PublicCad tool="step-viewer" />);
-  expect(await screen.findByText("Open Motor bracket.step to see this fit check. Only the same model opens it.")).toBeVisible();
+  expect(await screen.findByText("Open Motor bracket.step to inspect the 3D model.")).toBeVisible();
   expect(screen.getByText("Cover X +2 mm · 0.4 mm clear → 2.4 mm clear")).toBeVisible();
   fireEvent.change(screen.getByLabelText("STEP file"), { target: { files: [new File(["another"], "Other.step")] } });
   expect(await screen.findByRole("alert")).toHaveTextContent("Other.step isn’t the model this fit check measured.");
+});
+
+it("shows the selected part in inches and the unmodified clearance to a recipient without the file", async () => {
+  const draft = await check();
+  draft.size = { solid: "Cover", isolated: true, mm: [50, 70, 3], unit: "in" };
+  draft.layout!.move.distance = 0;
+  draft.layout!.gap = draft.before!;
+  const work = newWork(fitChecks, draft);
+  window.history.replaceState(null, "", "/step-viewer/" + new URL(await workLink(fitChecks, work)).hash);
+  render(<PublicCad tool="step-viewer" />);
+  expect(await screen.findByText("Cover · X × Y × Z")).toBeVisible();
+  expect(screen.getByText("1.969 × 2.756 × 0.118 in")).toBeVisible();
+  expect(screen.getByText("As modeled · 0.4 mm clear")).toBeVisible();
+  expect(await keptFile(draft.model.digest)).toBeUndefined();
 });
 
 it("opens a fit check again from its PDF, which carries the check and no code", async () => {

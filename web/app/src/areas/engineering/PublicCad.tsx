@@ -3,7 +3,7 @@ import { Download, FolderOpen } from "lucide-react";
 import { formatShortDate } from "../../lib/format";
 import { workLink } from "../../kept/link";
 import { OpenInWorkspace } from "../../kept/OpenInWorkspace";
-import { SavedWork } from "../../kept/SavedWork";
+import { OpenWorkFile, SavedWork } from "../../kept/SavedWork";
 import { saveFile } from "../../kept/save";
 import { ShareWork } from "../../kept/ShareWork";
 import { sheetPdf, type Sheet } from "../../kept/sheet";
@@ -11,9 +11,10 @@ import { fileDigest, keepFile, keptFile } from "../../kept/store";
 import { useKeptWork, useWorkDrop } from "../../kept/useKeptWork";
 import { newWork, sameFields, type KeptWork } from "../../kept/work";
 import { workbenchAsset } from "../../lib/workbenchAsset";
+import { modelSizeText } from "./dimensions";
 import { fitChecks, moveText, type FitCheck } from "./fitCheckWork";
 import { LocalModel } from "./ModelPreview";
-import { dimension } from "./ModelSpacing";
+import { dimension, fitReading } from "./ModelSpacing";
 import { mountPlate, size, title } from "./plate/drawing";
 import { plates } from "./plate/plateWork";
 import { PlateStudio } from "./plate/PlateStudio";
@@ -25,17 +26,27 @@ const sizeText = (bytes: number) => bytes >= 1e6 ? (bytes / 1e6).toFixed(1) + " 
 
 /** The fit check as paper: the model, the move and the clearance before and after. It carries the check, not the model. */
 function fitSheet(work: KeptWork<FitCheck>): Sheet {
-  const { model, layout, before } = work.draft;
-  return {
-    heading: ["Fit check", work.id, formatShortDate(work.updatedAt.slice(0, 10), true)].join(" · "),
-    title: fitChecks.title(work.draft),
-    lines: [model.name + " · " + sizeText(model.size)],
-    figures: layout ? [
+  const { model, layout, before, size } = work.draft;
+  const figures: Sheet["figures"] = [];
+  if (size) {
+    figures.push({ label: "Measured", value: size.solid || "Whole model" },
+      { label: "Overall size · X × Y × Z", value: modelSizeText(size), strong: true },
+      { label: "Equivalent size", value: modelSizeText(size, size.unit === "mm" ? "in" : "mm") });
+  }
+  if (layout) {
+    if (layout.move.distance) figures.push(
       { label: "Move", value: moveText(layout) },
       { label: "Check against", value: layout.fixed },
       { label: "Current", value: before ? dimension(before) : "—" },
       { label: "Proposed", value: dimension(layout.gap), strong: true },
-    ] : [],
+    );
+    else figures.push({ label: "As modeled", value: dimension(layout.gap), strong: true });
+  }
+  return {
+    heading: [layout ? "Fit check" : "STEP dimensions", work.id, formatShortDate(work.updatedAt.slice(0, 10), true)].join(" · "),
+    title: fitChecks.title(work.draft),
+    lines: [model.name + " · " + sizeText(model.size)],
+    figures,
     sections: [{ heading: "Model fingerprint", text: "SHA-256 " + model.digest }],
   };
 }
@@ -46,7 +57,8 @@ function fitSheet(work: KeptWork<FitCheck>): Sheet {
  */
 function StepViewer() {
   const openingForMove = new URLSearchParams(window.location.search).has("move");
-  const kept = useKeptWork([fitChecks], fitChecks, () => newWork(fitChecks, { model: { name: "", size: 0, digest: "" } }));
+  const blank = () => newWork(fitChecks, { model: { name: "", size: 0, digest: "" } });
+  const kept = useKeptWork([fitChecks], fitChecks, blank);
   const picker = useRef<HTMLInputElement>(null);
   const modelName = useRef<HTMLHeadingElement>(null);
   const sampleRequest = useRef<AbortController>(null);
@@ -54,7 +66,8 @@ function StepViewer() {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [listing, setListing] = useState(false);
-  const [link, setLink] = useState<string>();
+  const [share, setShare] = useState<{ work: KeptWork<FitCheck>; link: string }>();
+  const [measuring, setMeasuring] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [clearanceActions, setClearanceActions] = useState<HTMLDivElement | null>(null);
   const work = kept.opened?.work;
@@ -64,6 +77,7 @@ function StepViewer() {
   useEffect(() => () => sampleRequest.current?.abort(), []);
   useEffect(() => {
     modelName.current?.focus({ preventScroll: true });
+    setMeasuring(false);
   }, [file]);
   useEffect(() => {
     if (!work?.id || !digest || file?.id === work.id) return;
@@ -75,7 +89,7 @@ function StepViewer() {
   useEffect(() => {
     if (!work || !digest) return;
     let live = true;
-    void workLink(fitChecks, work).then(next => { if (live) setLink(next); });
+    void workLink(fitChecks, work).then(link => { if (live) setShare({ work, link }); });
     return () => { live = false; };
   }, [work, digest]);
 
@@ -98,6 +112,10 @@ function StepViewer() {
 
   async function open(input: File | string) {
     if (input instanceof File && isModel(input.name)) {
+      if (missing && await fileDigest(input) !== digest) {
+        setError(`${input.name} isn’t the model this fit check measured. Open ${check.model.name} as it was checked.`);
+        return;
+      }
       await openModel(input);
       return;
     }
@@ -135,50 +153,78 @@ function StepViewer() {
   async function downloadReport() {
     if (!work) return;
     const pdf = await sheetPdf(fitSheet(work), fitChecks, work);
-    await saveFile(pdf, "Fit check - " + (work.draft.model.name.replace(/\.(?:step|stp)$/i, "") || "STEP model") + ".pdf");
+    const name = work.draft.model.name.replace(/\.(?:step|stp)$/i, "") || "STEP model";
+    await saveFile(pdf, (work.draft.layout ? "Fit check - " : "Dimensions - ") + name + ".pdf");
+  }
+
+  function update(change: Partial<FitCheck>) {
+    const now = current.current;
+    if (!now || now.id !== work?.id) return;
+    const draft = fitChecks.fields({ ...now.draft, ...change });
+    if (!draft || sameFields(draft, now.draft)) return;
+    current.current = { ...now, draft, updatedAt: new Date().toISOString() };
+    void kept.keep(current.current, now);
   }
 
   if (!work) return <p className="tool-opening" role="status">Opening step viewer…</p>;
   const model = file?.id === work.id ? file.model : undefined;
   const missing = Boolean(digest) && !model;
   const check = work.draft;
+  const ready = (missing || !measuring) && !!check.size;
+  const reportActions = <div className="public-step-actions">
+    <button className="btn" type="button" disabled={!ready} onClick={() => void downloadReport()}>
+      <Download size={14} /> Download PDF
+    </button>
+    <ShareWork link={ready && share?.work === work ? share.link : undefined} title={fitChecks.title(check)}
+      subtitle={check.model.name} noun={fitChecks.noun} code={false} codeOpen={shareOpen} onCodeOpen={setShareOpen} />
+  </div>;
   return <div className="public-step" data-open={Boolean(model) || missing} data-dragging={holding}>
     <div className="kept-toolbar">
       {listing
         ? <button type="button" className="btn" onClick={() => setListing(false)}>Back to current model</button>
         : <button type="button" className="btn btn-ghost" onClick={() => setListing(true)}>Saved fit checks</button>}
+      {missing && <button className="btn btn-ghost" type="button" onClick={() => {
+        kept.show(blank());
+        setListing(false);
+        setError("");
+      }}>New fit check</button>}
+      <OpenWorkFile label="Open fit check PDF" onOpen={file => void open(file)} />
     </div>
     {kept.unread && <p className="kept-issue" role="alert">This link couldn’t be opened. Ask for the fit check’s PDF or a new link.</p>}
-    {listing ? <SavedWork kind={fitChecks} detail={saved => saved.model.name}
+    {listing ? <SavedWork kind={fitChecks} detail={saved => [
+      saved.model.name, saved.layout && saved.size?.solid, saved.size && modelSizeText(saved.size),
+    ].filter(Boolean).join(" · ")}
       state={saved => formatShortDate(saved.updatedAt.slice(0, 10), true)}
       onOpen={saved => { kept.show(saved); setListing(false); }} /> : <>
+      <div className="public-step-opening">
+        {model ? <h2 ref={modelName} tabIndex={-1}>{model.name}</h2>
+          : missing ? <div className="public-step-missing">
+            <h2>{fitChecks.title(check)}</h2>
+            {check.size && <p>{check.size.solid || "Whole model"} · X × Y × Z</p>}
+            {check.size && <strong>{modelSizeText(check.size)}</strong>}
+            {check.size && <p>{modelSizeText(check.size, check.size.unit === "mm" ? "in" : "mm")}</p>}
+            {check.layout && <p>{fitReading(check.layout, check.before)}</p>}
+            {check.size && reportActions}
+            <p>Open {check.model.name} to inspect the 3D model.</p>
+          </div>
+          : <p>Drop a STEP file here. Your file stays on this device.</p>}
+        <div className="public-step-actions">
+          {model && <div ref={setClearanceActions} />}
+          <button className={!model ? "btn btn-primary" : "btn"} type="button" onClick={() => picker.current?.click()}>
+            <FolderOpen size={16} /> {model ? "Open another STEP file" : missing ? "Open " + check.model.name : "Open STEP file"}
+          </button>
+        </div>
+      </div>
       {!model && !missing && !openingForMove && <section className="public-step-practice" aria-labelledby="step-practice-heading">
         <img src={motorBracketCover} width={343} height={445} alt="Motor bracket with its cover highlighted in orange" />
         <div>
           <h2 id="step-practice-heading">Practice model</h2>
           <p>Motor bracket with a cover.</p>
-          <button className="btn btn-primary" type="button" disabled={loading} onClick={() => void openSample()}>
+          <button className="btn" type="button" disabled={loading} onClick={() => void openSample()}>
             {loading ? "Opening practice model…" : "Open practice model"}
           </button>
         </div>
       </section>}
-      <div className="public-step-opening">
-        {model ? <h2 ref={modelName} tabIndex={-1}>{model.name}</h2>
-          : missing ? <div className="public-step-missing">
-            <h2>{fitChecks.title(check)}</h2>
-            <p>Open {check.model.name} to see this fit check. Only the same model opens it.</p>
-            {check.layout && <p>{moveText(check.layout)} · {check.before ? dimension(check.before) + " → " : ""}{dimension(check.layout.gap)}</p>}
-          </div>
-          : <p>Drop a STEP file here. Your file stays on this device.</p>}
-        <div className="public-step-actions">
-          {model && <div ref={setClearanceActions} />}
-          {model && <ShareWork link={link} title={fitChecks.title(check)} subtitle={check.model.name} noun={fitChecks.noun}
-            code={false} codeOpen={shareOpen} onCodeOpen={setShareOpen} />}
-          <button className={(openingForMove || missing) && !model ? "btn btn-primary" : "btn"} type="button" onClick={() => picker.current?.click()}>
-            <FolderOpen size={16} /> {model ? "Open another STEP file" : missing ? "Open " + check.model.name : "Open STEP file"}
-          </button>
-        </div>
-      </div>
       <input ref={picker} type="file" hidden aria-label="STEP file" accept=".step,.stp" onChange={event => {
         const chosen = [...event.currentTarget.files ?? []];
         event.currentTarget.value = "";
@@ -188,23 +234,16 @@ function StepViewer() {
           setError("Choose one STEP file (.step or .stp).");
           return;
         }
-        void (async () => {
-          if (missing && await fileDigest(model) !== digest) {
-            setError(`${model.name} isn’t the model this fit check measured. Open ${check.model.name} as it was checked.`);
-            return;
-          }
-          await openModel(model);
-        })();
+        void open(model);
       }} />
       {error && <p className="public-step-error" role="alert">{error}</p>}
       {model && <LocalModel key={work.id} file={model} choosePart clearanceActionHost={clearanceActions}
         openClearance={openingForMove} savedFit={check.layout}
-        fitActions={<button className="btn" type="button" onClick={() => void downloadReport()}><Download size={13} /> Download PDF</button>}
+        savedSize={check.size} onSizeChange={size => update({ size })}
+        fitActions={reportActions}
         onFitChange={(layout, before) => {
-          const now = current.current;
-          if (!now) return;
-          const draft: FitCheck = { model: now.draft.model, ...(layout && { layout }), ...(layout && before && { before }) };
-          if (!sameFields(draft, now.draft)) void kept.keep({ ...now, draft, updatedAt: new Date().toISOString() }, now);
+          setMeasuring(layout === null);
+          if (layout !== null) update({ layout, before: layout && (before ?? check.before) });
         }} />}
       {model && <OpenInWorkspace kind={fitChecks} work={work} files={async () => [model]} />}
     </>}

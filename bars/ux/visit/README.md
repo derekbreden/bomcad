@@ -24,7 +24,11 @@ node bars/ux/visit.mjs Ray --phone --file bars/ux/files/customers.xlsx \
 
 For a matched [paid-search scenario](../scenarios.json), pass `PERSON --scenario KEY` with
 a saved or live search capture. The reader gets the exact search and expected result.
-A capture with a proposed sponsored result sets the ad and its position.
+For the drafts on First customers, use `--ad A` with a saved capture of the exact
+query. The ad takes the proposed sponsored position, or the first position if
+none was proposed. Run `--again VISIT_DIRECTORY --ad B` to change the headline
+and keep the alternatives and placement. The saved capture stays untouched.
+Without `--ad` the visit uses the results as supplied.
 
 To test a change, give `--again` the directory printed by the preceding visit. A fresh
 reader starts with the same situation, search, idea of success, fallback, files and link.
@@ -69,7 +73,7 @@ side by side and link to the earlier pictures, so keep the evidence directories 
   outside the viewport, arbitrary navigation, inspection tools and prior reports. The reader
   can reconsider, go back, search again or stop. External destinations and unsupported actions
   can stop the study. A file linked for download on the staged site comes from that build.
-  `open NAME` displays one of the reader's HTML, PDF or plain-text files in a separate study
+  `open NAME` displays one of the reader's HTML, PDF, CSV, TSV or plain-text files in a separate study
   tab, with HTML scripts blocked. `open link` follows a link someone sent them in a new tab.
   The study PDF viewer displays pages for reading with no live document controls. When a
   page on the site opens a file chooser, Study Files lists every file the reader holds under

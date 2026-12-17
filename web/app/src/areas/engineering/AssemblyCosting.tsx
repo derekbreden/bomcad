@@ -1,0 +1,142 @@
+import { useRef, useState } from "react";
+import { Download, FileSpreadsheet } from "lucide-react";
+import { saveFile } from "../../kept/save";
+import { formatMoney } from "../../lib/format";
+import { readTable, readTableFile, spreadsheetFiles, tableText, type Table } from "../../lib/table/table";
+import { assemblyPlan, assemblySheet, buyList, columns, fields, type AssemblySheet } from "./assemblySheet";
+import "../operations/OpeningStock.css";
+import "./assemblyCosting.css";
+
+const unitPrice = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 6 });
+
+export function AssemblyCosting() {
+  const input = useRef<HTMLInputElement>(null);
+  const [source, setSource] = useState<{ file: File; table: Table }>();
+  const [sheet, setSheet] = useState<AssemblySheet>();
+  const [text, setText] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const plan = sheet && text === undefined ? assemblyPlan(sheet) : undefined;
+  const result = plan?.result;
+
+  async function open(file: File, tab?: string) {
+    setBusy(true);
+    if (!tab) setSource(undefined);
+    setSheet(undefined);
+    setText(undefined);
+    setError("");
+    try {
+      const table = await readTableFile(file, tab);
+      setSource({ file, table });
+      setSheet(assemblySheet(table));
+    } catch (issue) {
+      setError((issue as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function preview() {
+    try {
+      const next = assemblySheet(readTable(text ?? ""));
+      if (sheet) {
+        next.build = sheet.build;
+        if (sheet.headers.length === next.headers.length && sheet.headers.every((h, i) => h === next.headers[i])) next.mapping = sheet.mapping;
+      }
+      setSheet(next);
+      setText(undefined);
+      setError("");
+    } catch (issue) {
+      setError((issue as Error).message);
+    }
+  }
+
+  function save() {
+    if (!result) return;
+    const name = source?.file.name.replace(/( - buy list for \d+)?\.[^.]+$/, "") || "Assembly";
+    void saveFile(new Blob([buyList(result)], { type: "text/csv" }), name + " - buy list for " + result.size + ".csv");
+  }
+
+  return <section className="opening-sheet assembly-costing" aria-label="Your bill of materials">
+    <div className="assembly-actions">
+      <button type="button" className={sheet ? "btn" : "btn btn-primary"} disabled={busy} onClick={() => input.current?.click()}>
+        <FileSpreadsheet size={16} />{busy ? "Opening…" : sheet ? "Open another file" : "Open Excel or CSV"}
+      </button>
+      <input type="file" hidden aria-label="Open Excel or CSV" accept={spreadsheetFiles} ref={input} onChange={event => {
+        const file = event.target.files?.[0];
+        event.target.value = "";
+        if (file) void open(file);
+      }} />
+      {source && <span>{source.file.name}</span>}
+      {source?.table.sheets && source.table.sheets.length > 1 && <label className="field">Sheet
+        <select className="select" disabled={busy} value={source.table.sheet} onChange={event => void open(source.file, event.target.value)}>
+          {source.table.sheets.map(tab => <option key={tab}>{tab}</option>)}
+        </select>
+      </label>}
+      {text === undefined && !plan?.formula && <button type="button" className="btn-link" disabled={busy} onClick={() => {
+        setError("");
+        setText(sheet ? tableText({ rows: [sheet.headers, ...sheet.rows], numbers: [1, ...sheet.numbers] }) : "");
+      }}>{sheet ? "Edit parts" : "Paste rows"}</button>}
+    </div>
+    {!sheet && <p>Use part numbers, quantities per assembly and unit costs in USD. Include available stock to see what to buy.</p>}
+    {text !== undefined && <>
+      <label className="field">Parts with column headings
+        <textarea className="input" rows={6} value={text} spellCheck={false} autoFocus
+          placeholder={"Part number,Qty per unit,Unit cost,Available\nENC-07,1,16.20,38"}
+          onChange={event => setText(event.target.value)}/>
+      </label>
+      <div className="assembly-actions">
+        <button type="button" className="btn btn-primary" disabled={!text.trim() || busy} onClick={preview}>Price batch</button>
+        <button type="button" className="btn" onClick={() => { setText(undefined); setError(""); }}>Cancel</button>
+      </div>
+    </>}
+    {error && <p role="alert">{error}</p>}
+    {sheet && plan && <>
+      {sheet.rows.length > 0 && <details open={plan.match || undefined}>
+        <summary>Match columns</summary>
+        <div className="opening-controls">
+          {columns.map(column => <label className="field" key={column}>{fields[column]}
+            <select className="select" value={sheet.mapping[column] ?? ""} onChange={event => {
+              const value = event.target.value;
+              setSheet({ ...sheet, confirmed: false, mapping: { ...sheet.mapping, [column]: value === "" ? undefined : Number(value) } });
+            }}>
+              <option value="">{column === "stock" ? "Use on hand less reserved" : column === "unit" ? "Each" : column === "name" ? "Part only" : ["part", "qty", "price"].includes(column) ? "Choose a column" : "Not supplied"}</option>
+              {sheet.headers.map((title, i) => <option key={i} value={i}>{i + 1} · {title} · {sheet.rows[0][i]}</option>)}
+            </select>
+          </label>)}
+        </div>
+      </details>}
+      {plan.formula && <div className="assembly-actions">
+        <p role="alert">Excel formulas may be out of date. {plan.formula} shows {plan.value}. Recalculate and save in Excel, or use the saved values for this sheet.</p>
+        <button type="button" className="btn" onClick={() => setSheet({ ...sheet, confirmed: true })}>Use saved formula values</button>
+      </div>}
+      <div className="assembly-totals">
+        <label className="field">Batch size
+          <input className="input" inputMode="numeric" value={sheet.build}
+            onChange={event => setSheet({ ...sheet, build: event.target.value })}/>
+        </label>
+        {result && <>
+          <div role="status">
+            <div>Materials<strong>{formatMoney(result.materials)}</strong></div>
+            <div>Per unit<strong>{formatMoney(result.materials / result.size)}</strong></div>
+            <div>Cost to buy<strong>{result.purchase === null ? "Check stock" : formatMoney(result.purchase)}</strong></div>
+          </div>
+          <button type="button" className="btn btn-primary" disabled={busy} onClick={save}><Download size={16}/>Save buy list</button>
+        </>}
+      </div>
+      {plan.error && <p role="alert">{plan.error}</p>}
+      {result && <table aria-label="Parts for this batch">
+        <thead><tr><th>Part</th><th>Required</th><th>Available</th><th>Buy</th></tr></thead>
+        <tbody>{result.lines.map(line => <tr key={line.key}>
+          <td><strong>{line.id}</strong>{line.name !== line.id && <span>{line.name}</span>}
+            <span>{line.qtyPerAssembly} {line.unit} × {unitPrice.format(line.unitCost!)}</span>
+            {Number(line.minimum) > 0 && <span>Minimum order {line.minimum}</span>}
+            {Number(line.multiple) > 0 && <span>Order in multiples of {line.multiple}</span>}
+            {line.stock?.onHand != null && line.stock.onHand > line.usableQty && <span>{line.stock.onHand} on hand before reservations</span>}</td>
+          <td>{line.requiredQty}</td><td>{line.stock ? line.usableQty : "Unknown"}</td>
+          <td><strong>{line.stock ? line.moqRoundedOrderQty : "Check stock"}</strong></td>
+        </tr>)}</tbody>
+      </table>}
+    </>}
+  </section>;
+}

@@ -50,7 +50,7 @@ export function ShareWork({ link, title, subtitle, noun, code: offersCode = true
     }
   };
   const action = <button type="button" className="btn" disabled={!link} onClick={() => void share()}>
-    {sheet ? <><Share2 size={15} /> Share</> : copied ? <><Check size={15} /> Link copied</> : <><Link2 size={15} /> Copy link</>}
+    {sheet ? <><Share2 size={15} /> Share link</> : copied ? <><Check size={15} /> Link copied</> : <><Link2 size={15} /> Copy link</>}
   </button>;
 
   return <>

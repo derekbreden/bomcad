@@ -7,8 +7,9 @@ import { arrayBufferToBase64 } from "../../lib/format";
 import { emitNavHints } from "../../lib/navHints";
 import { ReceiveFrame, type ReceiverProps } from "../../receive/frame";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
-import { moveText, type FitCheck } from "./fitCheckWork";
-import { dimension } from "./ModelSpacing";
+import { modelSizeText } from "./dimensions";
+import { fitReading } from "./ModelSpacing";
+import type { FitCheck } from "./fitCheckWork";
 
 /**
  * Brings a fit check into the company's CAD: the model it measured goes into the vault, the
@@ -63,8 +64,9 @@ export function FitCheckReceiver({ work, files, tenant, company, finish }: Recei
     </button>}>
     <section className="receive-summary" aria-label="Fit check">
       <h3>{check.layout ? `${check.layout.moving} against ${check.layout.fixed}` : check.model.name}</h3>
-      <p className="cell-muted">{check.model.name}</p>
-      {check.layout && <p>{moveText(check.layout)} · {check.before ? dimension(check.before) + " → " : ""}{dimension(check.layout.gap)}</p>}
+      {check.layout && <p className="cell-muted">{check.model.name}</p>}
+      {check.size && <p>{check.size.solid || "Whole model"} · {modelSizeText(check.size)}</p>}
+      {check.layout && <p>{fitReading(check.layout, check.before)}</p>}
     </section>
     {!model && <>
       <p>Choose {check.model.name}, the model this fit check measured.</p>

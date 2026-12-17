@@ -1,5 +1,18 @@
 import type { BomcadViewerBounds } from "../../components/BomcadViewer3D";
 
+export interface ModelSize {
+  solid: string | null;
+  isolated: boolean;
+  mm: [number, number, number];
+  unit: "in" | "mm";
+}
+
+/** Extents along the file's axes, measured on the rendered mesh. */
+export function modelSizeText(size: ModelSize, unit = size.unit) {
+  const values = size.mm.map(mm => unit === "mm" ? mm.toFixed(2) : (mm / 25.4).toFixed(3));
+  return values.join(" × ") + " " + unit;
+}
+
 export function formatStudioDims(dimsMm: [number, number, number] | null, unit: "in" | "mm"): string {
   if (!dimsMm) return "—";
   if (unit === "mm") {

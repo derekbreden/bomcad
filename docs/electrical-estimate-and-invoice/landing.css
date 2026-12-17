@@ -1,4 +1,4 @@
-.estimate-guide { --wide: 73rem; }
+.estimate-guide { --wide: 73rem; padding-top: 1.5rem; }
 .estimate-intro {
   display: grid;
   grid-template-columns: minmax(0,1fr) minmax(0,1.07fr);
@@ -6,29 +6,6 @@
   gap: clamp(2rem,6vw,5rem);
   padding-block: clamp(2.5rem,6vw,5.1rem) clamp(2.15rem,5vw,4rem);
 }
-.estimate-intro .welcome-intro { margin: 0; }
-.estimate-studio {
-  display: flex;
-  align-items: center;
-  gap: .45rem;
-  margin-bottom: .9rem;
-  color: var(--soft);
-  font-size: .92rem;
-  font-weight: 580;
-}
-.estimate-studio .mini { width: 2.1rem; margin-left: -.21rem; }
-.estimate-intro h1 {
-  font-size: clamp(2.35rem,4.9vw,4.15rem);
-  line-height: 1.035;
-  letter-spacing: -.055em;
-  text-wrap: pretty;
-}
-.estimate-intro .lead { margin: 1.15rem 0 0; max-width: 40ch; text-wrap: pretty; }
-.estimate-intro .actions { gap: .75rem 1.15rem; }
-.estimate-intro .free { margin-top: .8rem; }
-.first-open { margin-top: 1rem; color: var(--soft); font-size: .92rem; }
-.first-open strong { color: var(--ink); }
-
 .job-example {
   background: color-mix(in srgb, var(--tint) 8%, var(--ground));
   border: 1px solid var(--rule);
@@ -71,13 +48,10 @@
 
 @media (max-width: 54rem) {
   .estimate-intro { grid-template-columns: 1fr; }
-  .estimate-intro h1 { max-width: 18ch; }
   .job-example { max-width: 34rem; }
 }
 @media (max-width: 39rem) {
   .estimate-intro { padding-top: 1.25rem; gap: 1.25rem; }
-  .estimate-intro .lead { margin-top: .85rem; }
-  .estimate-intro .free { margin-top: .7rem; }
   .first-open { margin-top: .75rem; }
   .job-example table { font-size: .91rem; }
   .job-example .customer { margin-bottom: .8rem; }

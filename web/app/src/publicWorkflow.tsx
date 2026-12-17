@@ -1,9 +1,13 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createRoot } from "react-dom/client";
 import type { GuestSalesRecord } from "./areas/operations/guest/guestSalesRecord";
+import { WriteToDerek } from "./components/WriteToDerek";
 import { readInvitation } from "./kept/workspace";
 import "./styles/tokens.css";
 import "./styles/app.css";
+
+const feedback = document.querySelector<HTMLElement>("[data-tool-feedback]");
+const contact = feedback && createRoot(feedback);
 
 function openSalesKind(target: HTMLElement, record: GuestSalesRecord, persisted: boolean) {
   const otherTool = record.kind !== target.dataset.publicWorkflow;
@@ -18,6 +22,7 @@ function openSalesKind(target: HTMLElement, record: GuestSalesRecord, persisted:
   const summary = intro?.querySelector("p");
   if (heading) heading.textContent = record.kind === "invoice" ? "Invoice maker" : "Electrical estimate";
   if (summary) summary.hidden = otherTool;
+  contact?.render(<WriteToDerek tool={record.kind === "invoice" ? "Invoice maker" : "Electrical estimate"} />);
 }
 
 async function workflow(target: HTMLElement) {
@@ -33,6 +38,10 @@ async function workflow(target: HTMLElement) {
     case "mounting-plate": {
       const { PublicCad } = await import("./areas/engineering/PublicCad");
       return <PublicCad tool={tool}/>;
+    }
+    case "assembly-costing": {
+      const { AssemblyCosting } = await import("./areas/engineering/AssemblyCosting");
+      return <AssemblyCosting/>;
     }
     case "delivery-check": {
       const { PackingSlipCheck } = await import("./areas/operations/PackingSlipCheck");
@@ -61,6 +70,7 @@ async function workflow(target: HTMLElement) {
 
 const target = document.querySelector<HTMLElement>("[data-public-workflow]");
 if (target) {
+  contact?.render(<WriteToDerek tool={document.title.split(" · ")[0]} />);
   const appearance = window.matchMedia("(prefers-color-scheme: dark)");
   const applyAppearance = () => {
     document.documentElement.dataset.theme = appearance.matches ? "dark" : "light";

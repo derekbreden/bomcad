@@ -4,14 +4,16 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Assembly costing · Bomcad BOM</title>
-<meta name="description" content="Price a monitor from its bill of materials and find the parts that would hold up a production run.">
+<meta name="description" content="Open your Excel or CSV parts list, price a batch and save a list of what you need to buy.">
 <link rel="icon" href="../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../brand/favicon-180.png">
 <link rel="stylesheet" href="../site.css">
 <link rel="canonical" href="https://bomcad.com/assembly-costing/">
 <meta property="og:title" content="Assembly costing · Bomcad BOM">
-<meta property="og:description" content="Price a monitor from its bill of materials and find the parts that would hold up a production run.">
+<meta property="og:description" content="Open your Excel or CSV parts list, price a batch and save a list of what you need to buy.">
 <meta property="og:image" content="https://bomcad.com/images/app/assembly-light.webp">
+<!-- Public workflow assets -->
+<!-- End public workflow assets -->
 <link rel="stylesheet" href="../studios.css">
 <script type="module" src="../studios.js"></script>
 </head>
@@ -26,11 +28,15 @@
 </header>
 <main id="content" class="wrap tone-bom">
   <header class="tour-intro">
-    <p class="crumbs"><a href="../bom/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="../brand/studios.svg#bom"/></svg>Bomcad BOM</a><span>/</span>Assembly costing</p>
+    <p class="crumbs"><a href="../bom/"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="../brand/studios.svg#bom"/></svg>Bomcad BOM</a><span>/</span>Assembly costing<span data-tool-feedback><a href="mailto:derekbreden+bomcad@gmail.com?subject=Bomcad">Feedback</a></span></p>
     <h1>How much for one? How much for 50?</h1>
-    <p class="lead">Change the run size in your browser and see what to buy. Compare a supplier quote to save a buy list.</p>
+    <p class="lead">Open your Excel or CSV parts list, price a batch and save a list of what you need to buy.</p>
+    <div data-public-workflow="assembly-costing">
+    <p class="tool-opening" role="status">Opening…</p>
+  </div>
+  <noscript><p>Turn on JavaScript to use this tool.</p></noscript>
     <div class="actions">
-      <a class="button" href="../try/?studio=bom#engineering/materials">Price the sample batch <span aria-hidden="true">→</span></a>
+      <a class="text-link" href="../try/?studio=bom#engineering/materials">Price the sample batch <span aria-hidden="true">→</span></a>
       <details class="workspace-entry">
       <summary>Open in your workspace</summary>
       <form data-workspace-route="engineering/materials" data-workspace-start="bom" data-workspace-studio="bom">

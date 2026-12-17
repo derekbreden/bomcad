@@ -197,9 +197,9 @@ test("A direct network download cannot stand in for a staged site file", async t
   assert.match(room.documentLimit, /did not use the staged site/);
 });
 
-test("A saved engineering brief opens as the original plain text", async t => {
+for (const ext of ["txt", "csv", "tsv"]) test("Open the original ." + ext + " as plain text", async t => {
   const text = "Build <20 units>\nY +1 mm · Touching\nMaterials $1,125\n";
-  const name = "Change-SP-UNIT-01.txt";
+  const name = "Change-SP-UNIT-01." + ext;
   let destination;
   const room = studyRoom(t, { context: { newPage: () => ({ goto: url => { destination = url; } }) } });
   await room.keepDownload(downloaded(name, "blob:https://bomcad.com/brief", text), new URL(origin).origin);
@@ -463,6 +463,29 @@ test("A reason belongs to one kind of visit", () => {
     ["--again", "dir", "--return", " "], ["Ray", "--again", "", "--today", "Today"]]) {
     assert.throws(() => study(args), /--today|--again|today|comes back/, args.join(" "));
   }
+});
+
+test("First customers ads share the same search and preserve competitors and position", t => {
+  const out = folder(t);
+  const capture = join(out, "search.json");
+  const query = "free electrician estimate template printable";
+  const other = { title: "Another choice", url: "https://example.org/", description: "A form." };
+  writeFileSync(capture, JSON.stringify({ query, list: [other], capturedAt: "2026-12-17T09:27:18Z" }));
+  const args = ["Ray", "--scenario", "estimate-billing", "--search-results", capture, "--ad"];
+  const { searchCaptures: [a], scenario, intent } = study([...args, "A"]);
+  assert.equal(a.proposedPosition, 1);
+  assert.equal(a.list[0].sponsored, true);
+  assert.match(a.list[0].description, /customer PDF/);
+  assert.equal(a.list[0].url, origin + "quoting-software/");
+  assert.deepEqual(a.list[1], other);
+  const searches = [{ ...a, list: [other, a.list[0]], proposedPosition: 2 }];
+  const dir = record(out, { ...reader(["Search", "Site"], "stuck"), person: "Ray", intent, scenario,
+    searches, entry: "match", paidSearch: true, supplied: true });
+  const [b] = study(["--again", dir, "--out", out, "--ad", "B"]).searchCaptures;
+  assert.equal(b.proposedPosition, 2);
+  assert.notEqual(b.list[1].title, a.list[0].title);
+  assert.deepEqual(b.list, [other, { ...a.list[0], title: b.list[1].title }]);
+  assert.throws(() => study([...args, "C"]), /--ad/);
 });
 
 test("Returning from a paid visit carries the work and the stop while a repeat keeps the search", async t => {

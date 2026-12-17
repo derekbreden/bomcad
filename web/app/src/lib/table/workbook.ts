@@ -1,4 +1,4 @@
-import { notATable, type Table } from "./table";
+import { cellAddress, notATable, type Table } from "./table";
 import { damagedWorkbook, unzip } from "./zip";
 
 /**
@@ -73,6 +73,7 @@ function contentsPage(sheet: Document | undefined, name: string, names: string[]
 
 function sheetTable(sheet: Document | undefined, strings: string[], formats: string[], date1904: boolean): Table {
   const grid = new Map<number, string[]>();
+  const formulaCells = new Set<string>();
   let number = 0, width = 0;
   for (const row of elements(sheet, "row")) {
     number = Number(row.getAttribute("r")) || number + 1;
@@ -81,6 +82,7 @@ function sheetTable(sheet: Document | undefined, strings: string[], formats: str
     for (const cell of children(row, "c")) {
       const ref = cell.getAttribute("r");
       column = ref ? columnOf(ref) : column + 1;
+      if (children(cell, "f").length) formulaCells.add(cellAddress(column, number));
       cells[column] = cellText(cell, strings, formats, date1904).trim();
     }
     while (cells.length && !cells[cells.length - 1]) cells.pop();
@@ -105,7 +107,7 @@ function sheetTable(sheet: Document | undefined, strings: string[], formats: str
     rows.push(Array.from(grid.get(n)!, cell => cell ?? ""));
     numbers.push(n);
   }
-  return { rows, numbers };
+  return formulaCells.size ? { rows, numbers, formulaCells } : { rows, numbers };
 }
 
 function cellText(cell: Element, strings: string[], formats: string[], date1904: boolean) {

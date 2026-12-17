@@ -33,6 +33,25 @@ section{border:1px solid #d4ded9;border-radius:14px;overflow:hidden;background:w
 textarea{resize:vertical}
 #saved{font-size:14px;color:#00685f}
 @media(max-width:800px){main{padding:15px}.steps,.grid{grid-template-columns:1fr 1fr}.steps div{grid-column:1/-1;border-bottom:1px solid #d4ded9}.record,.lead,.steps div{padding:16px}}
+.visit{display:flex;align-items:center;gap:25px;padding:20px 26px;border-bottom:1px solid #d4ded9}
+.visit p{margin-top:6px;max-width:62ch}
+.visit h2{margin-top:14px}
+.visit button{padding:0;flex:none;overflow:hidden}
+.visit img{width:86px;display:block}
+.visit small,.lead strong{font-size:13px;font-weight:650;color:#00685f}
+#picture[hidden],#observation[hidden]{display:none}
+dialog{border:none;padding:0;background:transparent}
+dialog img{display:block;max-width:90vw;max-height:91dvh}
+dialog button{position:absolute;top:8px;right:8px;font-size:13px;padding:6px}
+dialog::backdrop{background:#0a202aca}
+#job{min-width:0;flex:1 1 330px}
+#others{margin-top:22px}
+summary{cursor:pointer;font-size:17px;font-weight:600}
+#all{margin-top:12px}
+#all button{border:0;background:transparent;display:grid;grid-template-columns:minmax(170px,2fr) 3fr;text-align:left;gap:16px;width:100%;border-radius:0;border-bottom:1px solid #d4ded9;padding:12px 3px}
+#all button:hover{background:#e1f3ed}
+#all b{color:#00685f}
+@media(max-width:570px){.visit{padding:16px;gap:14px}.visit img{width:70px}#all button{grid-template-columns:1fr;gap:3px}}
 </style>
 <main>
 <header><h1>First customers</h1><a href="inbox.html">Private conversations ↗</a></header>
@@ -43,35 +62,41 @@ textarea{resize:vertical}
 <div class="lead">
 <div class="between"><small id="phrase"></small><strong>Draft · Search</strong></div>
 <p id="headline"></p>
-<p>Try the sample in your browser. Free on your computer or team server. Private hosting by invitation.</p>
+<p id="description"></p>
 </div>
+<div class="visit">
+<button type="button" id="picture" aria-label="Enlarge the study screen"><img alt=""></button>
+<div><div id="observation"><small id="source"></small><p id="outcome"></p></div>
+<h2>Next decision</h2><p id="question"></p></div>
+</div>
+<dialog id="enlarged"><img alt="Study screen"><button type="button">Close</button></dialog>
 <div class="steps">
 <div><h2>1 &nbsp; First useful result</h2><p id="result"></p>
-<a id="landing">Landing page ↗</a> &nbsp; <a id="trial">Try it ↗</a></div>
-<div><h2>2 &nbsp; Their own company</h2><p id="invitation"></p>
-<a id="own">Start options ↗</a></div>
-<div><h2>3 &nbsp; A week later</h2><p id="follow"></p>
-<a href="inbox.html">Check for a request ↗</a></div>
+<a id="landing">Open the ad destination ↗</a></div>
+<div><h2>2 &nbsp; Another reason to return</h2><p id="follow"></p></div>
+<div><h2>3 &nbsp; If they want hosting</h2><p id="invitation"></p>
+<a id="own">Start options ↗</a> &nbsp; <a id="trial">Workspace sample ↗</a></div>
 </div>
 </section>
+<details id="others"><summary>All searches and open decisions</summary><div id="all"></div></details>
 <section class="record">
-<div class="between"><h2>Observations</h2><button id="export">Export all records</button></div>
+<div class="between"><h2>Real visits</h2><button id="export">Export all records</button></div>
 <form id="notes">
 <div class="grid">
 <label>First visit<input type="date" name="date"></label>
 <label>Spend ($)<input type="number" name="cost" min="0" step=".01"></label>
 <label>Visits<input type="number" name="visits" min="0"></label>
-<label>First result<input type="number" name="results" min="0"></label>
+<label>Confirmed result<input type="number" name="results" min="0"></label>
 <label>Own company<input type="number" name="company" min="0"></label>
 <label>Hosted<input type="number" name="hosted" min="0"></label>
 <label>Week two<input type="number" name="returned" min="0"></label>
 <label>Requests<input type="number" name="asked" min="0"></label>
 <label>Paying<input type="number" name="paid" min="0"></label>
 </div>
-<label>Where did people stop? What did they ask us to change?
+<label>What did someone tell us? Where did they stop, and what will we try next?
 <textarea rows="2" name="learning" placeholder="Leave names and private details in the original conversation."></textarea></label>
 </form>
-<div class="between"><small>Manual totals for this ad. Leave unknown counts blank. No visitor tracking.</small><span role="status" id="saved"></span></div>
+<div class="between"><small>Manual totals for this ad only. Leave unknowns blank. A quiet inbox gives no completion count.</small><span role="status" id="saved"></span></div>
 </section>
 </main>
 <script>
@@ -81,21 +106,35 @@ const choices=get('job'),notes=get('notes'),saved=get('saved');
 const key='bomcad.experiments';
 let variant=0,records={},storage=true;
 try{records=JSON.parse(localStorage.getItem(key)||'{}')}catch{storage=false}
-for(const c of campaigns) choices.add(new Option(c.studio+'  /  '+c.name,c.key));
+for(const c of campaigns){
+  choices.add(new Option(c.phrase,c.key));
+  const row=document.createElement('button'), search=document.createElement('b'), decision=document.createElement('span');
+  search.textContent=c.phrase;decision.textContent=c.question;row.append(search,decision);
+  row.onclick=()=>{choices.value=c.key;choices.onchange();get('others').open=false;choices.focus()};
+  get('all').append(row);
+}
+const large=get('enlarged');
+get('picture').onclick=()=>{large.querySelector('img').src=get('picture').querySelector('img').src;large.showModal()};
+large.onclick=()=>large.close();
 function current(){return choices.value+'-'+(variant?'B':'A')}
 function show(){
   const c=campaigns[choices.selectedIndex];
   get('a').ariaPressed=String(!variant);
   get('b').ariaPressed=String(Boolean(variant));
-  get('position').textContent=campaigns.length+' tasks · '+(campaigns.length*2)+' invitations';
+  get('position').textContent=campaigns.length+' tasks · '+(campaigns.length*2)+' draft ads';
   get('phrase').textContent='Search  /  '+c.phrase;
   get('headline').textContent=c.ads[variant];
-  for(const id of ['result','follow'])get(id).textContent=c[id];
+  get('picture').hidden=!c.picture;
+  if(c.picture)get('picture').querySelector('img').src=c.picture;
+  get('observation').hidden=!c.study;
+  get('source').textContent=c.study?.source??'';
+  get('outcome').textContent=c.study?.result??'';
+  for(const id of ['result','follow','description','question'])get(id).textContent=c[id];
   for(const id of ['landing','trial','own']){
     const link=get(id);
     link.href=c[id];link.target='_blank';link.rel='noreferrer';
   }
-  get('invitation').textContent='Open in '+c.name+'. If they choose hosting at $20 per company per month, verify “Hosted Bomcad · '+c.subject+'” opens the same task.';
+  get('invitation').textContent='Check the invitation to '+c.name+' and the first job in the customer’s company. Hosting is $20 per company per month.';
   const data=records[current()];
   for(const input of notes.elements)input.value=data?.[input.name]??'';
   saved.textContent=!storage?'Storage unavailable. Export before leaving.':data?'Saved in this browser':'No observations yet';
@@ -113,7 +152,7 @@ notes.oninput=()=>{
 get('export').onclick=()=>{
   const link=document.createElement('a');
   link.download='bomcad-experiments.json';
-  link.href=URL.createObjectURL(new Blob([JSON.stringify({campaigns,records},null,2)],{type:'application/json'}));
+  link.href=URL.createObjectURL(new Blob([JSON.stringify({campaigns:campaigns.map(({picture,...entry})=>entry),records},null,2)],{type:'application/json'}));
   link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000);
 };
 show();

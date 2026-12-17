@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Mail, X } from "lucide-react";
 import { isTauriRuntime, tauriInvoke } from "../api/client";
 import { studioFor } from "../lib/studios";
@@ -14,15 +15,16 @@ export function supportDraft(message: string, screen?: string) {
   return { subject, body, href };
 }
 
-export function WriteToDerek({ destination }: { destination?: DestinationId }) {
+export function WriteToDerek({ destination, tool }: { destination?: DestinationId; tool?: string }) {
   const page = DESTINATIONS.find((item) => item.id === destination)?.label ?? "Welcome";
   const studio = destination && studioFor(destination)?.title;
-  const screen = studio && studio !== page ? `${studio} / ${page}` : page;
+  const screen = tool ?? (studio && studio !== page ? `${studio} / ${page}` : page);
   const dialog = useRef<HTMLDialogElement>(null);
   const [text, setText] = useState("");
   const [include, setInclude] = useState(false);
   const [notice, setNotice] = useState("");
-  const draft = supportDraft(text, include ? screen : undefined);
+  const [outcome, setOutcome] = useState("");
+  const draft = supportDraft([outcome, text.trim()].filter(Boolean).join("\n\n"), include ? screen : undefined);
 
   const compose = async () => {
     try {
@@ -38,12 +40,13 @@ export function WriteToDerek({ destination }: { destination?: DestinationId }) {
   };
   return (
     <>
-      <button type="button" className="icon-btn" title="Write to Derek" aria-label="Write to Derek"
+      <button type="button" className={tool ? "tool-feedback" : "icon-btn"} title="Write to Derek"
+        aria-label={tool ? undefined : "Write to Derek"} aria-haspopup="dialog"
         onClick={() => dialog.current?.showModal()}>
-        <Mail size={16} />
+        <Mail size={16} />{tool && "Feedback"}
       </button>
-      <dialog ref={dialog} className="modal-card support-note" aria-labelledby="support-title"
-        onClose={() => { setNotice(""); setInclude(false); setText(""); }}
+      {createPortal(<dialog ref={dialog} className="modal-card support-note" aria-labelledby="support-title"
+        onClose={() => { setNotice(""); setOutcome(""); setInclude(false); setText(""); }}
         onKeyDown={(event) => event.stopPropagation()}>
         <div className="modal-header">
           <strong id="support-title">Write to Derek</strong>
@@ -52,9 +55,14 @@ export function WriteToDerek({ destination }: { destination?: DestinationId }) {
           </button>
         </div>
         <div className="modal-body">
+          {tool && <div className="support-choices" role="group" aria-label="How did it go?">
+            {["It worked", "I got stuck", "I need something else"].map(choice =>
+              <button type="button" key={choice} aria-pressed={outcome === choice}
+                onClick={() => { setOutcome(outcome === choice ? "" : choice); setNotice(""); }}>{choice}</button>)}
+          </div>}
           <div className="field">
-            <label htmlFor="support-message">What were you trying to do?</label>
-            <textarea id="support-message" className="input" rows={5} maxLength={1000} value={text}
+            <label htmlFor="support-message">{tool ? (outcome ? "Add a note (optional)" : "What would you like me to know?") : "What were you trying to do?"}</label>
+            <textarea id="support-message" className="input" rows={tool ? 3 : 5} maxLength={1000} value={text}
               onChange={(event) => { setText(event.target.value); setNotice(""); }} />
           </div>
           <label className="support-context">
@@ -76,7 +84,7 @@ export function WriteToDerek({ destination }: { destination?: DestinationId }) {
           }}>Copy message</button>
           <button type="button" className="btn btn-primary" disabled={!draft.body} onClick={compose}>Open email</button>
         </div>
-      </dialog>
+      </dialog>, document.body)}
     </>
   );
 }

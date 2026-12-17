@@ -78,6 +78,7 @@ it("leaves the ACH for review when an Excel check has the same payee and amount,
   const [saved] = await keptWorkOf(bankChecks);
   expect(checkSheet(saved).tables?.map(table => table.rows)).toEqual([
     [["11/27/2026", "", "Valley Floral Supply ACH", "-$186.40"]], [],
+    [["1048", "11/29/2026 · Valley Floral Supply", expect.stringContaining("Valley Floral Supply"), "-$186.40"]],
   ]);
   expect(await screen.findByRole("button", { name: "Download PDF" }, { timeout: 20_000 })).toBeEnabled();
 

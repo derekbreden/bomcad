@@ -50,7 +50,10 @@ look, what they get by with today and what would make the visit worth it. Write 
   to do and what they want to leave with.
 
 Give each scenario a key to carry through its visits. The First customers board uses
-the same queries and expectations for its draft ads.
+the same queries and expectations for its draft ads. Judge each opportunity
+independently. Keep the reader's result and the next unresolved decision beside
+that search. A simulated click can expose a bad promise. Only real visits can
+tell us about demand. Leave unobserved outcomes unknown.
 
 ## Run the visit
 
@@ -62,7 +65,8 @@ what to click, how far to go and when to leave. Keep previous visits, results an
 plans private.
 
 ```sh
-node bars/ux/visit.mjs Ray --scenario estimate-billing --phone --search-results CAPTURE
+node bars/ux/visit.mjs Ray --scenario estimate-billing --ad A --phone --search-results CAPTURE
+node bars/ux/visit.mjs --again VISIT_DIRECTORY --ad B
 ```
 
 A fresh visit by name alone asks the reader what brought them here, what they would search

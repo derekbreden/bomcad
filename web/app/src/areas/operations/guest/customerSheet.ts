@@ -91,14 +91,14 @@ function unitPrice(cell: string) {
 }
 
 /** One row as a customer and their job, with what keeps it from becoming an estimate. */
-export function sheetCustomer({ rows, numbers, mapping }: CustomerSheet, index: number, job?: string): SheetCustomer {
+export function sheetCustomer({ rows, numbers, mapping }: CustomerSheet, index: number, job?: string, enteredPrice?: string): SheetCustomer {
   const row = rows[index];
   const cell = (field: SheetField) => mapping[field] === undefined ? "" : (row[mapping[field]!] ?? "").trim();
   const name = cell("name") || [cell("first"), cell("last")].filter(Boolean).join(" ");
   const street = [cell("street"), cell("street2")].filter(Boolean).join("\n");
   const address = mapping.city === undefined && street ? oneCellAddress(street)
     : { street, city: cell("city"), state: cell("state"), postalCode: cell("zip") };
-  const raw = cell("price");
+  const raw = enteredPrice?.trim() ?? cell("price");
   const price = raw ? unitPrice(raw) : "";
   const work = (job ?? cell(mapping.requested === undefined ? "job" : "requested")).trim();
   const date = cell("lastVisit");

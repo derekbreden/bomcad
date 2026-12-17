@@ -5836,3 +5836,29 @@ dialog.support-note::backdrop { background: rgb(0 0 0 / 35%); }
 .support-note textarea.input { width: 100%; height: auto; min-height: 7rem; resize: vertical; }
 .support-context { display: flex; gap: 0.5rem; align-items: center; }
 .release-action { justify-items: center; white-space: normal; }
+
+.tool-feedback {
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+  min-height: 40px;
+  background: transparent;
+  padding: 0;
+  border: 0;
+  font-size: .9rem;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+.tool-feedback:hover { color: var(--ink-primary); text-decoration: underline; }
+.support-choices { display: flex; flex-wrap: wrap; gap: 6px; }
+.support-choices button {
+  background: var(--bg-ground);
+  border: 1px solid var(--line-default);
+  border-radius: var(--radius-md);
+  padding: .55rem .7rem;
+  cursor: pointer;
+}
+.support-choices button[aria-pressed="true"] { color: var(--bg-ground); background: var(--ink-primary); }
+.support-note .modal-body { min-height: 0; overflow: auto; }
+@media print { [data-tool-feedback] { display: none; } }

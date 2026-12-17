@@ -89,7 +89,7 @@ def wordmark():
 def header(prefix, current, route=None, tool=False):
     brand = f'<a class="brand" href="{prefix or "./"}"><img src="{prefix}brand/mark.svg" width="28" height="28" alt="">{wordmark()}<span class="visually-hidden">Bomcad home</span></a>'
     if tool:
-        return f'<header class="tool-site"><div class="bar">{brand}<a href="{prefix}erp/">All workflows</a></div></header>'
+        return f'<header class="tool-site"><div class="bar">{brand}<a href="{prefix}erp/">All workflows</a>{studios.feedback()}</div></header>'
 
     def item(href, label, key):
         here = ' aria-current="page"' if key == current else ""

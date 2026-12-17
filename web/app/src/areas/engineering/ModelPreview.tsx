@@ -7,7 +7,7 @@ import {
 import { DrawerModal } from "../../components/DrawerModal";
 import { countOf } from "../../lib/format";
 import type { ThemeMode } from "../../types/domain";
-import { boundsDimensionsMm, formatStudioDims } from "./dimensions";
+import { boundsDimensionsMm, formatStudioDims, modelSizeText, type ModelSize } from "./dimensions";
 import { ModelSpacing } from "./ModelSpacing";
 import { readModel, type OpenedModel } from "./modelFile";
 import type { ModelUnit } from "./geometryEngine";
@@ -24,9 +24,11 @@ interface ModelProps {
   openClearance?: boolean;
   /** The move checked earlier in this model, to show again. */
   savedFit?: LayoutRecord;
+  savedSize?: ModelSize;
+  onSizeChange?: (size: ModelSize) => void;
   /** What the tool offers beside the clearance, such as its fit report. */
   fitActions?: ReactNode;
-  onFitChange?: (record?: LayoutRecord, before?: Gap) => void;
+  onFitChange?: (record?: LayoutRecord | null, before?: Gap) => void;
 }
 
 export function LocalModel({ file, ...props }: ModelProps) {
@@ -49,12 +51,13 @@ export function LocalModel({ file, ...props }: ModelProps) {
 }
 
 function MeasuredModel({
-  file, model, theme, onCompare, choosePart, clearanceActionHost, openClearance, savedFit, fitActions, onFitChange,
+  file, model, theme, onCompare, choosePart, clearanceActionHost, openClearance, savedFit, savedSize, onSizeChange, fitActions, onFitChange,
 }: ModelProps & { model: OpenedModel }) {
   const [info, setInfo] = useState<BomcadViewerLoadDetail>();
-  const [selection, setSelection] = useState<BomcadViewerSelectDetail>();
-  const [hideOtherParts, setHideOtherParts] = useState(false);
-  const [unit, setUnit] = useState<"in" | "mm">("mm");
+  const [selection, setSelection] = useState<BomcadViewerSelectDetail | undefined>(
+    savedSize?.solid ? { solid: savedSize.solid } : undefined);
+  const [hideOtherParts, setHideOtherParts] = useState(savedSize?.isolated ?? false);
+  const [unit, setUnit] = useState<"in" | "mm">(savedSize?.unit ?? "mm");
   const [confirmedUnit, setConfirmedUnit] = useState(false);
   const [inputUnit, setInputUnit] = useState<"m" | "mm" | "in" | undefined>(
     /\.glb$/i.test(file.name) ? "m" : /\.stl$/i.test(file.name) ? "mm" : undefined,
@@ -63,6 +66,10 @@ function MeasuredModel({
   const loadCopy = useCallback(async () => model.bytes.slice().buffer, [model]);
   const solids = info?.solids ?? [];
   const isolated = hideOtherParts ? selection?.solid ?? null : null;
+  const measurement = info && size ? { solid: selection?.solid ?? null, mm: size, unit, isolated: !!isolated } : undefined;
+  useEffect(() => {
+    if (measurement) onSizeChange?.(measurement);
+  }, [measurement, onSizeChange]);
 
   return <>
     <BomcadViewer3D bytes={model.bytes} fileName={model.name} height="clamp(230px, 55dvh, 640px)"
@@ -74,7 +81,7 @@ function MeasuredModel({
     {info && <div className="local-model-controls">
       <div className="local-model-size" aria-live="polite">
         <strong>{selection?.solid || (info.format === "glb" ? countOf(solids.length, "mesh", "meshes") : countOf(solids.length, "solid"))}</strong>
-        {size && <div>{formatStudioDims(size, unit)} {unit}</div>}
+        {measurement && <div>{onSizeChange ? modelSizeText(measurement) : formatStudioDims(size, unit) + " " + unit}</div>}
       </div>
       {choosePart && solids.length > 1 && selection?.solid && <button type="button" className="btn"
         onClick={() => setHideOtherParts(!hideOtherParts)}>
@@ -106,10 +113,12 @@ function MeasuredModel({
         <option value="mm">mm</option><option value="in">in</option>
       </select></label>
     </div>}
-    {/\.mesh$/i.test(model.name) && solids.length > 1 &&
+    {/\.mesh$/i.test(model.name) && solids.length > 1 ?
       <ModelSpacing name={file.name} load={loadCopy} actionHost={clearanceActionHost} saved={savedFit}
+        initialMovingSolid={fitActions ? selection?.solid ?? undefined : undefined}
         openOnMount={openClearance || Boolean(savedFit)} fitActions={fitActions}
-        onChange={onFitChange && ((text, record, before) => { if (text !== null) onFitChange(record, before); })} />}
+        onChange={onFitChange && ((text, record, before) => onFitChange(text === null ? null : record, before))} />
+      : info && fitActions}
     {openClearance && info && solids.length === 1 && <p>Choose an assembly to check the clearance between two solids.</p>}
   </>;
 }

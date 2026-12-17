@@ -8,8 +8,9 @@ import {
   type GuestSalesFields, type GuestSalesLine, type GuestSalesRecord,
 } from "./guest/guestSalesRecord";
 
-export function ServiceSaleEditor({ record, onChange, onReview, actions, customers, customerChoice, customerLocked, submitLabel, busy = false }: {
+export function ServiceSaleEditor({ record, originating, onChange, onReview, actions, customers, customerChoice, customerLocked, submitLabel, busy = false }: {
   record: GuestSalesRecord;
+  originating?: GuestSalesRecord;
   onChange: (fields: GuestSalesFields) => void;
   onReview: () => void;
   /** Shown under the review button. */
@@ -23,6 +24,10 @@ export function ServiceSaleEditor({ record, onChange, onReview, actions, custome
 }) {
   const { draft } = record;
   const totals = guestSaleTotals(draft);
+  const previous = record.revisions.at(-1);
+  const baseline = previous ?? originating?.revisions.at(-1);
+  const before = baseline && guestSaleTotals(baseline.fields).total;
+  const priced = totals.complete && totals.tax !== null;
   const [problem, setProblem] = useState("");
   const update = (changes: Partial<GuestSalesFields>) => {
     setProblem("");
@@ -77,9 +82,15 @@ export function ServiceSaleEditor({ record, onChange, onReview, actions, custome
     </fieldset>
     <aside className="sq-summary gs-editor-summary">
       <div className="gs-amount" role="status">
-        <h2>{totals.complete ? "Total" : "Subtotal"}</h2>
+        {before !== undefined && priced && before !== totals.total && <dl>
+          <dt>{previous ? "Last customer copy" : "Latest estimate"}</dt>
+          <dd>{formatSalesAmount(before)}</dd>
+          <dt>Change</dt>
+          <dd>{totals.total > before && "+"}{formatSalesAmount(totals.total - before)}</dd>
+        </dl>}
+        <h2>{priced ? "Total" : "Subtotal"}</h2>
         <strong className="sq-total">{totals.amounts.some(amount => amount !== null)
-          ? formatSalesAmount(totals.complete ? totals.total : totals.subtotal) : "—"}</strong>
+          ? formatSalesAmount(priced ? totals.total : totals.subtotal) : "—"}</strong>
       </div>
       {problem && <p role="alert">{problem}</p>}
       <button className="btn btn-primary" type="submit" disabled={busy}>
@@ -91,9 +102,10 @@ export function ServiceSaleEditor({ record, onChange, onReview, actions, custome
 }
 
 /** The work and materials lines with Add a line, then the dates, tax and notes, as every estimate and invoice has them. */
-export function ServiceSaleLines({ draft, estimate, update }: {
+export function ServiceSaleLines({ draft, estimate, update, heading = "Work and materials" }: {
   draft: GuestSalesFields;
   estimate: boolean;
+  heading?: string;
   update: (changes: Partial<GuestSalesFields>) => void;
 }) {
   const totals = guestSaleTotals(draft);
@@ -101,7 +113,7 @@ export function ServiceSaleLines({ draft, estimate, update }: {
     update({ lines: draft.lines.map((line, i) => i === index ? { ...line, ...changes } : line) });
   };
   return <>
-    <div className="sq-line-heading"><h2>Work and materials</h2></div>
+    <div className="sq-line-heading"><h2>{heading}</h2></div>
     {draft.lines.map((line, index) => {
       const amount = totals.amounts[index];
       return <div className="sq-line sq-service-line" role="group" aria-label={`Line ${index + 1}`} key={index}>

@@ -105,6 +105,11 @@ class Hosting(unittest.TestCase):
                 self.assertEqual(entry["phrase"], scenario["query"])
                 self.assertEqual(entry["result"], scenario["expectation"])
                 self.assertEqual(entry["ads"], [a, b])
+                self.assertEqual(entry["description"], draft["description"])
+                self.assertEqual(entry["question"], scenario["question"])
+                self.assertEqual(entry["study"], scenario.get("study"))
+                if entry["study"] and entry["study"].get("image"):
+                    self.assertTrue(entry["picture"].startswith("data:image/png;base64,"))
                 self.assertEqual(entry["landing"], f"https://bomcad.com/{draft['page']}/")
                 self.assertTrue(entry["trial"].startswith(f"https://bomcad.com/try/{workspace.start_query(start)}#"))
                 self.assertEqual(desk.studio_id(workspace.start_name(start)), start)

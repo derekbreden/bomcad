@@ -1,0 +1,138 @@
+import { readFileSync } from "node:fs";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { expect, it, vi } from "vitest";
+import { saveFile } from "../../kept/save";
+import { readTable, readTableFile } from "../../lib/table/table";
+import { AssemblyCosting } from "./AssemblyCosting";
+import { assemblyPlan, assemblySheet, buyList } from "./assemblySheet";
+
+vi.mock("../../kept/save", () => ({ saveFile: vi.fn(async () => true) }));
+
+function select(file: File) {
+  fireEvent.change(screen.getByLabelText("Open Excel or CSV"), { target: { files: [file] } });
+}
+
+it("changes run size, saves the complete buying calculation and reopens the file for another batch", async () => {
+  const first = render(<AssemblyCosting/>);
+  select(new File([[
+    "Sensor housing", "", "Part number,Item name,Qty per unit,Unit cost,Available",
+    'ENC-07,"Enclosure, weatherproof",1,16.20,38', "PCBA-12,Board,1,32,14", "CLAMP-02,Clamp,1,$11.80,0",
+  ].join("\n")], "Outdoor sensor.csv"));
+  const size = await screen.findByLabelText("Batch size");
+  expect(screen.getByRole("status")).toHaveTextContent("Cost to buy$11.80");
+  fireEvent.change(size, { target: { value: "50" } });
+  expect(screen.getByRole("status")).toHaveTextContent("Materials$3,000.00Per unit$60.00Cost to buy$1,936.40");
+  fireEvent.click(screen.getByRole("button", { name: "Save buy list" }));
+  const [blob, name] = vi.mocked(saveFile).mock.calls[0];
+  expect(name).toBe("Outdoor sensor - buy list for 50.csv");
+  const file = new File([blob], name);
+  const { rows } = await readTableFile(file);
+  expect(rows.slice(1).map(row => row.slice(6, 10))).toEqual([
+    ["50", "12", "194.40", "50"], ["50", "36", "1152.00", "50"], ["50", "50", "590.00", "50"],
+  ]);
+  expect(rows[1].slice(10)).toEqual(["3000.00", "1936.40"]);
+  first.unmount();
+  render(<AssemblyCosting/>);
+  select(file);
+  const restored = await screen.findByLabelText("Batch size");
+  expect(restored).toHaveValue("50");
+  fireEvent.change(restored, { target: { value: "20" } });
+  expect(screen.getByRole("status")).toHaveTextContent("Cost to buy$428.00");
+  fireEvent.change(restored, { target: { value: "2.5" } });
+  expect(screen.queryByText("Save buy list")).toBeNull();
+});
+
+it("withdraws the old buy list when the replacement file cannot be read", async () => {
+  render(<AssemblyCosting/>);
+  select(new File(["SKU,Qty,Price,Stock\nABC,2,3,0"], "Old.csv"));
+  expect(await screen.findByRole("status")).toHaveTextContent("Materials$6.00");
+  select(new File(["broken"], "New.xlsx"));
+  expect(await screen.findByRole("alert")).toBeVisible();
+  expect(screen.queryByRole("status")).toBeNull();
+  expect(screen.queryByText("Save buy list")).toBeNull();
+  expect(screen.queryByText("Old.csv")).toBeNull();
+});
+
+it("reads Excel item codes and prices and keeps unknown stock distinct from zero", async () => {
+  render(<AssemblyCosting/>);
+  select(new File([readFileSync("src/lib/table/fixtures/opening-stock.xlsx")], "Kits.xlsx"));
+  expect(await screen.findByRole("status")).toHaveTextContent("Materials$62.50");
+  expect(screen.getByRole("status")).toHaveTextContent("Cost to buyCheck stock");
+  expect(screen.getByText("0012").closest("tr")).toHaveTextContent("Amber rear light");
+  fireEvent.click(screen.getByRole("button", { name: "Edit parts" }));
+  const rows = screen.getByLabelText<HTMLTextAreaElement>("Parts with column headings");
+  fireEvent.change(rows, { target: { value: rows.value.replace("0012", "0044").replace("13.5", "12.5") } });
+  fireEvent.click(screen.getByRole("button", { name: "Price batch" }));
+  expect(screen.getByText("0044")).toBeVisible();
+  expect(screen.getByRole("status")).toHaveTextContent("Materials$58.50");
+});
+
+const plan = (text: string) => assemblyPlan(assemblySheet(readTable(text)));
+
+it("uses shared stock once for a repeated part and keeps measured units and supplier codes", () => {
+  const result = plan("SKU,Qty,Price,Stock,Unit\n@wire,2.5,.24,3,m\n@wire,1,.24,3,m").result!;
+  expect(result.lines[0]).toMatchObject({ requiredQty: 3.5, moqRoundedOrderQty: 0.5, unit: "m" });
+  expect(result.purchase).toBe(0.12);
+  expect(readTable(buyList(result)).rows[1][0]).toBe("'@wire");
+  expect(plan("SKU,Qty,Price,Stock\nX,1,2,3\n\nX,1,2,4").error).toMatch(/Row 4.*available/);
+  expect(plan("SKU,Qty,Price\nX,1,2\nX,1,3").error).toMatch(/same unit and cost/);
+});
+
+it.each(["-2", "10x", "0.0000001", "1e4", "=B2*3", ""])("withholds a result for unclear cost %s", value => {
+  expect(plan("SKU,Qty,Price\nA,1,3\nB,1," + value).error).toMatch(/Row 3.*unit cost/);
+});
+
+it("asks which price to use before showing a result", () => {
+  const sheet = assemblySheet(readTable("Part,Qty,Price,Unit price\n0001,2,10,13.40"));
+  expect(assemblyPlan(sheet).match).toBe(true);
+  sheet.mapping.price = 3;
+  expect(assemblyPlan(sheet).result?.materials).toBe(26.8);
+});
+
+const fifty = (source: string) => assemblyPlan({ ...assemblySheet(readTable(source)), build: "50" });
+
+it("uses uncommitted stock and never deducts reservations from an explicit available balance", () => {
+  const held = fifty("SKU,Qty,Price,On Hand,Reserved\nA,1,20,50,45").result!;
+  expect(held.lines[0]).toMatchObject({ usableQty: 5, moqRoundedOrderQty: 45 });
+  expect(held.purchase).toBe(900);
+  expect(plan(buyList(held)).result?.purchase).toBe(900);
+  const supplied = fifty("SKU,Qty,Price,On Hand,Reserved,Available\nA,1,20,50,45,4").result!;
+  expect(supplied.purchase).toBe(920);
+  expect(fifty("SKU,Qty,Price,On Hand,Reserved\nA,1,20,50,").result?.purchase).toBeNull();
+});
+
+it("orders a supplier minimum in whole packs and retains both constraints on the next batch", () => {
+  const result = fifty("SKU,Qty,Price,Available,MOQ,Order Multiple\nA,1,20,47,20,10").result!;
+  expect(result.lines[0]).toMatchObject({ shortageQty: 3, moqRoundedOrderQty: 20 });
+  expect(result.purchase).toBe(400);
+  const saved = assemblySheet(readTable(buyList(result)));
+  expect(assemblyPlan(saved).result?.purchase).toBe(400);
+  expect(assemblyPlan({ ...saved, build: "68" }).result?.purchase).toBe(600);
+  expect(assemblyPlan({ ...saved, build: "47" }).result?.purchase).toBe(0);
+  expect(fifty("SKU,Qty,Price,Available,MOQ\nA,1,20,47,ask").error).toContain("MOQ");
+  expect(fifty("SKU,Qty,Price,Available,Order Multiple\nA,1,20,47,-1").error).toContain("Order multiple");
+});
+
+it("asks for a decimal point instead of interpreting a decimal comma as a thousands separator", () => {
+  expect(fifty("SKU;Qty;Price;Available\nA;1;0,125;0").error).toContain("decimal point");
+  expect(fifty("SKU;Qty;Price;Available\nA;1;0.125;0").result?.purchase).toBe(6.25);
+});
+
+it("withholds an invalid imported run and ties the saved purchase amount to the rounded order lines", () => {
+  const source = "SKU,Qty,Price,Available,Build quantity\nA,1,0.005,0,2.5\nB,1,0.005,0,2.5";
+  expect(plan(source).error).toContain("batch size");
+  const priced = plan(source.replaceAll("2.5", "1")).result!;
+  const saved = readTable(buyList(priced)).rows;
+  expect(saved.slice(1).map(row => row[8])).toEqual(["0.01", "0.01"]);
+  expect(saved[1][11]).toBe("0.02");
+  expect(priced.purchase).toBe(0.02);
+});
+
+it("asks before using a cached Excel price, including zero, while ignoring unrelated formulas", () => {
+  const table = readTable("Project\n\nSKU,Qty,Price,Available,Extended\nA,1,0,0,0");
+  const sheet = assemblySheet({ ...table, formulaCells: new Set(["C4", "E4"]) });
+  expect(assemblyPlan(sheet)).toMatchObject({ formula: "C4", value: "0" });
+  expect(assemblyPlan(sheet).result).toBeUndefined();
+  expect(assemblyPlan({ ...sheet, confirmed: true }).result?.purchase).toBe(0);
+  expect(assemblyPlan({ ...sheet, formulaCells: new Set(["E4"]) }).result?.purchase).toBe(0);
+});

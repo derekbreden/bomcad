@@ -14,7 +14,7 @@ import { search, searchPage, origin, results, download, hasProposedAd, matchesSp
 const chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const siteOrigin = new URL(origin).origin;
 const fileHost = "https://files.test/";
-const readOnlyDocument = /\.(?:html?|pdf|txt)$/i;
+const readOnlyDocument = /\.(?:html?|pdf|txt|csv|tsv)$/i;
 const phoneViewport = { width: 375, height: 812 };
 const installerComputers = new Map([
   [download, "a Mac"],
@@ -255,8 +255,8 @@ export class Room {
     }
     if (url.origin + "/" === fileHost) {
       const name = decodeURIComponent(url.pathname.slice(1));
-      const file = /\.(?:html?|txt)$/i.test(name) && this.files.findLast(held => held.name === name);
-      const contentType = /\.txt$/i.test(name) ? "text/plain; charset=utf-8" : "text/html; charset=utf-8";
+      const file = /\.(?:html?|txt|csv|tsv)$/i.test(name) && this.files.findLast(held => held.name === name);
+      const contentType = /\.(?:txt|csv|tsv)$/i.test(name) ? "text/plain; charset=utf-8" : "text/html; charset=utf-8";
       return file ? route.fulfill({ path: join(this.dir, file.path), contentType, headers: {
         "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:",
         "X-Content-Type-Options": "nosniff",

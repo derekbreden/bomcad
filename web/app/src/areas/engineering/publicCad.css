@@ -7,13 +7,23 @@
   outline-offset: 2px;
 }
 
+.public-step[data-open="false"]:has(.public-step-practice) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 16px;
+}
+
+.public-step[data-open="false"] > :is(.kept-toolbar, .kept-issue, .public-step-error) {
+  grid-column: 1 / -1;
+  margin-bottom: 0;
+}
+
 .public-step-practice {
   display: grid;
   grid-template-columns: minmax(4.5rem, 32%) minmax(0, 1fr);
   align-items: center;
   gap: clamp(.8rem, 3vw, 1.6rem);
   max-width: 38rem;
-  margin-bottom: 14px;
   padding: clamp(.65rem, 2vw, 1rem);
   border: 1px solid var(--border-hairline);
   border-radius: 12px;
@@ -55,6 +65,7 @@
 
 .public-step[data-open="false"] .public-step-opening {
   flex-direction: column;
+  justify-content: center;
   gap: 16px;
   margin-bottom: 0;
   padding: clamp(24px, 8vw, 64px) clamp(16px, 5vw, 40px);
@@ -72,6 +83,9 @@
 .public-step-actions {
   display: flex;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+  grid-column: 1 / -1;
   gap: 8px;
 }
 
@@ -93,6 +107,18 @@
   }
 }
 
-.public-step-missing { display: grid; gap: 6px; text-align: center; }
+.public-step-missing { display: grid; gap: 6px; overflow-wrap: anywhere; }
+.public-step-missing strong { font-size: 1.25rem; }
+.public-step-missing .public-step-actions { margin-block: 8px; }
+.public-step-actions .btn { white-space: normal; overflow-wrap: anywhere; }
+.public-step .local-model-size div { font-variant-numeric: tabular-nums; font-size: 1rem; }
+.public-step .local-model-size strong { color: var(--text-secondary); }
+.public-step .local-model-controls select { max-width: min(48vw, 20rem); }
+.public-step .study-model-heading p { overflow-wrap: anywhere; }
+.public-step .study-solids { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(64px, .45fr) minmax(85px, .58fr); }
+@media (max-width: 715px) {
+  .public-step[data-open="false"]:has(.public-step-practice) { grid-template-columns: minmax(0, 1fr); }
+  .public-step .study-solids { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 .public-step-missing p { margin: 0; }
 .public-step > .kept-workspace { margin-top: 16px; }

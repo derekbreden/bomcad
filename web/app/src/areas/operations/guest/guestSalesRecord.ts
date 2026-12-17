@@ -65,13 +65,19 @@ function isDate(value: string) {
 export function salesReviewProblem(fields: GuestSalesFields) {
   if (!fields.customer.trim()) return "Enter the customer’s name.";
   if (!fields.job.trim()) return "Enter a job name.";
+  if (!fields.lines.length) return "Add work or materials.";
+  return salesTermsProblem(fields);
+}
+
+/** The seller, terms and any charges common to one or more jobs. */
+export function salesTermsProblem(fields: GuestSalesFields) {
   if (!fields.seller.trim()) return "Enter your business name for the customer copy.";
   if (!isDate(fields.date) || (fields.dueDate && (!isDate(fields.dueDate) || fields.dueDate < fields.date))) {
     return "Check the issue and end dates under Dates, tax and notes.";
   }
   const { complete, tax, total } = guestSaleTotals(fields);
   if (tax === null) return "Enter sales tax in dollars and cents.";
-  if (!fields.lines.length || !complete) return "Enter a description, a positive quantity and a unit price for each line.";
+  if (!complete) return "Enter a description, a positive quantity and a unit price for each line.";
   if (total > 100000000000000n) return "The total exceeds the largest amount this document can show.";
   return "";
 }

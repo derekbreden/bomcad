@@ -25,10 +25,15 @@ screen and version. After replying in the thread, run `python3 desk.py reply 1` 
 the request number. None of the register commands send mail.
 
 The private register's First customers page shows [UX scenarios](../../bars/ux/scenarios.json)
-with a hosting draft. The search and first result come from the scenario. The draft supplies
-the ads, destination and return visit. Record totals by hand for each ad. The numbers stay
-in this browser. Export all records for a separate copy. Keep names and verbatim customer
-reports in the original conversation.
+with a hosting draft. Choose a search and compare the two headlines. The observation,
+screen and next question describe the job across trials. Use the destination link
+to try the first job and the workspace links to check the invitation.
+
+Record real totals by hand for each ad. Only count a confirmed result when a person
+reports it. Leave unknowns blank. Feedback opens a draft under the visitor's control
+and only includes the tool name if they choose it. The board stores its figures in
+this browser. Export all records for a separate copy. Keep names and verbatim reports
+in the original conversation.
 
 ## Run our support board
 

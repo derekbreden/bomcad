@@ -68,6 +68,8 @@ const rowCells = (row: BankFileRow) => [row.date, row.reference, row.description
 export function checkSheet(work: KeptWork<BankCheck>): Sheet {
   const check = work.draft;
   const result = checkResult(check);
+  const amounts = new Set([...result.bank, ...result.register].map(row => row.amount));
+  const paired = result.pairs.filter(([bank]) => amounts.has(bank.amount));
   const columns = ["Date", "Reference", "Description", "Amount"];
   return {
     heading: ["Bank check", work.id, formatShortDate(work.updatedAt.slice(0, 10), true)].join(" · "),
@@ -81,6 +83,15 @@ export function checkSheet(work: KeptWork<BankCheck>): Sheet {
     tables: [
       { heading: "Bank rows to review", columns, rows: result.bank.map(rowCells), numeric: [3] },
       { heading: "Register rows to review", columns, rows: result.register.map(rowCells), numeric: [3] },
+      ...(paired.length ? [{
+        heading: "Same amount, already paired",
+        columns: ["Reference", "Bank", "Register", "Amount"],
+        rows: paired.map(([bank, register]) => [
+          bank.reference, bank.date + " · " + bank.description,
+          register.date + " · " + register.description, money(bank.amount),
+        ]),
+        numeric: [3],
+      }] : []),
     ],
   };
 }

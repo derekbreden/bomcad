@@ -167,13 +167,14 @@ WORKFLOWS = {
     ),
     "assembly-costing": Workflow(
         "bom", "Assembly costing", "How much for one? How much for 50?",
-        "Price a monitor from its bill of materials and find the parts that would hold up a production run.",
+        "Open your Excel or CSV parts list, price a batch and save a list of what you need to buy.",
         "multi-level cost rollup bom costing parts list kit where used CS12 CS15",
         (
             ("assembly", "Start with the finished unit", "Choose the Ranch Water Monitor, SP-UNIT-01, and enter 1 under Build. The $46.50 sealed core and the $9.75 clamp come to $56.25. The board and enclosure are already part of the core."),
             ("assembly-run", "Change the build to 50", "The materials total is $2,812.50. Look at the mainboard line. Sunpulse has 18, keeps 15 as safety stock and can use three. That leaves 47 to buy."),
             ("assembly-uses", "Trace a replacement", "Choose Where used on the mainboard. A replacement affects the sealed core and the finished monitor. Check the revision and open orders before proposing the change."),
         ),
+        tool="assembly-costing",
     ),
     "engineering-change-orders": Workflow(
         "bom", "Engineering change order tracker for review", "Check open ECOs before review",

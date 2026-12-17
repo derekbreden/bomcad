@@ -9,17 +9,22 @@ import { useAppState } from "../../state/AppStateContext";
 import type { TenantFileMeta } from "../../types/domain";
 import type { Gap, Layout, Move, Reading } from "./clearance";
 import { sameSolids, type LayoutRecord } from "./layoutRecord";
+import { axes, moveText } from "./fitCheckWork";
 import { clampCenters } from "./monitorLayout";
 import "./changeStudy.css";
 
 export const monitorUrl = new URL("../../../../../examples/ranch-monitor/cad/ranch-monitor.mesh", import.meta.url).href;
 
-const axes = ["X", "Y", "Z"];
 const amount = (x: number) => x > 0 && x < .001 ? "<0.001" : Number(x.toFixed(3)).toString();
 export function dimension(gap: Gap) {
   if (gap.intersection_volume_mm3 === null) return amount(gap.surface_distance_mm) + " mm surface distance · overlap unknown";
   if (gap.intersection_volume_mm3 > 0) return amount(gap.intersection_volume_mm3) + " mm³ overlap";
   return gap.clearance_mm === 0 ? "Touching" : gap.clearance_mm === null ? "Unknown" : amount(gap.clearance_mm) + " mm clear";
+}
+
+export function fitReading(layout: LayoutRecord, before?: Gap) {
+  const change = layout.move.distance ? moveText(layout) + " · " + (before ? dimension(before) + " → " : "") : "As modeled · ";
+  return change + dimension(layout.gap);
 }
 
 interface Response {
@@ -53,7 +58,7 @@ export function alignment(distance: number) {
 export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, initialMovingSolid, pair = false, actionHost, fitActions, openOnMount = false }: Props) {
   const localFit = !pair && Boolean(fitActions);
   const viewerHeight = pair ? 248 : 184;
-  const [opened, setOpened] = useState(openOnMount || Boolean(initialMovingSolid));
+  const [opened, setOpened] = useState(openOnMount || (!localFit && Boolean(initialMovingSolid)));
   const [layout, setLayout] = useState<Layout>();
   const [move, setMove] = useState<Move>();
   const origin = pair ? clampCenters : 0;
@@ -66,7 +71,7 @@ export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, in
   const [error, setError] = useState("");
   const worker = useRef<Worker | undefined>(undefined);
   const request = useRef(0);
-  const opening = useRef<{ text: string; layout?: LayoutRecord }>({ text: recorded ?? "", layout: saved });
+  const opening = useRef({ text: recorded ?? "", layout: saved, moving: initialMovingSolid });
   const section = useRef<HTMLElement>(null);
   const entry = useRef<HTMLButtonElement>(null);
   const entryReady = !!(last || error);
@@ -95,8 +100,8 @@ export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, in
           setLayout(data.layout);
           const previous = opening.current.layout;
           const base = data.layout.move;
-          const selected = !pair && initialMovingSolid ? data.layout.names.indexOf(initialMovingSolid) : -1;
-          const initial = selected >= 0 && selected !== base.fixed ? { ...base, moving: selected } : base;
+          const selected = !pair && opening.current.moving ? data.layout.names.indexOf(opening.current.moving) : -1;
+          const initial = selected < 0 ? base : { ...base, moving: selected, fixed: selected === base.fixed ? base.moving : base.fixed };
           const start = previous && previous.fileId === (fileId ?? "") && previous.pair === pair && sameSolids(data.layout, previous)
             ? previous.move : initial;
           setDistance(String(origin + start.distance));
@@ -112,7 +117,7 @@ export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, in
       cancelled = true;
       worker.current?.terminate();
     };
-  }, [opened, load, pair, origin, fileId, initialMovingSolid]);
+  }, [opened, load, pair, origin, fileId]);
 
   useEffect(() => {
     if (!move || !worker.current) return;
@@ -128,7 +133,7 @@ export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, in
     setMove(next);
     setError("");
     if (pair) setView("Two cores");
-    onChange?.(!pair && next.distance === 0 ? "" : null);
+    onChange?.(!localFit && !pair && next.distance === 0 ? "" : null);
   }
 
   useEffect(() => {
@@ -142,8 +147,8 @@ export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, in
     const shift = layout.names[moving] + " " + axes[axis] + " " + (distance > 0 ? "+" : "") + distance + " mm";
     onChange?.(distance === 0 ? "" : [
       name, shift + " against " + layout.names[fixed], dimension(reading.before) + " → " + dimension(reading.after),
-    ].join(" · "), distance ? reading.record : undefined, reading.before);
-  }, [reading, layout, name, pair, onChange]);
+    ].join(" · "), distance || localFit ? reading.record : undefined, reading.before);
+  }, [reading, layout, name, pair, localFit, onChange]);
 
   useEffect(() => {
     if (layout && !actionHost) section.current?.scrollIntoView({ block: "nearest" });
@@ -173,14 +178,18 @@ export function ModelSpacing({ name, load, fileId, onChange, recorded, saved, in
     aria-expanded={actionHost ? opened : undefined} onClick={() => {
       if (opened) showClearance();
       else {
-        opening.current = { text: recorded || "", layout: saved };
+        opening.current = { text: recorded || "", layout: saved, moving: initialMovingSolid };
         setOpened(true);
-        if (pair || saved) onChange?.(null);
+        if (localFit || pair || saved) onChange?.(null);
       }
     }}><Ruler size={14} /> {openingClearance ? "Opening clearance…" : opened ? "View clearance" : "Check clearance"}</button>;
 
   return <>
     {actionHost && createPortal(clearanceAction, actionHost)}
+    {localFit && !opened && <>
+      {saved && <p>{saved.moving} against {saved.fixed} · {dimension(saved.gap)}</p>}
+      {fitActions}
+    </>}
     {(!actionHost || opened || recorded) && <section className="study-model" ref={section}
       tabIndex={actionHost ? -1 : undefined} aria-label={actionHost ? "Model clearance" : undefined}>
       <div className="study-model-heading">

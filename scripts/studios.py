@@ -232,6 +232,8 @@ def try_it(key):
         files = bracket_link("A") + bracket_link("B")
         return f'<div class="actions">{button}{files}</div><p class="free">No sign-up or installation</p>'
     sample = ""
+    if key == "bom":
+        sample = '<div class="actions"><a class="button" href="../assembly-costing/">Cost a build from Excel or CSV <span aria-hidden="true">→</span></a></div>'
     label = "Try the sample"
     if key == "software":
         task = f"../try/{invitation(key)}#work/issues/APP-4?project=APP"
@@ -464,6 +466,10 @@ def eco_review():
     </section>"""
 
 
+def feedback():
+    return '<span data-tool-feedback><a href="mailto:derekbreden+bomcad@gmail.com?subject=Bomcad">Feedback</a></span>'
+
+
 def workflow_tool(tool):
     return f"""<div data-public-workflow="{escape(tool)}">
     <p class="tool-opening" role="status">Opening…</p>
@@ -492,9 +498,9 @@ def tour_page(slug):
     before_steps = ""
     linked_workflows = ()
     if slug == "assembly-costing":
-        lead = "Change the run size in your browser and see what to buy. Compare a supplier quote to save a buy list."
-        entry = f"""<div class="actions">
-      <a class="button" href="../{trial(start)}">Price the sample batch <span aria-hidden="true">→</span></a>
+        entry = f"""{workflow_tool(tour.tool)}
+    <div class="actions">
+      <a class="text-link" href="../{trial(start)}">Price the sample batch <span aria-hidden="true">→</span></a>
       {workspace_entry(start)}
       <a class="text-link" href="../{invitation(start)}#get">Set up Bomcad</a>
     </div>"""
@@ -591,7 +597,7 @@ def tour_page(slug):
         entry = try_it(start)
     entry_html = f"\n    {entry}" if entry else ""
     intro = f"""<header class="tour-intro">
-    <p class="crumbs"><a href="../{key}/">{icon(key, "../")}Bomcad {studio.name}</a><span>/</span>{escape(tour.title)}</p>
+    <p class="crumbs"><a href="../{key}/">{icon(key, "../")}Bomcad {studio.name}</a><span>/</span>{escape(tour.title)}{feedback() if tour.tool else ""}</p>
     <h1>{escape(heading)}</h1>
     <p class="lead">{escape(lead)}</p>{entry_html}
   </header>"""
