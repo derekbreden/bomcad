@@ -21,10 +21,9 @@ test("one order runs from quote to payment in an empty company, asking each thin
   };
   try {
     await server.authenticatePage(page, undefined, "welcome");
-    await button("Set up a company").click();
+    await button("Price a quote").click();
     await page.getByLabel("Company name").fill("Hollis Machine Works");
     await page.getByLabel("Business type").selectOption({ label: "CNC job shop" });
-    await page.getByLabel("Open in").selectOption({ label: "Quotes" });
     await page.getByRole("button", { name: /Create company/ }).click();
 
     await page.getByText("Blank quote", { exact: true }).click();
