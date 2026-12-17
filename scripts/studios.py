@@ -494,11 +494,14 @@ def tour_page(slug):
     </div>
   </section>"""
     elif slug == "change-preview":
+        lead = "Use one released STEP export to check a proposed move in your browser. Use the sample to see material costs for twenty units, or open your workspace for your own BOM."
         entry = f"""<div class="actions">
-      <a class="button" href="../{trial(start)}&amp;example=bracket">Move the sample bracket</a>
+      <a class="button" href="../step-viewer/">Check a move with one STEP file</a>
+      <a class="button quiet" href="../{trial(start)}&amp;example=bracket">Move the sample bracket</a>
       {workspace_entry(start)}
       <a class="text-link" href="../{invitation(start)}#get">Set up Bomcad</a>
     </div>
+    <p class="free"><a class="text-link" href="../{trial('compare')}">Compare two exports and save a fit report</a></p>
     <figure class="illustration change-mount">
       <img src="../images/app/change-mount-light.webp" width="338" height="184" alt="The mounting bracket beneath the monitor housing, outlined in gold">
       <figcaption>Mounting bracket · SP-CLAMP-01 Mount</figcaption>

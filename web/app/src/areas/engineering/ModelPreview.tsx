@@ -97,7 +97,8 @@ function MeasuredModel({ file, model, theme, onCompare, choosePart, clearanceAct
       </select></label>
     </div>}
     {/\.mesh$/i.test(model.name) && solids.length > 1 &&
-      <ModelSpacing name={file.name} load={loadCopy} actionHost={clearanceActionHost} />}
+      <ModelSpacing name={file.name} load={loadCopy} actionHost={clearanceActionHost}
+        canSaveFitReport={/\.(?:step|stp)$/i.test(file.name)} />}
   </>;
 }
 
