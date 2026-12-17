@@ -17,7 +17,6 @@ import { RecordPaymentModal } from "./components/RecordPaymentModal";
 import { ServiceBilling } from "./components/ServiceBilling";
 import { ServiceFieldVisits } from "./components/ServiceFieldVisits";
 import { ServiceDrafts } from "./components/ServiceDrafts";
-import { WorkspaceSalesImport } from "./components/WorkspaceSalesImport";
 import { readCustomerDocument, type CustomerDocument, type WorkspaceSalesCustomer } from "./workspaceSalesCopy";
 import { WorkspaceServiceSale } from "../operations/WorkspaceServiceSale";
 import { newGuestSale, type GuestSalesRecord } from "../operations/guest/guestSalesRecord";
@@ -35,6 +34,8 @@ import {
 } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
 import { useOpenRecord } from "../../components/RecordLink";
+import { openReceiver } from "../../receive/opening";
+import { useCompany } from "../../state/useCompany";
 import { OpenEscalationsChip } from "../../components/OpenEscalationsChip";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { bomcadApi } from "../../api/client";
@@ -379,7 +380,6 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
   const showPosting = (date: string, id: string) => { includePosting(date); setPostedInvoiceId(id); };
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [createEstimateOpen, setCreateEstimateOpen] = useState(false);
-  const [salesImportOpen, setSalesImportOpen] = useState(false);
 
   useNavHintListener(() => {
     const search = consumeNavHint(`bomcad.books.receipts.${activeTenant}`);
@@ -448,13 +448,6 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
     retry: false,
   });
 
-  const masterCompaniesQuery = useQuery({
-    queryKey: ["master-companies", activeTenant],
-    queryFn: () => bomcadApi.listMaster(activeTenant, "companies", { limit: 20 }),
-    enabled: liveAuthenticated,
-    retry: false,
-  });
-
   const masterQuotesQuery = useQuery({
     queryKey: ["master-quotes", activeTenant],
     queryFn: () => bomcadApi.listMaster(activeTenant, "quotes", { limit: 200 }),
@@ -477,21 +470,10 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
     return typeof fromData === "string" && fromData.trim() ? fromData.trim() : "P100";
   }, [masterPlantsQuery.data]);
 
-  const resolvedCompanyMeta = useMemo(() => {
-    const active = (masterCompaniesQuery.data?.items ?? []).find((c) => !c.archived);
-    const code =
-      (active?.id && active.id.trim()) ||
-      activeTenantObj?.companies?.[0] ||
-      "US01";
-    const rawCcy = active?.data?.currency ?? active?.data?.base_currency;
-    const currency =
-      typeof rawCcy === "string" && rawCcy.trim() ? rawCcy.trim().toUpperCase() : "USD";
-    const name = pickText(active?.data?.legal_name, activeTenantObj?.legal_name) ?? code;
-    return { code, currency, name };
-  }, [masterCompaniesQuery.data, activeTenantObj]);
+  const resolvedCompanyMeta = useCompany();
 
   const service = moneyInTabs.includes("visits");
-  const serviceInvoiceEntry = liveAuthenticated && !masterCompaniesQuery.isPending && service && resolvedCompanyMeta.currency === "USD";
+  const serviceInvoiceEntry = liveAuthenticated && !resolvedCompanyMeta.pending && service && resolvedCompanyMeta.currency === "USD";
   const workspace = activeTenant + ":" + resolvedCompanyMeta.code;
   const openServiceInvoice = (estimate?: LiveEstimateRow) => {
     const record = newGuestSale("invoice", estimate?.customerDocument?.editable_copy);
@@ -1179,7 +1161,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
                       ? [{ label: "New estimate", onClick: () => setCreateEstimateOpen(true), testId: "new-estimate-btn" }]
                       : []),
                     ...(liveAuthenticated && canWriteEstimates
-                      ? [{ label: "Bring in an estimate or invoice", onClick: () => setSalesImportOpen(true) }]
+                      ? [{ label: "Bring in an estimate or invoice", onClick: openReceiver }]
                       : []),
                     ...(canPostCashReceipt
                       ? [{ label: "Customer deposit", onClick: () => setDepositDrawerOpen(true), testId: "record-deposit-btn" }]
@@ -1354,24 +1336,6 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
         seller={resolvedCompanyMeta.name}
         onSaved={record => openRecord("quote", record.id)}
       />
-      {liveAuthenticated && !inBrowserSample && !masterCompaniesQuery.isPending && <WorkspaceSalesImport
-        open={salesImportOpen}
-        onOpenChange={setSalesImportOpen}
-        tenant={activeTenant}
-        company={resolvedCompanyMeta.code}
-        companyName={resolvedCompanyMeta.name}
-        currency={resolvedCompanyMeta.currency}
-        canSaveEstimate={canWriteEstimates}
-        canPostInvoice={canPostAr}
-        onSaved={record => {
-          if (record.kind === "invoice") {
-            setSubtab("invoices");
-            showPosting(record.draft.date, record.id);
-          } else {
-            openRecord("quote", record.id);
-          }
-        }}
-      />}
 
       {receipt && <ReturnSale receipt={receipt} onClose={() => setReturnId(undefined)}
         onPosted={(day, id, stock) => { setReturned({ id, stock }); showPosting(day, id); }} />}

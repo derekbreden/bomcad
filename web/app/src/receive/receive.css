@@ -1,0 +1,15 @@
+.receive-link { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end; margin: 4px 0 16px; }
+.receive-link label { display: grid; gap: 6px; font-size: 12px; font-weight: 550; color: var(--ink-secondary); }
+.receive-kept h3, .receive-held h3 { margin: 0 0 4px; font-size: 14px; }
+.receive-kept ul { display: grid; gap: 8px; margin: 8px 0 0; padding: 0; list-style: none; }
+.receive-kept li { display: grid; gap: 2px; }
+.receive-kept .btn-link { justify-self: start; font-size: 13px; text-align: start; white-space: normal; }
+.receive-kept .cell-muted { font-size: 12px; }
+.receive-held p { margin: 0 0 10px; }
+.receive-chooser { margin-top: 16px; }
+.receive-summary { display: grid; gap: 4px; margin-bottom: 14px; }
+.receive-summary h3 { margin: 0; font-size: 15px; }
+.receive-summary p { margin: 0; }
+@media (max-width: 520px) { .receive-link { grid-template-columns: minmax(0, 1fr); } }
+.receive-plate { max-height: 260px; margin-bottom: 12px; }
+.receive-fields { min-width: 0; margin: 0; padding: 0; border: 0; }

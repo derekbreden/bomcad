@@ -130,7 +130,8 @@ export function stockFields(value: unknown): StockFields | undefined {
 }
 
 export const stockCounts = declareKind<StockFields>({
-  name: "stock-count", noun: "stock count", prefix: "STK", page: "try/",
+  name: "stock-count", noun: "stock count", prefix: "STK", page: "try/", arena: "opening",
+  title: fields => "Your stock · " + (fields.items.length === 1 ? "1 part" : fields.items.length + " parts"),
   fields: stockFields, problem: () => "", revised: fields => fields,
 });
 

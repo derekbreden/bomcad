@@ -4,6 +4,15 @@ import { ModelPreview } from "./ModelPreview";
 import { previewFormats } from "./modelFile";
 import { PlateStudio } from "./plate/PlateStudio";
 import { plateKey, readPlate, type Plate } from "./plate/drawing";
+
+/** A plate design another screen handed over to open in the studio, or undefined when it doesn't read as one. */
+function plateDesign(hint: string | null) {
+  try {
+    return hint ? readPlate(JSON.parse(hint)) : undefined;
+  } catch {
+    return undefined;
+  }
+}
 import { RevisionCompare } from "./RevisionCompare";
 import { localRevision, type RevisionFile } from "./revisionFiles";
 import { usePageAddress } from "../../lib/usePageAddress";
@@ -957,6 +966,8 @@ export function PartsStageView() {
   useNavHintListener(() => {
     if (consumeNavHint("bomcad.parts.compare") === "1") { setPlateOpen(null); setComparison({}); }
     const plate = consumeNavHint("bomcad.parts.plate");
+    const design = plateDesign(consumeNavHint("bomcad.parts.plateDesign"));
+    if (design) setDraftPlate({ tenant: activeTenant, company: activeCompany, value: design });
     if (plate === "1" || plate === "file" || (plate === "flange" && inBrowserSample)) {
       setComparison(null);
       setPlateOpen(plate === "1" ? "design" : plate);

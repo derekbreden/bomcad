@@ -92,3 +92,7 @@
     min-height: 44px;
   }
 }
+
+.public-step-missing { display: grid; gap: 6px; text-align: center; }
+.public-step-missing p { margin: 0; }
+.public-step > .kept-workspace { margin-top: 16px; }

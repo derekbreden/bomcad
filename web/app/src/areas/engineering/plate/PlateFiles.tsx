@@ -5,19 +5,28 @@ import { DrawerModal } from "../../../components/DrawerModal";
 import { BomcadViewer3D } from "../../../components/BomcadViewer3D";
 import { countOf, triggerBlobDownload } from "../../../lib/format";
 import { readModel, type OpenedModel } from "../modelFile";
-import { cuttingProblem, drawingName, mm, plateChecks, readPlate, revisions, roundMm, size, title, type Plate, wall } from "./drawing";
+import { workCodeHtml } from "../../../kept/paper";
+import type { KeptWork } from "../../../kept/work";
+import { cuttingProblem, drawingName, mm, plateChecks, revisions, roundMm, size, title, type Plate, wall } from "./drawing";
 import { plateDxf } from "./dxf";
 import { solidStep } from "./step";
+import { designFile, plates } from "./plateWork";
 import { PlatePlan } from "./PlatePlan";
 import "./plate.css";
+import "../../../kept/kept.css";
 
 type Job = { qty: number; label?: string; approval?: string; verify?: () => Promise<void> };
-type Format = "step" | "dxf" | "plate.json" | "print";
+type Format = "step" | "dxf" | "design" | "print";
 
-export function download(plate: Plate, format: Exclude<Format, "print">) {
-  const content = format === "step" ? solidStep(plate) : format === "dxf" ? plateDxf(plate) : JSON.stringify(readPlate(plate), null, 2);
-  const type = format === "step" ? "model/step" : format === "dxf" ? "image/vnd.dxf" : "application/json";
-  triggerBlobDownload(new Blob([content], { type }), drawingName(plate) + "." + format);
+/** Downloads the plate as a STEP solid, a DXF cut profile, or its editable design, the plate's kept record. */
+export function download(plate: Plate, format: Exclude<Format, "print">, record?: KeptWork<Plate>) {
+  if (format === "design") {
+    const file = designFile(plate, record);
+    triggerBlobDownload(file, file.name);
+    return;
+  }
+  const content = format === "step" ? solidStep(plate) : plateDxf(plate);
+  triggerBlobDownload(new Blob([content], { type: format === "step" ? "model/step" : "image/vnd.dxf" }), drawingName(plate) + "." + format);
 }
 
 export function PlateSolid({ plate }: { plate: Plate }) {
@@ -42,7 +51,14 @@ export function PlateSolid({ plate }: { plate: Plate }) {
     : <p className="plate-loading" role="status">{error || "Opening the STEP solid…"}</p>;
 }
 
-export function WorkSheet({ plate, job }: { plate: Plate; job: Job }) {
+/**
+ * The link the drawing prints. A browser keeps no link from a printed page back to that same page,
+ * and the drawing prints from the designer's own page, so its link names the page with an empty
+ * query.
+ */
+const printedLink = (link: string) => link.replace("#", "?#");
+
+export function WorkSheet({ plate, job, link }: { plate: Plate; job: Job; link?: string }) {
   const { edge, web } = plateChecks(plate);
   return <article className="plate-sheet">
     <header>
@@ -62,10 +78,15 @@ export function WorkSheet({ plate, job }: { plate: Plate; job: Job }) {
         <tr key={h.id}><th>{h.id}</th><td>{h.x}</td><td>{h.y}</td><td>{h.diameter}</td><td>{roundMm(wall(h, plate))}</td></tr>)}</tbody>
     </table>
     <footer>{title(plate)} · {job.label || "Nominal dimensions"} · {job.approval || "Draft"}</footer>
+    {link && <div dangerouslySetInnerHTML={{ __html: workCodeHtml(plates.noun, printedLink(link)) }} />}
   </article>;
 }
 
-export function PlateOutput({ plate, job, close }: { plate: Plate; job: Job; close: () => void }) {
+export function PlateOutput({ plate, job, close, record, link }: {
+  plate: Plate; job: Job; close: () => void;
+  /** The plate's kept record and the link its drawing carries, in the tool that keeps it. */
+  record?: KeptWork<Plate>; link?: string;
+}) {
   const [printing, setPrinting] = useState(false);
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState("");
@@ -79,7 +100,7 @@ export function PlateOutput({ plate, job, close }: { plate: Plate; job: Job; clo
       if (format === "print") {
         flushSync(() => setPrinting(true));
         window.print();
-      } else download(plate, format);
+      } else download(plate, format, record);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Check the drawing and try again.");
     } finally { setChecking(false); }
@@ -99,15 +120,15 @@ export function PlateOutput({ plate, job, close }: { plate: Plate; job: Job; clo
         <button type="button" className="btn" disabled={checking} onClick={() => setSolid(!solid)}>
           <Box size={14}/>{solid ? "Drawing" : "3D solid"}
         </button>
-        <button type="button" className="btn" disabled={checking} onClick={() => void take("plate.json")}>Design file</button>
+        <button type="button" className="btn" disabled={checking} onClick={() => void take("design")}>Design file</button>
         <button type="button" className="btn" disabled={checking} onClick={() => void take("dxf")}>DXF</button>
         <button type="button" className="btn" disabled={checking} onClick={() => void take("step")}><Download size={14}/> STEP</button>
         <button type="button" className="btn btn-primary" disabled={checking} onClick={() => void take("print")}><Printer size={14}/> Print</button>
       </div>}>
       {problem || error ? <p role="alert">{problem || error}</p> :
-        solid ? <PlateSolid plate={plate}/> : <WorkSheet plate={plate} job={job}/>}
+        solid ? <PlateSolid plate={plate}/> : <WorkSheet plate={plate} job={job} link={link}/>}
     </DrawerModal>
-    {printing && <div className="plate-print"><WorkSheet plate={plate} job={job}/></div>}
+    {printing && <div className="plate-print"><WorkSheet plate={plate} job={job} link={link}/></div>}
   </>, document.body);
 }
 

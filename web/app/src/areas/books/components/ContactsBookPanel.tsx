@@ -141,18 +141,23 @@ export function extractMasterContacts(
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function makeSlugId(prefix: string, name: string): string {
-  const slug = name
-    .toUpperCase()
-    .replace(/[^A-Z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 14);
-  return `${prefix}-${slug || Date.now().toString().slice(-5)}`;
+
+/**
+ * The id a customer or vendor entered by name gets: the one Add New gives the first contact of
+ * that name, from the whole name.
+ */
+export function contactIdForName(kind: "customers" | "vendors", name: string): string {
+  const slug = name.trim().toUpperCase().replace(/[^A-Z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48);
+  return `${kind === "vendors" ? "V" : "CUST"}-${slug || Date.now().toString().slice(-5)}`;
 }
 
-/** The id a customer or vendor entered by name gets: the same one Add New gives it. */
-export function contactIdForName(kind: "customers" | "vendors", name: string): string {
-  return makeSlugId(kind === "vendors" ? "V" : "CUST", name.trim());
+/** The id for a new contact, one no contact in `taken` has, so two people with the same name are two contacts. */
+export function newContactId(kind: "customers" | "vendors", name: string, taken: Iterable<string>): string {
+  const used = new Set(taken);
+  const base = contactIdForName(kind, name);
+  let id = base;
+  for (let number = 2; used.has(id); number++) id = `${base}-${number}`;
+  return id;
 }
 
 export interface ContactsBookPanelProps {
@@ -273,7 +278,7 @@ export function ContactsBookPanel({ kind, title }: ContactsBookPanelProps) {
       pushToast({ tone: "warn", title: `${singular} name is required` });
       return;
     }
-    const resolvedId = editing?.id ?? (code.trim() || makeSlugId(isVendors ? "V" : "CUST", cleanName));
+    const resolvedId = editing?.id ?? (code.trim() || newContactId(kind, cleanName, contacts.map(contact => contact.id)));
     const resolvedCode = code.trim() || resolvedId;
     const terms = termsDays === "" ? undefined : Number(termsDays);
     const addressObj =
@@ -887,7 +892,7 @@ export function ContactPickerField({
       pushToast({ tone: "warn", title: `Enter a ${singular.toLowerCase()} name` });
       return;
     }
-    const id = makeSlugId(isVendors ? "V" : "CUST", cleanName);
+    const id = newContactId(kind, cleanName, contacts.map(contact => contact.id));
     const payload: Record<string, unknown> = isVendors
       ? {
           id,

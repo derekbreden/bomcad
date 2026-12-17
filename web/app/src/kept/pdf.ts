@@ -22,15 +22,18 @@ function base64(text: string) {
 
 type PageDefinition = Omit<TDocumentDefinitions, "pageMargins"> & { pageMargins: [number, number, number, number] };
 
-/** One record a PDF carries: what kind it is, the record, and the link its code opens. */
+/**
+ * One record a PDF carries: what kind it is, the record, and the link its code opens. Work that
+ * mustn't travel in an address, such as bank rows, has no link and is attached alone.
+ */
 export interface CarriedWork<Fields> {
   kind: WorkKind<Fields>;
   work: KeptWork<Fields>;
-  link: string;
+  link?: string;
 }
 
-/** The definition with the record attached and the code, its words and its link on every page. */
-export function carryWork<Fields>(definition: PageDefinition, kind: WorkKind<Fields>, work: KeptWork<Fields>, link: string) {
+/** The definition with the record attached and, given a link, the code, its words and the link on every page. */
+export function carryWork<Fields>(definition: PageDefinition, kind: WorkKind<Fields>, work: KeptWork<Fields>, link?: string) {
   return carryWorks(definition, [{ kind, work, link }], () => 0);
 }
 
@@ -49,8 +52,8 @@ export function carryWorks<Fields>(
     files[name] = { src: "data:application/json;base64," + base64(workFile(work)), name, description: `Editable ${kind.noun} ${work.id}` };
   }
   const codes = carried.map(({ kind, link }) => {
-    const code = qrCode(link);
-    return code && { link, words: codeWords(kind.noun, link), svg: qrSvg(code), side: (code.size + 8) * modulePoints };
+    const code = link ? qrCode(link) : undefined;
+    return link && code ? { link, words: codeWords(kind.noun, link), svg: qrSvg(code), side: (code.size + 8) * modulePoints } : undefined;
   });
   const side = Math.max(0, ...codes.map(code => code ? code.side : 0));
   if (!side) return { ...definition, files };

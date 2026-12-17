@@ -49,7 +49,8 @@ function readCustomers(value: unknown): CustomerListFields | undefined {
 }
 
 export const customerLists = declareKind<CustomerListFields>({
-  name: "customer-list", noun: "customer list", prefix: "CUS", page: "quoting-software/",
+  name: "customer-list", noun: "customer list", prefix: "CUS", page: "quoting-software/", arena: "estimate-billing",
+  title: list => list.customers.length === 1 ? list.customers[0].name : `${list.customers.length} customers`,
   fields: readCustomers,
   problem: list => list.customers.length ? "" : "Add a customer.",
   revised: list => list,

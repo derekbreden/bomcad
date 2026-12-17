@@ -61,11 +61,6 @@
 .gs-details[open] { display: grid; gap: 13px; }
 .gs-editor-summary { align-self: start; }
 .gs-revision-select { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.gs-workspace { width: 100%; padding: 10px 0 0; border-top: 1px solid var(--line-default); border-radius: 0; }
-.gs-review-actions > .gs-workspace:first-child { padding-top: 0; border-top: 0; }
-.gs-workspace[open] > summary { margin-bottom: 10px; }
-.gs-workspace .sq-fields { gap: 9px; }
-.gs-workspace .input { width: 100%; }
 .gs-issue { color: var(--err-ink); }
 .gs-storage { font-size: 13px; color: var(--ink-secondary); }
 .gs-storage .btn-link { white-space: normal; }

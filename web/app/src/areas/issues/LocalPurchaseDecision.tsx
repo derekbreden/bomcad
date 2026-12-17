@@ -1,114 +1,126 @@
-import { useRef, useState, type ChangeEvent, type FormEvent } from "react";
-import { Download, FolderOpen } from "lucide-react";
-import { triggerBlobDownload } from "../../lib/format";
-import { cents, cost, currencies, maxCents, total, type Offer } from "./purchase";
-import { localDecisionActions, localPurchaseCopy, localPurchaseFilename, purchaseDecisionMaxBytes, readLocalPurchaseCopy } from "./purchaseCopy";
+import { useState, type ChangeEvent, type FormEvent } from "react";
+import { Plus } from "lucide-react";
+import { PaperView } from "../../kept/PaperView";
+import { OpenWorkFile, SavedWork } from "../../kept/SavedWork";
+import { useKeptWork, useWorkDrop } from "../../kept/useKeptWork";
+import { findRevision, latestRevision, newWork, reviseWork, sameFields, type KeptWork } from "../../kept/work";
+import { cost, currencies } from "./purchase";
+import {
+  blankDecision, decisionAmounts, decisionSheet, decisions, purchaseDecisions, type PurchaseDecision,
+} from "./purchaseWork";
 import "./localPurchaseDecision.css";
 
-const blank = {
-  title: "", supplier: "", quote: "", currency: "USD", price: "", extras: "", available: "", decision: "", reason: "",
+type View = "edit" | "saved" | number;
+type Decision = KeptWork<PurchaseDecision>;
+
+const shownView = (work: Decision): View => {
+  const latest = latestRevision(work);
+  return latest && sameFields(latest.fields, work.draft) ? latest.revision : "edit";
 };
 
-export function LocalPurchaseDecision() {
-  const [draft, setDraft] = useState(blank);
-  const [filename, setFilename] = useState("");
-  const [previousCopy, setPreviousCopy] = useState<{ quote: string; filename: string } | null>(null);
-  const [openError, setOpenError] = useState("");
-  const [readingDecision, setReadingDecision] = useState(false);
-  const sourceFile = useRef<HTMLInputElement>(null);
+const fileName = (work: Decision, revision: number) =>
+  ["Purchase decision", work.draft.quote.replace(/[^\p{L}\p{N} -]+/gu, "-").trim().slice(0, 60) || work.id,
+    revision > 1 && "Rev " + revision].filter(Boolean).join(" - ");
 
-  async function openDecision(event: ChangeEvent<HTMLInputElement>) {
-    const input = event.currentTarget;
-    const file = input.files?.[0];
-    input.value = "";
-    if (!file) return;
-    setReadingDecision(true);
-    let prior: ReturnType<typeof readLocalPurchaseCopy> = null;
-    try {
-      if (file.size <= purchaseDecisionMaxBytes && /\.html?$/i.test(file.name)) {
-        prior = readLocalPurchaseCopy(await file.text());
-      }
-    } catch {
-      prior = null;
-    } finally {
-      setReadingDecision(false);
-    }
-    if (!prior) {
-      setOpenError("Choose a purchase decision file saved from this form.");
+export function LocalPurchaseDecision() {
+  const kept = useKeptWork([purchaseDecisions], purchaseDecisions, () => newWork(purchaseDecisions, blankDecision()));
+  const [chosen, setView] = useState<View>();
+  const [issue, setIssue] = useState("");
+  const work = kept.opened?.work;
+  const view = chosen ?? (kept.opened && (kept.opened.shown ?? shownView(kept.opened.work)));
+
+  const open = async (input: File | string) => {
+    setIssue("");
+    const result = await kept.open(input).catch(() => undefined);
+    if (!result) {
+      setIssue("Choose the PDF of a purchase decision saved here.");
       return;
     }
-    const {title, supplier, quote, currency, available} = prior;
-    setDraft({...blank, title, supplier, currency, available});
-    setPreviousCopy({quote, filename: file.name});
-    setOpenError("");
-    setFilename("");
-  }
-  const bind = (field: keyof typeof blank) => ({
-    value: draft[field],
+    setView(result.shown ?? shownView(result.work));
+  };
+  const holding = useWorkDrop(input => void open(input));
+
+  if (!work) return <p className="tool-opening" role="status">Opening the decision form…</p>;
+  const fields = work.draft;
+  const change = (next: PurchaseDecision) => void kept.keep({ ...work, draft: next, updatedAt: new Date().toISOString() }, work);
+  const bind = (field: keyof PurchaseDecision) => ({
+    value: fields[field],
     onChange: (event: ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => {
-      const value = event.currentTarget.value;
-      setDraft(current => ({ ...current, [field]: value }));
-      setFilename("");
+      setIssue("");
+      change({ ...fields, [field]: event.currentTarget.value });
     },
   });
-  const offer: Offer = {
-    supplier: draft.supplier.trim(), quote: draft.quote.trim(), currency: draft.currency,
-    price_cents: cents(draft.price) ?? -1, extras_cents: cents(draft.extras.trim() || "0") ?? -1,
-    account: "", terms: "",
+  const { offer, total, available, remaining } = decisionAmounts(fields);
+  const revision = typeof view === "number" ? findRevision(work, view) : undefined;
+  const show = (next: Decision) => {
+    setIssue("");
+    kept.show(next);
+    setView(shownView(next));
   };
-  const amount = total(offer);
-  const amountValid = offer.price_cents > 0 && offer.extras_cents >= 0 && amount <= maxCents;
-  const available = cents(draft.available);
-  const remaining = amountValid && available !== null ? available - amount : null;
-
-  function save(event: FormEvent<HTMLFormElement>) {
+  const save = (event: FormEvent) => {
     event.preventDefault();
-    if (readingDecision || available === null || !amountValid || !draft.title.trim() || !offer.supplier || !offer.quote ||
-      !draft.reason.trim() || !draft.decision) return;
-    const file = localPurchaseCopy(draft.title.trim(), offer, available, draft.decision, draft.reason.trim(), previousCopy?.quote);
-    const name = localPurchaseFilename(offer.quote, previousCopy);
-    triggerBlobDownload(new Blob([file], {type: "text/html;charset=utf-8"}), name);
-    setFilename(name);
-  }
+    try {
+      const revised = reviseWork(purchaseDecisions, work);
+      void kept.keep(revised, work);
+      setView(latestRevision(revised)!.revision);
+    } catch (err) {
+      setIssue(err instanceof Error ? err.message : "Check the decision.");
+    }
+  };
 
-  return <form className="local-purchase" onSubmit={save}>
-    <div className="local-purchase-start">
-      <button className="btn btn-ghost" type="button" disabled={readingDecision} onClick={() => sourceFile.current?.click()}>
-        <FolderOpen size={15} /> Start from a saved decision
-      </button>
-      <input ref={sourceFile} type="file" accept=".html,text/html" hidden onChange={openDecision} />
-      {openError && <p role="alert">{openError}</p>}
-      {previousCopy && <p role="status">Earlier quote <strong>{previousCopy.quote}</strong>. Enter the revised quote and costs.</p>}
+  return <div className={"local-purchase-tool" + (holding ? " kept-holding" : "")}>
+    <div className="kept-toolbar">
+      {view === "saved"
+        ? <button type="button" className="btn" onClick={() => setView(shownView(work))}>Back to current decision</button>
+        : <button type="button" className="btn btn-ghost" onClick={() => setView("saved")}>Saved decisions</button>}
+      {(view === "saved" || revision) && <button type="button" className="btn" onClick={() => show(newWork(purchaseDecisions, blankDecision()))}>
+        <Plus size={15} /> New decision
+      </button>}
+      <OpenWorkFile label="Open PDF" onOpen={file => void open(file)} />
     </div>
-    <label>Purchase<input className="input" {...bind("title")} required maxLength={120} /></label>
-    <div className="local-purchase-pair">
-      <label>Supplier<input className="input" {...bind("supplier")} required maxLength={180} /></label>
-      <label>Quote reference<input className="input" {...bind("quote")} required maxLength={120} /></label>
-    </div>
-    <div className="local-purchase-pair">
-      <label>Quoted price<input className="input" {...bind("price")} required inputMode="decimal" /></label>
-      <label>Additional costs<input className="input" {...bind("extras")} inputMode="decimal" placeholder="Optional" /></label>
-      <label>Available budget<input className="input" {...bind("available")} required inputMode="decimal" /></label>
-      <label>Currency<select className="select" {...bind("currency")}>
-        {currencies.map(currency => <option key={currency}>{currency}</option>)}
+    {kept.unkept && <p className="kept-status" role="status">This decision couldn’t be kept on this device. Save it to download its PDF.</p>}
+    {kept.unread && <p className="kept-issue" role="alert">This link couldn’t be opened. Ask for the PDF or a new link.</p>}
+    {issue && <p className="kept-issue" role="alert">{issue}</p>}
+    {view === "saved" ? <SavedWork kind={purchaseDecisions} onOpen={show}
+      detail={decision => [decision.supplier, decision.quote].filter(Boolean).join(" · ")}
+      state={decision => shownView(decision) === "edit" ? "Draft" : decision.draft.decision} />
+    : revision ? <PaperView kind={purchaseDecisions} work={work} revision={revision} sheetOf={decisionSheet}
+      filename={fileName(work, revision.revision)}
+      editLabel={revision.revision === latestRevision(work)?.revision && shownView(work) !== "edit" ? "Revise decision" : "Back to draft"}
+      onEdit={() => setView("edit")} onSelectRevision={setView} />
+    : <form className="local-purchase" onSubmit={save}>
+      <label>Purchase<input className="input" {...bind("title")} required maxLength={120} /></label>
+      <div className="local-purchase-pair">
+        <label>Supplier<input className="input" {...bind("supplier")} required maxLength={180} /></label>
+        <label>Quote reference<input className="input" {...bind("quote")} required maxLength={120} /></label>
+      </div>
+      <div className="local-purchase-pair">
+        <label>Quoted price<input className="input" {...bind("price")} required inputMode="decimal" maxLength={24} /></label>
+        <label>Additional costs<input className="input" {...bind("extras")} inputMode="decimal" placeholder="Optional" maxLength={24} /></label>
+        <label>Available budget<input className="input" {...bind("available")} required inputMode="decimal" maxLength={24} /></label>
+        <label>Currency<select className="select" {...bind("currency")}>
+          {currencies.map(currency => <option key={currency}>{currency}</option>)}
+        </select></label>
+      </div>
+      {(total !== null || fields.price || (fields.available && available === null)) && <div className="local-purchase-summary" aria-live="polite">
+        {total !== null ? <span>Quote total <strong>{cost(offer, total)}</strong></span> :
+          fields.price && <span>Enter a positive quote and costs to two decimal places.</span>}
+        {remaining !== null ? <strong className={remaining < 0 ? "local-purchase-over" : undefined}>
+          {cost(offer, Math.abs(remaining))} {remaining < 0 ? "over budget" : "would remain"}
+        </strong> :
+          fields.available && available === null && <span>Enter a budget to two decimal places.</span>}
+      </div>}
+      <label>Decision<select className="select" {...bind("decision")} required>
+        <option value="">Choose a decision</option>
+        {decisions.map(decision => <option key={decision}>{decision}</option>)}
       </select></label>
-    </div>
-    {(amountValid || draft.price || (draft.available && available === null)) && <div className="local-purchase-summary" aria-live="polite">
-      {amountValid ? <span>Quote total <strong>{cost(offer)}</strong></span> :
-        draft.price && <span>Enter a positive quote and costs to two decimal places.</span>}
-      {remaining !== null ? <strong className={remaining < 0 ? "local-purchase-over" : undefined}>
-        {cost(offer, Math.abs(remaining))} {remaining < 0 ? "over budget" : "would remain"}
-      </strong> :
-        draft.available && available === null && <span>Enter a budget to two decimal places.</span>}
-    </div>}
-    <label>Decision<select className="select" {...bind("decision")} required>
-      <option value="">Choose a decision</option>
-      {localDecisionActions.map(action => <option key={action}>{action}</option>)}
-    </select></label>
-    <label>Reason<textarea className="textarea" rows={3} {...bind("reason")} required maxLength={2000} /></label>
-    <button className="btn btn-primary" type="submit" disabled={readingDecision || remaining === null}>
-      <Download size={15} /> Save decision file
-    </button>
-    {filename && <p role="status" className="local-purchase-saved">Decision file <strong>{filename}</strong></p>}
-  </form>;
+      <label>Reason<textarea className="textarea" rows={3} {...bind("reason")} required maxLength={2000} /></label>
+      <div className="local-purchase-actions">
+        <button className="btn btn-primary" type="submit" disabled={remaining === null}>Save decision</button>
+        {latestRevision(work) && <button type="button" className="btn btn-ghost" onClick={() => setView(latestRevision(work)!.revision)}>
+          Last saved decision
+        </button>}
+      </div>
+    </form>}
+  </div>;
 }

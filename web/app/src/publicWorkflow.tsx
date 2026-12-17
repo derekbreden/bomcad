@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createRoot } from "react-dom/client";
 import type { GuestSalesRecord } from "./areas/operations/guest/guestSalesRecord";
-import { readSalesInvitation } from "./lib/salesWorkspaceTransfer";
+import { readInvitation } from "./kept/workspace";
 import "./styles/tokens.css";
 import "./styles/app.css";
 
@@ -26,7 +26,7 @@ async function workflow(target: HTMLElement) {
     case "estimate":
     case "invoice": {
       const { GuestSales } = await import("./areas/operations/guest/GuestSales");
-      return <GuestSales kind={tool} invitation={readSalesInvitation()}
+      return <GuestSales kind={tool} invitation={readInvitation()}
         onOpenKind={(record, persisted) => openSalesKind(target, record, persisted)}/>;
     }
     case "step-viewer":

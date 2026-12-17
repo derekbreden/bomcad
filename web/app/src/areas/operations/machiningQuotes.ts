@@ -91,7 +91,8 @@ export function machiningFields(value: unknown): MachiningQuoteFields | undefine
 }
 
 export const machiningQuotes = declareKind<MachiningQuoteFields>({
-  name: "machining-quote", noun: "quote", prefix: "MQ", page: "try/",
+  name: "machining-quote", noun: "quote", prefix: "MQ", page: "try/", arena: "quotes",
+  title: fields => fields.quote.id + " · " + fields.customer.name,
   fields: machiningFields, problem: () => "", revised: fields => fields,
 });
 

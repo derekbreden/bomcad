@@ -98,10 +98,3 @@ export function readDxf(text: string, name: string, units?: "mm" | "in") {
   });
   return { plate, unit: scale === 1 ? "mm" : "in", left, bottom };
 }
-
-export function openDrawing(name: string, text: string, unit?: "mm" | "in") {
-  if (!/\.dxf$/i.test(name)) return { plate: readPlate(JSON.parse(text)), dxf: undefined };
-  const source = readDxf(text, name, unit);
-  return { plate: source.plate,
-    dxf: "DXF · " + source.unit + " · Lower left (" + source.left + ", " + source.bottom + ") becomes (0, 0) mm." };
-}

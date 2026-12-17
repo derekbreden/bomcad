@@ -3,7 +3,8 @@ import { Check, FolderOpen } from "lucide-react";
 import pumpFlange from "../../../data/Pump-flange.dxf?raw";
 import { countOf } from "../../../lib/format";
 import { mm, roundMm, title, type Plate } from "./drawing";
-import { missingUnits, openDrawing } from "./dxf";
+import { missingUnits } from "./dxf";
+import { drawingFileTypes, readDrawing } from "./plateWork";
 import { fitPattern, type Pattern } from "./mount";
 import { Measure } from "./PlateFields";
 import { PlatePlan } from "./PlatePlan";
@@ -31,7 +32,7 @@ export function PatternEditor({ plate, apply, cancel, invalid }: {
     busy(true);
     try {
       if (file.size > 4_000_000) throw Error("Choose a drawing under 4 MB.");
-      const { plate: drawing } = openDrawing(file.name, await file.text(), unit);
+      const { plate: drawing } = await readDrawing(file, unit);
       if (!drawing.holes.length) throw Error("Choose a drawing with holes.");
       const groups = [...new Set(drawing.holes.map(h => h.diameter))].map(d =>
         drawing.holes.filter(h => h.diameter === d));
@@ -40,7 +41,7 @@ export function PatternEditor({ plate, apply, cancel, invalid }: {
       set({ ...pattern, style: "drawing", drawing, angle: 0, ...setup, ids: frequent.map(h => h.id), bore: frequent[0].diameter });
     } catch (e) {
       if (e instanceof Error && e.message === missingUnits) setAmbiguous(file);
-      else setError(e instanceof Error && !(e instanceof SyntaxError) ? e.message : "Open a DXF or plate design.");
+      else setError(e instanceof Error ? e.message : "Open a DXF or plate design.");
     } finally { busy(false); }
   }
   return <>
@@ -56,7 +57,7 @@ export function PatternEditor({ plate, apply, cancel, invalid }: {
       <button type="button" className="btn" aria-pressed={fromFile} disabled={reading} onClick={() => picker.current?.click()}>
         <FolderOpen size={15}/> Mating drawing
       </button>
-      <input type="file" accept=".dxf,.json" hidden ref={picker} aria-label="Choose mating drawing" onChange={e => {
+      <input type="file" accept={drawingFileTypes} hidden ref={picker} aria-label="Choose mating drawing" onChange={e => {
         const file = e.target.files?.[0]; e.target.value = ""; if (file) void load(file);
       }}/>
     </div>

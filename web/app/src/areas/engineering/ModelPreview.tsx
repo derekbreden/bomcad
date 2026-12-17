@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   BomcadViewer3D,
@@ -11,6 +11,8 @@ import { boundsDimensionsMm, formatStudioDims } from "./dimensions";
 import { ModelSpacing } from "./ModelSpacing";
 import { readModel, type OpenedModel } from "./modelFile";
 import type { ModelUnit } from "./geometryEngine";
+import type { Gap } from "./clearance";
+import type { LayoutRecord } from "./layoutRecord";
 import "./localModel.css";
 
 interface ModelProps {
@@ -20,6 +22,11 @@ interface ModelProps {
   choosePart?: boolean;
   clearanceActionHost?: HTMLElement | null;
   openClearance?: boolean;
+  /** The move checked earlier in this model, to show again. */
+  savedFit?: LayoutRecord;
+  /** What the tool offers beside the clearance, such as its fit report. */
+  fitActions?: ReactNode;
+  onFitChange?: (record?: LayoutRecord, before?: Gap) => void;
 }
 
 export function LocalModel({ file, ...props }: ModelProps) {
@@ -41,7 +48,9 @@ export function LocalModel({ file, ...props }: ModelProps) {
   return <MeasuredModel file={file} model={opened.model} {...props} />;
 }
 
-function MeasuredModel({ file, model, theme, onCompare, choosePart, clearanceActionHost, openClearance }: ModelProps & { model: OpenedModel }) {
+function MeasuredModel({
+  file, model, theme, onCompare, choosePart, clearanceActionHost, openClearance, savedFit, fitActions, onFitChange,
+}: ModelProps & { model: OpenedModel }) {
   const [info, setInfo] = useState<BomcadViewerLoadDetail>();
   const [selection, setSelection] = useState<BomcadViewerSelectDetail>();
   const [hideOtherParts, setHideOtherParts] = useState(false);
@@ -98,8 +107,9 @@ function MeasuredModel({ file, model, theme, onCompare, choosePart, clearanceAct
       </select></label>
     </div>}
     {/\.mesh$/i.test(model.name) && solids.length > 1 &&
-      <ModelSpacing name={file.name} load={loadCopy} actionHost={clearanceActionHost}
-        openOnMount={openClearance} canSaveFitReport={/\.(?:step|stp)$/i.test(file.name)} />}
+      <ModelSpacing name={file.name} load={loadCopy} actionHost={clearanceActionHost} saved={savedFit}
+        openOnMount={openClearance || Boolean(savedFit)} fitActions={fitActions}
+        onChange={onFitChange && ((text, record, before) => { if (text !== null) onFitChange(record, before); })} />}
     {openClearance && info && solids.length === 1 && <p>Choose an assembly to check the clearance between two solids.</p>}
   </>;
 }
