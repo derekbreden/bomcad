@@ -1585,6 +1585,56 @@ mod tests {
     }
 
     #[test]
+    fn an_order_refuses_a_part_blocked_for_buying_and_leaves_issuing_to_buyers() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        seed_procure_master(&db, &co);
+        db.with_writer_tx(|tx| {
+            let blocked: ItemRecord = serde_json::from_value(json!({
+                "id": "BOLT-M6", "company": "US01", "sku": "BOLT-M6", "name": "M6 hex bolt",
+                "kind": "purchased", "base_unit": "ea", "standard_unit_cost_6dp": "0.25",
+                "default_sell_price": "0.50", "material_status": "01 - Blocked for procurement",
+            }))
+            .expect("item");
+            MasterStore::create(tx, &blocked)?;
+            Ok(())
+        })
+        .expect("seed a blocked part");
+        let buyer = Actor::system_admin("buyer-1");
+        let planner = Actor {
+            roles: vec![bomcad_erp_core::Role::Planner],
+            ..Actor::system_admin("planner-1")
+        };
+        let buying = ProcureCaller {
+            actor: &buyer,
+            display_name: "Buyer One",
+            is_agent: false,
+        };
+        let planning = ProcureCaller {
+            actor: &planner,
+            display_name: "Planner One",
+            is_agent: false,
+        };
+
+        let mut bolts = draft_request(None, None);
+        bolts.lines[0].item_id = "BOLT-M6".into();
+        let refused = create_po(&db, buying, bolts);
+        assert!(
+            matches!(&refused, Err(ProcureServiceError::Validation(m)) if m.contains("blocked for purchasing")),
+            "{refused:?}"
+        );
+        let issued = CreatePoRequest {
+            status: Some("issued".into()),
+            ..draft_request(None, None)
+        };
+        assert!(matches!(
+            create_po(&db, planning, issued),
+            Err(ProcureServiceError::Erp(ErpError::Unauthorized { .. }))
+        ));
+        create_po(&db, planning, draft_request(None, None)).expect("a planner's draft");
+    }
+
+    #[test]
     fn expedite_po_ignores_confirmed_date_unless_ack_is_confirmed_or_shipped() {
         let db = TenantDb::open_in_memory().expect("in-memory db");
         let co = CompanyCode::new("US01");

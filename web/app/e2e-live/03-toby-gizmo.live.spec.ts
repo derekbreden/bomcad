@@ -334,7 +334,7 @@ test.describe("Toby at DriftSense Labs", () => {
       },
     });
 
-    await server.apiFetch("/tenants/driftsense-labs/master/purchase-orders", {
+    await server.apiFetch("/tenants/driftsense-labs/procure/purchase-orders", {
       method: "POST",
       body: {
         id: "PO-JLC-2026-01",
