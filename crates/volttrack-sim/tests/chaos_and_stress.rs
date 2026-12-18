@@ -1013,19 +1013,26 @@ fn test3_concurrent_16_thread_tenant_db_hammer() {
             LedgerService::post_movement(&*store, &admin, &policy, deliv)
                 .unwrap_or_else(|e| panic!("thread {t} delivery failed: {e}"));
 
-            // All 16 threads concurrently receive into the exact same shared part!
-            let shared_gr = MovementRequest::goods_receipt_po(
-                "US01",
-                "US-01",
-                "RAW",
-                "VT-SHARED-POOL",
-                Qty::new(dec(5), Unit::Ea),
-                dec(42),
-                d(2026, 4, 10),
-                format!("PO-SHARED-T{t:02}"),
-            );
-            LedgerService::post_movement(&*store, &admin, &policy, shared_gr)
-                .unwrap_or_else(|e| panic!("thread {t} shared GR failed: {e}"));
+            // All 16 threads concurrently receive into the exact same shared part. A receipt can
+            // lose the race more times than the ledger's own retries cover; it then gets a
+            // ConcurrencyConflict, nothing is written, and it posts again.
+            loop {
+                let shared_gr = MovementRequest::goods_receipt_po(
+                    "US01",
+                    "US-01",
+                    "RAW",
+                    "VT-SHARED-POOL",
+                    Qty::new(dec(5), Unit::Ea),
+                    dec(42),
+                    d(2026, 4, 10),
+                    format!("PO-SHARED-T{t:02}"),
+                );
+                match LedgerService::post_movement(&*store, &admin, &policy, shared_gr) {
+                    Ok(_) => break,
+                    Err(ErpError::ConcurrencyConflict { .. }) => continue,
+                    Err(other) => panic!("thread {t} shared GR failed: {other}"),
+                }
+            }
 
             // 3. Exact 16-way optimistic-concurrency race on the SAME aggregate version 0!
             race_barrier.wait();
