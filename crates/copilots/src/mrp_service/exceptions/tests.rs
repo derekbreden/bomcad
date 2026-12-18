@@ -288,7 +288,6 @@ fn po_defer_and_reschedule_clear_stale_vendor_confirmed_date_for_mrp_refresh() {
                 parent_wo_id: None,
                 status: PurchaseOrderStatus::Issued,
                 lines: vec![po_line(1, 10, 0, stale), po_line(2, 5, 5, closed_dt)],
-                landed_cost_charges: Vec::new(),
                 required_date: None,
                 vendor_confirmed_date: Some(stale),
                 vendor_ack_status: Some("confirmed".into()),

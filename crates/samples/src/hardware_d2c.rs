@@ -504,7 +504,6 @@ pub(crate) fn seed_hardware_d2c_workspace(
                         "unit_cost_6dp": "28.500000",
                         "unit": "ea",
                         "expected_delivery": expected_delivery,
-                        "target_storage_location": "WH-MAIN",
                     }
                 ]
             }),

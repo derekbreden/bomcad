@@ -1090,22 +1090,6 @@ pub(crate) fn propose_tools() -> Vec<Tool> {
     po_props.push(("currency", text("Optional 3-letter ISO currency code (default \"USD\").")));
     po_props.push(("notes", text("Optional purchasing notes.")));
     po_props.push((
-        "landed_cost_estimate",
-        json!({
-            "type": "object",
-            "description": "Optional estimated freight/duty/handling/brokerage/insurance landed costs allocated across PO lines.",
-            "properties": {
-                "freight": decimal_input("Non-negative estimated freight cost."),
-                "duty": decimal_input("Non-negative estimated customs/duty cost."),
-                "handling": decimal_input("Non-negative estimated handling cost."),
-                "brokerage": decimal_input("Non-negative estimated customs brokerage cost."),
-                "insurance": decimal_input("Non-negative estimated transit insurance cost."),
-                "allocation_method": { "enum": ["value", "quantity", "by_value", "by_quantity", "equal"], "description": "How landed cost allocates across lines (default \"value\")." },
-                "method": { "enum": ["value", "quantity", "by_value", "by_quantity", "equal"], "description": "Canonical alias for allocation_method." }
-            }
-        }),
-    ));
-    po_props.push((
         "lines",
         json!({
             "type": "array",
@@ -1121,7 +1105,6 @@ pub(crate) fn propose_tools() -> Vec<Tool> {
                     "unit": text("Optional unit of measure (default \"ea\")."),
                     "unit_cost_6dp": decimal_input("Positive exact unit cost rounded to 6 decimal places (e.g. \"1.333333\")."),
                     "expected_delivery": text("Optional line-level expected delivery date (YYYY-MM-DD)."),
-                    "target_storage_location": text("Optional receiving storage location (e.g. \"RAW\")."),
                     "wbs": text("Optional ETO WBS / project Q-stock element."),
                     "require_mtr_cert": json!({ "type": "boolean", "description": "Require Mill Test Report (MTR) certificate at goods receipt." })
                 }
@@ -1269,9 +1252,8 @@ pub(crate) fn propose_tools() -> Vec<Tool> {
         .annotations(stages),
         Tool::new(
             "propose_po",
-            "Stage a deterministically verified Purchase Order with exact 6-decimal-place unit costs and optional \
-             allocated landed-cost estimate into the tenant's Pending Review inbox (`proposal.created`). NEVER \
-             directly creates or receives a PO. Returns the verified ProposalRecord and clickable deep_link. \
+            "Stage a deterministically verified Purchase Order with exact 6-decimal-place unit costs into the \
+             tenant's Pending Review inbox (`proposal.created`). NEVER directly creates or receives a PO. Returns the verified ProposalRecord and clickable deep_link. \
              Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"po_id\": \"PO-2026-0108\", \"vendor_id\": \"V-METALS\", \"date\": \"2026-04-18\", \"lines\": [{\"part_id\": \"6061-BAR-12FT\", \"quantity\": 144, \"unit\": \"in\", \"unit_cost_6dp\": \"1.333333\"}]}.",
             object(po_props, &["po_id", "vendor_id", "date", "lines"]),
         )

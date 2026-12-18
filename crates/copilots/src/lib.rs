@@ -54,7 +54,7 @@ pub use proposal_bus::{
     EVENT_PROPOSAL_CREATED, EVENT_PROPOSAL_EXECUTED, EVENT_PROPOSAL_EXECUTION_CLAIMED,
     EVENT_PROPOSAL_EXECUTION_FAILED, EVENT_PROPOSAL_REJECTED, EVENT_SAP_REPAIR_APPLIED,
     EcoBomChangePayload, EcoProposalPayload, InvoiceThreeWayBlockPayload, JournalLinePayload,
-    JournalPayload, LandedCostEstimatePayload, PROPOSAL_AGGREGATE_TYPE, PricingApprovalPayload,
+    JournalPayload, PROPOSAL_AGGREGATE_TYPE, PricingApprovalPayload,
     ProposalBus, ProposalBusSummary, ProposalKind, ProposalPayload, PurchaseOrderLinePayload,
     PurchaseOrderPayload, QuoteLinePayload, QuotePayload, ReschedulePoPayload, RescheduleWoPayload,
     SapRepairPayload, StageProposalRequest, StockTransferPayload, VendorBillLinePayload,

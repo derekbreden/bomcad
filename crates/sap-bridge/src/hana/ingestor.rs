@@ -4205,7 +4205,6 @@ pub fn ingest_hana_sandbox_with_config<S: HanaSqlSource + ?Sized>(
             parent_wo_id: None,
             status: po_status,
             lines: master_lines.clone(),
-            landed_cost_charges: Vec::new(),
             required_date: None,
             vendor_confirmed_date: None,
             vendor_ack_status: None,

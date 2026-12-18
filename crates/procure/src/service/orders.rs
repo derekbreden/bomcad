@@ -7,7 +7,7 @@ use bomcad_erp_core::{
 };
 use bomcad_ledger::inventory_service::{
     FlexDec, company_currency, default_plant_for_company, enforce_write, enforce_write_any,
-    parse_date_opt, resolve_company_code,
+    parse_date_opt, parse_decimal_opt, resolve_company_code,
 };
 use bomcad_master::{
     ItemRecord, MasterStore, PirBreak, PoExpediteNoteRecord, PoLineRecord, PurchaseOrderRecord,
@@ -79,6 +79,10 @@ pub struct CreatePoRequest {
     pub required_date: Option<String>,
     #[serde(default)]
     pub currency: Option<String>,
+    /// Units of the company's currency one unit of the order's currency is worth; 1 when omitted.
+    /// Receipts are valued at this rate.
+    #[serde(default)]
+    pub fx_rate_to_functional: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
@@ -337,6 +341,11 @@ pub fn create_po(
         });
     }
 
+    let fx_rate = parse_decimal_opt(
+        req.fx_rate_to_functional.as_deref(),
+        "fx_rate_to_functional",
+    )?
+    .unwrap_or(Decimal::ONE);
     let mut po = PurchaseOrder::draft(
         &po_id,
         company.clone(),
@@ -344,7 +353,7 @@ pub fn create_po(
         vendor_id.clone(),
         po_currency,
         functional_currency,
-        Decimal::ONE,
+        fx_rate,
         None,
         po_lines,
         caller.actor,
@@ -376,7 +385,6 @@ pub fn create_po(
             PurchaseOrderStatus::Issued
         },
         lines: master_lines,
-        landed_cost_charges: Vec::new(),
         required_date,
         vendor_confirmed_date: None,
         vendor_ack_status: None,
@@ -1206,6 +1214,7 @@ mod tests {
                 expected_date: Some("2026-06-12".into()),
                 required_date: None,
                 currency: Some("USD".into()),
+                fx_rate_to_functional: None,
                 status: Some("issued".into()),
                 is_subcontract: false,
                 parent_wo_id: None,
@@ -1354,6 +1363,7 @@ mod tests {
                 expected_date: Some(expected.into()),
                 required_date: None,
                 currency: Some("USD".into()),
+                fx_rate_to_functional: None,
                 status: Some("issued".into()),
                 is_subcontract: false,
                 parent_wo_id: None,
@@ -1434,6 +1444,7 @@ mod tests {
                     expected_date: None,
                     required_date: None,
                     currency: None,
+                    fx_rate_to_functional: None,
                     status: Some(status.into()),
                     is_subcontract: false,
                     parent_wo_id: None,
@@ -1514,6 +1525,7 @@ mod tests {
             expected_date: Some("2026-06-08".into()),
             required_date: needed.map(Into::into),
             currency: None,
+            fx_rate_to_functional: None,
             status: Some("draft".into()),
             is_subcontract: false,
             parent_wo_id: None,

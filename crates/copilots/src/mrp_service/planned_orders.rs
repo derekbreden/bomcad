@@ -591,6 +591,7 @@ pub(crate) fn convert_single_planned_order(
                         expected_date: Some(due_date.to_string()),
                         required_date: Some(due_date.to_string()),
                         currency: Some(hydrated.currency.as_str().to_string()),
+                        fx_rate_to_functional: None,
                         status: Some(if want_issued { "issued" } else { "draft" }.to_string()),
                         is_subcontract,
                         parent_wo_id: None,

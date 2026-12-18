@@ -48,7 +48,7 @@ Use the `bomcad` MCP server to inspect master data, live FIFO stock and bar-stoc
 
 Never assume an operational change was posted automatically. Stage verified drafts through deterministic Rust pre-flight checks into `TenantDb` (`proj_proposals`) — 6 operational/engineering tools below (alongside the 5 Books tools = 11 `propose_*` tools platform-wide):
 
-- `propose_po` — procurement's Purchase Order with exact **6-decimal-place** unit costs (`unit_cost_6dp`, e.g. `"1.333333"` per inch of bar stock) and optional `landed_cost_estimate` (freight, duty, handling allocated by `value` or `quantity`). Its goods receipt is what a supplier bill in Books matches.
+- `propose_po` — procurement's Purchase Order with exact **6-decimal-place** unit costs (`unit_cost_6dp`, e.g. `"1.333333"` per inch of bar stock). Freight, duty and brokerage are capitalized onto its goods receipt from Money Out's "POs & landed cost" tab, and that receipt is what a supplier bill in Books matches.
 - `propose_build` — completes a work order for a manufactured part (`finished_part`, `units`), creating the work order first when `work_order_id` names none. Approval backflushes the BOM components and, with `serials` (one per unit, no duplicates), shelves each finished unit under its own serial number; the reply's evidence shows what stock covers today.
 - `propose_mrp_reschedule` — OMDU `reschedule_po`, `cancel_po`, or `reschedule_wo` proposal verified against live documents and dates.
 - `propose_stock_transfer` — `SOBSL=40` cross-plant Stock Transfer Order verifying live source plant unrestricted stock (**strictly excluding Project Q-Stock**) and failing closed on shortage.

@@ -27,7 +27,7 @@ use bomcad_copilots::{
     BankCategorizationItemPayload, BankCategorizationSplitPayload, BankCategorizationsPayload,
     BatchInvoiceItemPayload, BatchInvoicesPayload, BuildPayload,
     EcoBomChangePayload, EcoProposalPayload, JournalLinePayload, JournalPayload,
-    LandedCostEstimatePayload, PROPOSAL_AGGREGATE_TYPE, ProposalBus, ProposalKind, ProposalPayload,
+    PROPOSAL_AGGREGATE_TYPE, ProposalBus, ProposalKind, ProposalPayload,
     PurchaseOrderLinePayload, PurchaseOrderPayload, QuoteLinePayload, QuotePayload,
     StageProposalRequest, VendorBillLinePayload, VendorBillPayload, VerificationContext,
     build_proposal_deep_link, verify_proposal,
@@ -1839,76 +1839,6 @@ pub(crate) fn propose_po(tools: &Tools, arguments: &Map<String, Value>) -> Out<T
         );
     }
 
-    // Parse optional landed cost estimate (freight + duty + handling/brokerage + insurance).
-    let mut landed_total = Decimal::ZERO;
-    let mut alloc_method = "value".to_string();
-    let landed_payload =
-        if let Some(lc) = arguments.get("landed_cost_estimate").and_then(Value::as_object) {
-            let freight = match lc.get("freight") {
-                None | Some(Value::Null) => Decimal::ZERO,
-                Some(v) => parse_decimal_val(v, "landed_cost_estimate.freight")?,
-            };
-            let duty = match lc.get("duty") {
-                None | Some(Value::Null) => Decimal::ZERO,
-                Some(v) => parse_decimal_val(v, "landed_cost_estimate.duty")?,
-            };
-            let handling = match lc.get("handling") {
-                None | Some(Value::Null) => Decimal::ZERO,
-                Some(v) => parse_decimal_val(v, "landed_cost_estimate.handling")?,
-            };
-            let brokerage = match lc.get("brokerage") {
-                None | Some(Value::Null) => Decimal::ZERO,
-                Some(v) => parse_decimal_val(v, "landed_cost_estimate.brokerage")?,
-            };
-            let insurance = match lc.get("insurance") {
-                None | Some(Value::Null) => Decimal::ZERO,
-                Some(v) => parse_decimal_val(v, "landed_cost_estimate.insurance")?,
-            };
-            if let Some(m) = lc
-                .get("allocation_method")
-                .or_else(|| lc.get("method"))
-                .and_then(Value::as_str)
-            {
-                alloc_method = m.to_string();
-            }
-            if freight < Decimal::ZERO
-                || duty < Decimal::ZERO
-                || handling < Decimal::ZERO
-                || brokerage < Decimal::ZERO
-                || insurance < Decimal::ZERO
-            {
-                checks.push(
-                    VerificationCheck::fail(
-                        "landed_cost_non_negative",
-                        "landed_cost_estimate freight, duty, handling, brokerage, and insurance must all be >= 0",
-                    )
-                    .with_code("PO-LC-422"),
-                );
-            } else {
-                landed_total = round_2(freight + duty + handling + brokerage + insurance);
-                checks.push(
-                    VerificationCheck::pass(
-                        "landed_cost_non_negative",
-                        format!(
-                            "Landed cost estimate {} {currency} allocated by {alloc_method}",
-                            fmt_2(landed_total)
-                        ),
-                    )
-                    .with_code("PO-LC-200"),
-                );
-            }
-            let combined_brokerage = round_2(brokerage + handling);
-            Some(LandedCostEstimatePayload {
-                freight: (!freight.is_zero()).then_some(round_2(freight)),
-                duty: (!duty.is_zero()).then_some(round_2(duty)),
-                brokerage: (!combined_brokerage.is_zero()).then_some(combined_brokerage),
-                insurance: (!insurance.is_zero()).then_some(round_2(insurance)),
-                method: Some(alloc_method.clone()),
-            })
-        } else {
-            None
-        };
-
     struct ParsedPoLine {
         part_id: String,
         description: String,
@@ -1917,14 +1847,12 @@ pub(crate) fn propose_po(tools: &Tools, arguments: &Map<String, Value>) -> Out<T
         extended_2dp: Decimal,
         unit: String,
         expected_delivery: Option<String>,
-        sloc: Option<String>,
         wbs: Option<String>,
         require_mtr_cert: bool,
     }
 
     let mut parsed_lines = Vec::with_capacity(lines.len());
-    let mut merchandise_subtotal = Decimal::ZERO;
-    let mut total_qty = Decimal::ZERO;
+    let mut lines_total = Decimal::ZERO;
 
     for (idx, raw) in lines.iter().enumerate() {
         let Some(obj) = raw.as_object() else {
@@ -1991,8 +1919,7 @@ pub(crate) fn propose_po(tools: &Tools, arguments: &Map<String, Value>) -> Out<T
         }
 
         let extended = round_2(qty * unit_cost_6dp);
-        merchandise_subtotal += extended;
-        total_qty += qty;
+        lines_total += extended;
         parsed_lines.push(ParsedPoLine {
             part_id: part_id.to_string(),
             description: obj
@@ -2015,10 +1942,6 @@ pub(crate) fn propose_po(tools: &Tools, arguments: &Map<String, Value>) -> Out<T
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
                 .or_else(|| expected_delivery.map(|d| d.to_string())),
-            sloc: obj
-                .get("target_storage_location")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
             wbs: obj
                 .get("wbs")
                 .and_then(Value::as_str)
@@ -2030,33 +1953,10 @@ pub(crate) fn propose_po(tools: &Tools, arguments: &Map<String, Value>) -> Out<T
         });
     }
 
-    // Allocate landed cost across lines cleanly with exact penny remainder on final line.
     let mut canonical_lines: Vec<PurchaseOrderLinePayload> = Vec::with_capacity(parsed_lines.len());
     let mut display_lines: Vec<Value> = Vec::with_capacity(parsed_lines.len());
-    let mut allocated_so_far = Decimal::ZERO;
     let line_count = parsed_lines.len();
-    for (idx, line) in parsed_lines.iter().enumerate() {
-        let alloc = if landed_total.is_zero() {
-            Decimal::ZERO
-        } else if idx + 1 == line_count {
-            round_2(landed_total - allocated_so_far)
-        } else {
-            let share = if alloc_method == "quantity" && total_qty > Decimal::ZERO {
-                round_2(landed_total * line.qty / total_qty)
-            } else if merchandise_subtotal > Decimal::ZERO {
-                round_2(landed_total * line.extended_2dp / merchandise_subtotal)
-            } else {
-                Decimal::ZERO
-            };
-            allocated_so_far += share;
-            share
-        };
-        let landed_unit_cost_6dp = if line.qty > Decimal::ZERO {
-            round_6((line.extended_2dp + alloc) / line.qty)
-        } else {
-            line.unit_cost_6dp
-        };
-
+    for line in &parsed_lines {
         let cl = PurchaseOrderLinePayload {
             part_id: line.part_id.clone(),
             description: (!line.description.is_empty()).then(|| line.description.clone()),
@@ -2065,17 +1965,11 @@ pub(crate) fn propose_po(tools: &Tools, arguments: &Map<String, Value>) -> Out<T
             unit: Some(line.unit.clone()),
             expected_delivery: line.expected_delivery.clone(),
             wbs: line.wbs.clone(),
-            target_storage_location: line.sloc.clone(),
             require_mtr_cert: line.require_mtr_cert,
         };
         let mut line_json = serde_json::to_value(&cl).unwrap_or_else(|_| json!({}));
         if let Some(obj) = line_json.as_object_mut() {
             obj.insert("extended_total".to_string(), json!(fmt_2(line.extended_2dp)));
-            obj.insert("allocated_landed_cost".to_string(), json!(fmt_2(alloc)));
-            obj.insert(
-                "effective_landed_unit_cost_6dp".to_string(),
-                json!(fmt_6(landed_unit_cost_6dp)),
-            );
         }
         display_lines.push(line_json);
         canonical_lines.push(cl);
@@ -2103,17 +1997,15 @@ pub(crate) fn propose_po(tools: &Tools, arguments: &Map<String, Value>) -> Out<T
         })
         .unwrap_or((false, 0));
 
-    let grand_total = round_2(merchandise_subtotal + landed_total);
+    let total = round_2(lines_total);
     if checks.iter().all(|c| c.passed) {
         checks.push(
             VerificationCheck::pass(
                 "po_6dp_pricing_verified",
                 format!(
-                    "Validated {} PO line(s) at 6-dp unit cost: merchandise {} + landed {} = {} {currency}",
+                    "Validated {} PO line(s) at 6-dp unit cost: {} {currency}",
                     canonical_lines.len(),
-                    fmt_2(merchandise_subtotal),
-                    fmt_2(landed_total),
-                    fmt_2(grand_total)
+                    fmt_2(total)
                 ),
             )
             .with_code("PO-TOT-200"),
@@ -2128,11 +2020,9 @@ pub(crate) fn propose_po(tools: &Tools, arguments: &Map<String, Value>) -> Out<T
         date: Some(date.to_string()),
         expected_delivery: expected_delivery.map(|d| d.to_string()),
         currency: Some(currency.to_string()),
-        functional_currency: None,
         fx_rate_to_functional: None,
         is_subcontract: false,
         parent_wo_id: None,
-        landed_cost_estimate: landed_payload,
         notes: opt_str(arguments, "notes").map(ToOwned::to_owned),
         lines: canonical_lines,
         part_id: None,
@@ -2143,13 +2033,8 @@ pub(crate) fn propose_po(tools: &Tools, arguments: &Map<String, Value>) -> Out<T
         wbs: None,
     });
 
-    // Attach non-conflicting landed-cost allocation summary fields onto the serialized JSON.
     let mut extra_fields = Map::new();
-    extra_fields.insert(
-        "merchandise_subtotal".to_string(),
-        json!(fmt_2(merchandise_subtotal)),
-    );
-    extra_fields.insert("grand_total".to_string(), json!(fmt_2(grand_total)));
+    extra_fields.insert("total".to_string(), json!(fmt_2(total)));
 
     // Serialize once with enriched line display metrics while preserving 100% canonical deserialization.
     let mut enriched_payload_val = canonical.to_payload_value().map_err(|e| {
@@ -2184,12 +2069,7 @@ pub(crate) fn propose_po(tools: &Tools, arguments: &Map<String, Value>) -> Out<T
         ("vendor_in_master".to_string(), json!(vendor_in_master)),
         ("items_in_master".to_string(), json!(items_in_master)),
         ("line_count".to_string(), json!(line_count)),
-        (
-            "merchandise_subtotal".to_string(),
-            json!(fmt_2(merchandise_subtotal)),
-        ),
-        ("landed_cost_total".to_string(), json!(fmt_2(landed_total))),
-        ("grand_total".to_string(), json!(fmt_2(grand_total))),
+        ("total".to_string(), json!(fmt_2(total))),
         ("currency".to_string(), json!(currency)),
     ]);
 
@@ -2204,7 +2084,7 @@ pub(crate) fn propose_po(tools: &Tools, arguments: &Map<String, Value>) -> Out<T
         format!("Approve Purchase Order {po_id} ({vendor_name})"),
         format!(
             "Staged PO {po_id} for {vendor_name}: {} {currency} ({} line(s) at 6-dp unit cost).",
-            fmt_2(grand_total),
+            fmt_2(total),
             lines.len()
         ),
         enriched_payload_val,
@@ -2215,8 +2095,8 @@ pub(crate) fn propose_po(tools: &Tools, arguments: &Map<String, Value>) -> Out<T
 }
 
 /// Variant of [`stage_canonical_proposal`] taking a pre-enriched `Value` already verified via
-/// `ProposalPayload::parse_for_kind` (used when per-line display metrics like
-/// `effective_landed_unit_cost_6dp` are attached alongside canonical fields).
+/// `ProposalPayload::parse_for_kind` (used when per-line display figures like `extended_total`
+/// are attached alongside canonical fields).
 #[allow(clippy::too_many_arguments)]
 fn stage_canonical_payload_value(
     resolved: &ResolvedTenantStage,

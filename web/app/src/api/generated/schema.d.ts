@@ -5915,6 +5915,7 @@ export type components = {
             company?: string;
             currency?: string;
             expected_date?: string;
+            fx_rate_to_functional?: string;
             id?: string;
             is_subcontract?: boolean;
             lines: unknown[];

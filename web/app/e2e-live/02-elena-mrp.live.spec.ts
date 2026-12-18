@@ -304,7 +304,6 @@ test.describe("Elena at Prairie Valve", () => {
             require_mtr_cert: false,
           },
         ],
-        landed_cost_charges: [],
       },
     });
 

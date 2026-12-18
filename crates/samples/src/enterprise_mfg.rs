@@ -1246,7 +1246,6 @@ pub(crate) fn seed_enterprise_mfg_workspace(
             required_date: None,
             vendor_confirmed_date: None,
         }],
-        landed_cost_charges: Vec::new(),
         required_date: None,
         vendor_confirmed_date: None,
         vendor_ack_status: None,

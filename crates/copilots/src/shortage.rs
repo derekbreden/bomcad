@@ -1984,7 +1984,6 @@ pub fn analyze_shortages_deterministic_v2(
                     "vendor_id": exp.vendor_id,
                     "plant": shortage_plant,
                     "currency": exp.currency.as_str(),
-                    "functional_currency": req.functional_currency.as_str(),
                     "fx_rate_to_functional": exp.fx_rate_to_functional.to_string(),
                     "needed_by": earliest_due.max(plant_cal.add_working_days(
                         req.mrp_v2.planning_date, i64::from(exp.expedited_lead_days)
@@ -2036,7 +2035,6 @@ pub fn analyze_shortages_deterministic_v2(
                             "vendor_id": sourcing.vendor_id,
                             "plant": shortage_plant,
                             "currency": ccy.as_str(),
-                            "functional_currency": req.functional_currency.as_str(),
                             "fx_rate_to_functional": sourcing.fx_rate_to_functional.to_string(),
                             "needed_by": delivery.to_string(),
                             "lead_days": lead_days,

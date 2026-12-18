@@ -358,7 +358,6 @@ test.describe("Toby at DriftSense Labs", () => {
             require_mtr_cert: false,
           },
         ],
-        landed_cost_charges: [],
       },
     });
 

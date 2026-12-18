@@ -1111,17 +1111,6 @@ export interface PoLineRecord {
   vendor_confirmed_date?: string;
 }
 
-export type LandedCostAllocationMethod = "by_value" | "by_weight" | "by_quantity" | "equal";
-
-export interface LandedCostLine {
-  charge_type: string;
-  description: string;
-  amount: string;
-  currency: string;
-  allocation_method?: LandedCostAllocationMethod;
-  vendor_id?: string;
-}
-
 export interface PoExpediteNoteRecord {
   id: string;
   created_at: string;
@@ -1143,7 +1132,6 @@ export interface PurchaseOrderRecord {
   parent_wo_id?: string;
   status?: PurchaseOrderStatus;
   lines: PoLineRecord[];
-  landed_cost_charges?: LandedCostLine[];
   required_date?: string;
   vendor_confirmed_date?: string;
   vendor_ack_status?: "unconfirmed" | "confirmed" | "expedited" | "in_transit" | "at_risk" | string;

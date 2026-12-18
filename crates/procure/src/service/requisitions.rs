@@ -399,6 +399,7 @@ pub fn convert_requisitions_to_po(
             expected_date: Some(expected_date.to_string()),
             required_date: req_records.iter().map(|r| r.data.needed_date).min().map(|d| d.to_string()),
             currency: Some(currency.as_str().to_string()),
+            fx_rate_to_functional: None,
             status: Some("issued".into()),
             is_subcontract: false,
             parent_wo_id: None,

@@ -3177,7 +3177,6 @@ fn seed_open_purchase_orders(
             parent_wo_id: None,
             status: PurchaseOrderStatus::Issued,
             lines: master_lines,
-            landed_cost_charges: Vec::new(),
             required_date: None,
             vendor_confirmed_date: None,
             vendor_ack_status: None,

@@ -46,15 +46,15 @@ use bomcad_erp_core::{
     AccountCode, AccountType, Actor, Authorizer, CompanyCode, CostCenter, Currency, DimensionTags,
     ErpError, ErpResult, EventEnvelope, EventFilter, EventStore, FiscalPeriod, JournalEntry,
     JournalLine, LotId, Money, PartId, PeriodStatus, Permission, PlantId, Revision, Role,
-    StorageLocation, Unit, VendorId, WbsId, accounts,
+    StorageLocation, Unit, WbsId, accounts,
 };
 use bomcad_finance::FinanceEngine;
 use bomcad_fit::{CONTACT_RESIDUE_MM3, Options as FitOptions};
 use bomcad_ledger::{StockBucket, StockLedger};
 use bomcad_master::{
     BomLineRecord, BomRecord, CompanyRecord, CustomerRecord, EcoBomChangeRecord, EcoRecord,
-    ItemRecord, LandedCostAllocationMethod, LandedCostLine, ListQuery, MasterStore, PlantRecord,
-    PoLineRecord, PurchaseOrderRecord, PurchaseOrderStatus, QuoteEstimateRecord, RoutingRecord,
+    ItemRecord, ListQuery, MasterStore, PlantRecord, PurchaseOrderRecord, PurchaseOrderStatus,
+    QuoteEstimateRecord, RoutingRecord,
     SalesOrderNoteRecord, SalesOrderRecord, WorkOrderRecord,
     WorkOrderStatus as MasterWorkOrderStatus,
 };
@@ -66,7 +66,9 @@ use bomcad_ops::service::work_orders::{
 use bomcad_ops::service::{OpsCaller, OpsServiceError};
 use bomcad_ops::{OpsEngine, WorkOrderId};
 use bomcad_platform_db::{EcoRow, StoRow, TenantDb};
-use bomcad_procure::{PoLine, PurchaseOrder};
+use bomcad_procure::PurchaseOrder;
+use bomcad_procure::service::orders::{CreatePoLineInput, CreatePoRequest, create_po};
+use bomcad_procure::service::{ProcureCaller, ProcureServiceError};
 use bomcad_sales::orders_service::quotes::{CreateSalesQuoteRequest, create_quote};
 use bomcad_sales::orders_service::{SalesOrdersCaller, SalesOrdersError};
 use bomcad_scene::{Format, Scene, Solid, Units, Up};
@@ -942,43 +944,6 @@ pub struct BuildPayload {
     pub notes: Option<String>,
 }
 
-/// Optional landed cost estimate embedded in [`PurchaseOrderPayload`].
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct LandedCostEstimatePayload {
-    #[serde(
-        default,
-        deserialize_with = "de_opt_dec_flex",
-        serialize_with = "ser_opt_dec",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub freight: Option<Decimal>,
-    #[serde(
-        default,
-        alias = "tariff",
-        alias = "tariff_duty",
-        deserialize_with = "de_opt_dec_flex",
-        serialize_with = "ser_opt_dec",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub duty: Option<Decimal>,
-    #[serde(
-        default,
-        deserialize_with = "de_opt_dec_flex",
-        serialize_with = "ser_opt_dec",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub brokerage: Option<Decimal>,
-    #[serde(
-        default,
-        deserialize_with = "de_opt_dec_flex",
-        serialize_with = "ser_opt_dec",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub insurance: Option<Decimal>,
-    #[serde(default, alias = "allocation_method", skip_serializing_if = "Option::is_none")]
-    pub method: Option<String>,
-}
-
 /// Single line inside [`PurchaseOrderPayload`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PurchaseOrderLinePayload {
@@ -1006,8 +971,6 @@ pub struct PurchaseOrderLinePayload {
     pub expected_delivery: Option<String>,
     #[serde(default, alias = "wbs_id", skip_serializing_if = "Option::is_none")]
     pub wbs: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_storage_location: Option<String>,
     #[serde(default)]
     pub require_mtr_cert: bool,
 }
@@ -1034,8 +997,7 @@ pub struct PurchaseOrderPayload {
     pub expected_delivery: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub currency: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub functional_currency: Option<String>,
+    /// Units of the company's currency one unit of the order's currency is worth.
     #[serde(
         default,
         deserialize_with = "de_opt_dec_flex",
@@ -1047,8 +1009,6 @@ pub struct PurchaseOrderPayload {
     pub is_subcontract: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_wo_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub landed_cost_estimate: Option<LandedCostEstimatePayload>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -4996,6 +4956,18 @@ fn work_order_refusal(err: OpsServiceError) -> ErpError {
     }
 }
 
+fn order_refusal(err: ProcureServiceError) -> ErpError {
+    match err {
+        ProcureServiceError::Erp(err) => err,
+        ProcureServiceError::NotFound(message) => ErpError::NotFound(message),
+        ProcureServiceError::BadRequest(message)
+        | ProcureServiceError::Validation(message)
+        | ProcureServiceError::Forbidden(message)
+        | ProcureServiceError::Conflict(message)
+        | ProcureServiceError::Internal(message) => ErpError::Validation(message),
+    }
+}
+
 fn parse_date_or_today(val: Option<&str>) -> NaiveDate {
     val.and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
         .unwrap_or_else(|| Utc::now().date_naive())
@@ -5211,49 +5183,6 @@ fn resolve_batch_invoice_tax_rate(
     }
 
     (zone, Decimal::ZERO, "No sales tax charged".to_string())
-}
-
-fn build_landed_cost_lines(
-    est: Option<&LandedCostEstimatePayload>,
-    ccy: Currency,
-) -> Vec<LandedCostLine> {
-    let Some(e) = est else {
-        return Vec::new();
-    };
-    let method = match e
-        .method
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or("by_value")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "by_weight" | "weight" => LandedCostAllocationMethod::ByWeight,
-        "by_quantity" | "quantity" => LandedCostAllocationMethod::ByQuantity,
-        "equal" => LandedCostAllocationMethod::Equal,
-        _ => LandedCostAllocationMethod::ByValue,
-    };
-    let mut out = Vec::new();
-    for (charge_type, desc, amt_opt) in [
-        ("freight", "Estimated freight", e.freight),
-        ("tariff", "Estimated duty / tariff", e.duty),
-        ("brokerage", "Estimated customs brokerage", e.brokerage),
-        ("insurance", "Estimated transit insurance", e.insurance),
-    ] {
-        if let Some(amt) = amt_opt
-            && amt > Decimal::ZERO
-        {
-            out.push(LandedCostLine {
-                charge_type: charge_type.to_string(),
-                description: desc.to_string(),
-                amount: round_ccy_2(amt),
-                currency: ccy,
-                allocation_method: method,
-                vendor_id: None,
-            });
-        }
-    }
-    out
 }
 
 /// Default domain executor committing real event-sourced mutations into `store` when an approved
@@ -6786,6 +6715,9 @@ fn execute_bus_proposal_internal(
                 ProposalPayload::PurchaseOrder(po) => po,
                 _ => unreachable!(),
             };
+            let db = db_opt.ok_or_else(|| {
+                ErpError::Validation("Open the company to place this purchase order.".into())
+            })?;
             let plant = proposal
                 .plant
                 .clone()
@@ -6798,32 +6730,15 @@ fn execute_bus_proposal_internal(
                         .map(PlantId::new)
                 })
                 .unwrap_or_else(|| PlantId::new(format!("{}-01", proposal.company.as_str())));
-            let vendor_id_str = parsed.vendor_id.trim();
-            if vendor_id_str.is_empty() {
+            let vendor_id = parsed.vendor_id.trim();
+            if vendor_id.is_empty() {
                 return Err(ErpError::Validation("purchase_order missing vendor_id".into()));
             }
-            let vendor_id = VendorId::new(vendor_id_str);
-            let po_id = parsed
-                .po_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| format!("PO-{}", proposal.id));
-            let ccy = parse_currency(parsed.currency.as_deref());
-            let func_ccy = parsed
-                .functional_currency
-                .as_deref()
-                .map(|c| parse_currency(Some(c)))
-                .unwrap_or(ccy);
-            let fx = parsed.fx_rate_to_functional.unwrap_or(Decimal::ONE);
-            let order_date = parse_date_or_today(parsed.date.as_deref());
             let header_expected = parsed
                 .expected_delivery
                 .as_deref()
                 .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok());
-
-            let normalized_lines: Vec<PurchaseOrderLinePayload> = if !parsed.lines.is_empty() {
+            let lines: Vec<PurchaseOrderLinePayload> = if !parsed.lines.is_empty() {
                 parsed.lines.clone()
             } else {
                 let pid = parsed
@@ -6832,173 +6747,78 @@ fn execute_bus_proposal_internal(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| ErpError::Validation("PO missing part_id".into()))?;
-                let qty = parsed.quantity.unwrap_or(Decimal::ZERO);
-                let cost = parsed.unit_cost_6dp.unwrap_or(Decimal::ZERO);
                 vec![PurchaseOrderLinePayload {
                     part_id: pid.to_string(),
                     description: parsed.description.clone(),
-                    quantity: qty,
-                    unit_cost_6dp: cost,
+                    quantity: parsed.quantity.unwrap_or(Decimal::ZERO),
+                    unit_cost_6dp: parsed.unit_cost_6dp.unwrap_or(Decimal::ZERO),
                     unit: parsed.unit.clone(),
                     expected_delivery: parsed.expected_delivery.clone(),
                     wbs: parsed.wbs.clone(),
-                    target_storage_location: None,
                     require_mtr_cert: false,
                 }]
             };
-
-            let po_lines: Vec<PoLine> = normalized_lines
-                .iter()
-                .enumerate()
-                .map(|(i, l)| {
-                    let pid = l.part_id.trim();
-                    if pid.is_empty() {
-                        return Err(ErpError::Validation("PO line missing part_id".into()));
-                    }
-                    let line_due = l
-                        .expected_delivery
-                        .as_deref()
-                        .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
-                        .or(header_expected);
-                    let wbs_id = l
-                        .wbs
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(WbsId::new);
-                    Ok(PoLine {
-                        line_no: (i + 1) as u32,
-                        part_id: PartId::new(pid),
-                        description: l
-                            .description
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(pid)
-                            .to_string(),
-                        ordered_qty: l.quantity,
-                        received_qty: Decimal::ZERO,
-                        invoiced_qty: Decimal::ZERO,
-                        unit: parse_unit(l.unit.as_deref()),
-                        unit_price: l.unit_cost_6dp,
-                        weight_kg_per_unit: None,
-                        wbs_id,
-                        expected_delivery: line_due,
-                    })
-                })
-                .collect::<ErpResult<Vec<_>>>()?;
-
-            // Procurement's purchase order: `po.drafted`, and `po.approved` when the approver may.
-            let mut po = PurchaseOrder::draft(
-                po_id.clone(),
-                proposal.company.clone(),
-                plant.clone(),
-                vendor_id.clone(),
-                ccy,
-                func_ccy,
-                fx,
-                None,
-                po_lines.clone(),
-                actor,
-                store,
-                writer_id,
-            )?;
-            let mut po_approved = false;
-            if actor.has_permission(Permission::ApprovePo)
-                && po.approve(actor, store, writer_id).is_ok()
-            {
-                po_approved = true;
-            }
-
-            // The master record is what Purchasing, planning and landed cost read.
-            let mut master_persisted = false;
-            if let Some(db) = db_opt {
-                let master_lines: Vec<PoLineRecord> = normalized_lines
-                    .iter()
-                    .enumerate()
-                    .map(|(i, l)| PoLineRecord {
-                        line_no: (i + 1) as u32,
-                        item_id: PartId::new(l.part_id.trim()),
-                        description: l
-                            .description
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(l.part_id.trim())
-                            .to_string(),
-                        unit_cost: l.unit_cost_6dp,
-                        unit: parse_unit(l.unit.as_deref()),
-                        qty_ordered: l.quantity,
-                        qty_received: Decimal::ZERO,
-                        require_mtr_cert: l.require_mtr_cert,
-                        item_category: "stock".to_string(),
-                        expense_account: None,
-                        cost_center: None,
-                        vendor_promise_date: None,
-                        work_order_id: None,
-                        wbs_id: None,
-                        required_date: None,
-                        vendor_confirmed_date: None,
-                    })
-                    .collect();
-                let master_po = PurchaseOrderRecord {
-                    id: po.id.clone(),
-                    company: proposal.company.clone(),
-                    plant_id: plant.clone(),
-                    vendor_id: vendor_id.clone(),
-                    order_date,
-                    expected_date: header_expected
-                        .or_else(|| po.lines.iter().filter_map(|l| l.expected_delivery).min()),
-                    currency: ccy,
+            let line_due = |l: &PurchaseOrderLinePayload| {
+                l.expected_delivery
+                    .as_deref()
+                    .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
+            };
+            let expected = header_expected.or_else(|| lines.iter().filter_map(line_due).min());
+            let total: Decimal = lines.iter().map(|l| l.quantity * l.unit_cost_6dp).sum();
+            let issue = actor.has_permission(Permission::ApprovePo);
+            let created = create_po(
+                db,
+                ProcureCaller {
+                    actor,
+                    display_name: &actor.display_name,
+                    is_agent: false,
+                },
+                CreatePoRequest {
+                    id: parsed.po_id.clone(),
+                    company: Some(proposal.company.as_str().to_string()),
+                    plant_id: Some(plant.as_str().to_string()),
+                    vendor_id: vendor_id.to_string(),
+                    order_date: Some(parse_date_or_today(parsed.date.as_deref()).to_string()),
+                    expected_date: expected.map(|d| d.to_string()),
+                    required_date: None,
+                    currency: parsed.currency.clone(),
+                    fx_rate_to_functional: parsed.fx_rate_to_functional.map(|fx| fx.to_string()),
+                    status: Some(if issue { "issued" } else { "draft" }.to_string()),
                     is_subcontract: parsed.is_subcontract,
                     parent_wo_id: parsed.parent_wo_id.clone(),
-                    status: PurchaseOrderStatus::Issued,
-                    lines: master_lines,
-                    landed_cost_charges: build_landed_cost_lines(
-                        parsed.landed_cost_estimate.as_ref(),
-                        ccy,
-                    ),
-                    required_date: None,
-                    vendor_confirmed_date: None,
-                    vendor_ack_status: None,
-                    carrier: None,
-                    tracking_number: None,
-                    expedite_notes: Vec::new(),
-                };
-                db.with_writer_tx(|tx| {
-                    MasterStore::init_schema(tx)?;
-                    match MasterStore::get::<PurchaseOrderRecord>(tx, &master_po.id)? {
-                        Some(existing) => {
-                            MasterStore::update(tx, &master_po, existing.version)?;
-                        }
-                        None => {
-                            MasterStore::create(tx, &master_po)?;
-                        }
-                    }
-                    Ok(())
-                })?;
-                master_persisted = true;
-            }
-
-            let total_amt: Decimal = po
-                .lines
-                .iter()
-                .map(|l| l.ordered_qty * l.unit_price)
-                .sum();
-            Ok(json!({
-                "action": if master_persisted || po_approved {
-                    "purchase_order_issued"
-                } else {
-                    "purchase_order_drafted"
+                    lines: lines
+                        .iter()
+                        .map(|l| CreatePoLineInput {
+                            line_no: None,
+                            item_id: l.part_id.trim().to_string(),
+                            description: l.description.clone(),
+                            unit_cost: FlexDec::Str(l.unit_cost_6dp.to_string()),
+                            unit: parse_unit(l.unit.as_deref()).code().to_string(),
+                            qty_ordered: FlexDec::Str(l.quantity.to_string()),
+                            require_mtr_cert: l.require_mtr_cert,
+                            item_category: None,
+                            expense_account: None,
+                            cost_center: None,
+                            vendor_promise_date: line_due(l).map(|d| d.to_string()),
+                            work_order_id: None,
+                            wbs_id: l.wbs.clone(),
+                            required_date: None,
+                        })
+                        .collect(),
                 },
-                "po_id": po.id,
+            )
+            .map_err(order_refusal)?;
+            let record = &created.data["record"];
+            let currency = Currency::new(record["currency"].as_str().unwrap_or_default())?;
+            Ok(json!({
+                "action": if issue { "purchase_order_issued" } else { "purchase_order_drafted" },
+                "po_id": record["id"],
                 "vendor_id": vendor_id,
                 "plant": plant,
-                "status": if master_persisted { "issued" } else if po_approved { "approved" } else { "draft" },
-                "expected_delivery": header_expected.map(|d| d.to_string()),
-                "line_count": po.lines.len(),
-                "estimated_total": Money::new(total_amt, ccy).rounded(),
-                "master_store_persisted": master_persisted,
+                "status": record["status"],
+                "expected_delivery": expected.map(|d| d.to_string()),
+                "line_count": lines.len(),
+                "estimated_total": Money::new(total, currency).rounded(),
             }))
         }
 
@@ -8598,6 +8418,8 @@ mod tests {
     #[test]
     fn proposal_bus_lifecycle_batch_approve_agent_rbac_and_idempotent_execute() {
         let db = TenantDb::open_in_memory().expect("open TenantDb");
+        db.with_writer_tx(|tx| MasterStore::init_schema(tx))
+            .expect("company records");
         let mut bus = ProposalBus::new();
         let agent = agent_actor("US01");
         let auditor = human_actor("auditor-1", vec![Role::Auditor], vec!["US01"]);
@@ -8739,9 +8561,21 @@ mod tests {
         assert_eq!(replayed.get("PROP-JE-001").unwrap().status, ProposalStatus::Executed);
         assert!(replayed.execute(&db, "PROP-JE-001", &admin).is_err());
 
-        // Execute PO -> real `po.drafted` in TenantDb + `proj_documents` updated!
-        let exec_po = replayed.execute(&db, "PROP-PO-001", &buyer).expect("execute PO");
+        // Execute PO -> procurement places it, issued by the buyer, and `proj_documents` shows it.
+        let exec_po = replayed
+            .execute_on_tenant(
+                &db,
+                None,
+                "PROP-PO-001",
+                &buyer,
+                ActionSignOff::owner_confirmed("buyer-1"),
+            )
+            .expect("execute PO");
         assert_eq!(exec_po.status, ProposalStatus::Executed);
+        assert_eq!(
+            exec_po.execution_result.as_ref().unwrap()["status"],
+            "issued"
+        );
         let docs = db
             .query_documents(&CompanyCode::new("US01"), Some("po"), None)
             .expect("proj_documents");
@@ -9368,8 +9202,8 @@ mod tests {
                 .unwrap_or_else(|e| panic!("execute {id} ({kind}) failed: {e}"))
             };
 
-        // 1. PurchaseOrder keeps the 6-dp unit cost, expected delivery and landed cost estimate on
-        //    procurement's purchase order, issued.
+        // 1. PurchaseOrder is placed through procurement's create: issued, at the 6-dp unit cost and
+        //    expected delivery, its lines numbered like every other purchase order.
         let po_exec = run_proposal(
             "PROP-CANON-PO",
             WorkspaceArea::Operations,
@@ -9381,11 +9215,6 @@ mod tests {
                 "date": "2026-06-01",
                 "expected_delivery": "2026-06-15",
                 "currency": "USD",
-                "landed_cost_estimate": {
-                    "freight": "120.00",
-                    "tariff_duty": "85.50",
-                    "allocation_method": "by_value"
-                },
                 "lines": [{
                     "part_id": "PCBA-V1",
                     "description": "DriftSense PCBA Rev A",
@@ -9396,7 +9225,7 @@ mod tests {
             }),
         );
         let po_res = po_exec.execution_result.as_ref().unwrap();
-        assert_eq!(po_res["master_store_persisted"], true);
+        assert_eq!(po_res["action"], "purchase_order_issued");
         assert_eq!(po_res["status"], "issued");
         assert_eq!(po_res["estimated_total"]["amount"], "1480.00");
         let master_po = db
@@ -9405,7 +9234,8 @@ mod tests {
             .expect("master po exists");
         assert_eq!(master_po.data.status, PurchaseOrderStatus::Issued);
         assert_eq!(master_po.data.lines[0].unit_cost, Decimal::new(14800000, 6));
-        assert_eq!(master_po.data.landed_cost_charges.len(), 2);
+        assert_eq!(master_po.data.expected_date, NaiveDate::from_ymd_opt(2026, 6, 15));
+        assert_eq!(master_po.data.lines[0].line_no, 10);
 
         // Procurement receives the 100 PCBAs at MAIN, so the build below consumes them.
         receive_po(
@@ -9418,7 +9248,7 @@ mod tests {
             "PO-JLC-100",
             serde_json::from_value(json!({
                 "company": "US01", "receipt_id": "GR-JLC-100", "posting_date": "2026-06-10",
-                "lines": [{ "po_line_no": 1, "quantity_received": "100", "lot_id": "LOT-JLC-A" }]
+                "lines": [{ "po_line_no": 10, "quantity_received": "100", "lot_id": "LOT-JLC-A" }]
             }))
             .unwrap(),
         )
@@ -9873,7 +9703,8 @@ mod tests {
             CreateWorkOrderInput, Routing, RoutingId, RoutingOperation, WorkCenter, WorkCenterId,
             WorkCenterKind,
         };
-        use bomcad_procure::{PoLine, PurchaseOrder};
+        use bomcad_erp_core::VendorId;
+        use bomcad_procure::PoLine;
 
         let store = InMemoryEventStore::new();
         let co = CompanyCode::new("US01");

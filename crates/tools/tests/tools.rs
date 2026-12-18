@@ -1459,7 +1459,7 @@ fn all_eight_propose_tools_validate_fail_closed_and_stage_into_tenant_db() {
     );
     assert_eq!(p_batch["proposal"]["payload"]["batch_total"], "1250.00");
 
-    // ---- 5. propose_po (fail-closed negative freight, then valid 6-dp unit cost + landed cost) ----
+    // ---- 5. propose_po (fail-closed on a line with no quantity, then valid 6-dp unit cost) ----
     let bad_po = kit.refused(
         "propose_po",
         json!({
@@ -1467,11 +1467,10 @@ fn all_eight_propose_tools_validate_fail_closed_and_stage_into_tenant_db() {
             "po_id": "PO-BAD",
             "vendor_id": "V-METALS",
             "date": "2026-04-22",
-            "landed_cost_estimate": { "freight": -10 },
-            "lines": [{ "part_id": "6061-BAR-12FT", "quantity": 144, "unit_cost_6dp": "1.333333" }]
+            "lines": [{ "part_id": "6061-BAR-12FT", "quantity": 0, "unit_cost_6dp": "1.333333" }]
         }),
     );
-    assert!(bad_po.contains("PO-LC-422"), "{bad_po}");
+    assert!(bad_po.contains("PO-QTY-422"), "{bad_po}");
 
     let p_po = kit.ok(
         "propose_po",
@@ -1483,14 +1482,12 @@ fn all_eight_propose_tools_validate_fail_closed_and_stage_into_tenant_db() {
             "plant": "US-01",
             "date": "2026-04-22",
             "expected_delivery": "2026-04-29",
-            "landed_cost_estimate": { "freight": 36.00, "duty": 0, "handling": 12.00, "allocation_method": "value" },
             "lines": [{ "part_id": "6061-BAR-12FT", "quantity": 144, "unit": "in", "unit_cost_6dp": "1.333333" }]
         }),
     );
     assert_eq!(p_po["proposal"]["area"], "operations");
-    assert_eq!(p_po["proposal"]["payload"]["merchandise_subtotal"], "192.00");
-    assert_eq!(p_po["proposal"]["payload"]["grand_total"], "240.00");
-    assert_eq!(p_po["proposal"]["payload"]["lines"][0]["effective_landed_unit_cost_6dp"], "1.666667");
+    assert_eq!(p_po["proposal"]["payload"]["total"], "192.00");
+    assert_eq!(p_po["proposal"]["payload"]["lines"][0]["extended_total"], "192.00");
 
     // ---- 6. propose_build (refuses an unknown part and a serial list short of the units, then stages) ----
     db.with_writer_tx(|tx| {
@@ -2035,7 +2032,7 @@ fn v2_mcp_propose_stage_and_execute_all_eight_on_single_tenant_db() {
         }),
     );
 
-    // Purchase order at 6-dp unit cost + landed cost
+    // Purchase order at 6-dp unit cost
     let p_po = kit.ok(
         "propose_po",
         json!({
@@ -2046,7 +2043,6 @@ fn v2_mcp_propose_stage_and_execute_all_eight_on_single_tenant_db() {
             "plant": "US-01",
             "date": "2026-04-22",
             "expected_delivery": "2026-04-29",
-            "landed_cost_estimate": { "freight": 36.00, "handling": 12.00, "allocation_method": "value" },
             "lines": [{ "part_id": "6061-BAR-12FT", "quantity": 144, "unit": "in", "unit_cost_6dp": "1.333333" }]
         }),
     );

@@ -1924,29 +1924,6 @@ pub struct PoLineRecord {
     pub vendor_confirmed_date: Option<NaiveDate>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LandedCostAllocationMethod {
-    #[default]
-    ByValue,
-    ByWeight,
-    ByQuantity,
-    Equal,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LandedCostLine {
-    pub charge_type: String,
-    pub description: String,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub amount: Decimal,
-    pub currency: Currency,
-    #[serde(default)]
-    pub allocation_method: LandedCostAllocationMethod,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vendor_id: Option<VendorId>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoExpediteNoteRecord {
     pub id: String,
@@ -1977,8 +1954,6 @@ pub struct PurchaseOrderRecord {
     pub status: PurchaseOrderStatus,
     #[serde(default)]
     pub lines: Vec<PoLineRecord>,
-    #[serde(default)]
-    pub landed_cost_charges: Vec<LandedCostLine>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_date: Option<NaiveDate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
