@@ -58,7 +58,7 @@ pub use proposal_bus::{
     ProposalBus, ProposalBusSummary, ProposalKind, ProposalPayload, PurchaseOrderLinePayload,
     PurchaseOrderPayload, QuoteLinePayload, QuotePayload, ReschedulePoPayload, RescheduleWoPayload,
     SapRepairPayload, StageProposalRequest, StockTransferPayload, VendorBillLinePayload,
-    VendorBillPayload, VerificationContext, build_proposal_deep_link, execute_books_op_in_vault,
+    VendorBillPayload, VerificationContext, build_proposal_deep_link,
     execute_books_op_on_workspace, execute_bus_proposal_default, execute_bus_proposal_on_tenant,
     execute_proposal, parse_dimensions_value, verify_proposal,
 };

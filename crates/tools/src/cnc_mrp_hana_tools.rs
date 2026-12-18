@@ -351,10 +351,7 @@ pub(crate) fn remnants_list(tools: &Tools, arguments: &Map<String, Value>) -> Ou
         .map(|n| (n as usize).clamp(1, 500))
         .unwrap_or(100);
 
-    let ledger_store: &dyn EventStore = match &resolved.books_ws {
-        Some(ws) => ws.store(),
-        None => resolved.db.as_ref(),
-    };
+    let ledger_store: &dyn EventStore = resolved.db.as_ref();
 
     let remnant_ledger =
         RemnantLedger::project_from_store(ledger_store, &resolved.company).map_err(|e| {

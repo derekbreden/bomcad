@@ -8,7 +8,6 @@ result.json
 /tmp/
 /.local/
 .bomcad-cache/
-**/.bomcad/books-vaults/
 **/.bomcad/books-exports/
 **/__pycache__/
 *.pyc

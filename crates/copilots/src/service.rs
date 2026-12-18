@@ -332,22 +332,6 @@ pub fn resolve_scene_from_input(
     Ok(None)
 }
 
-fn scrub_vault_paths(value: &mut Value) {
-    if let Some(obj) = value.as_object_mut() {
-        for key in ["vault_path", "sqlite_path", "attachments_dir"] {
-            if obj.contains_key(key) {
-                obj.insert(
-                    key.to_string(),
-                    Value::String("[tenant-isolated]".to_string()),
-                );
-            }
-        }
-        if let Some(nested) = obj.get_mut("vault") {
-            scrub_vault_paths(nested);
-        }
-    }
-}
-
 fn require_human_actor(actor: &Actor, is_agent: bool, action: &str) -> ErpResult<()> {
     if is_agent || is_agent_only_actor(actor) {
         return Err(ErpError::Unauthorized {
@@ -864,8 +848,7 @@ fn execute_proposal_in_tenant(
             );
         }
 
-        let mut res = execute_books_op_on_workspace(&ws, op_name, params)?;
-        scrub_vault_paths(&mut res);
+        let res = execute_books_op_on_workspace(&ws, op_name, params)?;
         return Ok(json!({
             "action": op_name,
             "synced_events": 0,
@@ -882,7 +865,7 @@ fn execute_proposal_in_tenant(
                 | ProposalKind::BatchInvoices
         )
     );
-    let mut res = if needs_books_ws {
+    let res = if needs_books_ws {
         let ws = open_tenant_books_workspace(db, tenant_dir, &prop.company)?;
         execute_bus_proposal_on_tenant(
             prop,
@@ -902,6 +885,5 @@ fn execute_proposal_in_tenant(
             "bomcad-proposal-bus",
         )?
     };
-    scrub_vault_paths(&mut res);
     Ok(res)
 }

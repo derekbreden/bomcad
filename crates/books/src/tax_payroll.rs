@@ -24,7 +24,7 @@ use crate::accounts::{
 use crate::purchasing::company_party_info;
 use crate::reports::{FARM_TAX_LINE, extract_schedule_f_line_key};
 use crate::types::{ActionSignOff, BOOKS_WRITER_ID, date_to_utc, de_decimal_flex, round_ccy};
-use crate::vault::BooksWorkspace;
+use crate::workspace::BooksWorkspace;
 
 /// IRS Form 4136 credit rate per gallon for undyed diesel used off-road ($0.244 excise - $0.001 LUST).
 pub const FORM_4136_UNDYED_DIESEL_RATE: &str = "0.243";
@@ -35,7 +35,7 @@ pub const FORM_4136_GASOLINE_RATE: &str = "0.183";
 // 1. Persisted Company TaxProfile & Bounded US Sales Tax
 // ============================================================================
 
-/// Persisted company US sales tax configuration stored in the private vault's event log.
+/// Persisted company US sales tax configuration stored in the books' event log.
 ///
 /// Eliminates the need to supply transient `nexus_states`, exemption certificates, or custom
 /// municipal overrides on every `calculate_bounded_us_tax` call.
@@ -65,7 +65,7 @@ pub struct TaxProfile {
     pub updated_by: Option<String>,
 }
 
-/// Request to persist or replace the company's [`TaxProfile`] in the vault's event store.
+/// Request to persist or replace the company's [`TaxProfile`] in the books' event store.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpsertTaxProfileRequest {
     #[serde(default)]
@@ -85,7 +85,7 @@ pub struct UpsertTaxProfileRequest {
 }
 
 /// Persists the company's [`TaxProfile`] (nexus states, exemption certs, custom overrides) in
-/// the vault event store so subsequent tax calculations use durable company settings.
+/// the books' event store so subsequent tax calculations use durable company settings.
 pub fn upsert_tax_profile(
     ws: &BooksWorkspace,
     req: UpsertTaxProfileRequest,
@@ -178,7 +178,7 @@ pub fn upsert_tax_profile(
     Ok(profile)
 }
 
-/// Loads the company's latest persisted [`TaxProfile`] from the vault event store (or returns an
+/// Loads the company's latest persisted [`TaxProfile`] from the books' event store (or returns an
 /// empty default profile if none has been configured yet).
 pub fn get_tax_profile(ws: &BooksWorkspace) -> ErpResult<TaxProfile> {
     let mut events = ws.store().query(&EventFilter {
@@ -307,7 +307,7 @@ pub struct BoundedTaxQuote {
     pub breakdown: Vec<bomcad_erp_core::TaxBreakdownLine>,
 }
 
-/// Calculates US destination sales tax via `bomcad-compliance::UsSalesTaxPack` using the vault's
+/// Calculates US destination sales tax via `bomcad-compliance::UsSalesTaxPack` using the company's
 /// persisted [`TaxProfile`] (nexus states, exemption certs, custom overrides) merged with any
 /// request-level overrides, enforcing state service/product [`TaxableCategory`] rules and
 /// reporting local districts whose rates could not be verified.
@@ -346,7 +346,7 @@ pub fn calculate_bounded_us_tax_v2(
             nexus.add_nexus(StateNexus {
                 state: code.clone(),
                 nexus_type: bomcad_compliance::NexusType::Physical,
-                registration_id: format!("REG-{code}-VAULT"),
+                registration_id: format!("REG-{code}"),
                 effective_from: NaiveDate::from_ymd_opt(2020, 1, 1).unwrap(),
                 effective_until: None,
             })?;
@@ -839,7 +839,7 @@ pub fn import_payroll_register_v2(
         return Ok(prev);
     }
 
-    // Ensure `2230` Employer Payroll Tax Payable exists in the vault COA so employer payroll
+    // Ensure `2230` Employer Payroll Tax Payable exists in the company's COA so employer payroll
     // liabilities NEVER bleed into `2200` Sales Tax Payable.
     ensure_system_books_account(
         ws,
@@ -1276,7 +1276,7 @@ fn reversed_journal_entry_ids(ws: &BooksWorkspace) -> ErpResult<BTreeSet<String>
     Ok(reversed_je_ids)
 }
 
-/// Lists all imported payroll registers in the vault.
+/// Lists all imported payroll registers in the books.
 pub fn list_payroll_imports(ws: &BooksWorkspace) -> ErpResult<Vec<PayrollImportSummary>> {
     let reversed_je_ids = reversed_journal_entry_ids(ws)?;
     let mut events = ws.store().query(&EventFilter {
@@ -1851,7 +1851,7 @@ fn farm_employer_tax_account(
     Ok(account.code)
 }
 
-/// Ensures a standard Books account exists in the vault's persisted Chart of Accounts.
+/// Ensures a standard Books account exists in the company's Chart of Accounts.
 pub(crate) fn ensure_system_books_account(
     ws: &BooksWorkspace,
     sign_off: &ActionSignOff,
@@ -1885,7 +1885,7 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::accounts::{OpeningBalanceLine, OpeningBalanceRequest, record_opening_balances};
-    use crate::vault::CreateCompanyRequest;
+    use crate::workspace::{CompanyDetails, testing};
 
     use super::*;
 
@@ -1901,16 +1901,15 @@ mod tests {
         ActionSignOff::owner_confirmed("derek")
     }
 
-    fn new_vault() -> (TempDir, BooksWorkspace) {
+    fn books() -> (TempDir, BooksWorkspace) {
         let tmp = TempDir::new().unwrap();
-        let ws = BooksWorkspace::create_blank(
-            tmp.path().join("tax-vault"),
-            CreateCompanyRequest {
+        let ws = testing::books(
+            tmp.path().join("tax"),
+            CompanyDetails {
                 company_code: "FARM01".into(),
                 legal_name: "Voss Family Farms LLC".into(),
                 currency: Currency::USD,
                 fiscal_year_start_month: 1,
-                linked_cad_project: None,
                 tax_id: Some("47-5544332".into()),
                 street: None,
                 city: Some("Wahoo".into()),
@@ -1947,9 +1946,9 @@ mod tests {
 
     #[test]
     fn persisted_tax_profile_and_category_taxability_work_without_transient_nexus() {
-        let (_tmp, ws) = new_vault();
+        let (_tmp, ws) = books();
 
-        // Persist CA, OH, TX, NE, WI nexus once into the vault!
+        // Persist CA, OH, TX, NE, WI nexus once into the books!
         let saved = upsert_tax_profile(
             &ws,
             UpsertTaxProfileRequest {
@@ -2058,7 +2057,7 @@ mod tests {
 
     #[test]
     fn form_943_h2a_payroll_routes_employer_taxes_to_2230_never_2200() {
-        let (_tmp, ws) = new_vault();
+        let (_tmp, ws) = books();
         let res = import_payroll_register(
             &ws,
             PayrollRegisterImportV2Request {
@@ -2149,7 +2148,7 @@ mod tests {
 
     #[test]
     fn form_4136_fuel_tax_credit_separates_dyed_undyed_and_highway_gallons() {
-        let (_tmp, ws) = new_vault();
+        let (_tmp, ws) = books();
 
         // 1. Dyed off-road diesel: 2,500 gal -> $0.00 Form 4136 credit (bought tax-free!)
         record_fuel_purchase(

@@ -1,22 +1,37 @@
-use bomcad_books::dispatch_json;
+use bomcad_books::{CompanyDetails, dispatch_json};
+use bomcad_erp_core::EventStore;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use std::{path::Path, str::FromStr};
 
+mod support;
+
 fn request(dir: &Path, op: &str, mut params: Value) -> Result<Value, String> {
-    params["vault_path"] = json!(dir.join("shop"));
+    let ws = support::reopen(dir.join("shop"), "SHOP").map_err(|e| e.to_string())?;
     params["confirmed"] = json!(true);
-    dispatch_json(&format!("books.{op}"), params).map_err(|e| e.to_string())
+    dispatch_json(&ws, &format!("books.{op}"), params).map_err(|e| e.to_string())
+}
+
+/// How many events the shop's workspace holds.
+fn events(dir: &Path) -> u64 {
+    support::reopen(dir.join("shop"), "SHOP").unwrap().store().latest_seq().unwrap()
 }
 
 fn open_shop(dir: &Path) {
-    request(
-        dir,
-        "vault.create",
-        json!({
-            "company_code":"SHOP", "legal_name":"Test workshop", "currency":"USD",
-            "fiscal_year_start_month":1, "country_iso2":"US"
-        }),
+    support::books(
+        dir.join("shop"),
+        CompanyDetails {
+            company_code: "SHOP".into(),
+            legal_name: "Test workshop".into(),
+            currency: bomcad_erp_core::Currency::USD,
+            fiscal_year_start_month: 1,
+            tax_id: None,
+            street: None,
+            city: None,
+            state: None,
+            postal_code: None,
+            country_iso2: "US".into(),
+        },
     )
     .unwrap();
     request(
@@ -88,7 +103,7 @@ fn a_blank_statement_is_not_a_zero_balance() {
 }
 
 fn statement_copy(dir: &Path, date: &str) -> bomcad_docs_pdf::BankReconPdfDoc {
-    let ws = bomcad_books::BooksWorkspace::open(dir.join("shop")).unwrap();
+    let ws = support::reopen(dir.join("shop"), "SHOP").unwrap();
     bomcad_books::bank_statement_document(
         &ws,
         serde_json::from_value(json!({"account_code":"1100", "statement_date":date})).unwrap(),
@@ -292,7 +307,7 @@ fn a_second_statement_uses_its_own_opening_and_keeps_the_first_close_intact() {
            "raw_content":format!("date,id,description,amount\n{month}-15,FEE-{month},Service fee,-5.00\n")
         });
         request(dir, "statements.import", import.clone()).unwrap();
-        let count = || request(dir, "vault.summary", json!({})).unwrap()["event_count"].clone();
+        let count = || events(dir);
         let before = count();
         request(dir, "statements.import", import.clone()).unwrap();
         assert_eq!(count(), before);
@@ -390,7 +405,7 @@ fn receipt_approval_clears_the_selected_charge_exactly_once() {
         "receipt_id":receipt["receipt_id"],"paid_from_account":"1100","date":"2026-06-12",
         "link_statement_line_id": lines[0], "splits":[{"category_account":"6320","amount":"50.00","memo":"Parts"}]
     });
-    let count = || request(dir, "vault.summary", json!({})).unwrap()["event_count"].clone();
+    let count = || events(dir);
     let before = count();
     assert!(request(dir, "receipts.approve", review.clone()).is_err());
     review["attach_only_to_journal_id"] = json!("MISSING");
@@ -496,7 +511,7 @@ fn sandbox_collection_links_follow_only_the_unpaid_balance() {
         )
         .unwrap()
     };
-    let count = || request(dir, "vault.summary", json!({})).unwrap()["event_count"].clone();
+    let count = || events(dir);
     let original = issue("https://checkout.stripe.com/c/pay/cs_live_s1_full").unwrap();
     assert_eq!(amount(&original["amount"]), Decimal::new(8175, 2));
     assert_eq!(invoice()["payment_link_url"], original["checkout_url"]);

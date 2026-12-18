@@ -32,8 +32,8 @@ use bomcad_books::{
     BillLineInput, BooksWorkspace, CreateFromLineRequest, CreateInvoiceV3Request,
     CreateSplitFromLineRequest, InvoiceLineInput, InvoiceLineV2, RecordBillV2Request,
     create_and_match_from_statement, create_customer_invoice_v3,
-    create_split_and_match_from_statement, dispatch_json_with_workspace,
-    is_read_only_books_op, list_service_customers, list_statement_lines, load_accounts_catalog,
+    create_split_and_match_from_statement, dispatch_json, list_service_customers,
+    list_statement_lines, load_accounts_catalog,
     record_vendor_bill, run_batch_invoicing,
 };
 use bomcad_compliance::UsRateTable;
@@ -1599,54 +1599,15 @@ impl<'a> VerificationContext<'a> {
     }
 }
 
-/// Executes an explicit `books.*` command directly against an already-open [`BooksWorkspace`]
-/// (including single-DB `TenantDb`-mounted workspaces via [`BooksWorkspace::open_on_tenant_db`]
-/// with ZERO shadow `books_vaults/<co>/server.sqlite`), rejecting host-path vault operations.
-pub fn execute_books_op_on_workspace(
-    ws: &BooksWorkspace,
-    op: &str,
-    mut params: Value,
-) -> ErpResult<Value> {
+/// Executes an explicit `books.*` command against the company's books in its workspace.
+pub fn execute_books_op_on_workspace(ws: &BooksWorkspace, op: &str, params: Value) -> ErpResult<Value> {
     let op = op.trim();
     if !op.starts_with("books.") {
         return Err(ErpError::Validation(format!(
             "invalid Books op '{op}'; must start with 'books.'"
         )));
     }
-    if matches!(
-        op,
-        "books.vault.create" | "books.vault.export" | "books.vault.restore"
-    ) {
-        return Err(ErpError::Validation(format!(
-            "books_op '{op}' is not permitted inside tenant proposal execution"
-        )));
-    }
-    if let Some(obj) = params.as_object_mut() {
-        obj.remove("vault_path");
-    }
-    dispatch_json_with_workspace(ws, op, params)
-}
-
-/// Executes an explicit `books.*` command embedded in a Books [`ProposalRecord`] strictly inside
-/// `vault_root` with verified human [`ActionSignOff`], rejecting host-path vault operations.
-pub fn execute_books_op_in_vault(
-    vault_root: &std::path::Path,
-    op_name: &str,
-    mut params: Value,
-    sign_off: ActionSignOff,
-) -> ErpResult<Value> {
-    let ws = BooksWorkspace::open(vault_root)?;
-    if let Some(obj) = params.as_object_mut() {
-        obj.insert(
-            "sign_off".to_string(),
-            serde_json::to_value(sign_off).unwrap_or(Value::Null),
-        );
-    }
-    if is_read_only_books_op(op_name) {
-        execute_books_op_on_workspace(&ws, op_name, params)
-    } else {
-        ws.transact(|ws| execute_books_op_on_workspace(ws, op_name, params))
-    }
+    dispatch_json(ws, op, params)
 }
 
 /// Status counts for a set of proposals visible to an actor.
@@ -9192,12 +9153,6 @@ mod tests {
         )
         .expect("open books workspace on tenant db");
 
-        // Verify ZERO shadow `books_vaults/` directory is created anywhere!
-        assert!(
-            !tmp.path().join("books_vaults").exists(),
-            "single-DB TenantDb workspace must NEVER create shadow books_vaults/"
-        );
-
         let agent = agent_actor("US01");
         let admin = human_actor("admin-1", vec![Role::Admin], vec!["US01"]);
         let sign_off = ActionSignOff::owner_confirmed("admin-1");
@@ -9319,11 +9274,10 @@ mod tests {
         })
         .expect("seed master");
 
-        // 0. `execute_books_op_on_workspace` works directly on TenantDb without shadow vault!
+        // 0. `execute_books_op_on_workspace` reads the chart of accounts from the workspace.
         let coa_res = execute_books_op_on_workspace(&ws, "books.accounts.list", json!({}))
             .expect("books.accounts.list on TenantDb");
         assert!(coa_res.is_object() || coa_res.is_array());
-        assert!(!tmp.path().join("books_vaults").exists());
 
         let mut bus = ProposalBus::replay(db.as_ref()).expect("replay");
 
@@ -9858,9 +9812,6 @@ mod tests {
             .expect("read item")
             .expect("item exists");
         assert_eq!(updated_item.data.base_unit, Unit::Kg);
-
-        // Final check: ZERO shadow `books_vaults/` directory ever created!
-        assert!(!tmp.path().join("books_vaults").exists());
     }
 
     #[test]

@@ -1207,26 +1207,19 @@ mod tests {
             1
         );
 
-        // Write attachments, books_vaults, files, and vault_credentials.json, then backup & restore.
+        // Write attachments, files, and vault_credentials.json, then backup & restore.
         let tdir = registry.tenant_dir("farm_v2").unwrap();
         std::fs::create_dir_all(tdir.join("attachments/receipts")).unwrap();
         std::fs::write(tdir.join("attachments/receipts/scale_ticket.pdf"), b"%PDF-1.4-ticket").unwrap();
         std::fs::create_dir_all(tdir.join("files/sha256")).unwrap();
         let long_cad_rel = "files/sha256/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef_impeller_housing_rev_b.step";
         std::fs::write(tdir.join(long_cad_rel), b"ISO-10303-21;STEP-DATA").unwrap();
-        std::fs::create_dir_all(tdir.join("books_vaults/FARM01/attachments")).unwrap();
-        std::fs::write(
-            tdir.join("books_vaults/FARM01/attachments/legacy_receipt.jpg"),
-            b"\xff\xd8\xff\xe0JPEG",
-        )
-        .unwrap();
         std::fs::write(tdir.join("vault_credentials.json"), b"{\"stripe\":\"enc\"}").unwrap();
 
         let archive = dir.path().join("farm_v2_full.tar.gz");
         let report = registry.backup_tenant("farm_v2", &archive).expect("backup");
         assert!(report.manifest.files_sha256.contains_key("attachments/receipts/scale_ticket.pdf"));
         assert!(report.manifest.files_sha256.contains_key(long_cad_rel));
-        assert!(report.manifest.files_sha256.contains_key("books_vaults/FARM01/attachments/legacy_receipt.jpg"));
         assert!(report.manifest.files_sha256.contains_key("vault_credentials.json"));
 
         let (_restored_db, _restored_manifest) = registry
@@ -1240,10 +1233,6 @@ mod tests {
         assert_eq!(
             std::fs::read(rdir.join(long_cad_rel)).unwrap(),
             b"ISO-10303-21;STEP-DATA"
-        );
-        assert_eq!(
-            std::fs::read(rdir.join("books_vaults/FARM01/attachments/legacy_receipt.jpg")).unwrap(),
-            b"\xff\xd8\xff\xe0JPEG"
         );
         assert_eq!(
             std::fs::read(rdir.join("vault_credentials.json")).unwrap(),

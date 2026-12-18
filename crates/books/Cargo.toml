@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Small-business Books engine, portable per-customer private SQLite company vaults, banking/reconciliation, receipt capture, and owner-facing financial operations over bomcad-finance and bomcad-ledger."
+description = "Small-business Books kept in a company's workspace: banking and reconciliation, receipt capture, and owner-facing financial operations over bomcad-finance and bomcad-ledger."
 
 [dependencies]
 base64.workspace = true

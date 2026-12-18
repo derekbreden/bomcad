@@ -135,7 +135,7 @@ pub fn run_migrate(
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
             }
 
-            let report = QuickBooksImporter::import_path(&input_path, &db, None, &opts)
+            let report = QuickBooksImporter::import_path(&input_path, &db, &opts)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
 
             let ok = report.balanced
@@ -613,15 +613,6 @@ mod tests {
                 .join("voss-farms")
                 .join("workspace.sqlite")
                 .is_file()
-        );
-        assert!(
-            !data_root
-                .join(".bomcad")
-                .join("tenants")
-                .join("voss-farms")
-                .join("books_vaults")
-                .exists(),
-            "QuickBooks migration writes exclusively to workspace.sqlite"
         );
     }
 

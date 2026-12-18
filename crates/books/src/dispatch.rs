@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use base64::Engine as _;
 use chrono::{Datelike, NaiveDate};
 use rust_decimal::Decimal;
@@ -79,18 +77,13 @@ use crate::tax_payroll::{
     reverse_payroll_register, upsert_tax_profile,
 };
 use crate::types::{AccountingBasis, ActionSignOff};
-use crate::vault::{BooksWorkspace, CreateCompanyRequest};
+use crate::workspace::BooksWorkspace;
 
-/// Canonical classifier for read-only vs mutating Books operations.
-///
-/// Server HTTP middleware (`is_read_only_books_op`) and CLI/FFI callers can rely on this exact
-/// list so read-only queries never require a mutation sign-off or write lock.
+/// Whether a Books operation only reads: these need no sign-off and write nothing.
 pub fn is_read_only_books_op(op: &str) -> bool {
     matches!(
         op.trim(),
-        "books.vault.summary"
-            | "books.vault.export"
-            | "books.dashboard"
+        "books.dashboard"
             | "books.accounts.list"
             | "books.journal.list"
             | "books.cash.plan"
@@ -162,60 +155,12 @@ pub fn is_read_only_books_op(op: &str) -> bool {
     )
 }
 
-/// Unified JSON command dispatcher for server and standalone vault callers.
-///
-/// Every request (except `books.vault.restore`) expects `"vault_path": "/abs/path/to/private/vault"`.
-/// All mutating ops require `"sign_off": { "confirmed": true, ... }` (or top-level `"confirmed": true`).
-pub fn dispatch_json(op: &str, mut params: Value) -> ErpResult<Value> {
+/// Runs one Books command, named by `op`, against `ws`. A command that writes needs a confirmed
+/// sign-off: `"sign_off": { "confirmed": true, ... }` or a top-level `"confirmed": true`.
+pub fn dispatch_json(ws: &BooksWorkspace, op: &str, mut params: Value) -> ErpResult<Value> {
     normalize_top_level_sign_off(&mut params);
 
     match op.trim() {
-        "books.vault.create" => {
-            let vault_path = req_path(&params, "vault_path")?;
-            let req: CreateCompanyRequest = parse_req(&params)?;
-            let ws = BooksWorkspace::create_blank(&vault_path, req)?;
-            to_val(ws.summary()?)
-        }
-        "books.vault.restore" => {
-            let archive = req_path(&params, "archive_path")?;
-            let dest = req_path(&params, "dest_path")?;
-            let (_ws, report) = BooksWorkspace::restore_vault_backup(&archive, &dest)?;
-            to_val(report)
-        }
-        other => {
-            let ws = open_ws(&params)?;
-            if is_read_only_books_op(other) {
-                dispatch_json_with_workspace(&ws, other, params)
-            } else {
-                ws.transact(|ws| dispatch_json_with_workspace(ws, other, params))
-            }
-        }
-    }
-}
-
-/// Dispatches any Books JSON command directly against an already-open [`BooksWorkspace`]
-/// (including a single-DB `TenantDb`-mounted workspace via [`BooksWorkspace::open_on_tenant_db`],
-/// with zero shadow `server.sqlite`!).
-///
-/// All mutating ops run inside [`BooksWorkspace::transact`] (which uses `begin_write`/`commit_write`
-/// on standalone vaults and executes directly without pre-locking `TenantDb.writer` on tenant DBs).
-pub fn dispatch_json_with_workspace(
-    ws: &BooksWorkspace,
-    op: &str,
-    mut params: Value,
-) -> ErpResult<Value> {
-    normalize_top_level_sign_off(&mut params);
-
-    match op.trim() {
-        "books.vault.create" | "books.vault.restore" => Err(ErpError::Validation(format!(
-            "operation '{}' creates a standalone vault directory and cannot be executed on an already-mounted workspace",
-            op.trim()
-        ))),
-        "books.vault.summary" => to_val(ws.summary()?),
-        "books.vault.export" => {
-            let dest = req_path(&params, "dest_path")?;
-            to_val(ws.export_vault_backup(&dest)?)
-        }
         "books.dashboard" => {
             let as_of = opt_date(&params, "as_of")?.unwrap_or_else(today_utc);
             to_val(owner_dashboard(ws, as_of)?)
@@ -686,11 +631,6 @@ fn post_ws<T: DeserializeOwned, R: serde::Serialize>(
     to_val(command(ws, request)?)
 }
 
-fn open_ws(params: &Value) -> ErpResult<BooksWorkspace> {
-    let path = req_path(params, "vault_path")?;
-    BooksWorkspace::open(&path)
-}
-
 fn req_str(params: &Value, key: &str) -> ErpResult<String> {
     params
         .get(key)
@@ -769,10 +709,6 @@ fn opt_decimal(params: &Value, key: &str) -> ErpResult<Option<Decimal>> {
     }
 }
 
-fn req_path(params: &Value, key: &str) -> ErpResult<PathBuf> {
-    Ok(PathBuf::from(req_str(params, key)?))
-}
-
 fn opt_date(params: &Value, key: &str) -> ErpResult<Option<NaiveDate>> {
     match params.get(key).and_then(Value::as_str).map(str::trim) {
         None | Some("") => Ok(None),
@@ -846,7 +782,7 @@ mod tests {
         let due_date = issue_date + Duration::days(30);
         let past_due_as_of = due_date + Duration::days(15);
 
-        dispatch_json_with_workspace(
+        dispatch_json(
             &ws,
             "books.bills.record",
             json!({
@@ -863,7 +799,7 @@ mod tests {
         )
         .unwrap();
 
-        dispatch_json_with_workspace(
+        dispatch_json(
             &ws,
             "books.invoices.create",
             json!({
@@ -884,7 +820,7 @@ mod tests {
         .unwrap();
 
         // Omitting `as_of` defaults to today UTC: future-due items must be "open", never "overdue".
-        let bills_today = dispatch_json_with_workspace(&ws, "books.bills.list", json!({})).unwrap();
+        let bills_today = dispatch_json(&ws, "books.bills.list", json!({})).unwrap();
         let bill = bills_today["bills"]
             .as_array()
             .unwrap()
@@ -895,7 +831,7 @@ mod tests {
         assert_eq!(bill["days_past_due"], 0);
 
         let invs_today =
-            dispatch_json_with_workspace(&ws, "books.invoices.list", json!({})).unwrap();
+            dispatch_json(&ws, "books.invoices.list", json!({})).unwrap();
         let inv = invs_today["invoices"]
             .as_array()
             .unwrap()
@@ -906,7 +842,7 @@ mod tests {
         assert_eq!(inv["days_past_due"], 0);
 
         // Explicit future `as_of` past due date still marks both overdue cleanly.
-        let bills_late = dispatch_json_with_workspace(
+        let bills_late = dispatch_json(
             &ws,
             "books.bills.list",
             json!({ "as_of": past_due_as_of.to_string() }),
@@ -915,7 +851,7 @@ mod tests {
         assert_eq!(bills_late["bills"][0]["status"], "overdue");
         assert_eq!(bills_late["bills"][0]["days_past_due"], 15);
 
-        let invs_late = dispatch_json_with_workspace(
+        let invs_late = dispatch_json(
             &ws,
             "books.invoices.list",
             json!({ "as_of": past_due_as_of.to_string() }),

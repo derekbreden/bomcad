@@ -8,7 +8,7 @@ use rust_decimal::Decimal;
 
 use crate::accounts::{AccountRole, BooksAccount};
 use crate::reports::{BooksFinancialStatements, is_opening_journal, load_opening_journal_ids};
-use crate::vault::BooksWorkspace;
+use crate::workspace::BooksWorkspace;
 
 #[derive(Default)]
 pub(super) struct InventoryCosts {

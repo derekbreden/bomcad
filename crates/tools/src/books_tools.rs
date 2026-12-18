@@ -11,15 +11,15 @@
 //! - `master_search`
 //! - `proposals_list`
 //!
-//! Supports both a Bomcad tenant directory (`workspace.sqlite` + `books_vaults/<company>/`)
-//! and a standalone Books company directory (`vault.json` + `server.sqlite`) cleanly without
-//! mutating files on disk.
+//! Each reads a company's workspace: the folder holding its `workspace.sqlite`, passed as
+//! `tenant_dir` (or `workspace`), and an optional `company` code.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 
+use bomcad_books::finance_service::open_books_workspace;
 use bomcad_books::{
     AccountingBasis, BooksWorkspace, DEFAULT_CREW_HOURLY_RATE, DEFAULT_SERVICE_MILEAGE_RATE,
     compute_1099_summary, dimension_profit_and_loss, financial_statements,
@@ -28,11 +28,9 @@ use bomcad_books::{
     list_vendor_bills, load_accounts_catalog, owner_dashboard, suggest_statement_categorizations,
 };
 use bomcad_erp_core::contracts::{DeepLink, WorkspaceArea};
-use bomcad_erp_core::{CompanyCode, ErpError, EventFilter, EventStore, Unit};
+use bomcad_erp_core::{CompanyCode, ErpError, Unit};
 use bomcad_ledger::{InventoryClass, StockLedger, UnifiedStockPositionView};
-use bomcad_master::{
-    BusinessProfile, CompanyRecord, EntityKind, ListQuery, MasterStore, QuoteEstimateRecord,
-};
+use bomcad_master::{CompanyRecord, EntityKind, ListQuery, MasterStore, QuoteEstimateRecord};
 use bomcad_mcp::ToolResult;
 use bomcad_platform_db::{ProposalRow, TENANT_DB_FILENAME, TenantDb};
 use chrono::{Datelike, NaiveDate, Utc};
@@ -170,23 +168,22 @@ pub(crate) fn is_missing_master_table(err: &ErpError) -> bool {
     msg.contains("no such table: master_entities") || msg.contains("no such table: master_accounts")
 }
 
-/// Resolves the caller-supplied absolute workspace / tenant / Books vault directory and checks
-/// [`Folders`] access permissions.
+/// The company's folder the caller passed as `tenant_dir` (or `workspace`): absolute, a folder,
+/// and one [`Folders`](crate::Folders) lets the tools read.
 pub(crate) fn resolve_root_dir(tools: &Tools, arguments: &Map<String, Value>) -> Out<PathBuf> {
-    let raw = opt_str(arguments, "vault_path")
-        .or_else(|| opt_str(arguments, "tenant_dir"))
+    let raw = opt_str(arguments, "tenant_dir")
         .or_else(|| opt_str(arguments, "workspace"))
         .ok_or_else(|| {
             ToolResult::error(
-                "missing directory path (`tenant_dir`, `vault_path`, or `workspace`)",
-                "Pass an absolute path to a Bomcad tenant directory (containing workspace.sqlite / books_vaults/) or a standalone Books company directory (containing vault.json + server.sqlite).",
+                "missing `tenant_dir`",
+                "Pass the absolute path of the company's folder, the one holding workspace.sqlite.",
             )
         })?;
     let path = PathBuf::from(raw);
     if !path.is_absolute() {
         return Err(ToolResult::error(
             format!("path must be absolute, not {raw:?}"),
-            "Pass the full absolute path to the tenant or Books company directory.",
+            "Pass the full absolute path of the company's folder.",
         ));
     }
     tools
@@ -196,85 +193,37 @@ pub(crate) fn resolve_root_dir(tools: &Tools, arguments: &Map<String, Value>) ->
     if !path.is_dir() {
         return Err(ToolResult::error(
             format!("{raw} is not a folder"),
-            "Pass an existing Bomcad tenant directory or standalone Books company vault directory.",
+            "Pass the company's folder, the one holding workspace.sqlite.",
         ));
     }
     Ok(path)
 }
 
-fn is_standalone_books_vault(dir: &Path) -> bool {
-    dir.join("vault.json").is_file() && dir.join("server.sqlite").is_file()
-}
-
-fn find_books_vault_under_tenant(
-    tenant_dir: &Path,
-    requested_company: Option<&str>,
-) -> Out<Option<PathBuf>> {
-    let vaults_root = tenant_dir.join("books_vaults");
-    if !vaults_root.is_dir() {
-        return Ok(None);
-    }
-
-    if let Some(co) = requested_company {
-        let sanitized = sanitize_company_dir_name(co);
-        let direct = vaults_root.join(&sanitized);
-        if is_standalone_books_vault(&direct) {
-            return Ok(Some(direct));
-        }
-        // Fallback case-insensitive match across subdirectories or vault.json company_code.
-        if let Ok(entries) = std::fs::read_dir(&vaults_root) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if !is_standalone_books_vault(&p) {
-                    continue;
-                }
-                if entry
-                    .file_name()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(co)
-                {
-                    return Ok(Some(p));
-                }
-                if let Ok(ws) = BooksWorkspace::open(&p)
-                    && ws.company().as_str().eq_ignore_ascii_case(co)
-                {
-                    return Ok(Some(p));
-                }
-            }
-        }
+/// The workspace database in `root`. Read tools never create one.
+fn existing_workspace(root: &Path) -> Out<Arc<TenantDb>> {
+    let db_path = root.join(TENANT_DB_FILENAME);
+    if !db_path.is_file() {
         return Err(ToolResult::error(
-            format!("no Books vault found for company '{co}' under {}", vaults_root.display()),
-            "Pass a valid `company` code matching an existing vault under books_vaults/, or pass `vault_path` directly.",
+            format!("no workspace.sqlite in {}", root.display()),
+            "Pass `tenant_dir` as the company's folder, the one holding workspace.sqlite.",
         ));
     }
+    TenantDb::open(&db_path).map(Arc::new).map_err(|e| {
+        ToolResult::error(
+            format!("could not open {}: {e}", db_path.display()),
+            "Ensure workspace.sqlite is readable and not a symlink.",
+        )
+    })
+}
 
-    // No explicit company requested: check TenantDb's primary company first, then enumerate vaults.
-    let db_path = tenant_dir.join(TENANT_DB_FILENAME);
-    if db_path.is_file()
-        && let Ok(db) = TenantDb::open(&db_path)
-        && let Some(co) = infer_primary_company_from_db(&db)
-    {
-        let candidate = vaults_root.join(sanitize_company_dir_name(co.as_str()));
-        if is_standalone_books_vault(&candidate) {
-            return Ok(Some(candidate));
-        }
-    }
-
-    let mut found: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&vaults_root) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if is_standalone_books_vault(&p) {
-                found.push(p);
-            }
-        }
-    }
-    found.sort();
-    match found.len() {
-        0 => Ok(None),
-        1 => Ok(Some(found.remove(0))),
-        _ => Ok(Some(found.remove(0))),
-    }
+/// `company`'s books in the workspace `db` under `root`.
+fn open_books(db: &Arc<TenantDb>, root: &Path, company: &CompanyCode) -> Out<BooksWorkspace> {
+    open_books_workspace(db, root, company).map_err(|e| {
+        ToolResult::error(
+            format!("could not open the books of {} in {}: {e}", company.as_str(), root.display()),
+            "Ensure workspace.sqlite is healthy and writable.",
+        )
+    })
 }
 
 pub(crate) fn infer_primary_company_from_db(db: &TenantDb) -> Option<CompanyCode> {
@@ -309,179 +258,37 @@ pub(crate) fn infer_primary_company_from_db(db: &TenantDb) -> Option<CompanyCode
     None
 }
 
+/// The company named by `company`, else the workspace's first company, else `US01`.
+fn chosen_company(arguments: &Map<String, Value>, db: &TenantDb) -> CompanyCode {
+    opt_str(arguments, "company")
+        .map(CompanyCode::new)
+        .or_else(|| infer_primary_company_from_db(db))
+        .unwrap_or_else(|| CompanyCode::new("US01"))
+}
+
 pub(crate) struct ResolvedBooks {
     pub ws: BooksWorkspace,
     pub company: CompanyCode,
-    pub source_mode: &'static str,
 }
 
-/// Checks whether `workspace.sqlite` already holds live non-proposal domain events (journals,
-/// invoices, bills, stock, remnants, bank statements, etc.) for `company`.
-pub(crate) fn has_tenant_domain_events(db: &TenantDb, company: &CompanyCode) -> bool {
-    db.query(&EventFilter {
-        company: Some(company.clone()),
-        ..Default::default()
-    })
-    .map(|events| events.iter().any(|ev| ev.aggregate_type != "proposal"))
-    .unwrap_or(false)
-}
-
-/// Resolves the [`BusinessProfile`] for `company` from `MasterStore` or `TenantDb` metadata.
-pub(crate) fn resolve_business_profile_from_db(
-    db: &TenantDb,
-    company: &CompanyCode,
-) -> Option<BusinessProfile> {
-    let from_master = db
-        .with_reader(|conn| {
-            match MasterStore::get::<CompanyRecord>(conn, company.as_str()) {
-                Ok(rec) => Ok(rec.map(|s| s.data.business_profile)),
-                Err(err) if is_missing_master_table(&err) => Ok(None),
-                Err(err) => Err(err),
-            }
-        })
-        .ok()
-        .flatten();
-    from_master.or_else(|| {
-        db.health_stats()
-            .ok()
-            .and_then(|s| s.business_profile)
-            .and_then(|raw| raw.parse::<BusinessProfile>().ok())
-    })
-}
-
-/// Mounts a canonical v2 [`BooksWorkspace`] directly onto `db` (`workspace.sqlite`) with zero
-/// shadow `books_vaults/<company>/server.sqlite`.
-pub(crate) fn open_tenant_books_workspace(
-    db: Arc<TenantDb>,
-    tenant_root: &Path,
-    company: &CompanyCode,
-) -> Out<BooksWorkspace> {
-    let profile = resolve_business_profile_from_db(&db, company);
-    let attachments_dir = tenant_root.join("attachments");
-    BooksWorkspace::open_on_tenant_db(db, company.clone(), attachments_dir, profile).map_err(|e| {
-        ToolResult::error(
-            format!(
-                "could not mount BooksWorkspace on TenantDb at {}: {e}",
-                tenant_root.display()
-            ),
-            "Ensure workspace.sqlite is healthy and writable.",
-        )
-    })
-}
-
-/// Resolves and opens a [`BooksWorkspace`] from a standalone Books directory, a canonical v2
-/// tenant directory (`workspace.sqlite` via [`BooksWorkspace::open_on_tenant_db`]), or a legacy
-/// `books_vaults/<company>/` directory.
+/// The books of the chosen company in the workspace the caller named.
 pub(crate) fn resolve_books_workspace(
     tools: &Tools,
     arguments: &Map<String, Value>,
 ) -> Out<ResolvedBooks> {
     let root = resolve_root_dir(tools, arguments)?;
-    let requested_company = opt_str(arguments, "company");
-
-    if is_standalone_books_vault(&root) {
-        let ws = BooksWorkspace::open(&root).map_err(|e| {
-            ToolResult::error(
-                format!("could not open Books vault at {}: {e}", root.display()),
-                "Verify vault.json and server.sqlite are intact.",
-            )
-        })?;
-        let company = ws.company().clone();
-        if let Some(req) = requested_company
-            && !company.as_str().eq_ignore_ascii_case(req)
-        {
-            return Err(ToolResult::error(
-                format!(
-                    "Books vault at {} belongs to company '{}', not '{req}'",
-                    root.display(),
-                    company.as_str()
-                ),
-                "Omit `company` or pass the vault's matching company code.",
-            ));
-        }
-        return Ok(ResolvedBooks {
-            ws,
-            company,
-            source_mode: "standalone_books_vault",
-        });
-    }
-
-    let db_path = root.join(TENANT_DB_FILENAME);
-    if db_path.is_file() {
-        let db = Arc::new(TenantDb::open(&db_path).map_err(|e| {
-            ToolResult::error(
-                format!("could not open TenantDb {}: {e}", db_path.display()),
-                "Ensure workspace.sqlite is readable and not a symlink.",
-            )
-        })?);
-
-        let company = requested_company
-            .map(CompanyCode::new)
-            .or_else(|| infer_primary_company_from_db(&db))
-            .unwrap_or_else(|| CompanyCode::new("US01"));
-
-        // Prefer canonical single-DB v2 TenantDb whenever it already holds domain events OR no
-        // legacy `books_vaults/<co>/server.sqlite` shadow vault exists. Fall back to legacy
-        // `books_vaults/<co>/` ONLY when a legacy fixture has 0 accounting events in workspace.sqlite.
-        let legacy_vault = find_books_vault_under_tenant(&root, requested_company)
-            .ok()
-            .flatten();
-        if let Some(vault_dir) = legacy_vault
-            && !has_tenant_domain_events(&db, &company)
-        {
-            let ws = BooksWorkspace::open(&vault_dir).map_err(|e| {
-                ToolResult::error(
-                    format!("could not open tenant Books vault {}: {e}", vault_dir.display()),
-                    "Verify the company's Books vault under books_vaults/ is intact.",
-                )
-            })?;
-            let vault_company = ws.company().clone();
-            return Ok(ResolvedBooks {
-                ws,
-                company: vault_company,
-                source_mode: "tenant_books_vault",
-            });
-        }
-
-        let ws = open_tenant_books_workspace(db, &root, &company)?;
-        return Ok(ResolvedBooks {
-            ws,
-            company,
-            source_mode: "tenant_db",
-        });
-    }
-
-    if let Some(vault_dir) = find_books_vault_under_tenant(&root, requested_company)? {
-        let ws = BooksWorkspace::open(&vault_dir).map_err(|e| {
-            ToolResult::error(
-                format!("could not open tenant Books vault {}: {e}", vault_dir.display()),
-                "Verify the company's Books vault under books_vaults/ is intact.",
-            )
-        })?;
-        let company = ws.company().clone();
-        return Ok(ResolvedBooks {
-            ws,
-            company,
-            source_mode: "tenant_books_vault",
-        });
-    }
-
-    Err(ToolResult::error(
-        format!(
-            "no workspace.sqlite or Books company vault found at {}",
-            root.display()
-        ),
-        "Pass `tenant_dir` pointing to a Bomcad v2 tenant folder containing workspace.sqlite, or `vault_path` pointing to a standalone Books company directory.",
-    ))
+    let db = existing_workspace(&root)?;
+    let company = chosen_company(arguments, &db);
+    let ws = open_books(&db, &root, &company)?;
+    Ok(ResolvedBooks { ws, company })
 }
 
-/// Locates an existing `workspace.sqlite` for read-only TenantDb queries WITHOUT creating files on disk.
+/// The workspace the caller named, for read tools that query its records directly.
 pub(crate) struct ResolvedTenantRead {
-    pub db: Option<Arc<TenantDb>>,
+    pub db: Arc<TenantDb>,
     pub tenant_root: PathBuf,
     pub default_company: Option<CompanyCode>,
     pub tenant_slug: String,
-    pub source_mode: &'static str,
 }
 
 pub(crate) fn resolve_tenant_db_read(
@@ -489,118 +296,42 @@ pub(crate) fn resolve_tenant_db_read(
     arguments: &Map<String, Value>,
 ) -> Out<ResolvedTenantRead> {
     let root = resolve_root_dir(tools, arguments)?;
-    let requested_company = opt_str(arguments, "company").map(CompanyCode::new);
-
-    let direct_db = root.join(TENANT_DB_FILENAME);
-    if direct_db.is_file() {
-        let db = Arc::new(TenantDb::open(&direct_db).map_err(|e| {
-            ToolResult::error(
-                format!("could not open TenantDb {}: {e}", direct_db.display()),
-                "Ensure workspace.sqlite is readable and not a symlink.",
-            )
-        })?);
-        let slug = db
-            .health_stats()
-            .ok()
-            .and_then(|s| s.tenant_slug)
-            .unwrap_or_else(|| dir_slug(&root));
-        let default_company = requested_company.or_else(|| infer_primary_company_from_db(&db));
-        return Ok(ResolvedTenantRead {
-            db: Some(db),
-            tenant_root: root,
-            default_company,
-            tenant_slug: slug,
-            source_mode: "tenant_db",
-        });
-    }
-
-    // If caller passed `<tenant_dir>/books_vaults/<company>/`, check parent `<tenant_dir>/workspace.sqlite`.
-    if let Some(books_vaults_dir) = root.parent()
-        && books_vaults_dir.file_name().and_then(|n| n.to_str()) == Some("books_vaults")
-        && let Some(tenant_root) = books_vaults_dir.parent()
-    {
-        let parent_db = tenant_root.join(TENANT_DB_FILENAME);
-        if parent_db.is_file() && tools.folders.check(tenant_root).is_ok() {
-            let db = Arc::new(TenantDb::open(&parent_db).map_err(|e| {
-                ToolResult::error(
-                    format!("could not open parent TenantDb {}: {e}", parent_db.display()),
-                    "Ensure the tenant's workspace.sqlite is readable.",
-                )
-            })?);
-            let slug = db
-                .health_stats()
-                .ok()
-                .and_then(|s| s.tenant_slug)
-                .unwrap_or_else(|| dir_slug(tenant_root));
-            let vault_company = BooksWorkspace::open(&root).ok().map(|w| w.company().clone());
-            let default_company = requested_company
-                .or(vault_company)
-                .or_else(|| infer_primary_company_from_db(&db));
-            return Ok(ResolvedTenantRead {
-                db: Some(db),
-                tenant_root: tenant_root.to_path_buf(),
-                default_company,
-                tenant_slug: slug,
-                source_mode: "parent_tenant_db",
-            });
-        }
-    }
-
-    // Standalone Books directory without a `workspace.sqlite` yet: stay strictly read-only!
-    if is_standalone_books_vault(&root) {
-        let ws = BooksWorkspace::open(&root).map_err(|e| {
-            ToolResult::error(
-                format!("could not open Books vault {}: {e}", root.display()),
-                "Verify vault.json and server.sqlite are intact.",
-            )
-        })?;
-        return Ok(ResolvedTenantRead {
-            db: None,
-            tenant_root: root.clone(),
-            default_company: requested_company.or_else(|| Some(ws.company().clone())),
-            tenant_slug: dir_slug(&root),
-            source_mode: "standalone_books_vault_without_tenant_db",
-        });
-    }
-
-    Err(ToolResult::error(
-        format!(
-            "no workspace.sqlite (or Books vault.json) found under {}",
-            root.display()
-        ),
-        "Pass `tenant_dir` pointing to a Bomcad tenant folder containing workspace.sqlite.",
-    ))
+    let db = existing_workspace(&root)?;
+    let tenant_slug = db
+        .health_stats()
+        .ok()
+        .and_then(|s| s.tenant_slug)
+        .unwrap_or_else(|| dir_slug(&root));
+    let default_company = opt_str(arguments, "company")
+        .map(CompanyCode::new)
+        .or_else(|| infer_primary_company_from_db(&db));
+    Ok(ResolvedTenantRead {
+        db,
+        tenant_root: root,
+        default_company,
+        tenant_slug,
+    })
 }
 
-/// Strictly read-only helper that requires an existing `workspace.sqlite` (NEVER creating files
-/// on disk) and mounts a live `BooksWorkspace` directly over `TenantDb` (`open_on_tenant_db`).
+/// An existing workspace and the chosen company's books in it, for tools that read across
+/// areas.
 pub(crate) fn require_live_tenant_db_read(
     tools: &Tools,
     arguments: &Map<String, Value>,
 ) -> Out<ResolvedTenantStage> {
     let read = resolve_tenant_db_read(tools, arguments)?;
-    let db = read.db.ok_or_else(|| {
-        ToolResult::error(
-            format!("no workspace.sqlite found at {}", read.tenant_root.display()),
-            "Pass `tenant_dir` pointing to a Bomcad v2 tenant directory containing workspace.sqlite.",
-        )
-    })?;
-    let company = opt_str(arguments, "company")
-        .map(CompanyCode::new)
-        .or(read.default_company)
-        .unwrap_or_else(|| CompanyCode::new("US01"));
-    let books_ws = open_tenant_books_workspace(Arc::clone(&db), &read.tenant_root, &company).ok();
+    let company = read.default_company.unwrap_or_else(|| CompanyCode::new("US01"));
+    let books_ws = open_books(&read.db, &read.tenant_root, &company).ok();
     Ok(ResolvedTenantStage {
-        db,
+        db: read.db,
         company,
         tenant_slug: read.tenant_slug,
         books_ws,
     })
 }
 
-/// Locates or initializes `workspace.sqlite` for staging `proposal.created` events into
-/// `TenantDb` (`proj_proposals`), mounting [`BooksWorkspace::open_on_tenant_db`] directly
-/// onto the canonical `Arc<TenantDb>` with zero shadow `books_vaults/<co>/server.sqlite`.
+/// The workspace a proposal is staged into (`proj_proposals`), created when the folder has none
+/// yet, and the chosen company's books in it.
 pub(crate) struct ResolvedTenantStage {
     pub db: Arc<TenantDb>,
     pub company: CompanyCode,
@@ -613,67 +344,20 @@ pub(crate) fn resolve_tenant_db_stage(
     arguments: &Map<String, Value>,
 ) -> Out<ResolvedTenantStage> {
     let root = resolve_root_dir(tools, arguments)?;
-    let requested_company = opt_str(arguments, "company");
-
-    // 1. Determine the TenantDb directory (preferring parent tenant dir if inside books_vaults/<co>).
-    let (tenant_root, direct_books_ws) = if is_standalone_books_vault(&root) {
-        let ws = BooksWorkspace::open(&root).ok();
-        let parent_tenant = root
-            .parent()
-            .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("books_vaults"))
-            .and_then(Path::parent)
-            .filter(|t| t.join(TENANT_DB_FILENAME).is_file() && tools.folders.check(t).is_ok());
-        match parent_tenant {
-            Some(t) => (t.to_path_buf(), ws),
-            None => (root.clone(), ws),
-        }
-    } else {
-        (root.clone(), None)
-    };
-
-    let db_path = tenant_root.join(TENANT_DB_FILENAME);
+    let db_path = root.join(TENANT_DB_FILENAME);
     let db = Arc::new(TenantDb::open(&db_path).map_err(|e| {
         ToolResult::error(
             format!("could not open TenantDb at {}: {e}", db_path.display()),
             "Ensure the tenant directory is writable and workspace.sqlite is not a symlink.",
         )
     })?);
-
     let tenant_slug = db
         .health_stats()
         .ok()
         .and_then(|s| s.tenant_slug)
-        .unwrap_or_else(|| dir_slug(&tenant_root));
-
-    // 2. Resolve company code deterministically.
-    let company = requested_company
-        .map(CompanyCode::new)
-        .or_else(|| direct_books_ws.as_ref().map(|w| w.company().clone()))
-        .or_else(|| infer_primary_company_from_db(&db))
-        .unwrap_or_else(|| CompanyCode::new("US01"));
-
-    // 3. Mount BooksWorkspace directly on `db` (`open_on_tenant_db`), preserving read-only
-    //    compatibility with legacy `books_vaults/<co>/` fixtures that have 0 events in TenantDb.
-    let books_ws = if let Some(ws) = direct_books_ws {
-        Some(ws)
-    } else {
-        let legacy_dir = find_books_vault_under_tenant(&tenant_root, Some(company.as_str()))
-            .ok()
-            .flatten()
-            .or_else(|| {
-                find_books_vault_under_tenant(&tenant_root, None)
-                    .ok()
-                    .flatten()
-            });
-        if let Some(dir) = legacy_dir
-            && !has_tenant_domain_events(&db, &company)
-        {
-            BooksWorkspace::open(&dir).ok()
-        } else {
-            open_tenant_books_workspace(Arc::clone(&db), &tenant_root, &company).ok()
-        }
-    };
-
+        .unwrap_or_else(|| dir_slug(&root));
+    let company = chosen_company(arguments, &db);
+    let books_ws = open_books(&db, &root, &company).ok();
     Ok(ResolvedTenantStage {
         db,
         company,
@@ -702,7 +386,7 @@ pub(crate) fn books_summary(tools: &Tools, arguments: &Map<String, Value>) -> Ou
     let dash = owner_dashboard(&resolved.ws, as_of).map_err(|e| {
         ToolResult::error(
             format!("failed computing Books summary: {e}"),
-            "Check the company's Books vault integrity.",
+            "Check that the company's workspace.sqlite is intact.",
         )
     })?;
 
@@ -763,18 +447,16 @@ pub(crate) fn books_summary(tools: &Tools, arguments: &Map<String, Value>) -> Ou
         "/overview",
         BTreeMap::from([("as_of".to_string(), as_of.to_string())]),
     );
+    let company = resolved.ws.company_details();
 
     Ok(ToolResult::Json(json!({
-        "source_mode": resolved.source_mode,
         "as_of": as_of.to_string(),
         "company_profile": {
-            "company_code": dash.vault.meta.company_code.as_str(),
-            "legal_name": dash.vault.meta.legal_name,
-            "currency": dash.vault.meta.currency,
-            "fiscal_year_start_month": dash.vault.meta.fiscal_year_start_month,
-            "country_iso2": dash.vault.meta.country_iso2,
-            "event_count": dash.vault.event_count,
-            "attachment_count": dash.vault.attachment_count,
+            "company_code": company.company_code.as_str(),
+            "legal_name": company.legal_name,
+            "currency": company.currency,
+            "fiscal_year_start_month": company.fiscal_year_start_month,
+            "country_iso2": company.country_iso2,
         },
         "cash_balance": {
             "total_bank_cash": dash.statements.cash_flow.gl_total_bank_cash.to_string(),
@@ -837,7 +519,7 @@ pub(crate) fn books_statements(tools: &Tools, arguments: &Map<String, Value>) ->
     let stmt = financial_statements(&resolved.ws, from, to, basis).map_err(|e| {
         ToolResult::error(
             format!("failed computing financial statements: {e}"),
-            "Verify the date range and Books vault state.",
+            "Verify the date range and that the company's books open.",
         )
     })?;
 
@@ -864,7 +546,6 @@ pub(crate) fn books_statements(tools: &Tools, arguments: &Map<String, Value>) ->
     })?;
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("company".to_string(), json!(resolved.company.as_str()));
-        obj.insert("source_mode".to_string(), json!(resolved.source_mode));
         obj.insert("deep_link".to_string(), deep_link_json(&link));
     }
     Ok(ToolResult::Json(payload))
@@ -923,7 +604,6 @@ pub(crate) fn books_dimension_pnl(
         )
     })?;
     if let Some(obj) = payload.as_object_mut() {
-        obj.insert("source_mode".to_string(), json!(resolved.source_mode));
         obj.insert("deep_link".to_string(), deep_link_json(&link));
     }
     Ok(ToolResult::Json(payload))
@@ -940,7 +620,7 @@ pub(crate) fn books_stock(tools: &Tools, arguments: &Map<String, Value>) -> Out<
     let report = list_stock(&resolved.ws, as_of).map_err(|e| {
         ToolResult::error(
             format!("failed reading live FIFO stock: {e}"),
-            "Check the Books vault stock ledger.",
+            "Check the company's stock ledger in workspace.sqlite.",
         )
     })?;
 
@@ -1049,7 +729,6 @@ pub(crate) fn books_stock(tools: &Tools, arguments: &Map<String, Value>) -> Out<
 
     Ok(ToolResult::Json(json!({
         "company": resolved.company.as_str(),
-        "source_mode": resolved.source_mode,
         "as_of": if as_of == NaiveDate::MAX { "live".to_string() } else { as_of.to_string() },
         "position_count": positions.len(),
         "positions": positions,
@@ -1088,7 +767,7 @@ pub(crate) fn books_invoices(tools: &Tools, arguments: &Map<String, Value>) -> O
     let inv_report = list_customer_invoices(&resolved.ws, as_of).map_err(|e| {
         ToolResult::error(
             format!("failed listing customer invoices: {e}"),
-            "Check the Books vault AR ledger.",
+            "Check the company's invoices in workspace.sqlite.",
         )
     })?;
 
@@ -1107,8 +786,10 @@ pub(crate) fn books_invoices(tools: &Tools, arguments: &Map<String, Value>) -> O
         })
         .collect();
 
-    let estimates: Vec<QuoteEstimateRecord> = match resolved.ws.tenant_db() {
-        Some(db) if include_estimates => db
+    let estimates: Vec<QuoteEstimateRecord> = if include_estimates {
+        resolved
+            .ws
+            .store()
             .with_reader(|conn| {
                 MasterStore::list::<QuoteEstimateRecord>(
                     conn,
@@ -1131,8 +812,9 @@ pub(crate) fn books_invoices(tools: &Tools, arguments: &Map<String, Value>) -> O
             .filter(|quote| {
                 customer_filter.is_none_or(|c| quote.customer_id.as_str().eq_ignore_ascii_case(c))
             })
-            .collect(),
-        _ => Vec::new(),
+            .collect()
+    } else {
+        Vec::new()
     };
 
     let link = DeepLink::new(
@@ -1144,7 +826,6 @@ pub(crate) fn books_invoices(tools: &Tools, arguments: &Map<String, Value>) -> O
 
     Ok(ToolResult::Json(json!({
         "company": resolved.company.as_str(),
-        "source_mode": resolved.source_mode,
         "as_of": as_of.to_string(),
         "invoice_count": filtered_invoices.len(),
         "invoices": filtered_invoices,
@@ -1172,7 +853,7 @@ pub(crate) fn books_bills(tools: &Tools, arguments: &Map<String, Value>) -> Out<
     let bill_report = list_vendor_bills(&resolved.ws, as_of).map_err(|e| {
         ToolResult::error(
             format!("failed listing vendor bills: {e}"),
-            "Check the Books vault AP ledger.",
+            "Check the company's bills in workspace.sqlite.",
         )
     })?;
 
@@ -1199,7 +880,6 @@ pub(crate) fn books_bills(tools: &Tools, arguments: &Map<String, Value>) -> Out<
 
     Ok(ToolResult::Json(json!({
         "company": resolved.company.as_str(),
-        "source_mode": resolved.source_mode,
         "as_of": as_of.to_string(),
         "bill_count": filtered_bills.len(),
         "bills": filtered_bills,
@@ -1229,7 +909,7 @@ pub(crate) fn books_bank_lines(tools: &Tools, arguments: &Map<String, Value>) ->
     let catalog = load_accounts_catalog(&resolved.ws).map_err(|e| {
         ToolResult::error(
             format!("failed loading Books chart of accounts: {e}"),
-            "Check the Books vault accounts catalog.",
+            "Check the company's chart of accounts in workspace.sqlite.",
         )
     })?;
 
@@ -1288,7 +968,6 @@ pub(crate) fn books_bank_lines(tools: &Tools, arguments: &Map<String, Value>) ->
 
     Ok(ToolResult::Json(json!({
         "company": resolved.company.as_str(),
-        "source_mode": resolved.source_mode,
         "accounts_scanned": target_accounts,
         "line_count": all_lines.len(),
         "matched_count": matched_count,
@@ -1336,7 +1015,6 @@ pub(crate) fn books_1099(tools: &Tools, arguments: &Map<String, Value>) -> Out<T
     })?;
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("company".to_string(), json!(resolved.company.as_str()));
-        obj.insert("source_mode".to_string(), json!(resolved.source_mode));
         obj.insert("deep_link".to_string(), deep_link_json(&link));
     }
     Ok(ToolResult::Json(payload))
@@ -1391,14 +1069,14 @@ pub(crate) fn books_job_profitability(
     .map_err(|e| {
         ToolResult::error(
             format!("failed computing job profitability: {e}"),
-            "Verify the Books vault service routes and visits.",
+            "Verify the company's service routes and visits.",
         )
     })?;
 
     let routes = list_recurring_routes(&resolved.ws).map_err(|e| {
         ToolResult::error(
             format!("failed listing recurring service routes: {e}"),
-            "Check the Books vault service routes.",
+            "Check the company's service routes.",
         )
     })?;
 
@@ -1414,7 +1092,6 @@ pub(crate) fn books_job_profitability(
 
     Ok(ToolResult::Json(json!({
         "company": resolved.company.as_str(),
-        "source_mode": resolved.source_mode,
         "from": from.to_string(),
         "to": to.to_string(),
         "profitability": report,
@@ -1467,17 +1144,7 @@ pub(crate) fn master_search(tools: &Tools, arguments: &Map<String, Value>) -> Ou
         }
     };
 
-    let Some(db) = resolved.db else {
-        return Ok(ToolResult::Json(json!({
-            "tenant_slug": resolved.tenant_slug,
-            "source_mode": resolved.source_mode,
-            "kind": kind_arg.unwrap_or("all"),
-            "total": 0,
-            "items": [],
-            "counts_by_kind": {},
-            "note": "No TenantDb (workspace.sqlite) exists yet in this standalone Books vault directory.",
-        })));
-    };
+    let db = resolved.db;
 
     let query = ListQuery {
         company: company.clone(),
@@ -1540,7 +1207,6 @@ pub(crate) fn master_search(tools: &Tools, arguments: &Map<String, Value>) -> Ou
 
     Ok(ToolResult::Json(json!({
         "tenant_slug": resolved.tenant_slug,
-        "source_mode": resolved.source_mode,
         "kind": kind_arg.unwrap_or("all"),
         "supported_kinds_count": EntityKind::ALL.len(),
         "total": total,
@@ -1570,17 +1236,7 @@ pub(crate) fn proposals_list(tools: &Tools, arguments: &Map<String, Value>) -> O
         .map(|n| (n as usize).clamp(1, 500))
         .unwrap_or(100);
 
-    let Some(db) = resolved.db else {
-        return Ok(ToolResult::Json(json!({
-            "tenant_slug": resolved.tenant_slug,
-            "source_mode": resolved.source_mode,
-            "count": 0,
-            "counts_by_status": {},
-            "counts_by_area": {},
-            "proposals": [],
-            "note": "No TenantDb (workspace.sqlite) exists yet in this standalone Books vault directory.",
-        })));
-    };
+    let db = resolved.db;
 
     let companies: Vec<CompanyCode> = if let Some(co) = requested_company {
         vec![co]
@@ -1673,7 +1329,6 @@ pub(crate) fn proposals_list(tools: &Tools, arguments: &Map<String, Value>) -> O
 
     Ok(ToolResult::Json(json!({
         "tenant_slug": resolved.tenant_slug,
-        "source_mode": resolved.source_mode,
         "total": total,
         "returned": proposals.len(),
         "counts_by_status": counts_by_status,

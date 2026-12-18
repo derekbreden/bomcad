@@ -40,7 +40,7 @@ use crate::types::{
     ActionSignOff, BOOKS_WRITER_ID, date_to_utc,
     de_decimal_flex, de_opt_decimal_flex, round_ccy,
 };
-use crate::vault::BooksWorkspace;
+use crate::workspace::BooksWorkspace;
 
 /// Stock position view surfaced in owner Books & Mac UI (100% derived from `StockLedger::project`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -963,8 +963,7 @@ pub fn create_customer_invoice_v4(
         .sign_off
         .require_confirmed(ws.company(), "books.invoices.create")?;
     if let Some(id) = req.estimate_id.as_deref().map(str::trim).filter(|id| !id.is_empty())
-        && let Some(db) = ws.tenant_db()
-        && db.with_reader(|conn| MasterStore::get::<QuoteEstimateRecord>(conn, id))?.is_some()
+        && ws.store().with_reader(|conn| MasterStore::get::<QuoteEstimateRecord>(conn, id))?.is_some()
     {
         return Err(ErpError::Validation(format!("Make the invoice from estimate {id}.")));
     }
@@ -2075,13 +2074,11 @@ pub fn prepare_customer_deposit(
                 "Order {order} has already been invoiced. Check its balance before taking a deposit."
             )));
         }
-        if let Some(db) = ws.tenant_db()
-            && db.with_reader(|tx| {
-                Ok(bomcad_master::has_master_schema(tx)?
-                    && MasterStore::get::<bomcad_master::SalesOrderRecord>(tx, order)?
-                        .is_some_and(|row| &row.company == ws.company() && row.data.is_pickup_hold()))
-            })?
-        {
+        if ws.store().with_reader(|tx| {
+            Ok(bomcad_master::has_master_schema(tx)?
+                && MasterStore::get::<bomcad_master::SalesOrderRecord>(tx, order)?
+                    .is_some_and(|row| &row.company == ws.company() && row.data.is_pickup_hold()))
+        })? {
             return Err(ErpError::Validation(format!(
                 "Order {order} is held for pickup. Take the full payment at the counter."
             )));
@@ -2914,7 +2911,7 @@ mod tests {
     use super::*;
     use crate::accounts::{OpeningBalanceLine, OpeningBalanceRequest, record_opening_balances};
     use crate::tax_payroll::{UpsertTaxProfileRequest, upsert_tax_profile};
-    use crate::vault::CreateCompanyRequest;
+    use crate::workspace::{CompanyDetails, testing};
     use bomcad_erp_core::Currency;
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
@@ -2937,14 +2934,13 @@ mod tests {
     #[test]
     fn invoice_v3_shipto_50state_tax_zero_dollar_warranty_rma_and_deferred_deposits() {
         let dir = tempfile::tempdir().unwrap();
-        let ws = BooksWorkspace::create_blank(
+        let ws = testing::books(
             dir.path().join("d2c-v3"),
-            CreateCompanyRequest {
+            CompanyDetails {
                 legal_name: "DriftSense Hardware Inc.".into(),
                 company_code: "DRIFT".into(),
                 currency: Currency::USD,
                 fiscal_year_start_month: 1,
-                linked_cad_project: None,
                 tax_id: None,
                 street: None,
                 city: Some("Overland Park".into()),
@@ -3239,14 +3235,13 @@ mod tests {
     #[test]
     fn create_invoice_v4_applies_deposit_credit_against_deferred_revenue_and_ar() {
         let dir = tempfile::tempdir().unwrap();
-        let ws = BooksWorkspace::create_blank(
+        let ws = testing::books(
             dir.path().join("inv-deposit-credit"),
-            CreateCompanyRequest {
+            CompanyDetails {
                 legal_name: "Cedar Ridge Orchard LLC".into(),
                 company_code: "CRO1".into(),
                 currency: Currency::USD,
                 fiscal_year_start_month: 1,
-                linked_cad_project: None,
                 tax_id: None,
                 street: None,
                 city: Some("Traverse City".into()),

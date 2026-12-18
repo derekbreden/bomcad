@@ -778,16 +778,14 @@ pub(crate) fn record_counter_sale(
     actor: &Actor,
     req: CounterSaleRequest,
 ) -> ErpResult<BooksInvoice> {
-    let db = ws.tenant_db().ok_or_else(|| {
-        ErpError::Validation("Open the company’s inventory to record a counter sale.".into())
-    })?;
+    let db = ws.store();
     db.commit_from_snapshot(
         || {
             let checkout = CounterCheckout::begin(ws, actor, &req, None)?;
             if let Some(prior) = checkout.existing()? {
                 return Ok((prior, Vec::new()));
             }
-            let staged = InMemoryEventStore::fork_from(db.as_ref())?;
+            let staged = InMemoryEventStore::fork_from(db)?;
             let start = staged.latest_seq()?;
             let report = plant_stock_report(db, actor, ws.company(), None)
                 .map_err(|e| ErpError::Storage(e.to_string()))?;

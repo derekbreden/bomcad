@@ -688,19 +688,15 @@ fn books_location_properties() -> Vec<(&'static str, Value)> {
     vec![
         (
             "tenant_dir",
-            text("Absolute path to a Bomcad tenant directory containing workspace.sqlite and/or books_vaults/<company>/. Pass either tenant_dir, vault_path, or workspace. Example: \"/path/to/tenants/acme\"."),
-        ),
-        (
-            "vault_path",
-            text("Absolute path to a standalone Books company directory containing vault.json and server.sqlite. Example: \"/path/to/acme-books\"."),
+            text("Absolute path to a Bomcad tenant directory containing workspace.sqlite. Pass either tenant_dir or workspace. Example: \"/path/to/tenants/acme\"."),
         ),
         (
             "workspace",
-            text("Alias for tenant_dir or vault_path (absolute path to a tenant folder or standalone Books company directory)."),
+            text("Alias for tenant_dir: absolute path to a tenant directory containing workspace.sqlite. Example: \"/path/to/tenants/acme\"."),
         ),
         (
             "company",
-            text("Optional company code (e.g. \"US01\"). Selects the matching company vault under books_vaults/<company>/ or filters TenantDb rows."),
+            text("Optional company code (e.g. \"US01\") when the workspace holds more than one company. Defaults to its first company."),
         ),
     ]
 }
@@ -805,8 +801,7 @@ pub(crate) fn books_tools() -> Vec<Tool> {
             "books_summary",
             "Read a Books company's executive summary: company profile, cash & credit-card balances, AR/AP aging \
              summaries verified against GL, uncategorized bank statement lines, receipts inbox count, and open \
-             fiscal period status. Works with either a tenant directory (`tenant_dir`) or a standalone Books vault \
-             (`vault_path`). Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"company\": \"US01\"}.",
+             fiscal period status. Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"company\": \"US01\"}.",
             object(summary_props, &[]),
         )
         .title("Books company summary")
@@ -815,7 +810,7 @@ pub(crate) fn books_tools() -> Vec<Tool> {
             "books_statements",
             "Compute real dual-basis (`basis`: \"accrual\" or IRS \"cash\") Profit & Loss, full expanded Balance \
              Sheet, Multi-Bank Cash Flow reconciled to GL, and Trial Balance for a date range. \
-             Example: {\"vault_path\": \"/path/to/acme-books\", \"from\": \"2026-01-01\", \"to\": \"2026-06-30\", \"basis\": \"cash\"}.",
+             Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"from\": \"2026-01-01\", \"to\": \"2026-06-30\", \"basis\": \"cash\"}.",
             object(statements_props, &[]),
         )
         .title("Dual-basis financial statements")
@@ -825,7 +820,7 @@ pub(crate) fn books_tools() -> Vec<Tool> {
             "Compute Profit & Loss grouped by an analytical dimension (enterprise such as \"Corn-2026\", job_id, \
              property_id such as \"Oakridge HOA\", cost_center, class, field_tract, crew_id, or wbs) under Accrual \
              or Cash basis, reconciling column sums to the total Income Statement. \
-             Example: {\"vault_path\": \"/path/to/farm-books\", \"dimension_key\": \"enterprise\", \"from\": \"2026-01-01\", \"to\": \"2026-12-31\"}.",
+             Example: {\"tenant_dir\": \"/path/to/tenants/farm\", \"dimension_key\": \"enterprise\", \"from\": \"2026-01-01\", \"to\": \"2026-12-31\"}.",
             object(dim_pnl_props, &["dimension_key"]),
         )
         .title("Dimension Profit & Loss")
@@ -833,8 +828,8 @@ pub(crate) fn books_tools() -> Vec<Tool> {
         Tool::new(
             "books_stock",
             "Read live FIFO inventory positions, lot valuation, WIP balance, GL inventory reconciliation, and \
-             bar-stock remnants summary from a Books vault. \
-             Example: {\"vault_path\": \"/path/to/cnc-shop-books\", \"part_id\": \"6061\"}.",
+             bar-stock remnants summary. \
+             Example: {\"tenant_dir\": \"/path/to/tenants/cnc-shop\", \"part_id\": \"6061\"}.",
             object(stock_props, &[]),
         )
         .title("Live FIFO stock and remnants")
@@ -843,7 +838,7 @@ pub(crate) fn books_tools() -> Vec<Tool> {
             "books_invoices",
             "List customer invoices and estimates/quotes (including Qty-Break quotes) with status, customer, \
              open/overdue balances, and GL AR reconciliation. \
-             Example: {\"vault_path\": \"/path/to/acme-books\", \"status\": \"open\"}.",
+             Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"status\": \"open\"}.",
             object(invoices_props, &[]),
         )
         .title("List invoices and quotes")
@@ -851,7 +846,7 @@ pub(crate) fn books_tools() -> Vec<Tool> {
         Tool::new(
             "books_bills",
             "List multi-line vendor bills and open/overdue Accounts Payable balances verified against GL 2100. \
-             Example: {\"vault_path\": \"/path/to/acme-books\", \"status\": \"open\"}.",
+             Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"status\": \"open\"}.",
             object(bills_props, &[]),
         )
         .title("List vendor bills and AP")
@@ -860,7 +855,7 @@ pub(crate) fn books_tools() -> Vec<Tool> {
             "books_bank_lines",
             "List imported bank and credit-card statement lines (matched, unmatched, pending) across one or all \
              reconcilable accounts, together with deterministic payee-rule categorization suggestions. \
-             Example: {\"vault_path\": \"/path/to/acme-books\", \"account_code\": \"1100\", \"status\": \"unmatched\"}.",
+             Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"account_code\": \"1100\", \"status\": \"unmatched\"}.",
             object(bank_lines_props, &[]),
         )
         .title("List bank statement lines")
@@ -869,7 +864,7 @@ pub(crate) fn books_tools() -> Vec<Tool> {
             "books_1099",
             "Compute IRS 1099-NEC and 1099-MISC vendor threshold summaries for a tax year, automatically excluding \
              card / third-party network (1099-K) payments and corporate-exempt vendors. \
-             Example: {\"vault_path\": \"/path/to/acme-books\", \"tax_year\": 2026}.",
+             Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"tax_year\": 2026}.",
             object(f1099_props, &[]),
         )
         .title("1099-NEC / 1099-MISC summary")
@@ -878,7 +873,7 @@ pub(crate) fn books_tools() -> Vec<Tool> {
             "books_job_profitability",
             "Compute recurring service route and job profitability P&L (revenue, crew labor, mileage, materials, \
              and margin) alongside active recurring service schedules. \
-             Example: {\"vault_path\": \"/path/to/lawn-books\", \"from\": \"2026-05-01\", \"to\": \"2026-05-31\"}.",
+             Example: {\"tenant_dir\": \"/path/to/tenants/lawn\", \"from\": \"2026-05-01\", \"to\": \"2026-05-31\"}.",
             object(job_prof_props, &[]),
         )
         .title("Service routes and job profitability")

@@ -787,28 +787,53 @@ fn erp_configure_and_reconcile_tools_run_end_to_end() {
     }
 }
 
-/// Helper seeding a realistic Books vault at `vault_dir` using the live `bomcad_books::dispatch_json`
-/// engine (opening cash, bank statement + payee rule, 6-dp bar stock on hand, vendor bill,
-/// customer invoice, dimension-tagged journal, 1099 ACH vs excluded card payments, and recurring
-/// service route + visit).
-fn seed_rich_books_vault(vault_dir: &Path, company_code: &str) {
-    let vp = vault_dir.display().to_string();
-    let call_books = |op: &str, mut params: Value| -> Value {
-        params["vault_path"] = json!(vp);
-        bomcad_books::dispatch_json(op, params)
+/// Seeds a company's books in the workspace at `tenant_dir` through the live
+/// `bomcad_books::dispatch_json` engine: the company record and the Books chart of accounts, then
+/// opening cash, bank statement + payee rule, 6-dp bar stock on hand, vendor bill, customer
+/// invoice, dimension-tagged journal, 1099 ACH vs excluded card payments, and recurring service
+/// route + visit.
+fn seed_rich_books(tenant_dir: &Path, company_code: &str) {
+    use bomcad_master::{CompanyRecord, MasterStore, UpsertAccountInput};
+    use bomcad_platform_db::TenantDb;
+
+    std::fs::create_dir_all(tenant_dir).unwrap();
+    let db = Arc::new(TenantDb::open(tenant_dir.join("workspace.sqlite")).unwrap());
+    let company: CompanyRecord = serde_json::from_value(json!({
+        "company_code": company_code,
+        "legal_name": "Prairie CNC & Service LLC",
+        "business_profile": "cnc_job_shop",
+        "base_currency": "USD",
+        "country_iso2": "US"
+    }))
+    .unwrap();
+    db.with_writer_tx(|tx| {
+        MasterStore::init_schema(tx)?;
+        MasterStore::create(tx, &company)?;
+        for account in bomcad_books::default_books_accounts().into_values() {
+            MasterStore::upsert_account(
+                tx,
+                &UpsertAccountInput {
+                    code: account.code,
+                    company: company.company_code.clone(),
+                    name: account.name,
+                    account_type: account.account_type,
+                    parent_code: account.parent_code,
+                    role: Some(account.role.to_master_role_str().to_string()),
+                    tax_line_hint: account.tax_line_hint,
+                    is_control: account.is_system,
+                    is_active: account.active,
+                },
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let ws = bomcad_books::finance_service::open_books_workspace(&db, tenant_dir, &company.company_code)
+        .unwrap();
+    let call_books = |op: &str, params: Value| -> Value {
+        bomcad_books::dispatch_json(&ws, op, params)
             .unwrap_or_else(|e| panic!("books seed {op} failed: {e}"))
     };
-
-    call_books(
-        "books.vault.create",
-        json!({
-            "company_code": company_code,
-            "legal_name": "Prairie CNC & Service LLC",
-            "currency": "USD",
-            "fiscal_year_start_month": 1,
-            "country_iso2": "US"
-        }),
-    );
 
     // 1. Opening checking cash ($25,000 balanced against Opening Equity 3000)
     call_books(
@@ -832,7 +857,6 @@ fn seed_rich_books_vault(vault_dir: &Path, company_code: &str) {
             InventoryClass, LedgerPolicy, LedgerService, MovementRequest, PartValuationConfig,
             ValuationMethod,
         };
-        let ws = bomcad_books::BooksWorkspace::open(vault_dir).expect("open seeded vault");
         let policy = LedgerPolicy::new(Currency::USD).with_part(PartValuationConfig::new(
             PartId::new("6061-BAR-12FT"),
             Unit::In,
@@ -1031,35 +1055,20 @@ fn seed_rich_books_vault(vault_dir: &Path, company_code: &str) {
 #[test]
 fn books_master_and_proposal_read_tools_work_end_to_end() {
     use bomcad_erp_core::{CompanyCode, Currency, EventEnvelope, EventStore, PlantId, VendorId};
-    use bomcad_master::{
-        BusinessProfile, CompanyRecord, MasterStore, VendorRecord, WorkCenterRecord,
-    };
+    use bomcad_master::{MasterStore, VendorRecord, WorkCenterRecord};
     use bomcad_platform_db::TenantDb;
     use rust_decimal::Decimal;
 
     let kit = kit();
     let dir = tempfile::tempdir().unwrap();
 
-    // Layout: `<tenant_dir>/workspace.sqlite` + `<tenant_dir>/books_vaults/us01/`
     let tenant_dir = dir.path().join("tenant_acme");
-    std::fs::create_dir_all(&tenant_dir).unwrap();
-    let books_vault_dir = tenant_dir.join("books_vaults").join("us01");
-    seed_rich_books_vault(&books_vault_dir, "US01");
+    seed_rich_books(&tenant_dir, "US01");
 
     let db = TenantDb::open(tenant_dir.join("workspace.sqlite")).unwrap();
     db.set_tenant_metadata(Some("tenant_acme"), Some("cnc_job_shop"))
         .unwrap();
     db.with_writer_tx(|tx| {
-        MasterStore::init_schema(tx)?;
-        MasterStore::seed_coa_for_profile(tx, "US01", BusinessProfile::CncJobShop)?;
-        let co: CompanyRecord = serde_json::from_value(json!({
-            "company_code": "US01",
-            "legal_name": "Prairie CNC & Service LLC",
-            "business_profile": "cnc_job_shop",
-            "base_currency": "USD"
-        }))
-        .unwrap();
-        MasterStore::create(tx, &co)?;
         let vend: VendorRecord = serde_json::from_value(json!({
             "id": "V-METALS",
             "company": "US01",
@@ -1092,15 +1101,14 @@ fn books_master_and_proposal_read_tools_work_end_to_end() {
     .unwrap();
 
     let tenant_str = tenant_dir.display().to_string();
-    let vault_str = books_vault_dir.display().to_string();
 
-    // 1. `books_summary` works via BOTH `tenant_dir` AND standalone `vault_path`!
+    // 1. `books_summary` reads the company's books in its workspace.
     let sum_tenant = kit.ok(
         "books_summary",
         json!({ "tenant_dir": tenant_str, "company": "US01", "as_of": "2026-04-30" }),
     );
-    assert_eq!(sum_tenant["source_mode"], "tenant_books_vault");
     assert_eq!(sum_tenant["company_profile"]["company_code"], "US01");
+    assert_eq!(sum_tenant["company_profile"]["legal_name"], "Prairie CNC & Service LLC");
     assert_eq!(sum_tenant["ar_summary"]["open_invoice_count"], 1);
     assert_eq!(sum_tenant["ap_summary"]["open_bill_count"], 1);
     assert_eq!(sum_tenant["uncategorized_bank_lines_count"], 2);
@@ -1108,12 +1116,8 @@ fn books_master_and_proposal_read_tools_work_end_to_end() {
     assert!(sum_tenant["deep_link"]["web_route"].as_str().unwrap().starts_with("/books/US01/"));
     assert!(sum_tenant["deep_link"]["bomcad_uri"].as_str().unwrap().starts_with("bomcad://books/US01/"));
 
-    let sum_standalone = kit.ok(
-        "books_summary",
-        json!({ "vault_path": vault_str, "as_of": "2026-04-30" }),
-    );
-    assert_eq!(sum_standalone["source_mode"], "standalone_books_vault");
-    assert_eq!(sum_standalone["cash_balance"]["checking_balance"], sum_tenant["cash_balance"]["checking_balance"]);
+    let sum_first_company = kit.ok("books_summary", json!({ "workspace": tenant_str, "as_of": "2026-04-30" }));
+    assert_eq!(sum_first_company["cash_balance"]["checking_balance"], sum_tenant["cash_balance"]["checking_balance"]);
 
     // 2. `books_statements` — real dual-basis (accrual vs cash)!
     let stmt_accrual = kit.ok(
@@ -1133,7 +1137,7 @@ fn books_master_and_proposal_read_tools_work_end_to_end() {
 
     let stmt_cash = kit.ok(
         "books_statements",
-        json!({ "vault_path": vault_str, "from": "2026-04-01", "to": "2026-04-30", "basis": "cash" }),
+        json!({ "tenant_dir": tenant_str, "from": "2026-04-01", "to": "2026-04-30", "basis": "cash" }),
     );
     assert_eq!(stmt_cash["basis"], "cash");
     // Unpaid invoice INV-2026-01 ($1500) is in Accrual revenue ($6000) but excluded from Cash revenue ($4500)!
@@ -1226,9 +1230,11 @@ fn books_master_and_proposal_read_tools_work_end_to_end() {
     assert_eq!(vendors["total"], 1);
     assert_eq!(vendors["items"][0]["id"], "V-METALS");
 
+    // The company, its vendor and work center, and the service customer its books keep.
     let all_master = kit.ok("master_search", json!({ "tenant_dir": tenant_str, "kind": "all" }));
-    assert_eq!(all_master["total"], 3);
+    assert_eq!(all_master["total"], 4);
     assert_eq!(all_master["counts_by_kind"]["work_center"], 1);
+    assert_eq!(all_master["counts_by_kind"]["customer"], 1);
 
     // 11. `proposals_list` — reads proj_proposals cleanly
     db.append(&[EventEnvelope::new(
@@ -1257,18 +1263,14 @@ fn books_master_and_proposal_read_tools_work_end_to_end() {
     assert_eq!(props["proposals"][0]["proposal_id"], "PROP-READ-1");
     assert_eq!(props["proposals"][0]["verification_passed"], true);
 
-    // Strictly read-only check on standalone Books vault without workspace.sqlite:
-    let standalone_only = dir.path().join("standalone_only");
-    seed_rich_books_vault(&standalone_only, "ST01");
-    let st_master = kit.ok(
-        "master_search",
-        json!({ "vault_path": standalone_only.display().to_string() }),
-    );
-    assert_eq!(st_master["total"], 0);
-    assert!(
-        !standalone_only.join("workspace.sqlite").exists(),
-        "read-only master_search must never create workspace.sqlite on disk"
-    );
+    // A folder with no workspace is refused, and reading it creates none.
+    let empty = dir.path().join("no_workspace");
+    std::fs::create_dir_all(&empty).unwrap();
+    for tool in ["books_summary", "master_search", "proposals_list"] {
+        let refused = kit.refused(tool, json!({ "tenant_dir": empty.display().to_string() }));
+        assert!(refused.contains("workspace.sqlite"), "{tool}: {refused}");
+    }
+    assert!(!empty.join("workspace.sqlite").exists());
     let _ = Currency::USD;
 }
 
@@ -1280,9 +1282,7 @@ fn all_eight_propose_tools_validate_fail_closed_and_stage_into_tenant_db() {
     let kit = kit();
     let dir = tempfile::tempdir().unwrap();
     let tenant_dir = dir.path().join("tenant_stage");
-    std::fs::create_dir_all(&tenant_dir).unwrap();
-    let books_vault_dir = tenant_dir.join("books_vaults").join("us01");
-    seed_rich_books_vault(&books_vault_dir, "US01");
+    seed_rich_books(&tenant_dir, "US01");
 
     let db_path = tenant_dir.join("workspace.sqlite");
     let db = TenantDb::open(&db_path).unwrap();
@@ -1291,13 +1291,15 @@ fn all_eight_propose_tools_validate_fail_closed_and_stage_into_tenant_db() {
 
     let tenant_str = tenant_dir.display().to_string();
 
-    // Snapshot live Books vault event count BEFORE running ANY propose_* tool.
-    let books_before = bomcad_books::BooksWorkspace::open(&books_vault_dir)
-        .unwrap()
-        .store()
-        .query(&EventFilter::default())
-        .unwrap()
-        .len();
+    // Count the posted (non-proposal) events BEFORE running ANY propose_* tool.
+    let posted = || {
+        db.query(&EventFilter::default())
+            .unwrap()
+            .into_iter()
+            .filter(|ev| ev.aggregate_type != "proposal")
+            .count()
+    };
+    let books_before = posted();
 
     // Discover the two imported unmatched bank statement line IDs dynamically.
     let bank = kit.ok("books_bank_lines", json!({ "tenant_dir": tenant_str, "account_code": "1100" }));
@@ -1642,17 +1644,8 @@ fn all_eight_propose_tools_validate_fail_closed_and_stage_into_tenant_db() {
     assert!(p_eco["proposal"]["verification"]["evidence"]["cad_3d_link"].as_str().unwrap().starts_with("https://bomcad.com/open#fit/"));
 
     // ---- CRITICAL SECURITY & PERSISTENCE INVARIANTS ----
-    // 1. ZERO mutations to Books posted ledger (server.sqlite)!
-    let books_after = bomcad_books::BooksWorkspace::open(&books_vault_dir)
-        .unwrap()
-        .store()
-        .query(&EventFilter::default())
-        .unwrap()
-        .len();
-    assert_eq!(
-        books_before, books_after,
-        "propose_* tools must NEVER directly post to Books server.sqlite!"
-    );
+    // 1. ZERO mutations to the posted books: only proposals were added.
+    assert_eq!(books_before, posted(), "propose_* tools must NEVER directly post to the books!");
 
     // 2. All 8 distinct proposals persisted into TenantDb `proj_proposals` with verification_passed=true!
     let rows = db.query_proposals(&CompanyCode::new("US01"), Some("pending_approval")).unwrap();
@@ -1777,7 +1770,7 @@ fn v2_mcp_propose_stage_and_execute_all_eight_on_single_tenant_db() {
     db.set_tenant_metadata(Some("v2_single_db_tenant"), Some("cnc_job_shop"))
         .unwrap();
 
-    // Seed MasterStore company, plant, item, and BOM in single workspace.sqlite (ZERO books_vaults!).
+    // Seed MasterStore company, plant, item, and BOM in the workspace.
     db.with_writer_tx(|conn| {
         MasterStore::init_schema(conn)?;
         MasterStore::create(conn, &test_company_record("US01", "Apex CNC LLC"))?;
@@ -1838,7 +1831,7 @@ fn v2_mcp_propose_stage_and_execute_all_eight_on_single_tenant_db() {
     })
     .unwrap();
 
-    // Mount BooksWorkspace directly on TenantDb (single workspace.sqlite, ZERO shadow vaults!).
+    // Open the company's books in the workspace.
     let ws = BooksWorkspace::open_on_tenant_db(
         Arc::clone(&db),
         CompanyCode::new("US01"),
@@ -1945,19 +1938,17 @@ fn v2_mcp_propose_stage_and_execute_all_eight_on_single_tenant_db() {
     )
     .unwrap();
 
-    // Discover statement line IDs via live MCP `books_bank_lines` (directly on TenantDb, source_mode = tenant_db!).
+    // Discover statement line IDs via live MCP `books_bank_lines`.
     let checking_resp = kit.ok(
         "books_bank_lines",
         json!({ "tenant_dir": tenant_str, "account_code": "1100" }),
     );
-    assert_eq!(checking_resp["source_mode"], "tenant_db");
     let checking_line_id = checking_resp["lines"][0]["line_id"].as_str().unwrap().to_string();
 
     let cc_resp = kit.ok(
         "books_bank_lines",
         json!({ "tenant_dir": tenant_str, "account_code": "2050" }),
     );
-    assert_eq!(cc_resp["source_mode"], "tenant_db");
     let cc_line_id = cc_resp["lines"][0]["line_id"].as_str().unwrap().to_string();
 
     // ---- Stage ALL 8 propose_* tools (including 2050 Credit Card!) via MCP ----
@@ -2173,11 +2164,6 @@ fn v2_mcp_propose_stage_and_execute_all_eight_on_single_tenant_db() {
         .unwrap();
     assert_eq!(updated_bom.data.revision, Revision::new("B"));
 
-    // CRITICAL INVARIANT: ZERO shadow `books_vaults/` directory was ever created!
-    assert!(
-        !tenant_dir.join("books_vaults").exists(),
-        "Pure v2 single-DB execution MUST NOT create shadow books_vaults/ directory!"
-    );
 }
 
 #[test]
@@ -2301,7 +2287,6 @@ fn v2_mcp_erp_and_books_stock_with_remnants_live_tenant_db() {
 
     // 1. Live v2 `books_stock` reads real RemnantLedger + StockLedger::unified_stock_positions!
     let stock = kit.ok("books_stock", json!({ "tenant_dir": tenant_str }));
-    assert_eq!(stock["source_mode"], "tenant_db");
     assert_eq!(stock["remnant_count"], 1);
     assert_eq!(stock["remnants"][0]["remnant_id"], "REM-174PH-001");
     assert_eq!(stock["remnants"][0]["dfars_compliant"], true);
@@ -2317,7 +2302,6 @@ fn v2_mcp_erp_and_books_stock_with_remnants_live_tenant_db() {
 
     // 3. `erp_overview`, `erp_what_if`, `erp_atp`, `erp_copilot_shortage`, `erp_copilot_sap_repair`, `erp_approval_queue`
     let ov = kit.ok("erp_overview", json!({ "tenant_dir": tenant_str }));
-    assert_eq!(ov["source_mode"], "tenant_db");
     assert_eq!(ov["master_counts"]["items"], 1);
     assert_eq!(ov["inventory"]["remnant_count"], 1);
 
@@ -2332,10 +2316,9 @@ fn v2_mcp_erp_and_books_stock_with_remnants_live_tenant_db() {
             "rush_due_date": "2026-05-15"
         }),
     );
-    assert_eq!(wi["source_mode"], "tenant_db");
     assert!(wi["scenario_planned_orders"].as_u64().unwrap() >= 1);
 
-    let atp = kit.ok(
+    kit.ok(
         "erp_atp",
         json!({
             "tenant_dir": tenant_str,
@@ -2346,22 +2329,18 @@ fn v2_mcp_erp_and_books_stock_with_remnants_live_tenant_db() {
             "request_date": "2026-05-01"
         }),
     );
-    assert_eq!(atp["source_mode"], "tenant_db");
 
-    let sh = kit.ok(
+    kit.ok(
         "erp_copilot_shortage",
         json!({
             "tenant_dir": tenant_str,
             "planning_date": "2026-05-01"
         }),
     );
-    assert_eq!(sh["source_mode"], "tenant_db");
 
-    let sap = kit.ok("erp_copilot_sap_repair", json!({ "tenant_dir": tenant_str }));
-    assert_eq!(sap["source_mode"], "tenant_db");
+    kit.ok("erp_copilot_sap_repair", json!({ "tenant_dir": tenant_str }));
 
     let aq = kit.ok("erp_approval_queue", json!({ "tenant_dir": tenant_str }));
-    assert_eq!(aq["source_mode"], "tenant_db");
     assert_eq!(aq["total"], 0);
 }
 

@@ -153,7 +153,7 @@ impl ActiveCoa {
 
         let source = match (from_books, from_master) {
             (true, true) => "books_and_master_coa",
-            (true, false) => "books_vault_coa",
+            (true, false) => "books_coa",
             (false, true) => "master_store_coa",
             (false, false) => "default_books_coa",
         };

@@ -272,7 +272,7 @@ export function CompanyTaxInfoModal({ open, onClose, onSaved }: CompanyTaxInfoMo
             });
           }
         } catch {
-          // Standalone vaults without master company records still persist branding above.
+          // A company without a master record keeps the branding saved above.
         }
       }
       await Promise.all([

@@ -7,7 +7,7 @@ use bomcad_books::finance_service::{
 };
 use bomcad_books::{
     BooksInvoice, BooksWorkspace, CounterPayment, build_finance_engine,
-    dispatch_json_with_workspace, find_existing_journal, list_customer_invoices, list_stock,
+    dispatch_json, find_existing_journal, list_customer_invoices, list_stock,
 };
 use bomcad_erp_core::{Actor, CompanyCode, EventStore, PlantId, Qty, Role};
 use bomcad_ledger::{
@@ -181,7 +181,7 @@ fn receipt_text(ws: &BooksWorkspace, id: &str, gift: bool) -> String {
 }
 
 fn document_text(ws: &BooksWorkspace, id: &str, kind: &str) -> String {
-    let response = dispatch_json_with_workspace(
+    let response = dispatch_json(
         ws,
         "books.invoices.pdf",
         json!({

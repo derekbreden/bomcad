@@ -392,7 +392,7 @@ impl TenantRegistry {
     /// - `manifest.json` (metadata + SHA-256 checksums of all entries)
     /// - `workspace.sqlite` (atomic WAL-consolidated `VACUUM INTO` snapshot)
     /// - `events.jsonl` (Git-traceable canonical rebuild log)
-    /// - `attachments/**`, `books_vaults/**`, `files/**`, and `vault_credentials.json` (when present)
+    /// - `attachments/**`, `files/**`, and `vault_credentials.json` (when present)
     pub fn backup_tenant(
         &self,
         slug: &str,
@@ -431,7 +431,7 @@ impl TenantRegistry {
         let (sqlite_bytes, jsonl_bytes) = snap_res?;
 
         let mut extra_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-        for dir_name in ["attachments", "books_vaults", "files"] {
+        for dir_name in ["attachments", "files"] {
             let sub_root = tenant_dir.join(dir_name);
             if sub_root.exists() {
                 collect_backup_tree(&tenant_dir, &sub_root, dir_name, &mut extra_files)?;
@@ -581,7 +581,7 @@ impl TenantRegistry {
         fs::write(&db_path, sqlite_bytes)?;
         set_private_file_perms(&db_path)?;
 
-        // Restore verified extra tenant assets (attachments/**, books_vaults/**, files/**, vault_credentials.json).
+        // Restore verified extra tenant assets (attachments/**, files/**, vault_credentials.json).
         for rel in manifest.files_sha256.keys() {
             if rel == TENANT_DB_FILENAME || rel == "events.jsonl" {
                 continue;
@@ -936,7 +936,6 @@ fn sqlite_readonly_file_uri(path: &Path) -> String {
 fn is_allowed_restore_asset_path(rel: &str) -> bool {
     rel == "vault_credentials.json"
         || rel.starts_with("attachments/")
-        || rel.starts_with("books_vaults/")
         || rel.starts_with("files/")
 }
 

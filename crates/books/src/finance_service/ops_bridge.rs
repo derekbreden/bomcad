@@ -10,26 +10,18 @@ use chrono::Datelike;
 use serde_json::{Value, json};
 
 use crate::checks::{ChecksBatchRequest, checks_batch};
-use crate::dispatch::{dispatch_json_with_workspace, is_read_only_books_op};
+use crate::dispatch::{dispatch_json, is_read_only_books_op};
 use crate::reports::{build_schedule_f_report, financial_statements, owner_dashboard};
 
 use super::{
     FinanceCaller, FinanceError, FinanceOutcome, FinanceResult, bound_sign_off_for_payload,
     enforce_export_financials, enforce_read, enforce_write, enforce_write_any, map_books_err,
     open_books_workspace, parse_basis, parse_optional_date, resolve_company_code,
-    resolve_date_range, scrub_vault_paths, today_utc,
+    resolve_date_range, today_utc,
 };
 
-fn is_blocked_host_path_books_op(op: &str) -> bool {
-    matches!(
-        op,
-        "books.vault.create" | "books.vault.export" | "books.vault.restore"
-    )
-}
-
-/// Executes any tenant-scoped `books.*` command directly against the tenant's canonical
-/// [`TenantDb`]-backed [`crate::BooksWorkspace`], enforcing per-operation RBAC and scrubbing
-/// host filesystem paths from responses.
+/// Executes any tenant-scoped `books.*` command against the company's books in the tenant's
+/// workspace, enforcing per-operation RBAC.
 pub fn execute_books_op(
     db: &Arc<TenantDb>,
     tenant_dir: &Path,
@@ -43,12 +35,6 @@ pub fn execute_books_op(
             "unknown Books operation '{op_trimmed}'"
         )));
     }
-    if is_blocked_host_path_books_op(op_trimmed) {
-        return Err(FinanceError::Forbidden(format!(
-            "operation '{op_trimmed}' is disabled over tenant HTTP; use tenant backup/export download routes"
-        )));
-    }
-
     let is_extra_read_op = matches!(
         op_trimmed,
         "books.reports.schedule_f"
@@ -245,7 +231,6 @@ pub fn execute_books_op(
                 );
             }
         }
-        scrub_vault_paths(&mut out);
         return Ok(FinanceOutcome::read(out));
     }
 
@@ -261,7 +246,6 @@ pub fn execute_books_op(
     }
 
     if let Some(obj) = params.as_object_mut() {
-        obj.remove("vault_path");
         if let Some(yr) = param_tax_year {
             let (from, to) = resolve_date_range(
                 obj.get("from").and_then(Value::as_str),
@@ -307,13 +291,12 @@ pub fn execute_books_op(
         other => other,
     };
 
-    let mut result = if dispatch_op == "books.counter.sale" {
+    let result = if dispatch_op == "books.counter.sale" {
         let request = serde_json::from_value(params).map_err(|e| FinanceError::Validation(e.to_string()))?;
         json!(crate::builds_sales::record_counter_sale(&ws, caller.actor, request).map_err(map_books_err)?)
     } else {
-        dispatch_json_with_workspace(&ws, dispatch_op, params).map_err(map_books_err)?
+        dispatch_json(&ws, dispatch_op, params).map_err(map_books_err)?
     };
-    scrub_vault_paths(&mut result);
 
     if is_read {
         Ok(FinanceOutcome::read(result))

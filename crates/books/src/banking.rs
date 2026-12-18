@@ -22,7 +22,7 @@ use crate::types::{
     ActionSignOff, BOOKS_WRITER_ID, date_to_utc, de_decimal_flex, de_opt_decimal_flex, fmt_money_2,
     round_ccy,
 };
-use crate::vault::BooksWorkspace;
+use crate::workspace::BooksWorkspace;
 
 /// Supported statement / feed input formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1109,7 +1109,7 @@ pub fn import_statement_with_options(
         let line_id = format!(
             "STL-{}-{}",
             acct.code.as_str(),
-            &crate::vault::sha256_hex(dedup_key.as_bytes())[..12]
+            &crate::workspace::sha256_hex(dedup_key.as_bytes())[..12]
         );
         let payload = StatementLinePayload {
             line_id: line_id.clone(),
@@ -2037,7 +2037,7 @@ pub fn match_undeposited_batch(
     let batch_id = format!(
         "UFB-{}-{}",
         line.line_id,
-        &crate::vault::sha256_hex(resolved_ids.join("|").as_bytes())[..8]
+        &crate::workspace::sha256_hex(resolved_ids.join("|").as_bytes())[..8]
     );
     let je_id = next_available_statement_je_id(ws, &format!("DEP-BATCH-{}", line.line_id))?;
     let memo = if req.memo.trim().is_empty() {
@@ -4835,7 +4835,7 @@ mod tests {
         CreateInvoiceRequest, InvoiceLineInput, RecordCustomerPaymentRequest,
         create_customer_invoice, record_customer_payment,
     };
-    use crate::vault::CreateCompanyRequest;
+    use crate::workspace::{CompanyDetails, testing};
 
     fn dec(s: &str) -> Decimal {
         Decimal::from_str(s).unwrap()
@@ -4849,15 +4849,14 @@ mod tests {
         ActionSignOff::owner_confirmed("derek")
     }
 
-    fn make_vault(tmp: &TempDir, name: &str) -> BooksWorkspace {
-        let ws = BooksWorkspace::create_blank(
+    fn books(tmp: &TempDir, name: &str) -> BooksWorkspace {
+        let ws = testing::books(
             tmp.path().join(name),
-            CreateCompanyRequest {
+            CompanyDetails {
                 company_code: "FARM01".into(),
                 legal_name: "Heartland Farm & Service LLC".into(),
                 currency: Currency::USD,
                 fiscal_year_start_month: 1,
-                linked_cad_project: None,
                 tax_id: Some("47-1234567".into()),
                 street: None,
                 city: Some("Omaha".into()),
@@ -4868,7 +4867,7 @@ mod tests {
         )
         .unwrap();
 
-        // Ensure farm/service COA accounts exist in test vault regardless of default_books_accounts.
+        // Ensure farm/service COA accounts exist in these books regardless of default_books_accounts.
         let extras = [
             (accounts::UNDEPOSITED_FUNDS, "Undeposited Funds", AccountType::Asset, AccountRole::Other),
             (accounts::FIXED_ASSETS, "Fixed Assets & Equipment", AccountType::Asset, AccountRole::Other),
@@ -4900,7 +4899,7 @@ mod tests {
     #[test]
     fn chase_ink_credit_card_ofx_sign_inversion_posts_positive_fuel_and_increases_liability() {
         let tmp = TempDir::new().unwrap();
-        let ws = make_vault(&tmp, "cc-ofx");
+        let ws = books(&tmp, "cc-ofx");
 
         // Opening balance: $5,000 checking, $333.25 Chase Ink card balance owed.
         record_opening_balances(
@@ -5188,7 +5187,7 @@ DATA:OFXSGML
     #[test]
     fn undeposited_funds_many_to_one_batch_deposit_and_unmatch_works() {
         let tmp = TempDir::new().unwrap();
-        let ws = make_vault(&tmp, "uf-batch");
+        let ws = books(&tmp, "uf-batch");
 
         record_opening_balances(
             &ws,
@@ -5339,7 +5338,7 @@ DATA:OFXSGML
     #[test]
     fn multi_line_bank_splits_80_20_utility_and_loan_pi_plus_payee_rules_and_loc_reconciliation() {
         let tmp = TempDir::new().unwrap();
-        let ws = make_vault(&tmp, "splits-rules-loc");
+        let ws = books(&tmp, "splits-rules-loc");
 
         record_opening_balances(
             &ws,
@@ -5609,7 +5608,7 @@ DATA:OFXSGML
     #[test]
     fn explicit_invert_signs_override_chase_cc_csv_and_qbo_ledgerbal_unblocks_month_close() {
         let tmp = TempDir::new().unwrap();
-        let ws = make_vault(&tmp, "override-and-qbo-close");
+        let ws = books(&tmp, "override-and-qbo-close");
 
         record_opening_balances(
             &ws,
@@ -5744,7 +5743,7 @@ DATA:OFXSGML
         };
 
         let tmp = TempDir::new().unwrap();
-        let ws = make_vault(&tmp, "paper-check-lock");
+        let ws = books(&tmp, "paper-check-lock");
 
         record_opening_balances(
             &ws,

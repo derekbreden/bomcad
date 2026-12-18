@@ -518,19 +518,6 @@ async fn end_to_end_finance_books_op_bridge_cpa_exports_and_multi_tenant_consoli
         &r_ov,
     );
 
-    let (st, _, r_blocked) = send_json(
-        &router,
-        json_req(
-            Method::POST,
-            "/api/tenants/farm-a/books/op/books.vault.create",
-            None,
-            Some(&acct_cookie),
-            Some(json!({})),
-        ),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "{r_blocked}");
-
     // Sensitive export op inside books/op blocks SalesRep and Agent, allows Auditor.
     for (label, auth, cookie) in [
         ("sales", None, Some(sales_cookie.as_str())),

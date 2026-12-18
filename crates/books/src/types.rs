@@ -29,7 +29,7 @@ pub struct ActionSignOff {
     /// Must be `true` to confirm an intentional owner/user action.
     #[serde(default)]
     pub confirmed: bool,
-    /// Optional human actor ID (defaults to `"owner"` for private local vaults).
+    /// Optional human actor ID (defaults to `"owner"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor_id: Option<String>,
     /// Optional display name recorded in audit metadata.
@@ -125,34 +125,6 @@ impl ActionSignOff {
             allowed_companies: vec![company.clone()],
             allowed_plants: vec![],
         })
-    }
-}
-
-/// Honest boundary report showing what runs locally vs. sandbox fixtures vs. needs live provider access.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProviderBoundaryStatus {
-    pub local_ledger_sqlite: String,
-    pub statement_import: String,
-    pub live_bank_feeds: String,
-    pub online_payment_links: String,
-    pub receipt_ocr: String,
-    pub us_sales_tax: String,
-    pub payroll: String,
-    pub live_money_connected: bool,
-}
-
-impl Default for ProviderBoundaryStatus {
-    fn default() -> Self {
-        Self {
-            local_ledger_sqlite: "live_local (portable private SQLite WAL vault)".to_string(),
-            statement_import: "live_local (CSV / OFX / QFX / JSON statement files)".to_string(),
-            live_bank_feeds: "sandbox_fixture_only (Plaid/Teller credentials & OAuth required for live feeds)".to_string(),
-            online_payment_links: "test_sandbox_only (Stripe/processor API keys & webhooks required for live funds)".to_string(),
-            receipt_ocr: "The Mac app reads photos and PDFs on device. Review extracted fields before posting.".to_string(),
-            us_sales_tax: "bounded_local_table (UsSalesTaxPack rate tables; state e-filing & full 50-state updates require external provider)".to_string(),
-            payroll: "external_provider_import (imports Gusto/ADP register & reconciles withdrawals; payroll execution & W-2/941 filings stay external)".to_string(),
-            live_money_connected: false,
-        }
     }
 }
 

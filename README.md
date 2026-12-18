@@ -36,7 +36,7 @@ bomcad serve --workspace ./my-workspace
 `bomcad serve` binds on `127.0.0.1:3480` and prints a clickable local sign-in URL (`http://127.0.0.1:3480/?loopback_token=...`). Opening that URL signs you in via an `HttpOnly` session cookie and launches the guided **Welcome & Setup** flow:
 
 - Load any of 5 live **sample companies** in one click: **Hardware D2C**, **Orchard/Farm**, **CNC Job Shop**, **Field Service**, or **Multi-Plant Mfg**.
-- Or create your own company vault immediately and import **QuickBooks** (`.IIF` / CSV / QBO JSON), a local **CAD project folder**, or a read-only **SAP HANA** sandbox snapshot.
+- Or create your own company immediately and import **QuickBooks** (`.IIF` / CSV / QBO JSON), a local **CAD project folder**, or a read-only **SAP HANA** sandbox snapshot.
 
 Every company tenant lives in its own isolated open-file SQLite WAL database (`<workspace>/.bomcad/tenants/<slug>/workspace.sqlite`). Zero financial or PII data is ever written into tracked CAD Git repositories.
 

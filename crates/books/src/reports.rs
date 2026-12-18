@@ -38,7 +38,7 @@ use crate::crm_service::list_service_customers;
 use crate::purchasing::{VendorBillsReport, list_vendor_bills};
 use crate::receipts::{ReceiptRecord, list_receipts};
 use crate::types::{AccountingBasis, ActionSignOff, de_opt_decimal_flex, fmt_money_2, round_ccy};
-use crate::vault::{BooksWorkspace, VaultSummary};
+use crate::workspace::BooksWorkspace;
 
 /// Multi-bank indirect cash flow reconciling across ALL `AccountRole::Bank` accounts (not just `1100`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,7 +254,6 @@ pub struct MonthCloseReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnerDashboard {
     pub as_of: NaiveDate,
-    pub vault: VaultSummary,
     pub period_status: PeriodStatus,
     pub statements: BooksFinancialStatements,
     pub accounts: Vec<BooksAccount>,
@@ -1267,14 +1266,12 @@ pub fn build_schedule_f_report(
 }
 
 pub(crate) fn workspace_fiscal_year_start_month(ws: &BooksWorkspace) -> u32 {
-    if let Some(db) = ws.tenant_db()
-        && let Ok(Some(se)) = db.with_reader(|conn| {
-            MasterStore::get::<bomcad_master::CompanyRecord>(conn, ws.company().as_str())
-        })
-    {
+    if let Ok(Some(se)) = ws.store().with_reader(|conn| {
+        MasterStore::get::<bomcad_master::CompanyRecord>(conn, ws.company().as_str())
+    }) {
         return u32::from(se.data.fiscal_year_start_month.clamp(1, 12));
     }
-    u32::from(ws.meta().fiscal_year_start_month.clamp(1, 12))
+    u32::from(ws.company_details().fiscal_year_start_month.clamp(1, 12))
 }
 
 fn is_cash_basis_excluded_asset(
@@ -3745,45 +3742,44 @@ impl JournalHumanizer {
     pub(crate) fn load(ws: &BooksWorkspace) -> Self {
         let mut h = Self::default();
 
-        if let Some(db) = ws.tenant_db() {
-            let query = ListQuery {
-                company: Some(ws.company().as_str().to_string()),
-                include_archived: true,
-                limit: Some(2_000),
-                ..Default::default()
-            };
-            let _ = db.with_reader(|conn| {
-                if let Ok(vendors) = MasterStore::list::<VendorRecord>(conn, &query) {
-                    for v in vendors.items {
-                        let name = v.data.name.trim().to_string();
-                        if !name.is_empty() {
+        let db = ws.store();
+        let query = ListQuery {
+            company: Some(ws.company().as_str().to_string()),
+            include_archived: true,
+            limit: Some(2_000),
+            ..Default::default()
+        };
+        let _ = db.with_reader(|conn| {
+            if let Ok(vendors) = MasterStore::list::<VendorRecord>(conn, &query) {
+                for v in vendors.items {
+                    let name = v.data.name.trim().to_string();
+                    if !name.is_empty() {
+                        h.vendor_names
+                            .insert(v.data.id.as_str().trim().to_string(), name.clone());
+                        if !v.data.code.trim().is_empty() {
                             h.vendor_names
-                                .insert(v.data.id.as_str().trim().to_string(), name.clone());
-                            if !v.data.code.trim().is_empty() {
-                                h.vendor_names
-                                    .entry(v.data.code.trim().to_string())
-                                    .or_insert(name);
-                            }
+                                .entry(v.data.code.trim().to_string())
+                                .or_insert(name);
                         }
                     }
                 }
-                if let Ok(customers) = MasterStore::list::<CustomerRecord>(conn, &query) {
-                    for c in customers.items {
-                        let name = c.data.name.trim().to_string();
-                        if !name.is_empty() {
+            }
+            if let Ok(customers) = MasterStore::list::<CustomerRecord>(conn, &query) {
+                for c in customers.items {
+                    let name = c.data.name.trim().to_string();
+                    if !name.is_empty() {
+                        h.customer_names
+                            .insert(c.data.id.as_str().trim().to_string(), name.clone());
+                        if !c.data.code.trim().is_empty() {
                             h.customer_names
-                                .insert(c.data.id.as_str().trim().to_string(), name.clone());
-                            if !c.data.code.trim().is_empty() {
-                                h.customer_names
-                                    .entry(c.data.code.trim().to_string())
-                                    .or_insert(name);
-                            }
+                                .entry(c.data.code.trim().to_string())
+                                .or_insert(name);
                         }
                     }
                 }
-                Ok(())
-            });
-        }
+            }
+            Ok(())
+        });
 
         if let Ok(profiles) = list_vendor_tax_profiles(ws) {
             for p in profiles {
@@ -4497,12 +4493,11 @@ pub fn lock_tax_year(
     })
 }
 
-/// Computes the complete owner-facing dashboard snapshot (Review, Money Out, Money In, Builds & Margin, Close & Vault).
+/// Computes the complete owner-facing dashboard snapshot (Review, Money Out, Money In, Builds & Margin, Close).
 pub fn owner_dashboard(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<OwnerDashboard> {
     let period = FiscalPeriod::from_date(as_of);
     let month_start = NaiveDate::from_ymd_opt(period.year, period.period as u32, 1).unwrap_or(as_of);
 
-    let vault = ws.summary()?;
     let engine = build_finance_engine(ws)?;
     let period_status = engine.period_status(ws.store(), ws.company(), period)?;
     let statements = financial_statements(ws, month_start, as_of, AccountingBasis::Accrual)?;
@@ -4582,7 +4577,6 @@ pub fn owner_dashboard(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<Owner
 
     Ok(OwnerDashboard {
         as_of,
-        vault,
         period_status,
         statements,
         accounts,
@@ -4616,7 +4610,7 @@ mod tests {
     use crate::purchasing::{
         BillLineInput, PayBillRequest, RecordBillV2Request, pay_vendor_bill, record_vendor_bill,
     };
-    use crate::vault::CreateCompanyRequest;
+    use crate::workspace::testing;
     use serde_json::json;
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
@@ -4631,30 +4625,14 @@ mod tests {
         ActionSignOff::owner_confirmed("owner")
     }
 
-    fn new_vault(dir: &Path, code: &str, name: &str) -> BooksWorkspace {
-        BooksWorkspace::create_blank(
-            dir.join(code),
-            CreateCompanyRequest {
-                company_code: code.into(),
-                legal_name: name.into(),
-                currency: Currency::USD,
-                fiscal_year_start_month: 1,
-                linked_cad_project: None,
-                tax_id: None,
-                street: None,
-                city: None,
-                state: None,
-                postal_code: None,
-                country_iso2: "US".into(),
-            },
-        )
-        .unwrap()
+    fn books(dir: &Path, code: &str, name: &str) -> BooksWorkspace {
+        testing::books(dir.join(code), testing::company(code, name)).unwrap()
     }
 
     #[test]
     fn grain_settlement_draws_and_cash_flow_reconcile_on_both_bases() {
         let tmp = tempfile::tempdir().unwrap();
-        let ws = new_vault(tmp.path(), "VOSS", "Voss Family Farms LLC");
+        let ws = books(tmp.path(), "VOSS", "Voss Family Farms LLC");
 
         // 1. Opening migration (Cash $50k, Tractor $100k, Loan $40k, Opening Equity $110k)
         record_opening_balances(
@@ -5116,7 +5094,7 @@ mod tests {
     #[test]
     fn invoices_payments_returns_and_reopening_survive_together() {
         let tmp = tempfile::tempdir().unwrap();
-        let ws = new_vault(tmp.path(), "SHOP2", "Precision Shop & Service LLC");
+        let ws = books(tmp.path(), "SHOP2", "Precision Shop & Service LLC");
 
         // 1. Deactivate unused zero-balance SAP account (1250) + create child account with parent_code!
         let deact = set_account_active(
@@ -5326,11 +5304,10 @@ mod tests {
         assert!(list_customer_invoices(&ws, d(2026, 5, 31)).unwrap().reconciles_to_gl);
 
         // 8. Dispatch ops smoke: books.journal.post -> books.journal.reverse -> close -> books.period.reopen -> adjust!
-        let vpath = ws.root().to_string_lossy().to_string();
         let posted = dispatch_json(
+            &ws,
             "books.journal.post",
             json!({
-                "vault_path": vpath,
                 "confirmed": true,
                 "entry_id": "JE-DISP-1",
                 "date": "2026-05-20",
@@ -5345,9 +5322,9 @@ mod tests {
         assert_eq!(posted["entry"]["id"], "JE-DISP-1");
 
         let rev = dispatch_json(
+            &ws,
             "books.journal.reverse",
             json!({
-                "vault_path": vpath,
                 "confirmed": true,
                 "entry_id": "JE-DISP-1",
                 "date": "2026-05-21",
@@ -5368,9 +5345,9 @@ mod tests {
         )
         .unwrap();
         let reopened = dispatch_json(
+            &ws,
             "books.period.reopen",
             json!({
-                "vault_path": vpath,
                 "confirmed": true,
                 "role": "accountant",
                 "year": 2026,
@@ -5386,7 +5363,7 @@ mod tests {
     #[test]
     fn list_journal_entries_register_running_balance_search_and_reversals() {
         let tmp = tempfile::tempdir().unwrap();
-        let ws = new_vault(tmp.path(), "REG1", "Register Test Farm LLC");
+        let ws = books(tmp.path(), "REG1", "Register Test Farm LLC");
 
         // Prior-period opening balance on 2026-01-15: $10,000 in 1100 Checking.
         record_opening_balances(
@@ -5651,7 +5628,7 @@ mod tests {
     #[test]
     fn checkbook_opening_balance_paper_reconcile_close_month_and_lock_tax_year() {
         let dir = tempfile::tempdir().unwrap();
-        let ws = new_vault(dir.path(), "FARM2", "Cedar Ridge Farm LLC");
+        let ws = books(dir.path(), "FARM2", "Cedar Ridge Farm LLC");
 
         record_opening_balances(
             &ws,
@@ -6564,7 +6541,7 @@ mod tests {
         };
 
         let tmp = tempfile::tempdir().unwrap();
-        let ws = new_vault(tmp.path(), "REVLOCK", "Reconcile Lock Farms LLC");
+        let ws = books(tmp.path(), "REVLOCK", "Reconcile Lock Farms LLC");
 
         record_opening_balances(
             &ws,

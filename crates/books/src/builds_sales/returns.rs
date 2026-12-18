@@ -128,11 +128,7 @@ pub(super) fn warranty_account(
 /// The company's own plant, where returned goods with no shelf of their own go, in its MAIN
 /// location.
 fn company_plant(ws: &BooksWorkspace) -> ErpResult<PlantId> {
-    match ws.tenant_db() {
-        Some(db) => default_plant_for_company(db, ws.company())
-            .map_err(|e| ErpError::Validation(e.to_string())),
-        None => Ok(PlantId::new(format!("{}-01", ws.company().as_str()))),
-    }
+    default_plant_for_company(ws.store(), ws.company()).map_err(|e| ErpError::Validation(e.to_string()))
 }
 
 pub(super) struct Shelving<'a> {
@@ -258,13 +254,11 @@ impl Shelving<'_> {
             lot,
             serial,
         );
-        let catalog_item = if let Some(db) = ws.tenant_db() {
-            db.with_reader(|conn| MasterStore::get::<ItemRecord>(conn, part.as_str()))?
-                .filter(|record| &record.data.company == ws.company())
-                .map(|record| record.data)
-        } else {
-            None
-        };
+        let catalog_item = ws
+            .store()
+            .with_reader(|conn| MasterStore::get::<ItemRecord>(conn, part.as_str()))?
+            .filter(|record| &record.data.company == ws.company())
+            .map(|record| record.data);
         if sold.is_some()
             && (catalog_item.as_ref().is_some_and(|i| i.base_unit != unit)
                 || ledger.positions().any(|p| {

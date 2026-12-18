@@ -25,7 +25,7 @@ use crate::purchasing::{BillLineInput, RecordBillV2Request, record_vendor_bill};
 use crate::types::{
     ActionSignOff, BOOKS_WRITER_ID, date_to_utc, de_decimal_flex, round_ccy,
 };
-use crate::vault::BooksWorkspace;
+use crate::workspace::BooksWorkspace;
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
@@ -188,7 +188,7 @@ fn truncate_ocr_raw_text(text: &str) -> Option<String> {
     Some(trimmed[..end].to_string())
 }
 
-/// Request to capture a receipt photo, PDF, or text file into the private vault inbox.
+/// Request to capture a receipt photo, PDF, or text file into the receipts inbox.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IngestReceiptRequest {
     pub filename: String,
@@ -259,7 +259,7 @@ pub struct ReceiptApprovalResult {
     pub split_count: usize,
 }
 
-/// Stores a receipt into `<vault>/attachments/`, deduplicates identical file bytes by SHA-256
+/// Stores a receipt in the workspace's attachments, deduplicates identical file bytes by SHA-256
 /// (so uploading the same receipt twice never creates a duplicate expense), extracts vendor/date/tax/total
 /// locally, and proposes category & candidate statement matches for manual review.
 pub fn ingest_receipt(ws: &BooksWorkspace, req: IngestReceiptRequest) -> ErpResult<ReceiptRecord> {
@@ -718,18 +718,17 @@ fn resolve_receipt_payment_account(
 
 fn resolve_receipt_vendor_id(ws: &BooksWorkspace, vendor_name: &str) -> String {
     let trimmed = vendor_name.trim();
-    if let Some(db) = ws.tenant_db()
-        && let Ok(page) = db.with_reader(|conn| {
-            MasterStore::list::<VendorRecord>(
-                conn,
-                &ListQuery {
-                    company: Some(ws.company().as_str().to_string()),
-                    include_archived: false,
-                    limit: Some(500),
-                    ..Default::default()
-                },
-            )
-        })
+    if let Ok(page) = ws.store().with_reader(|conn| {
+        MasterStore::list::<VendorRecord>(
+            conn,
+            &ListQuery {
+                company: Some(ws.company().as_str().to_string()),
+                include_archived: false,
+                limit: Some(500),
+                ..Default::default()
+            },
+        )
+    })
         && let Some(matched) = page
             .items
             .into_iter()

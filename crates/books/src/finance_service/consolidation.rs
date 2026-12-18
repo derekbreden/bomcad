@@ -1,4 +1,4 @@
-//! Multi-LLC and multi-company balance sheet consolidation over read-only attached tenant vaults.
+//! Multi-LLC and multi-company balance sheet consolidation over read-only attached workspaces.
 
 use std::collections::BTreeMap;
 
@@ -84,7 +84,7 @@ pub fn parse_fx_table(
     Ok(fx)
 }
 
-/// Computes per-entity balance sheets across read-only attached SQLite tenant vaults.
+/// Computes per-entity balance sheets across read-only attached workspaces.
 pub fn read_attached_entity_balance_sheets(
     conn: &Connection,
     attached: &[(String, String)],
