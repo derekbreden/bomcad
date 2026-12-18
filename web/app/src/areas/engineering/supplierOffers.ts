@@ -5,7 +5,8 @@ import type { ItemRecord } from "../../types/domain";
 
 export type RequestedPart = { item: ItemRecord; order: number };
 export type BidLine = { price: string; date: string };
-export type SupplierBid = { supplier: string; lines: BidLine[]; draft?: string };
+/** A supplier's offer for every requested part, and the purchase order placed from it. */
+export type SupplierBid = { supplier: string; lines: BidLine[]; placed?: { id: string; status: string } };
 export const supplierHeaders = (currency: string) => ["Part", "Description", "Quantity", "Unit", "Delivered unit price " + currency, "Delivery date"];
 export const supplierCell = (value: string) => /^\s*[=+@-]/.test(value) ? "'" + value : value;
 

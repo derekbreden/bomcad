@@ -1,11 +1,13 @@
 import { useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
-import { bomcadApi } from "../../api/client";
+import { createPortal } from "react-dom";
 import { RecordLink } from "../../components/RecordLink";
 import type { VendorRecord } from "../../types/domain";
 import { inBrowserSample } from "../../lib/browserSample";
 import { formatMoney, formatShortDate, todayIsoDate } from "../../lib/format";
-import { useAppState, useCapabilities } from "../../state/AppStateContext";
+import { useAppState } from "../../state/AppStateContext";
+import { NewPurchaseOrder } from "../operations/purchasing/NewPurchaseOrder";
+import type { PurchaseOrderStart } from "../operations/purchasing/orderDraft";
+import { usePurchasingRights } from "../operations/purchasing/purchaseOrders";
 import { priceBid, readSupplierReply, validDay, type RequestedPart, type SupplierBid } from "./supplierOffers";
 import { readTableFile, spreadsheetFiles } from "../../lib/table/table";
 
@@ -17,19 +19,19 @@ interface Props {
   storageKey: string;
 }
 
-type Comparison = { offers: SupplierBid[]; need: string; orderId: string };
+type Comparison = { offers: SupplierBid[]; need: string };
 
 function emptyRequest(): Comparison {
-  const id = Array.from(crypto.getRandomValues(new Uint8Array(6)), n => n.toString(16).padStart(2, "0")).join("");
-  return { offers: [], need: todayIsoDate(14), orderId: "PO-" + id.toUpperCase() };
+  return { offers: [], need: todayIsoDate(14) };
 }
 
 function loadOffers(key: string, count: number): Comparison {
   try {
     const text = (inBrowserSample ? sessionStorage : localStorage).getItem(key);
     const stored: Comparison = text && JSON.parse(text);
-    if (Array.isArray(stored?.offers) && typeof stored.need === "string" && /^PO-[A-F0-9]{12}$/.test(stored.orderId) &&
-      stored.offers.every(b => typeof b.supplier === "string" && (!b.draft || b.draft === stored.orderId) &&
+    if (Array.isArray(stored?.offers) && typeof stored.need === "string" &&
+      stored.offers.every(b => typeof b.supplier === "string" &&
+      (!b.placed || (typeof b.placed.id === "string" && typeof b.placed.status === "string")) &&
       Array.isArray(b.lines) && b.lines.length === count &&
       b.lines.every(l => typeof l.date === "string" && typeof l.price === "string"))) return stored;
   } catch { /* The list is usable without browser storage. */ }
@@ -37,20 +39,19 @@ function loadOffers(key: string, count: number): Comparison {
 }
 
 export function CompareSuppliers({ parts, vendors, plant, currency, storageKey }: Props) {
-  const { activeTenant, activeCompany, liveAuthenticated, reportApiError } = useAppState();
-  const caps = useCapabilities();
-  const client = useQueryClient();
+  const { activeCompany, liveAuthenticated } = useAppState();
+  const { canCreateDraftPo } = usePurchasingRights();
   const [data, setData] = useState(() => loadOffers(storageKey, parts.length));
   const [unsaved, warn] = useState(false);
   const [error, setError] = useState("");
-  const [pending, review] = useState<number>();
+  const [ordering, setOrdering] = useState<{ bid: number; start: PurchaseOrderStart }>();
   const [saving, busy] = useState(false);
   const { need, offers } = data;
-  const chosen = offers.find(b => b.draft);
+  const chosen = offers.find(b => b.placed);
   const today = todayIsoDate();
   const valid = validDay(need) && need >= today;
   const matches = vendors.filter(v => v.company === activeCompany && v.currency === currency);
-  const canDraft = !inBrowserSample && liveAuthenticated && (caps.can_create_draft_po || caps.can_manage_procurement);
+  const canDraft = liveAuthenticated && canCreateDraftPo;
   const ranked = offers.map((bid, i) => {
     const price = priceBid(parts, bid.lines, currency);
     const stale = bid.lines.some(line => line.date && line.date < today);
@@ -63,7 +64,6 @@ export function CompareSuppliers({ parts, vendors, plant, currency, storageKey }
 
   function save(next: Comparison) {
     setError("");
-    review(undefined);
     setData(next);
     try {
       (inBrowserSample ? sessionStorage : localStorage).setItem(storageKey, JSON.stringify(next));
@@ -90,35 +90,24 @@ export function CompareSuppliers({ parts, vendors, plant, currency, storageKey }
     } catch (e) { setError(e instanceof Error ? e.message : "Couldn’t read this reply."); }
     finally { busy(false); }
   }
-  async function draft(i: number) {
-    const { bid, price, vendor, stale } = ranked[i];
-    if (saving || !price || !vendor || stale || !canDraft || chosen || !valid || i !== pending) return;
-    const id = data.orderId;
-    const payload = {
-      id, company: activeCompany, plant_id: plant, vendor_id: vendor.id, order_date: today,
-      expected_date: price.last, required_date: need, currency, status: "draft",
+  /** The purchase order drawer, holding this supplier's offer for every part as a draft. */
+  function review(i: number) {
+    const { bid, vendor } = ranked[i];
+    if (!vendor) return;
+    setOrdering({ bid: i, start: {
+      supplier: vendor.id, plant, status: "draft",
       lines: parts.map(({ item, order }, n) => ({
-        line_no: n + 1, item_id: item.id, description: item.name, unit: item.base_unit,
-        qty_ordered: String(order), unit_cost: bid.lines[n].price,
-        required_date: need, vendor_promise_date: bid.lines[n].date,
+        item_id: item.id, description: item.name, qty: order, unit: item.base_unit,
+        unit_cost: bid.lines[n].price, needed_by: need, promised: bid.lines[n].date,
       })),
-    };
-    busy(true);
-    try {
-      if (caps.can_manage_procurement) await bomcadApi.createMaster(activeTenant, "purchase-orders", payload);
-      else await bomcadApi.createProcurePurchaseOrder(activeTenant, payload);
-      edit(i, { draft: id });
-      void client.invalidateQueries({ queryKey: ["master", activeTenant, "purchase-orders"] });
-      void client.invalidateQueries({ queryKey: ["ops-multi-plant-stock", activeTenant] });
-    } catch (e) { reportApiError("Save draft purchase order", e); }
-    finally { busy(false); }
+    } });
   }
 
   return <details className="supplier-bids" open={offers.length > 0 || undefined}>
     <summary>Compare supplier replies</summary>
-    {chosen?.draft && <div className="queue-trial">
-      <strong role="status">Saved draft · {chosen.draft}</strong>
-      <RecordLink kind="purchase_order" id={chosen.draft} mono={false}>Open in Purchasing</RecordLink>
+    {chosen?.placed && <div className="queue-trial">
+      <strong role="status">{chosen.placed.status === "draft" ? "Saved draft" : "Issued"} · {chosen.placed.id}</strong>
+      <RecordLink kind="purchase_order" id={chosen.placed.id} mono={false}>Open in Purchasing</RecordLink>
       <button type="button" className="btn" onClick={() => save(emptyRequest())}>Start another request</button>
     </div>}
     <fieldset disabled={saving || !!chosen}>
@@ -138,12 +127,12 @@ export function CompareSuppliers({ parts, vendors, plant, currency, storageKey }
       {ranked.map(({ bid, i, price, stale, onTime, vendor }) =>
         <div className="supplier-bid" key={i}>
           <div className="queue-answer">
-            {matches.length ? <select className="select" disabled={!!bid.draft} aria-label={"Supplier " + (i + 1)}
+            {matches.length ? <select className="select" disabled={!!bid.placed} aria-label={"Supplier " + (i + 1)}
               value={bid.supplier} onChange={e => edit(i, { supplier: e.target.value })}>
               <option value="">Choose a supplier · {currency}</option>
               {matches.map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
             </select> : <input className="input" aria-label={"Supplier " + (i + 1)} placeholder="Supplier name"
-              value={bid.supplier} disabled={!!bid.draft} maxLength={128} onChange={e => edit(i, { supplier: e.target.value })}/>}
+              value={bid.supplier} disabled={!!bid.placed} maxLength={128} onChange={e => edit(i, { supplier: e.target.value })}/>}
             {!chosen && <button type="button" className="btn-link" onClick={() =>
               save({ ...data, offers: offers.filter(b => b !== bid) })}>Remove</button>}
           </div>
@@ -159,27 +148,24 @@ export function CompareSuppliers({ parts, vendors, plant, currency, storageKey }
             const update = (patch: Partial<typeof line>) => edit(i, { lines: bid.lines.map((l, k) => k === j ? { ...l, ...patch } : l) });
             return <div key={item.id} className="supplier-line">
               <div>{item.name}<small>{order} {item.base_unit} · {item.id}</small></div>
-              <label>Unit price · {currency}<input className="input" inputMode="decimal" disabled={!!bid.draft} value={line.price}
+              <label>Unit price · {currency}<input className="input" inputMode="decimal" disabled={!!bid.placed} value={line.price}
                 onChange={e => update({ price: e.target.value })}/></label>
-              <label>Delivery date<input className="input" type="date" min={today} disabled={!!bid.draft} value={line.date}
+              <label>Delivery date<input className="input" type="date" min={today} disabled={!!bid.placed} value={line.date}
                 onChange={e => update({ date: e.target.value })}/></label>
             </div>;
           })}
           {price ? <div className="queue-answer">
             <strong className={onTime ? "" : "short"}>{formatMoney(price.total, currency)} · {stale ? "Check past delivery date" :
               (valid ? (onTime ? "On time" : "Late") : "Delivery") + " · " + formatShortDate(price.last, true)}</strong>
-            {bid.draft ? <span>Selected · {bid.draft}</span> :
-              !chosen && vendor && canDraft && !stale && valid && pending !== i &&
+            {bid.placed ? <span>Selected · {bid.placed.id}</span> :
+              !chosen && vendor && canDraft && !stale && valid &&
               <button type="button" className="btn-link" onClick={() => review(i)}>Review draft PO</button>}
           </div> : <small>Include delivery in each price and give every part a date.</small>}
-          {pending === i && vendor && price && <div className="queue-trial">
-            <div>Draft for {vendor.name} · {plant} · {formatMoney(price.total, currency)}
-              <small>{parts.map(p => p.order + " " + p.item.base_unit + " " + p.item.id).join(" · ")} · Nothing will be sent</small>
-            </div>
-            <button type="button" className="btn" onClick={() => review(undefined)}>Cancel</button>
-            <button type="button" className="btn btn-primary" onClick={() => void draft(i)}>Save draft PO</button>
-          </div>}
         </div>)}
     </fieldset>
+    {ordering && createPortal(<NewPurchaseOrder start={ordering.start} onClose={placed => {
+      if (placed) edit(ordering.bid, { placed: { id: placed.id, status: placed.status ?? "draft" } });
+      setOrdering(undefined);
+    }} />, document.body)}
   </details>;
 }

@@ -138,10 +138,11 @@ describe("BOM availability at the plant that builds it", () => {
     fireEvent.click(screen.getByText("Switch view"));
     await waitFor(() => expect(screen.getByLabelText("Build quantity")).toHaveValue(30));
     fireEvent.click(await screen.findByTestId("create-shortage-po-btn"));
-    const submit = screen.getByTestId("confirm-create-shortage-po-btn");
-    expect(submit).toBeDisabled();
-    const vendor = await screen.findByRole("option", { name: /Coil Works/ });
-    fireEvent.change(vendor.parentElement!, { target: { value: "SUP1" } });
-    expect(submit).toBeEnabled();
+    const drawer = within(await screen.findByTestId("new-po-modal"));
+    expect(drawer.getByLabelText("Location / Plant")).toHaveValue("P100");
+    expect(drawer.getByDisplayValue("COIL")).toBeInTheDocument();
+    expect(drawer.getByDisplayValue("19")).toBeInTheDocument();
+    expect(drawer.getByDisplayValue("36.50")).toBeInTheDocument();
+    expect(drawer.getByLabelText("Supplier")).toHaveValue("");
   });
 });

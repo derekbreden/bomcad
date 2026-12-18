@@ -59,8 +59,13 @@ test("a repair competes with the monitor order for the last three circuit boards
     await expect(replies).toContainText("$4.00 more");
     await replies.screenshot({ path: info.outputPath("compare.png") });
     await bids.nth(1).getByText("Review draft PO").click();
+    const drawer = page.getByTestId("new-po-modal");
+    await expect(drawer.getByLabel("Supplier", { exact: true })).toHaveValue("Pacific PCBA Foundry LLC");
+    await expect(drawer.getByLabel("Needed By")).toHaveValue(todayIsoDate(14));
+    await expect(drawer.getByLabel("Supplier Promise Date")).toHaveValue(todayIsoDate(6));
+    await shot("draft");
     expect(await orders()).toEqual(original);
-    await button("Save draft PO").click();
+    await drawer.getByRole("button", { name: "Create Draft PO" }).click();
     await expect(replies).toContainText("Saved draft");
     const placed = (await orders()).filter(o => !original.some(p => p.id === o.id));
     expect(placed).toHaveLength(1);

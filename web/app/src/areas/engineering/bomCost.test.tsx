@@ -105,15 +105,21 @@ it("uses the order's minimum lot to price a purchase without inflating the assem
   expect(await screen.findByText("$165.00 each")).toBeInTheDocument();
   expect(screen.getByText(/\$1,825.00 to buy/)).toBeInTheDocument();
   fireEvent.click(screen.getByTestId("create-shortage-po-btn"));
-  expect(await screen.findByText("$1,825.00")).toBeInTheDocument();
+  const drawer = within(await screen.findByTestId("new-po-modal"));
+  expect(drawer.getByDisplayValue("50")).toBeInTheDocument();
+  expect(drawer.getByDisplayValue("36.50")).toBeInTheDocument();
+  expect(drawer.getByText("$1,825.00")).toBeInTheDocument();
 });
 
 it.each(["", "invalid"])("keeps an unavailable purchase cost (%j) out of the order", async (coilCost) => {
   await openValve({ coilCost });
   expect(await screen.findByText(/Purchase cost pending/)).toBeInTheDocument();
   fireEvent.click(screen.getByTestId("create-shortage-po-btn"));
-  const vendor = await screen.findByRole("option", { name: /Coil Works/ });
-  fireEvent.change(vendor.parentElement!, { target: { value: "SUP1" } });
-  expect(screen.getByTestId("confirm-create-shortage-po-btn")).toBeDisabled();
-  expect(screen.getByText("Set cost")).toBeEnabled();
+  const drawer = within(await screen.findByTestId("new-po-modal"));
+  fireEvent.change(drawer.getByLabelText("Supplier"), { target: { value: "Coil Works" } });
+  const cost = drawer.getByLabelText(/^Unit Cost/);
+  expect(cost).toHaveValue("");
+  fireEvent.click(drawer.getByTestId("submit-new-po-btn"));
+  expect(cost).toBeInvalid();
+  expect(vi.mocked(globalThis.fetch).mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
 });

@@ -1613,12 +1613,12 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     expect(screen.getByTestId("md-new-record-btn")).toBeInTheDocument();
 
     fireEvent.change(picker, { target: { value: "purchase-orders" } });
-    expect(screen.getByTestId("md-new-record-btn")).toHaveTextContent(/New Draft PO/i);
-    await waitFor(() => {
-      expect(screen.getByTestId("md-edit-btn-PO-DRAFT-10")).toBeInTheDocument();
-    });
-    expect(screen.queryByTestId("md-edit-btn-PO-ISSUED-11")).not.toBeInTheDocument();
+    expect(await screen.findByTestId("md-open-po-btn-PO-DRAFT-10")).toHaveTextContent("Open in Purchasing");
+    expect(screen.getByTestId("md-open-po-btn-PO-ISSUED-11")).toBeInTheDocument();
     expect(screen.queryByTestId("md-archive-btn-PO-DRAFT-10")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("md-new-record-btn"));
+    expect(screen.getByTestId("md-new-record-btn")).toHaveTextContent(/New Draft PO/i);
+    expect(within(await screen.findByTestId("new-po-modal")).getByTestId("new-po-status-readonly")).toBeInTheDocument();
   });
 
   it("PlanningApsView hides PO cancel actions for Planner while preserving WO cancel actions", async () => {
