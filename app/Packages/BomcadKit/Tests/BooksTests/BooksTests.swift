@@ -85,4 +85,28 @@ struct BooksTests {
         model.syncRoute("books/banking")
         #expect(model.section == .reconcile)
     }
+
+    @Test func aRefusedCompanyGivesTheServersReason() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "books-test-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "test.bomcad.books.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let refusal = Data(#"{"ok":false,"error":{"code":"VALIDATION_ERROR","message":"Choose a three-letter currency."}}"#.utf8)
+        let requests = Requests { _, _ in
+            Data(#"{"ok":true,"result":{"status":422,"contentType":"application/json","body":"\#(refusal.base64EncodedString())"}}"#.utf8)
+        }
+        let model = BooksModel(
+            projectRoot: root.appending(path: "project").path(percentEncoded: false),
+            requests: requests,
+            registry: BooksCompanyRegistry(defaults: defaults),
+            defaults: defaults
+        )
+        let error = await #expect(throws: EngineError.self) {
+            try await model.createCompany(at: root.appending(path: "acme"), companyCode: "US01", legalName: "Acme", currency: "DOLLARS")
+        }
+        #expect(error?.message == "Couldn’t create this company: Choose a three-letter currency.")
+        #expect(model.companyPath == nil)
+    }
 }
