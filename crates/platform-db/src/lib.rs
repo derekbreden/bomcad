@@ -821,6 +821,36 @@ mod tests {
     }
 
     #[test]
+    fn a_multi_step_command_is_invisible_until_commit_and_rolls_back_on_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = TenantDb::open(dir.path().join("workspace.sqlite")).expect("open tenant db");
+        let event = |kind: &str| {
+            EventEnvelope::new("US01", None, "owner", "test", kind, "WO1", kind, json!({}))
+        };
+
+        let failed = db.with_writer_tx(|tx| {
+            TenantDb::append_events_in_tx(tx, &[event("issue")])?;
+            assert_eq!(db.latest_seq()?, 0);
+            TenantDb::append_expected_in_tx(tx, &[("issue", "WO1", 0)], &[event("duplicate")])
+        });
+        assert!(matches!(failed, Err(ErpError::ConcurrencyConflict { .. })));
+        assert_eq!(db.latest_seq().expect("latest_seq"), 0);
+
+        db.with_writer_tx(|tx| {
+            TenantDb::append_events_in_tx(tx, &[event("issue")])?;
+            TenantDb::append_expected_in_tx(
+                tx,
+                &[("issue", "WO1", 1), ("receipt", "WO1", 0)],
+                &[event("receipt")],
+            )?;
+            assert_eq!(db.latest_seq()?, 0);
+            Ok(())
+        })
+        .expect("commit both steps");
+        assert_eq!(db.latest_seq().expect("latest_seq"), 2);
+    }
+
+    #[test]
     fn registry_lifecycle_backup_restore_and_attached_consolidation() {
         // Verify IEEE CRC-32 standard test vector "123456789" == 0xCBF4_3926.
         assert_eq!(crate::registry::crc32_ieee(b"123456789"), 0xCBF4_3926);

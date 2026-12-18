@@ -13,8 +13,8 @@ use bomcad_compliance::{
 use bomcad_erp_core::{
     Actor, CompanyCode, ComplianceArtifact, CompliancePack, Currency, EInvoiceTransport, ErpError,
     EventEnvelope, EventFilter, EventStore, FiscalPeriod, FxRate, InMemoryEventStore, InvoiceKind,
-    JournalEntry, JournalLine, JsonlSqliteStore, PartId, PartyTaxInfo, PlantId, Qty,
-    SqliteWalServerStore, TaxInvoice, TaxInvoiceLine, Unit, accounts,
+    JournalEntry, JournalLine, JsonlSqliteStore, PartId, PartyTaxInfo, PlantId, Qty, TaxInvoice,
+    TaxInvoiceLine, Unit, accounts,
 };
 use bomcad_finance::FinanceEngine;
 use bomcad_ledger::{
@@ -160,7 +160,6 @@ fn capture_entity_snapshot(
 #[test]
 fn test1_crash_recovery_out_of_order_multi_writer_jsonl_replay_equivalence() {
     let tier1_dir = TempDir::new().expect("temp tier1 repo");
-    let server_dir = TempDir::new().expect("temp server dir");
     let admin = Actor::system_admin("chaos-admin");
 
     let jsonl = JsonlSqliteStore::open(tier1_dir.path()).expect("open JsonlSqliteStore");
@@ -435,50 +434,22 @@ fn test1_crash_recovery_out_of_order_multi_writer_jsonl_replay_equivalence() {
         .map(|co| (co.clone(), capture_entity_snapshot(&rebuilt, &verifier, co, as_of)))
         .collect();
 
-    // Stage 3: One-way graduation into SqliteWalServerStore
-    let server_db = server_dir.path().join("server.sqlite");
-    let server = SqliteWalServerStore::open(&server_db).expect("open SqliteWalServerStore");
-    let migrated_first = server.graduate_from_jsonl(&rebuilt).expect("graduate_from_jsonl");
-    assert_eq!(migrated_first, total_events_before);
-    // Idempotency check: re-running graduation migrates 0 duplicate events
-    let migrated_second = server.graduate_from_jsonl(&rebuilt).expect("idempotent re-graduation");
-    assert_eq!(migrated_second, 0);
-
-    let after_graduation: BTreeMap<CompanyCode, EntityReplaySnapshot> = companies
-        .iter()
-        .map(|co| (co.clone(), capture_entity_snapshot(&server, &verifier, co, as_of)))
-        .collect();
-
-    // Assert BYTE-EXACT equality across ALL THREE stages for ALL 3 companies!
+    // Both stages agree byte for byte for all 3 companies
     for co in &companies {
         let s1 = &before[co];
         let s2 = &after_rebuild[co];
-        let s3 = &after_graduation[co];
 
         assert_eq!(s1.ledger, s2.ledger, "{co} StockLedger struct mismatch after SQLite rebuild");
-        assert_eq!(s1.ledger, s3.ledger, "{co} StockLedger struct mismatch after server graduation");
-
         assert_eq!(s1.positions_bytes, s2.positions_bytes, "{co} stock positions bytes diverged on rebuild");
-        assert_eq!(s1.positions_bytes, s3.positions_bytes, "{co} stock positions bytes diverged on graduation");
-
         assert_eq!(s1.reconciliation_bytes, s2.reconciliation_bytes, "{co} reconciliation bytes diverged on rebuild");
-        assert_eq!(s1.reconciliation_bytes, s3.reconciliation_bytes, "{co} reconciliation bytes diverged on graduation");
-
         assert_eq!(s1.journals_bytes, s2.journals_bytes, "{co} journal bytes diverged on rebuild");
-        assert_eq!(s1.journals_bytes, s3.journals_bytes, "{co} journal bytes diverged on graduation");
-
         assert_eq!(s1.trial_balance_bytes, s2.trial_balance_bytes, "{co} TrialBalance bytes diverged on rebuild");
-        assert_eq!(s1.trial_balance_bytes, s3.trial_balance_bytes, "{co} TrialBalance bytes diverged on graduation");
-
         assert_eq!(s1.balance_sheet_bytes, s2.balance_sheet_bytes, "{co} BalanceSheet bytes diverged on rebuild");
-        assert_eq!(s1.balance_sheet_bytes, s3.balance_sheet_bytes, "{co} BalanceSheet bytes diverged on graduation");
-
         assert_eq!(s1.checkpoint_bytes, s2.checkpoint_bytes, "{co} Checkpoint bytes diverged on rebuild");
-        assert_eq!(s1.checkpoint_bytes, s3.checkpoint_bytes, "{co} Checkpoint bytes diverged on graduation");
     }
 
     println!(
-        "[TEST 1 PASS] Crash-Recovery & 3-Shard Out-of-Order JSONL Replay Equivalence: {} events across 3 shards (macbook-us, plant-de, plant-mx) + 3 checkpoints byte-exact before delete == after SQLite rebuild == after server graduation",
+        "[TEST 1 PASS] Crash-Recovery & 3-Shard Out-of-Order JSONL Replay Equivalence: {} events across 3 shards (macbook-us, plant-de, plant-mx) + 3 checkpoints byte-exact before delete == after SQLite rebuild",
         total_events_before
     );
 }

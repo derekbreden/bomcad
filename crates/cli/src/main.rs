@@ -178,7 +178,7 @@ enum Action {
         #[arg(long)]
         invite: Option<String>,
     },
-    /// Run live ERP operations from the command line (reconcile-hsm, configure, compliance, graduate).
+    /// Run live ERP operations from the command line (reconcile-hsm, configure, compliance).
     Erp(erp::ErpArgs),
     /// Import QuickBooks (.IIF/CSV/QBO JSON) or SAP LTMC extracts into a tenant vault with automatic tie-out.
     Migrate(migrate::MigrateArgs),

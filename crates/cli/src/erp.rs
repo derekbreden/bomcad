@@ -6,9 +6,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use bomcad_compliance::{DeEuCompliancePack, MxCfdiPack, NexusConfig, UsSalesTaxPack};
 use bomcad_configurator::{run_cpq_configure, soda_dispenser_model, volttrack_model};
-use bomcad_erp_core::{
-    ComplianceArtifact, CompliancePack, EventStore, JsonlSqliteStore, SqliteWalServerStore,
-};
+use bomcad_erp_core::{ComplianceArtifact, CompliancePack};
 use bomcad_procure::reconcile_homesodamachine;
 use bomcad_server::{ServerConfig, serve};
 use clap::{Args, Subcommand};
@@ -73,14 +71,6 @@ pub enum ErpCommand {
         /// Format override (`cfdi-4.0`, `xrechnung-3.0-ubl-2.1`, `peppol-bis-3.0-ubl-2.1`, `gobd`, `us-sales-tax-json`).
         #[arg(long)]
         format: Option<String>,
-    },
-    /// One-way solo Tier 1 JSONL -> Tier 2-4 SQLite WAL server store graduation.
-    Graduate {
-        /// Solo Tier 1 project folder containing `ledger/events/`.
-        source_dir: PathBuf,
-        /// Output path for the ACID `server.sqlite` database.
-        #[arg(long)]
-        out: PathBuf,
     },
 }
 
@@ -416,45 +406,6 @@ pub fn run_erp(context: &Invocation, args: ErpArgs, started: Instant) -> Result<
                 }
             }
             Ok(if report.valid { 0 } else { 1 })
-        }
-        ErpCommand::Graduate { source_dir, out } => {
-            let src = if source_dir.is_absolute() {
-                source_dir
-            } else {
-                context.start.join(source_dir)
-            };
-            let dst = if out.is_absolute() {
-                out
-            } else {
-                context.start.join(out)
-            };
-            let jsonl = JsonlSqliteStore::open(&src).map_err(|e| anyhow::anyhow!("{e}"))?;
-            let server = SqliteWalServerStore::open(&dst).map_err(|e| anyhow::anyhow!("{e}"))?;
-            let graduated = server
-                .graduate_from_jsonl(&jsonl)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let total = server.latest_seq().map_err(|e| anyhow::anyhow!("{e}"))?;
-
-            if context.json {
-                let payload = json!({
-                    "ok": true,
-                    "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
-                    "result": {
-                        "source_dir": src.display().to_string(),
-                        "target_sqlite": dst.display().to_string(),
-                        "graduated_events": graduated,
-                        "total_server_events": total,
-                    }
-                });
-                println!("{}", serde_json::to_string_pretty(&payload)?);
-            } else {
-                println!(
-                    "graduated {graduated} events from {} -> {} (total server events: {total})",
-                    src.display(),
-                    dst.display()
-                );
-            }
-            Ok(0)
         }
     }
 }

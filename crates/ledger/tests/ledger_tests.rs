@@ -5,8 +5,8 @@ use tempfile::TempDir;
 
 use bomcad_erp_core::{
     AccountCode, Actor, CompanyCode, Currency, ErpError, InMemoryEventStore,
-    JsonlSqliteStore, LotId, PartId, PlantId, Qty, Role, SerialNo, SqliteWalServerStore,
-    StorageLocation, Unit, WbsId, accounts,
+    JsonlSqliteStore, LotId, PartId, PlantId, Qty, Role, SerialNo, StorageLocation, Unit, WbsId,
+    accounts,
 };
 use bomcad_ledger::*;
 
@@ -1365,7 +1365,7 @@ fn lot_and_serial_genealogy_end_to_end() {
 }
 
 #[test]
-fn jsonl_sqlite_wal_replay_and_graduation_equivalence() {
+fn jsonl_sqlite_wal_replay_and_fork_equivalence() {
     let dir = TempDir::new().unwrap();
     let jsonl_store = JsonlSqliteStore::open(dir.path()).unwrap();
     let admin = Actor::system_admin("derek");
@@ -1508,20 +1508,13 @@ fn jsonl_sqlite_wal_replay_and_graduation_equivalence() {
     let proj_rebuilt = StockLedger::project(&rebuilt_jsonl, &co).unwrap();
     assert_fully_reconciled(&proj_rebuilt);
 
-    // Graduate to Tier 2-4 SqliteWalServerStore
-    let server = SqliteWalServerStore::open(dir.path().join("server.sqlite")).unwrap();
-    let migrated = server.graduate_from_jsonl(&rebuilt_jsonl).unwrap();
-    assert!(migrated >= 14);
-    let proj_server = StockLedger::project(&server, &co).unwrap();
-    assert_fully_reconciled(&proj_server);
-
     // Fork into InMemoryEventStore
-    let mem = InMemoryEventStore::fork_from(&server).unwrap();
+    let mem = InMemoryEventStore::fork_from(&rebuilt_jsonl).unwrap();
     let proj_mem = StockLedger::project(&mem, &co).unwrap();
     assert_fully_reconciled(&proj_mem);
 
-    // Assert exact equivalence across ALL four projections!
-    for other in [&proj_rebuilt, &proj_server, &proj_mem] {
+    // All three projections agree exactly
+    for other in [&proj_rebuilt, &proj_mem] {
         assert_eq!(proj_live.reconcile(), other.reconcile());
         assert_eq!(
             proj_live.part_summary(&PartId::from("P-FIFO")),
