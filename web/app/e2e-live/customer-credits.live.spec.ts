@@ -92,7 +92,7 @@ test("a gift return restores stock at cost and a credited visit shows no payment
     await drawer.locator("#cm-desc").fill("Duplicate charge for fitting");
     await drawer.getByRole("button", { name: "Issue and apply credit" }).click();
     await expect(invoice).toContainText("Credited");
-    await expect(invoice.getByRole("button", { name: "Pay", exact: true })).toHaveCount(0);
+    await expect(invoice.getByRole("button", { name: "Record payment", exact: true })).toHaveCount(0);
     await expect(inspector).toContainText("Applied to INV-38");
     await close.click();
     await invoice.getByText("Sam Smith").click();
@@ -132,7 +132,7 @@ test("use a gift credit once, hand over the remainder and keep the invoice out o
     const use = { name: "Use credit" };
     await expect(memo.getByRole("button", use)).toBeVisible();
     await expect(page.getByRole("row", { name: /INV-216/ }).getByRole("button", use)).toHaveCount(0);
-    await bill.getByRole("button", { name: "Pay", exact: true }).click();
+    await bill.getByRole("button", { name: "Record payment", exact: true }).click();
     await page.getByRole("button", { name: "Use Nell West’s available credit" }).click();
     const drawer = page.getByTestId("use-credit");
     await expect(drawer.getByLabel("Credit memo")).toHaveValue("CM-747");
