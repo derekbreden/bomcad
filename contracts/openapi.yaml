@@ -1602,6 +1602,8 @@ components:
           type: string
         plant_id:
           type: string
+        required_date:
+          type: string
         status:
           type: string
         vendor_id:

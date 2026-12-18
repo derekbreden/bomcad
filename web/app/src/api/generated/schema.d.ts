@@ -5921,6 +5921,7 @@ export type components = {
             order_date?: string;
             parent_wo_id?: string;
             plant_id?: string;
+            required_date?: string;
             status?: string;
             vendor_id: string;
         };
