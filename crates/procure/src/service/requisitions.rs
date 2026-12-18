@@ -28,7 +28,7 @@ use super::{
     FlexAddress, NonStockPrMeta, OneTimeVendorRequestRecord, PERMS_NON_STOCK_PR,
     PERMS_OTV_DECISION, PERMS_OTV_REQUEST, ProcureCaller, ProcureOutcome, ProcureServiceError,
     ProcureServiceResult, find_otv_for_pr, find_pending_otv_for_pr, load_non_stock_pr_meta_map,
-    load_one_time_vendor_requests,
+    load_one_time_vendor_requests, next_po_id,
 };
 
 #[derive(Debug, Default, Deserialize)]
@@ -305,8 +305,7 @@ pub fn convert_requisitions_to_po(
         None => vendor_currency.unwrap_or(functional_currency),
     };
 
-    let po_seq = db.next_sequence(&format!("PO-{}", company.as_str()))?;
-    let po_id = format!("PO-{}-{po_seq:04}", order_date.format("%Y"));
+    let po_id = next_po_id(db, &company, order_date)?;
 
     let mut po_lines = Vec::with_capacity(req_records.len());
     let mut master_lines = Vec::with_capacity(req_records.len());

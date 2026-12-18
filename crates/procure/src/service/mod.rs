@@ -16,7 +16,7 @@ use bomcad_master::{
 };
 use bomcad_ops::service::OpsServiceError;
 use bomcad_platform_db::TenantDb;
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -235,6 +235,25 @@ pub(crate) fn default_sloc() -> String {
 
 pub(crate) fn default_unit_ea() -> String {
     "EA".to_string()
+}
+
+/// The company's next purchase order number in the order date's year that no purchase order
+/// of the tenant already has. Numbers are counted per company and kept tenant-wide.
+pub(crate) fn next_po_id(
+    db: &TenantDb,
+    company: &CompanyCode,
+    order_date: NaiveDate,
+) -> ProcureServiceResult<String> {
+    loop {
+        let seq = db.next_sequence(&format!("PO-{}", company.as_str()))?;
+        let id = format!("PO-{}-{seq:04}", order_date.format("%Y"));
+        let taken = db.with_reader(|conn| {
+            Ok(MasterStore::get::<PurchaseOrderRecord>(conn, &id)?.is_some())
+        })?;
+        if !taken {
+            return Ok(id);
+        }
+    }
 }
 
 /// Read-only PO scope lookup performed before event-store sync so unauthorized callers
