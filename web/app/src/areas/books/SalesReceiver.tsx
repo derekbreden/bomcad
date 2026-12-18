@@ -1,56 +1,63 @@
 import { useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { bomcadApi, formatApiError } from "../../api/client";
-import { useOpenRecord } from "../../components/RecordLink";
 import { formatShortDate } from "../../lib/format";
 import { emitNavHints } from "../../lib/navHints";
 import { ReceiveFrame, type ReceiverProps } from "../../receive/frame";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import { WorkspaceServiceSale } from "../operations/WorkspaceServiceSale";
+import { useCatalog } from "../operations/useMaterialRecords";
 import { formatSalesAmount, guestSaleTotals, type GuestSalesFields, type GuestSalesRecord } from "../operations/guest/guestSalesRecord";
 import { mailable } from "../../lib/postalAddress";
 import { ContactPickerField, useMasterContacts } from "./components/ContactsBookPanel";
 import { contactKey, personKey } from "./customerMatch";
-import { needsSalesReview, readCustomerDocument, saveWorkspaceSale, workspaceSalesCopy, type WorkspaceSalesCustomer } from "./workspaceSalesCopy";
+import {
+  catalogMatch, needsSalesReview, readCustomerDocument, saveWorkspaceSale, workspaceSalesCopy,
+  type CatalogItem, type WorkspaceSalesCustomer,
+} from "./workspaceSalesCopy";
 
-interface WorkspaceSaleRow {
+interface InvoiceRow {
+  invoice_id: string;
   estimate_id?: string;
-  invoice_id?: string;
   customer_id: string;
   customer_name: string;
   customer_document?: unknown;
 }
 
+/** The customer an earlier copy of this work was saved under, and the quote an invoice bills. */
 async function checkAssignedCustomer(tenant: string, company: string, record: GuestSalesRecord) {
   const estimateId = record.kind === "estimate" ? record.id : record.from;
-  const [estimates, { invoices }] = await Promise.all([
-    estimateId ? bomcadApi.booksOp<WorkspaceSaleRow[]>(tenant, "books.estimates.list", { company }) : [],
-    bomcadApi.booksOp<{ invoices: WorkspaceSaleRow[] }>(tenant, "books.invoices.list", { company, as_of: "9999-12-31" }),
+  const [{ quotes }, { invoices }] = await Promise.all([
+    bomcadApi.listSalesQuotes(tenant, { company }),
+    bomcadApi.booksOp<{ invoices: InvoiceRow[] }>(tenant, "books.invoices.list", { company, as_of: "9999-12-31" }),
   ]);
+  const quote = estimateId ? quotes.find(row => row.id === estimateId) : undefined;
+  const kept = (document: unknown) => Boolean(readCustomerDocument(document)?.editable_copy);
   const related = [
-    ...estimates.filter(estimate => estimate.estimate_id === estimateId),
-    ...invoices.filter(invoice => invoice.invoice_id === record.id || (estimateId && invoice.estimate_id === estimateId)),
-  ].filter(row => readCustomerDocument(row.customer_document)?.editable_copy);
-  const first = related.find(row => (row.invoice_id ?? row.estimate_id) === record.id) ?? related[0];
+    ...invoices.filter(invoice => kept(invoice.customer_document) &&
+      (invoice.invoice_id === record.id || (estimateId && invoice.estimate_id === estimateId)))
+      .map(invoice => ({ id: invoice.invoice_id, customer: invoice.customer_id, name: invoice.customer_name, from: "invoice" })),
+    ...(quote && kept(quote.customer_document) ? [{
+      id: String(quote.id), customer: String(quote.customer_id), name: String(quote.offer_buyer ?? quote.customer_id), from: "estimate",
+    }] : []),
+  ];
+  const first = related.find(row => row.id === record.id) ?? related[0];
   return {
-    assigned: first && {
-      id: first.customer_id,
-      name: first.customer_name,
-      from: first.invoice_id ? "invoice" : "estimate",
-    },
-    conflict: first && related.some(row => row.customer_id !== first.customer_id),
+    assigned: first && { id: first.customer, name: first.name, from: first.from },
+    conflict: first && related.some(row => row.customer !== first.customer),
+    quote: record.kind === "invoice" && quote ? String(quote.id) : undefined,
   };
 }
 
 /**
- * Brings an estimate or invoice into Books: an estimate is saved, an invoice is posted to open
- * balances, each under the customer the person confirms. A draft opens in the workspace editor
- * to finish first, so Books never takes a copy nobody reviewed.
+ * Brings an estimate or invoice into the workspace: an estimate becomes a quote with its customer
+ * copy, an invoice is posted through the quote it bills or else to open balances, each under the
+ * customer the person confirms. A draft opens in the workspace editor to finish first, so nothing
+ * is saved from a copy nobody reviewed.
  */
 export function SalesReceiver({ work, tenant, company, finish }: ReceiverProps<GuestSalesFields>) {
   const caps = useCapabilities();
   const { navigate } = useAppState();
-  const openRecord = useOpenRecord();
   const queryClient = useQueryClient();
   const [selectedCustomer, setSelectedCustomer] = useState<WorkspaceSalesCustomer>();
   const [editing, setEditing] = useState<{ record: GuestSalesRecord; customer?: WorkspaceSalesCustomer }>();
@@ -77,30 +84,31 @@ export function SalesReceiver({ work, tenant, company, finish }: ReceiverProps<G
     retry: false,
   });
   const books = useMasterContacts("customers", Boolean(record) && available, company.code);
+  const catalog = useCatalog<CatalogItem>(tenant, "items", Boolean(record) && available && !invoice);
+  const items = catalog.data ?? [];
   const copy = record?.draft;
   const addressed = copy && mailable(copy.address) ? books.data?.filter(contact =>
     contactKey(contact) === personKey(copy.customer, copy.address)) : undefined;
   const known = addressed?.length === 1 ? { id: addressed[0].id, name: addressed[0].name, from: "address" } : undefined;
   const assigned = customerLookup.data?.assigned ?? known;
-  const choosingCustomer = customerLookup.isSuccess && !customerLookup.isFetching && !books.isPending;
+  const choosingCustomer = customerLookup.isSuccess && !customerLookup.isFetching && !books.isPending && !catalog.isLoading;
+  const quote = customerLookup.data?.quote;
   const needsCustomerConfirmation = assigned && (selectedCustomer
     ? selectedCustomer.id !== assigned.id
     : assigned.name !== copy?.customer.trim());
   const issue = checked.problem || (record && (
     company.currency !== "USD" ? "Choose a workspace that uses USD." :
     !available ? `Ask someone who can ${invoice ? "post invoices" : "save estimates"} in this workspace.` :
-    customerLookup.isError ? "Couldn’t check the customer in Books." :
-    customerLookup.data?.conflict ? "The saved estimate and invoice use different customer accounts in Books." : ""
+    customerLookup.isError ? "Couldn’t check the customer in this workspace." :
+    customerLookup.data?.conflict ? "The saved estimate and invoice use different customer accounts." : ""
   ));
   const canSubmit = choosingCustomer && !issue && !needsCustomerConfirmation;
 
   const done = (saved: GuestSalesRecord) => {
-    if (saved.kind === "invoice") {
-      emitNavHints({ "bomcad.books.focusInvoiceId": saved.id, "bomcad.books.invoiceDate": saved.draft.date });
-      navigate("books.money-in");
-    } else {
-      openRecord("quote", saved.id);
-    }
+    emitNavHints(saved.kind === "invoice"
+      ? { "bomcad.books.focusInvoiceId": saved.id, "bomcad.books.invoiceDate": saved.draft.date }
+      : { "bomcad.books.focusEstimateId": saved.id });
+    navigate("books.money-in");
     finish();
   };
   const submit = async () => {
@@ -114,7 +122,7 @@ export function SalesReceiver({ work, tenant, company, finish }: ReceiverProps<G
     setBusy(true);
     setError("");
     try {
-      await saveWorkspaceSale(queryClient, tenant, company.code, record, customer);
+      await saveWorkspaceSale(queryClient, tenant, company.code, record, { customer, items, quote });
       done(record);
     } catch (err) {
       setError(formatApiError(err).message);
@@ -126,7 +134,7 @@ export function SalesReceiver({ work, tenant, company, finish }: ReceiverProps<G
   };
 
   if (editing) return <WorkspaceServiceSale open tenant={tenant} company={company.code} record={editing.record}
-    customer={editing.customer} importing onClose={() => setEditing(undefined)} onSaved={done} />;
+    customer={editing.customer} quote={quote} importing onClose={() => setEditing(undefined)} onSaved={done} />;
 
   const totals = copy && guestSaleTotals(copy);
   return <ReceiveFrame busy={busy} actions={record &&
@@ -139,7 +147,7 @@ export function SalesReceiver({ work, tenant, company, finish }: ReceiverProps<G
         {copy.job ? copy.customer + " · " : ""}{formatShortDate(copy.date, true)}
         {record.revisions.length > 1 ? ` · Revision ${record.revisions.length}` : ""}
       </p>
-      {customerLookup.isFetching && !customerLookup.data && <p role="status">Checking the customer in Books…</p>}
+      {customerLookup.isFetching && !customerLookup.data && <p role="status">Checking the customer…</p>}
       {choosingCustomer && !issue && (assigned ? <div className="field">
         <span>{assigned.from === "address" ? "Customer at this address" : "Customer from the saved " + assigned.from}</span>
         <strong>{assigned.name}</strong>
@@ -150,7 +158,7 @@ export function SalesReceiver({ work, tenant, company, finish }: ReceiverProps<G
           }}>Use {assigned.name}</button>
         </div>}
       </div> : <fieldset className="receive-fields" disabled={busy}>
-        <ContactPickerField kind="customers" company={company.code} label="Customer in Books"
+        <ContactPickerField kind="customers" company={company.code} label="Customer"
           testId="workspace-sales-customer" selectedId={selectedCustomer?.id}
           emptyOption={copy.customer.trim() ? `Use ${copy.customer} from the copy` : "Enter the customer in the editor"} allowCreate={false}
           onSelect={customer => { setSelectedCustomer(customer); setError(""); }}
@@ -161,7 +169,8 @@ export function SalesReceiver({ work, tenant, company, finish }: ReceiverProps<G
           <thead><tr><th>Work</th><th>Quantity</th><th className="align-right">Amount</th></tr></thead>
           <tbody>
             {copy.lines.map((line, index) => <tr key={index}>
-              <td data-label="Work">{line.description}</td>
+              <td data-label="Work">{line.description}
+                {!invoice && catalogMatch(line, items) && <div className="cell-muted">{catalogMatch(line, items)?.sku || catalogMatch(line, items)?.id}</div>}</td>
               <td data-label="Quantity">{line.quantity} {line.unit}</td>
               <td data-label="Amount" className="align-right money">{totals.amounts[index] === null
                 ? "—" : formatSalesAmount(totals.amounts[index] ?? 0n)}</td>
@@ -174,7 +183,8 @@ export function SalesReceiver({ work, tenant, company, finish }: ReceiverProps<G
           </tbody>
         </table>
       </div>
-      {invoice && !needsReview && <p>Posting adds the invoice to open balances in {company.name}.</p>}
+      {invoice && !needsReview && <p>{quote ? `Posting bills estimate ${quote} and adds the invoice to open balances in ${company.name}.`
+        : `Posting adds the invoice to open balances in ${company.name}.`}</p>}
     </section>}
     {(issue || error) && <p role="alert">{issue || error}</p>}
     {customerLookup.isError && <button type="button" className="btn" onClick={() => void customerLookup.refetch()}>Try again</button>}

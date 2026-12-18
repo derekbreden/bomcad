@@ -74,6 +74,7 @@ impl Terms {
             name,
             days,
             &q.id,
+            q.revision,
             q.quote_date,
             q.valid_until,
             &q.title,

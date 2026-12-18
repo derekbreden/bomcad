@@ -24,7 +24,7 @@ import {
 } from "./components/booksExportUtils";
 import { ChartOfAccountsPanel } from "./components/ChartOfAccountsPanel";
 import { PaperReconcilePanel } from "./components/PaperReconcilePanel";
-import { CreateEstimateModal, CreateInvoiceModal, CustomerDepositModal } from "./components/InvoiceModals";
+import { CreateInvoiceModal, CustomerDepositModal } from "./components/InvoiceModals";
 import { DisposeAssetModal, RegisterFixedAssetModal, RegisterLoanModal, RunDepreciationModal } from "./components/AssetLoanFuelModals";
 import { CheckbookWriteCheckModal } from "./components/CheckbookActionModals";
 import { NewVendorBillModal } from "./components/VendorBillCheckModals";
@@ -208,120 +208,57 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     });
   });
 
-  it("totals priced estimate lines and keeps quantity-break pricing separate", async () => {
-    const posted: unknown[] = [];
+  it("writes a new estimate in the quote editor Sales uses and stays in Money In", async () => {
+    const posted: Array<Record<string, unknown>> = [];
+    let quotes: Array<Record<string, unknown>> = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      if (String(input).endsWith("/books/op/books.estimates.create")) {
-        posted.push(JSON.parse(String(init?.body)));
+      const url = new URL(String(input), "http://localhost");
+      const method = init?.method ?? "GET";
+      if (url.pathname.endsWith("/master/customers")) {
+        return jsonResp({ ok: true, data: { items: [{ id: "CUST-FLINT", version: 1, archived: false,
+          data: { id: "CUST-FLINT", name: "Flint Hollow Workshop", payment_terms_days: 30 } }], total: 1 } });
       }
+      if (url.pathname.endsWith("/sales/quotes") && method === "POST") {
+        const body = JSON.parse(String(init?.body));
+        if (!posted.length) {
+          posted.push(body);
+          return jsonResp({ error: { message: "Try saving again." } }, 422);
+        }
+        posted.push(body);
+        const quote = { ...body, id: "QT-2026-0007", revision: 1, status: "draft", lifecycle_status: "draft",
+          offer_buyer: "Flint Hollow Workshop", converted_invoice_ids: [] };
+        quotes = [quote];
+        return jsonResp({ ok: true, data: { quote } });
+      }
+      if (url.pathname.endsWith("/sales/quotes")) return jsonResp({ ok: true, data: { quotes } });
       return jsonResp({ ok: true, data: [] });
     });
-    const onClose = vi.fn();
-    renderLiveView("willow-electric", "local_service", <CreateEstimateModal open onClose={onClose} />);
+    renderLiveView("willow-electric", "local_service", <MoneyInView offlineSync={makeMockOfflineSync()} />);
+    fireEvent.click(await screen.findByTestId("tab-money-in-invoices"));
+    fireEvent.click(await screen.findByRole("button", { name: "More ways to bring money in" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "New estimate" }));
     const drawer = within(await screen.findByTestId("create-estimate-drawer"));
-    fireEvent.click(drawer.getByRole("button", { name: "Quote quantity options" }));
-    const options = within(screen.getByRole("dialog", { name: "Quote quantity options" }));
-    expect(options.queryByRole("button", { name: "Add line" })).toBeNull();
-    expect(options.queryByLabelText("Estimated Tax ($)")).toBeNull();
-    fireEvent.click(options.getByRole("button", { name: "Cancel" }));
-    const service = within(await screen.findByTestId("create-estimate-drawer"));
-    fireEvent.change(service.getByLabelText("Customer"), { target: { value: "Flint Hollow Workshop" } });
-    fireEvent.change(service.getByLabelText("Job"), { target: { value: "Garage installation" } });
-    const labor = within(service.getByRole("group", { name: "Line 1" }));
-    fireEvent.change(labor.getByLabelText("Description 1"), { target: { value: "Garage installation labor" } });
-    fireEvent.change(labor.getByLabelText(/Qty/), { target: { value: "3.5" } });
-    fireEvent.change(labor.getByLabelText("Unit price"), { target: { value: "95.03" } });
-    fireEvent.click(service.getByText("Dates, tax and notes"));
-    fireEvent.change(service.getByLabelText("Sales tax amount ($)"), { target: { value: "32.70" } });
-    const total = service.getByRole("status");
-    expect(total).toHaveTextContent("Total$365.30");
-    fireEvent.click(service.getByRole("button", { name: "Add a line" }));
-    expect(total).toHaveTextContent("Subtotal$332.60");
-    const materials = within(service.getByRole("group", { name: "Line 2" }));
-    fireEvent.change(materials.getByLabelText("Description 2"), { target: { value: "Garage lighting materials" } });
-    fireEvent.change(materials.getByLabelText(/Qty/), { target: { value: "0.5" } });
-    const save = service.getByRole<HTMLButtonElement>("button", { name: "Save estimate" });
-    expect(materials.getByLabelText("Unit price")).toHaveValue("");
-    fireEvent.submit(save.form!);
-    expect(posted).toEqual([]);
-    expect(total).toHaveTextContent("Subtotal$332.60");
-    fireEvent.change(materials.getByLabelText("Unit price"), { target: { value: "0" } });
-    expect(total).toHaveTextContent("Total$365.30");
-    fireEvent.change(materials.getByLabelText("Unit price"), { target: { value: "149.97" } });
-    expect(total).toHaveTextContent("Total$440.28");
-    fireEvent.click(save);
-    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
-    expect(posted).toMatchObject([{
-      customer_name: "Flint Hollow Workshop",
-      estimated_tax: "32.70",
-      lines: [
-        { description: "Garage installation labor", quantity: "3.500000", unit_price: "95.03" },
-        { description: "Garage lighting materials", quantity: "0.500000", unit_price: "149.97" },
-      ],
-    }]);
-  });
-
-  it("keeps a failed estimate draft for retry and opens each new job with a fresh number", async () => {
-    const posted: Array<{ estimate_id: string }> = [];
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      if (String(input).endsWith("/books/op/books.estimates.create")) {
-        posted.push(JSON.parse(String(init?.body)));
-        if (posted.length === 1) return jsonResp({ error: { message: "Try saving again." } }, 422);
-      }
-      return jsonResp({ ok: true, data: [] });
-    });
-
-    function EstimateEntry() {
-      const [open, setOpen] = useState(true);
-      return <>
-        <button onClick={() => setOpen(true)}>New estimate</button>
-        <CreateEstimateModal open={open} onClose={() => setOpen(false)} />
-      </>;
-    }
-
-    renderLiveView("willow-electric", "local_service", <EstimateEntry />);
-    const draft = within(await screen.findByTestId("create-estimate-drawer"));
-    const firstId = draft.getByText(/^EST-/).textContent;
-    fireEvent.change(draft.getByLabelText("Customer"), { target: { value: "Alder Switch" } });
-    fireEvent.change(draft.getByLabelText("Job"), { target: { value: "Outlet inspection" } });
-    fireEvent.change(draft.getByLabelText("Description 1"), { target: { value: "Warranty inspection" } });
-    fireEvent.change(draft.getByLabelText("Unit price"), { target: { value: "0" } });
-    fireEvent.keyDown(window, { key: "Escape" });
-    expect(screen.queryByTestId("create-estimate-drawer")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "New estimate" }));
-    const drawerElement = await screen.findByTestId("create-estimate-drawer");
-    const drawer = within(drawerElement);
-    expect(drawer.getByText(/^EST-/)).toHaveTextContent(firstId!);
-    expect(drawer.getByLabelText("Customer")).toHaveValue("Alder Switch");
-    expect(drawer.getByRole("status")).toHaveTextContent("$0.00");
-    fireEvent.click(drawer.getByRole("button", { name: "Save estimate" }));
-    await waitFor(() => expect(posted).toHaveLength(1));
-    await waitFor(() => expect(drawer.getByRole("button", { name: "Save estimate" })).toBeEnabled());
-    expect(drawer.getByText(/^EST-/)).toHaveTextContent(firstId!);
-    expect(drawer.getByLabelText("Customer")).toHaveValue("Alder Switch");
-    expect(drawer.getByLabelText("Description 1")).toHaveValue("Warranty inspection");
-    expect(drawer.getByLabelText("Unit price")).toHaveValue("0");
-
-    fireEvent.click(drawer.getByRole("button", { name: "Save estimate" }));
-    await waitFor(() => expect(drawerElement).not.toBeInTheDocument());
+    await drawer.findByRole("option", { name: "Flint Hollow Workshop" });
+    fireEvent.change(drawer.getByLabelText("Customer"), { target: { value: "CUST-FLINT" } });
+    fireEvent.change(drawer.getByLabelText("Job"), { target: { value: "Garage installation" } });
+    fireEvent.change(drawer.getByLabelText("Description 1"), { target: { value: "Garage installation labor" } });
+    fireEvent.change(drawer.getByLabelText("Unit for line 1"), { target: { value: "hr" } });
+    fireEvent.change(drawer.getByTestId("quote-qty-0"), { target: { value: "3.5" } });
+    fireEvent.change(drawer.getByTestId("quote-price-0"), { target: { value: "95.03" } });
+    fireEvent.click(drawer.getByRole("button", { name: /Save estimate/ }));
+    expect(await drawer.findByRole("alert")).toHaveTextContent("Try saving again.");
+    expect(drawer.getByLabelText("Description 1")).toHaveValue("Garage installation labor");
+    fireEvent.click(drawer.getByRole("button", { name: /Save estimate/ }));
+    await waitFor(() => expect(screen.queryByTestId("create-estimate-drawer")).toBeNull());
     expect(posted[1]).toEqual(posted[0]);
-    expect(posted[1]).toMatchObject({ estimate_id: firstId, lines: [{ unit_price: "0.00" }] });
-
-    fireEvent.click(screen.getByRole("button", { name: "New estimate" }));
-    const next = within(await screen.findByTestId("create-estimate-drawer"));
-    const nextId = next.getByText(/^EST-/).textContent;
-    expect(nextId).toBeTruthy();
-    expect(nextId).not.toBe(firstId);
-    expect(next.getByLabelText("Customer")).toHaveValue("");
-    expect(next.getByLabelText("Unit price")).toHaveValue("");
-    fireEvent.change(next.getByLabelText("Customer"), { target: { value: "Birch Workshop" } });
-    fireEvent.change(next.getByLabelText("Job"), { target: { value: "Outlet replacement" } });
-    fireEvent.change(next.getByLabelText("Description 1"), { target: { value: "Replace an outlet" } });
-    fireEvent.change(next.getByLabelText("Unit price"), { target: { value: "110" } });
-    expect(next.getByRole("status")).toHaveTextContent("$110.00");
-    fireEvent.click(next.getByRole("button", { name: "Save estimate" }));
-    await waitFor(() => expect(posted).toHaveLength(3));
-    expect(posted[2]).toMatchObject({ estimate_id: nextId, customer_name: "Birch Workshop", lines: [{ unit_price: "110.00" }] });
+    expect(posted[1]).toMatchObject({
+      customer_id: "CUST-FLINT", title: "Garage installation",
+      lines: [{ description: "Garage installation labor", qty: "3.5", unit: "hr", unit_price: "95.03", line_total: "332.60" }],
+    });
+    const row = (await screen.findByText("QT-2026-0007")).closest("tr")!;
+    expect(row).toHaveClass("selected");
+    expect(within(row).getByTestId("estimate-invoice-QT-2026-0007")).toBeVisible();
+    expect(screen.queryByTestId("sales-quotes-panel")).toBeNull();
   });
 
   it("previews each asset with the chosen date and posts only the reviewed amounts", async () => {
@@ -2233,7 +2170,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     });
   });
 
-  it("deposits post, estimates become sales orders, farm screens stay uncluttered, herd and loan history show, enterprise P&L shows quantities, and receipts preview", async () => {
+  it("deposits post, estimates are quotes, farm screens stay uncluttered, herd and loan history show, enterprise P&L shows quantities, and receipts preview", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       if (String(input).endsWith("/books/op/books.accounts.list")) return farmAccounts();
@@ -2244,32 +2181,28 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       requests.push({ method, path: url.pathname, search: url.search, body: parsedBody });
 
       if (url.pathname.endsWith("/books/op/books.service.jobs.list")) return jsonResp({ ok: true, data: [] });
-      if (url.pathname.endsWith("/books/op/books.estimates.list")) {
+      if (url.pathname.endsWith("/sales/quotes") && method === "GET") {
         return jsonResp({
           ok: true,
           data: {
-            estimates: [
+            quotes: [
               {
-                estimate_id: "EST-99",
-                date: "2026-05-01",
-                valid_until: "2027-06-01",
-                customer_id: "CUST-1",
-                customer_name: "Cargill Grain",
-                total: "4500.00",
-                estimated_tax: "0.00",
-                status: "open",
-                lines: [{ part_id: "CORN-NO2", description: "No. 2 Corn", quantity: "1000", unit_price: "4.50" }],
+                id: "EST-99", revision: 1, quote_date: "2026-05-01", valid_until: "2027-06-01",
+                customer_id: "CUST-1", offer_buyer: "Cargill Grain", title: "Corn contract", tax_amount: "0.00",
+                status: "sent", lifecycle_status: "sent", converted_invoice_ids: [],
+                lines: [{ line_no: 1, item_id: "CORN-NO2", description: "No. 2 Corn", qty: "1000", unit: "bu", unit_price: "4.50", line_total: "4500.00" }],
               },
               {
-                estimate_id: "EST-EXP",
-                date: "2026-05-01",
-                valid_until: "2026-06-01",
-                customer_id: "CUST-1",
-                customer_name: "Cargill Grain",
-                total: "1200.00",
-                estimated_tax: "0.00",
-                status: "open",
-                lines: [{ part_id: "CORN-NO2", description: "No. 2 Corn", quantity: "300", unit_price: "4.00" }],
+                id: "EST-HAUL", revision: 2, quote_date: "2026-05-01", valid_until: "2027-06-01",
+                customer_id: "CUST-1", offer_buyer: "Cargill Grain", title: "Grain hauling", tax_amount: "0.00",
+                status: "draft", lifecycle_status: "draft", converted_invoice_ids: [],
+                lines: [{ line_no: 1, description: "Hauling to the elevator", qty: "6", unit: "hr", unit_price: "200.00", line_total: "1200.00" }],
+              },
+              {
+                id: "EST-DONE", revision: 1, quote_date: "2026-04-01", valid_until: "2027-06-01",
+                customer_id: "CUST-1", offer_buyer: "Cargill Grain", title: "Spring hauling", tax_amount: "0.00",
+                status: "converted", lifecycle_status: "converted", converted_invoice_ids: ["INV-HAUL-1"],
+                lines: [{ line_no: 1, description: "Hauling", qty: "2", unit: "hr", unit_price: "200.00", line_total: "400.00" }],
               },
             ],
           },
@@ -2462,24 +2395,20 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     expect((requests.find((r) => r.path.endsWith("/migrations/quickbooks"))?.body as Record<string, unknown>).format).toBe("auto");
     qbView.unmount();
 
-    // 3. MoneyInView: Estimate -> Sales Order + Farm Registers Crop-Share 1099-MISC exempt badge
+    // 3. MoneyInView: the customer's estimates are the quotes; service work bills straight to an
+    // invoice, goods go to an order from the quote, and an invoiced estimate says so.
     const miView = renderLiveView(
       "callahan-farm",
       "ag_farm",
       <MoneyInView offlineSync={makeMockOfflineSync()} />,
     );
     fireEvent.click(await screen.findByTestId("tab-money-in-invoices"));
-    const convertSoBtn = await screen.findByTestId("convert-est-so-EST-99");
-    expect(screen.getByTestId("convert-est-so-EST-EXP")).toBeDisabled();
-    fireEvent.click(convertSoBtn);
-    await waitFor(() => {
-      expect(
-        requests.some(
-          (r) =>
-            r.path.endsWith("/ops/estimates/EST-99/convert-to-sales-order") && r.method === "POST",
-        ),
-      ).toBe(true);
-    });
+    expect(await screen.findByTestId("estimate-invoice-EST-HAUL")).toBeVisible();
+    expect(screen.getByText("Revision 2")).toBeVisible();
+    expect(screen.queryByTestId("estimate-invoice-EST-99")).toBeNull();
+    expect(screen.getByTestId("estimate-status-EST-DONE")).toHaveTextContent("Invoiced");
+    expect(screen.queryByText(/Convert → Sales Order/)).toBeNull();
+    expect(requests.some((r) => r.path.includes("convert-to-sales-order"))).toBe(false);
     fireEvent.click(screen.getByTestId("tab-money-in-farm"));
     fireEvent.click(screen.getByTestId("farm-tab-crop-share"));
     await waitFor(() => {
@@ -2540,7 +2469,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     expect(screen.getByLabelText(/Enterprise \/ Field/i)).toBeInTheDocument();
   });
 
-  it("checkbook liability entry and opening balance, paper reconcile PDF, history and reopen, Form 943 with H-2A and reversal, account roles, defaults by kind of company, the 1099 EIN check, the estimate's plant, reports per acre, year lock and navigation hints", async () => {
+  it("checkbook liability entry and opening balance, paper reconcile PDF, history and reopen, Form 943 with H-2A and reversal, account roles, defaults by kind of company, the 1099 EIN check, invoicing an estimate in a non-USD company, reports per acre, year lock and navigation hints", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
@@ -2842,25 +2771,18 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       if (url.pathname.endsWith("/master/companies")) {
         return jsonResp({ ok: true, data: { items: [{ id: "FARM01", version: 1, archived: false, data: { currency: "CAD" } }], total: 1 } });
       }
-      if (url.pathname.endsWith("/master/quotes")) {
-        return jsonResp({ ok: true, data: { items: [{ id: "EST-R3", version: 2, archived: false, data: { id: "EST-R3", status: "sent" } }], total: 1 } });
-      }
       if (url.pathname.endsWith("/books/op/books.service.jobs.list")) return jsonResp({ ok: true, data: [] });
-      if (url.pathname.endsWith("/books/op/books.estimates.list")) {
+      if (url.pathname.endsWith("/sales/quotes") && method === "GET") {
         return jsonResp({
           ok: true,
-          data: [
-            {
-              estimate_id: "EST-R3",
-              customer_id: "CUST-1",
-              customer_name: "Valley Grain",
-              date: "2026-12-10",
-              valid_until: "2027-01-10",
-              total: "6500.00",
-              status: "open",
-              lines: [{ part_id: "CORN-BU", description: "Shelled Corn", quantity: "1000", unit_price: "6.50" }],
-            },
-          ],
+          data: {
+            quotes: [{
+              id: "EST-R3", revision: 1, customer_id: "CUST-1", offer_buyer: "Valley Grain", title: "Harvest hauling",
+              quote_date: "2026-12-10", valid_until: "2027-01-10", tax_amount: "0.00", status: "sent", lifecycle_status: "sent",
+              converted_invoice_ids: [],
+              lines: [{ line_no: 1, description: "Hauling shelled corn", qty: "32.5", unit: "hr", unit_price: "200.00", line_total: "6500.00" }],
+            }],
+          },
         });
       }
       if (url.pathname.endsWith("/finance/dimension-pnl")) {
@@ -3074,27 +2996,12 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       <MoneyInView offlineSync={makeMockOfflineSync()} />,
     );
     fireEvent.click(await screen.findByTestId("tab-money-in-invoices"));
-    const estBtn = await screen.findByTestId("convert-est-so-EST-R3");
+    fireEvent.click(await screen.findByTestId("estimate-invoice-EST-R3"));
     await waitFor(() => {
-      expect(requests.some((r) => r.path.endsWith("/master/plants"))).toBe(true);
+      expect(requests.some((r) => r.path.endsWith("/sales/quotes/EST-R3/invoice") && r.method === "POST")).toBe(true);
     });
-    fireEvent.click(estBtn);
-    await waitFor(() => {
-      expect(
-        requests.some(
-          (r) =>
-            r.path.endsWith("/ops/estimates/EST-R3/convert-to-sales-order") && r.method === "POST",
-        ),
-      ).toBe(true);
-    });
-    const soReq = requests.find(
-      (r) =>
-        r.path.endsWith("/ops/estimates/EST-R3/convert-to-sales-order") && r.method === "POST",
-    )!;
-    expect(soReq.body).toMatchObject({ plant: "P200", currency: "CAD", company: "FARM01" });
-    await waitFor(() => {
-      expect(screen.getByTestId("estimate-status-EST-R3")).toHaveTextContent("Converted");
-    });
+    const invoiceReq = requests.find((r) => r.path.endsWith("/sales/quotes/EST-R3/invoice") && r.method === "POST")!;
+    expect(invoiceReq.body).toMatchObject({ company: "FARM01", invoice_id: expect.stringMatching(/^INV-/) });
 
     fireEvent.click(screen.getByTestId("tab-money-in-farm"));
     fireEvent.click(screen.getByTestId("farm-tab-ccc"));

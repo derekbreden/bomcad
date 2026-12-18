@@ -1229,8 +1229,7 @@ pub(crate) fn extract_document_projections(ev: &EventEnvelope) -> Vec<DocumentPr
         }
 
         // ---- Quotes & Estimates ----
-        "books.estimate_created" | "quote.created"
-        | "rfq.created" => {
+        "quote.created" | "rfq.created" => {
             let doc_id = get_str(p, &["estimate_id", "quote_id", "rfq_id", "id"])
                 .unwrap_or(&ev.aggregate_id)
                 .to_string();
@@ -1241,7 +1240,7 @@ pub(crate) fn extract_document_projections(ev: &EventEnvelope) -> Vec<DocumentPr
                 company,
                 party_id: get_str(p, &["customer_id", "vendor_id"]).map(ToOwned::to_owned),
                 status: Some(get_str(p, &["status"]).unwrap_or("open").to_string()),
-                doc_date: get_str(p, &["date", "created_date"]).map(ToOwned::to_owned),
+                doc_date: get_str(p, &["date", "quote_date", "created_date"]).map(ToOwned::to_owned),
                 due_date: get_str(p, &["valid_until", "due_date"]).map(ToOwned::to_owned),
                 total,
                 balance: total,
@@ -1250,10 +1249,12 @@ pub(crate) fn extract_document_projections(ev: &EventEnvelope) -> Vec<DocumentPr
                 replace_payload: true,
             }]
         }
-        "books.estimate_converted" | "quote.accepted" | "quote.converted" | "quote.expired"
+        "quote.revised" | "quote.sent" | "quote.accepted" | "quote.converted" | "quote.expired"
         | "rfq.awarded" | "rfq.closed" => {
             let status = match et {
-                "books.estimate_converted" | "quote.converted" => "converted",
+                "quote.revised" => "draft",
+                "quote.sent" => "sent",
+                "quote.converted" => "converted",
                 "quote.accepted" => "accepted",
                 "quote.expired" => "expired",
                 "rfq.awarded" => "awarded",

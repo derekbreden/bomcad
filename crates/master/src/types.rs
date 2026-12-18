@@ -11,6 +11,8 @@ use rust_decimal::Decimal;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::customer_document::CustomerDocument;
+
 pub(crate) fn default_true() -> bool {
     true
 }
@@ -1637,6 +1639,9 @@ pub struct QuoteEstimateRecord {
     pub id: String,
     pub company: CompanyCode,
     pub customer_id: CustomerId,
+    /// A revision keeps the quote's number; revisions count up from 1.
+    #[serde(default = "first_revision")]
+    pub revision: u32,
     pub quote_date: NaiveDate,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valid_until: Option<NaiveDate>,
@@ -1661,6 +1666,14 @@ pub struct QuoteEstimateRecord {
     pub approved_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    /// The copy the customer reads, when the quote was written as one: its seller, mailing
+    /// address and, from the no-account tool, the editable copy with every revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer_document: Option<CustomerDocument>,
+}
+
+fn first_revision() -> u32 {
+    1
 }
 
 impl MasterEntity for QuoteEstimateRecord {

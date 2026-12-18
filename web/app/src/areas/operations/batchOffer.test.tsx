@@ -103,7 +103,7 @@ it("uses the quoted setup and cycle rate for a buyer’s new quantity without ex
     evidence:{effectiveDate:"2026-12-01",currentPart:"CLIP",proposedPart:"CLIP",currentQty:"1",proposedQty:"2",unit:"ea",
       reason:"Private", measurement:"", basis:"per assembly", shortages:"", orderImpact:"", workOrders:[], salesOrders:[]},
   };
-  const quote: UnifiedQuoteRow = {id:"Q1",status:"sent",mode:"mutually_exclusive_qty_breaks",source:"sales_quote",
+  const quote: UnifiedQuoteRow = {id:"Q1",status:"sent",mode:"mutually_exclusive_qty_breaks",revision: 1,
     customerId:"C1",customerName:"Northstar",title:"Meter",date:"2026-12-01",totalDisplay:"$138.72",offerKey:"A".repeat(24),
     lines:[],qtyOptions:[{qty:"12",unitPrice:"11.56",setupFee:"0",totalPrice:"138.72",batch:{
       line_no:10,qty:"12",item_id:"METER",unit:"ea",unit_price:"11.56",line_total:"138.72",taxable:true,
@@ -139,7 +139,7 @@ it("prints one offer, requires an explicit choice and rejects switched terms bef
   expect(saved.lines).toMatchObject([{qty:"20",unit_price:"8.00",
     configured_bom_json:{lines:[{part_id:"CLIP",qty_required:"40"},{part_id:"CRATE",qty_required:"1"}]}}]);
   const accepted: UnifiedQuoteRow = {
-    ...saved, source:"sales_quote", customerId:"C1", customerName:"Northstar", title:"Meters", date:"2026-12-01",
+    ...saved, revision: 1, customerId:"C1", customerName:"Northstar", title:"Meters", date:"2026-12-01",
     mode:"mutually_exclusive_qty_breaks", totalDisplay:"$160.00", qtyOptions:saved.qty_options.map(o => ({
       qty:o.qty, unitPrice:o.unit_price, setupFee:o.setup_fee ?? "0", totalPrice:o.total_price, selected:o.selected, batch:o.batch,
     })),

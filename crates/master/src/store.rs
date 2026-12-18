@@ -1950,6 +1950,7 @@ mod tests {
             id: "QT-2026-0001".into(),
             company: co.clone(),
             customer_id: CustomerId::new("CUST-001"),
+            revision: 1,
             quote_date: date(2026, 3, 1),
             valid_until: Some(date(2026, 3, 31)),
             title: "Bearing Hub — Qty 1 / 5 / 10 / 25".into(),
@@ -1986,6 +1987,7 @@ mod tests {
             approval_token: Some("tok_9f8a7b".into()),
             approved_at: None,
             notes: Some("Includes Type III black anodize".into()),
+            customer_document: None,
         };
         let mut q2 = q1.clone();
         q2.status = QuoteStatus::Approved;

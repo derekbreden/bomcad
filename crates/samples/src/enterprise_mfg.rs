@@ -738,6 +738,7 @@ fn build_sample_valve_quote(
         id: "QT-MH-2026-01".into(),
         company: company.clone(),
         customer_id: CustomerId::new("C-NORTHSTAR"),
+        revision: 1,
         quote_date: recent_ytd_date(today, 1),
         valid_until: Some(today + ChronoDuration::days(30)),
         title: "Excavator Boom Proportional Valve Package (SAE-10 / Viton FKM)".into(),
@@ -754,6 +755,7 @@ fn build_sample_valve_quote(
         approval_token: None,
         approved_at: None,
         notes: Some("Priced per 2026 Industrial OEM Price List (PL-MH-OEM-2026). FOB Milwaukee (P100); 350-bar hydrostatic proof test certificates included.".into()),
+        customer_document: None,
     }
 }
 

@@ -3,15 +3,15 @@ use super::*;
 #[test]
 fn a_customer_reply_keeps_the_salesperson_who_sent_the_quote() {
     let db = seed_quote_fixture("QT-1");
-    for (who, status) in [("shari", "sent"), ("sam", "accepted")] {
+    for (who, status, kind) in [("shari", "sent", lifecycle::EV_SENT), ("sam", "accepted", lifecycle::EV_ACCEPTED)] {
         db.append(&[EventEnvelope::new(
             CompanyCode::new("US01"),
             None,
             who,
-            "crm",
-            CRM_QUOTE_LIFECYCLE_AGG,
+            "sales",
+            lifecycle::QUOTE_AGG,
             "QT-1",
-            CRM_EV_QUOTE_LIFECYCLE_CHANGED,
+            kind,
             json!({"quote_id":"QT-1","to_status":status,"customer_po":"PO-91"}),
         )])
         .unwrap();
@@ -73,8 +73,8 @@ fn the_order_uses_the_buyers_po_and_terms_recorded_at_acceptance() {
         is_agent: false,
     };
     db.append(&[EventEnvelope::new(
-        CompanyCode::new("US01"),None,"shari","crm",CRM_QUOTE_LIFECYCLE_AGG,id,
-        CRM_EV_QUOTE_LIFECYCLE_CHANGED,
+        CompanyCode::new("US01"),None,"shari","sales",lifecycle::QUOTE_AGG,id,
+        lifecycle::EV_ACCEPTED,
         json!({"quote_id":id,"to_status":"accepted","customer_po":"PO-91","accepted_terms":{
             "key":"OFFER","seller":"Mill Supply","buyer":"Apex Fabrication","days":14,"currency":"USD"
         }}),
@@ -103,8 +103,8 @@ fn the_order_is_dated_the_day_the_customer_accepted() {
     .unwrap();
     let accepted_at = tuesday.and_hms_opt(12, 0, 0).unwrap().and_utc();
     db.append(&[EventEnvelope::new(
-        CompanyCode::new("US01"), None, "shari", "crm", CRM_QUOTE_LIFECYCLE_AGG, id,
-        CRM_EV_QUOTE_LIFECYCLE_CHANGED,
+        CompanyCode::new("US01"), None, "shari", "sales", lifecycle::QUOTE_AGG, id,
+        lifecycle::EV_ACCEPTED,
         json!({"quote_id": id, "to_status": "accepted", "occurred_at": accepted_at}),
     )]).unwrap();
     let owner = Actor::system_admin("derek");

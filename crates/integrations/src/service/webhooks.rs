@@ -530,7 +530,6 @@ fn ingest_verified_webhook_event(
                                         revenue_account: None,
                                         deduction_expense_account: None,
                                         dimensions: None,
-                                        option_label: None,
                                     })
                                 })
                                 .collect()
@@ -546,7 +545,6 @@ fn ingest_verified_webhook_event(
                             revenue_account: None,
                             deduction_expense_account: None,
                             dimensions: None,
-                            option_label: None,
                         });
                     }
                     let inv_id = format!("SHOP-{order_id}");
@@ -559,7 +557,6 @@ fn ingest_verified_webhook_event(
                             customer_id: cust_id,
                             customer_name: cust_name,
                             estimate_id: None,
-                            selected_option_index: None,
                             customer_po: Some(order_name.clone()),
                             revenue_account: None,
                             lines,

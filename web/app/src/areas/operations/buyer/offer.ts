@@ -64,7 +64,7 @@ export function offerTerms(quote: Quote) {
 }
 
 export function portable(quote: Quote) {
-  return quote.source === "sales_quote" && !!quote.offerKey && !Number(quote.tax) && !!(quote.lines.length || quote.qtyOptions.length);
+  return !quote.customerDocument?.editable_copy && !!quote.offerKey && !Number(quote.tax) && !!(quote.lines.length || quote.qtyOptions.length);
 }
 
 export function changeAllowed(quote: Quote) {
@@ -123,13 +123,11 @@ export function readReply(input: string, quotes: Quote[]): BuyerReply {
   const quote = quotes.find(q => flat(q.id) === match[1] && q.offerKey === match[2]);
   if (!quote || !portable(quote)) {
     const prior = quotes.find(q => flat(q.id) === match[1]);
-    if (prior?.nextQuote) throw Error("This offer was replaced by " + prior.nextQuote + ". Ask for a reply to that revision.");
     if (prior?.convertedSoId) throw Error("This quote is already on order " + prior.convertedSoId + ".");
     if (prior && ["approved","accepted","converted"].includes(prior.status)) throw Error("The customer’s reply was already recorded.");
     throw Error(prior ? "The customer or terms changed. Ask for a new reply to the current offer." :
       "This reply belongs to a different quote. Check the company and the quote number.");
   }
-  if (quote.nextQuote || quote.status === "superseded") throw Error("This offer was replaced. Ask for a reply to the latest revision.");
   if (quote.status === "expired" || (quote.validUntil && quote.validUntil < todayIsoDate())) throw Error("This offer expired. Prepare a new revision before accepting a reply.");
   if (quote.status === "draft") throw Error("Record when you sent " + quote.id + " before reviewing its reply.");
   if (quote.status !== "sent" || quote.convertedSoId) throw Error("This quote is no longer awaiting a reply.");
@@ -184,18 +182,13 @@ export function proposedEntries(reply: BuyerReply): QuoteEntry[] {
 
 type Raw = Record<string,unknown>;
 
+/** A revision of a sample quote under the same number, back to a draft. */
 export function sampleRevision(quotes: Raw[], reply: BuyerReply, draft: Raw) {
   const source = quotes.find(q => q.id === reply.quote.id);
   if (!source || source.status !== "sent" || source.offer_key !== reply.quote.offerKey ||
-      source.customer_id !== draft.customer_id || source.superseded_by_quote_id) {
+      source.customer_id !== draft.customer_id) {
     throw Error("The quote changed. Open the latest offer.");
   }
-  const base = reply.quote.id.replace(/-R[1-9]\d*$/, "");
-  let rev = Number(/-R([1-9]\d*)$/.exec(reply.quote.id)?.[1] || 1) + 1;
-  const next = () => base + "-R" + rev;
-  while (quotes.some(q => q.id === next())) rev++;
-  const id = next();
-  const revision = { ...draft, id, previous_quote_id:source.id, customer_request:describeReply(reply) };
-  const superseded = { ...source, status:"declined", lifecycle_status:"superseded", superseded_by_quote_id:id };
-  return { quote:revision, quotes:[revision, ...quotes.map(q => q === source ? superseded : q)] };
+  const revision = { ...draft, id: source.id, revision: Number(source.revision ?? 1) + 1, customer_request: describeReply(reply) };
+  return { quote: revision, quotes: quotes.map(q => q === source ? revision : q) };
 }

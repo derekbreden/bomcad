@@ -12,7 +12,7 @@ import { ReviewReply } from "./ReviewReply";
 afterEach(cleanup);
 
 const quote: UnifiedQuoteRow = {
-  id: "QT-123", source:"sales_quote", offerKey:newSampleKey(), status:"sent", customerName:"High Plains Supply",
+  id: "QT-123", revision: 1, offerKey:newSampleKey(), status:"sent", customerName:"High Plains Supply",
   customerId:"C1", title:"Seasonal telemetry", date:todayIsoDate(), validUntil:todayIsoDate(30), paymentDays:0,
   mode:"mutually_exclusive_qty_breaks", totalDisplay:"3 quantities", lines:[],
   customerRequest:"PRIVATE-NOTE", buyerNote:"PRIVATE-BUYER",
@@ -80,16 +80,14 @@ it("matches a reply to one unchanged offer and leaves later revisions and other 
   expect(() => readReply(accept,[{...quote,id:"QT-123-R2"}])).toThrow();
 });
 
-it("gives the seller a reviewable proposal and supersedes the sent trial offer once", () => {
+it("gives the seller a reviewable proposal and revises the sent trial offer once", () => {
   const reply = readReply(change,[quote]);
   expect(proposedEntries(reply)).toMatchObject([{unit:"ea",description:"Monitor",quantity:"18",price:"155.00"}]);
   const saved = {id:quote.id, status:"sent", customer_id:"C1", offer_key:quote.offerKey};
   const draft = { customer_id:"C1", status:"draft", offer_key:newSampleKey() };
   const revised = sampleRevision([saved],reply,draft);
-  expect(revised.quotes).toMatchObject([
-    {id:"QT-123-R2",status:"draft",previous_quote_id:"QT-123"},
-    {id:"QT-123",lifecycle_status:"superseded",superseded_by_quote_id:"QT-123-R2"},
-  ]);
+  expect(revised.quotes).toMatchObject([{id:"QT-123",revision:2,status:"draft"}]);
+  expect(revised.quote.customer_request).toContain("QT-123");
   expect(saved.status).toBe("sent");
   expect(() => sampleRevision(revised.quotes, reply, draft)).toThrow();
   expect(() => sampleRevision([saved], reply, {...draft,customer_id:"C2"})).toThrow();
@@ -146,7 +144,7 @@ it("accepts one signed line by message and maps a precise counteroffer to the se
     signed+"\nonly on Monday", dated.replace(todayIsoDate(16),"2026-02-31")]) {
     expect(() => readReply(line,[quote])).toThrow();
   }
-  for (const stale of [{nextQuote:"Q2"}, {status:"expired"}, {offerKey:newSampleKey()}]) {
+  for (const stale of [{status:"draft", revision:2}, {status:"expired"}, {offerKey:newSampleKey()}]) {
     expect(() => readReply(signed,[{...quote,...stale}])).toThrow();
   }
   expect(() => readReply(signed,[quote,{...quote,id:"Q2"}])).toThrow(/more than one quote/);

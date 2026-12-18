@@ -19,8 +19,15 @@ import { ServiceFieldVisits } from "./components/ServiceFieldVisits";
 import { ServiceDrafts } from "./components/ServiceDrafts";
 import { readCustomerDocument, type CustomerDocument, type WorkspaceSalesCustomer } from "./workspaceSalesCopy";
 import { WorkspaceServiceSale } from "../operations/WorkspaceServiceSale";
+import { SalesQuoteEditor } from "../operations/SalesQuoteEditor";
+import type { SalesItem } from "../operations/SalesQuoteModel";
+import { billsAsService, invoiceForQuote, type QuoteToBill } from "./quoteInvoice";
+import { useCatalog } from "../operations/useMaterialRecords";
+import { DrawerModal } from "../../components/DrawerModal";
 import { newGuestSale, type GuestSalesRecord } from "../operations/guest/guestSalesRecord";
 import { savedServiceSalePdf } from "../operations/guest/guestSalesCopy";
+import type { CustomerRecord } from "../../types/domain";
+import "../operations/SalesQuotes.css";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
@@ -66,12 +73,10 @@ import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import { ContactsBookPanel } from "./components/ContactsBookPanel";
 import { FarmRegistersPanel } from "./components/FarmRegistersPanel";
 import {
-  CreateEstimateModal,
   CreateInvoiceModal,
   CreditMemoRmaModal,
   CustomerDepositModal,
   type InvoiceModalInvoiceSummary,
-  type InvoicePrefillFromEstimate,
 } from "./components/InvoiceModals";
 import {
   ServiceCrmPanel,
@@ -133,96 +138,75 @@ function creditMemoActivity(memo: RichInvoiceRow, currency: string) {
   ];
 }
 
-interface LiveEstimateRow {
-  estimate_id: string;
+/** A quote as Money In lists it among the customer's estimates. */
+interface EstimateRow {
+  id: string;
   date: string;
-  valid_until: string;
-  expiry_date?: string;
-  customer_id: string;
-  customer_name: string;
-  customerDocument?: CustomerDocument;
-  total: string;
-  estimated_tax: string;
+  validUntil: string;
+  customerId: string;
+  customerName: string;
+  job: string;
+  total: number;
   status: string;
-  converted_invoice_id?: string;
-  converted_so_id?: string;
-  converted_sales_order_id?: string;
-  lines: Array<{
-    part_id?: string;
-    description: string;
-    quantity: string;
-    unit_price: string;
-    is_service?: boolean;
-  }>;
+  revision: number;
+  orderId?: string;
+  invoiceId?: string;
+  document?: CustomerDocument;
+  /** Work and materials billed straight from the estimate: no part the shop makes or stocks. */
+  service: boolean;
+  bill: QuoteToBill;
 }
 
-export interface EstimateConvertCheckInput {
-  status?: string | null;
-  lifecycle_status?: string | null;
-  valid_until?: string | null;
-  expiry_date?: string | null;
-  converted_so_id?: string | null;
-  converted_sales_order_id?: string | null;
+const text = (value: unknown) => typeof value === "string" && value.trim() ? value.trim() : undefined;
+
+function estimateRows(quotes: Array<Record<string, unknown>>, kinds: ReadonlyMap<string, string | undefined>): EstimateRow[] {
+  const today = todayIsoDate();
+  return quotes.map(quote => {
+    const lines = Array.isArray(quote.lines) ? quote.lines as Array<Record<string, unknown>> : [];
+    const subtotal = lines.reduce((sum, line) => sum + parseDecimal(String(line.line_total ?? "0")), 0);
+    const document = readCustomerDocument(quote.customer_document);
+    const bill: QuoteToBill = {
+      customerName: text(quote.offer_buyer) ?? String(quote.customer_id ?? ""),
+      title: text(quote.title) ?? "",
+      notes: text(quote.notes),
+      tax: String(quote.tax_amount ?? "0"),
+      lines: lines.map(line => ({
+        description: String(line.description ?? ""), qty: String(line.qty ?? "1"), unit: String(line.unit ?? "ea"),
+        unit_price: String(line.unit_price ?? "0"), item_id: text(line.item_id),
+        is_configured_mto: Boolean(line.is_configured_mto), configured_sku: text(line.configured_sku),
+      })),
+      qtyOptions: Array.isArray(quote.qty_options) ? quote.qty_options : [],
+      document,
+    };
+    const validUntil = text(quote.valid_until) ?? "";
+    const lifecycle = text(quote.lifecycle_status) ?? text(quote.status) ?? "draft";
+    const invoiceIds = Array.isArray(quote.converted_invoice_ids) ? quote.converted_invoice_ids as string[] : [];
+    return {
+      id: String(quote.id),
+      date: text(quote.quote_date) ?? "",
+      validUntil,
+      customerId: String(quote.customer_id ?? ""),
+      customerName: bill.customerName,
+      job: bill.title,
+      total: subtotal + parseDecimal(String(quote.tax_amount ?? "0")),
+      status: lifecycle !== "converted" && validUntil && validUntil < today ? "expired" : lifecycle,
+      revision: Number(quote.revision ?? 1),
+      orderId: text(quote.converted_so_id),
+      invoiceId: invoiceIds[0],
+      document,
+      service: billsAsService(bill, kinds),
+      bill,
+    };
+  }).sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id, undefined, { numeric: true }));
 }
 
-const TERMINAL_ESTIMATE_STATUSES = new Set(["converted", "declined", "rejected", "superseded", "expired"]);
-const pickText = (...vals: unknown[]) =>
-  vals.find((v): v is string => typeof v === "string" && v.trim().length > 0)?.trim();
-const isIsoDateBefore = (dateStr: string | null | undefined, todayIso: string) =>
-  /^\d{4}-\d{2}-\d{2}/.test((dateStr ?? "").trim()) && (dateStr ?? "").trim().slice(0, 10) < todayIso;
-
-export function getEstimateConvertBlockReason(
-  est: EstimateConvertCheckInput,
-  todayIso = todayIsoDate(),
-): string | null {
-  const statusLower = String(est.lifecycle_status || est.status || "").trim().toLowerCase();
-  if (statusLower === "converted" || Boolean(pickText(est.converted_so_id, est.converted_sales_order_id))) {
-    return "Already converted to a sales order";
-  }
-  if (statusLower === "declined" || statusLower === "rejected") return "Declined estimate cannot be converted";
-  if (statusLower === "superseded") return "Superseded estimate cannot be converted";
-  if (statusLower === "expired" || isIsoDateBefore(est.valid_until, todayIso) || isIsoDateBefore(est.expiry_date, todayIso)) {
-    return "Expired estimate cannot be converted";
-  }
-  return null;
-}
-
-function resolveEstimateConversionState(
-  est: LiveEstimateRow,
-  masterQuoteData: Record<string, unknown> | undefined,
-  localConvertedSoId: string | undefined,
-  todayIso = todayIsoDate(),
-) {
-  const convertedSoId = pickText(
-    localConvertedSoId, est.converted_so_id, est.converted_sales_order_id,
-    masterQuoteData?.converted_so_id, masterQuoteData?.converted_sales_order_id,
-  );
-  const estLower = est.status.trim().toLowerCase();
-  const masterLower = (pickText(masterQuoteData?.lifecycle_status, masterQuoteData?.status) ?? "").toLowerCase();
-  const effectiveStatus = convertedSoId || estLower === "converted" || masterLower === "converted"
-    ? "converted"
-    : TERMINAL_ESTIMATE_STATUSES.has(estLower) ? estLower
-      : TERMINAL_ESTIMATE_STATUSES.has(masterLower) ? masterLower : est.status.trim() || "open";
-  const validUntil = pickText(est.valid_until, masterQuoteData?.valid_until);
-  const expiryDate = pickText(est.expiry_date, masterQuoteData?.expiry_date);
-  const blockReason = getEstimateConvertBlockReason(
-    { status: effectiveStatus, valid_until: validUntil, expiry_date: expiryDate, converted_so_id: convertedSoId },
-    todayIso,
-  );
-  const statusLower = effectiveStatus.toLowerCase();
-  const isConverted = statusLower === "converted" || Boolean(convertedSoId);
-  const isDeclined = statusLower === "declined" || statusLower === "rejected";
-  const isExpired = blockReason === "Expired estimate cannot be converted";
-  const statusLabel = isConverted
-    ? (convertedSoId ? `Converted (${convertedSoId})` : "Converted")
-    : isExpired ? "Expired" : formatStatusLabel(effectiveStatus);
-  const tone = isConverted || statusLower === "accepted" || statusLower === "approved"
-    ? "ok"
-    : isDeclined ? "err" : isExpired ? "warn" : "neutral";
-  const displayValidUntil = validUntil || expiryDate || "";
-  const validUntilIso = /^\d{4}-\d{2}-\d{2}/.test(displayValidUntil) ? displayValidUntil.slice(0, 10) : "";
-  const requestedShipDate = validUntilIso && validUntilIso >= todayIso ? validUntilIso : todayIso;
-  return { validUntil: displayValidUntil, requestedShipDate, blockReason, isConverted, statusLabel, tone };
+function estimateState(row: EstimateRow) {
+  if (row.orderId) return { label: "Ordered", tone: "ok" };
+  if (row.invoiceId) return { label: "Invoiced", tone: "ok" };
+  if (row.status === "accepted") return { label: "Accepted", tone: "ok" };
+  if (row.status === "declined") return { label: "Declined", tone: "err" };
+  if (row.status === "expired") return { label: "Expired", tone: "warn" };
+  return { label: formatStatusLabel(row.status), tone: "neutral" };
 }
 
 function formatInvoiceSource(inv: Record<string, unknown>, invoiceId: string): string {
@@ -279,38 +263,6 @@ export function extractLiveInvoices(raw: unknown): RichInvoiceRow[] | null {
   });
 }
 
-function extractLiveEstimates(raw: unknown): LiveEstimateRow[] {
-  const list = Array.isArray(raw)
-    ? raw
-    : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).estimates)
-      ? ((raw as Record<string, unknown>).estimates as unknown[])
-      : [];
-  return (list as Array<Record<string, unknown>>).map((e, idx) => ({
-    estimate_id: String(e.estimate_id ?? e.id ?? `EST-${idx + 1}`),
-    date: String(e.date ?? ""),
-    valid_until: String(e.valid_until ?? ""),
-    expiry_date: pickText(e.expiry_date),
-    customer_id: String(e.customer_id ?? "CUST-001"),
-    customer_name: String(e.customer_name ?? e.customer_id ?? "Customer"),
-    customerDocument: readCustomerDocument(e.customer_document),
-    total: String(e.total ?? e.subtotal ?? "0.00"),
-    estimated_tax: String(e.estimated_tax ?? "0.00"),
-    status: String(e.status ?? "open"),
-    converted_invoice_id: pickText(e.converted_invoice_id),
-    converted_so_id: pickText(e.converted_so_id),
-    converted_sales_order_id: pickText(e.converted_sales_order_id),
-    lines: Array.isArray(e.lines)
-      ? (e.lines as Array<Record<string, unknown>>).map((l) => ({
-          part_id: typeof l.part_id === "string" ? l.part_id : "",
-          description: String(l.description ?? ""),
-          quantity: String(l.quantity ?? "1"),
-          unit_price: String(l.unit_price ?? "0.00"),
-          is_service: Boolean(l.is_service),
-        }))
-      : [],
-  }));
-}
-
 const sampleTabs: BooksMoneyInTab[] = ["invoices"];
 
 export function MoneyInView(props: MoneyInViewProps) {
@@ -361,10 +313,6 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
   const isAgFarm = moneyInTabs.includes("farm");
 
   const [subtab, setSubtab] = useState<BooksMoneyInTab>(moneyInTabs[0]);
-  const [convertingEstId, setConvertingEstId] = useState<string | null>(null);
-  const [convertedSoByEstimateId, setConvertedSoByEstimateId] = useState<Record<string, string>>(
-    {},
-  );
   const [previewInvoices, setPreviewInvoices] = useState<RichInvoiceRow[]>(DEMO_INVOICES);
   const [previewRoutes, setPreviewRoutes] = useState<DemoRecurringRoute[]>(DEMO_RECURRING_ROUTES);
   const [cachedOfflineRoutes, setCachedOfflineRoutes] = useState<LiveServiceRouteRaw[]>([]);
@@ -377,6 +325,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
   const showPosting = (date: string, id: string) => { includePosting(date); setPostedInvoiceId(id); };
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [createEstimateOpen, setCreateEstimateOpen] = useState(false);
+  const [focusedEstimateId, setFocusedEstimateId] = useState<string>();
 
   useNavHintListener(() => {
     const search = consumeNavHint(`bomcad.books.receipts.${activeTenant}`);
@@ -395,6 +344,8 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
     if (field && moneyInTabs.includes("visits")) { setFieldVisitId(field); setSubtab("visits"); }
     const visit = consumeNavHint("bomcad.books.focusVisitId");
     if (visit) { setDraftVisitId(visit); setSubtab("invoices"); }
+    const estimate = consumeNavHint("bomcad.books.focusEstimateId");
+    if (estimate) { setFocusedEstimateId(estimate); setSubtab("invoices"); }
     const posted = consumeNavHint("bomcad.books.focusInvoiceId");
     if (posted) {
       const date = consumeNavHint("bomcad.books.invoiceDate");
@@ -410,8 +361,9 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
     workspace: string;
     record: GuestSalesRecord;
     customer?: WorkspaceSalesCustomer;
+    quote?: string;
+    estimate?: boolean;
   }>();
-  const [invoicePrefill, setInvoicePrefill] = useState<InvoicePrefillFromEstimate | null>(null);
   const [depositDrawerOpen, setDepositDrawerOpen] = useState(false);
   const [creditDrawerOpen, setCreditDrawerOpen] = useState(false);
   const [paymentAction, setPaymentAction] = useState<{ invoice: InvoiceModalInvoiceSummary; linkOnly: boolean } | null>(null);
@@ -432,53 +384,40 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
   });
 
   const estimatesQuery = useQuery({
-    queryKey: ["books-estimates", activeTenant],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.estimates.list", {}),
+    queryKey: ["sales-quotes", activeTenant, company],
+    queryFn: () => bomcadApi.listSalesQuotes(activeTenant, { company }),
     enabled: liveAuthenticated,
     retry: false,
   });
-
-  const masterPlantsQuery = useQuery({
-    queryKey: ["master-plants", activeTenant],
-    queryFn: () => bomcadApi.listMaster(activeTenant, "plants", { limit: 50 }),
-    enabled: liveAuthenticated,
+  const catalog = useCatalog<SalesItem>(activeTenant, "items", liveAuthenticated);
+  const quoteCustomers = useQuery({
+    queryKey: ["master", activeTenant, "customers", company],
+    queryFn: () => bomcadApi.listMaster<CustomerRecord>(activeTenant, "customers", { company, limit: 500 }),
+    enabled: liveAuthenticated && createEstimateOpen,
     retry: false,
+    select: data => data.items.filter(row => !row.archived).map(row => ({ ...row.data, id: row.id })),
   });
-
-  const masterQuotesQuery = useQuery({
-    queryKey: ["master-quotes", activeTenant],
-    queryFn: () => bomcadApi.listMaster(activeTenant, "quotes", { limit: 200 }),
-    enabled: liveAuthenticated,
-    retry: false,
-  });
-
-  const masterQuoteById = useMemo(() => {
-    const map = new Map<string, { id: string; version: number; data: Record<string, unknown> }>();
-    for (const item of masterQuotesQuery.data?.items ?? []) {
-      if (!item.archived) map.set(item.id, item);
-    }
-    return map;
-  }, [masterQuotesQuery.data]);
-
-  const resolvedDefaultPlant = useMemo(() => {
-    const active = (masterPlantsQuery.data?.items ?? []).find((p) => !p.archived);
-    if (active?.id) return active.id;
-    const fromData = active?.data?.id ?? active?.data?.plant_id;
-    return typeof fromData === "string" && fromData.trim() ? fromData.trim() : "P100";
-  }, [masterPlantsQuery.data]);
 
   const resolvedCompanyMeta = useCompany();
 
   const service = moneyInTabs.includes("visits");
   const serviceInvoiceEntry = liveAuthenticated && !resolvedCompanyMeta.pending && service && resolvedCompanyMeta.currency === "USD";
   const workspace = activeTenant + ":" + resolvedCompanyMeta.code;
-  const openServiceInvoice = (estimate?: LiveEstimateRow) => {
-    const record = newGuestSale("invoice", estimate?.customerDocument?.editable_copy);
+  const openServiceInvoice = (estimate?: EstimateRow) => {
+    const record = estimate ? invoiceForQuote(estimate.bill, resolvedCompanyMeta.name) : newGuestSale("invoice");
     if (!estimate) record.draft.seller = resolvedCompanyMeta.name;
-    if (estimate) record.draft.customer = estimate.customer_name;
     setServiceInvoice({
-      workspace, record,
-      customer: estimate && { id: estimate.customer_id, name: estimate.customer_name },
+      workspace, record, quote: estimate?.id,
+      customer: estimate && { id: estimate.customerId, name: estimate.customerName },
+    });
+  };
+  const reviseEstimate = (estimate: EstimateRow) => {
+    const copy = estimate.document?.editable_copy;
+    if (!copy) return;
+    setServiceInvoice({
+      workspace, estimate: true,
+      record: { ...copy, draft: { ...copy.draft, customer: estimate.customerName, dueDate: estimate.validUntil || copy.draft.dueDate } },
+      customer: { id: estimate.customerId, name: estimate.customerName },
     });
   };
   const jobs = useJobs((!shop && subtab === "invoices") || (service && (subtab === "batch" || subtab === "visits")));
@@ -513,10 +452,10 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
     ? routesQuery.data.filter(route => route.active !== false && route.cadence !== "once") : undefined, [routesQuery.data]);
   const liveCustomers = useMemo(() => Array.isArray(customersQuery.data)
     ? customersQuery.data.filter(c => c.active !== false && c.properties?.length) : [], [customersQuery.data]);
-  const liveEstimates = useMemo(
-    () => extractLiveEstimates(estimatesQuery.data),
-    [estimatesQuery.data],
-  );
+  const estimates = useMemo(() => {
+    const kinds = new Map((catalog.data ?? []).map(item => [item.id, item.kind]));
+    return estimateRows(estimatesQuery.data?.quotes ?? [], kinds);
+  }, [estimatesQuery.data, catalog.data]);
 
   // Persist live service routes/customers into local offline cache for field crews
   useEffect(() => {
@@ -762,89 +701,30 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
     pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
   };
 
-  const handleDownloadEstimatePdf = async (estimate: LiveEstimateRow) => {
-    const estimateId = estimate.estimate_id;
+  const handleDownloadEstimatePdf = async (estimate: EstimateRow) => {
     try {
-      const pdf = await (savedServiceSalePdf(estimate.customerDocument?.editable_copy) ??
-        bomcadApi.downloadBooksEstimatePdf(activeTenant, estimateId, { company: resolvedCompanyMeta.code }));
-      triggerBlobDownload(pdf.blob, pdf.filename || `${estimateId}.pdf`);
+      const pdf = await (savedServiceSalePdf(estimate.document?.editable_copy) ??
+        bomcadApi.downloadSalesQuotePdf(activeTenant, estimate.id, { company: resolvedCompanyMeta.code }));
+      triggerBlobDownload(pdf.blob, pdf.filename || `${estimate.id}.pdf`);
     } catch (err) {
-      reportApiError(`Download estimate ${estimateId}`, err);
+      reportApiError(`Download estimate ${estimate.id}`, err);
     }
   };
 
-  const handleConvertEstimateToSalesOrder = async (est: LiveEstimateRow) => {
-    const { blockReason, requestedShipDate } = resolveEstimateConversionState(
-      est, masterQuoteById.get(est.estimate_id)?.data, convertedSoByEstimateId[est.estimate_id],
-    );
-    if (blockReason) {
-      pushToast({ tone: "warn", title: `Cannot convert ${est.estimate_id}`, detail: blockReason });
+  /** Bills the estimate's work: reviewed as the customer's invoice where it can be, else posted from the quote. */
+  const makeInvoice = async (estimate: EstimateRow) => {
+    if (resolvedCompanyMeta.currency === "USD") {
+      openServiceInvoice(estimate);
       return;
     }
-    if (!canWriteEstimates) return;
-    const fallbackSoId = `SO-${est.estimate_id.replace(/^EST-?/i, "") || Date.now().toString().slice(-5)}`;
-    const companyCode = resolvedCompanyMeta.code;
-    const currency = resolvedCompanyMeta.currency;
-    const plantId = resolvedDefaultPlant;
-    const conversionLines = (
-      est.lines.length > 0
-        ? est.lines
-        : [
-            {
-              part_id: undefined,
-              description: `From Estimate ${est.estimate_id}`,
-              quantity: "1",
-              unit_price: est.total,
-            },
-          ]
-    ).map((l, idx) => {
-      const rawSku = l.part_id?.trim() ?? "";
-      return {
-        item_id: rawSku && rawSku.toUpperCase() !== "SERVICE" ? rawSku : undefined,
-        description: l.description || `Item ${idx + 1}`,
-        qty: l.quantity || "1",
-        unit_price: parseDecimal(l.unit_price).toFixed(2),
-      };
-    });
-
-    if (!isLiveServerConnected) {
-      setConvertedSoByEstimateId((prev) => ({ ...prev, [est.estimate_id]: fallbackSoId }));
-      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
-      return;
-    }
-
-    setConvertingEstId(est.estimate_id);
+    const invoiceId = `INV-${todayIsoDate().replace(/-/g, "")}-${estimate.id.replace(/[^A-Z0-9]/gi, "").slice(-6)}`;
     try {
-      const res = await bomcadApi.convertBooksEstimateToSalesOrder(activeTenant, est.estimate_id, {
-        company: companyCode,
-        plant: plantId,
-        customer_id: est.customer_id?.trim() || undefined,
-        customer_name: est.customer_name?.trim() || undefined,
-        currency,
-        requested_ship_date: requestedShipDate,
-        customer_po: est.estimate_id,
-        lines: conversionLines,
-      });
-      const createdSoId = res.sales_order?.id || fallbackSoId;
-      const resolvedPlant = res.sales_order?.plant_id || plantId;
-      setConvertedSoByEstimateId((prev) => ({ ...prev, [est.estimate_id]: createdSoId }));
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["sales-orders-readiness", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["master-quotes", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["sales-quotes", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["books-estimates", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["master-items", activeTenant] }),
-      ]);
-      pushToast({
-        tone: "ok",
-        title: `Created Sales Order ${createdSoId}`,
-        detail: `Converted ${est.estimate_id} (${countOf(conversionLines.length, "line")}, plant ${resolvedPlant}, ${currency}) to a confirmed Sales Order.`,
-      });
+      await bomcadApi.invoiceSalesQuote(activeTenant, estimate.id, { company: resolvedCompanyMeta.code, invoice_id: invoiceId });
+      await Promise.all(["books-invoices", "sales-quotes", "statements", "overview"].map(key =>
+        queryClient.invalidateQueries({ queryKey: [key, activeTenant] })));
+      showPosting(todayIsoDate(), invoiceId);
     } catch (err) {
-      reportApiError(`Convert estimate ${est.estimate_id} to Sales Order`, err);
-    } finally {
-      setConvertingEstId(null);
+      reportApiError(`Invoice estimate ${estimate.id}`, err);
     }
   };
 
@@ -1137,7 +1017,6 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
                         openServiceInvoice();
                         return;
                       }
-                      setInvoicePrefill(null);
                       setCreateInvoiceOpen(true);
                     }}
                     data-testid="new-invoice-btn"
@@ -1151,7 +1030,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
                   overflow={[
                     ...(canPostAr && serviceInvoiceEntry ? [{
                       label: "Invoice with catalog or posting details",
-                      onClick: () => { setInvoicePrefill(null); setCreateInvoiceOpen(true); },
+                      onClick: () => setCreateInvoiceOpen(true),
                     }] : []),
                     ...(canWriteEstimates
                       ? [{ label: "New estimate", onClick: () => setCreateEstimateOpen(true), testId: "new-estimate-btn" }]
@@ -1190,10 +1069,10 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
             />
           </div>}
 
-          {!counter && liveEstimates.length > 0 && (
+          {!counter && estimates.length > 0 && (
             <div className="card">
               <div className="card-header">
-                <h2 className="card-title">Customer Estimates ({liveEstimates.length})</h2>
+                <h2 className="card-title">Customer Estimates ({estimates.length})</h2>
               </div>
               <div className="table-wrap">
                 <table className="data-table stack-on-phone">
@@ -1209,70 +1088,48 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
                     </tr>
                   </thead>
                   <tbody>
-                    {liveEstimates.map((est) => {
-                      const document = est.customerDocument;
-                      const { validUntil, blockReason, isConverted, statusLabel, tone } =
-                        resolveEstimateConversionState(
-                          est, masterQuoteById.get(est.estimate_id)?.data, convertedSoByEstimateId[est.estimate_id],
-                        );
-                      const makeInvoice = {
-                        label: document ? "Make invoice" : "Convert → Invoice",
-                        disabled: !canPostAr,
-                        onClick: () => {
-                          if (document?.editable_copy?.kind === "estimate") {
-                            openServiceInvoice(est);
-                            return;
-                          }
-                          setInvoicePrefill({
-                            estimateId: est.estimate_id,
-                            customerId: est.customer_id,
-                            customerName: est.customer_name,
-                            lines: est.lines,
-                            estimatedTax: est.estimated_tax,
-                          });
-                          setCreateInvoiceOpen(true);
-                        },
-                        testId: `convert-est-inv-${est.estimate_id}`,
-                      };
-                      const salesOrder = {
-                        label: convertingEstId === est.estimate_id ? "Creating…" : isConverted ? "Converted" : "Convert → Sales Order",
-                        disabled: convertingEstId === est.estimate_id || Boolean(blockReason) || !canWriteEstimates,
-                        title: blockReason ?? (!canWriteEstimates ? "Sales or AR write permission required to convert estimates" : undefined),
-                        onClick: () => { if (!blockReason && canWriteEstimates) void handleConvertEstimateToSalesOrder(est); },
-                        testId: `convert-est-so-${est.estimate_id}`,
-                      };
-                      const linkedInvoiceId = est.converted_invoice_id;
+                    {estimates.map((est) => {
+                      const { label, tone } = estimateState(est);
+                      const open = !est.orderId && !est.invoiceId && est.status !== "declined";
+                      const view = { label: "View estimate", onClick: () => openRecord("quote", est.id) };
+                      const primary = est.invoiceId ? {
+                        label: "View invoice", onClick: () => showPosting(todayIsoDate(), est.invoiceId!),
+                      } : est.orderId ? {
+                        label: "Open order", onClick: () => openRecord("sales_order", est.orderId!),
+                      } : open && est.service ? {
+                        label: "Make invoice", disabled: !canPostAr, onClick: () => void makeInvoice(est),
+                        testId: `estimate-invoice-${est.id}`,
+                      } : view;
                       return (
-                        <tr key={est.estimate_id}>
-                          <td className="mono" style={{ fontWeight: 700 }}>{est.estimate_id}</td>
-                          <td data-label="Customer">{est.customer_name}
-                            {document?.job && <div className="cell-muted">{document.job}</div>}
+                        <tr key={est.id} className={est.id === focusedEstimateId ? "selected" : undefined}
+                          ref={est.id === focusedEstimateId ? row => row?.scrollIntoView?.({ block: "nearest" }) : undefined}>
+                          <td className="mono" style={{ fontWeight: 700 }}>{est.id}
+                            {est.revision > 1 && <div className="cell-muted">Revision {est.revision}</div>}</td>
+                          <td data-label="Customer">{est.customerName}
+                            {est.job && <div className="cell-muted">{est.job}</div>}
                           </td>
                           <td data-label="Date" className="mono date-cell">{est.date}</td>
-                          <td data-label="Valid Until" className="mono date-cell">{validUntil}</td>
+                          <td data-label="Valid Until" className="mono date-cell">{est.validUntil}</td>
                           <td data-label="Total" className="align-right money">{formatMoney(est.total, resolvedCompanyMeta.currency)}</td>
                           <td data-label="Status">
-                            <span className={`status-signal ${tone}`} data-testid={`estimate-status-${est.estimate_id}`}>
+                            <span className={`status-signal ${tone}`} data-testid={`estimate-status-${est.id}`}>
                               <span className="dot" />
-                              <span>{statusLabel}</span>
+                              <span>{label}</span>
                             </span>
                           </td>
                           <td className="align-right">
                             <RowActionMenu
-                              menuLabel={`Actions for estimate ${est.estimate_id}`}
-                              primary={document ? linkedInvoiceId ? {
-                                label: "View invoice", onClick: () => showPosting(todayIsoDate(), linkedInvoiceId),
-                              } : makeInvoice : salesOrder}
-                              secondary={document ? {
-                                label: "View estimate", onClick: () => openRecord("quote", est.estimate_id),
-                              } : makeInvoice}
+                              menuLabel={`Actions for estimate ${est.id}`}
+                              primary={primary}
+                              secondary={primary === view ? undefined : view}
                               overflow={[
                                 {
                                   label: "Download PDF",
-                                  testId: `estimate-pdf-${est.estimate_id}`,
+                                  testId: `estimate-pdf-${est.id}`,
                                   onClick: () => void handleDownloadEstimatePdf(est),
                                 },
-                                ...(document ? [salesOrder] : []),
+                                ...(open && est.status !== "accepted" && est.document?.editable_copy?.kind === "estimate" && canWriteEstimates
+                                  ? [{ label: "Revise estimate", onClick: () => reviseEstimate(est) }] : []),
                               ]}
                             />
                           </td>
@@ -1306,32 +1163,35 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
 
       {createInvoiceOpen && <CreateInvoiceModal
         open
-        onClose={() => {
-          setCreateInvoiceOpen(false);
-          setInvoicePrefill(null);
-        }}
-        prefill={invoicePrefill}
+        onClose={() => setCreateInvoiceOpen(false)}
         onPosted={includePosting}
         onCreatedPreview={(inv) =>
           setPreviewInvoices((prev) => [{ ...inv, status: "Open" }, ...prev])
         }
       />}
 
-      {serviceInvoice && serviceInvoice.workspace === workspace && canPostAr && <WorkspaceServiceSale
+      {serviceInvoice && serviceInvoice.workspace === workspace && (serviceInvoice.estimate ? canWriteEstimates : canPostAr) && <WorkspaceServiceSale
         key={serviceInvoice.record.id}
         tenant={activeTenant} company={resolvedCompanyMeta.code}
-        record={serviceInvoice.record} customer={serviceInvoice.customer}
+        record={serviceInvoice.record} customer={serviceInvoice.customer} quote={serviceInvoice.quote}
         onClose={() => setServiceInvoice(undefined)}
-        onSaved={record => showPosting(record.draft.date, record.id)}
+        onSaved={record => record.kind === "estimate" ? setFocusedEstimateId(record.id) : showPosting(record.draft.date, record.id)}
       />}
-      <CreateEstimateModal
-        open={createEstimateOpen}
-        onClose={() => setCreateEstimateOpen(false)}
-        currency={resolvedCompanyMeta.currency}
-        company={resolvedCompanyMeta.code}
-        seller={resolvedCompanyMeta.name}
-        onSaved={record => openRecord("quote", record.id)}
-      />
+      <DrawerModal open={createEstimateOpen && canWriteEstimates && liveAuthenticated} onClose={() => setCreateEstimateOpen(false)}
+        title="New estimate" width="xl" testId="create-estimate-drawer">
+        {createEstimateOpen && <SalesQuoteEditor
+          tenant={activeTenant} company={resolvedCompanyMeta.code} source="blank" live
+          service={service} canAddItems={caps.can_write_sales || caps.is_admin}
+          customers={quoteCustomers.data ?? []} items={catalog.data ?? []}
+          saveLabel="Save estimate"
+          onCancel={() => setCreateEstimateOpen(false)}
+          onConfigure={() => navigate("ops.quotes")}
+          onSaved={id => {
+            setCreateEstimateOpen(false);
+            setFocusedEstimateId(id);
+          }}
+        />}
+      </DrawerModal>
 
       {receipt && <ReturnSale receipt={receipt} onClose={() => setReturnId(undefined)}
         onPosted={(day, id, stock) => { setReturned({ id, stock }); showPosting(day, id); }} />}

@@ -88,8 +88,8 @@ impl Shop {
             "mode": "standard_lines", "lines": [line],
         })).await;
         let id = quote["quote"]["id"].as_str().unwrap().to_string();
-        self.post(&format!("/crm/quotes/{id}/send"), json!({ "company": "US01" })).await;
-        self.post(&format!("/crm/quotes/{id}/accept"), json!({
+        self.post(&format!("/sales/quotes/{id}/send"), json!({ "company": "US01" })).await;
+        self.post(&format!("/sales/quotes/{id}/accept"), json!({
             "company": "US01", "customer_po": po, "notes": "Dana Ruiz", "accepted_on": accepted, "utc_offset_minutes": 0,
         })).await;
         let parts = if catalog { json!({}) } else { json!({ "10": "PA-100" }) };
@@ -328,8 +328,8 @@ async fn soda_machines_are_bought_built_under_serials_shipped_billed_and_paid_on
             "unit_price": "1450.00", "line_total": "2900.00", "taxable": true }],
     })).await;
     let id = quote["quote"]["id"].as_str().unwrap().to_string();
-    shop.post(&format!("/crm/quotes/{id}/send"), json!({ "company": "US01" })).await;
-    shop.post(&format!("/crm/quotes/{id}/accept"), json!({
+    shop.post(&format!("/sales/quotes/{id}/send"), json!({ "company": "US01" })).await;
+    shop.post(&format!("/sales/quotes/{id}/accept"), json!({
         "company": "US01", "customer_po": "CM-88", "notes": "Pat Lee", "accepted_on": today, "utc_offset_minutes": 0,
     })).await;
     let award = shop.post(&format!("/sales/quotes/{id}/award"), json!({

@@ -69,7 +69,7 @@ async fn end_to_end_white_label_pdf_and_compliance_packet_routes() {
         "/api/tenants/{tenant}/docs/purchase-order",
         "/api/tenants/{tenant}/docs/bank-reconciliation",
         "/api/tenants/{tenant}/books/checks/{id}/pdf",
-        "/api/tenants/{tenant}/books/estimates/{id}/pdf",
+        "/api/tenants/{tenant}/sales/quotes/{id}/pdf",
         "/api/tenants/{tenant}/ops/work-orders/{id}/pick-list.pdf",
         "/api/tenants/{tenant}/ops/work-orders/{id}/fai.pdf",
         "/api/tenants/{tenant}/ops/work-orders/{id}/coc.pdf",
@@ -537,40 +537,43 @@ async fn end_to_end_white_label_pdf_and_compliance_packet_routes() {
         &router,
         json_req(
             Method::POST,
-            "/api/tenants/docs-mfg/books/op/books.estimates.create",
+            "/api/tenants/docs-mfg/sales/quotes",
             Some(&owner_auth),
             None,
             Some(json!({
                 "company": "MP01",
-                "estimate_id": "EST-2026-07",
-                "date": "2026-04-11",
+                "id": "EST-2026-07",
+                "quote_date": "2026-04-11",
                 "valid_until": "2026-05-11",
                 "customer_id": "CUST-ORB",
-                "customer_name": "Orbital Propulsion Systems",
+                "title": "Impeller rework",
                 "lines": [{
-                    "part_id": "IMP-AERO-9",
-                    "description": "Machined Titanium Impeller",
-                    "quantity": "2",
-                    "unit_price": "1250.00"
+                    "line_no": 1, "item_id": "IMP-AERO-9", "description": "Machined Titanium Impeller",
+                    "qty": "2", "unit": "ea", "unit_price": "1250.00", "line_total": "2500.00"
                 }],
-                "sign_off": { "confirmed": true }
+                "customer_document": {
+                    "seller": "Orbital Machine Works", "job": "Impeller rework", "units": ["ea"],
+                    "address": { "street": "12 Launch Way", "city": "Mojave", "state": "CA", "postal_code": "93501", "country_iso2": "US" }
+                }
             })),
         ),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "{est_resp}");
+    assert_eq!(st, StatusCode::CREATED, "{est_resp}");
     let (st, hdrs, est_pdf) = send(
         &router,
         json_req(
             Method::GET,
-            "/api/tenants/docs-mfg/books/estimates/EST-2026-07/pdf?company=MP01",
+            "/api/tenants/docs-mfg/sales/quotes/EST-2026-07/pdf?company=MP01",
             None,
             Some(&aud_cookie),
             None,
         ),
     )
     .await;
-    assert_valid_inline_pdf(st, &hdrs, &est_pdf, "GET /books/estimates/{id}/pdf");
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hdrs.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("application/pdf"));
+    assert!(est_pdf.starts_with(b"%PDF-"), "GET /sales/quotes/{{id}}/pdf for an estimate");
 
     let (st, hdrs, get_chk_pdf) = send(
         &router,

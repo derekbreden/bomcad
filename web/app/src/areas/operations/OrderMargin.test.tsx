@@ -227,7 +227,7 @@ it("compares the same customer’s earlier batch on shipped units and separates 
   const onOrder = vi.fn(), onQuote = vi.fn();
   renderLive("midwest", "enterprise_mfg", <OrderMargin order={current} history={{
     orders: [current, {...source, customer_id: "OTHER", id: "PRIVATE"}, {...source, id: "EU", currency: "EUR"}, source],
-    quotes: [{id: "Q-11", source: "sales_quote", customerId: sale.customer_id, customerName: "Northstar",
+    quotes: [{id: "Q-11", revision: 1, customerId: sale.customer_id, customerName: "Northstar",
       date: "2026-04-01", status: "declined", title: "Ten valves", totalDisplay: "$720.00", mode: "standard_lines",
       qtyOptions: [], lines: [{item_id: "V1", description: "Valve", line_no: 10, qty: "10", unit_price: "72", unit: "ea",
         configuration_json: {estimated_unit_cost: "29.50"}}]}], onOrder, onQuote,
@@ -268,7 +268,7 @@ it("does not infer profit for an unbilled shipment, an unmatched bid or a change
   expect(unitDifference(known, {...known, product: "OTHER"})).toBeUndefined();
   expect(unitDifference(known, {...known, unit: "set"})).toBeUndefined();
   const quote = {
-    id: "QT-17", source: "sales_quote" as const, customerId: sale.customer_id, customerName: "Northstar",
+    id: "QT-17", revision: 1, customerId: sale.customer_id, customerName: "Northstar",
     date: "2026-04-01", status: "sent", title: "Valve kits", totalDisplay: "$720.00", mode: "standard_lines" as const,
     qtyOptions: [], lines: [{item_id: "V1", description: "Valve", line_no: 10, qty: "10", unit_price: "72", unit: "ea"}],
   };

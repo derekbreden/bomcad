@@ -248,29 +248,7 @@ fn custom_accounts_multi_bank_transfers_partials_credits_overdue_and_two_vendors
     assert!(stmts.cash_flow.reconciles_to_gl);
     assert_eq!(stmts.income_statement.total_revenue, dec("0.00"));
 
-    // Estimate -> non-inventory service invoice + partial payment + customer credit + payment link
-    let est = create_estimate(
-        &reopened,
-        CreateEstimateRequest {
-            estimate_id: "EST-1".into(),
-            date: d(2026, 6, 10),
-            valid_until: Some(d(2026, 6, 30)),
-            customer_id: "CUST-SVC".into(),
-            customer_name: "Service Client".into(),
-            lines: vec![InvoiceLineInput {
-                part_id: "".into(),
-                description: "CAD consulting (10 hrs)".into(),
-                quantity: dec("10"),
-                unit_price: dec("100.00"),
-                is_service: true,
-            }],
-            estimated_tax: Some(dec("0.00")),
-            sign_off: owner(),
-        },
-    )
-    .unwrap();
-    assert_eq!(est.total, dec("1000.00"));
-
+    // Non-inventory service invoice + partial payment + customer credit + payment link
     create_customer_invoice(
         &reopened,
         CreateInvoiceRequest {
@@ -279,9 +257,15 @@ fn custom_accounts_multi_bank_transfers_partials_credits_overdue_and_two_vendors
             due_date: Some(d(2026, 6, 20)),
             customer_id: "CUST-SVC".into(),
             customer_name: "Service Client".into(),
-            estimate_id: Some("EST-1".into()),
+            estimate_id: None,
             revenue_account: None,
-            lines: est.lines,
+            lines: vec![InvoiceLineInput {
+                part_id: "".into(),
+                description: "CAD consulting (10 hrs)".into(),
+                quantity: dec("10"),
+                unit_price: dec("100.00"),
+                is_service: true,
+            }],
             tax_amount: Some(dec("0.00")),
             tax_note: "Exempt B2B service".into(),
             sign_off: owner(),

@@ -1,7 +1,4 @@
 use axum::http::StatusCode;
-use bomcad_sales::orders_service::estimate_convert::{
-    ConvertEstimateToSalesOrderRequest, convert_estimate_to_sales_order,
-};
 use bomcad_sales::orders_service::fulfillment::{
     CancelSalesOrderRequest, RescheduleSalesOrderRequest, ShipSalesOrderRequest, cancel_order,
     reschedule_order, ship_order,
@@ -13,8 +10,11 @@ use bomcad_sales::orders_service::margin::{
 };
 use bomcad_sales::orders_service::pickup::{PickupRequest, STAFF_NOTE_LIMIT, hold_order, pick_up_order};
 use bomcad_sales::orders_service::quotes::{
-    AwardSalesQuoteRequest, CreateSalesQuoteRequest, ListSalesQuotesQuery, QuotePdfQuery,
-    award_quote, create_quote, evaluate_quote_matrix, list_quotes, render_quote_pdf_bytes,
+    AwardSalesQuoteRequest, CreateSalesQuoteRequest, InvoiceQuoteLine, InvoiceQuoteRequest,
+    ListSalesQuotesQuery, QuoteActionRequest, QuoteLineOverrideInput, QuotePdfQuery,
+    QuoteRevisionsQuery, ReviseQuoteRequest, accept_quote, award_quote, create_quote,
+    evaluate_quote_matrix, expire_quote, invoice_quote, list_quotes, quote_revisions,
+    render_quote_pdf_bytes, revise_quote, send_quote,
 };
 use bomcad_sales::orders_service::{SalesOrdersCaller, SalesOrdersError};
 use serde::Deserialize;
@@ -38,11 +38,6 @@ pub struct SalesOrderIdPath {
 #[derive(Debug, Deserialize)]
 pub struct QuoteIdPath {
     pub id: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct EstimateIdPath {
-    pub estimate_id: String,
 }
 
 fn sales_caller(ctx: &TenantContext) -> SalesOrdersCaller<'_> {
@@ -77,6 +72,12 @@ impl QuerySchema for ListSalesQuotesQuery {
 }
 
 impl QuerySchema for QuotePdfQuery {
+    fn query_params(reg: &mut SchemaRegistry) -> Vec<QueryParamSpec> {
+        vec![qp_str(reg, "company"), qp_i32(reg, "utc_offset_minutes")]
+    }
+}
+
+impl QuerySchema for QuoteRevisionsQuery {
     fn query_params(reg: &mut SchemaRegistry) -> Vec<QueryParamSpec> {
         vec![qp_str(reg, "company"), qp_i32(reg, "utc_offset_minutes")]
     }
@@ -217,6 +218,7 @@ impl ApiSchema for CreateSalesQuoteRequest {
                 ("qty_options", Vec::<JsonValue>::schema(r), false),
                 ("tax_amount", JsonValue::schema(r), false),
                 ("notes", String::schema(r), false),
+                ("customer_document", JsonValue::schema(r), false),
             ])
         })
     }
@@ -242,23 +244,57 @@ impl ApiSchema for AwardSalesQuoteRequest {
     }
 }
 
-impl ApiSchema for ConvertEstimateToSalesOrderRequest {
-    fn schema(reg: &mut SchemaRegistry) -> JsonValue {
-        reg.register("ConvertEstimateToSalesOrderRequest", |r| {
-            object_schema(vec![
-                ("company", String::schema(r), false),
-                ("plant", String::schema(r), false),
-                ("customer_id", String::schema(r), false),
-                ("customer_name", String::schema(r), false),
-                ("utc_offset_minutes", i32::schema(r), false),
-                ("currency", String::schema(r), false),
-                ("requested_ship_date", String::schema(r), false),
-                ("customer_po", String::schema(r), false),
-                ("lines", Vec::<JsonValue>::schema(r), false),
-            ])
-        })
-    }
-}
+impl_object_schema!(QuoteLineOverrideInput, "QuoteLineOverrideInput", {
+    "item_id": Option<String> => opt,
+    "description": String,
+    "qty": JsonValue,
+    "unit": Option<String> => opt,
+    "unit_price": JsonValue,
+    "taxable": bool => opt,
+});
+
+impl_object_schema!(ReviseQuoteRequest, "ReviseQuoteRequest", {
+    "utc_offset_minutes": Option<i32> => opt,
+    "offer_key": Option<String> => opt,
+    "customer_request": Option<String> => opt,
+    "proposed_lines": Option<Vec<JsonValue>> => opt,
+    "company": Option<String> => opt,
+    "title": Option<String> => opt,
+    "notes": Option<String> => opt,
+    "valid_until": Option<String> => opt,
+    "tax_amount": JsonValue => opt,
+    "lines": Option<Vec<QuoteLineOverrideInput>> => opt,
+    "reason": Option<String> => opt,
+});
+
+impl_object_schema!(QuoteActionRequest, "QuoteActionRequest", {
+    "utc_offset_minutes": Option<i32> => opt,
+    "offer_key": Option<String> => opt,
+    "company": Option<String> => opt,
+    "recipient_email": Option<String> => opt,
+    "customer_po": Option<String> => opt,
+    "selected_qty": JsonValue => opt,
+    "notes": Option<String> => opt,
+    "reason": Option<String> => opt,
+    "accepted_on": Option<chrono::NaiveDate> => opt,
+});
+
+impl_object_schema!(InvoiceQuoteLine, "InvoiceQuoteLine", {
+    "description": String,
+    "quantity": JsonValue,
+    "unit_price": JsonValue,
+});
+
+impl_object_schema!(InvoiceQuoteRequest, "InvoiceQuoteRequest", {
+    "utc_offset_minutes": Option<i32> => opt,
+    "company": Option<String> => opt,
+    "invoice_id": String,
+    "date": Option<chrono::NaiveDate> => opt,
+    "due_date": Option<chrono::NaiveDate> => opt,
+    "lines": Option<Vec<InvoiceQuoteLine>> => opt,
+    "tax_amount": JsonValue => opt,
+    "customer_document": JsonValue => opt,
+});
 
 impl QuerySchema for MarginQuery {
     fn query_params(reg: &mut SchemaRegistry) -> Vec<QueryParamSpec> {
@@ -518,13 +554,63 @@ pub async fn get_sales_quote_pdf(
     Ok(BinaryReply::new("application/pdf", filename, bytes).inline())
 }
 
-pub async fn post_convert_estimate_to_sales_order(
+pub async fn post_invoice_sales_quote(
     ctx: TenantContext,
-    PathParams(path): PathParams<EstimateIdPath>,
-    JsonBody(body): JsonBody<ConvertEstimateToSalesOrderRequest>,
+    PathParams(path): PathParams<QuoteIdPath>,
+    JsonBody(body): JsonBody<InvoiceQuoteRequest>,
 ) -> ApiCreatedResult<JsonValue> {
-    let outcome = convert_estimate_to_sales_order(&ctx.db, sales_caller(&ctx), &path.estimate_id, body)
+    let tenant_dir = ctx.tenant_dir()?;
+    let outcome = invoice_quote(&ctx.db, &tenant_dir, sales_caller(&ctx), &path.id, body)
         .map_err(map_sales_err)?;
     let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
+}
+
+pub async fn get_sales_quote_revisions(
+    ctx: TenantContext,
+    PathParams(path): PathParams<QuoteIdPath>,
+    QueryParams(query): QueryParams<QuoteRevisionsQuery>,
+) -> ApiResult<JsonValue> {
+    let outcome =
+        quote_revisions(&ctx.db, sales_caller(&ctx), &path.id, query).map_err(map_sales_err)?;
+    Ok(ApiOk::ok(outcome.data).with_tenant(ctx.tenant()))
+}
+
+pub async fn post_revise_sales_quote(
+    ctx: TenantContext,
+    PathParams(path): PathParams<QuoteIdPath>,
+    OptionalJsonBody(body): OptionalJsonBody<ReviseQuoteRequest>,
+) -> ApiResult<JsonValue> {
+    let outcome =
+        revise_quote(&ctx.db, sales_caller(&ctx), &path.id, body).map_err(map_sales_err)?;
+    Ok(ApiOk::ok(outcome.data).with_tenant(ctx.tenant()))
+}
+
+pub async fn post_send_sales_quote(
+    ctx: TenantContext,
+    PathParams(path): PathParams<QuoteIdPath>,
+    OptionalJsonBody(body): OptionalJsonBody<QuoteActionRequest>,
+) -> ApiResult<JsonValue> {
+    let outcome = send_quote(&ctx.db, sales_caller(&ctx), &path.id, body).map_err(map_sales_err)?;
+    Ok(ApiOk::ok(outcome.data).with_tenant(ctx.tenant()))
+}
+
+pub async fn post_accept_sales_quote(
+    ctx: TenantContext,
+    PathParams(path): PathParams<QuoteIdPath>,
+    OptionalJsonBody(body): OptionalJsonBody<QuoteActionRequest>,
+) -> ApiResult<JsonValue> {
+    let outcome =
+        accept_quote(&ctx.db, sales_caller(&ctx), &path.id, body).map_err(map_sales_err)?;
+    Ok(ApiOk::ok(outcome.data).with_tenant(ctx.tenant()))
+}
+
+pub async fn post_expire_sales_quote(
+    ctx: TenantContext,
+    PathParams(path): PathParams<QuoteIdPath>,
+    OptionalJsonBody(body): OptionalJsonBody<QuoteActionRequest>,
+) -> ApiResult<JsonValue> {
+    let outcome =
+        expire_quote(&ctx.db, sales_caller(&ctx), &path.id, body).map_err(map_sales_err)?;
+    Ok(ApiOk::ok(outcome.data).with_tenant(ctx.tenant()))
 }

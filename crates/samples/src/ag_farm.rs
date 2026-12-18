@@ -428,7 +428,6 @@ pub(crate) fn seed_ag_farm_workspace(
             customer_id: "C-MARKET".to_string(),
             customer_name: "Great Lakes Harvest Market".to_string(),
             estimate_id: None,
-            selected_option_index: None,
             customer_po: None,
             revenue_account: Some("4120".to_string()),
             lines: vec![InvoiceLineV2 {
@@ -440,7 +439,6 @@ pub(crate) fn seed_ag_farm_workspace(
                 revenue_account: Some("4120".to_string()),
                 deduction_expense_account: None,
                 dimensions: Some(orchard_576_bu_dims),
-                option_label: None,
             }],
             dimensions: Some(orchard_dims.clone()),
             tax_amount: Some(Decimal::ZERO),
@@ -569,7 +567,6 @@ pub(crate) fn seed_ag_farm_workspace(
             customer_id: "C-MARKET".to_string(),
             customer_name: "Great Lakes Harvest Market".to_string(),
             estimate_id: None,
-            selected_option_index: None,
             customer_po: None,
             revenue_account: Some("4120".to_string()),
             lines: vec![
@@ -587,7 +584,6 @@ pub(crate) fn seed_ag_farm_workspace(
                             .with_custom("physical_qty", "216")
                             .with_custom("unit", "bu"),
                     ),
-                    option_label: None,
                 },
                 InvoiceLineV2 {
                     part_id: "CIDER-GAL".to_string(),
@@ -603,7 +599,6 @@ pub(crate) fn seed_ag_farm_workspace(
                             .with_custom("physical_qty", "160")
                             .with_custom("unit", "gal"),
                     ),
-                    option_label: None,
                 },
             ],
             dimensions: Some(orchard_dims.clone()),
@@ -622,7 +617,6 @@ pub(crate) fn seed_ag_farm_workspace(
             customer_id: "C-CIDERY".to_string(),
             customer_name: "Northshore Craft Bottling Co.".to_string(),
             estimate_id: None,
-            selected_option_index: None,
             customer_po: None,
             revenue_account: Some("4120".to_string()),
             lines: vec![InvoiceLineV2 {
@@ -639,7 +633,6 @@ pub(crate) fn seed_ag_farm_workspace(
                         .with_custom("physical_qty", "1650")
                         .with_custom("unit", "gal"),
                 ),
-                option_label: None,
             }],
             dimensions: Some(cider_dims),
             tax_amount: Some(Decimal::ZERO),

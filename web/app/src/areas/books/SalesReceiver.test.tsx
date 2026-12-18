@@ -6,7 +6,7 @@ import { peekNavHint } from "../../lib/navHints";
 import { openReceiver } from "../../receive/opening";
 import { ReceiveWork } from "../../receive/ReceiveWork";
 import { newGuestSale, reviewGuestSale, type GuestSalesRecord } from "../operations/guest/guestSalesRecord";
-import { workspaceSalesRequest } from "./workspaceSalesCopy";
+import { estimateQuoteRequest, invoiceRequest } from "./workspaceSalesCopy";
 
 const navigate = vi.fn();
 vi.mock("../../state/AppStateContext", () => ({
@@ -46,27 +46,33 @@ function sale() {
   } });
 }
 
-async function bringIn(record: GuestSalesRecord, saved?: GuestSalesRecord, books: { id: string; data: Record<string, unknown> }[] = [
+type Item = { id: string; data: Record<string, unknown> };
+
+async function bringIn(record: GuestSalesRecord, saved?: GuestSalesRecord, books: Item[] = [
   { id: "CUST-HAWTHORN", data: { name: "Hawthorn Homes" } },
   { id: "CUST-HAWTHORN-LLC", data: { name: "Hawthorn Homes LLC" } },
-]) {
-  const savedPayload = saved && workspaceSalesRequest(saved, "WEST", {
-    id: "CUST-HAWTHORN-LLC", name: "Hawthorn Homes LLC",
-  }).payload;
+], items: Item[] = []) {
+  const earlier = { id: "CUST-HAWTHORN-LLC", name: "Hawthorn Homes LLC" };
+  const quote = saved?.kind === "estimate" &&
+    { ...estimateQuoteRequest(saved, "WEST", earlier.id), offer_buyer: earlier.name };
+  const invoice = saved?.kind === "invoice" && invoiceRequest(saved, "WEST", earlier);
   const posted = vi.fn();
   const fetch = vi.fn(async (url: string, options?: RequestInit) => {
     const path = String(url).split("?")[0];
+    const writing = options?.method === "POST";
     let data: unknown = {};
     if (path.endsWith("/master/companies")) {
       data = { items: [{ id: "WEST", archived: false, data: { legal_name: "Marigold Electric", currency: "USD" } }] };
-    } else if (path.endsWith("/books.estimates.list")) {
-      data = saved?.kind === "estimate" ? [savedPayload] : [];
+    } else if (path.endsWith("/sales/quotes") && !writing) {
+      data = { quotes: quote ? [quote] : [] };
     } else if (path.endsWith("/books.invoices.list")) {
-      data = { invoices: saved?.kind === "invoice" ? [savedPayload] : [] };
-    } else if (path.endsWith("/master/customers")) {
+      data = { invoices: invoice ? [invoice] : [] };
+    } else if (path.endsWith("/master/customers") && !writing) {
       data = { items: books };
-    } else if (path.endsWith("/books.estimates.create") || path.endsWith("/books.invoices.create")) {
-      posted(JSON.parse(String(options?.body)));
+    } else if (path.endsWith("/master/items")) {
+      data = { items };
+    } else if (writing) {
+      posted(path.replace(/^.*\/tenants\/[^/]+/, ""), JSON.parse(String(options?.body)));
     }
     return new Response(JSON.stringify({ ok: true, data }), { headers: { "Content-Type": "application/json" } });
   });
@@ -80,17 +86,13 @@ async function bringIn(record: GuestSalesRecord, saved?: GuestSalesRecord, books
   return { posted, fetch };
 }
 
-it("uses a saved customer only after selection and keeps the record the PDF carries", async () => {
+it("uses a saved customer only after selection, saves the estimate as a quote and stays in Money In", async () => {
   const estimate = sale();
   const { posted, fetch } = await bringIn(estimate);
   expect(screen.getByRole("dialog", { name: "Bring in an estimate" })).toBeVisible();
   await screen.findByRole("option", { name: "Hawthorn Homes" });
-  const picker = screen.getByLabelText("Customer in Books");
+  const picker = screen.getByLabelText("Customer");
   expect(picker).toHaveValue("");
-  const guestCustomer = workspaceSalesRequest(estimate, "WEST").payload.customer_id;
-  const invoice = reviewGuestSale(newGuestSale("invoice", estimate));
-  expect(workspaceSalesRequest(invoice, "WEST").payload.customer_id).toBe(guestCustomer);
-  expect(guestCustomer).not.toBe("CUST-HAWTHORN");
   expect(fetch.mock.calls.some(([url]) => String(url).includes("/master/customers?company=WEST"))).toBe(true);
 
   fireEvent.change(picker, { target: { value: "CUST-HAWTHORN-LLC" } });
@@ -98,13 +100,15 @@ it("uses a saved customer only after selection and keeps the record the PDF carr
   expect(picker).toHaveValue("");
   fireEvent.change(picker, { target: { value: "CUST-HAWTHORN-LLC" } });
   fireEvent.click(screen.getByRole("button", { name: "Save estimate" }));
-  await waitFor(() => expect(posted).toHaveBeenCalledWith(expect.objectContaining({
+  await waitFor(() => expect(posted).toHaveBeenCalledWith("/sales/quotes", expect.objectContaining({
+    id: estimate.id,
     company: "WEST",
     customer_id: "CUST-HAWTHORN-LLC",
-    customer_name: "Hawthorn Homes LLC",
+    title: "Garage outlet",
     customer_document: expect.objectContaining({ editable_copy: estimate }),
   })));
-  await waitFor(() => expect(peekNavHint("bomcad.sales.focusQuoteId")).toBe(estimate.id));
+  await waitFor(() => expect(navigate).toHaveBeenCalledWith("books.money-in"));
+  expect(peekNavHint("bomcad.books.focusEstimateId")).toBe(estimate.id);
   expect(screen.queryByRole("dialog")).toBeNull();
 });
 
@@ -120,14 +124,15 @@ it.each(["estimate", "invoice"] as const)("keeps the customer from an earlier %s
   expect(submit).toBeDisabled();
   fireEvent.click(screen.getByRole("button", { name: "Use Hawthorn Homes LLC" }));
   fireEvent.click(submit);
-  await waitFor(() => expect(posted).toHaveBeenCalledWith(expect.objectContaining({
-    customer_id: "CUST-HAWTHORN-LLC",
-    customer_name: "Hawthorn Homes LLC",
-    estimate_id: estimate.id,
-  })));
   if (next.kind === "invoice") {
+    await waitFor(() => expect(posted).toHaveBeenCalledWith(`/sales/quotes/${estimate.id}/invoice`,
+      expect.objectContaining({ invoice_id: next.id, customer_document: expect.objectContaining({ editable_copy: next }) })));
     await waitFor(() => expect(navigate).toHaveBeenCalledWith("books.money-in"));
     expect(peekNavHint("bomcad.books.focusInvoiceId")).toBe(next.id);
+  } else {
+    await waitFor(() => expect(posted).toHaveBeenCalledWith("/sales/quotes", expect.objectContaining({
+      id: estimate.id, customer_id: "CUST-HAWTHORN-LLC",
+    })));
   }
 });
 
@@ -153,5 +158,29 @@ it("finds the customer at the estimate's address, and only there", async () => {
   ]);
   expect(await screen.findByText("Customer at this address")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Save estimate" }));
-  await waitFor(() => expect(posted).toHaveBeenCalledWith(expect.objectContaining({ customer_id: "CUST-HAWTHORN-2" })));
+  await waitFor(() => expect(posted).toHaveBeenCalledWith("/sales/quotes", expect.objectContaining({ customer_id: "CUST-HAWTHORN-2" })));
+});
+
+it("makes a new customer of a name and address nobody in the workspace has, and names catalog parts", async () => {
+  const estimate = reviewGuestSale({ ...sale(), draft: { ...sale().draft,
+    address: { street: "12 Oak Street", city: "Springfield", state: "IL", postalCode: "62704" },
+    lines: [
+      { description: "Install outlet", unit: "hr", quantity: "2", unitPrice: "90" },
+      { description: "GFCI outlet", unit: "ea", quantity: "1", unitPrice: "24" },
+    ] } });
+  const { posted } = await bringIn(estimate, undefined, [], [
+    { id: "GFCI-20A", data: { id: "GFCI-20A", sku: "GFCI-20A", name: "GFCI outlet", base_unit: "ea", kind: "purchased" } },
+  ]);
+  expect(await screen.findByText("GFCI-20A")).toBeVisible();
+  await screen.findByRole("button", { name: "Save estimate" });
+  await waitFor(() => expect(screen.getByRole("button", { name: "Save estimate" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "Save estimate" }));
+  await waitFor(() => expect(posted).toHaveBeenCalledWith("/master/customers", expect.objectContaining({
+    id: "CUST-HAWTHORN-HOMES", name: "Hawthorn Homes",
+    billing_address: expect.objectContaining({ street: "12 Oak Street", postal_code: "62704" }),
+  })));
+  await waitFor(() => expect(posted).toHaveBeenCalledWith("/sales/quotes", expect.objectContaining({
+    customer_id: "CUST-HAWTHORN-HOMES",
+    lines: [expect.not.objectContaining({ item_id: expect.anything() }), expect.objectContaining({ item_id: "GFCI-20A" })],
+  })));
 });

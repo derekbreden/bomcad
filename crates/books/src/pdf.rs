@@ -6,22 +6,18 @@
 
 use bomcad_docs_pdf::{
     Align, BadgeStyle, CellContent, DocumentMeta, PageSize, PartyAddress, PdfDocument,
-    QtyBreakTier, QuoteKind, QuoteLineItem, QuotePdfDoc, QuotePricing, TableColumn, TableRow,
-    format_amount, format_unit_price, render_quote_pdf,
+    TableColumn, TableRow, format_amount, format_unit_price,
 };
 use bomcad_erp_core::{CompanyBranding, ErpError, ErpResult, EventFilter, EventStore, Qty, Unit};
 use bomcad_finance::ReceivableAction;
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
-use crate::builds_sales::{
-    BooksInvoice, CustomerDocument, EstimateMode, InvoiceLineInput, InvoiceLineV2,
-    list_customer_invoices, list_estimates,
-};
+use crate::builds_sales::{BooksInvoice, InvoiceLineInput, list_customer_invoices};
 use crate::crm_service::{list_route_visits, list_service_customers, service_location};
 use crate::types::round_ccy;
 use crate::vault::BooksWorkspace;
-use bomcad_master::{CustomerRecord, ListQuery, MasterStore, PostalAddress};
+use bomcad_master::{CustomerDocument, CustomerRecord, ListQuery, MasterStore, PostalAddress};
 
 /// Returns `true` ONLY for genuine public HTTPS live payment URLs.
 ///
@@ -328,105 +324,6 @@ fn render_receipt(ws: &BooksWorkspace, invoice: &BooksInvoice, gift: bool) -> Er
         doc.draw_card(seller, &contact[1..]);
     }
     doc.finish().map_err(|e| ErpError::Storage(e.to_string()))
-}
-
-/// Prints a customer estimate as the record holds it: its lines or quantity options, its
-/// estimated tax, and the customer's contact details and terms when Books has the customer on file.
-pub fn render_estimate_pdf(ws: &BooksWorkspace, estimate_id: &str) -> ErpResult<(String, Vec<u8>)> {
-    let est = list_estimates(ws)?
-        .into_iter()
-        .find(|e| e.estimate_id == estimate_id.trim())
-        .ok_or_else(|| ErpError::NotFound(format!("estimate '{estimate_id}' not found")))?;
-    let (party, terms_days) = customer_on_file(
-        ws,
-        &est.customer_id,
-        &est.customer_name,
-        est.customer_document.as_ref(),
-    );
-
-    let lines: Vec<InvoiceLineV2> = if est.line_details.is_empty() {
-        est.lines.iter().cloned().map(Into::into).collect()
-    } else {
-        est.line_details.clone()
-    };
-    let part_code = |l: &InvoiceLineV2| Some(l.part_id.trim().to_string()).filter(|p| !p.is_empty());
-    let pricing = match est.mode {
-        EstimateMode::Standard => QuotePricing::LineItems {
-            lines: lines
-                .iter()
-                .enumerate()
-                .map(|(idx, l)| QuoteLineItem {
-                    line_no: u32::try_from(idx + 1).unwrap_or(u32::MAX),
-                    item_code: part_code(l),
-                    description: l.description.clone(),
-                    quantity: l.quantity,
-                    unit: est.customer_document.as_ref()
-                        .map_or_else(String::new, |document| document.unit(idx).to_string()),
-                    unit_price: l.unit_price,
-                    taxable: false,
-                })
-                .collect(),
-            tax_rate_pct: None,
-            tax_amount: est.estimated_tax,
-            discount_amount: Decimal::ZERO,
-        },
-        EstimateMode::QtyBreaks => QuotePricing::QtyBreakMatrix {
-            part_number: lines.first().and_then(part_code),
-            part_description: lines.first().map(|l| l.description.clone()).unwrap_or_default(),
-            revision: None,
-            material_spec: None,
-            finish_spec: None,
-            setup_nre_amount: None,
-            setup_nre_note: None,
-            tiers: est
-                .option_totals
-                .iter()
-                .map(|o| QtyBreakTier {
-                    quantity: o.quantity,
-                    unit_price: o.unit_price,
-                    setup_nre_fee: Decimal::ZERO,
-                    lead_time: None,
-                    notes: Some(o.option_label.clone()).filter(|l| !l.trim().is_empty()),
-                })
-                .collect(),
-        },
-    };
-
-    let revision = est.customer_document.as_ref().and_then(CustomerDocument::revision_number);
-    let doc = QuotePdfDoc {
-        kind: QuoteKind::Estimate,
-        quote_number: revision.map_or_else(|| est.estimate_id.clone(), |number| {
-            format!("{} · Revision {number}", est.estimate_id)
-        }),
-        quote_date: est.date,
-        valid_until: Some(est.valid_until),
-        currency: ws.currency(),
-        branding: customer_document_branding(ws, est.customer_document.as_ref()),
-        customer: party,
-        service_or_property_address: None,
-        project_title: est.customer_document.as_ref()
-            .map(|document| document.job.clone()).filter(|job| !job.trim().is_empty()),
-        payment_terms: terms_days.map(bomcad_docs_pdf::payment_terms_label),
-        pricing,
-        scope_notes: est.customer_document.as_ref()
-            .map(|document| document.notes.lines().map(str::to_owned).collect())
-            .unwrap_or_default(),
-        terms_and_conditions: Vec::new(),
-        include_acceptance_signature: true,
-        page_size_a4: false,
-    };
-    let filename = match &est.customer_document {
-        Some(document) => {
-            let customer: String = est.customer_name.chars().take(64).collect();
-            let job: String = document.job.chars().take(64).collect();
-            let version = revision.map_or_else(String::new, |number| format!("-revision-{number}"));
-            [customer, job, est.estimate_id + &version].into_iter()
-                .filter(|text| !text.is_empty()).collect::<Vec<_>>().join("-")
-        }
-        None => format!("estimate-{}", est.estimate_id),
-    };
-    let bytes = render_quote_pdf(&doc).map_err(|e| ErpError::Storage(format!("estimate PDF error: {e}")))?;
-    Ok((filename, bytes))
 }
 
 fn customer_document_branding(ws: &BooksWorkspace, document: Option<&CustomerDocument>) -> CompanyBranding {
@@ -843,9 +740,8 @@ mod tests {
 
     use super::*;
     use crate::builds_sales::{
-        CreateEstimateV2Request, CreateInvoiceRequest, CreateInvoiceV2Request, EstimateMode,
-        InvoiceLineInput, PaymentLinkRequest, create_customer_invoice, create_estimate,
-        create_payment_link,
+        CreateInvoiceRequest, CreateInvoiceV2Request, InvoiceLineInput, PaymentLinkRequest,
+        create_customer_invoice, create_payment_link,
     };
     use crate::crm_service::{UpsertServiceCustomerRequest, upsert_service_customer};
     use crate::types::ActionSignOff;
@@ -1253,7 +1149,7 @@ mod tests {
         assert!(live_text.contains("Pay Online: https://pay.heartlandprecision.com/inv/INV-2026-501"));
     }
     #[test]
-    fn an_estimate_prints_as_an_estimate_from_its_record() {
+    fn an_invoice_prints_the_service_customers_billing_address() {
         let tmp = TempDir::new().unwrap();
         let ws = BooksWorkspace::create_blank(
             tmp.path().join("vault"),
@@ -1299,44 +1195,6 @@ mod tests {
             },
         )
         .unwrap();
-        create_estimate(
-            &ws,
-            CreateEstimateV2Request {
-                estimate_id: "EST-1042".into(),
-                date: nd(2026, 4, 2),
-                valid_until: Some(nd(2026, 5, 2)),
-                customer_id: "CUST-OAKRIDGE".into(),
-                customer_name: "Oakridge Dental Plaza".into(),
-                mode: EstimateMode::Standard,
-                lines: vec![InvoiceLineInput {
-                    part_id: String::new(),
-                    description: "Spring hardwood mulch refresh (8 cu yd)".into(),
-                    quantity: dec("1"),
-                    unit_price: dec("1280.00"),
-                    is_service: true,
-                }
-                .into()],
-                estimated_tax: Some(dec("0.00")),
-                customer_document: None,
-                sign_off: ActionSignOff::owner_confirmed("dana"),
-            },
-        )
-        .unwrap();
-
-        let (_, pdf) = render_estimate_pdf(&ws, "EST-1042").expect("render estimate");
-        let text = extract_pdf_text(&pdf);
-        assert!(text.contains("ESTIMATE"), "{text}");
-        assert!(!text.contains("QUOTATION"), "{text}");
-        assert!(text.contains("EST-1042"), "{text}");
-        assert!(text.contains("Oakridge Dental Plaza"), "{text}");
-        assert!(text.contains("1250 Commerce Pkwy, Suite 200"), "{text}");
-        assert!(text.contains("Madison, WI 53711"), "{text}");
-        assert!(text.contains("facilities@oakridgedental.example"), "{text}");
-        assert!(text.contains("Net 15"), "{text}");
-        assert!(text.contains("1,280.00"), "{text}");
-        assert!(text.contains("This estimate is valid through 2026-05-02"), "{text}");
-        assert!(render_estimate_pdf(&ws, "EST-MISSING").is_err());
-
         let request: CreateInvoiceV2Request = CreateInvoiceRequest {
                 invoice_id: "INV-1042".into(),
                 date: nd(2026, 4, 20),
@@ -1365,70 +1223,5 @@ mod tests {
         assert!(!text.contains("(SERVICE)"), "{text}");
         assert!(!text.contains("(ITEM)"), "{text}");
         assert!(text.contains("(DESCRIPTION)"), "{text}");
-    }
-
-    #[test]
-    fn an_estimate_written_in_the_estimate_tool_prints_the_address_it_was_written_to() {
-        let tmp = TempDir::new().unwrap();
-        let ws = BooksWorkspace::create_blank(
-            tmp.path().join("vault"),
-            CreateCompanyRequest {
-                company_code: "RAY".into(),
-                legal_name: "Ray's Electric".into(),
-                currency: Currency::USD,
-                fiscal_year_start_month: 1,
-                linked_cad_project: None,
-                tax_id: None,
-                street: None,
-                city: None,
-                state: None,
-                postal_code: None,
-                country_iso2: "US".into(),
-            },
-        )
-        .unwrap();
-        let id = "EST-20261217-0A1B2C3D";
-        create_estimate(
-            &ws,
-            CreateEstimateV2Request {
-                estimate_id: id.into(),
-                date: nd(2026, 12, 17),
-                valid_until: Some(nd(2027, 1, 16)),
-                customer_id: format!("GUEST-{id}"),
-                customer_name: "Maria Russo".into(),
-                mode: EstimateMode::Standard,
-                lines: vec![InvoiceLineInput {
-                    part_id: String::new(),
-                    description: "EV charger on a 50 A circuit".into(),
-                    quantity: dec("1"),
-                    unit_price: dec("1450.00"),
-                    is_service: true,
-                }
-                .into()],
-                estimated_tax: Some(dec("0.00")),
-                customer_document: Some(CustomerDocument {
-                    seller: "Ray's Electric".into(),
-                    job: "EV charger".into(),
-                    notes: String::new(),
-                    units: vec![Unit::Ea],
-                    address: Some(PostalAddress {
-                        street: "210 Elm St".into(),
-                        city: "Rye".into(),
-                        state: "NY".into(),
-                        postal_code: "10580".into(),
-                        country_iso2: "US".into(),
-                        ..Default::default()
-                    }),
-                    editable_copy: None,
-                }),
-                sign_off: ActionSignOff::owner_confirmed("ray"),
-            },
-        )
-        .unwrap();
-        let (_, pdf) = render_estimate_pdf(&ws, id).unwrap();
-        let text = extract_pdf_text(&pdf);
-        assert!(text.contains("Maria Russo"), "{text}");
-        assert!(text.contains("210 Elm St"), "{text}");
-        assert!(text.contains("Rye, NY 10580"), "{text}");
     }
 }

@@ -38,8 +38,8 @@ function acceptChoice(raw: Record<string, unknown>, quantity?: string) {
 
 function checkAccepted(client: QueryClient, tenant: string, company: string, quote: UnifiedQuoteRow, plant: string, requested: string) {
   const stored = client.getQueryData<{quotes:{id:string; status:string; customer_id:string; qty_options?:QuoteQtyBreakOption[];
-    superseded_by_quote_id?:string; converted_so_id?:string; offer_key?:string}[]}>(["sales-quotes", tenant, company])?.quotes.find(q => q.id === quote.id);
-  if (stored?.superseded_by_quote_id || stored?.converted_so_id || stored?.status === "expired") {
+    converted_so_id?:string; offer_key?:string}[]}>(["sales-quotes", tenant, company])?.quotes.find(q => q.id === quote.id);
+  if (stored?.converted_so_id || stored?.status === "expired") {
     throw Error("This offer has closed. Open the latest quote.");
   }
   const fixedDate = acceptedShipDate(quote);
@@ -72,7 +72,7 @@ export function recordSampleQuote(client: QueryClient, tenant: string, company: 
   if (expected) {
     const current = client.getQueryData<{quotes:Record<string,unknown>[]}>(["sales-quotes", tenant, company])?.quotes.find(q => q.id === id);
     if (!current || current.offer_key !== expected || (status === "approved" && current.status !== "sent") ||
-        (status === "sent" && current.status !== "draft") || current.superseded_by_quote_id) {
+        (status === "sent" && current.status !== "draft")) {
       throw Error("The quote changed. Open the latest offer before recording this reply.");
     }
   }

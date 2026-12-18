@@ -97,8 +97,7 @@ pub fn execute_books_op(
         Some(&[Permission::PostInvoice, Permission::PostJournal])
     } else if matches!(
         op_trimmed,
-        "books.estimates.create"
-            | "books.service.customers.upsert"
+        "books.service.customers.upsert"
             | "books.service.routes.upsert"
             | "books.service.visits.schedule"
             | "books.service.visits.cancel_return"

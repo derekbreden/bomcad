@@ -4607,11 +4607,10 @@ mod tests {
         record_opening_balances, record_transfer, set_account_active,
     };
     use crate::builds_sales::{
-        CreateEstimateV2Request, CreateInvoiceV2Request, EstimateMode,
-        InvoiceLineV2, ProcessorPayoutRequest, ProcessorSettlementItem,
+        CreateInvoiceV2Request, InvoiceLineV2, ProcessorPayoutRequest, ProcessorSettlementItem,
         RecordCustomerCreditV2Request, RecordCustomerPaymentV2Request, RmaRestockInput,
-        create_customer_invoice, create_estimate, list_estimates,
-        record_customer_credit, record_customer_payment, record_processor_payout,
+        create_customer_invoice, record_customer_credit, record_customer_payment,
+        record_processor_payout,
     };
     use crate::dispatch::dispatch_json;
     use crate::purchasing::{
@@ -4847,7 +4846,6 @@ mod tests {
                 customer_id: "C-CARGILL".into(),
                 customer_name: "Cargill Grain".into(),
                 estimate_id: None,
-                selected_option_index: None,
                 customer_po: Some("TICKET-8841".into()),
                 revenue_account: None,
                 lines: vec![
@@ -4860,7 +4858,6 @@ mod tests {
                         revenue_account: Some("4000".into()),
                         deduction_expense_account: None,
                         dimensions: Some(DimensionTags::new().with_enterprise("corn")),
-                        option_label: None,
                     },
                     InvoiceLineV2 {
                         part_id: "".into(),
@@ -4871,7 +4868,6 @@ mod tests {
                         revenue_account: None,
                         deduction_expense_account: Some("6330".into()),
                         dimensions: Some(DimensionTags::new().with_enterprise("corn")),
-                        option_label: None,
                     },
                     InvoiceLineV2 {
                         part_id: "".into(),
@@ -4882,7 +4878,6 @@ mod tests {
                         revenue_account: None,
                         deduction_expense_account: Some("6330".into()),
                         dimensions: Some(DimensionTags::new().with_enterprise("corn")),
-                        option_label: None,
                     },
                 ],
                 dimensions: None,
@@ -5119,7 +5114,7 @@ mod tests {
     }
 
     #[test]
-    fn quantity_breaks_payments_returns_and_reopening_survive_together() {
+    fn invoices_payments_returns_and_reopening_survive_together() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = new_vault(tmp.path(), "SHOP2", "Precision Shop & Service LLC");
 
@@ -5159,65 +5154,28 @@ mod tests {
             Some(AccountCode::from("6350"))
         );
 
-        // 4. `qty_breaks` estimate (Qty 1 / 5 / 10 NEVER summed!) + auto-copy + multi-convert + mixed product+NRE!
-        let q_est = create_estimate(
-            &ws,
-            CreateEstimateV2Request {
-                estimate_id: "EST-QTY-1".into(),
-                date: d(2026, 5, 5),
-                valid_until: None,
-                customer_id: "C-AERO".into(),
-                customer_name: "Aero Robotics".into(),
-                mode: EstimateMode::QtyBreaks,
-                lines: vec![
-                    InvoiceLineV2 {
-                        part_id: "GIZMO-PRO".into(),
-                        description: "Qty 1 tier".into(),
-                        quantity: dec("1"),
-                        unit_price: dec("500.00"),
-                        is_service: false,
-                        revenue_account: Some("4000".into()),
-                        deduction_expense_account: None,
-                        dimensions: None,
-                        option_label: Some("Qty 1".into()),
-                    },
-                    InvoiceLineV2 {
-                        part_id: "GIZMO-PRO".into(),
-                        description: "Qty 10 tier".into(),
-                        quantity: dec("10"),
-                        unit_price: dec("350.00"),
-                        is_service: false,
-                        revenue_account: Some("4000".into()),
-                        deduction_expense_account: None,
-                        dimensions: None,
-                        option_label: Some("Qty 10".into()),
-                    },
-                ],
-                estimated_tax: None,
-                customer_document: None,
-                sign_off: owner(),
-            },
-        )
-        .unwrap();
-        assert_eq!(q_est.subtotal, dec("0.00"), "qty_breaks must NOT sum mutually exclusive tiers!");
-        assert_eq!(q_est.total, dec("0.00"));
-        assert_eq!(q_est.option_totals.len(), 2);
-        assert_eq!(q_est.option_totals[1].extended_total, dec("3500.00"));
-
-        // Auto-copy option 0 from EST-QTY-1 -> INV-AERO-1, plus second partial invoice INV-AERO-2 (mixed product + NRE!)
+        // 4. Two invoices to one customer, the second mixing product and NRE.
         let inv1 = create_customer_invoice(
             &ws,
             CreateInvoiceV2Request {
                 invoice_id: "INV-AERO-1".into(),
                 date: d(2026, 5, 8),
                 due_date: None,
-                customer_id: "CUST-001".into(),
-                customer_name: "Customer".into(),
-                estimate_id: Some("EST-QTY-1".into()),
-                selected_option_index: Some(0),
+                customer_id: "C-AERO".into(),
+                customer_name: "Aero Robotics".into(),
+                estimate_id: None,
                 customer_po: Some("PO-AERO-77".into()),
                 revenue_account: None,
-                lines: vec![], // auto-copied!
+                lines: vec![InvoiceLineV2 {
+                    part_id: "GIZMO-PRO".into(),
+                    description: "Gizmo Pro".into(),
+                    quantity: dec("1"),
+                    unit_price: dec("500.00"),
+                    is_service: false,
+                    revenue_account: Some("4000".into()),
+                    deduction_expense_account: None,
+                    dimensions: None,
+                }],
                 dimensions: None,
                 tax_amount: None,
                 tax_note: String::new(),
@@ -5237,8 +5195,7 @@ mod tests {
                 due_date: None,
                 customer_id: "C-AERO".into(),
                 customer_name: "Aero Robotics".into(),
-                estimate_id: Some("EST-QTY-1".into()),
-                selected_option_index: None,
+                estimate_id: None,
                 customer_po: Some("PO-AERO-77".into()),
                 revenue_account: None,
                 lines: vec![
@@ -5251,7 +5208,6 @@ mod tests {
                         revenue_account: Some("4000".into()),
                         deduction_expense_account: None,
                         dimensions: None,
-                        option_label: None,
                     },
                     InvoiceLineV2 {
                         part_id: "".into(),
@@ -5262,7 +5218,6 @@ mod tests {
                         revenue_account: Some("4300".into()),
                         deduction_expense_account: None,
                         dimensions: None,
-                        option_label: None,
                     },
                 ],
                 dimensions: None,
@@ -5273,17 +5228,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(inv2.grand_total, dec("1100.00"));
-
-        // Verify estimate tracks BOTH converted invoices without overwriting!
-        let est_after = list_estimates(&ws)
-            .unwrap()
-            .into_iter()
-            .find(|e| e.estimate_id == "EST-QTY-1")
-            .unwrap();
-        assert_eq!(
-            est_after.converted_invoice_ids,
-            vec!["INV-AERO-1".to_string(), "INV-AERO-2".to_string()]
-        );
 
         // 5. Customer payment with tip -> 2250 Crew Tips Payable + 1120 Undeposited Funds!
         record_customer_payment(
@@ -7368,7 +7312,6 @@ mod tests {
                 customer_id: "C-ELEV".into(),
                 customer_name: "Heartland Elevator".into(),
                 estimate_id: None,
-                selected_option_index: None,
                 customer_po: None,
                 revenue_account: None,
                 lines: vec![InvoiceLineV2 {
@@ -7380,7 +7323,6 @@ mod tests {
                     revenue_account: Some("4120".into()),
                     deduction_expense_account: None,
                     dimensions: None,
-                    option_label: None,
                 }],
                 dimensions: None,
                 tax_amount: None,
@@ -7540,7 +7482,6 @@ mod tests {
                 customer_id: "C-ELEV".into(),
                 customer_name: "Heartland Elevator".into(),
                 estimate_id: None,
-                selected_option_index: None,
                 customer_po: None,
                 revenue_account: None,
                 lines: vec![InvoiceLineV2 {
@@ -7552,7 +7493,6 @@ mod tests {
                     revenue_account: Some("4120".into()),
                     deduction_expense_account: None,
                     dimensions: None,
-                    option_label: None,
                 }],
                 dimensions: None,
                 tax_amount: None,
