@@ -12,8 +12,7 @@ use bomcad_erp_core::{
     Actor, BusinessCalendar, CompanyCode, CompanyProfile, CompliancePack, CostCenter, Currency,
     CustomerId, ErpOrigin, EventStore, FiscalPeriod, FxTable, InvoiceKind, JournalEntry,
     JournalLine, LotId, Money, PartId, PartyTaxInfo, PlantId, PlantProfile, Qty, Revision, Role,
-    SerialNo, SqliteWalServerStore, StorageLocation, TaxInvoice, TaxInvoiceLine, Unit, VendorId,
-    WbsId, accounts,
+    SerialNo, StorageLocation, TaxInvoice, TaxInvoiceLine, Unit, VendorId, WbsId, accounts,
 };
 use bomcad_eto::{
     BillingMilestone, BomLineMaturity, CreateEtoProjectInput, EtoProject, MilestoneBillingInput,
@@ -42,6 +41,7 @@ use bomcad_ops::{
     OperationConfirmationInput, OpsEngine, Routing, RoutingId, RoutingOperation, WorkCenter,
     WorkCenterId, WorkCenterKind, WorkOrder, WorkOrderId,
 };
+use bomcad_platform_db::TenantDb;
 use bomcad_procure::{
     AllocationBasis, GoodsReceiptLineInput, GoodsReceiptRequest, LandedCostCharge,
     LandedCostPostingContext, LandedCostTargetLine, LandedCostType, MatchTolerance, PoLine,
@@ -1486,15 +1486,15 @@ fn run_month_end_close(
 }
 
 /// Executes the full 12-Month Fiscal-Year VoltTrack Motion Systems Digital Twin Simulation,
-/// writing all CAD `.mesh` files, `bomcad.toml`, `parts.json`, ACID `server.sqlite`,
-/// validated `compliance/*` artifacts, `sap/s4/*.csv` & `sap/b1/*.csv` extracts, and
-/// canonical `state/erp_state.json`.
+/// writing all CAD `.mesh` files, `bomcad.toml`, `parts.json`, the year's records in
+/// `fiscal-year.sqlite`, validated `compliance/*` artifacts, `sap/s4/*.csv` & `sap/b1/*.csv`
+/// extracts, and canonical `state/erp_state.json`.
 pub fn run_simulation(config: &SimulationConfig) -> Result<SimulationReport> {
     let out_dir = &config.out_dir;
     let fy = config.fiscal_year;
     fs::create_dir_all(out_dir).with_context(|| format!("create {}", out_dir.display()))?;
 
-    let sqlite_path = out_dir.join("server.sqlite");
+    let sqlite_path = out_dir.join("fiscal-year.sqlite");
     for suffix in ["", "-wal", "-shm"] {
         let p = Path::new(&format!("{}{}", sqlite_path.display(), suffix)).to_path_buf();
         if p.exists() {
@@ -1504,7 +1504,7 @@ pub fn run_simulation(config: &SimulationConfig) -> Result<SimulationReport> {
 
     let cad = generate_cad_and_project_files(out_dir)?;
 
-    let store = SqliteWalServerStore::open(&sqlite_path)
+    let store = TenantDb::open(&sqlite_path)
         .with_context(|| format!("open {}", sqlite_path.display()))?;
     let actor = admin_actor();
     let finance = FinanceEngine::new(WRITER);

@@ -532,7 +532,7 @@ pub fn generate_and_validate_compliance_bundle(
     });
 
     // =========================================================================
-    // 7. German GoBD / GDPdU Full Fiscal-Year Audit Export from LIVE DE01 server.sqlite events
+    // 7. German GoBD / GDPdU full fiscal-year audit export from DE01's posted events
     // =========================================================================
     let gobd_record = generate_de_gobd_package(&comp_dir, &de_pack, store, input.fiscal_year)?;
     records.push(gobd_record);
@@ -1463,7 +1463,7 @@ fn generate_de_gobd_package(
 ) -> Result<ComplianceRecord> {
     let de01 = CompanyCode::from("DE01");
 
-    // Extract ALL real posted DE01 JournalEntries from server.sqlite
+    // Every posted DE01 journal entry in the store
     let je_events = store
         .query(&EventFilter {
             company: Some(de01.clone()),
@@ -1484,7 +1484,7 @@ fn generate_de_gobd_package(
         "DE01 must have posted journal entries before generating GoBD export"
     );
 
-    // Extract ALL real DE01 StockMovements from server.sqlite
+    // Every DE01 stock movement in the store
     let stock_events = store
         .query(&EventFilter {
             company: Some(de01.clone()),
