@@ -41,7 +41,7 @@ struct DeepLinkRouterTests {
         #expect(DeepLinkRouter.parseHash("#books/money_out") == .books(.moneyOut))
         #expect(DeepLinkRouter.parseHash("#books/money_in") == .books(.moneyIn))
         #expect(DeepLinkRouter.parseHash("#books/banking") == .books(.banking))
-        #expect(DeepLinkRouter.parseHash("#books/builds_close") == .books(.buildsClose))
+        #expect(DeepLinkRouter.parseHash("#books/assets_tax") == .books(.assetsTax))
         #expect(DeepLinkRouter.parseHash("#books/unknown?vault=secret") == .books(.review))
 
         #expect(DeepLinkRouter.parseHash("#overview") == .operations(.overview))

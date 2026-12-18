@@ -207,15 +207,12 @@ const ROUTE_ALIAS_MAP: Record<string, DestinationId> = {
   "books.assets-tax": "books.assets-tax",
   "books/assets-tax": "books.assets-tax",
   "books/assets_tax": "books.assets-tax",
-  "books/builds-close": "books.assets-tax",
-  "books/builds_close": "books.assets-tax",
   "books/assets": "books.assets-tax",
   "books/assets-loans": "books.assets-tax",
   "books/assets_loans": "books.assets-tax",
   "books/loans": "books.assets-tax",
   "assets-tax": "books.assets-tax",
   "assets-loans": "books.assets-tax",
-  "builds-close": "books.assets-tax",
 };
 
 const ROUTE_NAV_HINTS: Record<string, Record<string, string>> = {
