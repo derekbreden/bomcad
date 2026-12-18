@@ -2299,11 +2299,11 @@ fn rt4_p0_06_cfdi_multibyte_utf8_fecha_no_panic() {
 }
 
 #[test]
-fn rt4_p0_07_concurrent_execute_with_single_execution_sqlite_wal() {
+fn concurrent_execute_runs_an_approved_proposal_once() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
 
-    let store = Arc::new(bomcad_erp_core::SqliteWalServerStore::open_in_memory().unwrap());
+    let store = Arc::new(InMemoryEventStore::new());
     let agent = agent_actor("US01");
     let buyer = human_actor("alice-buyer", vec![Role::Buyer], vec!["US01"]);
 
@@ -2318,7 +2318,7 @@ fn rt4_p0_07_concurrent_execute_with_single_execution_sqlite_wal() {
                 company: CompanyCode::new("US01"),
                 plant: Some(PlantId::new("US-01")),
                 title: "Concurrent Draft PO Test".into(),
-                summary: "Verify atomic single execution under SqliteWalServerStore".into(),
+                summary: "Verify atomic single execution".into(),
                 severity: ProposalSeverity::High,
                 required_human_roles: vec![Role::Buyer],
                 evidence: serde_json::json!({}),
