@@ -70,6 +70,7 @@ test("two urgent valves ship while the backorder keeps the remaining production"
 
   try {
     await server.authenticatePage(page, "#midwest/operations/orders");
+    await expect(id("so-row-" + original)).toBeVisible();
     await page.goto(orderPage(original));
     const initial = await diagnostics(original);
     const deadline = initial.order.requested_date!;
@@ -213,6 +214,7 @@ test("an earlier backorder cannot ship late production or count the same valves 
     });
 
     await server.authenticatePage(page, "#midwest/operations/orders");
+    await expect(page.getByTestId("so-row-" + child)).toBeVisible();
     await page.goto(orderPage(child));
     const detail = page.getByTestId("sales-order-detail-panel");
     await expect(detail.getByText("14 available for this order", { exact: true })).toBeVisible();
