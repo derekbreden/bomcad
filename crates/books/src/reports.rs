@@ -4608,7 +4608,7 @@ mod tests {
     };
     use crate::builds_sales::{
         CreateInvoiceV2Request, InvoiceLineV2, ProcessorPayoutRequest, ProcessorSettlementItem,
-        RecordCustomerCreditV2Request, RecordCustomerPaymentV2Request, RmaRestockInput,
+        RecordCustomerCreditRequest, RecordCustomerPaymentV2Request, RmaRestockInput,
         create_customer_invoice, record_customer_credit, record_customer_payment,
         record_processor_payout,
     };
@@ -5249,7 +5249,7 @@ mod tests {
         // Service credit to 4300, quarantine restock to 1340 and a cash refund.
         let crn = record_customer_credit(
             &ws,
-            RecordCustomerCreditV2Request {
+            RecordCustomerCreditRequest {
                 credit_id: "CRN-RMA-1".into(),
                 date: d(2026, 5, 12),
                 customer_id: "C-AERO".into(),
@@ -5269,6 +5269,7 @@ mod tests {
                 }),
                 refund_from_account: Some("1100".into()),
                 sign_off: owner(),
+                ..Default::default()
             },
         )
         .unwrap();

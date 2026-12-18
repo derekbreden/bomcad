@@ -3,13 +3,13 @@ mod receipt;
 pub use receipt::ReceiptReturn;
 pub(crate) use apply::apply_customer_credit;
 pub(super) use apply::{open_credit, stage_credit};
+pub(in crate::builds_sales) use receipt::ReturnStock;
 
+use super::returns::{Shelving, warranty_account};
 use super::*;
-use crate::accounts::{BooksAccount, account_input, prepare_account};
-use bomcad_erp_core::{Actor, EventId, InMemoryEventStore};
+use crate::accounts::{BooksAccount, account_input};
+use bomcad_erp_core::InMemoryEventStore;
 use bomcad_finance::FinanceEngine;
-use bomcad_ledger::inventory_service::default_plant_for_company;
-use bomcad_master::ItemRecord;
 use bomcad_platform_db::TenantDb;
 use sha2::{Digest, Sha256};
 
@@ -19,20 +19,49 @@ pub(super) struct IssuedCredit {
     pub invoice: BooksInvoice,
 }
 
-pub fn record_customer_credit(
-    ws: &BooksWorkspace,
-    req: impl Into<RecordCustomerCreditV3Request>,
-) -> ErpResult<BooksInvoice> {
-    record_customer_credit_v3(ws, req.into())
+/// Goods a return authorization in Sales already put back in stock. A credit for them links to
+/// the authorization and names them, and shelves nothing again.
+#[derive(Debug, Clone)]
+pub struct AuthorizedReturn {
+    pub rma_id: String,
+    /// The item returned, when the authorization's goods are one item.
+    pub part_id: Option<String>,
+    pub quantity: Decimal,
 }
 
-/// Returned goods with no shelf of their own go where received goods go: the company's first
-/// plant, in its MAIN location.
-fn company_plant(ws: &BooksWorkspace) -> ErpResult<PlantId> {
-    match ws.tenant_db() {
-        Some(db) => default_plant_for_company(db, ws.company()).map_err(|e| ErpError::Validation(e.to_string())),
-        None => Ok(PlantId::new(format!("{}-01", ws.company().as_str()))),
+/// Records a customer credit memo, refund, return or no-charge exchange, signed off by the person
+/// recording it.
+pub fn record_customer_credit(
+    ws: &BooksWorkspace,
+    req: RecordCustomerCreditRequest,
+) -> ErpResult<BooksInvoice> {
+    let actor = req
+        .sign_off
+        .require_confirmed(ws.company(), "books.invoices.credit")?;
+    issue(ws, &actor, req, None, |_| Ok(None))
+}
+
+/// Credits the goods a return authorization received. `record` writes the authorization's own
+/// account of the credit, and both are committed together or not at all.
+pub fn credit_authorized_return(
+    ws: &BooksWorkspace,
+    actor: &Actor,
+    req: RecordCustomerCreditRequest,
+    returned: &AuthorizedReturn,
+    record: impl FnOnce(&BooksInvoice) -> ErpResult<EventEnvelope>,
+) -> ErpResult<BooksInvoice> {
+    if req.rma_restock.is_some()
+        || req.source_receipt_id.is_some()
+        || req.is_warranty_exchange
+        || req.scrap_returned_unit
+        || req.replacement_part_id.is_some()
+    {
+        return Err(ErpError::Validation(format!(
+            "Return {} is already back in stock. Credit it without restocking or exchanging it.",
+            returned.rma_id
+        )));
     }
+    issue(ws, actor, req, Some(returned), |invoice| record(invoice).map(Some))
 }
 
 fn nonempty(value: &Option<String>) -> Option<&str> {
@@ -76,13 +105,13 @@ fn prior_issue(
 
 /// A return can settle an invoice, move stock, and ship a replacement. Each step sees
 /// the preceding entries, but no one can see the return until every step succeeds.
-pub fn record_customer_credit_v3(
+fn issue(
     ws: &BooksWorkspace,
-    mut req: RecordCustomerCreditV3Request,
+    actor: &Actor,
+    mut req: RecordCustomerCreditRequest,
+    returned: Option<&AuthorizedReturn>,
+    record: impl FnOnce(&BooksInvoice) -> ErpResult<Option<EventEnvelope>>,
 ) -> ErpResult<BooksInvoice> {
-    let actor = req
-        .sign_off
-        .require_confirmed(ws.company(), "books.invoices.credit")?;
     req.credit_id = req.credit_id.trim().into();
     req.customer_id = req.customer_id.trim().into();
     req.customer_name = req.customer_name.trim().into();
@@ -142,6 +171,9 @@ pub fn record_customer_credit_v3(
     let mut input = serde_json::to_value(&req)?;
     if let Some(fields) = input.as_object_mut() {
         fields.remove("sign_off");
+        if let Some(rma) = returned {
+            fields.insert("rma_id".into(), rma.rma_id.clone().into());
+        }
     }
     let request_hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&input)?));
     if let Some(existing) = prior_issue(ws, credit_id, &request_hash)? {
@@ -151,7 +183,7 @@ pub fn record_customer_credit_v3(
     let staged = InMemoryEventStore::fork_from(ws.store())?;
     let start = staged.latest_seq()?;
     let receipt_stock = if let Some(id) = req.source_receipt_id.clone() {
-        Some(receipt::return_to_receipt(ws, &staged, &actor, &mut req, id.trim())?)
+        Some(receipt::return_to_receipt(ws, &staged, actor, &mut req, id.trim())?)
     } else {
         None
     };
@@ -205,67 +237,67 @@ pub fn record_customer_credit_v3(
             "Choose the bank or payment account for the refund.".into(),
         ));
     }
-    let warranty = match nonempty(&req.warranty_expense_account) {
-        Some(code) => require_active_account(&catalog, code)?.code,
-        None => resolve_account_by_role(
-            ws,
-            AccountRole::WarrantyRma,
-            small_biz_accounts::WARRANTY_RMA_EXPENSE,
-        )?,
-    };
-    let mut new_account = None;
-    if is_exchange
+    let writes_off = is_exchange
         || req.scrap_returned_unit
         || req.replacement_part_id.is_some()
         || req
             .rma_restock
             .as_ref()
-            .is_some_and(|r| r.destination == "scrap")
-    {
-        if catalog.contains_key(&warranty) {
-            require_active_account(&catalog, warranty.as_str())?;
-        } else {
-            let (account, event) = prepare_account(
-                ws,
-                CreateAccountV2Request {
-                    code: warranty.as_str().into(),
-                    name: "Warranty & RMA Expense".into(),
-                    account_type: AccountType::Expense,
-                    role: AccountRole::WarrantyRma,
-                    parent_code: None,
-                    tax_line_hint: Some("Schedule C / Form 1120 Warranty & RMA Expense".into()),
-                    sign_off: req.sign_off.clone(),
-                },
-            )?;
-            staged.append(&[event])?;
-            new_account = Some(account);
-        }
-    }
+            .is_some_and(|r| r.destination == "scrap");
+    let (warranty, new_account) = warranty_account(
+        ws,
+        &staged,
+        actor,
+        nonempty(&req.warranty_expense_account),
+        writes_off,
+    )?;
 
     let engine = build_finance_engine(ws)?;
     let posting = CreditPosting {
         ws,
-        actor: &actor,
+        actor,
         store: &staged,
         engine: &engine,
         req: &req,
-        warranty,
+        warranty: &warranty,
     };
     let mut primary_je_id = String::new();
     let mut description = req.description.clone();
     let mut returned_part = String::new();
     let mut units = Decimal::ONE;
-    if let Some(returned) = &req.rma_restock {
-        returned_part = returned.part_id.trim().into();
-        units = returned.quantity;
-        let name = posting.restock(returned, receipt_stock.as_ref())?;
+    if let Some(item) = &req.rma_restock {
+        returned_part = item.part_id.trim().into();
+        units = item.quantity;
+        let shelving = Shelving {
+            ws,
+            actor,
+            store: &staged,
+            engine: &engine,
+            warranty: &warranty,
+            date: req.date,
+        };
+        let shelved = shelving.shelve(
+            credit_id,
+            credit_id,
+            item,
+            req.return_location.as_ref(),
+            receipt_stock.as_ref(),
+            is_exchange,
+            req.scrap_returned_unit,
+        )?;
         primary_je_id = format!("RMA-{credit_id}");
         if description.is_empty() {
-            description = name;
-        } else if !names_item(&description, &name) {
+            description = shelved.name;
+        } else if !names_item(&description, &shelved.name) {
             description.push_str(" · ");
-            description.push_str(&name);
+            description.push_str(&shelved.name);
         }
+    }
+    if let Some(rma) = returned
+        && let Some(part) = &rma.part_id
+    {
+        returned_part = part.clone();
+        units = rma.quantity;
     }
     if let Some(part) = &req.replacement_part_id {
         let replacement_journal = posting.replace(part)?;
@@ -287,11 +319,11 @@ pub fn record_customer_credit_v3(
         };
     }
     let lines = vec![InvoiceLineInput {
+        is_service: returned_part.is_empty(),
         part_id: returned_part,
         description: description.clone(),
         quantity: units,
         unit_price: receipt_stock.as_ref().map_or_else(|| sub / units, |r| r.unit_price),
-        is_service: req.rma_restock.is_none(),
     }];
     if grand > Decimal::ZERO {
         primary_je_id = posting.issue(
@@ -322,6 +354,7 @@ pub fn record_customer_credit_v3(
         customer_name: req.customer_name.clone(),
         customer_document: None,
         estimate_id: None,
+        rma_id: returned.map(|rma| rma.rma_id.clone()),
         revenue_account: revenue,
         lines,
         subtotal: -sub,
@@ -353,26 +386,28 @@ pub fn record_customer_credit_v3(
         activity: Vec::new(),
         deposit_credit_applied: Decimal::ZERO,
     };
-    let record = IssuedCredit {
+    let saved = IssuedCredit {
         request_hash,
         invoice,
     };
-    let saved = EventEnvelope::new(
-        ws.company().clone(),
-        None,
-        &actor.id,
-        BOOKS_WRITER_ID,
-        "books_invoice",
-        credit_id,
-        "books.credit_recorded",
-        serde_json::to_value(&record)?,
-    )
-    .with_occurred_at(date_to_utc(req.date));
-    let result = post_credit(ws, &staged, start, saved, new_account.as_ref());
-    match result {
-        Ok(_) => Ok(record.invoice),
+    let mut batch = vec![
+        EventEnvelope::new(
+            ws.company().clone(),
+            None,
+            &actor.id,
+            BOOKS_WRITER_ID,
+            "books_invoice",
+            credit_id,
+            "books.credit_recorded",
+            serde_json::to_value(&saved)?,
+        )
+        .with_occurred_at(date_to_utc(req.date)),
+    ];
+    batch.extend(record(&saved.invoice)?);
+    match commit_staged(ws, &staged, start, batch, new_account.as_ref()) {
+        Ok(()) => Ok(saved.invoice),
         Err(ErpError::ConcurrencyConflict { .. }) => {
-            prior_issue(ws, credit_id, &record.request_hash)?.ok_or_else(|| {
+            prior_issue(ws, credit_id, &saved.request_hash)?.ok_or_else(|| {
                 ErpError::Validation(
                     "The invoice or stock changed. Review the return and try again.".into(),
                 )
@@ -382,37 +417,35 @@ pub fn record_customer_credit_v3(
     }
 }
 
-fn post_credit(
+/// Commits everything staged on `staged` since `start`, then `extra`, in one write that fails if
+/// any record it touches changed after staging began. A new account joins the same write.
+pub(in crate::builds_sales) fn commit_staged(
     ws: &BooksWorkspace,
     staged: &InMemoryEventStore,
     start: u64,
-    saved: EventEnvelope,
+    extra: Vec<EventEnvelope>,
     new_account: Option<&BooksAccount>,
 ) -> ErpResult<()> {
     let mut batch = staged.query(&EventFilter {
         since_seq: Some(start),
         ..Default::default()
     })?;
-    batch.push(saved);
+    batch.extend(extra);
     let mut expected = BTreeMap::new();
     for event in &batch {
         let key = (event.aggregate_type.as_str(), event.aggregate_id.as_str());
         if expected.contains_key(&key) {
             continue;
         }
-        let version = if event.event_type == "books.credit_recorded" {
-            0
-        } else {
-            staged
-                .query(&EventFilter {
-                    aggregate_type: Some(key.0.into()),
-                    aggregate_id: Some(key.1.into()),
-                    ..Default::default()
-                })?
-                .iter()
-                .take_while(|e| e.seq <= Some(start))
-                .count() as u64
-        };
+        let version = staged
+            .query(&EventFilter {
+                aggregate_type: Some(key.0.into()),
+                aggregate_id: Some(key.1.into()),
+                ..Default::default()
+            })?
+            .iter()
+            .take_while(|e| e.seq <= Some(start))
+            .count() as u64;
         expected.insert(key, version);
     }
     let versions = expected
@@ -435,8 +468,8 @@ struct CreditPosting<'a> {
     actor: &'a Actor,
     store: &'a dyn EventStore,
     engine: &'a FinanceEngine,
-    req: &'a RecordCustomerCreditV3Request,
-    warranty: AccountCode,
+    req: &'a RecordCustomerCreditRequest,
+    warranty: &'a AccountCode,
 }
 
 impl CreditPosting<'_> {
@@ -614,249 +647,6 @@ impl CreditPosting<'_> {
             )?;
         }
         Ok(posted.journal.entry.id)
-    }
-
-    fn restock(
-        &self,
-        rma: &RmaRestockInput,
-        receipt: Option<&receipt::ReturnStock>,
-    ) -> ErpResult<String> {
-        let Self {
-            ws,
-            req,
-            actor,
-            engine,
-            store,
-            ..
-        } = *self;
-        let id = &req.credit_id;
-        let ccy = ws.currency();
-        let part = PartId::new(rma.part_id.trim());
-        if part.as_str().is_empty() || rma.quantity <= Decimal::ZERO {
-            return Err(ErpError::Validation(
-                "Choose the returned item and enter a positive quantity.".into(),
-            ));
-        }
-        let destination = rma.destination.trim().to_ascii_lowercase();
-        let scrap = req.scrap_returned_unit || destination == "scrap";
-        let bucket = match destination.as_str() {
-            "quarantine" | "1340" | "qa" | "qa_hold" | "scrap" => StockBucket::Quarantine,
-            "fg" | "1320" | "unrestricted" | "" => {
-                if req.is_warranty_exchange || scrap {
-                    StockBucket::Quarantine
-                } else {
-                    StockBucket::Unrestricted
-                }
-            }
-            _ => {
-                return Err(ErpError::Validation(
-                    "Choose a destination for the returned item.".into(),
-                ));
-            }
-        };
-        let ledger = StockLedger::project(store, ws.company())?;
-        let serial = nonempty(&rma.serial_no).map(SerialNo::new);
-        if let Some(sn) = &serial {
-            if rma.quantity != Decimal::ONE {
-                return Err(ErpError::Validation(
-                    "Return one item at a time when entering a serial number.".into(),
-                ));
-            }
-            if ledger.active_serial_position(sn).is_some() {
-                return Err(ErpError::Validation(format!(
-                    "Serial {sn} is already in stock."
-                )));
-            }
-        }
-        let lot = nonempty(&rma.lot_id).map(LotId::new);
-        let mut shelves = ledger.positions().filter(|p| {
-            p.key.part_id == part
-                && p.key.bucket == StockBucket::Unrestricted
-                && lot
-                    .as_ref()
-                    .is_none_or(|l| p.key.lot_id.as_ref() == Some(l))
-                && req.return_location.as_ref().is_none_or(|l| {
-                    p.key.plant == l.plant && p.key.storage_location == l.storage_location
-                })
-        });
-        let shelf = shelves.next();
-        if let Some(pos) = shelf
-            && shelves.any(|other| {
-                pos.key.plant != other.key.plant
-                    || pos.key.storage_location != other.key.storage_location
-            })
-        {
-            return Err(ErpError::Validation(format!(
-                "Choose which stock location receives {part}."
-            )));
-        }
-        let (plant, location) = if let Some(r) = receipt {
-            (r.plant.clone(), r.item.storage_location.clone())
-        } else if let Some(pos) = shelf {
-            (pos.key.plant.clone(), pos.key.storage_location.clone())
-        } else if let Some(loc) = &req.return_location {
-            return Err(ErpError::Validation(format!(
-                "Check the selected location for {part} at {}.",
-                loc.plant
-            )));
-        } else {
-            (company_plant(ws)?, StorageLocation::new("MAIN"))
-        };
-        let (class, unit, method) = if let Some(r) = receipt {
-            (r.item.inventory_class, r.item.unit, r.item.valuation_method)
-        } else if let Some(s) = shelf {
-            (s.inventory_class, s.base_unit, s.valuation_method)
-        } else {
-            (InventoryClass::FinishedGoods, Unit::Ea, ValuationMethod::Fifo)
-        };
-        let stock_key = StockKey::new(
-            ws.company().clone(),
-            plant.clone(),
-            location,
-            part.clone(),
-            bucket,
-            lot,
-            serial,
-        );
-        let item = if let Some(db) = ws.tenant_db() {
-            db.with_reader(|conn| MasterStore::get::<ItemRecord>(conn, part.as_str()))?
-                .filter(|item| &item.data.company == ws.company())
-                .map(|item| item.data)
-        } else {
-            None
-        };
-        if receipt.is_some()
-            && (item.as_ref().is_some_and(|i| i.base_unit != unit)
-                || ledger.positions().any(|p| {
-                    p.key.part_id == part && !p.on_hand.is_zero() && p.base_unit != unit
-                }))
-        {
-            return Err(ErpError::Validation(format!(
-                "Check the stock unit for {part}. The receipt uses {unit}."
-            )));
-        }
-        let Some(cost) = rma.unit_cost else {
-            return Err(ErpError::Validation(format!(
-                "Enter the cost of one {part} to put it back in stock."
-            )));
-        };
-        let unit_cost = UnitCost::new(cost, ccy).amount();
-        let value = receipt.map_or_else(|| round_ccy(rma.quantity * unit_cost, ccy), |r| r.value);
-        if value < Decimal::ZERO || (value.is_zero() && receipt.is_none()) {
-            return Err(ErpError::Validation(format!(
-                "Enter a positive unit cost for {part}."
-            )));
-        }
-        let inventory = stock_key.bucket.inventory_account(class);
-        let offset = if req.is_warranty_exchange {
-            self.warranty.clone()
-        } else {
-            AccountCode::from(accounts::COGS)
-        };
-        let occurred = date_to_utc(req.date);
-        let layer = format!("RMA:{id}:{}", EventId::now());
-        for write_off in [false, true].into_iter().take(if scrap { 2 } else { 1 }) {
-            let (prefix, event, movement, code, debit, credit, sign) = if write_off {
-                (
-                    "RMA-SCRAP",
-                    "stock.rma_scrapped",
-                    MovementType::Scrap,
-                    "551",
-                    &self.warranty,
-                    &inventory,
-                    -Decimal::ONE,
-                )
-            } else {
-                (
-                    "RMA",
-                    "stock.rma_restocked",
-                    MovementType::CycleCountAdjustment,
-                    "651",
-                    &inventory,
-                    &offset,
-                    Decimal::ONE,
-                )
-            };
-            let reference = format!("{prefix}:{id}");
-            let reason = if write_off {
-                format!("Write off returned {part} · {id}")
-            } else {
-                format!("Return {part} · {id}")
-            };
-            let mut stock = EventEnvelope::new(
-                ws.company().clone(),
-                Some(plant.clone()),
-                &actor.id,
-                BOOKS_WRITER_ID,
-                "stock",
-                part.as_str(),
-                event,
-                serde_json::Value::Null,
-            )
-            .with_occurred_at(occurred);
-            stock.causation_id = receipt.map(|r| r.item.stock_event_id);
-            let journal = JournalEntry {
-                id: format!("{prefix}-{id}"),
-                company: ws.company().clone(),
-                posting_date: req.date,
-                document_date: req.date,
-                period: FiscalPeriod::from_date(req.date),
-                reference: reference.clone(),
-                source_event_id: Some(stock.id),
-                reverses_entry_id: None,
-                lines: vec![
-                    JournalLine::debit(debit.clone(), value, ccy, reason.clone())
-                        .with_part(Some(part.clone()), stock_key.lot_id.clone()),
-                    JournalLine::credit(credit.clone(), value, ccy, reason.clone())
-                        .with_part(Some(part.clone()), stock_key.lot_id.clone()),
-                ],
-                posted_by: actor.id.clone(),
-            };
-            let (_, journal_event) = engine.prepare_journal(store, actor, journal)?;
-            stock.payload = serde_json::to_value(StockEventPayload {
-                movement_type: movement,
-                sap_code: code.into(),
-                part_id: part.clone(),
-                posting_date: req.date,
-                reference,
-                base_unit: unit,
-                base_qty: rma.quantity,
-                tx_qty: Qty::new(rma.quantity, unit),
-                currency: ccy,
-                valuation_method: method,
-                inventory_class: class,
-                total_value: value,
-                variance_account: None,
-                variance_amount: None,
-                source_key: write_off.then(|| stock_key.clone()),
-                dest_key: (!write_off).then(|| stock_key.clone()),
-                lot_id: stock_key.lot_id.clone(),
-                serial_no: stock_key.serial_no.clone(),
-                order_id: None,
-                wbs_id: None,
-                partner_company: None,
-                wip_delta: Decimal::ZERO,
-                layer_deltas: vec![LayerDelta {
-                    stock_key: stock_key.clone(),
-                    layer_id: layer.clone(),
-                    received_at: occurred,
-                    source_event_id: stock.id,
-                    unit_cost,
-                    qty_delta: sign * rma.quantity,
-                    value_delta: sign * value,
-                    currency: ccy,
-                    base_unit: unit,
-                    inventory_class: class,
-                    valuation_method: method,
-                }],
-                reservation_deltas: Vec::new(),
-                reason: Some(reason),
-                journal_event_id: Some(journal_event.id),
-                paired_event_id: None,
-            })?;
-            store.append(&[stock, journal_event])?;
-        }
-        Ok(item.map(|i| i.name).unwrap_or_else(|| format!("Returned {part}")))
     }
 
     fn replace(&self, replacement: &str) -> ErpResult<String> {

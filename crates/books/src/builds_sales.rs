@@ -156,6 +156,9 @@ pub struct BooksInvoice {
     pub customer_document: Option<CustomerDocument>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimate_id: Option<String>,
+    /// The return authorization in Sales whose goods this credit covers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rma_id: Option<String>,
     pub revenue_account: AccountCode,
     pub lines: Vec<InvoiceLineInput>,
     #[serde(with = "rust_decimal::serde::str")]
@@ -577,14 +580,13 @@ fn default_fg_dest() -> String {
     "fg".to_string()
 }
 
-/// Optional RMA inventory restock payload on a customer credit memo returning goods to `1320` FG
-/// or `1340` Quarantine with exact FIFO COGS reversal (`Cr 5000`).
+/// An item a customer brings back: how many, where it goes and what one of it cost.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RmaRestockInput {
     pub part_id: String,
     #[serde(deserialize_with = "de_decimal_flex")]
     pub quantity: Decimal,
-    /// `"fg"` / `"1320"` / `"unrestricted"` (default) OR `"quarantine"` / `"1340"`.
+    /// `fg` back in stock (the default), `quarantine` held for inspection, or `scrap` written off.
     #[serde(default = "default_fg_dest")]
     pub destination: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -596,82 +598,16 @@ pub struct RmaRestockInput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RecordCustomerCreditRequest {
-    pub credit_id: String,
-    pub date: NaiveDate,
-    pub customer_id: String,
-    pub customer_name: String,
-    #[serde(deserialize_with = "de_decimal_flex")]
-    pub amount: Decimal,
-    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
-    pub tax_amount: Option<Decimal>,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub apply_to_invoice_id: Option<String>,
-    #[serde(default)]
-    pub sign_off: ActionSignOff,
-}
-
-/// A credit memo debits each invoice line’s revenue account. A restock reverses
-/// its cost into finished goods (1320) or quarantine (1340). A cash refund
-/// draws on the selected account.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RecordCustomerCreditV2Request {
-    pub credit_id: String,
-    pub date: NaiveDate,
-    pub customer_id: String,
-    pub customer_name: String,
-    #[serde(deserialize_with = "de_decimal_flex")]
-    pub amount: Decimal,
-    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
-    pub tax_amount: Option<Decimal>,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub apply_to_invoice_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revenue_account: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rma_restock: Option<RmaRestockInput>,
-    #[serde(
-        default,
-        alias = "direct_refund_account",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub refund_from_account: Option<String>,
-    #[serde(default)]
-    pub sign_off: ActionSignOff,
-}
-
-impl From<RecordCustomerCreditRequest> for RecordCustomerCreditV2Request {
-    fn from(r: RecordCustomerCreditRequest) -> Self {
-        Self {
-            credit_id: r.credit_id,
-            date: r.date,
-            customer_id: r.customer_id,
-            customer_name: r.customer_name,
-            amount: r.amount,
-            tax_amount: r.tax_amount,
-            description: r.description,
-            apply_to_invoice_id: r.apply_to_invoice_id,
-            revenue_account: None,
-            rma_restock: None,
-            refund_from_account: None,
-            sign_off: r.sign_off,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReturnLocation {
     pub plant: PlantId,
     pub storage_location: StorageLocation,
 }
 
-/// A customer credit, with optional returned stock or a no-charge exchange.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RecordCustomerCreditV3Request {
+/// A customer credit memo, refund or no-charge exchange, with any goods coming back. A credit
+/// debits each invoice line’s revenue account, a refund draws on the chosen account, and returned
+/// goods go back in stock at their cost.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RecordCustomerCreditRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_receipt_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -707,71 +643,6 @@ pub struct RecordCustomerCreditV3Request {
     #[serde(default)]
     pub scrap_returned_unit: bool,
     /// Optional replacement finished part shipped out of `1320` FG (`Dr 5620 / Cr 1320`) on warranty exchange.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub replacement_part_id: Option<String>,
-    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
-    pub replacement_quantity: Option<Decimal>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub replacement_lot_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub replacement_serial_no: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub warranty_expense_account: Option<String>,
-    #[serde(default)]
-    pub sign_off: ActionSignOff,
-}
-
-impl From<RecordCustomerCreditV2Request> for RecordCustomerCreditV3Request {
-    fn from(r: RecordCustomerCreditV2Request) -> Self {
-        Self {
-            source_receipt_id: None,
-            source_receipt_line: None,
-            credit_id: r.credit_id,
-            date: r.date,
-            customer_id: r.customer_id,
-            customer_name: r.customer_name,
-            amount: r.amount,
-            tax_amount: r.tax_amount,
-            description: r.description,
-            apply_to_invoice_id: r.apply_to_invoice_id,
-            revenue_account: r.revenue_account,
-            rma_restock: r.rma_restock,
-            return_location: None,
-            refund_from_account: r.refund_from_account,
-            is_warranty_exchange: false,
-            scrap_returned_unit: false,
-            replacement_part_id: None,
-            replacement_quantity: None,
-            replacement_lot_id: None,
-            replacement_serial_no: None,
-            warranty_expense_account: None,
-            sign_off: r.sign_off,
-        }
-    }
-}
-
-impl From<RecordCustomerCreditRequest> for RecordCustomerCreditV3Request {
-    fn from(r: RecordCustomerCreditRequest) -> Self {
-        RecordCustomerCreditV2Request::from(r).into()
-    }
-}
-
-/// Request for a dedicated `$0.00` warranty exchange RMA (`books.rma.warranty_exchange`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WarrantyRmaExchangeRequest {
-    #[serde(alias = "credit_id")]
-    pub rma_id: String,
-    pub date: NaiveDate,
-    pub customer_id: String,
-    pub customer_name: String,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub original_invoice_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rma_restock: Option<RmaRestockInput>,
-    #[serde(default)]
-    pub scrap_returned_unit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replacement_part_id: Option<String>,
     #[serde(default, deserialize_with = "de_opt_decimal_flex")]
@@ -1689,6 +1560,7 @@ fn prepare_invoice(
         customer_name: req.customer_name.trim().to_string(),
         customer_document: req.customer_document,
         estimate_id: req.estimate_id,
+        rma_id: None,
         revenue_account: rev_acct,
         lines: basic_lines,
         subtotal,
@@ -1985,46 +1857,9 @@ pub fn record_customer_payment(
 
 mod credits;
 pub(crate) use credits::apply_customer_credit;
-pub use credits::{ReceiptReturn, record_customer_credit, record_customer_credit_v3};
-
-/// Dedicated `$0.00` warranty RMA exchange entry point (`books.rma.warranty_exchange`).
-pub fn record_warranty_rma_exchange(
-    ws: &BooksWorkspace,
-    mut req: WarrantyRmaExchangeRequest,
-) -> ErpResult<BooksInvoice> {
-    if let Some(ref mut rma) = req.rma_restock
-        && rma.destination.trim().is_empty()
-    {
-        rma.destination = "quarantine".to_string();
-    }
-    record_customer_credit_v3(
-        ws,
-        RecordCustomerCreditV3Request {
-            source_receipt_id: None,
-            source_receipt_line: None,
-            credit_id: req.rma_id,
-            date: req.date,
-            customer_id: req.customer_id,
-            customer_name: req.customer_name,
-            amount: Decimal::ZERO,
-            tax_amount: Some(Decimal::ZERO),
-            description: req.description,
-            apply_to_invoice_id: req.original_invoice_id,
-            revenue_account: None,
-            rma_restock: req.rma_restock,
-            return_location: None,
-            refund_from_account: None,
-            is_warranty_exchange: true,
-            scrap_returned_unit: req.scrap_returned_unit,
-            replacement_part_id: req.replacement_part_id,
-            replacement_quantity: req.replacement_quantity,
-            replacement_lot_id: req.replacement_lot_id,
-            replacement_serial_no: req.replacement_serial_no,
-            warranty_expense_account: req.warranty_expense_account,
-            sign_off: req.sign_off,
-        },
-    )
-}
+pub use credits::{AuthorizedReturn, ReceiptReturn, credit_authorized_return, record_customer_credit};
+mod returns;
+pub use returns::{ReturnedGoods, ShelvedGoods, receive_authorized_return};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CustomerDepositMetaPayload {
@@ -2979,6 +2814,7 @@ pub fn list_customer_invoices(
             customer_name: m.customer_name,
             customer_document: m.customer_document,
             estimate_id: m.estimate_id,
+            rma_id: None,
             revenue_account: m.revenue_account,
             lines: m.lines,
             subtotal: m.subtotal,
@@ -3031,6 +2867,7 @@ pub fn list_customer_invoices(
             customer_name: it.counterparty_name,
             customer_document: None,
             estimate_id: None,
+            rma_id: None,
             revenue_account: AccountCode::from(accounts::PRODUCT_REVENUE),
             lines: vec![],
             subtotal: it.original_amount,
@@ -3283,15 +3120,14 @@ mod tests {
         shipped.serial_no = Some(SerialNo::new("SN-001"));
         LedgerService::post_movement(ws.store(), &stocker, &shelf, shipped).unwrap();
 
-        let rma = record_warranty_rma_exchange(
+        let rma = record_customer_credit(
             &ws,
-            WarrantyRmaExchangeRequest {
-                rma_id: "RMA-WARR-001".into(),
+            RecordCustomerCreditRequest {
+                credit_id: "RMA-WARR-001".into(),
                 date: d(2026, 6, 15),
                 customer_id: "C-OMAHA".into(),
                 customer_name: "Omaha Drone Club".into(),
                 description: "DOA sensor swap".into(),
-                original_invoice_id: None,
                 rma_restock: Some(RmaRestockInput {
                     part_id: "DS-PRO".into(),
                     quantity: dec("1"),
@@ -3300,13 +3136,14 @@ mod tests {
                     serial_no: Some("SN-001".into()),
                     unit_cost: Some(dec("80.00")),
                 }),
+                is_warranty_exchange: true,
                 scrap_returned_unit: true,
                 replacement_part_id: Some("DS-PRO".into()),
                 replacement_quantity: Some(dec("1")),
                 replacement_lot_id: Some("LOT-PCB-1".into()),
                 replacement_serial_no: Some("SN-002".into()),
-                warranty_expense_account: None,
                 sign_off: owner(),
+                ..Default::default()
             },
         )
         .unwrap();

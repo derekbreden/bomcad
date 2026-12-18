@@ -42,7 +42,7 @@ pub(crate) fn apply_customer_credit(
     }
     let used = stage_credit(ws, &staged, &actor, memo, bill, req.amount, req.date)?;
     let result = used.payload.clone();
-    post_credit(ws, &staged, start, used, None).map_err(|err| match err {
+    commit_staged(ws, &staged, start, vec![used], None).map_err(|err| match err {
         ErpError::ConcurrencyConflict { .. } => changed(),
         other => other,
     })?;

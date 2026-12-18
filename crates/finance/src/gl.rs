@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use bomcad_erp_core::{
     accounts, AccountCode, AccountType, Actor, Authorizer, Checkpoint, CompanyCode, Currency,
     ErpError, ErpResult, EventEnvelope, EventFilter, EventId, EventStore, FiscalPeriod,
-    JournalEntry, PeriodStatus, Permission,
+    JournalEntry, PeriodStatus, Permission, PlantId,
 };
 
 /// Normal balance side of a General Ledger account.
@@ -1344,6 +1344,37 @@ impl FinanceEngine {
         entry: JournalEntry,
     ) -> ErpResult<(PostedJournal, EventEnvelope)> {
         Authorizer::check(actor, Permission::PostJournal, &entry.company, None)?;
+        let (posted, mut batch) = self.prepare_journal_checked(store, actor, entry, vec![])?;
+        let env = batch
+            .pop()
+            .ok_or_else(|| ErpError::Storage("missing staged journal.posted envelope".into()))?;
+        Ok((posted, env))
+    }
+
+    /// Stages the journal a stock writer posts with its stock event at `plant`: the entry names
+    /// that event as its source and moves an inventory account. Whoever may post stock there may
+    /// post it, as may whoever may post journals.
+    pub fn prepare_stock_journal(
+        &self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        entry: JournalEntry,
+        plant: &PlantId,
+    ) -> ErpResult<(PostedJournal, EventEnvelope)> {
+        Authorizer::check_any(
+            actor,
+            &[Permission::PostStock, Permission::PostJournal],
+            &entry.company,
+            Some(plant),
+        )?;
+        if entry.source_event_id.is_none()
+            || !entry.lines.iter().any(|line| is_inventory_control_account(&line.account))
+        {
+            return Err(ErpError::Validation(format!(
+                "journal entry '{}' is not a stock movement's journal",
+                entry.id
+            )));
+        }
         let (posted, mut batch) = self.prepare_journal_checked(store, actor, entry, vec![])?;
         let env = batch
             .pop()

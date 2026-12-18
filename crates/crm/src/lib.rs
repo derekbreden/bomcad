@@ -2,7 +2,8 @@
 //!
 //! Covers opportunities & weighted sales forecast, customer activity logs & overdue follow-ups,
 //! account owner assignments & ship-to locations, blanket purchase orders with `SalesOrderRecord`
-//! releases, and RMAs with `StockLedger` receipts and AR credit memos.
+//! releases, and returns authorized before their goods arrive, received and credited through
+//! Books.
 
 #![forbid(unsafe_code)]
 
@@ -23,7 +24,7 @@ pub use opportunities::{
     CreateOpportunityRequest, ListOpportunitiesQuery, OPPORTUNITY_STAGES, UpdateOpportunityRequest,
 };
 pub use rmas::{
-    CreateRmaLineInput, CreateRmaRequest, IssueCreditMemoRequest, ReceiveRmaLineInput,
+    CreateRmaLineInput, CreateRmaRequest, CreditRmaRequest, ReceiveRmaLineInput,
     ReceiveRmaRequest,
 };
 pub use shared::{CrmContext, MemberInfo};

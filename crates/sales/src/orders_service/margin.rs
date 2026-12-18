@@ -182,6 +182,9 @@ struct Document {
     grand_total: Decimal,
     #[serde(default)]
     customer_po: Option<String>,
+    /// The return in Sales whose goods a credit covers; their restock carries its number.
+    #[serde(default)]
+    rma_id: Option<String>,
     lines: Vec<Item>,
 }
 
@@ -877,7 +880,7 @@ impl OrderFile {
                     .push(format!("Check {id}. Its customer or document has changed."));
             }
         }
-        let mut credits = BTreeSet::new();
+        let mut credits = BTreeMap::new();
         let mut invoice_conflict = false;
         let accounts: BTreeMap<_, _> = balances
             .items
@@ -1005,7 +1008,10 @@ impl OrderFile {
                     continue;
                 }
                 view.credits -= doc.subtotal;
-                credits.insert(id);
+                if let Some(rma) = doc.rma_id {
+                    credits.insert(rma, id.clone());
+                }
+                credits.insert(id.clone(), id);
             } else {
                 view.invoiced += doc.subtotal;
                 for (index, item) in doc.lines.into_iter().enumerate() {
@@ -1058,7 +1064,10 @@ impl OrderFile {
                     else {
                         continue;
                     };
-                    if !credits.contains(id) || reversed.contains(&e.id) {
+                    let Some(credit) = credits.get(id) else {
+                        continue;
+                    };
+                    if reversed.contains(&e.id) {
                         continue;
                     }
                     let kind = match (event, prefix) {
@@ -1071,7 +1080,7 @@ impl OrderFile {
                     let currency: Currency = decode(e.payload["currency"].clone())?;
                     if currency != order.currency {
                         view.gaps
-                            .push(format!("Check the {currency} return against {id}."));
+                            .push(format!("Check the {currency} return against {credit}."));
                         continue;
                     }
                     let value: Decimal = decode(e.payload["total_value"].clone())?;
@@ -1079,7 +1088,7 @@ impl OrderFile {
                     view.return_cost_change += amount;
                     view.entries.push(MarginEntry {
                         kind: kind.into(),
-                        reference: id.into(),
+                        reference: credit.clone(),
                         date: decode(e.payload["posting_date"].clone())?,
                         amount,
                         detail: e.aggregate_id,
