@@ -24,6 +24,12 @@ let package = Package(
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("CoreFoundation"),
                 .linkedFramework("Foundation"),
+                .linkedFramework("ImageIO"),
+                .linkedFramework("JavaScriptCore"),
+                .linkedFramework("CoreML"),
+                .linkedFramework("PDFKit"),
+                .linkedFramework("SystemConfiguration"),
+                .linkedFramework("Vision"),
             ]
         ),
         .target(name: "Engine", dependencies: ["CBomcad"]),
