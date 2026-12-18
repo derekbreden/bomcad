@@ -29,7 +29,7 @@ fn shop() -> (tempfile::TempDir, BooksWorkspace) {
 }
 
 fn post(ws: &BooksWorkspace, id: &str, date: &str, debit: &str, credit: &str, amount: &str) {
-    dispatch_json_with_workspace(
+    dispatch_json(
         ws,
         "books.journal.post",
         json!({
@@ -44,7 +44,7 @@ fn post(ws: &BooksWorkspace, id: &str, date: &str, debit: &str, credit: &str, am
 fn cash_plan_counts_a_postdated_payment_once_and_leaves_the_accounts_alone() {
     let (_dir, ws) = shop();
     post(&ws, "CASH", "2026-12-15", "1100", "3100", "850.20");
-    dispatch_json_with_workspace(
+    dispatch_json(
         &ws,
         "books.bills.record",
         json!({
@@ -54,7 +54,7 @@ fn cash_plan_counts_a_postdated_payment_once_and_leaves_the_accounts_alone() {
         }),
     )
     .unwrap();
-    dispatch_json_with_workspace(
+    dispatch_json(
         &ws,
         "books.bills.pay",
         json!({
@@ -63,7 +63,7 @@ fn cash_plan_counts_a_postdated_payment_once_and_leaves_the_accounts_alone() {
         }),
     )
     .unwrap();
-    dispatch_json_with_workspace(&ws, "books.invoices.create", json!({
+    dispatch_json(&ws, "books.invoices.create", json!({
         "invoice_id":"A-2","date":"2026-12-01","due_date":"2026-12-11",
         "customer_id":"A","customer_name":"Alice",
         "lines":[{"description":"Installation","is_service":true,"quantity":"1","unit_price":"250.00"}],
@@ -71,7 +71,7 @@ fn cash_plan_counts_a_postdated_payment_once_and_leaves_the_accounts_alone() {
     })).unwrap();
     post(&ws, "FAR", "2027-03-16", "5010", "1100", "10");
     let plan = |account: &str| {
-        dispatch_json_with_workspace(
+        dispatch_json(
             &ws,
             "books.cash.plan",
             json!({
@@ -125,7 +125,7 @@ fn the_chart_shows_postings_even_when_the_fiscal_trial_balance_rolls_forward() {
     let (_dir, ws) = shop();
     post(&ws, "CARD", "2026-12-15", "5010", "2050", "9.50");
     let chart: Vec<BooksAccount> = serde_json::from_value(
-        dispatch_json_with_workspace(&ws, "books.accounts.list", json!({})).unwrap(),
+        dispatch_json(&ws, "books.accounts.list", json!({})).unwrap(),
     )
     .unwrap();
     let balance = |code| {

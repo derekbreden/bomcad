@@ -18,7 +18,7 @@ use crate::accounts::{
 };
 use crate::tax_payroll::ensure_system_books_account;
 use crate::types::{ActionSignOff, BOOKS_WRITER_ID, date_to_utc, de_decimal_flex, round_ccy};
-use crate::vault::BooksWorkspace;
+use crate::workspace::BooksWorkspace;
 use bomcad_master::{
     BusinessProfile, DepreciationMethod as MasterDepreciationMethod,
     FixedAssetRecord as MasterFixedAssetRecord, FixedAssetStatus as MasterFixedAssetStatus,
@@ -1064,9 +1064,6 @@ fn ensure_role_account(
 }
 
 fn sync_fixed_asset_to_master(ws: &BooksWorkspace, asset: &FixedAsset) {
-    let Some(tenant_db) = ws.tenant_db() else {
-        return;
-    };
     let depr_acct = resolve_account_by_role(
         ws,
         AccountRole::Depreciation,
@@ -1138,7 +1135,7 @@ fn sync_fixed_asset_to_master(ws: &BooksWorkspace, asset: &FixedAsset) {
         disposal_proceeds: asset.disposal.as_ref().map(|d| d.sale_proceeds),
         status,
     };
-    let _ = tenant_db.with_writer_tx(|tx| {
+    let _ = ws.store().with_writer_tx(|tx| {
         match MasterStore::get::<MasterFixedAssetRecord>(tx, &rec.id)? {
             Some(existing) => {
                 let _ = MasterStore::update(tx, &rec, existing.version)?;
@@ -2194,14 +2191,12 @@ pub(crate) fn post_reviewed_depreciation(
     .with_occurred_at(date_to_utc(req.posting_date));
     ws.store().append(&[ev])?;
 
-    if ws.tenant_db().is_some() {
-        if let Ok(updated) = list_fixed_assets(ws) {
-            let touched: BTreeSet<&str> =
-                result.lines.iter().map(|l| l.asset_id.as_str()).collect();
-            for a in &updated {
-                if touched.contains(a.asset_id.as_str()) {
-                    sync_fixed_asset_to_master(ws, a);
-                }
+    if let Ok(updated) = list_fixed_assets(ws) {
+        let touched: BTreeSet<&str> =
+            result.lines.iter().map(|l| l.asset_id.as_str()).collect();
+        for a in &updated {
+            if touched.contains(a.asset_id.as_str()) {
+                sync_fixed_asset_to_master(ws, a);
             }
         }
     }
@@ -2820,11 +2815,9 @@ pub fn dispose_fixed_asset_v2(
     .with_occurred_at(date_to_utc(req.disposal_date));
     ws.store().append(&[ev])?;
 
-    if ws.tenant_db().is_some() {
-        if let Ok(updated) = list_fixed_assets(ws) {
-            if let Some(a) = updated.into_iter().find(|x| x.asset_id == asset.asset_id) {
-                sync_fixed_asset_to_master(ws, &a);
-            }
+    if let Ok(updated) = list_fixed_assets(ws) {
+        if let Some(a) = updated.into_iter().find(|x| x.asset_id == asset.asset_id) {
+            sync_fixed_asset_to_master(ws, &a);
         }
     }
     Ok(record)
@@ -3422,7 +3415,7 @@ struct LoanRegisteredPayload {
     notes: String,
 }
 
-/// Registers a Term Loan (`2500`) or Operating Line of Credit (`2310`) in the vault (idempotent by `loan_id`).
+/// Registers a Term Loan (`2500`) or Operating Line of Credit (`2310`) in the books (idempotent by `loan_id`).
 pub fn register_loan(ws: &BooksWorkspace, req: RegisterLoanRequest) -> ErpResult<LoanRecord> {
     let actor = req
         .sign_off
@@ -3666,9 +3659,6 @@ fn is_mortgage_loan(
 }
 
 fn sync_loan_to_master(ws: &BooksWorkspace, loan: &LoanRecord) {
-    let Some(tenant_db) = ws.tenant_db() else {
-        return;
-    };
     let catalog = load_accounts_catalog(ws).ok();
     let int_role = if is_mortgage_loan(loan, catalog.as_ref()) {
         AccountRole::MortgageInterest
@@ -3706,7 +3696,7 @@ fn sync_loan_to_master(ws: &BooksWorkspace, loan: &LoanRecord) {
             MasterLoanStatus::Active
         },
     };
-    let _ = tenant_db.with_writer_tx(|tx| {
+    let _ = ws.store().with_writer_tx(|tx| {
         match MasterStore::get::<MasterLoanRecord>(tx, &rec.id)? {
             Some(existing) => {
                 let _ = MasterStore::update(tx, &rec, existing.version)?;
@@ -3826,11 +3816,9 @@ pub fn record_loan_draw(ws: &BooksWorkspace, req: RecordLoanDrawRequest) -> ErpR
     )
     .with_occurred_at(date_to_utc(req.date));
     ws.store().append(&[ev])?;
-    if ws.tenant_db().is_some() {
-        if let Ok(updated) = list_loans(ws) {
-            if let Some(l) = updated.into_iter().find(|x| x.loan_id == rec.loan_id) {
-                sync_loan_to_master(ws, &l);
-            }
+    if let Ok(updated) = list_loans(ws) {
+        if let Some(l) = updated.into_iter().find(|x| x.loan_id == rec.loan_id) {
+            sync_loan_to_master(ws, &l);
         }
     }
     Ok(rec)
@@ -4082,11 +4070,9 @@ pub fn record_loan_payment(
     };
     let ev = payments::payment_event(ws, &actor.id, &rec)?;
     ws.store().append(&[ev])?;
-    if ws.tenant_db().is_some() {
-        if let Ok(updated) = list_loans(ws) {
-            if let Some(l) = updated.into_iter().find(|x| x.loan_id == rec.loan_id) {
-                sync_loan_to_master(ws, &l);
-            }
+    if let Ok(updated) = list_loans(ws) {
+        if let Some(l) = updated.into_iter().find(|x| x.loan_id == rec.loan_id) {
+            sync_loan_to_master(ws, &l);
         }
     }
     Ok(rec)
@@ -5683,8 +5669,8 @@ pub fn build_1099_iris_export(
         .map(|p| (p.vendor_id, p.address.unwrap_or_default()))
         .collect();
 
-    let payer_name = ws.meta().legal_name.clone();
-    let payer_tin = ws.meta().tax_id.clone().unwrap_or_default();
+    let payer_name = ws.company_details().legal_name.clone();
+    let payer_tin = ws.company_details().tax_id.clone().unwrap_or_default();
 
     let mut rows = Vec::new();
     let mut missing_w9 = Vec::new();
@@ -5809,7 +5795,7 @@ mod tests {
     use crate::purchasing::{
         PayBillRequest, RecordBillRequest, pay_vendor_bill, record_vendor_bill,
     };
-    use crate::vault::CreateCompanyRequest;
+    use crate::workspace::{CompanyDetails, testing};
 
     use super::*;
 
@@ -5825,16 +5811,15 @@ mod tests {
         ActionSignOff::owner_confirmed("derek")
     }
 
-    fn new_vault() -> (TempDir, BooksWorkspace) {
+    fn farm_books() -> (TempDir, BooksWorkspace) {
         let tmp = TempDir::new().unwrap();
-        let ws = BooksWorkspace::create_blank(
-            tmp.path().join("assets-loans-vault"),
-            CreateCompanyRequest {
+        let ws = testing::books(
+            tmp.path().join("assets-loans"),
+            CompanyDetails {
                 company_code: "VOSS01".into(),
                 legal_name: "Voss Grain & Cattle LLC".into(),
                 currency: Currency::USD,
                 fiscal_year_start_month: 1,
-                linked_cad_project: None,
                 tax_id: Some("47-8877665".into()),
                 street: None,
                 city: Some("Wahoo".into()),
@@ -5899,7 +5884,7 @@ mod tests {
 
     #[test]
     fn fixed_assets_macrs7_combine_tradein_sec1245_and_raised_vs_purchased_breeding_cattle() {
-        let (_tmp, ws) = new_vault();
+        let (_tmp, ws) = farm_books();
 
         // 1. John Deere Combine: $300,000, 7-yr MACRS placed in service 2024-03-15
         let combine = register_fixed_asset(
@@ -6085,7 +6070,7 @@ mod tests {
 
     #[test]
     fn operating_loc_draw_and_term_loan_amortization_and_split_payment() {
-        let (_tmp, ws) = new_vault();
+        let (_tmp, ws) = farm_books();
 
         // 1. Register Operating LOC ($250k limit, $0 initial draw) -> 2310
         let loc = register_loan(
@@ -6206,7 +6191,7 @@ mod tests {
 
     #[test]
     fn form_1099_nec_and_misc_rent_exclude_cards_and_corporations() {
-        let (_tmp, ws) = new_vault();
+        let (_tmp, ws) = farm_books();
 
         // 1. Landlord Merle Novak ($38,000 cash rent -> 1099-MISC Box 1!)
         upsert_vendor_tax_profile(
@@ -6489,14 +6474,13 @@ mod tests {
     #[test]
     fn macrs_mid_quarter_bonus_depreciation_sec179_guard_and_partial_herd_culling() {
         let dir = tempfile::tempdir().unwrap();
-        let ws = BooksWorkspace::create_blank(
+        let ws = testing::books(
             dir.path().join("farm-v2"),
-            CreateCompanyRequest {
+            CompanyDetails {
                 legal_name: "Callahan Farms LLC".into(),
                 company_code: "CALLAHAN".into(),
                 currency: bomcad_erp_core::Currency::USD,
                 fiscal_year_start_month: 1,
-                linked_cad_project: None,
                 tax_id: None,
                 street: None,
                 city: None,
@@ -6755,7 +6739,7 @@ mod tests {
             DepreciationMethod::Macrs39MidMonth
         );
 
-        let (_tmp, ws) = new_vault();
+        let (_tmp, ws) = farm_books();
         register_fixed_asset_v2(
             &ws,
             RegisterFixedAssetV2Request {
@@ -7026,7 +7010,7 @@ mod tests {
         );
 
         // End-to-end 7-year and 10-year 150% DB farm machinery depreciation vs IRS Pub. 946 Table A-14.
-        let (_tmp, ws) = new_vault();
+        let (_tmp, ws) = farm_books();
         let combine = register_fixed_asset_v2(
             &ws,
             RegisterFixedAssetV2Request {
@@ -7140,14 +7124,13 @@ mod tests {
         assert_eq!(form_1099_threshold(2027), dec("2000.00"));
 
         let dir = tempfile::tempdir().unwrap();
-        let ws = BooksWorkspace::create_blank(
+        let ws = testing::books(
             dir.path().join("obbba-1099"),
-            CreateCompanyRequest {
+            CompanyDetails {
                 legal_name: "Cedar Creek Farms LLC".into(),
                 company_code: "CCF1".into(),
                 currency: Currency::USD,
                 fiscal_year_start_month: 1,
-                linked_cad_project: None,
                 tax_id: Some("47-1112223".into()),
                 street: None,
                 city: None,
@@ -7628,7 +7611,7 @@ mod tests {
     #[test]
     fn section_179_business_income_carryforward_prevents_double_deduction_and_recovers_in_later_years()
     {
-        let (_tmp, ws) = new_vault();
+        let (_tmp, ws) = farm_books();
 
         // Asset 1: $100,000 7-yr tractor with full $100,000 § 179 election and 100% OBBBA bonus enabled.
         register_fixed_asset_v2(
@@ -7879,7 +7862,7 @@ mod tests {
             dec("0.20")
         );
 
-        let (_tmp, ws) = new_vault();
+        let (_tmp, ws) = farm_books();
         for (id, dt, regime) in [
             ("CUTOFF-JAN19", d(2025, 1, 19), None),
             ("CUTOFF-JAN20", d(2025, 1, 20), None),
@@ -8785,7 +8768,7 @@ mod tests {
 
     #[test]
     fn partial_herd_cull_preserves_prior_year_schedule_ties_1590_and_scales_sec179() {
-        let (_tmp, ws) = new_vault();
+        let (_tmp, ws) = farm_books();
 
         // Register a 10-head breeding herd in 2025 with $25,000 basis and $10,000 § 179 election.
         register_fixed_asset_v2(

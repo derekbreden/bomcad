@@ -66,7 +66,7 @@ fn make_drift_cad_scene() -> Scene {
 /// Generates realistic VoltTrack Motion Systems SAP S/4HANA (`US01`/`DE01`) and SAP Business One
 /// (`MX01`) CSV extracts containing all 6 enterprise anomaly categories, writes them to
 /// `<out_dir>/sap/s4/*.csv` and `<out_dir>/sap/b1/*.csv`, and runs `federate_and_audit` against
-/// an isolated shadow `InMemoryEventStore` (keeping `server.sqlite` 100% clean & reconciled).
+/// an isolated shadow `InMemoryEventStore`, so the fiscal year's own records stay reconciled.
 pub fn generate_sap_federation_and_audit(
     out_dir: &Path,
     fx_table: &FxTable,
@@ -1033,7 +1033,7 @@ pub fn generate_sap_federation_and_audit(
         .with_fx_table(fx_table.clone());
 
     // Run federation + 6-category audit against an isolated shadow store so legacy SAP defects
-    // never contaminate the live reconciled FY 2026 server.sqlite books.
+    // stay out of the reconciled fiscal-year records.
     let shadow_store = InMemoryEventStore::new();
     let report =
         federate_and_audit(&snapshot, &shadow_store).context("run SAP S/4 + B1 shadow audit")?;

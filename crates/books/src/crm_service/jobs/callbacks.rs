@@ -102,8 +102,7 @@ pub fn cancel_return(ws: &BooksWorkspace, req: CancelReturn) -> ErpResult<RouteV
         "books.route_visit_cancelled",
         serde_json::json!({"ticket_key":callback.ticket_key}),
     );
-    ws.tenant_db()
-        .ok_or_else(|| ErpError::Validation("Open the company that owns this return.".into()))?
+    ws.store()
         .with_writer_tx(|tx| {
             IssueEngine::record_return(
                 tx,

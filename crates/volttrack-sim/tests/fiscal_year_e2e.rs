@@ -4,8 +4,7 @@ use bomcad_compliance::xml_util::{schemas_dir, validate_xsd};
 use bomcad_docs_pdf::extract_embedded_xml;
 use bomcad_ecm::EcoStatus;
 use bomcad_erp_core::{
-    CompanyCode, Currency, EventStore, FiscalPeriod, PeriodStatus, PlantId, SqliteWalServerStore,
-    accounts,
+    CompanyCode, Currency, EventStore, FiscalPeriod, PeriodStatus, PlantId, accounts,
 };
 use bomcad_eto::MilestoneStatus;
 use bomcad_finance::{FinanceEngine, IntercompanyCategory};
@@ -14,6 +13,7 @@ use bomcad_ledger::StockLedger;
 use bomcad_maintenance::{EquipmentId, MaintenanceRegistry};
 use bomcad_mes::{MesEngine, StationId};
 use bomcad_mrp::run_mrp;
+use bomcad_platform_db::TenantDb;
 use bomcad_sap_bridge::AnomalyCategory;
 use bomcad_volttrack_sim::{
     ErpStateSnapshot, OperationsSnapshot, SimulationConfig, run_simulation,
@@ -126,11 +126,10 @@ fn volttrack_12_month_fiscal_year_digital_twin_e2e() {
     assert_eq!(state.companies.len(), 3);
     assert_eq!(state.plants.len(), 3);
 
-    // 5. Re-open server.sqlite fresh from disk and re-verify EVERY hard accounting & subledger invariant!
-    let sqlite_path = out_dir.join("server.sqlite");
-    assert!(sqlite_path.exists(), "missing server.sqlite");
-    let reloaded = SqliteWalServerStore::open(&sqlite_path)
-        .expect("reopen persisted SqliteWalServerStore from disk");
+    // 5. Reopen fiscal-year.sqlite from disk and re-verify every accounting and subledger invariant
+    let sqlite_path = out_dir.join("fiscal-year.sqlite");
+    assert!(sqlite_path.exists(), "missing fiscal-year.sqlite");
+    let reloaded = TenantDb::open(&sqlite_path).expect("reopen fiscal-year.sqlite from disk");
     let latest_seq = reloaded.latest_seq().unwrap() as usize;
     assert_eq!(latest_seq, state.fiscal_year_summary.total_events);
     assert!(latest_seq > 100, "expected rich 12-month event log, got {latest_seq}");
@@ -189,7 +188,7 @@ fn volttrack_12_month_fiscal_year_digital_twin_e2e() {
         let cp = reloaded
             .latest_checkpoint(&co)
             .unwrap()
-            .expect("finance period-close checkpoint must persist in server.sqlite");
+            .expect("finance period-close checkpoint must persist in fiscal-year.sqlite");
         assert!(cp.event_count > 0);
     }
 
@@ -335,23 +334,23 @@ fn volttrack_12_month_fiscal_year_digital_twin_e2e() {
     assert!(operations.wms.handling_units.len() >= 2);
     assert!(operations.wms.wms_event_count > 10);
 
-    // Replay WMS live from reopened `server.sqlite`
+    // Replay WMS live from reopened `fiscal-year.sqlite`
     let wms_us = WmsProjection::replay(&reloaded, &PlantId::from("US-01"))
-        .expect("replay US-01 WMS from server.sqlite");
+        .expect("replay US-01 WMS from fiscal-year.sqlite");
     assert!(wms_us.verify_conservation().is_conserved);
     assert!(wms_us.bins.len() >= 8);
     assert!(wms_us.waves.contains_key("WAVE-US-2026-001"));
     assert!(!wms_us.handling_units.is_empty());
 
-    // Replay 3D MES live from reopened `server.sqlite`
+    // Replay 3D MES live from reopened `fiscal-year.sqlite`
     let mut mes_replayed = MesEngine::new("e2e-mes-replay");
     mes_replayed
         .replay_from_store(&reloaded, None)
-        .expect("replay MesEngine from server.sqlite");
+        .expect("replay MesEngine from fiscal-year.sqlite");
     for stn in ["STN-US-ASSY-01", "STN-DE-WIND-01", "STN-MX-HARN-01"] {
         assert!(
             mes_replayed.station(&StationId::new(stn)).is_some(),
-            "missing MES station {stn} in server.sqlite replay"
+            "missing MES station {stn} in fiscal-year.sqlite replay"
         );
     }
     assert_eq!(operations.mes.clearance_overlays.len(), 3);
@@ -359,11 +358,11 @@ fn volttrack_12_month_fiscal_year_digital_twin_e2e() {
     assert!(!operations.mes.genealogy_links.is_empty());
     assert!(!operations.mes.frozen_as_built.is_empty());
 
-    // Replay Plant Maintenance live from reopened `server.sqlite`
+    // Replay Plant Maintenance live from reopened `fiscal-year.sqlite`
     let pm_us = MaintenanceRegistry::replay(&reloaded, &PlantId::from("US-01"))
-        .expect("replay US-01 PM from server.sqlite");
+        .expect("replay US-01 PM from fiscal-year.sqlite");
     let pm_de = MaintenanceRegistry::replay(&reloaded, &PlantId::from("DE-01"))
-        .expect("replay DE-01 PM from server.sqlite");
+        .expect("replay DE-01 PM from fiscal-year.sqlite");
     assert!(pm_us.equipment(&EquipmentId::new("EQ-CNC-US01")).is_some());
     assert!(pm_us.equipment(&EquipmentId::new("EQ-PRINT-H2C-01")).is_some());
     assert!(pm_de.equipment(&EquipmentId::new("EQ-WIND-DE01")).is_some());
@@ -493,7 +492,7 @@ fn volttrack_12_month_fiscal_year_digital_twin_e2e() {
         );
     }
 
-    // Verify DE GoBD journal.csv contains real DE01 journal entries from server.sqlite
+    // Verify DE GoBD journal.csv contains real DE01 journal entries from fiscal-year.sqlite
     let gobd_journal_csv = fs::read_to_string(out_dir.join("compliance/de-gobd/journal.csv")).unwrap();
     assert!(gobd_journal_csv.contains("JE-OPEN-DE01-2026"));
 }

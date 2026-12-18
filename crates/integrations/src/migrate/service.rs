@@ -228,12 +228,12 @@ impl MigrationEngine {
                     .entry(name)
                     .or_insert_with(|| raw_payload.clone());
             }
-            QuickBooksImporter::import_files_map(&merged_files, db, None, &opts)?
+            QuickBooksImporter::import_files_map(&merged_files, db, &opts)?
         } else if let Some(ref raw_payload) = req.payload {
             if let Some(fname) = trim_opt(req.filename.as_deref()) {
                 let mut single = BTreeMap::new();
                 single.insert(fname, raw_payload.clone());
-                QuickBooksImporter::import_files_map(&single, db, None, &opts)?
+                QuickBooksImporter::import_files_map(&single, db, &opts)?
             } else {
                 QuickBooksImporter::import_payload(raw_payload, db, &opts)?
             }

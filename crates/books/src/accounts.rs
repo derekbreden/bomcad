@@ -15,7 +15,7 @@ use crate::pdf::company_branding_from_workspace;
 use crate::types::{
     ActionSignOff, BOOKS_WRITER_ID, date_to_utc, de_decimal_flex, fmt_money_2, round_ccy,
 };
-use crate::vault::{BooksWorkspace, CompanyVaultMeta};
+use crate::workspace::BooksWorkspace;
 
 /// Extended small-business account codes built cleanly alongside `bomcad_erp_core::accounts`.
 pub mod small_biz_accounts {
@@ -480,8 +480,8 @@ pub struct UpdateAccountRequest {
 }
 
 /// Request to update company legal identity, tax ID/EIN, postal address, and document branding.
-/// Persists to EventStore (`books_branding`) and syncs onto `MasterStore::CompanyRecord` (or
-/// `vault.json` on standalone vaults) so IRS 1099-IRIS exports and PDFs read them immediately.
+/// Persists to EventStore (`books_branding`) and syncs onto `MasterStore::CompanyRecord` so IRS
+/// 1099-IRIS exports and PDFs read them immediately.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateCompanyBrandingRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -774,41 +774,32 @@ pub fn resolve_account_by_role(
 /// populated (`ProfileOwned`), loads the tenant's canonical profile COA directly without
 /// silently overlaying `default_books_accounts()` (preventing cross-industry code collisions).
 pub fn load_accounts_catalog(ws: &BooksWorkspace) -> ErpResult<BTreeMap<AccountCode, BooksAccount>> {
-    let mut accounts_map: BTreeMap<AccountCode, BooksAccount> =
-        if let Some(db) = ws.tenant_db() {
-            let master_rows = db.with_reader(|conn| {
-                MasterStore::list_accounts(conn, ws.company().as_str(), true)
-            })?;
-            if !master_rows.is_empty() {
-                let mut m = BTreeMap::new();
-                for row in master_rows {
-                    let role = AccountRole::from_master_role(
-                        row.role.as_deref(),
-                        row.code.as_str(),
-                        row.account_type,
-                    );
-                    m.insert(
-                        row.code.clone(),
-                        BooksAccount {
-                            code: row.code,
-                            name: row.name,
-                            account_type: row.account_type,
-                            role,
-                            active: row.is_active,
-                            is_system: row.is_control,
-                            parent_code: row.parent_code,
-                            tax_line_hint: row.tax_line_hint,
-                            balance: Decimal::ZERO,
-                        },
-                    );
-                }
-                m
-            } else {
-                default_books_accounts()
-            }
-        } else {
-            default_books_accounts()
-        };
+    let master_rows = ws
+        .store()
+        .with_reader(|conn| MasterStore::list_accounts(conn, ws.company().as_str(), true))?;
+    let mut accounts_map: BTreeMap<AccountCode, BooksAccount> = if master_rows.is_empty() {
+        default_books_accounts()
+    } else {
+        master_rows
+            .into_iter()
+            .map(|row| {
+                let role =
+                    AccountRole::from_master_role(row.role.as_deref(), row.code.as_str(), row.account_type);
+                let account = BooksAccount {
+                    code: row.code.clone(),
+                    name: row.name,
+                    account_type: row.account_type,
+                    role,
+                    active: row.is_active,
+                    is_system: row.is_control,
+                    parent_code: row.parent_code,
+                    tax_line_hint: row.tax_line_hint,
+                    balance: Decimal::ZERO,
+                };
+                (row.code, account)
+            })
+            .collect()
+    };
 
     let mut events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
@@ -874,11 +865,8 @@ pub fn load_accounts_catalog(ws: &BooksWorkspace) -> ErpResult<BTreeMap<AccountC
 }
 
 fn sync_account_to_master_store(ws: &BooksWorkspace, acct: &BooksAccount) -> ErpResult<()> {
-    let Some(db) = ws.tenant_db() else {
-        return Ok(());
-    };
     let input = account_input(ws, acct);
-    db.with_writer_tx(|tx| {
+    ws.store().with_writer_tx(|tx| {
         MasterStore::upsert_account(tx, &input)?;
         Ok(())
     })
@@ -898,7 +886,7 @@ pub(crate) fn account_input(ws: &BooksWorkspace, acct: &BooksAccount) -> UpsertA
     }
 }
 
-/// Builds a canonical `FinanceEngine` populated with the vault's persisted Chart of Accounts
+/// Builds a canonical `FinanceEngine` populated with the company's Chart of Accounts
 /// and explicit `AccountDef.fsv_section` tags so `IncomeStatement.account_sections` matches
 /// UI P&L vertical sums to `$0.00`.
 pub fn build_finance_engine(ws: &BooksWorkspace) -> ErpResult<FinanceEngine> {
@@ -956,7 +944,7 @@ pub fn list_accounts(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<Vec<Boo
     Ok(catalog.into_values().collect())
 }
 
-/// Adds a custom account/category (with optional `parent_code` hierarchy) persisted in `server.sqlite`.
+/// Adds a custom account/category (with optional `parent_code` hierarchy) to the company's chart.
 pub fn create_account(
     ws: &BooksWorkspace,
     req: impl Into<CreateAccountV2Request>,
@@ -1268,9 +1256,9 @@ pub fn update_account(ws: &BooksWorkspace, req: UpdateAccountRequest) -> ErpResu
 /// Returns the workspace's active company identity, TIN/EIN, postal address, and branding.
 pub fn get_company_branding(ws: &BooksWorkspace) -> CompanyBranding {
     let mut branding = company_branding_from_workspace(ws);
-    if let Some(db) = ws.tenant_db()
-        && let Ok(Some(stored)) =
-            db.with_reader(|conn| MasterStore::get::<CompanyRecord>(conn, ws.company().as_str()))
+    if let Ok(Some(stored)) = ws
+        .store()
+        .with_reader(|conn| MasterStore::get::<CompanyRecord>(conn, ws.company().as_str()))
     {
         let c = stored.data;
         if branding.phone.trim().is_empty()
@@ -1304,8 +1292,8 @@ pub fn get_company_branding(ws: &BooksWorkspace) -> CompanyBranding {
 }
 
 /// Updates company legal name, tax ID/EIN, postal address, and document branding (`books.company.branding.set`).
-/// Persists to EventStore AND syncs to `MasterStore::CompanyRecord` (or `vault.json` on standalone
-/// vaults) so `payer_from_workspace` in 1099-IRIS and all PDFs read the updated values immediately.
+/// Persists to EventStore AND syncs to `MasterStore::CompanyRecord` so `payer_from_workspace` in
+/// 1099-IRIS and all PDFs read the updated values immediately.
 pub fn update_company_branding(
     ws: &BooksWorkspace,
     req: UpdateCompanyBrandingRequest,
@@ -1397,76 +1385,55 @@ pub fn update_company_branding(
         }
     };
 
-    if let Some(db) = ws.tenant_db() {
-        db.with_writer_tx(|tx| {
-            MasterStore::init_schema(tx)?;
-            if let Some(existing) = MasterStore::get::<CompanyRecord>(tx, ws.company().as_str())? {
-                let mut rec = existing.data;
-                if !branding.legal_name.trim().is_empty() {
-                    rec.legal_name = branding.legal_name.clone();
-                }
-                rec.tax_id = branding.tax_id.clone();
-                rec.street = branding.street.clone();
-                rec.city = branding.city.clone();
-                rec.state = branding.state.clone();
-                rec.postal_code = branding.postal_code.clone();
-                rec.country_iso2 = branding.country_iso2.clone();
-                rec.phone = opt_str(&branding.phone);
-                rec.email = opt_str(&branding.email);
-                rec.website = opt_str(&branding.website);
-                rec.remit_to_note = opt_str(&branding.remit_to_note);
-                rec.logo_base64 = branding.logo_png_base64.clone();
-                rec.show_barcode = branding.show_barcode;
-                MasterStore::update(tx, &rec, existing.version)?;
-            } else {
-                let rec = CompanyRecord {
-                    company_code: ws.company().clone(),
-                    legal_name: if branding.legal_name.trim().is_empty() {
-                        ws.meta().legal_name.clone()
-                    } else {
-                        branding.legal_name.clone()
-                    },
-                    business_profile: ws.business_profile().unwrap_or(BusinessProfile::SmbGeneral),
-                    base_currency: ws.currency(),
-                    fiscal_year_start_month: ws.meta().fiscal_year_start_month,
-                    tax_id: branding.tax_id.clone(),
-                    street: branding.street.clone(),
-                    city: branding.city.clone(),
-                    state: branding.state.clone(),
-                    postal_code: branding.postal_code.clone(),
-                    country_iso2: branding.country_iso2.clone(),
-                    phone: opt_str(&branding.phone),
-                    email: opt_str(&branding.email),
-                    website: opt_str(&branding.website),
-                    remit_to_note: opt_str(&branding.remit_to_note),
-                    logo_base64: branding.logo_png_base64.clone(),
-                    show_barcode: branding.show_barcode,
-                    multi_entity_group_id: None,
-                };
-                MasterStore::create(tx, &rec)?;
-            }
-            Ok(())
-        })?;
-    } else {
-        let meta_path = ws.root().join("vault.json");
-        if meta_path.is_file()
-            && let Ok(raw) = std::fs::read_to_string(&meta_path)
-            && let Ok(mut meta) = serde_json::from_str::<CompanyVaultMeta>(&raw)
-        {
+    ws.store().with_writer_tx(|tx| {
+        MasterStore::init_schema(tx)?;
+        if let Some(existing) = MasterStore::get::<CompanyRecord>(tx, ws.company().as_str())? {
+            let mut rec = existing.data;
             if !branding.legal_name.trim().is_empty() {
-                meta.legal_name = branding.legal_name.clone();
+                rec.legal_name = branding.legal_name.clone();
             }
-            meta.tax_id = opt_str(&branding.tax_id);
-            meta.street = opt_str(&branding.street);
-            meta.city = opt_str(&branding.city);
-            meta.state = opt_str(&branding.state);
-            meta.postal_code = opt_str(&branding.postal_code);
-            meta.country_iso2 = branding.country_iso2.clone();
-            if let Ok(bytes) = serde_json::to_vec_pretty(&meta) {
-                let _ = std::fs::write(&meta_path, bytes);
-            }
+            rec.tax_id = branding.tax_id.clone();
+            rec.street = branding.street.clone();
+            rec.city = branding.city.clone();
+            rec.state = branding.state.clone();
+            rec.postal_code = branding.postal_code.clone();
+            rec.country_iso2 = branding.country_iso2.clone();
+            rec.phone = opt_str(&branding.phone);
+            rec.email = opt_str(&branding.email);
+            rec.website = opt_str(&branding.website);
+            rec.remit_to_note = opt_str(&branding.remit_to_note);
+            rec.logo_base64 = branding.logo_png_base64.clone();
+            rec.show_barcode = branding.show_barcode;
+            MasterStore::update(tx, &rec, existing.version)?;
+        } else {
+            let rec = CompanyRecord {
+                company_code: ws.company().clone(),
+                legal_name: if branding.legal_name.trim().is_empty() {
+                    ws.company_details().legal_name.clone()
+                } else {
+                    branding.legal_name.clone()
+                },
+                business_profile: ws.business_profile().unwrap_or(BusinessProfile::SmbGeneral),
+                base_currency: ws.currency(),
+                fiscal_year_start_month: ws.company_details().fiscal_year_start_month,
+                tax_id: branding.tax_id.clone(),
+                street: branding.street.clone(),
+                city: branding.city.clone(),
+                state: branding.state.clone(),
+                postal_code: branding.postal_code.clone(),
+                country_iso2: branding.country_iso2.clone(),
+                phone: opt_str(&branding.phone),
+                email: opt_str(&branding.email),
+                website: opt_str(&branding.website),
+                remit_to_note: opt_str(&branding.remit_to_note),
+                logo_base64: branding.logo_png_base64.clone(),
+                show_barcode: branding.show_barcode,
+                multi_entity_group_id: None,
+            };
+            MasterStore::create(tx, &rec)?;
         }
-    }
+        Ok(())
+    })?;
 
     Ok(branding)
 }

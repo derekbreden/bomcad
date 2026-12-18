@@ -23,7 +23,7 @@ use crate::accounts::{
     resolve_account_in_catalog,
 };
 use crate::types::{ActionSignOff, BOOKS_WRITER_ID, date_to_utc, de_decimal_flex, de_opt_decimal_flex, round_ccy};
-use crate::vault::{BooksWorkspace, attachment_id_from_sha256, sha256_hex};
+use crate::workspace::{BooksWorkspace, attachment_id_from_sha256, sha256_hex};
 
 fn default_vendor_id() -> String {
     "V-SUPPLIER".to_string()
@@ -481,27 +481,15 @@ fn submit_vendor_bill(
     let original = upload.map(OriginalInvoice::decode).transpose()?;
     let prepare = || prepare_vendor_bill(ws, &req, &actor, original.as_ref());
 
-    if let Some(db) = ws.store().as_tenant_db() {
-        return db.commit_from_snapshot(prepare, |tx, (bill, events)| {
-            if !events.is_empty() {
-                TenantDb::append_expected_in_tx(tx, &[("ap", &bill.internal_bill_id, 0)], &events)?;
-                if let Some(file) = &original {
-                    file.store(ws)?;
-                }
+    ws.store().commit_from_snapshot(prepare, |tx, (bill, events)| {
+        if !events.is_empty() {
+            TenantDb::append_expected_in_tx(tx, &[("ap", &bill.internal_bill_id, 0)], &events)?;
+            if let Some(file) = &original {
+                file.store(ws)?;
             }
-            Ok(bill)
-        });
-    }
-
-    let (bill, events) = prepare()?;
-    if !events.is_empty() {
-        if let Some(file) = &original {
-            file.store(ws)?;
         }
-        ws.store()
-            .append_expected("ap", &bill.internal_bill_id, 0, &events)?;
-    }
-    Ok(bill)
+        Ok(bill)
+    })
 }
 
 fn prepare_vendor_bill(
@@ -866,12 +854,10 @@ fn prepare_vendor_bill(
 }
 
 fn saved_vendor_name(ws: &BooksWorkspace, vendor_id: &str) -> String {
-    ws.tenant_db()
-        .and_then(|db| {
-            db.with_reader(|conn| MasterStore::get::<VendorRecord>(conn, vendor_id))
-                .ok()
-                .flatten()
-        })
+    ws.store()
+        .with_reader(|conn| MasterStore::get::<VendorRecord>(conn, vendor_id))
+        .ok()
+        .flatten()
         .map(|vendor| vendor.data.name.trim().to_string())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| vendor_id.to_string())
@@ -1450,7 +1436,7 @@ pub(crate) fn resolve_bill_internal_id(
 }
 
 pub fn company_party_info(ws: &BooksWorkspace) -> PartyTaxInfo {
-    let m = ws.meta();
+    let m = ws.company_details();
     PartyTaxInfo {
         legal_name: m.legal_name.clone(),
         tax_id: m.tax_id.clone().unwrap_or_else(|| "00-0000000".to_string()),
@@ -1516,7 +1502,7 @@ mod tests {
             Some(BusinessProfile::LocalService),
         )
         .unwrap();
-        let record = |payload| crate::dispatch::dispatch_json_with_workspace(&ws, "books.bills.record", payload);
+        let record = |payload| crate::dispatch::dispatch_json(&ws, "books.bills.record", payload);
         let original = b"%PDF-1.7\nFictional supplier invoice\n%%EOF";
         let blocked = ws
             .attachments_dir()
@@ -1573,7 +1559,7 @@ mod tests {
         let replies = std::thread::scope(|scope| {
             let first = scope.spawn(|| {
                 start.wait();
-                crate::dispatch::dispatch_json_with_workspace(
+                crate::dispatch::dispatch_json(
                     &ws,
                     "books.bills.record",
                     scanned_bill_payload("BILL-1", b"%PDF-1.7\nFirst scan\n%%EOF"),
@@ -1581,7 +1567,7 @@ mod tests {
             });
             let second = scope.spawn(|| {
                 start.wait();
-                crate::dispatch::dispatch_json_with_workspace(
+                crate::dispatch::dispatch_json(
                     &ws,
                     "books.bills.record",
                     scanned_bill_payload("BILL-2", b"%PDF-1.7\nSecond scan\n%%EOF"),

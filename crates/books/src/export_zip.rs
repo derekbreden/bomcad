@@ -21,9 +21,8 @@
 mod inventory_costs;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Write};
 
-use base64::Engine as _;
 use bomcad_docs_pdf::{merge_pdf_bytes, render_bank_recon_pdf};
 use bomcad_erp_core::{
     AccountCode, AccountType, DimensionTags, ErpError, ErpResult, EventFilter, EventStore,
@@ -32,7 +31,6 @@ use bomcad_erp_core::{
 use bomcad_finance::{ChartOfAccounts, IncomeStatement};
 use bomcad_master::BusinessProfile;
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
-use flate2::read::GzDecoder;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
@@ -69,7 +67,7 @@ use crate::tax_payroll::{
     FuelKind, PayrollImportSummary, fuel_activity,
 };
 use crate::types::{AccountingBasis, ActionSignOff, fmt_money_2, round_ccy};
-use crate::vault::{BooksWorkspace, sha256_hex};
+use crate::workspace::{BooksWorkspace, sha256_hex};
 
 /// Current CPA accountant `.zip` package format version.
 pub const ACCOUNTANT_ZIP_FORMAT_VERSION: u32 = 1;
@@ -144,7 +142,7 @@ pub fn build_accountant_zip_bytes_extended(
     let all_entries = engine.load_journal_entries(ws.store(), ws.company())?;
     let catalog = export_accounts(ws, engine.coa(), &all_entries, to)?;
 
-    // Build cross-referenced Payee / Check# metadata lookup tables from vault events.
+    // Build cross-referenced Payee / Check# metadata lookup tables from the books' events.
     let enrich = build_gl_enrichment(ws, &all_entries)?;
 
     let is_ag_farm = matches!(profile_norm.as_str(), "ag_farm" | "farm" | "schedule_f")
@@ -305,7 +303,7 @@ pub fn build_accountant_zip_bytes_extended(
     let manifest = AccountantZipManifest {
         format_version: ACCOUNTANT_ZIP_FORMAT_VERSION,
         company_code: ws.company().as_str().to_string(),
-        legal_name: ws.meta().legal_name.clone(),
+        legal_name: ws.company_details().legal_name.clone(),
         from,
         to,
         currency: ws.currency().to_string(),
@@ -3637,199 +3635,6 @@ pub fn build_1099_iris_export_with_branding(
 }
 
 // =============================================================================
-// Safe Tenant `.tar.gz` Backup Archive Decoder (Path-Traversal & Symlink Guard)
-// =============================================================================
-
-const MAX_BACKUP_COMPRESSED_BYTES: usize = 64 * 1024 * 1024;
-const MAX_BACKUP_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
-
-/// Decodes a standard base64 string (used by HTTP restore handlers accepting JSON base64 payloads).
-pub fn decode_base64_payload(raw: &str) -> ErpResult<Vec<u8>> {
-    base64::engine::general_purpose::STANDARD
-        .decode(raw.trim())
-        .map_err(|e| ErpError::Validation(format!("invalid base64 payload: {e}")))
-}
-
-fn validate_safe_tar_path(raw: &str) -> ErpResult<String> {
-    let trimmed = raw.strip_prefix("./").unwrap_or(raw);
-    let cleaned = trimmed.trim_end_matches('/');
-    if cleaned.is_empty()
-        || cleaned.len() > 255
-        || cleaned.starts_with('/')
-        || cleaned.contains('\\')
-        || cleaned.contains('\0')
-        || cleaned
-            .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-    {
-        return Err(ErpError::Validation(format!(
-            "unsafe backup archive entry path '{raw}'"
-        )));
-    }
-    Ok(cleaned.to_string())
-}
-
-/// Safely decompresses and validates a `.tar.gz` tenant backup archive (supporting both standard
-/// DEFLATE gzip and stored-block gzip + POSIX ustar TAR):
-/// - Rejects path traversal (`..`), leading `/`, backslashes, NUL bytes, duplicate entries
-/// - Strictly rejects symlinks (`2`), hardlinks (`1`), and device/FIFO nodes
-/// - Requires `workspace.sqlite` starting with `"SQLite format 3\0"`
-/// - Verifies `manifest.json` `files_sha256` checksums whenever `manifest.json` is present
-pub fn decode_safe_tar_gz_backup(gz_bytes: &[u8]) -> ErpResult<BTreeMap<String, Vec<u8>>> {
-    if gz_bytes.is_empty() {
-        return Err(ErpError::Validation("backup archive is empty".into()));
-    }
-    if gz_bytes.len() > MAX_BACKUP_COMPRESSED_BYTES {
-        return Err(ErpError::Validation(format!(
-            "backup archive exceeds maximum allowed size ({} bytes)",
-            MAX_BACKUP_COMPRESSED_BYTES
-        )));
-    }
-
-    let mut decoder = GzDecoder::new(gz_bytes).take(MAX_BACKUP_DECOMPRESSED_BYTES + 1);
-    let mut tar = Vec::new();
-    decoder
-        .read_to_end(&mut tar)
-        .map_err(|e| ErpError::Validation(format!("invalid gzip backup archive: {e}")))?;
-    if tar.len() as u64 > MAX_BACKUP_DECOMPRESSED_BYTES {
-        return Err(ErpError::Validation(
-            "decompressed backup archive exceeds safety limit".into(),
-        ));
-    }
-
-    let mut out = BTreeMap::new();
-    let mut pos = 0usize;
-    while pos + 512 <= tar.len() {
-        let header = &tar[pos..pos + 512];
-        pos += 512;
-        if header.iter().all(|&b| b == 0) {
-            break;
-        }
-
-        let stored_chk_str = std::str::from_utf8(&header[148..156])
-            .map_err(|_| ErpError::Validation("invalid tar header checksum UTF-8".into()))?
-            .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
-        let stored_chk = u32::from_str_radix(stored_chk_str, 8).map_err(|e| {
-            ErpError::Validation(format!("invalid tar checksum '{stored_chk_str}': {e}"))
-        })?;
-        let computed_chk: u32 = header
-            .iter()
-            .enumerate()
-            .map(|(i, &b)| if (148..156).contains(&i) { b' ' as u32 } else { b as u32 })
-            .sum();
-        if stored_chk != computed_chk {
-            return Err(ErpError::Validation(format!(
-                "corrupt tar header checksum: stored {stored_chk:o}, computed {computed_chk:o}"
-            )));
-        }
-
-        let typeflag = header[156];
-        let name_end = header[..100].iter().position(|&b| b == 0).unwrap_or(100);
-        let short_name = std::str::from_utf8(&header[..name_end])
-            .map_err(|_| ErpError::Validation("invalid UTF-8 tar entry filename".into()))?;
-        let prefix_end = header[345..500].iter().position(|&b| b == 0).unwrap_or(155);
-        let prefix = std::str::from_utf8(&header[345..345 + prefix_end])
-            .map_err(|_| ErpError::Validation("invalid UTF-8 tar entry prefix".into()))?;
-        let raw_name = if prefix.is_empty() {
-            short_name.to_string()
-        } else {
-            format!("{prefix}/{short_name}")
-        };
-
-        let size_raw = std::str::from_utf8(&header[124..136])
-            .map_err(|_| ErpError::Validation("invalid tar size header".into()))?
-            .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
-        let size = if size_raw.is_empty() {
-            0usize
-        } else {
-            u64::from_str_radix(size_raw, 8).map_err(|e| {
-                ErpError::Validation(format!("invalid octal tar size '{size_raw}': {e}"))
-            })? as usize
-        };
-
-        if matches!(typeflag, b'1' | b'2') {
-            return Err(ErpError::Validation(format!(
-                "backup archive contains forbidden symlink or hardlink entry '{raw_name}'"
-            )));
-        }
-        if !matches!(typeflag, b'0' | 0 | b'5') {
-            return Err(ErpError::Validation(format!(
-                "backup archive contains unsupported special entry '{raw_name}' (typeflag {typeflag})"
-            )));
-        }
-
-        if pos.checked_add(size).is_none_or(|end| end > tar.len()) {
-            return Err(ErpError::Validation(format!(
-                "truncated tar entry '{raw_name}'"
-            )));
-        }
-        let padded = size.div_ceil(512).saturating_mul(512);
-
-        if typeflag == b'5' {
-            // Directory entry — validate path safety (except bare "." / "./") and advance.
-            if raw_name != "." && raw_name != "./" {
-                let _ = validate_safe_tar_path(&raw_name)?;
-            }
-            pos = pos.saturating_add(padded);
-            continue;
-        }
-
-        let clean_name = validate_safe_tar_path(&raw_name)?;
-        if out.contains_key(&clean_name) {
-            return Err(ErpError::Validation(format!(
-                "duplicate tar entry '{clean_name}'"
-            )));
-        }
-        let data = tar[pos..pos + size].to_vec();
-        pos = pos.saturating_add(padded);
-        out.insert(clean_name, data);
-    }
-
-    let sqlite_bytes = out.get("workspace.sqlite").ok_or_else(|| {
-        ErpError::Validation(
-            "backup archive is missing required 'workspace.sqlite' database file".into(),
-        )
-    })?;
-    if sqlite_bytes.len() < 16 || &sqlite_bytes[..16] != b"SQLite format 3\0" {
-        return Err(ErpError::Validation(
-            "workspace.sqlite in backup archive is not a valid SQLite 3 database".into(),
-        ));
-    }
-
-    // Verify SHA-256 checksums against `manifest.json` if present in the archive.
-    if let Some(manifest_bytes) = out.get("manifest.json") {
-        let manifest_val: serde_json::Value =
-            serde_json::from_slice(manifest_bytes).map_err(|e| {
-                ErpError::Validation(format!("corrupt manifest.json in backup archive: {e}"))
-            })?;
-        if let Some(files_map) = manifest_val
-            .get("files_sha256")
-            .and_then(|v| v.as_object())
-        {
-            for (rel, expected_val) in files_map {
-                let expected = expected_val.as_str().ok_or_else(|| {
-                    ErpError::Validation(format!("invalid SHA-256 entry for '{rel}' in manifest.json"))
-                })?;
-                let clean_rel = validate_safe_tar_path(rel)?;
-                let data = out.get(&clean_rel).ok_or_else(|| {
-                    ErpError::Validation(format!(
-                        "backup archive missing manifest entry '{clean_rel}'"
-                    ))
-                })?;
-                let actual = sha256_hex(data);
-                if actual != expected {
-                    return Err(ErpError::Validation(format!(
-                        "SHA-256 checksum mismatch for '{clean_rel}': expected {expected}, got {actual}"
-                    )));
-                }
-            }
-        }
-    }
-
-    Ok(out)
-}
-
-// =============================================================================
 // Utilities
 // =============================================================================
 
@@ -3919,7 +3724,7 @@ mod tests {
     use crate::purchasing::{
         PayBillRequest, RecordBillRequest, pay_vendor_bill, record_vendor_bill,
     };
-    use crate::vault::CreateCompanyRequest;
+    use crate::workspace::{CompanyDetails, testing};
 
     fn nd(y: i32, m: u32, d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, d).unwrap()
@@ -3959,14 +3764,13 @@ mod tests {
     #[test]
     fn accountant_zip_contains_all_11_verified_files_and_roundtrips_cpa_adjustments() {
         let tmp = TempDir::new().unwrap();
-        let ws = BooksWorkspace::create_blank(
-            tmp.path().join("farm-vault"),
-            CreateCompanyRequest {
+        let ws = testing::books(
+            tmp.path().join("farm"),
+            CompanyDetails {
                 company_code: "PCF".into(),
                 legal_name: "Prairie Creek Farms LLC".into(),
                 currency: Currency::USD,
                 fiscal_year_start_month: 1,
-                linked_cad_project: None,
                 tax_id: Some("42-5551234".into()),
                 street: Some("412 County Rd 14".into()),
                 city: Some("Ames".into()),
@@ -4423,14 +4227,13 @@ mod tests {
     #[test]
     fn iris_1099_branding_fails_closed_without_ein_and_includes_payer_address() {
         let dir = tempfile::tempdir().unwrap();
-        let ws = BooksWorkspace::create_blank(
+        let ws = testing::books(
             dir.path().join("iris-ein-check"),
-            crate::vault::CreateCompanyRequest {
+            crate::workspace::CompanyDetails {
                 legal_name: "Cedar Ridge Orchard LLC".into(),
                 company_code: "CRO1".into(),
                 currency: bomcad_erp_core::Currency::USD,
                 fiscal_year_start_month: 1,
-                linked_cad_project: None,
                 tax_id: None,
                 street: Some("1840 Peninsula Orchard Rd".into()),
                 city: Some("Traverse City".into()),
@@ -6042,17 +5845,17 @@ mod tests {
                 (row[0].to_owned(), row)
             }).collect()
         };
-        let event_count = ws.summary().unwrap().event_count;
+        let event_count = ws.store().latest_seq().unwrap();
         let mut request = serde_json::json!({
             "run_id": "DEP-2023", "tax_year": 2023, "posting_date": "2023-12-31",
         });
-        let preview = |req| crate::dispatch_json_with_workspace(
+        let preview = |req| crate::dispatch_json(
             &ws, "books.assets.preview_depreciation", req,
         ).unwrap();
-        let post = |req| crate::dispatch_json_with_workspace(&ws, "books.assets.depreciate", req);
+        let post = |req| crate::dispatch_json(&ws, "books.assets.depreciate", req);
         let review = preview(request.clone());
         assert_eq!(review["lines"].as_array().unwrap().len(), 2);
-        assert_eq!(ws.summary().unwrap().event_count, event_count);
+        assert_eq!(ws.store().latest_seq().unwrap(), event_count);
         let before = exported_assets(nd(2023, 1, 1), nd(2023, 12, 31));
         assert_eq!(&before["TRACTOR-2023"][4], "7-year MACRS (200% declining balance)");
         assert_eq!(&before["TRACTOR-2023"][7], "0.00");
@@ -6063,7 +5866,7 @@ mod tests {
         request["reviewed"] = review.clone();
         request["reviewed"]["lines"][0]["total_depreciation"] = "0.00".into();
         assert!(post(request.clone()).unwrap_err().to_string().contains("Review the updated amounts"));
-        assert_eq!(ws.summary().unwrap().event_count, event_count);
+        assert_eq!(ws.store().latest_seq().unwrap(), event_count);
 
         request["reviewed"] = review.clone();
         let posted = post(request.clone()).unwrap();

@@ -1,4 +1,4 @@
-use bomcad_books::{BooksWorkspace, dispatch_json_with_workspace, list_customer_invoices};
+use bomcad_books::{BooksWorkspace, dispatch_json, list_customer_invoices};
 use bomcad_erp_core::{CompanyCode, EventStore};
 use bomcad_master::BusinessProfile;
 use bomcad_platform_db::TenantDb;
@@ -20,7 +20,7 @@ fn shop() -> (tempfile::TempDir, BooksWorkspace) {
         Some(BusinessProfile::SmbGeneral),
     )
     .unwrap();
-    dispatch_json_with_workspace(
+    dispatch_json(
         &ws,
         "books.invoices.credit",
         json!({
@@ -35,7 +35,7 @@ fn shop() -> (tempfile::TempDir, BooksWorkspace) {
         ("BIKE", "NELL", "60.00"),
         ("OTHER", "NWEST", "10.00"),
     ] {
-        dispatch_json_with_workspace(&ws, "books.invoices.create", json!({
+        dispatch_json(&ws, "books.invoices.create", json!({
             "date":DAY, "invoice_id":id, "customer_id":customer, "customer_name":"Nell West", "confirmed":true,
             "lines":[{"description":id, "quantity":"1", "unit_price":amount, "is_service":true}]
         })).unwrap();
@@ -54,7 +54,7 @@ fn store_credit_settles_the_bill_without_new_income_or_payment() {
     let day: NaiveDate = DAY.parse().unwrap();
     let before = list_customer_invoices(&ws, day).unwrap();
     let first = spend("TUBE", "10", "24", "10");
-    let result = dispatch_json_with_workspace(&ws, APPLY, first.clone()).unwrap();
+    let result = dispatch_json(&ws, APPLY, first.clone()).unwrap();
     assert_eq!(
         result["credit_remaining"]
             .as_str()
@@ -83,8 +83,8 @@ fn store_credit_settles_the_bill_without_new_income_or_payment() {
     assert_eq!(bill.activity[0].reference, "CM-LIGHT");
     assert_eq!(bill.amount_paid, Decimal::ZERO);
     assert_eq!(bill.amount_credited, Decimal::from(10));
-    assert!(dispatch_json_with_workspace(&ws, APPLY, first).is_err());
-    dispatch_json_with_workspace(&ws, APPLY, spend("BELL", "24", "14", "14")).unwrap();
+    assert!(dispatch_json(&ws, APPLY, first).is_err());
+    dispatch_json(&ws, APPLY, spend("BELL", "24", "14", "14")).unwrap();
     let applied = list_customer_invoices(&ws, day).unwrap();
     let memo = applied
         .invoices
@@ -125,7 +125,7 @@ fn no_spending_a_different_customers_credit_or_a_changed_balance() {
         spend("TUBE", "10", "20", "5"),
     ] {
         assert!(
-            dispatch_json_with_workspace(&ws, APPLY, request.clone()).is_err(),
+            dispatch_json(&ws, APPLY, request.clone()).is_err(),
             "{request}"
         );
     }
@@ -143,7 +143,7 @@ fn simultaneous_tills_cannot_spend_the_same_memo_on_different_invoices() {
                 let ws = &ws;
                 scope.spawn(move || {
                     start.wait();
-                    dispatch_json_with_workspace(ws, APPLY, spend(invoice, due, "24", "24")).is_ok()
+                    dispatch_json(ws, APPLY, spend(invoice, due, "24", "24")).is_ok()
                 })
             })
             .map(|h| h.join().unwrap())

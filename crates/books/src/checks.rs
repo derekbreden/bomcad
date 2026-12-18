@@ -29,7 +29,7 @@ use crate::types::{
     ActionSignOff, BOOKS_WRITER_ID, date_to_utc, de_decimal_flex, de_opt_decimal_flex, fmt_money_2,
     round_ccy,
 };
-use crate::vault::BooksWorkspace;
+use crate::workspace::BooksWorkspace;
 
 /// The check number on a register entry imported without a separate check record.
 pub fn check_number_from_reference(reference: &str) -> Option<String> {
@@ -860,19 +860,17 @@ fn hydrate_payee_address_lines(
     let vid = payee_vendor_id.map(str::trim).filter(|s| !s.is_empty());
     let name_trimmed = payee_name.trim();
 
-    if let Some(db) = ws.tenant_db()
-        && let Ok(page) = db.with_reader(|conn| {
-            MasterStore::list::<VendorRecord>(
-                conn,
-                &ListQuery {
-                    company: Some(ws.company().as_str().to_string()),
-                    include_archived: false,
-                    limit: Some(500),
-                    ..Default::default()
-                },
-            )
-        })
-    {
+    if let Ok(page) = ws.store().with_reader(|conn| {
+        MasterStore::list::<VendorRecord>(
+            conn,
+            &ListQuery {
+                company: Some(ws.company().as_str().to_string()),
+                include_archived: false,
+                limit: Some(500),
+                ..Default::default()
+            },
+        )
+    }) {
         let vendors: Vec<VendorRecord> = page.items.into_iter().map(|s| s.data).collect();
         let matched = vid
             .and_then(|id| vendors.iter().find(|v| v.id.as_str().eq_ignore_ascii_case(id) || v.code.eq_ignore_ascii_case(id)))

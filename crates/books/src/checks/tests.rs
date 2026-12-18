@@ -11,7 +11,7 @@ use crate::banking::{
     ImportStatementRequest, MatchLineRequest, ReconcileStatusRequest, StatementFormat,
     import_statement, list_statement_lines, match_statement_line, reconciliation_status,
 };
-use crate::vault::CreateCompanyRequest;
+use crate::workspace::{CompanyDetails, testing};
 
 fn dec(s: &str) -> Decimal {
     Decimal::from_str(s).unwrap()
@@ -25,15 +25,14 @@ fn owner() -> ActionSignOff {
     ActionSignOff::owner_confirmed("derek")
 }
 
-fn make_vault(tmp: &TempDir) -> BooksWorkspace {
-    let ws = BooksWorkspace::create_blank(
-        tmp.path().join("checks-vault"),
-        CreateCompanyRequest {
+fn books(tmp: &TempDir) -> BooksWorkspace {
+    let ws = testing::books(
+        tmp.path().join("checks"),
+        CompanyDetails {
             company_code: "CHK01".into(),
             legal_name: "Prairie Lawn & Farm LLC".into(),
             currency: Currency::USD,
             fiscal_year_start_month: 1,
-            linked_cad_project: None,
             tax_id: None,
             street: None,
             city: Some("Omaha".into()),
@@ -63,7 +62,7 @@ fn make_vault(tmp: &TempDir) -> BooksWorkspace {
 #[test]
 fn print_confirmation_is_separate_from_a_pdf_clearance_and_voiding() {
     let tmp = TempDir::new().unwrap();
-    let ws = make_vault(&tmp);
+    let ws = books(&tmp);
     let issue = |method: &str| {
         write_check_v2(&ws, serde_json::from_value(serde_json::json!({
             "issue_method": method,
@@ -125,7 +124,7 @@ fn print_confirmation_is_separate_from_a_pdf_clearance_and_voiding() {
 #[test]
 fn write_auto_sequenced_split_checks_clear_via_qbo_checknum_and_void_reverses_cleanly() {
     let tmp = TempDir::new().unwrap();
-    let ws = make_vault(&tmp);
+    let ws = books(&tmp);
 
     // 1. Write Check #1001 (auto-sequenced!) with multi-line split + dimensions
     let chk1 = write_check(
@@ -307,14 +306,13 @@ fn write_auto_sequenced_split_checks_clear_via_qbo_checknum_and_void_reverses_cl
 #[test]
 fn write_check_v2_settles_multiple_ap_bills_renders_pdf_and_traces_cash_basis_pnl() {
     let dir = tempfile::tempdir().unwrap();
-    let ws = BooksWorkspace::create_blank(
+    let ws = testing::books(
         dir.path().join("ap-check-v2"),
-        CreateCompanyRequest {
+        CompanyDetails {
             legal_name: "Prairie Ag Supply".into(),
             company_code: "PRAIRIE".into(),
             currency: Currency::USD,
             fiscal_year_start_month: 1,
-            linked_cad_project: None,
             tax_id: None,
             street: Some("100 Main St".into()),
             city: Some("York".into()),
@@ -518,7 +516,7 @@ fn check_amount_in_words_has_zero_duplicate_dollars_and_supports_batch_print() {
     assert_eq!(deduped.to_ascii_lowercase().matches("dollars").count(), 1);
 
     let tmp = TempDir::new().unwrap();
-    let ws = make_vault(&tmp);
+    let ws = books(&tmp);
     let c1 = write_check(
         &ws,
         WriteCheckRequest {
@@ -590,7 +588,7 @@ fn check_amount_in_words_has_zero_duplicate_dollars_and_supports_batch_print() {
 #[test]
 fn void_ap_check_reopens_applied_bills_and_hydrates_vendor_address_on_direct_checks() {
     let tmp = TempDir::new().unwrap();
-    let ws = make_vault(&tmp);
+    let ws = books(&tmp);
     crate::assets_loans::upsert_vendor_tax_profile(
         &ws,
         crate::assets_loans::UpsertVendorTaxProfileRequest {

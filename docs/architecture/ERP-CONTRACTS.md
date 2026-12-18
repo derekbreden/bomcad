@@ -10,7 +10,7 @@ Every ERP and platform crate in this workspace builds on `bomcad-erp-core` (`cra
 - **Commercial/Operational Master** (21 transactional entity kinds via `bomcad-master` — companies, plants, warehouse bins, customers, vendors, items, service items, BOMs, routings, work centers, sales/purchase/work/planned orders, quotes, requisitions, fixed assets, loans, tax profiles, recurring schedules, bank connections — plus Chart of Accounts, FX, and tax tables): Git files in Tier 1; transactional SQLite WAL tables (`MasterStore`) with `ETag`/`If-Match` optimistic concurrency and event-sourced history in Tier 2–4.
 - **Posted Operational Events**: append-only `EventEnvelope` (`v: 1`, UUIDv7 `EventId`, deterministic `UpcasterRegistry`). Posted corrections are reversals (`reverses: Some(orig_id)`). Unsent drafts remain editable.
 - **Tier 1 (`JsonlSqliteStore`)**: sharded `ledger/events/YYYY-MM/<writer_id>.jsonl` in Git + gitignored `.bomcad/ledger.sqlite` WAL index + `ledger/checkpoints/<company>-YYYY-MM.checkpoint.json`.
-- **Tier 2–4 (`TenantDb` / `SqliteWalServerStore`)**: ACID per-tenant SQLite WAL vaults (`workspace.sqlite`) served by `bomcad serve`. One-way solo → server graduation via `graduate_from_jsonl()`. Branchable what-if simulations fork read-only snapshots via `InMemoryEventStore::fork_from()`.
+- **Tier 2–4 (`TenantDb`)**: ACID per-tenant SQLite WAL vaults (`workspace.sqlite`) served by `bomcad serve`. Branchable what-if simulations fork read-only snapshots via `InMemoryEventStore::fork_from()`.
 
 ## 2. Standard Account Codes (`bomcad_erp_core::accounts`)
 

@@ -18,11 +18,9 @@ Bomcad follows a **Human + Native Agent Harness** model: there is no in-app AI c
 - **Screenshots of Bomcad's Right-Side Properties Inspector**: When the user shares a screenshot of Bomcad (showing a selected invoice, quote, vendor bill, bank line, journal entry, account code, company code, or dimension tags in the always-on Properties Inspector), read the exact IDs, dates, amounts, company code, and GL account codes straight from the image before calling MCP tools.
 - **PDFs, receipts, and bank/CC CSV exports**: Read supplier invoices, fuel/shop receipts, settlement sheets, and bank CSV/OFX statements natively using your harness's file-reading or vision capabilities. Extract line items, dates, invoice numbers, vendor names, and exact decimal amounts without inventing missing figures.
 
-## 2. Locate the tenant database (`tenant_dir` or `vault_path`)
+## 2. Locate the company's folder (`tenant_dir`)
 
-Pass one of:
-- `tenant_dir` — absolute path to the tenant vault folder holding `workspace.sqlite` (typically `<workspace>/.bomcad/tenants/<slug>`, or `$BOMCAD_DATA_DIR/tenants/<slug>`), plus optional `company`.
-- `vault_path` — absolute path to a standalone Books company directory holding `vault.json` + `server.sqlite`.
+Pass `tenant_dir`, the absolute path to the company's folder holding `workspace.sqlite` (typically `<workspace>/.bomcad/tenants/<slug>`, or `$BOMCAD_DATA_DIR/tenants/<slug>`), plus `company` when the folder holds more than one company.
 
 Never guess paths: ask the user or inspect `<workspace>/.bomcad/tenants/` if `tenant_dir` is not already in context.
 

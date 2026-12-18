@@ -33,8 +33,7 @@ fn shop() -> (tempfile::TempDir, BooksWorkspace) {
 }
 
 fn account(ws: &BooksWorkspace) -> CustomerRecord {
-    ws.tenant_db()
-        .unwrap()
+    ws.store()
         .with_reader(|conn| {
             Ok(MasterStore::get::<CustomerRecord>(conn, "HOME")?
                 .unwrap()
@@ -137,8 +136,7 @@ fn moving_the_customer_later_keeps_the_completed_visit_at_its_original_site() {
     booking["location"] = json!("Garden room");
     let visit = schedule_visit(&ws, from_value(booking).unwrap()).unwrap();
     let change_street = |street: &str| {
-        ws.tenant_db()
-            .unwrap()
+        ws.store()
             .with_writer_tx(|tx| {
                 let mut customer = MasterStore::get::<CustomerRecord>(tx, "HOME")?.unwrap();
                 let site = &mut customer.data.properties[0];
@@ -255,7 +253,7 @@ fn a_name_match_or_a_taken_slot_cannot_create_a_customer_or_location() {
 fn a_rejected_visit_rolls_back_the_location_and_the_whole_weekly_series() {
     let (_dir, ws) = shop();
     let before = account(&ws);
-    ws.tenant_db().unwrap().with_writer_tx(|tx| {
+    ws.store().with_writer_tx(|tx| {
         tx.execute_batch("CREATE TRIGGER reject_visit BEFORE INSERT ON events WHEN NEW.aggregate_type = 'books_route_visit' AND NEW.aggregate_id = '102' BEGIN SELECT RAISE(ABORT,'visit rejected'); END;")?;
         Ok(())
     }).unwrap();
@@ -374,7 +372,7 @@ fn a_return_to_the_original_site_keeps_the_callback_open_and_charges_only_the_fi
     use bomcad_issues::IssueEngine as Tickets;
 
     let (_dir, ws) = shop();
-    let db = ws.tenant_db().unwrap();
+    let db = ws.store();
     let actor = owner().require_confirmed(ws.company(), "schedule return").unwrap();
     let today = chrono::Local::now().date_naive();
     let mut booking = appointment();

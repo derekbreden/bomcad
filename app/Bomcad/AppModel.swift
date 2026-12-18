@@ -230,7 +230,7 @@ final class AppModel {
             return true
         }
         guard FolderPath.isCompanyFolder(url) else { return false }
-        BooksVaultRegistry.shared.grantAccess(to: url)
+        BooksCompanyRegistry.shared.grantAccess(to: url)
         openBooksWorkspace(companyPath: path)
         return true
     }
@@ -251,7 +251,7 @@ final class AppModel {
     /// without a project brings its selected tab forward.
     func openBooksWorkspace(linkedProjectRoot: String? = nil, companyPath: String? = nil) {
         guard let session = booksSession() else { return }
-        let path = companyPath ?? linkedProjectRoot.flatMap { BooksVaultRegistry.shared.linkedVaultPath(forProjectRoot: $0) }
+        let path = companyPath ?? linkedProjectRoot.flatMap { BooksCompanyRegistry.shared.linkedCompanyPath(forProjectRoot: $0) }
         let selected = session.frontmostWindow?.windowController as? ProjectWindowController
         let existing: ProjectWindowController?
         if let path {

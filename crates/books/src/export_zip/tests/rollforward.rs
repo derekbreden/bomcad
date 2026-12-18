@@ -13,14 +13,7 @@ const DIFFERENCE: &str = "Rollforward vs GL Variance";
 
 fn shop() -> (TempDir, BooksWorkspace) {
     let dir = TempDir::new().unwrap();
-    let ws = BooksWorkspace::create_blank(
-        dir.path().join("shop"),
-        serde_json::from_value(serde_json::json!({
-            "company_code": "SHOP", "legal_name": "Garden Shop"
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    let ws = testing::books(dir.path().join("shop"), testing::company("SHOP", "Garden Shop")).unwrap();
     (dir, ws)
 }
 

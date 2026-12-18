@@ -16,7 +16,7 @@ use rust_decimal::Decimal;
 use crate::builds_sales::{BooksInvoice, InvoiceLineInput, list_customer_invoices};
 use crate::crm_service::{list_route_visits, list_service_customers, service_location};
 use crate::types::round_ccy;
-use crate::vault::BooksWorkspace;
+use crate::workspace::BooksWorkspace;
 use bomcad_master::{CustomerDocument, CustomerRecord, ListQuery, MasterStore, PostalAddress};
 
 /// Returns `true` ONLY for genuine public HTTPS live payment URLs.
@@ -90,10 +90,10 @@ pub fn is_live_payment_url(url: &str) -> bool {
     true
 }
 
-/// Builds white-label [`CompanyBranding`] from the private vault's metadata (and any saved
+/// Builds white-label [`CompanyBranding`] from the company's details (and any saved
 /// `books.branding_updated` / `company.branding_updated` event in the event store).
 pub fn company_branding_from_workspace(ws: &BooksWorkspace) -> CompanyBranding {
-    let m = ws.meta();
+    let m = ws.company_details();
     let mut branding = CompanyBranding {
         legal_name: m.legal_name.clone(),
         street: m.street.clone().unwrap_or_default(),
@@ -110,7 +110,7 @@ pub fn company_branding_from_workspace(ws: &BooksWorkspace) -> CompanyBranding {
         show_barcode: false,
     };
 
-    // Apply latest persisted branding override event if present in the vault store.
+    // Apply the latest saved branding event, if any.
     if let Ok(mut events) = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
         aggregate_type: Some("books_branding".to_string()),
@@ -348,8 +348,9 @@ fn customer_on_file(
 ) -> (PartyAddress, Option<u16>) {
     let id = customer_id.trim();
     let name = customer_name.trim();
-    let record: Option<CustomerRecord> = ws.tenant_db().and_then(|db| {
-        db.with_reader(|conn| {
+    let record: Option<CustomerRecord> = ws
+        .store()
+        .with_reader(|conn| {
             MasterStore::list::<CustomerRecord>(
                 conn,
                 &ListQuery {
@@ -371,8 +372,7 @@ fn customer_on_file(
                     .position(|c| !name.is_empty() && c.name.trim().eq_ignore_ascii_case(name))
             };
             by_id.or_else(by_name).map(|i| customers[i].clone())
-        })
-    });
+        });
     let service = list_service_customers(ws)
         .unwrap_or_default()
         .into_iter()
@@ -440,7 +440,7 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
     let ccy = ws.currency();
     let branding = customer_document_branding(ws, inv.customer_document.as_ref());
     let legal_name = if branding.legal_name.trim().is_empty() {
-        ws.meta().legal_name.clone()
+        ws.company_details().legal_name.clone()
     } else {
         branding.legal_name.clone()
     };
@@ -745,7 +745,7 @@ mod tests {
     };
     use crate::crm_service::{UpsertServiceCustomerRequest, upsert_service_customer};
     use crate::types::ActionSignOff;
-    use crate::vault::CreateCompanyRequest;
+    use crate::workspace::{CompanyDetails, testing};
 
     fn nd(y: i32, m: u32, d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, d).unwrap()
@@ -802,11 +802,7 @@ mod tests {
     }
 
     fn credit_workspace(tmp: &TempDir) -> BooksWorkspace {
-        let company = serde_json::from_value(serde_json::json!({
-            "company_code": "US01", "legal_name": "Cedar Street Cycles",
-            "currency": "USD", "fiscal_year_start_month": 1, "country_iso2": "US"
-        })).unwrap();
-        BooksWorkspace::create_blank(tmp.path().join("shop"), company).unwrap()
+        testing::books(tmp.path().join("shop"), testing::company("US01", "Cedar Street Cycles")).unwrap()
     }
 
     #[test]
@@ -1039,14 +1035,13 @@ mod tests {
     #[test]
     fn an_invoice_prints_the_record_with_white_label_branding_and_live_links_only() {
         let tmp = TempDir::new().unwrap();
-        let ws = BooksWorkspace::create_blank(
-            tmp.path().join("vault"),
-            CreateCompanyRequest {
+        let ws = testing::books(
+            tmp.path().join("books"),
+            CompanyDetails {
                 company_code: "HPC".into(),
                 legal_name: "Heartland Precision CNC LLC".into(),
                 currency: Currency::USD,
                 fiscal_year_start_month: 1,
-                linked_cad_project: None,
                 tax_id: Some("42-9876543".into()),
                 street: Some("420 Oak Creek Rd".into()),
                 city: Some("Cedar Rapids".into()),
@@ -1151,14 +1146,13 @@ mod tests {
     #[test]
     fn an_invoice_prints_the_service_customers_billing_address() {
         let tmp = TempDir::new().unwrap();
-        let ws = BooksWorkspace::create_blank(
-            tmp.path().join("vault"),
-            CreateCompanyRequest {
+        let ws = testing::books(
+            tmp.path().join("books"),
+            CompanyDetails {
                 company_code: "SPX".into(),
                 legal_name: "Sparkline Exterior Services LLC".into(),
                 currency: Currency::USD,
                 fiscal_year_start_month: 1,
-                linked_cad_project: None,
                 tax_id: None,
                 street: Some("640 Meadowbrook Yard Dr".into()),
                 city: Some("Madison".into()),

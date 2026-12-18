@@ -205,7 +205,7 @@ one-time link or QR code; paired devices can be revoked individually or all at o
 Read-only 3D, Print, Fit, and catalog browsing is separate from application access. Choosing
 **Access…** on a connected device grants scoped, per-connection access to an open project's
 **Operations** (role plus project, single company, or single plant boundary) and/or **Books**
-(Auditor or Accountant role on one company vault). Access ends automatically when revoked or when
+(Auditor or Accountant role on one company). Access ends automatically when revoked or when
 the connection closes.
 
 ## Code layout

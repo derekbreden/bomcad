@@ -13,8 +13,8 @@ use bomcad_compliance::{
 use bomcad_erp_core::{
     Actor, CompanyCode, ComplianceArtifact, CompliancePack, Currency, EInvoiceTransport, ErpError,
     EventEnvelope, EventFilter, EventStore, FiscalPeriod, FxRate, InMemoryEventStore, InvoiceKind,
-    JournalEntry, JournalLine, JsonlSqliteStore, PartId, PartyTaxInfo, PlantId, Qty,
-    SqliteWalServerStore, TaxInvoice, TaxInvoiceLine, Unit, accounts,
+    JournalEntry, JournalLine, JsonlSqliteStore, PartId, PartyTaxInfo, PlantId, Qty, TaxInvoice,
+    TaxInvoiceLine, Unit, accounts,
 };
 use bomcad_finance::FinanceEngine;
 use bomcad_ledger::{
@@ -22,6 +22,7 @@ use bomcad_ledger::{
     ValuationMethod,
 };
 use bomcad_mrp::{ApsConfig, DemandSource, IndependentDemand, WhatIfScenario};
+use bomcad_platform_db::TenantDb;
 use bomcad_volttrack_sim::compliance_gen::{
     build_de_eu_pack, de_seller_tax_info, mx_seller_tax_info, us_seller_tax_info,
 };
@@ -159,7 +160,6 @@ fn capture_entity_snapshot(
 #[test]
 fn test1_crash_recovery_out_of_order_multi_writer_jsonl_replay_equivalence() {
     let tier1_dir = TempDir::new().expect("temp tier1 repo");
-    let server_dir = TempDir::new().expect("temp server dir");
     let admin = Actor::system_admin("chaos-admin");
 
     let jsonl = JsonlSqliteStore::open(tier1_dir.path()).expect("open JsonlSqliteStore");
@@ -434,50 +434,22 @@ fn test1_crash_recovery_out_of_order_multi_writer_jsonl_replay_equivalence() {
         .map(|co| (co.clone(), capture_entity_snapshot(&rebuilt, &verifier, co, as_of)))
         .collect();
 
-    // Stage 3: One-way graduation into SqliteWalServerStore
-    let server_db = server_dir.path().join("server.sqlite");
-    let server = SqliteWalServerStore::open(&server_db).expect("open SqliteWalServerStore");
-    let migrated_first = server.graduate_from_jsonl(&rebuilt).expect("graduate_from_jsonl");
-    assert_eq!(migrated_first, total_events_before);
-    // Idempotency check: re-running graduation migrates 0 duplicate events
-    let migrated_second = server.graduate_from_jsonl(&rebuilt).expect("idempotent re-graduation");
-    assert_eq!(migrated_second, 0);
-
-    let after_graduation: BTreeMap<CompanyCode, EntityReplaySnapshot> = companies
-        .iter()
-        .map(|co| (co.clone(), capture_entity_snapshot(&server, &verifier, co, as_of)))
-        .collect();
-
-    // Assert BYTE-EXACT equality across ALL THREE stages for ALL 3 companies!
+    // Both stages agree byte for byte for all 3 companies
     for co in &companies {
         let s1 = &before[co];
         let s2 = &after_rebuild[co];
-        let s3 = &after_graduation[co];
 
         assert_eq!(s1.ledger, s2.ledger, "{co} StockLedger struct mismatch after SQLite rebuild");
-        assert_eq!(s1.ledger, s3.ledger, "{co} StockLedger struct mismatch after server graduation");
-
         assert_eq!(s1.positions_bytes, s2.positions_bytes, "{co} stock positions bytes diverged on rebuild");
-        assert_eq!(s1.positions_bytes, s3.positions_bytes, "{co} stock positions bytes diverged on graduation");
-
         assert_eq!(s1.reconciliation_bytes, s2.reconciliation_bytes, "{co} reconciliation bytes diverged on rebuild");
-        assert_eq!(s1.reconciliation_bytes, s3.reconciliation_bytes, "{co} reconciliation bytes diverged on graduation");
-
         assert_eq!(s1.journals_bytes, s2.journals_bytes, "{co} journal bytes diverged on rebuild");
-        assert_eq!(s1.journals_bytes, s3.journals_bytes, "{co} journal bytes diverged on graduation");
-
         assert_eq!(s1.trial_balance_bytes, s2.trial_balance_bytes, "{co} TrialBalance bytes diverged on rebuild");
-        assert_eq!(s1.trial_balance_bytes, s3.trial_balance_bytes, "{co} TrialBalance bytes diverged on graduation");
-
         assert_eq!(s1.balance_sheet_bytes, s2.balance_sheet_bytes, "{co} BalanceSheet bytes diverged on rebuild");
-        assert_eq!(s1.balance_sheet_bytes, s3.balance_sheet_bytes, "{co} BalanceSheet bytes diverged on graduation");
-
         assert_eq!(s1.checkpoint_bytes, s2.checkpoint_bytes, "{co} Checkpoint bytes diverged on rebuild");
-        assert_eq!(s1.checkpoint_bytes, s3.checkpoint_bytes, "{co} Checkpoint bytes diverged on graduation");
     }
 
     println!(
-        "[TEST 1 PASS] Crash-Recovery & 3-Shard Out-of-Order JSONL Replay Equivalence: {} events across 3 shards (macbook-us, plant-de, plant-mx) + 3 checkpoints byte-exact before delete == after SQLite rebuild == after server graduation",
+        "[TEST 1 PASS] Crash-Recovery & 3-Shard Out-of-Order JSONL Replay Equivalence: {} events across 3 shards (macbook-us, plant-de, plant-mx) + 3 checkpoints byte-exact before delete == after SQLite rebuild",
         total_events_before
     );
 }
@@ -904,18 +876,18 @@ fn test2_adversarial_statutory_compliance_tampering_rejection() {
 }
 
 // ============================================================================
-// Test 3 — 16-Thread Concurrent Server Store Hammer
+// Test 3 — 16-Thread Concurrent Workspace Store Hammer
 // ============================================================================
 
 #[test]
-fn test3_concurrent_16_thread_sqlite_wal_server_store_hammer() {
+fn test3_concurrent_16_thread_tenant_db_hammer() {
     const NUM_THREADS: usize = 16;
     const JOURNALS_PER_THREAD: usize = 10;
     const CAS_UPDATES_PER_THREAD: usize = 3;
 
     let tmp = TempDir::new().expect("temp dir for sqlite hammer");
-    let db_path = tmp.path().join("server.sqlite");
-    let store = Arc::new(SqliteWalServerStore::open(&db_path).expect("open SqliteWalServerStore"));
+    let db_path = tmp.path().join("workspace.sqlite");
+    let store = Arc::new(TenantDb::open(&db_path).expect("open TenantDb"));
     let admin = Arc::new(Actor::system_admin("hammer-admin"));
 
     // Build shared LedgerPolicy with 16 dedicated per-thread parts + 1 shared pool part
@@ -1041,19 +1013,26 @@ fn test3_concurrent_16_thread_sqlite_wal_server_store_hammer() {
             LedgerService::post_movement(&*store, &admin, &policy, deliv)
                 .unwrap_or_else(|e| panic!("thread {t} delivery failed: {e}"));
 
-            // All 16 threads concurrently receive into the exact same shared part!
-            let shared_gr = MovementRequest::goods_receipt_po(
-                "US01",
-                "US-01",
-                "RAW",
-                "VT-SHARED-POOL",
-                Qty::new(dec(5), Unit::Ea),
-                dec(42),
-                d(2026, 4, 10),
-                format!("PO-SHARED-T{t:02}"),
-            );
-            LedgerService::post_movement(&*store, &admin, &policy, shared_gr)
-                .unwrap_or_else(|e| panic!("thread {t} shared GR failed: {e}"));
+            // All 16 threads concurrently receive into the exact same shared part. A receipt can
+            // lose the race more times than the ledger's own retries cover; it then gets a
+            // ConcurrencyConflict, nothing is written, and it posts again.
+            loop {
+                let shared_gr = MovementRequest::goods_receipt_po(
+                    "US01",
+                    "US-01",
+                    "RAW",
+                    "VT-SHARED-POOL",
+                    Qty::new(dec(5), Unit::Ea),
+                    dec(42),
+                    d(2026, 4, 10),
+                    format!("PO-SHARED-T{t:02}"),
+                );
+                match LedgerService::post_movement(&*store, &admin, &policy, shared_gr) {
+                    Ok(_) => break,
+                    Err(ErpError::ConcurrencyConflict { .. }) => continue,
+                    Err(other) => panic!("thread {t} shared GR failed: {other}"),
+                }
+            }
 
             // 3. Exact 16-way optimistic-concurrency race on the SAME aggregate version 0!
             race_barrier.wait();
@@ -1198,7 +1177,7 @@ fn test3_concurrent_16_thread_sqlite_wal_server_store_hammer() {
     assert_eq!(shared_summary.total_value, dec((NUM_THREADS * 5 * 42) as i64));
 
     println!(
-        "[TEST 3 PASS] 16-Thread SQLite WAL Server Store Hammer: {} events committed (0 lost, 0 panics, 1 winner / 15 conflicts on ECO-RACE-001, 48/48 CAS commits), TB DR=CR={} USD, Subledger=GL={} USD (diff=0.00)",
+        "[TEST 3 PASS] 16-Thread TenantDb Hammer: {} events committed (0 lost, 0 panics, 1 winner / 15 conflicts on ECO-RACE-001, 48/48 CAS commits), TB DR=CR={} USD, Subledger=GL={} USD (diff=0.00)",
         actual_total_events, tb.total_debits, rec.subledger_total_value
     );
 }
@@ -1211,7 +1190,7 @@ fn test3_concurrent_16_thread_sqlite_wal_server_store_hammer() {
 fn test4_multi_entity_chaos_shock_replay_on_live_volttrack_fork() {
     let fallback_tmp;
     let workspace_dir = if let Some(live) = live_volttrack_workspace()
-        && live.join("server.sqlite").is_file()
+        && live.join("fiscal-year.sqlite").is_file()
         && live.join("state/erp_state.json").is_file()
     {
         live
@@ -1222,14 +1201,14 @@ fn test4_multi_entity_chaos_shock_replay_on_live_volttrack_fork() {
         fallback_tmp.path().to_path_buf()
     };
 
-    let sqlite_path = workspace_dir.join("server.sqlite");
+    let sqlite_path = workspace_dir.join("fiscal-year.sqlite");
     let state_json = fs::read_to_string(workspace_dir.join("state/erp_state.json"))
         .expect("read state/erp_state.json");
     let state: ErpStateSnapshot =
         serde_json::from_str(&state_json).expect("parse ErpStateSnapshot");
 
-    // 1. Open parent SqliteWalServerStore and capture full baseline snapshot BEFORE fork
-    let parent = SqliteWalServerStore::open(&sqlite_path).expect("open parent server.sqlite");
+    // 1. Open the parent store and capture its full baseline snapshot before the fork
+    let parent = TenantDb::open(&sqlite_path).expect("open parent fiscal-year.sqlite");
     let parent_seq_before = parent.latest_seq().unwrap();
     let parent_events_before = parent.export_snapshot().unwrap();
     assert!(
@@ -1273,7 +1252,7 @@ fn test4_multi_entity_chaos_shock_replay_on_live_volttrack_fork() {
     assert!(baseline_cons.balance_sheet.is_balanced);
 
     // 2. Fork parent store into an isolated InMemoryEventStore branch
-    let forked = InMemoryEventStore::fork_from(&parent).expect("fork_from parent server.sqlite");
+    let forked = InMemoryEventStore::fork_from(&parent).expect("fork_from parent fiscal-year.sqlite");
     assert_eq!(forked.latest_seq().unwrap(), parent_seq_before);
     assert_eq!(forked.export_snapshot().unwrap().len(), parent_events_before.len());
 
@@ -1508,21 +1487,21 @@ fn test4_multi_entity_chaos_shock_replay_on_live_volttrack_fork() {
         );
     }
 
-    // 7. CRITICAL ISOLATION PROOF: Parent `server.sqlite` stayed 100% UNTOUCHED!
+    // 7. Isolation: the parent `fiscal-year.sqlite` is untouched
     assert_eq!(
         parent.latest_seq().unwrap(),
         parent_seq_before,
-        "parent server.sqlite latest_seq mutated during forked chaos shock!"
+        "parent fiscal-year.sqlite latest_seq mutated during forked chaos shock!"
     );
     assert_eq!(
         parent.export_snapshot().unwrap(),
         parent_events_before,
-        "parent server.sqlite events mutated during forked chaos shock!"
+        "parent fiscal-year.sqlite events mutated during forked chaos shock!"
     );
     drop(parent);
 
     // Reopen fresh from disk and assert byte-exact equality with pre-fork baseline!
-    let parent_reopened = SqliteWalServerStore::open(&sqlite_path).unwrap();
+    let parent_reopened = TenantDb::open(&sqlite_path).unwrap();
     assert_eq!(parent_reopened.latest_seq().unwrap(), parent_seq_before);
     assert_eq!(parent_reopened.export_snapshot().unwrap(), parent_events_before);
     for co in &companies {

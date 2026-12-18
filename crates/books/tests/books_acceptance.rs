@@ -8,6 +8,8 @@ use tempfile::TempDir;
 use bomcad_books::*;
 use bomcad_erp_core::{AccountType, Currency};
 
+mod support;
+
 fn dec(s: &str) -> Decimal {
     Decimal::from_str(s).expect("valid decimal")
 }
@@ -23,14 +25,13 @@ fn owner() -> ActionSignOff {
 #[test]
 fn storefront_grouped_payout_refund_fees_and_idempotent_replay() {
     let tmp = TempDir::new().unwrap();
-    let ws = BooksWorkspace::create_blank(
+    let ws = support::books(
         tmp.path().join("book-storefront"),
-        CreateCompanyRequest {
+        CompanyDetails {
             company_code: "BOOKS01".into(),
             legal_name: "Synthetic Book Storefront".into(),
             currency: Currency::USD,
             fiscal_year_start_month: 1,
-            linked_cad_project: None,
             tax_id: None,
             street: None,
             city: None,
@@ -83,14 +84,13 @@ fn storefront_grouped_payout_refund_fees_and_idempotent_replay() {
 #[test]
 fn custom_accounts_multi_bank_transfers_partials_credits_overdue_and_two_vendors_same_ref() {
     let tmp = TempDir::new().unwrap();
-    let ws = BooksWorkspace::create_blank(
-        tmp.path().join("custom-acct-vault"),
-        CreateCompanyRequest {
+    let ws = support::books(
+        tmp.path().join("custom-accounts"),
+        CompanyDetails {
             company_code: "DE01".into(),
             legal_name: "Custom Accounts Test Co".into(),
             currency: Currency::EUR,
             fiscal_year_start_month: 1,
-            linked_cad_project: None,
             tax_id: None,
             street: None,
             city: None,
@@ -242,7 +242,7 @@ fn custom_accounts_multi_bank_transfers_partials_credits_overdue_and_two_vendors
         },
     )
     .unwrap();
-    let reopened = BooksWorkspace::open(ws.root()).unwrap();
+    let reopened = support::reopen(tmp.path().join("custom-accounts"), "DE01").unwrap();
     let stmts = financial_statements(&reopened, d(2026, 6, 1), d(2026, 6, 30), AccountingBasis::Accrual).unwrap();
     assert_eq!(stmts.cash_flow.gl_total_bank_cash, dec("1500.00")); // 1000 Checking + 500 Treasury
     assert!(stmts.cash_flow.reconciles_to_gl);
@@ -360,14 +360,13 @@ fn custom_accounts_multi_bank_transfers_partials_credits_overdue_and_two_vendors
 #[test]
 fn banking_ofx_plaid_sandbox_identical_charges_pending_updates_and_reopen() {
     let tmp = TempDir::new().unwrap();
-    let ws = BooksWorkspace::create_blank(
-        tmp.path().join("banking-edge-vault"),
-        CreateCompanyRequest {
+    let ws = support::books(
+        tmp.path().join("banking-edge"),
+        CompanyDetails {
             company_code: "BNK01".into(),
             legal_name: "Banking Edge Test Co".into(),
             currency: Currency::USD,
             fiscal_year_start_month: 1,
-            linked_cad_project: None,
             tax_id: None,
             street: None,
             city: None,
@@ -523,14 +522,13 @@ OFXHEADER:100
 #[test]
 fn receipt_ocr_dedup_splits_bounded_us_tax_and_external_payroll_import_reversal() {
     let tmp = TempDir::new().unwrap();
-    let ws = BooksWorkspace::create_blank(
-        tmp.path().join("ops-features-vault"),
-        CreateCompanyRequest {
+    let ws = support::books(
+        tmp.path().join("ops-features"),
+        CompanyDetails {
             company_code: "OPS01".into(),
             legal_name: "Hardware Ops LLC".into(),
             currency: Currency::USD,
             fiscal_year_start_month: 1,
-            linked_cad_project: None,
             tax_id: Some("98-7654321".into()),
             street: None,
             city: Some("Omaha".into()),
@@ -730,78 +728,15 @@ Total: $107.00
 }
 
 #[test]
-fn dispatch_json_full_ffi_smoke() {
-    let tmp = TempDir::new().unwrap();
-    let vpath = tmp.path().join("ffi-vault");
-    let vstr = vpath.to_string_lossy().to_string();
-
-    let created = dispatch_json(
-        "books.vault.create",
-        json!({
-            "vault_path": vstr,
-            "company_code": "FFI01",
-            "legal_name": "Mac FFI Books Co",
-            "currency": "USD"
-        }),
-    )
-    .unwrap();
-    assert_eq!(created["durable"], true);
-    assert_eq!(created["isolated_per_customer_sqlite"], true);
-
-    dispatch_json(
-        "books.opening.record",
-        json!({
-            "vault_path": vstr,
-            "entry_id": "O1",
-            "date": "2026-06-01",
-            "confirmed": true,
-            "lines": [
-                { "account": "1100", "amount": "500.00" },
-                { "account": "3000", "amount": "500.00" }
-            ]
-        }),
-    )
-    .unwrap();
-
-    let dash = dispatch_json(
-        "books.dashboard",
-        json!({ "vault_path": vstr, "as_of": "2026-06-30" }),
-    )
-    .unwrap();
-    assert_eq!(dash["statements"]["checking_balance"], "500.00");
-
-    let backup_path = tmp.path().join("ffi-backup.tar.gz");
-    let restore_path = tmp.path().join("ffi-restored");
-    dispatch_json(
-        "books.vault.export",
-        json!({
-            "vault_path": vstr,
-            "dest_path": backup_path.to_string_lossy()
-        }),
-    )
-    .unwrap();
-    let rest = dispatch_json(
-        "books.vault.restore",
-        json!({
-            "archive_path": backup_path.to_string_lossy(),
-            "dest_path": restore_path.to_string_lossy()
-        }),
-    )
-    .unwrap();
-    assert_eq!(rest["trial_balance_balanced"], true);
-}
-
-#[test]
 fn payment_and_collection_retry_strict_idempotency_and_matched_purchase_interop() {
     let tmp = TempDir::new().unwrap();
-    let ws = BooksWorkspace::create_blank(
-        tmp.path().join("idempotency-vault"),
-        CreateCompanyRequest {
+    let ws = support::books(
+        tmp.path().join("idempotency"),
+        CompanyDetails {
             company_code: "IDEM01".into(),
             legal_name: "Strict Idempotency Co".into(),
             currency: Currency::USD,
             fiscal_year_start_month: 1,
-            linked_cad_project: None,
             tax_id: None,
             street: None,
             city: None,
@@ -987,14 +922,13 @@ fn payment_and_collection_retry_strict_idempotency_and_matched_purchase_interop(
 #[test]
 fn storefront_payout_atomicity_and_reused_item_guard() {
     let tmp = TempDir::new().unwrap();
-    let ws = BooksWorkspace::create_blank(
+    let ws = support::books(
         tmp.path().join("payout-atomicity"),
-        CreateCompanyRequest {
+        CompanyDetails {
             company_code: "ATOM01".into(),
             legal_name: "Atomic Payout Shop".into(),
             currency: Currency::USD,
             fiscal_year_start_month: 1,
-            linked_cad_project: None,
             tax_id: None,
             street: None,
             city: None,
@@ -1079,14 +1013,13 @@ fn copilot_matched_purchase_ap_interop() {
     use bomcad_finance::MatchedPurchase;
 
     let tmp = TempDir::new().unwrap();
-    let ws = BooksWorkspace::create_blank(
+    let ws = support::books(
         tmp.path().join("copilot-ap-interop"),
-        CreateCompanyRequest {
+        CompanyDetails {
             company_code: "COP01".into(),
             legal_name: "Copilot AP Interop Co".into(),
             currency: Currency::USD,
             fiscal_year_start_month: 1,
-            linked_cad_project: None,
             tax_id: None,
             street: None,
             city: None,
@@ -1220,65 +1153,4 @@ fn copilot_matched_purchase_ap_interop() {
     let after = list_vendor_bills(&ws, d(2026, 6, 30)).unwrap();
     assert_eq!(after.total_open_bills, dec("0.00"));
     assert!(after.reconciles_to_gl);
-}
-
-#[test]
-fn private_vault_self_protects_gitignore_and_rejects_populated_directory() {
-    let tmp = TempDir::new().unwrap();
-
-    // Populated unrelated directory (e.g. a CAD project root) MUST be rejected on create!
-    let populated = tmp.path().join("cad-project");
-    std::fs::create_dir_all(&populated).unwrap();
-    std::fs::write(populated.join("bomcad.toml"), "name = \"demo\"\n").unwrap();
-
-    let err = BooksWorkspace::create_blank(
-        &populated,
-        CreateCompanyRequest {
-            company_code: "POP01".into(),
-            legal_name: "Populated Root Test".into(),
-            currency: Currency::USD,
-            fiscal_year_start_month: 1,
-            linked_cad_project: None,
-            tax_id: None,
-            street: None,
-            city: None,
-            state: None,
-            postal_code: None,
-            country_iso2: "US".into(),
-        },
-    );
-    assert!(err.is_err(), "creating vault inside populated unrelated directory must fail");
-
-    // Brand-new vault writes a self-protecting .gitignore (`*`)
-    let fresh = tmp.path().join("fresh-private-vault");
-    let ws = BooksWorkspace::create_blank(
-        &fresh,
-        CreateCompanyRequest {
-            company_code: "PRIV01".into(),
-            legal_name: "Private Vault Co".into(),
-            currency: Currency::USD,
-            fiscal_year_start_month: 1,
-            linked_cad_project: None,
-            tax_id: None,
-            street: None,
-            city: None,
-            state: None,
-            postal_code: None,
-            country_iso2: "US".into(),
-        },
-    )
-    .unwrap();
-    let gi = std::fs::read_to_string(fresh.join(".gitignore")).unwrap();
-    assert!(gi.lines().any(|l| l.trim() == "*"), "expected wildcard .gitignore in private vault");
-
-    // Exporting and attempting to restore into a populated directory MUST fail!
-    let archive = tmp.path().join("priv.tar.gz");
-    ws.export_vault_backup(&archive).unwrap();
-    let restore_err = BooksWorkspace::restore_vault_backup(&archive, &populated);
-    assert!(restore_err.is_err(), "restoring vault into populated unrelated directory must fail");
-
-    // Restoring into a fresh empty directory succeeds and also writes `.gitignore`!
-    let restored_dir = tmp.path().join("restored-private-vault");
-    BooksWorkspace::restore_vault_backup(&archive, &restored_dir).unwrap();
-    assert!(restored_dir.join(".gitignore").is_file());
 }

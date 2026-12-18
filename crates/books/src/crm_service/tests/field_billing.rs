@@ -69,7 +69,7 @@ fn invoice(id: &str, visits: &[&RouteVisit]) -> ServiceBilling {
 #[test]
 fn crew_and_friday_billing_share_the_scheduled_stop_and_draft() {
     let tmp = TempDir::new().unwrap();
-    let ws = make_service_vault(&tmp);
+    let ws = service_books(&tmp);
     customer(&ws, "Juniper");
     let booked = booking(&ws, "06:00:00");
     let mut before = log(&booked, "before");
@@ -131,7 +131,7 @@ fn crew_and_friday_billing_share_the_scheduled_stop_and_draft() {
 #[test]
 fn same_day_visits_keep_distinct_times_services_and_properties() {
     let tmp = TempDir::new().unwrap();
-    let ws = make_service_vault(&tmp);
+    let ws = service_books(&tmp);
     customer(&ws, "Juniper");
     customer(&ws, "Beech");
     let morning = finish(&ws, &booking(&ws, "06:00:00"));
@@ -195,7 +195,7 @@ fn same_day_visits_keep_distinct_times_services_and_properties() {
 #[test]
 fn seasonal_changes_protect_worked_visits_and_weather_exceptions() {
     let tmp = TempDir::new().unwrap();
-    let ws = make_service_vault(&tmp);
+    let ws = service_books(&tmp);
     customer(&ws, "Juniper");
     let book = |site: &str, date: &str, count: u8| {
         schedule_visit(&ws, from_value(json!({

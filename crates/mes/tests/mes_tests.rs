@@ -2456,10 +2456,9 @@ fn rt3_p0_09_blocked_ncr_and_mrb_scrap_gates_cannot_be_overwritten_by_passing_qa
 
 #[test]
 fn rt3_p2_008_concurrent_qa_fail_vs_complete_and_replay_guards() {
-    use bomcad_erp_core::SqliteWalServerStore;
     use std::sync::{Arc, Barrier};
 
-    let store = Arc::new(SqliteWalServerStore::open_in_memory().unwrap());
+    let store = Arc::new(InMemoryEventStore::new());
     let admin = Actor::system_admin("admin");
     let operator = shop_operator("op-race", "US-01");
     let inspector = qa_inspector("qa-race");
@@ -2779,10 +2778,9 @@ fn rt3_p2_008_concurrent_qa_fail_vs_complete_and_replay_guards() {
 
 #[test]
 fn rt3_p2_008_concurrent_bind_component_scan_prevents_duplicate_serial() {
-    use bomcad_erp_core::SqliteWalServerStore;
     use std::sync::{Arc, Barrier};
 
-    let store = Arc::new(SqliteWalServerStore::open_in_memory().unwrap());
+    let store = Arc::new(InMemoryEventStore::new());
     let admin = Actor::system_admin("admin");
     let operator = shop_operator("op-genealogy", "US-01");
     let (mut ops, _quality, _sub_rtg, main_rtg) = setup_ops_and_quality();
@@ -3308,10 +3306,9 @@ fn regression_rt3_p3_p0_07_post_completion_qa_fail_mrb_unlock_blocks_double_comp
 
 #[test]
 fn regression_rt3_p3_p0_07_concurrent_start_and_resume_station_occ_prevents_dual_running() {
-    use bomcad_erp_core::SqliteWalServerStore;
     use std::sync::{Arc, Barrier};
 
-    let store = Arc::new(SqliteWalServerStore::open_in_memory().unwrap());
+    let store = Arc::new(InMemoryEventStore::new());
     let admin = Actor::system_admin("admin");
     let operator = shop_operator("op-stn-race", "US-01");
     let (mut ops, _quality, _sub_rtg, main_rtg) = setup_ops_and_quality();
@@ -3362,7 +3359,7 @@ fn regression_rt3_p3_p0_07_concurrent_start_and_resume_station_occ_prevents_dual
             .unwrap();
     }
 
-    // 1) Two threads replay MesEngine from shared SqliteWalServerStore and concurrently call start_operation on STN-1.
+    // 1) Two threads replay MesEngine from the shared store and concurrently call start_operation on STN-1.
     let barrier = Arc::new(Barrier::new(2));
     let mut handles = Vec::new();
     for (idx, wid) in [wo1_id.clone(), wo2_id.clone()].into_iter().enumerate() {

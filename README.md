@@ -36,7 +36,7 @@ bomcad serve --workspace ./my-workspace
 `bomcad serve` binds on `127.0.0.1:3480` and prints a clickable local sign-in URL (`http://127.0.0.1:3480/?loopback_token=...`). Opening that URL signs you in via an `HttpOnly` session cookie and launches the guided **Welcome & Setup** flow:
 
 - Load any of 5 live **sample companies** in one click: **Hardware D2C**, **Orchard/Farm**, **CNC Job Shop**, **Field Service**, or **Multi-Plant Mfg**.
-- Or create your own company vault immediately and import **QuickBooks** (`.IIF` / CSV / QBO JSON), a local **CAD project folder**, or a read-only **SAP HANA** sandbox snapshot.
+- Or create your own company immediately and import **QuickBooks** (`.IIF` / CSV / QBO JSON), a local **CAD project folder**, or a read-only **SAP HANA** sandbox snapshot.
 
 Every company tenant lives in its own isolated open-file SQLite WAL database (`<workspace>/.bomcad/tenants/<slug>/workspace.sqlite`). Zero financial or PII data is ever written into tracked CAD Git repositories.
 
@@ -120,12 +120,11 @@ bomcad sandbox hana-import bkq-demo --tenant hana-sandbox --mandt 100 --commit
 bomcad sandbox hana-coverage --tenant hana-sandbox
 bomcad sandbox hana-compare --tenant hana-sandbox
 
-# 3D Variant CPQ, statutory compliance validation, and Tier 1 -> Server SQLite graduation
+# 3D Variant CPQ and statutory compliance validation
 bomcad erp families
 bomcad erp configure VT-MCR drum_diameter_mm=600 motor_frame=IEC100 bracket_profile=Standard \
   travel_length_m=60 voltage=400V slip_ring_poles=8 atex_zone=Zone1 --mesh-out reel.mesh
 bomcad erp validate-compliance ./volttrack/compliance/mx-cfdi-domestic-2026-001.xml
-bomcad erp graduate ./solo-project --out ./factory/server.sqlite
 ```
 
 ### Run the 3-plant VoltTrack FY2026 digital twin

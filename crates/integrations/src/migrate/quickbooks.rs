@@ -20,14 +20,11 @@ use std::fs;
 use std::io::{Cursor, Read};
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::Arc;
 
 use base64::Engine as _;
 use bomcad_books::{
-    AccountRole, ActionSignOff, BillLineInput, BooksWorkspace, CheckSplitLine,
-    CreateAccountV2Request, CreateCompanyRequest, Form1099Type as BooksForm1099Type,
-    InvoiceLineInput, ServiceCustomer, VendorEntityType, VendorTaxProfile, create_account,
-    load_accounts_catalog, scoped_internal_bill_id,
+    BillLineInput, CheckSplitLine, Form1099Type as BooksForm1099Type,
+    InvoiceLineInput, ServiceCustomer, VendorEntityType, VendorTaxProfile, scoped_internal_bill_id,
 };
 use bomcad_erp_core::{
     AccountCode, AccountType, CompanyCode, Currency, CustomerId, DimensionTags, ErpError,
@@ -836,39 +833,13 @@ impl QuickBooksImporter {
         db: &TenantDb,
         options: &QuickBooksImportOptions,
     ) -> ErpResult<MigrationTieOutReport> {
-        Self::import_payload_with_books(payload, db, None, options)
+        Self::import_named_payload("payload.csv", payload, db, options)
     }
 
-    /// Imports QuickBooks payload text into `db` and hydrates Books subledgers directly on `TenantDb`
-    /// (verified via [`BooksWorkspace::open_on_tenant_db`] with zero shadow `server.sqlite`).
-    pub fn import_payload_on_tenant_db(
-        payload: &str,
-        db: Arc<TenantDb>,
-        attachments_dir: &Path,
-        options: &QuickBooksImportOptions,
-    ) -> ErpResult<MigrationTieOutReport> {
-        let report = Self::import_payload(payload, &db, options)?;
-        if report.committed {
-            let _ = Self::hydrate_books_workspace_on_tenant_db(db, attachments_dir, options)?;
-        }
-        Ok(report)
-    }
-
-    /// Imports QuickBooks payload text into `db` and optionally syncs into a standalone `BooksWorkspace` directory.
-    pub fn import_payload_with_books(
-        payload: &str,
-        db: &TenantDb,
-        books_vault_dir: Option<&Path>,
-        options: &QuickBooksImportOptions,
-    ) -> ErpResult<MigrationTieOutReport> {
-        Self::import_named_payload_with_books("payload.csv", payload, db, books_vault_dir, options)
-    }
-
-    fn import_named_payload_with_books(
+    fn import_named_payload(
         file_name: &str,
         payload: &str,
         db: &TenantDb,
-        books_vault_dir: Option<&Path>,
         options: &QuickBooksImportOptions,
     ) -> ErpResult<MigrationTieOutReport> {
         let trimmed = strip_bom(payload).trim();
@@ -886,14 +857,13 @@ impl QuickBooksImporter {
             QuickBooksFormat::QboJson => parse_qbo_json(trimmed, options, &mut staged),
             QuickBooksFormat::Auto => unreachable!(),
         }
-        finalize_and_maybe_commit(staged, db, books_vault_dir, options)
+        finalize_and_maybe_commit(staged, db, options)
     }
 
     /// Imports a multi-file QuickBooks CSV/IIF/JSON map (`filename -> contents`).
     pub fn import_files_map(
         files: &BTreeMap<String, String>,
         db: &TenantDb,
-        books_vault_dir: Option<&Path>,
         options: &QuickBooksImportOptions,
     ) -> ErpResult<MigrationTieOutReport> {
         if files.is_empty() {
@@ -931,108 +901,23 @@ impl QuickBooksImporter {
             }
         }
 
-        finalize_and_maybe_commit(staged, db, books_vault_dir, options)
-    }
-
-    /// Imports a multi-file QuickBooks map directly onto `TenantDb` and mounts `BooksWorkspace::open_on_tenant_db`.
-    pub fn import_files_map_on_tenant_db(
-        files: &BTreeMap<String, String>,
-        db: Arc<TenantDb>,
-        attachments_dir: &Path,
-        options: &QuickBooksImportOptions,
-    ) -> ErpResult<MigrationTieOutReport> {
-        let report = Self::import_files_map(files, &db, None, options)?;
-        if report.committed {
-            let _ = Self::hydrate_books_workspace_on_tenant_db(db, attachments_dir, options)?;
-        }
-        Ok(report)
+        finalize_and_maybe_commit(staged, db, options)
     }
 
     /// Unpacks and imports a raw `.zip` archive of QuickBooks `.iif`/`.csv`/`.json` files.
     pub fn import_zip_bytes(
         zip_bytes: &[u8],
         db: &TenantDb,
-        books_vault_dir: Option<&Path>,
         options: &QuickBooksImportOptions,
     ) -> ErpResult<MigrationTieOutReport> {
         let files = unpack_quickbooks_zip_bytes(zip_bytes)?;
-        Self::import_files_map(&files, db, books_vault_dir, options)
-    }
-
-    /// Unpacks and imports a raw `.zip` archive directly onto `TenantDb` with zero shadow `server.sqlite`.
-    pub fn import_zip_bytes_on_tenant_db(
-        zip_bytes: &[u8],
-        db: Arc<TenantDb>,
-        attachments_dir: &Path,
-        options: &QuickBooksImportOptions,
-    ) -> ErpResult<MigrationTieOutReport> {
-        let files = unpack_quickbooks_zip_bytes(zip_bytes)?;
-        Self::import_files_map_on_tenant_db(&files, db, attachments_dir, options)
-    }
-
-    /// Decodes a base64 QuickBooks upload (`.zip`, `.iif`, `.csv`, or `.json`) and imports it into `db`.
-    pub fn import_base64_payload(
-        content_base64: &str,
-        filename: Option<&str>,
-        db: &TenantDb,
-        options: &QuickBooksImportOptions,
-    ) -> ErpResult<MigrationTieOutReport> {
-        let bytes = decode_quickbooks_base64(content_base64)?;
-        let is_zip = is_zip_magic(&bytes)
-            || filename
-                .map(|f| f.trim().to_ascii_lowercase().ends_with(".zip"))
-                .unwrap_or(false);
-        if is_zip {
-            return Self::import_zip_bytes(&bytes, db, None, options);
-        }
-        let text = match String::from_utf8(bytes) {
-            Ok(s) => s,
-            Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-        };
-        let fname = filename
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("payload.csv");
-        Self::import_named_payload_with_books(fname, &text, db, None, options)
-    }
-
-    /// Decodes and imports a base64 QuickBooks upload directly onto `TenantDb` (zero shadow `server.sqlite`).
-    pub fn import_base64_on_tenant_db(
-        content_base64: &str,
-        filename: Option<&str>,
-        db: Arc<TenantDb>,
-        attachments_dir: &Path,
-        options: &QuickBooksImportOptions,
-    ) -> ErpResult<MigrationTieOutReport> {
-        let report = Self::import_base64_payload(content_base64, filename, &db, options)?;
-        if report.committed {
-            let _ = Self::hydrate_books_workspace_on_tenant_db(db, attachments_dir, options)?;
-        }
-        Ok(report)
-    }
-
-    /// Opens the tenant-backed [`BooksWorkspace`] directly on `TenantDb` (`zero shadow server.sqlite`)
-    /// and verifies the migrated Chart of Accounts is loaded cleanly.
-    pub fn hydrate_books_workspace_on_tenant_db(
-        db: Arc<TenantDb>,
-        attachments_dir: &Path,
-        options: &QuickBooksImportOptions,
-    ) -> ErpResult<BooksWorkspace> {
-        let ws = BooksWorkspace::open_on_tenant_db(
-            db,
-            options.company.clone(),
-            attachments_dir.to_path_buf(),
-            None,
-        )?;
-        let _ = load_accounts_catalog(&ws)?;
-        Ok(ws)
+        Self::import_files_map(&files, db, options)
     }
 
     /// Imports a QuickBooks file (`.iif`, `.csv`, `.json`, `.zip`) or directory of CSV/IIF files from disk.
     pub fn import_path(
         path: &Path,
         db: &TenantDb,
-        books_vault_dir: Option<&Path>,
         options: &QuickBooksImportOptions,
     ) -> ErpResult<MigrationTieOutReport> {
         if path.is_dir() {
@@ -1064,7 +949,7 @@ impl QuickBooksImporter {
                     files.insert(fname.to_string(), text);
                 }
             }
-            return Self::import_files_map(&files, db, books_vault_dir, options);
+            return Self::import_files_map(&files, db, options);
         }
 
         if !path.is_file() {
@@ -1081,7 +966,7 @@ impl QuickBooksImporter {
             .to_ascii_lowercase();
         let raw_bytes = fs::read(path)?;
         if ext == "zip" || is_zip_magic(&raw_bytes) {
-            return Self::import_zip_bytes(&raw_bytes, db, books_vault_dir, options);
+            return Self::import_zip_bytes(&raw_bytes, db, options);
         }
 
         let raw = match String::from_utf8(raw_bytes) {
@@ -1102,7 +987,7 @@ impl QuickBooksImporter {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("payload.csv");
-        Self::import_named_payload_with_books(fname, clean, db, books_vault_dir, &opts)
+        Self::import_named_payload(fname, clean, db, &opts)
     }
 }
 
@@ -5250,7 +5135,6 @@ fn parse_qbo_addr(v: &Value) -> Option<PostalAddress> {
 fn finalize_and_maybe_commit(
     mut staged: StagedMigration,
     db: &TenantDb,
-    books_vault_dir: Option<&Path>,
     options: &QuickBooksImportOptions,
 ) -> ErpResult<MigrationTieOutReport> {
     // Merge explicit caller expected Trial Balance expectations if supplied.
@@ -5499,8 +5383,7 @@ fn finalize_and_maybe_commit(
     };
 
     // 3. Hydrate canonical Books subledgers (AR invoices, AP bills, checks, 1099 vendor profiles,
-    //    and service customers) directly onto TenantDb with ZERO duplicate GL postings and ZERO
-    //    shadow server.sqlite!
+    //    and service customers) in the workspace without posting the GL twice.
     let (subledger_envelopes, sub_counts) = build_books_subledger_envelopes(
         db,
         &staged,
@@ -5511,53 +5394,6 @@ fn finalize_and_maybe_commit(
         db.append(&subledger_envelopes)?;
     }
 
-    // 4. Legacy standalone BooksWorkspace directory sync ONLY when explicitly requested by caller.
-    if let Some(vault_dir) = books_vault_dir {
-        if !vault_dir.join("vault.json").is_file() {
-            let _ = BooksWorkspace::create_blank(
-                vault_dir,
-                CreateCompanyRequest {
-                    company_code: options.company.as_str().to_string(),
-                    legal_name: options.company.as_str().to_string(),
-                    currency: options.currency,
-                    fiscal_year_start_month: 1,
-                    linked_cad_project: None,
-                    tax_id: None,
-                    street: None,
-                    city: None,
-                    state: None,
-                    postal_code: None,
-                    country_iso2: "US".to_string(),
-                },
-            )?;
-        }
-        let ws = BooksWorkspace::open(vault_dir)?;
-        let catalog = load_accounts_catalog(&ws)?;
-        let sign_off = ActionSignOff::owner_confirmed(&options.actor_id);
-        for acct in &ordered_accounts {
-            let code = AccountCode::new(&acct.code);
-            if !catalog.contains_key(&code) {
-                let _ = create_account(
-                    &ws,
-                    CreateAccountV2Request {
-                        code: acct.code.clone(),
-                        name: acct.name.clone(),
-                        account_type: acct.account_type,
-                        role: map_role_to_books_role(acct.role.as_deref(), acct.account_type),
-                        parent_code: acct.parent_code.clone(),
-                        tax_line_hint: None,
-                        sign_off: sign_off.clone(),
-                    },
-                );
-            }
-        }
-        if !envelopes.is_empty() {
-            ws.store().append(&envelopes)?;
-        }
-        if !subledger_envelopes.is_empty() {
-            ws.store().append(&subledger_envelopes)?;
-        }
-    }
 
     report.accounts_persisted = accts_n;
     report.customers_persisted = custs_n;
@@ -6198,45 +6034,6 @@ fn deterministic_event_id(namespace: &str, company: &str, key: &str) -> EventId 
     EventId::from_uuid(Uuid::from_bytes(bytes))
 }
 
-fn map_role_to_books_role(role: Option<&str>, account_type: AccountType) -> AccountRole {
-    if let Some(r) = role {
-        match r {
-            "bank" => return AccountRole::Bank,
-            "undeposited_funds" => return AccountRole::UndepositedFunds,
-            "credit_card" => return AccountRole::CreditCard,
-            "operating_loc" => return AccountRole::OperatingLoc,
-            "receivable" => return AccountRole::Receivable,
-            "inventory" => return AccountRole::Inventory,
-            "fixed_asset" => return AccountRole::FixedAsset,
-            "contra_asset" => return AccountRole::ContraAsset,
-            "payable" => return AccountRole::Payable,
-            "tax_payable" => return AccountRole::TaxPayable,
-            "payroll_liability" => return AccountRole::PayrollLiability,
-            "deferred_revenue" => return AccountRole::DeferredRevenue,
-            "term_loan" | "loan_payable" => return AccountRole::LoanPayable,
-            "equity" => return AccountRole::Equity,
-            "revenue" => return AccountRole::Revenue,
-            "cogs" => return AccountRole::Cogs,
-            "depreciation" => return AccountRole::Depreciation,
-            "interest_mortgage" => return AccountRole::MortgageInterest,
-            "interest_operating" => return AccountRole::LoanInterest,
-            "fuel" => return AccountRole::Fuel,
-            "payroll" => return AccountRole::Payroll,
-            "expense" => return AccountRole::Expense,
-            _ => {}
-        }
-    }
-    match account_type {
-        AccountType::Asset => AccountRole::Other,
-        AccountType::ContraAsset => AccountRole::ContraAsset,
-        AccountType::Liability => AccountRole::Payable,
-        AccountType::Clearing => AccountRole::ReceiptClearing,
-        AccountType::Equity => AccountRole::Equity,
-        AccountType::Revenue => AccountRole::Revenue,
-        AccountType::Expense => AccountRole::Expense,
-    }
-}
-
 // ============================================================================
 // Parsing & Classification Helpers
 // ============================================================================
@@ -6598,7 +6395,10 @@ fn parse_city_state_zip(line: &str) -> (String, String, String) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use bomcad_books::{BooksWorkspace, load_accounts_catalog};
     use bomcad_master::ListQuery;
 
     /// Real-world family farm QuickBooks Desktop `.IIF` with accounts, sub-accounts,
@@ -6644,7 +6444,7 @@ ENDTRNS
 
     #[test]
     fn farm_iif_dry_run_and_commit_ties_out_trial_balance_to_zero() {
-        let db = TenantDb::open_in_memory().expect("tenant db");
+        let db = Arc::new(TenantDb::open_in_memory().expect("tenant db"));
         let books_dir = tempfile::tempdir().expect("books dir");
         let mut opts = QuickBooksImportOptions {
             company: CompanyCode::new("VOSS"),
@@ -6664,13 +6464,7 @@ ENDTRNS
         };
 
         // 1. Dry-run preview must NOT persist anything.
-        let dry = QuickBooksImporter::import_payload_with_books(
-            SAMPLE_FARM_IIF,
-            &db,
-            Some(books_dir.path()),
-            &opts,
-        )
-        .expect("dry run");
+        let dry = QuickBooksImporter::import_payload(SAMPLE_FARM_IIF, &db, &opts).expect("dry run");
         assert!(dry.balanced, "errors={:?}", dry.errors);
         assert!(dry.tied_out_to_source, "errors={:?}", dry.errors);
         assert!(!dry.committed);
@@ -6686,13 +6480,7 @@ ENDTRNS
 
         // 2. Commit persists COA (with parent/child hierarchy), customers, 1099 vendors, items, and balanced GL!
         opts.commit = true;
-        let committed = QuickBooksImporter::import_payload_with_books(
-            SAMPLE_FARM_IIF,
-            &db,
-            Some(books_dir.path()),
-            &opts,
-        )
-        .expect("commit");
+        let committed = QuickBooksImporter::import_payload(SAMPLE_FARM_IIF, &db, &opts).expect("commit");
         assert!(committed.committed);
         assert!(committed.balanced);
         assert!(committed.tied_out_to_source);
@@ -6735,7 +6523,13 @@ ENDTRNS
         assert_eq!(sum_cr, 48_369_125);
 
         // Verify FinanceEngine replay over TenantDb matches exact Checking & Grain Sales balances.
-        let ws = BooksWorkspace::open(books_dir.path()).expect("open synced books");
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&db),
+            CompanyCode::new("VOSS"),
+            books_dir.path().join("attachments"),
+            None,
+        )
+        .expect("open the imported books");
         let engine = bomcad_books::build_finance_engine(&ws).expect("finance engine");
         let tb = engine
             .trial_balance(
@@ -6754,13 +6548,8 @@ ENDTRNS
         );
 
         // 3. Re-committing identical payload is idempotent (0 duplicate journals appended).
-        let second = QuickBooksImporter::import_payload_with_books(
-            SAMPLE_FARM_IIF,
-            &db,
-            Some(books_dir.path()),
-            &opts,
-        )
-        .expect("idempotent re-commit");
+        let second =
+            QuickBooksImporter::import_payload(SAMPLE_FARM_IIF, &db, &opts).expect("idempotent re-commit");
         assert!(second.committed);
         assert_eq!(second.journals_persisted, 0);
     }
@@ -6946,7 +6735,7 @@ TOTAL,205000.00,205000.00
             commit: true,
             ..Default::default()
         };
-        let report = QuickBooksImporter::import_files_map(&files, &db, None, &opts)
+        let report = QuickBooksImporter::import_files_map(&files, &db, &opts)
             .expect("multi-csv bundle");
         assert!(report.balanced, "errors={:?}", report.errors);
         assert!(report.committed);
@@ -7264,13 +7053,7 @@ Date,Type,Num,Name,Account,Memo,Amount
             ..Default::default()
         };
 
-        let report = QuickBooksImporter::import_payload_on_tenant_db(
-            qbo_json,
-            Arc::clone(&db),
-            &attachments_dir,
-            &opts,
-        )
-        .expect("qbo full import");
+        let report = QuickBooksImporter::import_payload(qbo_json, &db, &opts).expect("qbo full import");
 
         assert!(report.balanced, "errors={:?}", report.errors);
         assert!(report.committed);
@@ -7288,10 +7071,7 @@ Date,Type,Num,Name,Account,Memo,Amount
             "unrecognized/non-posting QBO entities MUST emit explicit warning: {:?}",
             report.warnings
         );
-        // Zero shadow server.sqlite created!
-        assert!(!dir.path().join("server.sqlite").exists());
-
-        // Mount BooksWorkspace directly on TenantDb and verify live subledgers + GL tie-out!
+        // Open the company's books and verify live subledgers + GL tie-out!
         let ws = BooksWorkspace::open_on_tenant_db(
             Arc::clone(&db),
             CompanyCode::new("CALLAHAN"),
@@ -7355,13 +7135,7 @@ Date,Type,Num,Name,Account,Memo,Amount
         assert_eq!(tb.account_debit_minus_credit("1120"), Decimal::ZERO);
 
         // Re-commit is 100% idempotent (0 duplicate journals or subledger events).
-        let second = QuickBooksImporter::import_payload_on_tenant_db(
-            qbo_json,
-            Arc::clone(&db),
-            &attachments_dir,
-            &opts,
-        )
-        .expect("idempotent re-commit");
+        let second = QuickBooksImporter::import_payload(qbo_json, &db, &opts).expect("idempotent re-commit");
         assert!(second.committed);
         assert_eq!(second.journals_persisted, 0);
         assert_eq!(second.invoices_hydrated, 0);
@@ -7406,19 +7180,14 @@ Date,Type,Num,Name,Account,Memo,Amount
             commit: true,
             ..Default::default()
         };
-        let report = QuickBooksImporter::import_base64_on_tenant_db(
-            &b64,
-            Some("qb_export.zip"),
-            Arc::clone(&db),
-            &dir.path().join("attachments"),
-            &opts,
-        )
-        .expect("zip base64 import");
+        let uploaded = QuickBooksImporter::unpack_zip_base64(&b64).expect("decode the uploaded zip");
+        assert_eq!(uploaded, extracted);
+        let report =
+            QuickBooksImporter::import_files_map(&uploaded, &db, &opts).expect("zip base64 import");
         assert!(report.balanced, "errors={:?}", report.errors);
         assert!(report.committed);
         assert_eq!(report.accounts_persisted, 2);
         assert_eq!(report.journals_persisted, 1);
-        assert!(!dir.path().join("server.sqlite").exists());
 
         // Path-traversal zip entry must fail closed.
         let mut evil_buf = Cursor::new(Vec::new());

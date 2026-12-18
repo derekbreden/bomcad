@@ -15,7 +15,7 @@ Use the `bomcad` MCP server to inspect master data, live FIFO stock and bar-stoc
 ## 1. Read Properties Inspector screenshots & locate `tenant_dir`
 
 - **Properties Inspector screenshots**: When the user shares a screenshot of Bomcad's always-on right-side **Properties Inspector** showing a part, work order, purchase order, MRP exception, remnant, CoC, or SAP HANA record, read exact IDs, plant codes, dates, quantities, and company codes directly from the image.
-- **Tenant database path**: Pass `tenant_dir` as the absolute path to `<workspace>/.bomcad/tenants/<slug>` (containing `workspace.sqlite`) — or `$BOMCAD_DATA_DIR/tenants/<slug>`. Standalone ERP tools also accept `workspace` when inspecting `server.sqlite` / `state/erp_state.json` folders.
+- **Tenant database path**: Pass `tenant_dir` as the absolute path to `<workspace>/.bomcad/tenants/<slug>` (containing `workspace.sqlite`) — or `$BOMCAD_DATA_DIR/tenants/<slug>`. ERP tools also accept the same folder as `workspace`.
 
 ## 2. Inspect Master Data, Inventory & Live Multi-Plant MRP II (strictly read-only)
 

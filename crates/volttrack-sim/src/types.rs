@@ -28,7 +28,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// Configuration for running the VoltTrack Motion Systems 12-month fiscal-year simulation.
 #[derive(Debug, Clone)]
 pub struct SimulationConfig {
-    /// Target workspace directory to generate (`bomcad.toml`, `parts.json`, `cad/`, `server.sqlite`, `compliance/`, `sap/`, `state/`).
+    /// Target workspace directory to generate (`bomcad.toml`, `parts.json`, `cad/`, `fiscal-year.sqlite`, `compliance/`, `sap/`, `state/`).
     pub out_dir: PathBuf,
     /// Fiscal year to simulate (defaults to `2026`).
     pub fiscal_year: i32,

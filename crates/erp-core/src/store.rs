@@ -72,7 +72,8 @@ impl EventFilter {
     }
 }
 
-/// Pluggable append-only event store shared by Tier 1 (Git JSONL+SQLite) and Tier 2–4 (Server).
+/// Pluggable append-only event store shared by Tier 1 (Git JSONL+SQLite) and Tier 2–4 (the
+/// workspace's `bomcad_platform_db::TenantDb`).
 pub trait EventStore: Send + Sync {
     /// Atomically appends a batch of events. Duplicate `EventId`s are idempotent (ignored).
     fn append(&self, events: &[EventEnvelope]) -> ErpResult<Vec<EventEnvelope>>;
@@ -123,7 +124,7 @@ pub trait EventStore: Send + Sync {
     fn save_checkpoint(&self, cp: &Checkpoint) -> ErpResult<()>;
     fn latest_checkpoint(&self, company: &CompanyCode) -> ErpResult<Option<Checkpoint>>;
 
-    /// Full ordered read-only snapshot for branchable what-if simulations and solo -> server graduation.
+    /// Full ordered read-only snapshot, from which what-if simulations branch.
     fn export_snapshot(&self) -> ErpResult<Vec<EventEnvelope>> {
         self.query(&EventFilter::default())
     }
@@ -283,7 +284,7 @@ impl EventStore for InMemoryEventStore {
 }
 
 // ============================================================================
-// Shared SQLite Schema for Index & ACID Server Store
+// SQLite schema of the JsonlSqliteStore index
 // ============================================================================
 
 const SQLITE_SCHEMA: &str = r#"
@@ -1447,17 +1448,6 @@ impl EventStore for JsonlSqliteStore {
     }
 }
 
-impl JsonlSqliteStore {
-    /// Exports all persisted period-close checkpoints ordered by `(company, period)`.
-    pub fn export_checkpoints(&self) -> ErpResult<Vec<Checkpoint>> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| ErpError::Storage(e.to_string()))?;
-        load_all_checkpoints(&conn)
-    }
-}
-
 fn row_to_checkpoint(
     row: (String, i32, u8, String, String, i64, String, String, String),
 ) -> ErpResult<Checkpoint> {
@@ -1478,32 +1468,6 @@ fn row_to_checkpoint(
             .map_err(|e| ErpError::Storage(e.to_string()))?
             .with_timezone(&Utc),
     })
-}
-
-fn load_all_checkpoints(conn: &Connection) -> ErpResult<Vec<Checkpoint>> {
-    let mut stmt = conn.prepare(
-        "SELECT company, period_year, period_num, cutoff_event_id, cutoff_occurred_at, \
-         event_count, state_hash, state_json, created_at FROM checkpoints \
-         ORDER BY company ASC, period_year ASC, period_num ASC",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, i32>(1)?,
-            r.get::<_, u8>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, i64>(5)?,
-            r.get::<_, String>(6)?,
-            r.get::<_, String>(7)?,
-            r.get::<_, String>(8)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(row_to_checkpoint(r?)?);
-    }
-    Ok(out)
 }
 
 fn load_latest_checkpoint(
@@ -1532,178 +1496,4 @@ fn load_latest_checkpoint(
         return Ok(None);
     };
     Ok(Some(row_to_checkpoint(row?)?))
-}
-
-// ============================================================================
-// 3. SqliteWalServerStore (Tier 2–4 ACID Multi-User Server EventStore)
-// ============================================================================
-
-/// Standalone ACID SQLite WAL [`EventStore`] implementation.
-/// Supports one-way solo -> server graduation via [`SqliteWalServerStore::graduate_from_jsonl`].
-pub struct SqliteWalServerStore {
-    conn: Mutex<Connection>,
-    upcasters: UpcasterRegistry,
-}
-
-impl SqliteWalServerStore {
-    pub fn open(db_path: impl AsRef<Path>) -> ErpResult<Self> {
-        Self::open_with_upcasters(db_path, UpcasterRegistry::new())
-    }
-
-    pub fn open_in_memory() -> ErpResult<Self> {
-        let conn = Connection::open_in_memory()?;
-        conn.execute_batch(SQLITE_SCHEMA)?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-            upcasters: UpcasterRegistry::new(),
-        })
-    }
-
-    pub fn open_with_upcasters(
-        db_path: impl AsRef<Path>,
-        upcasters: UpcasterRegistry,
-    ) -> ErpResult<Self> {
-        if let Some(parent) = db_path.as_ref().parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let conn = Connection::open(db_path)?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.execute_batch(SQLITE_SCHEMA)?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-            upcasters,
-        })
-    }
-
-    /// Start a multi-step command on a dedicated connection. Earlier steps are visible
-    /// inside the command only. Dropping the connection before commit rolls back every step.
-    pub fn begin_write(&mut self) -> ErpResult<()> {
-        let conn = self.conn.get_mut().map_err(|e| ErpError::Storage(e.to_string()))?;
-        conn.execute_batch("BEGIN IMMEDIATE")?;
-        Ok(())
-    }
-
-    /// Finish a command and release its connection, including on a failed commit.
-    pub fn commit_write(self) -> ErpResult<()> {
-        let conn = self.conn.into_inner().map_err(|e| ErpError::Storage(e.to_string()))?;
-        conn.execute_batch("COMMIT")?;
-        Ok(())
-    }
-
-    /// One-way solo -> server graduation: replays all canonical Git JSONL events and period-close
-    /// checkpoints into the server DB.
-    pub fn graduate_from_jsonl(&self, source: &JsonlSqliteStore) -> ErpResult<usize> {
-        let events = source.export_snapshot()?;
-        let appended = self.append(&events)?;
-        let checkpoints = source.export_checkpoints()?;
-        for cp in &checkpoints {
-            self.save_checkpoint(cp)?;
-        }
-        Ok(appended.len())
-    }
-}
-
-impl EventStore for SqliteWalServerStore {
-    fn append(&self, events: &[EventEnvelope]) -> ErpResult<Vec<EventEnvelope>> {
-        if events.is_empty() {
-            return Ok(vec![]);
-        }
-        self.append_expected_all(&[], events)
-    }
-
-    fn append_expected(
-        &self,
-        aggregate_type: &str,
-        aggregate_id: &str,
-        expected_version: u64,
-        events: &[EventEnvelope],
-    ) -> ErpResult<Vec<EventEnvelope>> {
-        self.append_expected_all(&[(aggregate_type, aggregate_id, expected_version)], events)
-    }
-
-    fn append_expected_all(
-        &self,
-        expected: &[(&str, &str, u64)],
-        events: &[EventEnvelope],
-    ) -> ErpResult<Vec<EventEnvelope>> {
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|e| ErpError::Storage(e.to_string()))?;
-        let append = |tx: &Connection| -> ErpResult<Vec<EventEnvelope>> {
-            check_sqlite_versions(tx, expected)?;
-            let mut appended = Vec::with_capacity(events.len());
-            for ev in events {
-                if let Some(seq) = insert_event_row(tx, ev)? {
-                    let mut ret = ev.clone();
-                    ret.seq = Some(seq);
-                    appended.push(ret);
-                }
-            }
-            Ok(appended)
-        };
-        if conn.is_autocommit() {
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let appended = append(&tx)?;
-            tx.commit()?;
-            Ok(appended)
-        } else {
-            // Preserve batch rollback even when a caller handles a failed step and continues.
-            let step = conn.savepoint()?;
-            let appended = append(&step)?;
-            step.commit()?;
-            Ok(appended)
-        }
-    }
-
-    fn query(&self, filter: &EventFilter) -> ErpResult<Vec<EventEnvelope>> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| ErpError::Storage(e.to_string()))?;
-        query_sqlite(&conn, filter, &self.upcasters)
-    }
-
-    fn get(&self, id: EventId) -> ErpResult<Option<EventEnvelope>> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| ErpError::Storage(e.to_string()))?;
-        let mut stmt = conn.prepare(
-            "SELECT seq, id, schema_version, occurred_at, recorded_at, company, plant, actor_id, \
-             writer_id, aggregate_type, aggregate_id, correlation_id, causation_id, reverses, \
-             git_commit, event_type, payload_json FROM events WHERE id = ?1",
-        )?;
-        let mut rows = stmt.query_map(params![id.to_string()], row_to_event)?;
-        match rows.next() {
-            Some(r) => Ok(Some(self.upcasters.upcast(r?)?)),
-            None => Ok(None),
-        }
-    }
-
-    fn latest_seq(&self) -> ErpResult<u64> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| ErpError::Storage(e.to_string()))?;
-        let max: Option<i64> =
-            conn.query_row("SELECT MAX(seq) FROM events", [], |r| r.get(0))?;
-        Ok(max.unwrap_or(0) as u64)
-    }
-
-    fn save_checkpoint(&self, cp: &Checkpoint) -> ErpResult<()> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| ErpError::Storage(e.to_string()))?;
-        upsert_checkpoint(&conn, cp)
-    }
-
-    fn latest_checkpoint(&self, company: &CompanyCode) -> ErpResult<Option<Checkpoint>> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| ErpError::Storage(e.to_string()))?;
-        load_latest_checkpoint(&conn, company)
-    }
 }

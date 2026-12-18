@@ -31,7 +31,7 @@ use crate::tax_payroll::ensure_system_books_account;
 use crate::types::{
     ActionSignOff, BOOKS_WRITER_ID, date_to_utc, de_decimal_flex, de_opt_decimal_flex, round_ccy,
 };
-use crate::vault::BooksWorkspace;
+use crate::workspace::BooksWorkspace;
 
 /// Agricultural Program Payments (USDA MLG / LDP / ARC / PLC — Schedule F Line 4a/4b).
 pub const AG_PROGRAM_PAYMENTS_ACCOUNT: &str = "4140";
@@ -2896,13 +2896,7 @@ fn write_enterprise_acres_to_conn(
 
 /// Lists all persisted enterprise acreage entries (`books.ag.enterprise_acres.list`).
 pub fn list_enterprise_acres(ws: &BooksWorkspace) -> ErpResult<Vec<EnterpriseAcresRecord>> {
-    if let Some(db) = ws.tenant_db() {
-        db.with_reader(read_enterprise_acres_from_conn)
-    } else {
-        let conn = rusqlite::Connection::open(ws.sqlite_path())
-            .map_err(|e| ErpError::Storage(format!("failed opening vault sqlite: {e}")))?;
-        read_enterprise_acres_from_conn(&conn)
-    }
+    ws.store().with_reader(read_enterprise_acres_from_conn)
 }
 
 /// Sets or clears acreage for a farm enterprise (`books.ag.enterprise_acres.set`).
@@ -2926,15 +2920,9 @@ pub fn set_enterprise_acres(
     let acres_str = acres_norm.to_string();
     let updated_at = Utc::now().to_rfc3339();
 
-    if let Some(db) = ws.tenant_db() {
-        db.with_writer_tx(|tx| {
-            write_enterprise_acres_to_conn(tx, &enterprise, acres_norm, &acres_str, &updated_at)
-        })?;
-    } else {
-        let conn = rusqlite::Connection::open(ws.sqlite_path())
-            .map_err(|e| ErpError::Storage(format!("failed opening vault sqlite: {e}")))?;
-        write_enterprise_acres_to_conn(&conn, &enterprise, acres_norm, &acres_str, &updated_at)?;
-    }
+    ws.store().with_writer_tx(|tx| {
+        write_enterprise_acres_to_conn(tx, &enterprise, acres_norm, &acres_str, &updated_at)
+    })?;
 
     Ok(EnterpriseAcresRecord {
         enterprise,
@@ -2948,7 +2936,7 @@ mod tests {
     use super::*;
     use crate::accounts::{OpeningBalanceLine, OpeningBalanceRequest, record_opening_balances};
     use crate::reports::compute_cash_basis_income_statement;
-    use crate::vault::CreateCompanyRequest;
+    use crate::workspace::{CompanyDetails, testing};
     use bomcad_erp_core::Currency;
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
@@ -2971,14 +2959,13 @@ mod tests {
     #[test]
     fn callahan_farm_grain_deferred_patronage_ccc_mlg_and_crop_share_form_4835() {
         let dir = tempfile::tempdir().unwrap();
-        let ws = BooksWorkspace::create_blank(
+        let ws = testing::books(
             dir.path().join("callahan"),
-            CreateCompanyRequest {
+            CompanyDetails {
                 legal_name: "Callahan Family Farms LLC".into(),
                 company_code: "CALLAHAN".into(),
                 currency: Currency::USD,
                 fiscal_year_start_month: 1,
-                linked_cad_project: None,
                 tax_id: Some("47-9876543".into()),
                 street: None,
                 city: Some("York".into()),

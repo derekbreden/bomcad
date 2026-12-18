@@ -247,10 +247,7 @@ fn sold_work(
     if req.repeat.is_some() {
         return Err(ErpError::Validation("Book this order line once.".into()));
     }
-    let db = ws
-        .tenant_db()
-        .ok_or_else(|| ErpError::Validation("Open the company that owns the order.".into()))?;
-    db.with_reader(|conn| {
+    ws.store().with_reader(|conn| {
         let mut stored = MasterStore::get::<SalesOrderRecord>(conn, &sale.order_id)?
             .filter(|row| {
                 let s = &row.data;
@@ -335,10 +332,7 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
     let visit_dates = dates(req.visit_date, req.repeat)?;
     let project_key = clean(req.project_key);
     if let Some(key) = &project_key {
-        let db = ws.tenant_db().ok_or_else(|| {
-            ErpError::Validation("Choose a project in your team workspace.".into())
-        })?;
-        let project = IssueEngine::get_project(db, &actor, key)?;
+        let project = IssueEngine::get_project(ws.store(), &actor, key)?;
         if project.company != *ws.company() || project.archived {
             return Err(ErpError::Validation(
                 "Choose an active project for this company.".into(),
@@ -552,13 +546,12 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
         .as_ref()
         .map(|(customer, _, version)| (customer, Some(*version)));
     if let Some((reference, version)) = callback {
-        ws.tenant_db().ok_or_else(|| ErpError::Validation("Choose a ticket in your team workspace.".into()))?
-            .with_writer_tx(|tx| {
-                IssueEngine::record_return(tx, &actor, ws.company(), &reference.ticket_key,
-                    &reference.original, &visit.visit_id, bomcad_issues::ReturnAction::Schedule(version))?;
-                TenantDb::append_expected_in_tx(tx, &expected, &events)?;
-                Ok(())
-            })?;
+        ws.store().with_writer_tx(|tx| {
+            IssueEngine::record_return(tx, &actor, ws.company(), &reference.ticket_key,
+                &reference.original, &visit.visit_id, bomcad_issues::ReturnAction::Schedule(version))?;
+            TenantDb::append_expected_in_tx(tx, &expected, &events)?;
+            Ok(())
+        })?;
     } else {
         save_service(ws, account, order.as_ref(), &expected, &events)?;
     }
@@ -785,30 +778,26 @@ pub fn complete_visit(ws: &BooksWorkspace, req: CompleteVisit) -> ErpResult<Rout
         "books.route_visit_completed",
         serde_json::json!({ "visit_id": visit.visit_id, "service_location": visit.service_location }),
     );
-    if let Some(db) = ws.tenant_db() {
-        db.with_writer_tx(|tx| {
-            let linked = IssueEngine::issues_for_records(
-                tx,
-                ws.company(),
-                LinkedEntityKind::ServiceVisit,
-                Some(&visit.visit_id),
-            )?;
-            if let Some(blocker) = linked.values().flatten().find(|i| i.open) {
-                return Err(ErpError::Validation(format!(
-                    "Resolve {} ({}) before completing this visit.",
-                    blocker.key, blocker.title
-                )));
-            }
-            if let Some(reference) = visit.return_visit() {
-                IssueEngine::record_return(tx, &actor, ws.company(), &reference.ticket_key,
-                    &reference.original, &visit.visit_id, bomcad_issues::ReturnAction::Complete)?;
-            }
-            TenantDb::append_expected_in_tx(tx, &expected, &[event])?;
-            Ok(())
-        })?;
-    } else {
-        ws.store().append_expected_all(&expected, &[event])?;
-    }
+    ws.store().with_writer_tx(|tx| {
+        let linked = IssueEngine::issues_for_records(
+            tx,
+            ws.company(),
+            LinkedEntityKind::ServiceVisit,
+            Some(&visit.visit_id),
+        )?;
+        if let Some(blocker) = linked.values().flatten().find(|i| i.open) {
+            return Err(ErpError::Validation(format!(
+                "Resolve {} ({}) before completing this visit.",
+                blocker.key, blocker.title
+            )));
+        }
+        if let Some(reference) = visit.return_visit() {
+            IssueEngine::record_return(tx, &actor, ws.company(), &reference.ticket_key,
+                &reference.original, &visit.visit_id, bomcad_issues::ReturnAction::Complete)?;
+        }
+        TenantDb::append_expected_in_tx(tx, &expected, &[event])?;
+        Ok(())
+    })?;
     visit.status = VisitStatus::Completed;
     Ok(visit)
 }
@@ -822,18 +811,9 @@ pub fn list_jobs(ws: &BooksWorkspace) -> ErpResult<Vec<Job>> {
         .into_iter()
         .map(|r| (r.route_id.clone(), r))
         .collect();
-    let mut linked = if let Some(db) = ws.tenant_db() {
-        db.with_reader(|conn| {
-            IssueEngine::issues_for_records(
-                conn,
-                ws.company(),
-                LinkedEntityKind::ServiceVisit,
-                None,
-            )
-        })?
-    } else {
-        BTreeMap::new()
-    };
+    let mut linked = ws.store().with_reader(|conn| {
+        IssueEngine::issues_for_records(conn, ws.company(), LinkedEntityKind::ServiceVisit, None)
+    })?;
     let mut jobs = Vec::new();
     let currency = ws.currency();
     let (visits, versions) = visit_snapshot(ws)?;

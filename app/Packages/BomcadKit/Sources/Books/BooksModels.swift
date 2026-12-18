@@ -90,13 +90,13 @@ public struct BooksCompanyMeta: Codable, Hashable, Sendable {
 }
 
 /// Summary of an open company folder shown in `BooksSidebar`, `BooksInspectorPane`, and window titles.
-public struct BooksVaultSummary: Hashable, Sendable {
-    public let vaultPath: String
+public struct BooksCompanySummary: Hashable, Sendable {
+    public let path: String
     public let meta: BooksCompanyMeta
     public let eventCount: Int
 
-    public init(vaultPath: String, meta: BooksCompanyMeta, eventCount: Int = 0) {
-        self.vaultPath = vaultPath
+    public init(path: String, meta: BooksCompanyMeta, eventCount: Int = 0) {
+        self.path = path
         self.meta = meta
         self.eventCount = eventCount
     }

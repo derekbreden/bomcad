@@ -31,7 +31,7 @@ use crate::types::{
     ActionSignOff, BOOKS_WRITER_ID, date_to_utc, de_decimal_flex, de_opt_decimal_flex, fmt_money_2,
     round_ccy,
 };
-use crate::vault::BooksWorkspace;
+use crate::workspace::BooksWorkspace;
 /// Default IRS standard mileage cost rate ($0.70/mile) for service job profitability.
 pub const DEFAULT_SERVICE_MILEAGE_RATE: &str = "0.70";
 
@@ -1419,7 +1419,7 @@ mod tests {
     };
     use crate::builds_sales::list_customer_invoices;
     use crate::checks::{CheckSplitLine, WriteCheckRequest, write_check};
-    use crate::vault::CreateCompanyRequest;
+    use crate::workspace::{CompanyDetails, testing};
 
     fn dec(s: &str) -> Decimal {
         Decimal::from_str(s).unwrap()
@@ -1433,15 +1433,14 @@ mod tests {
         ActionSignOff::owner_confirmed("priya")
     }
 
-    fn make_service_vault(tmp: &TempDir) -> BooksWorkspace {
-        let ws = BooksWorkspace::create_blank(
-            tmp.path().join("lawn-crm-vault"),
-            CreateCompanyRequest {
+    fn service_books(tmp: &TempDir) -> BooksWorkspace {
+        let ws = testing::books(
+            tmp.path().join("lawn-crm"),
+            CompanyDetails {
                 company_code: "LAWN01".into(),
                 legal_name: "Omaha Green Lawn & Snow LLC".into(),
                 currency: Currency::USD,
                 fiscal_year_start_month: 1,
-                linked_cad_project: None,
                 tax_id: Some("47-9876543".into()),
                 street: Some("1200 Farnam St".into()),
                 city: Some("Omaha".into()),
@@ -1486,7 +1485,7 @@ mod tests {
     #[test]
     fn forty_two_account_friday_batch_invoicing_in_one_sign_off_plus_job_profitability() {
         let tmp = TempDir::new().unwrap();
-        let ws = make_service_vault(&tmp);
+        let ws = service_books(&tmp);
 
         // Create 42 weekly mowing accounts (30 Residential 4300 in NE-OMAHA 7%, 12 Commercial 4310 in NE-SARPY 5.5%)
         // plus 2 extra accounts that will be SkippedRain / SkippedLockedGate (must NOT be billed!).

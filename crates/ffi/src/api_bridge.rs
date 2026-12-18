@@ -301,7 +301,7 @@ impl ApiBridge {
             let canon_ws = ws
                 .canonicalize()
                 .map_err(|e| ("not_found", format!("workspace unavailable: {e}")))?;
-            if canon_ws.join("vault.json").is_file() {
+            if canon_ws.join("books-company.json").is_file() {
                 return Err(("forbidden", "Open this company in Books.".to_owned()));
             }
             let dot_bomcad = canon_ws.join(".bomcad");

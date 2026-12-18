@@ -452,15 +452,13 @@ pub(in crate::builds_sales) fn commit_staged(
         .into_iter()
         .map(|((k, id), v)| (k, id, v))
         .collect::<Vec<_>>();
-    if let (Some(db), Some(account)) = (ws.tenant_db(), new_account) {
-        db.with_writer_tx(|tx| {
-            TenantDb::append_expected_in_tx(tx, &versions, &batch)?;
+    ws.store().with_writer_tx(|tx| {
+        TenantDb::append_expected_in_tx(tx, &versions, &batch)?;
+        if let Some(account) = new_account {
             MasterStore::upsert_account(tx, &account_input(ws, account))?;
-            Ok(())
-        })
-    } else {
-        ws.store().append_expected_all(&versions, &batch).map(|_| ())
-    }
+        }
+        Ok(())
+    })
 }
 
 struct CreditPosting<'a> {

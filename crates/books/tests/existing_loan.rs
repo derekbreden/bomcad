@@ -97,8 +97,7 @@ fn package(ws: &BooksWorkspace, through: &str) -> Vec<String> {
 }
 
 fn master_balance(ws: &BooksWorkspace, id: &str) -> Decimal {
-    ws.tenant_db()
-        .unwrap()
+    ws.store()
         .with_reader(|conn| {
             Ok(MasterStore::get::<MasterLoan>(conn, id)?
                 .unwrap()

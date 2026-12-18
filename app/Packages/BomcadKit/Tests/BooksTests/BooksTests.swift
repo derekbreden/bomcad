@@ -16,17 +16,17 @@ struct BooksTests {
         ])
     }
 
-    @Test func creatingAndReopeningCompanyVaultUsesV2TenantsBridge() async throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "books-v2-test-\(UUID())")
+    @Test func creatingAndReopeningACompanyGoesThroughTheTenantsApi() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "books-test-\(UUID())")
         let companyDir = root.appending(path: "acme-books")
         let projectDir = root.appending(path: "pump-mount")
         try FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
-        let suite = "test.bomcad.books.v2.\(UUID())"
+        let suite = "test.bomcad.books.\(UUID())"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        let registry = BooksVaultRegistry(defaults: defaults)
+        let registry = BooksCompanyRegistry(defaults: defaults)
 
         actor RecordedPaths {
             private(set) var items: [String] = []
@@ -54,7 +54,7 @@ struct BooksTests {
             registry: registry,
             defaults: defaults
         )
-        try await model.createCompanyVault(
+        try await model.createCompany(
             at: companyDir,
             companyCode: "US01",
             legalName: "Acme Hardware",
@@ -64,13 +64,49 @@ struct BooksTests {
         )
 
         #expect(FolderPath.isCompanyFolder(companyDir))
-        #expect(model.vaultSummary?.value?.meta.legalName == "Acme Hardware")
-        #expect(model.vaultSummary?.value?.meta.companyCode == "US01")
+        #expect(model.companySummary?.value?.meta.legalName == "Acme Hardware")
+        #expect(model.companySummary?.value?.meta.companyCode == "US01")
         #expect(model.linkedProjectRoot == FolderPath.standard(projectDir.path(percentEncoded: false)))
+
+        let reopened = BooksModel(
+            projectRoot: projectDir.path(percentEncoded: false),
+            requests: requests,
+            registry: registry,
+            defaults: defaults
+        )
+        let companyPath = try #require(reopened.companyPath)
+        await reopened.openCompany(path: companyPath)
+        #expect(reopened.companySummary?.value?.meta.legalName == "Acme Hardware")
+        #expect(reopened.companySummary?.value?.eventCount == 4)
         let seenPaths = await recorded.items
         #expect(seenPaths.contains("/api/tenants"))
+        #expect(seenPaths.contains("/api/tenants/us01-acme-hardware"))
 
         model.syncRoute("books/banking")
         #expect(model.section == .reconcile)
+    }
+
+    @Test func aRefusedCompanyGivesTheServersReason() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "books-test-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "test.bomcad.books.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let refusal = Data(#"{"ok":false,"error":{"code":"VALIDATION_ERROR","message":"Choose a three-letter currency."}}"#.utf8)
+        let requests = Requests { _, _ in
+            Data(#"{"ok":true,"result":{"status":422,"contentType":"application/json","body":"\#(refusal.base64EncodedString())"}}"#.utf8)
+        }
+        let model = BooksModel(
+            projectRoot: root.appending(path: "project").path(percentEncoded: false),
+            requests: requests,
+            registry: BooksCompanyRegistry(defaults: defaults),
+            defaults: defaults
+        )
+        let error = await #expect(throws: EngineError.self) {
+            try await model.createCompany(at: root.appending(path: "acme"), companyCode: "US01", legalName: "Acme", currency: "DOLLARS")
+        }
+        #expect(error?.message == "Couldn’t create this company: Choose a three-letter currency.")
+        #expect(model.companyPath == nil)
     }
 }

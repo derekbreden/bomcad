@@ -35,8 +35,6 @@ Every path is absolute.
   - `<workspace>/.bomcad/tenants/<slug>`, for a server started with
     `bomcad serve --workspace <workspace>`.
   - `$BOMCAD_DATA_DIR/tenants/<slug>`, for a server given `BOMCAD_DATA_DIR`.
-- **A Books company of its own.** The `books_…` tools also take `vault_path`, the folder of a Books
-  company kept apart from a server.
 - **Nothing.** `quote_matrix_evaluate`, `erp_configure` and `reference` need no folder.
 
 ## The same answers on the command line

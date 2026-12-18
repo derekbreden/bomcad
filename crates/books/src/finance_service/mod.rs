@@ -1,8 +1,7 @@
 //! Tenant-scoped Finance, Books op-bridge, consolidation, and accountant export service.
 //!
-//! All financial reads and writes mount directly onto the canonical per-tenant [`TenantDb`]
-//! (`workspace.sqlite`) via [`BooksWorkspace::open_on_tenant_db`]. Host filesystem paths are
-//! rejected on input and scrubbed from output payloads.
+//! All financial reads and writes open the company's books in its workspace's [`TenantDb`]
+//! through [`open_books_workspace`].
 
 pub mod consolidation;
 pub mod ops_bridge;
@@ -35,7 +34,7 @@ use crate::reports::{
 };
 use crate::tax_payroll::payroll_tax_filing_summary;
 use crate::types::{AccountingBasis, ActionSignOff};
-use crate::vault::BooksWorkspace;
+use crate::workspace::BooksWorkspace;
 
 pub use consolidation::{
     ConsolidationFxRateInput, FinanceConsolidationRequest, combine_entity_balance_sheets,
@@ -614,22 +613,6 @@ pub(crate) fn resolve_date_range(
     let from =
         explicit_from.unwrap_or_else(|| NaiveDate::from_ymd_opt(to.year(), 1, 1).unwrap_or(to));
     Ok((from, to))
-}
-
-pub(crate) fn scrub_vault_paths(value: &mut Value) {
-    if let Some(obj) = value.as_object_mut() {
-        for key in ["vault_path", "sqlite_path", "attachments_dir"] {
-            if obj.contains_key(key) {
-                obj.insert(
-                    key.to_string(),
-                    Value::String("[tenant-isolated]".to_string()),
-                );
-            }
-        }
-        if let Some(nested) = obj.get_mut("vault") {
-            scrub_vault_paths(nested);
-        }
-    }
 }
 
 fn to_json<T: serde::Serialize>(value: T) -> FinanceResult<Value> {

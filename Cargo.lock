@@ -702,6 +702,7 @@ dependencies = [
 name = "bomcad-erp-core"
 version = "2.4.36"
 dependencies = [
+ "bomcad-platform-db",
  "chrono",
  "proptest",
  "rusqlite",
@@ -809,6 +810,7 @@ name = "bomcad-finance"
 version = "2.4.36"
 dependencies = [
  "bomcad-erp-core",
+ "bomcad-platform-db",
  "chrono",
  "proptest",
  "rust_decimal",

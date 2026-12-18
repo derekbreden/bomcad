@@ -276,7 +276,6 @@ pub(crate) fn overview(tools: &Tools, arguments: &Map<String, Value>) -> Out<Too
         .unwrap_or(0);
 
     Ok(ToolResult::Json(json!({
-        "source_mode": "tenant_db",
         "company": resolved.company.as_str(),
         "tenant_slug": resolved.tenant_slug,
         "as_of": today.to_string(),
@@ -428,7 +427,6 @@ pub(crate) fn what_if(tools: &Tools, arguments: &Map<String, Value>) -> Out<Tool
     })?;
 
     Ok(ToolResult::Json(json!({
-        "source_mode": "tenant_db",
         "company": resolved.company.as_str(),
         "tenant_slug": resolved.tenant_slug,
         "planning_date": planning_date.to_string(),
@@ -499,11 +497,7 @@ pub(crate) fn atp(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResu
         format!("ATP/CTP evaluation failed: {e}"),
         "Check requesting_plant and part_id against workspace.sqlite.",
     ))?;
-    let mut val = serde_json::to_value(&promise).unwrap_or(Value::Null);
-    if let Some(obj) = val.as_object_mut() {
-        obj.insert("source_mode".to_string(), json!("tenant_db"));
-    }
-    Ok(ToolResult::Json(val))
+    Ok(ToolResult::Json(serde_json::to_value(&promise).unwrap_or(Value::Null)))
 }
 
 // 6. erp_reconcile_hsm
@@ -591,11 +585,7 @@ pub(crate) fn copilot_shortage(tools: &Tools, arguments: &Map<String, Value>) ->
         format!("deterministic shortage analysis failed: {e}"),
         "Check items, BOMs, and stock ledger in workspace.sqlite.",
     ))?.report;
-    let mut val = serde_json::to_value(&report).unwrap_or(Value::Null);
-    if let Some(obj) = val.as_object_mut() {
-        obj.insert("source_mode".to_string(), json!("tenant_db"));
-    }
-    Ok(ToolResult::Json(val))
+    Ok(ToolResult::Json(serde_json::to_value(&report).unwrap_or(Value::Null)))
 }
 
 // 8. erp_copilot_invoice_match
@@ -775,11 +765,7 @@ pub(crate) fn copilot_invoice_match(
             "Check XML/EDI payload syntax and PO references.",
         )
     })?;
-    let mut val = serde_json::to_value(&report).unwrap_or(Value::Null);
-    if let Some(obj) = val.as_object_mut() {
-        obj.insert("source_mode".to_string(), json!("tenant_db"));
-    }
-    Ok(ToolResult::Json(val))
+    Ok(ToolResult::Json(serde_json::to_value(&report).unwrap_or(Value::Null)))
 }
 
 // 9. erp_copilot_sap_repair
@@ -796,7 +782,6 @@ pub(crate) fn copilot_sap_repair(tools: &Tools, arguments: &Map<String, Value>) 
         .flatten();
     let compare = HanaSandboxStore::compare_vs_source(&resolved.db).ok();
     Ok(ToolResult::Json(json!({
-        "source_mode": "tenant_db",
         "company": resolved.company.as_str(),
         "tenant_slug": resolved.tenant_slug,
         "has_hana_run": run_meta.is_some(),
@@ -856,7 +841,6 @@ pub(crate) fn approval_queue(tools: &Tools, arguments: &Map<String, Value>) -> O
         .collect();
 
     Ok(ToolResult::Json(json!({
-        "source_mode": "tenant_db",
         "company": company_filter
             .as_ref()
             .map(CompanyCode::as_str)

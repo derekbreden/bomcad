@@ -688,8 +688,7 @@ fn is_readonly_api_request(method: &Method, api_path: &str) -> bool {
         if let Some((_, op)) = api_path.rsplit_once("/books/op/") {
             return matches!(
                 op,
-                "books.vault.summary"
-                    | "books.dashboard"
+                "books.dashboard"
                     | "books.accounts.list"
                     | "books.receipts_po.list"
                     | "books.bills.list"

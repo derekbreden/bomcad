@@ -282,11 +282,7 @@ pub(super) fn save_service(
     expected: &[(&str, &str, u64)],
     events: &[EventEnvelope],
 ) -> ErpResult<()> {
-    let Some(db) = ws.tenant_db() else {
-        ws.store().append_expected_all(expected, events)?;
-        return Ok(());
-    };
-    db.with_writer_tx(|tx| {
+    ws.store().with_writer_tx(|tx| {
         if let Some((customer, version)) = account {
             save_customer(tx, ws, customer, version)?;
         }
@@ -407,15 +403,12 @@ pub(super) fn customer_accounts(
             },
         );
     }
-    let Some(db) = ws.tenant_db() else {
-        return Ok(accounts);
-    };
     let revenue = resolve_account_by_role(
         ws,
         AccountRole::Revenue,
         small_biz_accounts::SERVICE_REVENUE,
     )?;
-    db.with_reader(|conn| {
+    ws.store().with_reader(|conn| {
         let mut query = ListQuery {
             company: Some(ws.company().as_str().to_owned()),
             include_archived: true,
