@@ -122,7 +122,8 @@ test.describe("Greenline Turf & Seasonal Care", () => {
       await booking.getByLabel("Start time").fill(time);
       await expect(booking.getByLabel("Repeat")).toHaveValue("weekly");
       await booking.getByLabel("Total visits").fill("4");
-      await booking.getByLabel("Assigned to").fill("CREW-1");
+      if (index) await booking.getByRole("combobox", { name: "Assigned to" }).selectOption("CREW-1");
+      else await booking.getByRole("textbox", { name: "Assigned to" }).fill("CREW-1");
       if (!index) await captureVisualProof(page, "04-greenline-lawn", "book-visits");
       const [saved] = await Promise.all([
         post("service.visits.schedule"), booking.getByRole("button", { name: "Schedule 4 visits" }).click(),
