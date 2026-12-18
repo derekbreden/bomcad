@@ -196,3 +196,28 @@ fn api_bridge_enforces_fail_closed_auth_and_dispatches_json_pdf_and_zip() {
 
     unsafe { bc_engine_free(engine) };
 }
+
+#[test]
+fn api_bridge_opens_a_project_workspace_but_not_a_books_company() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("pump-mount");
+    let company = tmp.path().join("acme-books");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&company).unwrap();
+    std::fs::write(company.join("books-company.json"), "{}").unwrap();
+
+    let opts = CString::new(json!({ "cache_dir": tmp.path().join("cache") }).to_string()).unwrap();
+    let engine = unsafe { bc_engine_new(opts.as_ptr()) };
+    assert!(!engine.is_null());
+
+    let opened = call(engine, json!({ "op": "api.info", "workspace": project }));
+    assert_eq!(opened["ok"], true, "{opened}");
+
+    let refused = call(engine, json!({ "op": "api.info", "workspace": company }));
+    assert_eq!(refused["error"]["code"], "forbidden", "{refused}");
+    let message = refused["error"]["message"].as_str();
+    assert_eq!(message, Some("Open this company in Books."), "{refused}");
+    assert!(!company.join(".bomcad").exists());
+
+    unsafe { bc_engine_free(engine) };
+}

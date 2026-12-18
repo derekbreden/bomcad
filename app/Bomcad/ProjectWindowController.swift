@@ -83,7 +83,7 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
     }
 
     var companyPath: String? {
-        if let books = slot.books { return books.vaultPath }
+        if let books = slot.books { return books.companyPath }
         return pending.companyPath
     }
 
@@ -190,7 +190,7 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
         if session.isBooks {
             let books = BooksModel(
                 projectRoot: info.root, requests: .engine(tab.engine), isStandalone: true,
-                linkedProjectRoot: pending.linkedProjectRoot, initialVaultPath: pending.companyPath)
+                linkedProjectRoot: pending.linkedProjectRoot, companyPath: pending.companyPath)
             if let section = pending.section.flatMap(BooksSection.init(rawValue:)) { books.section = section }
             slot.books = books
         } else {
@@ -213,7 +213,7 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
         watching = Task { [weak self, slot] in
             var previous: ViewSpec?
             for await (current, _) in Observations({
-                (tab.current, [slot.books?.vaultPath, slot.books?.vaultSummary?.value?.meta.legalName,
+                (tab.current, [slot.books?.companyPath, slot.books?.companySummary?.value?.meta.legalName,
                                slot.books?.section.rawValue, slot.operations?.section.rawValue])
             }) {
                 if previous?.showsSameThing(as: current) != true {
@@ -277,7 +277,7 @@ final class ProjectWindowController: NSWindowController, NSWindowDelegate {
         let view = tab.current
         if view.view == "books" {
             self.resolved = nil
-            readableTitle = (slot.books?.vaultSummary?.value?.meta.legalName).map { "Books · \($0)" } ?? "Books"
+            readableTitle = (slot.books?.companySummary?.value?.meta.legalName).map { "Books · \($0)" } ?? "Books"
             self.modes = []
             updateChrome()
             return

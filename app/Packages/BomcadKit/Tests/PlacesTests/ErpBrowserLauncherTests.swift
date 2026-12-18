@@ -1,3 +1,4 @@
+import Engine
 import Foundation
 import Testing
 @testable import Places
@@ -29,8 +30,7 @@ struct ErpBrowserLauncherTests {
         let folder = FileManager.default.temporaryDirectory.appending(path: "Company-\(UUID())")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
-        try Data().write(to: folder.appending(path: "vault.json"))
-        try Data().write(to: folder.appending(path: "server.sqlite"))
+        try Data().write(to: folder.appending(path: FolderPath.companyMarker))
         let result = await ErpBrowserLauncher.openWorkbench(workspace: folder.path(percentEncoded: false))
         #expect(result == .privateCompany)
     }
