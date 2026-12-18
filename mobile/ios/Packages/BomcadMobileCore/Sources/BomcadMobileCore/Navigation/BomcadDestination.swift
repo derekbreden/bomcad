@@ -219,7 +219,7 @@ public enum BooksSection: String, CaseIterable, Identifiable, Sendable, Codable 
     case moneyOut = "money_out"
     case moneyIn = "money_in"
     case banking = "banking"
-    case buildsClose = "builds_close"
+    case assetsTax = "assets_tax"
 
     public var id: String { rawValue }
 
@@ -229,7 +229,7 @@ public enum BooksSection: String, CaseIterable, Identifiable, Sendable, Codable 
         case .moneyOut: return "Money out"
         case .moneyIn: return "Money in"
         case .banking: return "Banking"
-        case .buildsClose: return "Builds & close"
+        case .assetsTax: return "Assets, loans & tax"
         }
     }
 
@@ -239,7 +239,7 @@ public enum BooksSection: String, CaseIterable, Identifiable, Sendable, Codable 
         case .moneyOut: return "arrow.up.right.square"
         case .moneyIn: return "arrow.down.left.square"
         case .banking: return "building.columns"
-        case .buildsClose: return "archivebox"
+        case .assetsTax: return "archivebox"
         }
     }
 }

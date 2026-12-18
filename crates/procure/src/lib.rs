@@ -9,6 +9,7 @@ pub mod landed;
 pub mod landed_cost;
 pub mod match3;
 pub mod po;
+pub mod received;
 pub mod sap_extensions;
 pub mod service;
 pub mod sourcing;
@@ -34,6 +35,7 @@ pub use po::{
     PreparedGoodsReceipt, ProcurementEngine, PurchaseOrder, PurchaseOrderUpdate, QuotedLineEval,
     RankedQuote, Rfq, RfqComparison, RfqLine, RfqStatus, VendorQuote, VendorQuoteLine,
 };
+pub use received::{received_goods, ReceivedGoods};
 pub use sap_extensions::{
     reconcile_ekbe_history_v2, EkbeHistoryRowV2, EkbeLocalCurrencySummary,
 };

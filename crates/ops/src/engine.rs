@@ -4025,7 +4025,8 @@ impl OpsEngine {
 mod tests {
     use bomcad_erp_core::{
         Actor, BusinessCalendar, CompanyCode, Currency, EventEnvelope, EventFilter, EventStore,
-        InMemoryEventStore, JournalEntry, PartId, PlantId, Qty, Revision, StorageLocation, Unit,
+        InMemoryEventStore, JournalEntry, PartId, PlantId, Qty, Revision, SerialNo,
+        StorageLocation, Unit,
     };
     use bomcad_ledger::inventory_service::{FlexDec, build_tenant_ledger_policy};
     use bomcad_ledger::{LedgerService, MovementRequest, StockBucket, StockKey, StockLedger};
@@ -4594,6 +4595,7 @@ mod tests {
                     lot_id: Some("FIVE".into()),
                     backflush_remaining: Some(true),
                     close_when_complete: Some(true),
+                    serials: Vec::new(),
                 },
             )
         };
@@ -4683,6 +4685,7 @@ mod tests {
                 lot_id: None,
                 backflush_remaining: Some(true),
                 close_when_complete: Some(false),
+                serials: Vec::new(),
             },
         )
         .expect("complete with backflush and scrap");
@@ -4772,6 +4775,7 @@ mod tests {
                 lot_id: None,
                 backflush_remaining: Some(true),
                 close_when_complete: Some(false),
+                serials: Vec::new(),
             },
         )
         .expect_err("backflush without stock must fail closed");
@@ -4783,5 +4787,106 @@ mod tests {
             .expect("wo remains released");
         assert_eq!(wo.status, WorkOrderStatus::Released);
         assert_eq!(wo.completed_qty, Decimal::ZERO);
+    }
+    #[test]
+    fn each_finished_unit_goes_on_the_shelf_under_its_own_serial() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        let p100 = PlantId::new("P100");
+        let actor = Actor::system_admin("tester");
+        let caller = OpsCaller {
+            actor: &actor,
+            is_agent: false,
+        };
+        seed_complete_wo_tenant(
+            &db,
+            &co,
+            &p100,
+            "WO-SODA-1",
+            vec![WorkOrderComponentRecord {
+                qty_fixed: Decimal::ZERO,
+                part_id: PartId::new("COMP-BAR"),
+                description: "Alloy Bar".into(),
+                qty_required: Decimal::from(5),
+                qty_issued: Decimal::ZERO,
+                unit: Unit::Ea,
+            }],
+        );
+        let policy = build_tenant_ledger_policy(&db, &co, "test").expect("policy");
+        LedgerService::post_movement(
+            &db,
+            &actor,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                co.clone(),
+                p100.clone(),
+                StorageLocation::new("MAIN"),
+                PartId::new("COMP-BAR"),
+                Qty::each(5),
+                Decimal::from(5),
+                d(2026, 12, 14),
+                "PO-SEED-SN",
+            ),
+        )
+        .expect("seed raw stock");
+        let complete = |serials: &[&str]| {
+            complete_work_order(
+                &db,
+                caller,
+                "WO-SODA-1",
+                CompleteWorkOrderBody {
+                    company: Some("US01".into()),
+                    good_qty: FlexDec::Int(3),
+                    scrap_qty: None,
+                    completion_date: Some("2026-12-15".into()),
+                    storage_location: "MAIN".into(),
+                    lot_id: None,
+                    backflush_remaining: Some(true),
+                    close_when_complete: Some(false),
+                    serials: serials.iter().map(|serial| serial.to_string()).collect(),
+                },
+            )
+        };
+
+        let postings = || {
+            db.query(&EventFilter::default())
+                .unwrap()
+                .iter()
+                .filter(|ev| ev.event_type.starts_with("stock.") || ev.event_type == "journal.posted")
+                .count()
+        };
+        let before = postings();
+        assert!(complete(&["SM-1", "SM-1", "SM-2"]).is_err());
+        assert!(complete(&["SM-1", "SM-2"]).is_err());
+        assert_eq!(postings(), before, "a rejected list moves no stock and posts no journal");
+
+        complete(&["SM-1", "SM-2", "SM-3"]).expect("three units under three serials");
+        let ledger = StockLedger::project(&db, &co).expect("project ledger");
+        for serial in ["SM-1", "SM-2", "SM-3"] {
+            let unit = ledger
+                .active_serial_position(&SerialNo::new(serial))
+                .expect("each serial is on the shelf");
+            assert_eq!(unit.key.part_id, PartId::new("ASM-DRIVE"));
+            assert_eq!(unit.on_hand, Decimal::ONE);
+        }
+        assert_eq!(gl_account_net_balance(&db, &co, "1320"), Decimal::from(30));
+
+        let again = complete_work_order(
+            &db,
+            caller,
+            "WO-SODA-1",
+            CompleteWorkOrderBody {
+                company: Some("US01".into()),
+                good_qty: FlexDec::Int(1),
+                scrap_qty: None,
+                completion_date: Some("2026-12-16".into()),
+                storage_location: "MAIN".into(),
+                lot_id: None,
+                backflush_remaining: Some(true),
+                close_when_complete: Some(false),
+                serials: vec!["SM-2".into()],
+            },
+        );
+        assert!(again.unwrap_err().to_string().contains("SM-2 is already in stock"));
     }
 }

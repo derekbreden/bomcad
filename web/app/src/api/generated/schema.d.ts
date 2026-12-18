@@ -5582,6 +5582,7 @@ export type components = {
             good_qty: unknown;
             lot_id?: string;
             scrap_qty?: unknown;
+            serials?: string[];
             storage_location?: string;
         };
         ConfiguratorDomainsRequest: {

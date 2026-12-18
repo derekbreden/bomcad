@@ -354,7 +354,6 @@ pub(crate) fn seed_local_service_workspace(
             due_date: Some(today + ChronoDuration::days(12)),
             customer_id: "CUST-OAKRIDGE".to_string(),
             customer_name: "Oakridge Dental Plaza".to_string(),
-            shipment_id: None,
             estimate_id: None,
             revenue_account: Some("4040".to_string()),
             lines: vec![InvoiceLineInput {

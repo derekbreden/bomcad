@@ -9,10 +9,10 @@ import Testing
 struct BooksTests {
     @Test func fiveBooksDestinationsMapToUnifiedWebAppRoutes() {
         #expect(BooksSection.allCases.map(\.title) == [
-            "Review", "Money out", "Money in", "Banking", "Builds & close",
+            "Review", "Money out", "Money in", "Banking", "Assets, loans & tax",
         ])
         #expect(BooksSection.allCases.map(\.route) == [
-            "books/review", "books/money-out", "books/money-in", "books/banking", "books/builds-close",
+            "books/review", "books/money-out", "books/money-in", "books/banking", "books/assets-tax",
         ])
     }
 

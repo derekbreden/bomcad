@@ -4220,7 +4220,7 @@ pub fn ingest_hana_sandbox_with_config<S: HanaSqlSource + ?Sized>(
             HANA_WRITER,
             "po",
             &ebeln,
-            "books.po_created",
+            "po.created",
             json!({
                 "id": ebeln,
                 "po_id": ebeln,
@@ -4244,7 +4244,7 @@ pub fn ingest_hana_sandbox_with_config<S: HanaSqlSource + ?Sized>(
             co.as_str(),
             "EKKO",
             &ebeln,
-            "books.po_created",
+            "po.created",
         );
         po_events.push(po_ev);
         master_purchase_orders.push(master_po);

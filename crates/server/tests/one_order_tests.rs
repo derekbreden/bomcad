@@ -247,3 +247,125 @@ async fn one_order_runs_from_quote_to_payment_in_an_empty_company() {
     let blank = shop.get("/master/items/6061-BLANK").await["data"].clone();
     assert_eq!(blank["plant_mrp"][&plant]["preferred_vendor_id"], "V-MILLER-METALS");
 }
+
+#[tokio::test]
+async fn soda_machines_are_bought_built_under_serials_shipped_billed_and_paid_on_one_chain() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let booted = boot_local_workspace(&ServerConfig::local(dir.path(), 3481)).expect("boot");
+    let auth = format!("Bearer {}", booted.loopback_token);
+    let router = build_router(booted.app);
+    let (status, _, created) = send_json(&router, json_req(Method::POST, "/api/tenants", Some(&auth), None, Some(json!({
+        "slug": "hollis", "legal_name": "Hollis Vending Works", "company_code": "US01",
+        "business_profile": "hardware_d2c", "currency": "USD", "fiscal_year_start_month": 1, "country_iso2": "US",
+    })))).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let shop = Shop { router, auth, spec: openapi_json(&route_table()) };
+    let today = bomcad_erp_core::calendar::business_date(Utc::now(), Some(0));
+    let due = (today + Duration::days(30)).to_string();
+    let address = json!({ "street": "18 Depot St", "city": "Ogden", "state": "UT", "postal_code": "84401", "country_iso2": "US" });
+
+    shop.post("/master/plants", json!({
+        "plant_id": "US01-01", "company": "US01", "name": "Ogden shop", "country_iso2": "US",
+        "timezone": "America/Denver", "calendar_code": "US",
+    })).await;
+    shop.post("/master/customers", json!({
+        "id": "CUST-301", "company": "US01", "code": "CUST-301", "name": "Corner Market",
+        "payment_terms_days": 30, "customer_tier": "Standard", "shipping_address": address, "billing_address": address,
+    })).await;
+    shop.post("/master/vendors", json!({
+        "id": "V-COLD", "company": "US01", "code": "V-COLD", "name": "Cold Cabinet Co",
+        "currency": "USD", "payment_terms_days": 30,
+    })).await;
+    shop.post("/master/items", json!({
+        "id": "SM-CAB", "company": "US01", "sku": "SM-CAB", "name": "Chilled cabinet", "kind": "purchased",
+        "base_unit": "ea", "standard_unit_cost_6dp": "180.00", "default_sell_price": "0",
+    })).await;
+    shop.post("/master/items", json!({
+        "id": "SM-100", "company": "US01", "sku": "SM-100", "name": "Soda machine", "kind": "manufactured",
+        "base_unit": "ea", "standard_unit_cost_6dp": "180.00", "default_sell_price": "1450.00",
+    })).await;
+    shop.post("/master/boms", json!({
+        "id": "BOM-SM-100", "company": "US01", "plant_id": "US01-01", "parent_item_id": "SM-100", "revision": "A",
+        "alt_bom": "", "base_qty": "1",
+        "lines": [{ "component_item_id": "SM-CAB", "qty_per": "1", "unit": "ea", "component_scrap_pct": "0" }],
+    })).await;
+
+    // Two cabinets are bought and received; the bookkeeper's bill names that receipt.
+    let bought = shop.post("/procure/purchase-orders", json!({
+        "company": "US01", "plant_id": "US01-01", "vendor_id": "V-COLD",
+        "lines": [{ "item_id": "SM-CAB", "description": "Chilled cabinet", "qty_ordered": "2", "unit": "ea", "unit_cost": "180.00" }],
+    })).await;
+    let purchase = bought["record"]["id"].as_str().unwrap().to_string();
+    let received = shop.post(&format!("/procure/purchase-orders/{purchase}/receive"), json!({
+        "company": "US01", "posting_date": today.to_string(),
+        "lines": [{ "po_line_no": 10, "quantity_received": "2" }],
+    })).await;
+    let receipt = received["receipt"]["gr_id"].as_str().unwrap().to_string();
+    let waiting = shop.post("/books/op/books.receipts_po.list", json!({})).await;
+    let listed = waiting.as_array().unwrap().iter().find(|r| r["gr_id"] == receipt.as_str()).expect("the receipt waits for its bill");
+    assert_eq!((listed["po_id"].as_str(), amount(&listed["clearing"])), (Some(purchase.as_str()), Decimal::from(360)));
+    shop.post("/books/op/books.bills.record", json!({
+        "bill_id": "CC-5521", "date": today.to_string(), "due_date": due, "vendor_id": "V-COLD",
+        "vendor_name": "Cold Cabinet Co", "receipt_id": receipt,
+        "lines": [{ "account_code": accounts::GR_IR_CLEARING, "amount": "360.00" }],
+    })).await;
+    shop.post("/books/op/books.bills.pay", json!({
+        "payment_id": "PAY-CC-5521", "bill_id": "CC-5521", "vendor_id": "V-COLD", "date": today.to_string(),
+        "amount": "360.00", "pay_from_account": "1100",
+    })).await;
+    let ledger = shop.post("/books/op/books.accounts.list", json!({})).await;
+    let balance = |code: &str| ledger.as_array().unwrap().iter()
+        .find(|account| account["code"] == code).map(|account| amount(&account["balance"])).unwrap_or_default();
+    assert_eq!(balance(accounts::GR_IR_CLEARING), Decimal::ZERO, "the bill clears what the receipt owed");
+    let bills = shop.post("/books/op/books.bills.list", json!({})).await;
+    assert_eq!(amount(&bills["bills"][0]["open_amount"]), Decimal::ZERO);
+
+    // The order's work order builds both machines, each under its own serial.
+    let quote = shop.post("/sales/quotes", json!({
+        "company": "US01", "customer_id": "CUST-301", "title": "Two soda machines",
+        "quote_date": today.to_string(), "valid_until": due, "mode": "standard_lines",
+        "lines": [{ "line_no": 10, "item_id": "SM-100", "description": "Soda machine", "qty": "2", "unit": "ea",
+            "unit_price": "1450.00", "line_total": "2900.00", "taxable": true }],
+    })).await;
+    let id = quote["quote"]["id"].as_str().unwrap().to_string();
+    shop.post(&format!("/sales/quotes/{id}/send"), json!({ "company": "US01" })).await;
+    shop.post(&format!("/sales/quotes/{id}/accept"), json!({
+        "company": "US01", "customer_po": "CM-88", "notes": "Pat Lee", "accepted_on": today, "utc_offset_minutes": 0,
+    })).await;
+    let award = shop.post(&format!("/sales/quotes/{id}/award"), json!({
+        "company": "US01", "plant": "US01-01", "selected_qty": "2", "customer_po": "CM-88", "utc_offset_minutes": 0,
+        "create_work_order": true, "requested_ship_date": due, "production_start": today.to_string(),
+    })).await;
+    let order = award["sales_order_record"]["id"].as_str().unwrap().to_string();
+    let job = award["work_orders"][0]["id"].as_str().unwrap().to_string();
+    let serials = ["SM-100-0001", "SM-100-0002"];
+    shop.post(&format!("/ops/work-orders/{job}/complete"), json!({
+        "company": "US01", "good_qty": "2", "storage_location": "MAIN", "backflush_remaining": true,
+        "close_when_complete": true, "completion_date": today.to_string(), "serials": serials,
+    })).await;
+    assert_eq!((shop.on_hand("SM-CAB").await, shop.on_hand("SM-100").await), (Decimal::ZERO, Decimal::from(2)));
+
+    // Shipping takes the machines by serial; the delivery is invoiced and paid.
+    let shipped = shop.post(&format!("/sales/orders/{order}/ship"), json!({
+        "company": "US01", "posting_date": today.to_string(),
+        "lines": [{ "line_no": 10, "quantity_shipped": "2" }],
+    })).await;
+    assert_eq!(shipped["shipment"]["lines"][0]["serial_nos"], json!(serials));
+    assert_eq!(shop.on_hand("SM-100").await, Decimal::ZERO);
+    let margin = shop.get(&format!("/sales/orders/{order}/margin?company=US01")).await;
+    let invoice = format!("INV-{order}-1");
+    shop.post(&format!("/sales/orders/{order}/invoice"), json!({
+        "expected_version": margin["version"], "company": "US01", "currency": "USD", "invoice_id": invoice,
+        "date": today.to_string(), "due_date": due, "customer_id": "CUST-301", "customer_name": "Corner Market",
+        "customer_po": "CM-88", "revenue_account": accounts::PRODUCT_REVENUE, "tax_amount": "0.00",
+        "lines": [{ "line_no": 10, "part_id": "SM-100", "description": "Soda machine", "quantity": "2",
+            "unit_price": "1450.00", "is_service": false }],
+    })).await;
+    shop.post("/books/op/books.payments.collect", json!({
+        "payment_id": format!("PAY-{invoice}"), "invoice_id": invoice, "date": today.to_string(),
+        "amount": "2900.00", "deposit_account": "1100", "reference": format!("Payment for {invoice}"),
+    })).await;
+    let paid = shop.get(&format!("/sales/orders/{order}/margin?company=US01")).await;
+    let settled = paid["entries"].as_array().unwrap().iter().find(|entry| entry["reference"] == invoice.as_str()).unwrap();
+    assert_eq!(amount(&settled["receivable"]["open_amount"]), Decimal::ZERO);
+}

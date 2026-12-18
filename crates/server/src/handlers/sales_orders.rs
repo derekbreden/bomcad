@@ -538,8 +538,8 @@ pub async fn post_award_sales_quote(
     PathParams(path): PathParams<QuoteIdPath>,
     JsonBody(body): JsonBody<AwardSalesQuoteRequest>,
 ) -> ApiCreatedResult<JsonValue> {
-    let outcome =
-        award_quote(&ctx.db, sales_caller(&ctx), &path.id, body).map_err(map_sales_err)?;
+    let outcome = award_quote(&ctx.db, &ctx.tenant_dir()?, sales_caller(&ctx), &path.id, body)
+        .map_err(map_sales_err)?;
     let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }

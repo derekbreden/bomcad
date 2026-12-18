@@ -1,8 +1,7 @@
 //! White-label invoice PDF renderer for `bomcad-books`, printed from the invoice record.
 //!
 //! Uses the workspace's [`CompanyBranding`], the customer's PO and the payment terms the invoice
-//! dates imply, part revision / heat lot from a linked shipment, remit-to instructions, opt-in
-//! barcodes (`show_barcode: false` by default), and payment links gated by
+//! dates imply, remit-to instructions, opt-in barcodes (`show_barcode: false` by default), and payment links gated by
 //! [`is_live_payment_url`].
 
 use bomcad_docs_pdf::{
@@ -14,7 +13,7 @@ use bomcad_finance::ReceivableAction;
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
-use crate::builds_sales::{BooksInvoice, BooksShipment, InvoiceLineInput, list_customer_invoices, list_shipments};
+use crate::builds_sales::{BooksInvoice, InvoiceLineInput, list_customer_invoices};
 use crate::crm_service::{list_route_visits, list_service_customers, service_location};
 use crate::types::round_ccy;
 use crate::vault::BooksWorkspace;
@@ -464,13 +463,6 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
 
     let mut doc = PdfDocument::new(page_size, meta);
 
-    // Resolve optional linked shipment for automatic Part Revision / Heat Lot / Serial traceability.
-    let linked_shipment: Option<BooksShipment> = inv.shipment_id.as_deref().and_then(|sid| {
-        list_shipments(ws)
-            .ok()
-            .and_then(|ships| ships.into_iter().find(|s| s.shipment_id == sid))
-    });
-
     let badge_style = match inv.status.as_str() {
         "paid" | "settled" | "credited" | "applied" | "refunded" => BadgeStyle::Pass,
         "overdue" => BadgeStyle::Fail,
@@ -532,9 +524,6 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
     if !exchange {
         kv.push((balance_label, money(inv.open_amount)));
     }
-    if let Some(ref ship) = linked_shipment {
-        kv.push(("Shipment", ship.shipment_id.clone()));
-    }
     doc.draw_kv_strip(&kv);
 
     // FROM & BILL TO address blocks.
@@ -583,20 +572,8 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
         }
     }
 
-    if let Some(ref ship) = linked_shipment {
-        let mut trace = vec![
-            format!("Shipment Ref: {}", ship.shipment_id),
-            format!("Work Order: {}", ship.work_order_id),
-            format!("Part / Rev: {} Rev {}", ship.finished_part, ship.revision),
-            format!("Heat / Lot #: {}", ship.component_lot),
-        ];
-        if !ship.serials.is_empty() {
-            trace.push(format!("Serial(s): {}", ship.serials.join(", ")));
-        }
-        doc.draw_card("Shipment & Traceability", &trace);
-    }
 
-    // Line items table with optional Part Revision / Heat Lot / Serial metadata.
+    // Line items table.
     doc.draw_section_heading("Line Items");
     let part_of = |l: &InvoiceLineInput| -> Option<String> {
         let part = l.part_id.trim();
@@ -610,7 +587,7 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
     }
     columns.extend([
         TableColumn::new(
-            if linked_shipment.is_some() { "Description / Rev / Lot" } else { "Description" },
+            "Description",
             (if has_parts { 274.0 } else { 370.0 }) - qty_width,
             Align::Left,
         ),
@@ -630,26 +607,7 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
                 round_ccy(l.quantity * l.unit_price, ccy)
             };
 
-            let mut desc = l.description.clone();
-            let mut tags = Vec::new();
-            if let Some(ref ship) = linked_shipment
-                && !l.is_service
-                && (l.part_id.trim().is_empty() || l.part_id.trim() == ship.finished_part.as_str())
-            {
-                if !ship.revision.trim().is_empty() {
-                    tags.push(format!("Rev {}", ship.revision.trim()));
-                }
-                if !ship.component_lot.as_str().trim().is_empty() {
-                    tags.push(format!("Heat/Lot: {}", ship.component_lot));
-                }
-                if !ship.serials.is_empty() {
-                    tags.push(format!("S/N: {}", ship.serials.join(", ")));
-                }
-            }
-            if !tags.is_empty() {
-                desc.push('\n');
-                desc.push_str(&tags.join(" · "));
-            }
+            let desc = l.description.clone();
 
             let mut cells = Vec::new();
             if has_parts {
@@ -1106,7 +1064,6 @@ mod tests {
                 due_date: Some(nd(2026, 7, 1)),
                 customer_id: "CUST-AERO".into(),
                 customer_name: "AeroActuator Systems Inc.".into(),
-                shipment_id: None,
                 estimate_id: None,
                 revenue_account: None,
                 lines: vec![InvoiceLineInput {
@@ -1244,7 +1201,6 @@ mod tests {
                 due_date: Some(nd(2026, 5, 5)),
                 customer_id: "CUST-OAKRIDGE".into(),
                 customer_name: "Oakridge Dental Plaza".into(),
-                shipment_id: None,
                 estimate_id: None,
                 revenue_account: None,
                 lines: vec![InvoiceLineInput {

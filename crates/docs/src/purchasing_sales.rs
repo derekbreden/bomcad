@@ -127,7 +127,7 @@ fn resolve_po_audit_signers(
 
     for ev in &events {
         match ev.event_type.as_str() {
-            "po.drafted" | "po.created" | "books.po_created" => {
+            "po.drafted" | "po.created" => {
                 if created_by.is_none() {
                     let raw = ev
                         .payload

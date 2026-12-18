@@ -5945,7 +5945,6 @@ fn build_books_subledger_envelopes(
                 "due_date": inv.due_date,
                 "customer_id": inv.customer_id,
                 "customer_name": inv.customer_name,
-                "shipment_id": null,
                 "estimate_id": null,
                 "revenue_account": inv.revenue_account,
                 "lines": inv.lines,

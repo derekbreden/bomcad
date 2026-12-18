@@ -1133,7 +1133,7 @@ pub(crate) fn extract_document_projections(ev: &EventEnvelope) -> Vec<DocumentPr
 
     match et {
         // ---- Purchase Orders ----
-        "po.drafted" | "books.po_created" => {
+        "po.drafted" | "po.created" => {
             let doc_id = get_str(p, &["id", "po_id"])
                 .unwrap_or(&ev.aggregate_id)
                 .to_string();
@@ -1185,49 +1185,6 @@ pub(crate) fn extract_document_projections(ev: &EventEnvelope) -> Vec<DocumentPr
                 replace_payload: false,
             }]
         }
-        "books.po_received" => {
-            let mut out = Vec::new();
-            let receipt_id = get_str(p, &["receipt_id", "id"])
-                .unwrap_or(&ev.aggregate_id)
-                .to_string();
-            let total = get_decimal(p, &["total_cost", "total_amount", "amount"]);
-            out.push(DocumentProjection::Upsert {
-                doc_id: receipt_id,
-                doc_kind: "receipt".to_string(),
-                company: company.clone(),
-                party_id: get_str(p, &["vendor_id"]).map(ToOwned::to_owned),
-                status: Some("received".to_string()),
-                doc_date: get_str(p, &["date", "received_date"]).map(ToOwned::to_owned),
-                due_date: None,
-                total,
-                balance: Some(Decimal::ZERO),
-                currency: get_str(p, &["currency"]).map(ToOwned::to_owned),
-                payload: p.clone(),
-                replace_payload: true,
-            });
-            if let Some(po_id) = get_str(p, &["po_id"]) {
-                out.push(DocumentProjection::Upsert {
-                    doc_id: po_id.to_string(),
-                    doc_kind: "po".to_string(),
-                    company,
-                    party_id: None,
-                    status: Some(
-                        get_str(p, &["po_status"])
-                            .unwrap_or("received")
-                            .to_string(),
-                    ),
-                    doc_date: None,
-                    due_date: None,
-                    total: None,
-                    balance: None,
-                    currency: None,
-                    payload: p.clone(),
-                    replace_payload: false,
-                });
-            }
-            out
-        }
-
         // ---- Sales Orders ----
         "so.created" => {
             let doc_id = get_str(p, &["id", "so_id"])
@@ -1272,7 +1229,7 @@ pub(crate) fn extract_document_projections(ev: &EventEnvelope) -> Vec<DocumentPr
         }
 
         // ---- Quotes & Estimates ----
-        "books.future_quote_recorded" | "quote.created" | "rfq.created" => {
+        "quote.created" | "rfq.created" => {
             let doc_id = get_str(p, &["estimate_id", "quote_id", "rfq_id", "id"])
                 .unwrap_or(&ev.aggregate_id)
                 .to_string();
@@ -1468,27 +1425,18 @@ pub(crate) fn extract_document_projections(ev: &EventEnvelope) -> Vec<DocumentPr
         }
 
         // ---- Work Orders ----
-        "wo.created" | "books.build_recorded" => {
+        "wo.created" => {
             let inner = p.get("order").unwrap_or(p);
-            let doc_id = get_str(inner, &["id", "work_order_id", "build_id"])
+            let doc_id = get_str(inner, &["id", "work_order_id"])
                 .unwrap_or(&ev.aggregate_id)
                 .to_string();
             let total = get_decimal(inner, &["total_cost", "planned_cost", "total_value"]);
-            let default_status = if et == "books.build_recorded" {
-                "completed"
-            } else {
-                "created"
-            };
             vec![DocumentProjection::Upsert {
                 doc_id,
                 doc_kind: "work_order".to_string(),
                 company,
                 party_id: get_str(inner, &["part_id", "assembly_part_id"]).map(ToOwned::to_owned),
-                status: Some(
-                    get_str(inner, &["status"])
-                        .unwrap_or(default_status)
-                        .to_string(),
-                ),
+                status: Some(get_str(inner, &["status"]).unwrap_or("created").to_string()),
                 doc_date: get_str(inner, &["start_date", "date", "created_date"])
                     .map(ToOwned::to_owned),
                 due_date: get_str(inner, &["due_date"]).map(ToOwned::to_owned),
@@ -3318,7 +3266,7 @@ fn apply_execution_order_projections_in_tx(
 
     match et {
         // ---- Purchase Orders ----
-        "po.drafted" | "po.created" | "books.po_created" => {
+        "po.drafted" | "po.created" => {
             let po_id = get_str(p, &["id", "po_id"])
                 .unwrap_or(&ev.aggregate_id)
                 .to_string();
@@ -3386,7 +3334,7 @@ fn apply_execution_order_projections_in_tx(
             )?;
         }
         "po.approved" | "po.sent" | "po.updated" | "po.rescheduled" | "po.received"
-        | "po.partially_received" | "po.closed" | "po.cancelled" | "books.po_received" => {
+        | "po.partially_received" | "po.closed" | "po.cancelled" => {
             let po_id = get_str(p, &["po_id", "id"])
                 .unwrap_or(&ev.aggregate_id)
                 .to_string();
@@ -3404,7 +3352,7 @@ fn apply_execution_order_projections_in_tx(
                     .unwrap_or_else(|| match et {
                         "po.approved" => "approved".to_string(),
                         "po.sent" => "sent".to_string(),
-                        "po.received" | "books.po_received" => "received".to_string(),
+                        "po.received" => "received".to_string(),
                         "po.partially_received" => "partially_received".to_string(),
                         "po.closed" => "closed".to_string(),
                         "po.cancelled" => "cancelled".to_string(),
@@ -3416,7 +3364,7 @@ fn apply_execution_order_projections_in_tx(
                 let delta_rec = sum_lines_decimal(p, &["quantity_received", "qty_received"])
                     .or_else(|| get_decimal(p, &["quantity_received", "qty_received"]));
                 let next_rec = match delta_rec {
-                    Some(d) if matches!(et, "po.received" | "po.partially_received" | "books.po_received") => {
+                    Some(d) if matches!(et, "po.received" | "po.partially_received") => {
                         add_decimal_str(&old_rec, d)
                     }
                     _ => old_rec,
@@ -3432,9 +3380,9 @@ fn apply_execution_order_projections_in_tx(
         }
 
         // ---- Work Orders ----
-        "wo.created" | "books.build_recorded" => {
+        "wo.created" => {
             let inner = p.get("order").unwrap_or(p);
-            let wo_id = get_str(inner, &["id", "work_order_id", "build_id"])
+            let wo_id = get_str(inner, &["id", "work_order_id"])
                 .unwrap_or(&ev.aggregate_id)
                 .to_string();
             let plant = get_str(inner, &["plant", "plant_id"])
@@ -3444,13 +3392,11 @@ fn apply_execution_order_projections_in_tx(
                 .unwrap_or("")
                 .to_string();
             let revision = get_str(inner, &["revision", "rev"]).unwrap_or("A").to_string();
-            let status = get_str(inner, &["status"])
-                .unwrap_or(if et == "books.build_recorded" { "completed" } else { "planned" })
-                .to_string();
+            let status = get_str(inner, &["status"]).unwrap_or("planned").to_string();
             let qty_ord = get_decimal(inner, &["qty_ordered", "qty", "quantity"])
                 .unwrap_or(Decimal::ZERO);
-            let qty_comp = get_decimal(inner, &["qty_completed", "good_qty"])
-                .unwrap_or(if et == "books.build_recorded" { qty_ord } else { Decimal::ZERO });
+            let qty_comp =
+                get_decimal(inner, &["qty_completed", "good_qty"]).unwrap_or(Decimal::ZERO);
             let qty_scrap = get_decimal(inner, &["qty_scrapped", "scrap_qty"])
                 .unwrap_or(Decimal::ZERO);
             let start_date =

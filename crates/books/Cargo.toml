@@ -17,6 +17,7 @@ bomcad-ledger.workspace = true
 bomcad-master.workspace = true
 bomcad-ops.workspace = true
 bomcad-platform-db.workspace = true
+bomcad-procure.workspace = true
 chrono.workspace = true
 csv.workspace = true
 flate2.workspace = true

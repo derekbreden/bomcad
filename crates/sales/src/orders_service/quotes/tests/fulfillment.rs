@@ -18,7 +18,7 @@ fn cancellation_preserves_the_booking_and_frees_the_crews_time() {
 }
 
 fn installation(cancel: bool) {
-    let db = std::sync::Arc::new(seed_quote_fixture("Q-SEED"));
+    let db = seed_quote_fixture("Q-SEED");
     let actor = Actor::system_admin("sales");
     let caller = SalesOrdersCaller {
         actor: &actor,
@@ -64,7 +64,7 @@ fn installation(cancel: bool) {
             "company": company, "plant": "P100", "selected_qty": 1, "line_parts": parts,
         }))
         .unwrap();
-        award_quote(&db, caller, "Q-JUNE", body)
+        award_quote(&db, &books_dir(), caller, "Q-JUNE", body)
     };
     assert!(convert(json!({"10":"PART-DEP-1"})).is_err());
     assert!(convert(json!({"10":"PART-DEP-1", "20":"PART-DEP-1"})).is_err());
@@ -256,7 +256,7 @@ fn services_need_neither_a_warehouse_nor_a_shipping_address() {
         actor: &actor,
         is_agent: false,
     };
-    let convert = || award_quote(&db, caller, "Q-SERVICE", default_award_req());
+    let convert = || award_quote(&db, &books_dir(), caller, "Q-SERVICE", default_award_req());
     let mut result = convert().unwrap();
     let order = result.data["sales_order_record"]["id"].take();
     let deliver = || {

@@ -140,7 +140,6 @@ fn authorize(
 }
 
 fn has_prior_activity(db: &TenantDb, order: &SalesOrderRecord) -> Result<bool> {
-    let reference = format!(":{}", order.id);
     let invoice_prefix = format!("INV-{}-", order.id);
     let events = db.query(&EventFilter {
         company: Some(order.company.clone()),
@@ -149,9 +148,6 @@ fn has_prior_activity(db: &TenantDb, order: &SalesOrderRecord) -> Result<bool> {
     Ok(events.iter().any(|ev| match ev.event_type.as_str() {
         "so.shipped" | "so.invoiced" | "so.cancelled" => ev.aggregate_id == order.id,
         "books.customer_deposit_recorded" => ev.payload["reference_order_id"] == order.id,
-        "journal.posted" => ev.payload["reference"]
-            .as_str()
-            .is_some_and(|value| value.starts_with("QUOTE-AWARD:") && value.ends_with(&reference)),
         "books.invoice_recorded" => {
             ev.payload["counter_sale"]["pickup"]["order_id"] == order.id
                 || ev

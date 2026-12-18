@@ -610,6 +610,7 @@ export function ShopFloorMesView() {
   const [woCompleteScrapQty, setWoCompleteScrapQty] = useState("0");
   const [woCompleteSloc, setWoCompleteSloc] = useState("MAIN");
   const [woCompleteClose, setWoCompleteClose] = useState(true);
+  const [woCompleteSerials, setWoCompleteSerials] = useState("");
   const [submittingWoComplete, setSubmittingWoComplete] = useState(false);
 
   // Modal: Reschedule Work Order (`POST /ops/work-orders/{id}/reschedule`)
@@ -1806,6 +1807,7 @@ export function ShopFloorMesView() {
     setWoCompleteScrapQty("0");
     setWoCompleteSloc(resolved.defaultLocation || "MAIN");
     setWoCompleteClose(true);
+    setWoCompleteSerials("");
   };
 
   const handleCompleteWoSubmit = async (e: React.FormEvent) => {
@@ -1826,6 +1828,19 @@ export function ShopFloorMesView() {
       pushToast({ tone: "error", title: "The finished and scrapped quantities exceed this work order." });
       return;
     }
+    const serials = woCompleteSerials.split("\n").map((serial) => serial.trim()).filter(Boolean);
+    if (serials.length > 0 && serials.length !== goodNum) {
+      pushToast({
+        tone: "error",
+        title: `${countOf(serials.length, "serial number")} for ${countOf(goodNum, "good unit")}. Enter one per unit.`,
+      });
+      return;
+    }
+    const repeated = serials.find((serial, index) => serials.indexOf(serial) !== index);
+    if (repeated) {
+      pushToast({ tone: "error", title: `Serial number ${repeated} is entered twice. Each unit needs its own.` });
+      return;
+    }
     setSubmittingWoComplete(true);
     try {
       if (isLiveServerConnected) {
@@ -1836,6 +1851,7 @@ export function ShopFloorMesView() {
           completion_date: todayIsoDate(),
           storage_location: woCompleteSloc.trim() || "MAIN",
           close_when_complete: woCompleteClose,
+          ...(serials.length > 0 ? { serials } : {}),
         });
         await invalidateLiveMes(completingWoJob.workOrderId);
       } else {
@@ -3922,6 +3938,17 @@ export function ShopFloorMesView() {
               className="input mono"
               value={woCompleteSloc}
               onChange={(e) => setWoCompleteSloc(e.target.value)}
+            />
+          </div>
+          <div className="field" style={{ gridColumn: "1 / -1" }}>
+            <label htmlFor="wo-fg-serials">Serial numbers (optional)</label>
+            <textarea
+              id="wo-fg-serials"
+              className="textarea mono"
+              rows={3}
+              placeholder="One per line"
+              value={woCompleteSerials}
+              onChange={(e) => setWoCompleteSerials(e.target.value)}
             />
           </div>
           <div className="field" style={{ gridColumn: "1 / -1" }}>

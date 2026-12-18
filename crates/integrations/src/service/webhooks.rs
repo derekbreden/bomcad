@@ -556,7 +556,6 @@ fn ingest_verified_webhook_event(
                             due_date: Some(date),
                             customer_id: cust_id,
                             customer_name: cust_name,
-                            shipment_id: None,
                             estimate_id: None,
                             customer_po: Some(order_name.clone()),
                             revenue_account: None,

@@ -52,6 +52,7 @@ pub fn execute_books_op(
     let is_extra_read_op = matches!(
         op_trimmed,
         "books.reports.schedule_f"
+            | "books.receipts_po.list"
             | "books.overview"
             | "books.checks.batch"
             | "books.checks.pdf_batch"
@@ -178,11 +179,9 @@ pub fn execute_books_op(
 
     let ws = open_books_workspace(db, tenant_dir, &company)?;
 
-    if op_trimmed == "books.receipts_po.list"
-        && params.get("for_landed_cost") == Some(&Value::Bool(true))
-    {
-        let receipts = crate::purchasing::list_landed_cost_receipts(&ws, caller.actor)
-            .map_err(map_books_err)?;
+    if op_trimmed == "books.receipts_po.list" {
+        let receipts =
+            crate::purchasing::list_goods_received(&ws, caller.actor).map_err(map_books_err)?;
         return Ok(FinanceOutcome::read(json!(receipts)));
     }
 

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { OpenEscalationsChip } from "../../components/OpenEscalationsChip";
-import { BOMCAD_NAV_HINT_EVENT } from "../../lib/navHints";
+import { BOMCAD_NAV_HINT_EVENT, queueNavHints } from "../../lib/navHints";
 import { PlanningApsView } from "./PlanningApsView";
 import { poDelivery } from "./PoExpediteDrawer";
 import { InventoryRemnantsView } from "./InventoryRemnantsView";
@@ -1073,6 +1073,45 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     expect(screen.queryByTestId("wo-clock-in-btn-WO-REL-2")).not.toBeInTheDocument();
   });
 
+  it("ShopFloorMesView receives finished goods under one serial number per good unit", async () => {
+    const completions: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/master/work-orders")) {
+        return jsonResp({ ok: true, data: { items: [{ id: "WO-SODA-7", version: 1, archived: false, data: {
+          id: "WO-SODA-7", item_id: "SODA-MACHINE", plant_id: "US01-01", status: "released", qty_ordered: "3", due_date: "2026-12-20",
+        } }] } });
+      }
+      if (url.pathname.endsWith("/ops/work-orders/WO-SODA-7/complete")) {
+        completions.push(JSON.parse(String(init?.body)));
+        return jsonResp({ ok: true, data: {} });
+      }
+      if (url.pathname.endsWith("/mes/executions")) return jsonResp({ ok: true, data: { executions: [] } });
+      return jsonResp({ ok: true, data: {} });
+    });
+    renderLiveOps("ridgeway-cnc", "cnc_job_shop", <ShopFloorMesView />, { capabilities: { can_post_stock: true } });
+
+    fireEvent.click((await screen.findAllByRole("button", { name: "Actions for WO-SODA-7" }))[0]);
+    fireEvent.click(screen.getByTestId("wo-complete-btn-WO-SODA-7"));
+    const drawer = within(await screen.findByTestId("wo-complete-modal"));
+    expect(drawer.getByLabelText("Good Quantity Completed")).toHaveValue("3");
+    const serials = drawer.getByLabelText("Serial numbers (optional)");
+    const receive = drawer.getByRole("button", { name: "Receive Finished Goods" });
+
+    fireEvent.change(serials, { target: { value: "SM-0101\nSM-0102\n" } });
+    fireEvent.click(receive);
+    expect(await screen.findByText("2 serial numbers for 3 good units. Enter one per unit.")).toBeInTheDocument();
+    fireEvent.change(serials, { target: { value: "SM-0101\nSM-0102\nSM-0101" } });
+    fireEvent.click(receive);
+    expect(await screen.findByText("Serial number SM-0101 is entered twice. Each unit needs its own.")).toBeInTheDocument();
+    expect(completions).toHaveLength(0);
+
+    fireEvent.change(serials, { target: { value: " SM-0101\nSM-0102\n\nSM-0103 " } });
+    fireEvent.click(receive);
+    await waitFor(() => expect(completions).toHaveLength(1));
+    expect(completions[0]).toMatchObject({ good_qty: "3", serials: ["SM-0101", "SM-0102", "SM-0103"] });
+  });
+
   it("InventoryRemnantsView filters stock per plant, offers Build on made parts, and routes a planner's draft PO to POST /procure/purchase-orders with status draft", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -1214,6 +1253,87 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     const draftPoReq = requests.find((r) => r.method === "POST" && r.path.endsWith("/procure/purchase-orders"))!;
     expect((draftPoReq.body as Record<string, unknown>).status).toBe("draft");
     expect(requests.some((r) => r.method === "POST" && r.path.endsWith("/master/purchase-orders"))).toBe(false);
+  });
+
+  it("Purchasing orders missing parts from their usual supplier at catalog cost and receives a delivery line by line", async () => {
+    const requests: CapturedRequest[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" && init.body ? JSON.parse(init.body) : undefined;
+      requests.push({ method, path: url.pathname, search: url.search, body });
+      const list = (items: Array<{ id: string; [key: string]: unknown }>) =>
+        jsonResp({ ok: true, data: { items: items.map((data) => ({ id: data.id, version: 1, archived: false, data })), total: items.length } });
+      if (url.pathname.endsWith("/master/items")) {
+        return list([{
+          id: "BRKT-30", company: "US01", sku: "BRKT-30", name: "Steel bracket", kind: "purchased", base_unit: "ea",
+          standard_unit_cost_6dp: "12.500000", default_sell_price: "20.00",
+          plant_mrp: { "US01-01": { preferred_vendor_id: "V-BRKT" } },
+        }]);
+      }
+      if (url.pathname.endsWith("/master/vendors")) {
+        return list([
+          { id: "V-ACME", company: "US01", code: "ACME", name: "Acme Fasteners", currency: "USD" },
+          { id: "V-BRKT", company: "US01", code: "BRKT", name: "Bracketworks Supply", currency: "USD" },
+        ]);
+      }
+      if (url.pathname.endsWith("/master/plants")) {
+        return list([{ id: "US01-01", plant_id: "US01-01", company: "US01", name: "Austin", country_iso2: "US", timezone: "America/Chicago", calendar_code: "US_STD" }]);
+      }
+      if (url.pathname.endsWith("/master/purchase-orders")) {
+        return list([{
+          id: "PO-903", company: "US01", plant_id: "US01-01", vendor_id: "V-BRKT", order_date: "2026-12-01", currency: "USD", status: "issued",
+          lines: [
+            { line_no: 10, item_id: "BRKT-30", description: "Steel bracket", unit: "ea", unit_cost: "12.50", qty_ordered: "25", qty_received: "5" },
+            { line_no: 20, item_id: "BRKT-31", description: "Bracket gusset", unit: "ea", unit_cost: "4.00", qty_ordered: "10", qty_received: "10" },
+          ],
+        }]);
+      }
+      if (url.pathname.endsWith("/procure/purchase-orders/PO-903/receive")) {
+        return jsonResp({ ok: true, data: { gr_id: "GR-931" } });
+      }
+      if (url.pathname.endsWith("/procure/purchase-orders")) {
+        return jsonResp({ ok: true, data: { id: body.id, status: body.status } });
+      }
+      return jsonResp({ ok: true, data: { items: [] } });
+    });
+    queueNavHints({
+      "bomcad.purchasing.orderMissingParts": JSON.stringify([
+        { part_id: "BRKT-30", shortfall: "7", unit: "EA", required_date: "2026-12-30" },
+      ]),
+    });
+
+    renderLiveOps("ridgeway-cnc", "cnc_job_shop", <InventoryRemnantsView section="purchasing" />, {
+      capabilities: { can_approve_po: true, can_manage_procurement: true, can_post_stock: true },
+    });
+
+    const drawer = within(await screen.findByTestId("new-po-modal"));
+    await waitFor(() => expect(drawer.getByLabelText("Supplier")).toHaveValue("V-BRKT"));
+    expect(drawer.getByDisplayValue("12.500000")).toBeInTheDocument();
+    expect(drawer.getByLabelText("Expected Delivery Date")).toHaveValue("2026-12-30");
+    fireEvent.click(drawer.getByTestId("submit-new-po-btn"));
+    await waitFor(() => expect(screen.queryByTestId("new-po-modal")).toBeNull());
+    expect(requests.find((r) => r.method === "POST" && r.path.endsWith("/procure/purchase-orders"))!.body).toMatchObject({
+      vendor_id: "V-BRKT",
+      plant_id: "US01-01",
+      status: "issued",
+      expected_date: "2026-12-30",
+      lines: [{ item_id: "BRKT-30", description: "Steel bracket", qty_ordered: "7", unit: "ea", unit_cost: "12.50", vendor_promise_date: "2026-12-30" }],
+    });
+
+    fireEvent.click(await screen.findByTestId("po-receive-btn-PO-903"));
+    const receive = within(await screen.findByTestId("receive-po-modal"));
+    expect(receive.getByText("Receive Delivery · PO-903")).toBeInTheDocument();
+    expect(receive.getByLabelText("Receive now: Steel bracket")).toHaveValue("20");
+    expect(receive.getByLabelText("Receive now: Bracket gusset")).toHaveValue("0");
+    fireEvent.change(receive.getByLabelText("Storage Location"), { target: { value: "DOCK-2" } });
+    fireEvent.click(receive.getByTestId("confirm-receive-po-btn"));
+    await waitFor(() => expect(screen.queryByTestId("receive-po-modal")).toBeNull());
+    expect(requests.find((r) => r.path.endsWith("/procure/purchase-orders/PO-903/receive"))!.body).toMatchObject({
+      storage_location: "DOCK-2",
+      lines: [{ po_line_no: 10, quantity_received: "20" }],
+    });
+    expect(await screen.findByText("Received PO-903 into shelf stock")).toBeInTheDocument();
   });
 
   it("QualityCertsView suppresses fake WO-8824 demo alarm on live server, captures full NCR quarantine payload, wires 8D CAPA patch & ECO closure hard-gate, and exports PDFs", async () => {

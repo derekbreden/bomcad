@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use bomcad_compliance::us_tax::TaxableCategory;
 use bomcad_erp_core::{
-    AccountCode, AccountType, DimensionTags, ErpError, ErpResult, EventEnvelope,
+    AccountCode, AccountType, Actor, DimensionTags, ErpError, ErpResult, EventEnvelope,
     EventFilter, EventStore, FiscalPeriod, InvoiceKind, JournalEntry, JournalLine, LotId, PartId,
     PartyTaxInfo, PlantId, Qty, SerialNo, StorageLocation, TaxInvoice, TaxInvoiceLine, Unit,
     UnitCost, accounts,
@@ -37,161 +37,10 @@ use crate::accounts::{
 use crate::purchasing::company_party_info;
 use crate::tax_payroll::{BoundedUsTaxV2Request, calculate_bounded_us_tax_v2};
 use crate::types::{
-    ActionSignOff, BOOKS_WRITER_ID, DEFAULT_PLANT, DEFAULT_STORAGE_LOCATION, date_to_utc,
-    de_decimal_flex, de_opt_decimal_flex, de_opt_unit_flex, round_ccy,
+    ActionSignOff, BOOKS_WRITER_ID, date_to_utc,
+    de_decimal_flex, de_opt_decimal_flex, round_ccy,
 };
 use crate::vault::BooksWorkspace;
-
-fn default_unit_ea() -> Unit {
-    Unit::Ea
-}
-
-/// Single component line in a multi-component BOM production build (e.g. Priya's 8-part gizmo).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BuildComponentInput {
-    pub part_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lot_id: Option<String>,
-    #[serde(deserialize_with = "de_decimal_flex")]
-    pub qty_per_unit: Decimal,
-    #[serde(default, deserialize_with = "de_opt_unit_flex")]
-    pub unit: Option<Unit>,
-}
-
-/// Persisted component issue detail inside a [`BooksBuildRecord`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BooksBuildComponent {
-    pub part_id: PartId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lot_id: Option<LotId>,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub qty_per_unit: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub total_qty_issued: Decimal,
-    #[serde(default = "default_unit_ea")]
-    pub unit: Unit,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub material_cost: Decimal,
-    pub issue_journal_id: String,
-}
-
-/// Recorded serialized hardware build linking component lot(s), conversion costs, scrap, revision,
-/// serials, and true fully burdened FIFO unit cost.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BooksBuildRecord {
-    pub work_order_id: String,
-    pub date: NaiveDate,
-    pub component_part: PartId,
-    pub component_lot: LotId,
-    pub finished_part: PartId,
-    pub revision: String,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub units_built: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub component_qty_per_unit: Decimal,
-    pub serials: Vec<String>,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub total_material_cost: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub actual_unit_cost: Decimal,
-    pub issue_journal_id: String,
-    pub receipt_journal_ids: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub components: Vec<BooksBuildComponent>,
-    #[serde(default, with = "rust_decimal::serde::str")]
-    pub labor_cost: Decimal,
-    #[serde(default, with = "rust_decimal::serde::str")]
-    pub overhead_cost: Decimal,
-    #[serde(default, with = "rust_decimal::serde::str")]
-    pub outside_process_cost: Decimal,
-    #[serde(default, with = "rust_decimal::serde::str")]
-    pub scrap_qty: Decimal,
-    #[serde(default, with = "rust_decimal::serde::str")]
-    pub scrap_cost: Decimal,
-    #[serde(default, with = "rust_decimal::serde::str")]
-    pub total_build_cost: Decimal,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub all_issue_journal_ids: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RecordBuildRequest {
-    pub work_order_id: String,
-    pub date: NaiveDate,
-    pub component_part: String,
-    pub component_lot: String,
-    #[serde(default)]
-    pub finished_part: String,
-    pub revision: String,
-    #[serde(deserialize_with = "de_decimal_flex")]
-    pub units: Decimal,
-    #[serde(default = "default_one", deserialize_with = "de_decimal_flex")]
-    pub component_qty_per_unit: Decimal,
-    pub serials: Vec<String>,
-    #[serde(default)]
-    pub sign_off: ActionSignOff,
-}
-
-/// Extended v2 build request supporting BOTH legacy single-component payloads AND multi-component
-/// BOMs (`components: Vec<BuildComponentInput>`) + direct `labor_cost`, `overhead_cost`,
-/// `outside_process_cost`, and `scrap_qty`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RecordBuildV2Request {
-    pub work_order_id: String,
-    pub date: NaiveDate,
-    #[serde(default)]
-    pub component_part: String,
-    #[serde(default)]
-    pub component_lot: String,
-    #[serde(default)]
-    pub components: Vec<BuildComponentInput>,
-    #[serde(default)]
-    pub finished_part: String,
-    #[serde(default)]
-    pub revision: String,
-    #[serde(deserialize_with = "de_decimal_flex")]
-    pub units: Decimal,
-    #[serde(default = "default_one", deserialize_with = "de_decimal_flex")]
-    pub component_qty_per_unit: Decimal,
-    #[serde(default)]
-    pub serials: Vec<String>,
-    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
-    pub labor_cost: Option<Decimal>,
-    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
-    pub overhead_cost: Option<Decimal>,
-    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
-    pub outside_process_cost: Option<Decimal>,
-    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
-    pub scrap_qty: Option<Decimal>,
-    #[serde(default)]
-    pub sign_off: ActionSignOff,
-}
-
-impl From<RecordBuildRequest> for RecordBuildV2Request {
-    fn from(r: RecordBuildRequest) -> Self {
-        Self {
-            work_order_id: r.work_order_id,
-            date: r.date,
-            component_part: r.component_part,
-            component_lot: r.component_lot,
-            components: Vec::new(),
-            finished_part: r.finished_part,
-            revision: r.revision,
-            units: r.units,
-            component_qty_per_unit: r.component_qty_per_unit,
-            serials: r.serials,
-            labor_cost: None,
-            overhead_cost: None,
-            outside_process_cost: None,
-            scrap_qty: None,
-            sign_off: r.sign_off,
-        }
-    }
-}
-
-fn default_one() -> Decimal {
-    Decimal::ONE
-}
 
 /// Stock position view surfaced in owner Books & Mac UI (100% derived from `StockLedger::project`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,38 +75,6 @@ pub struct BooksStockReport {
     #[serde(with = "rust_decimal::serde::str")]
     pub gl_inventory_balance: Decimal,
     pub reconciles_to_gl: bool,
-}
-
-/// Customer shipment posting `601` COGS from serialized finished goods (or part qty).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BooksShipment {
-    pub shipment_id: String,
-    pub work_order_id: String,
-    pub date: NaiveDate,
-    pub finished_part: PartId,
-    pub revision: String,
-    pub component_part: PartId,
-    pub component_lot: LotId,
-    pub serials: Vec<String>,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub units_shipped: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub total_cogs: Decimal,
-    pub journal_entry_ids: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ShipGoodsRequest {
-    pub shipment_id: String,
-    pub work_order_id: String,
-    pub date: NaiveDate,
-    #[serde(deserialize_with = "de_decimal_flex")]
-    pub units: Decimal,
-    /// Optional explicit serial list; defaults to first `units` on-hand serials from `work_order_id`.
-    #[serde(default)]
-    pub serials: Vec<String>,
-    #[serde(default)]
-    pub sign_off: ActionSignOff,
 }
 
 /// Single line item on a customer invoice (supports both inventory items and services).
@@ -338,8 +155,6 @@ pub struct BooksInvoice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub customer_document: Option<CustomerDocument>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shipment_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimate_id: Option<String>,
     pub revenue_account: AccountCode,
     pub lines: Vec<InvoiceLineInput>,
@@ -399,8 +214,6 @@ pub struct CreateInvoiceRequest {
     #[serde(default = "default_customer_name")]
     pub customer_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shipment_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimate_id: Option<String>,
     /// Optional explicit revenue account (defaults to `4300` if all service lines, else `4000`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -429,8 +242,6 @@ pub struct CreateInvoiceV2Request {
     #[serde(default = "default_customer_name")]
     pub customer_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shipment_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimate_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub customer_po: Option<String>,
@@ -456,7 +267,6 @@ impl From<CreateInvoiceRequest> for CreateInvoiceV2Request {
             due_date: r.due_date,
             customer_id: r.customer_id,
             customer_name: r.customer_name,
-            shipment_id: r.shipment_id,
             estimate_id: r.estimate_id,
             customer_po: None,
             revenue_account: r.revenue_account,
@@ -482,8 +292,6 @@ pub struct CreateInvoiceV3Request {
     pub customer_id: String,
     #[serde(default = "default_customer_name")]
     pub customer_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shipment_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimate_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -535,7 +343,6 @@ impl From<CreateInvoiceV2Request> for CreateInvoiceV3Request {
             due_date: r.due_date,
             customer_id: r.customer_id,
             customer_name: r.customer_name,
-            shipment_id: r.shipment_id,
             estimate_id: r.estimate_id,
             customer_po: r.customer_po,
             revenue_account: r.revenue_account,
@@ -580,8 +387,6 @@ pub struct CreateInvoiceV4Request {
     pub customer_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub customer_document: Option<CustomerDocument>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shipment_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimate_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -637,7 +442,6 @@ impl From<CreateInvoiceV3Request> for CreateInvoiceV4Request {
             customer_id: r.customer_id,
             customer_name: r.customer_name,
             customer_document: None,
-            shipment_id: r.shipment_id,
             estimate_id: r.estimate_id,
             customer_po: r.customer_po,
             revenue_account: r.revenue_account,
@@ -787,8 +591,6 @@ pub struct RmaRestockInput {
     pub lot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial_no: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shipment_id: Option<String>,
     #[serde(default, deserialize_with = "de_opt_decimal_flex")]
     pub unit_cost: Option<Decimal>,
 }
@@ -1167,489 +969,6 @@ pub struct CustomerInvoicesReport {
     pub reconciles_to_gl: bool,
 }
 
-/// Records a single-component or multi-component BOM serialized hardware build using real
-/// `LedgerService` (`261` component issues into `1310` WIP, optional direct labor `5200` /
-/// overhead `5210` / outside processing `5020` absorption + `5120` scrap relief, and `101-WO`
-/// serialized FG receipts into `1320`). Keeps `StockLedger::reconcile()` exact to `0.00`.
-/// Idempotent by `work_order_id`.
-pub fn record_build(
-    ws: &BooksWorkspace,
-    req: impl Into<RecordBuildV2Request>,
-) -> ErpResult<BooksBuildRecord> {
-    let req = req.into();
-    let actor = req
-        .sign_off
-        .require_confirmed(ws.company(), "books.builds.record")?;
-    let wo_id = req.work_order_id.trim();
-    if wo_id.is_empty() {
-        return Err(ErpError::Validation("work_order_id must not be empty".into()));
-    }
-    if req.units <= Decimal::ZERO {
-        return Err(ErpError::Validation("build units must be positive".into()));
-    }
-    let units_usize: usize = req
-        .units
-        .normalize()
-        .to_string()
-        .parse()
-        .map_err(|_| ErpError::Validation("serialized build units must be a positive integer".into()))?;
-    if !req.serials.is_empty() && req.serials.len() != units_usize {
-        return Err(ErpError::Validation(format!(
-            "serial count ({}) must match build units ({units_usize})",
-            req.serials.len()
-        )));
-    }
-
-    let ccy = ws.currency();
-    let labor_cost = round_ccy(req.labor_cost.unwrap_or(Decimal::ZERO), ccy);
-    let overhead_cost = round_ccy(req.overhead_cost.unwrap_or(Decimal::ZERO), ccy);
-    let outside_process_cost = round_ccy(req.outside_process_cost.unwrap_or(Decimal::ZERO), ccy);
-    let scrap_qty = req.scrap_qty.unwrap_or(Decimal::ZERO);
-    if labor_cost < Decimal::ZERO
-        || overhead_cost < Decimal::ZERO
-        || outside_process_cost < Decimal::ZERO
-        || scrap_qty < Decimal::ZERO
-    {
-        return Err(ErpError::Validation(
-            "labor_cost, overhead_cost, outside_process_cost, and scrap_qty cannot be negative"
-                .into(),
-        ));
-    }
-
-    // Normalize BOM components (multi-component OR legacy single component).
-    let raw_components: Vec<BuildComponentInput> = if !req.components.is_empty() {
-        req.components.clone()
-    } else {
-        if req.component_part.trim().is_empty() {
-            return Err(ErpError::Validation(
-                "component_part or components list is required".into(),
-            ));
-        }
-        if req.component_qty_per_unit <= Decimal::ZERO {
-            return Err(ErpError::Validation(
-                "component_qty_per_unit must be positive".into(),
-            ));
-        }
-        vec![BuildComponentInput {
-            part_id: req.component_part.trim().to_string(),
-            lot_id: {
-                let l = req.component_lot.trim();
-                if l.is_empty() { None } else { Some(l.to_string()) }
-            },
-            qty_per_unit: req.component_qty_per_unit,
-            unit: None,
-        }]
-    };
-    for (idx, c) in raw_components.iter().enumerate() {
-        if c.part_id.trim().is_empty() || c.qty_per_unit <= Decimal::ZERO {
-            return Err(ErpError::Validation(format!(
-                "build '{}' component {} requires non-empty part_id and positive qty_per_unit",
-                wo_id,
-                idx + 1
-            )));
-        }
-    }
-
-    let primary_comp_part = PartId::new(raw_components[0].part_id.trim());
-    let primary_comp_lot = LotId::new(
-        raw_components[0]
-            .lot_id
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or(""),
-    );
-    let fg_part = if req.finished_part.trim().is_empty() {
-        PartId::new(format!("{}-UNIT", primary_comp_part.as_str()))
-    } else {
-        PartId::new(req.finished_part.trim())
-    };
-    let rev = if req.revision.trim().is_empty() {
-        "R1".to_string()
-    } else {
-        req.revision.trim().to_string()
-    };
-    let serials: Vec<String> = if req.serials.is_empty() {
-        (1..=units_usize).map(|i| format!("{wo_id}-{i:02}")).collect()
-    } else {
-        req.serials.iter().map(|s| s.trim().to_string()).collect()
-    };
-    if serials.iter().any(String::is_empty) {
-        return Err(ErpError::Validation("each unit needs a serial number".into()));
-    }
-    if let Some(existing) = list_builds(ws)?.into_iter().find(|b| b.work_order_id == wo_id) {
-        if existing.date == req.date
-            && existing.component_part == primary_comp_part
-            && existing.component_lot == primary_comp_lot
-            && existing.finished_part == fg_part
-            && existing.revision == rev
-            && existing.units_built == req.units
-            && existing.component_qty_per_unit == raw_components[0].qty_per_unit
-            && existing.serials == serials
-            && existing.labor_cost == labor_cost
-            && existing.overhead_cost == overhead_cost
-            && existing.outside_process_cost == outside_process_cost
-            && existing.scrap_qty == scrap_qty
-        {
-            return Ok(existing);
-        }
-        return Err(ErpError::Validation(format!(
-            "work order '{wo_id}' already exists with different build details"
-        )));
-    }
-
-    // Project current StockLedger to inherit each component's real stock base_unit (e.g. Unit::In).
-    let cur_ledger = StockLedger::project(ws.store(), ws.company())?;
-    let mut part_units: BTreeMap<PartId, Unit> = BTreeMap::new();
-    for pos in cur_ledger.non_zero_positions() {
-        part_units.entry(pos.key.part_id.clone()).or_insert(pos.base_unit);
-    }
-
-    let mut policy = LedgerPolicy::new(ccy)
-        .with_writer(BOOKS_WRITER_ID)
-        .with_part(PartValuationConfig::new(
-            fg_part.clone(),
-            Unit::Ea,
-            ValuationMethod::Fifo,
-            InventoryClass::FinishedGoods,
-            ccy,
-        ));
-
-    // Step 1: Issue every BOM component into WIP (`261`: Dr 1310 WIP / Cr 1300 Raw Inventory)
-    // covering BOTH good `units` AND `scrap_qty` started.
-    let total_started_units = req.units + scrap_qty;
-    let mut total_material_cost = Decimal::ZERO;
-    let mut built_components: Vec<BooksBuildComponent> = Vec::with_capacity(raw_components.len());
-    let mut all_issue_je_ids: Vec<String> = Vec::new();
-
-    for comp in &raw_components {
-        let comp_part = PartId::new(comp.part_id.trim());
-        let comp_lot = comp
-            .lot_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(LotId::new);
-        let comp_unit = comp
-            .unit
-            .or_else(|| part_units.get(&comp_part).copied())
-            .unwrap_or(Unit::Ea);
-        policy.register_part(PartValuationConfig::new(
-            comp_part.clone(),
-            comp_unit,
-            ValuationMethod::Fifo,
-            InventoryClass::Raw,
-            ccy,
-        ));
-        let total_comp_qty = total_started_units * comp.qty_per_unit;
-        let mut issue_req = MovementRequest::goods_issue_to_order(
-            ws.company().clone(),
-            PlantId::new(DEFAULT_PLANT),
-            StorageLocation::new(DEFAULT_STORAGE_LOCATION),
-            comp_part.clone(),
-            Qty::new(total_comp_qty, comp_unit),
-            req.date,
-            wo_id,
-        );
-        issue_req.lot_id = comp_lot.clone();
-        let issue_res = LedgerService::post_movement(ws.store(), &actor, &policy, issue_req)?;
-        let mat_cost = issue_res.total_value.amount;
-        let je_id = issue_res
-            .journal_entry
-            .as_ref()
-            .map(|j| j.id.clone())
-            .unwrap_or_default();
-        total_material_cost += mat_cost;
-        if !je_id.is_empty() {
-            all_issue_je_ids.push(je_id.clone());
-        }
-        built_components.push(BooksBuildComponent {
-            part_id: comp_part,
-            lot_id: comp_lot,
-            qty_per_unit: comp.qty_per_unit,
-            total_qty_issued: total_comp_qty,
-            unit: comp_unit,
-            material_cost: mat_cost,
-            issue_journal_id: je_id,
-        });
-    }
-
-    // Step 1b: Absorb direct labor (5200), machine overhead (5210), and outside processing (5020)
-    // into 1310 WIP paired with a canonical StockEventPayload (`wip_delta = +conversion_cost`)
-    // so StockLedger::reconcile() stays exact to 0.00!
-    let conversion_cost = labor_cost + overhead_cost + outside_process_cost;
-    if conversion_cost > Decimal::ZERO {
-        let engine = build_finance_engine(ws)?;
-        let mut abs_lines = vec![
-            JournalLine::debit(
-                accounts::INVENTORY_WIP,
-                conversion_cost,
-                ccy,
-                format!("WIP conversion cost absorption {wo_id}"),
-            )
-            .with_part(Some(fg_part.clone()), None),
-        ];
-        if labor_cost > Decimal::ZERO {
-            abs_lines.push(JournalLine::credit(
-                accounts::DIRECT_LABOR_APPLIED,
-                labor_cost,
-                ccy,
-                format!("Direct labor applied to {wo_id}"),
-            ));
-        }
-        if overhead_cost > Decimal::ZERO {
-            abs_lines.push(JournalLine::credit(
-                accounts::MACHINE_OVERHEAD_APPLIED,
-                overhead_cost,
-                ccy,
-                format!("Machine overhead applied to {wo_id}"),
-            ));
-        }
-        if outside_process_cost > Decimal::ZERO {
-            abs_lines.push(JournalLine::credit(
-                accounts::SUBCONTRACT_COGS,
-                outside_process_cost,
-                ccy,
-                format!("Outside processing applied to {wo_id}"),
-            ));
-        }
-
-        let stock_payload = StockEventPayload {
-            movement_type: MovementType::GoodsIssueToOrder,
-            sap_code: "261-CONV".to_string(),
-            part_id: fg_part.clone(),
-            posting_date: req.date,
-            reference: format!("{wo_id}:CONV"),
-            base_unit: Unit::Ea,
-            base_qty: req.units,
-            tx_qty: Qty::new(req.units, Unit::Ea),
-            currency: ccy,
-            valuation_method: ValuationMethod::Fifo,
-            inventory_class: InventoryClass::Wip,
-            total_value: conversion_cost,
-            variance_account: None,
-            variance_amount: None,
-            source_key: None,
-            dest_key: None,
-            lot_id: None,
-            serial_no: None,
-            order_id: Some(wo_id.to_string()),
-            wbs_id: None,
-            partner_company: None,
-            wip_delta: conversion_cost,
-            layer_deltas: Vec::new(),
-            reservation_deltas: Vec::new(),
-            reason: Some("Labor, overhead, and outside-process WIP absorption".to_string()),
-            journal_event_id: None,
-            paired_event_id: None,
-        };
-        let mut stock_ev = EventEnvelope::new(
-            ws.company().clone(),
-            Some(PlantId::new(DEFAULT_PLANT)),
-            &actor.id,
-            BOOKS_WRITER_ID,
-            "stock",
-            format!("{wo_id}:CONV"),
-            "stock.issued",
-            serde_json::Value::Null,
-        )
-        .with_occurred_at(date_to_utc(req.date));
-        let stock_ev_id = stock_ev.id;
-
-        let conv_je = JournalEntry {
-            id: format!("WIP-CONV-{wo_id}"),
-            company: ws.company().clone(),
-            posting_date: req.date,
-            document_date: req.date,
-            period: FiscalPeriod::from_date(req.date),
-            reference: format!("WO:{wo_id}:CONV"),
-            source_event_id: Some(stock_ev_id),
-            reverses_entry_id: None,
-            lines: abs_lines,
-            posted_by: actor.id.clone(),
-        };
-        let (posted_conv, je_ev) = engine.prepare_journal(ws.store(), &actor, conv_je)?;
-        let mut stock_payload = stock_payload;
-        stock_payload.journal_event_id = Some(je_ev.id);
-        stock_ev.payload = serde_json::to_value(&stock_payload)?;
-        ws.store().append(&[stock_ev, je_ev])?;
-        all_issue_je_ids.push(posted_conv.entry.id);
-    }
-
-    // Step 1c: Relieve proportional scrap cost from WIP (`Dr 5120 / Cr 1310`) when `scrap_qty > 0`.
-    let total_wip = total_material_cost + conversion_cost;
-    let scrap_cost = if scrap_qty > Decimal::ZERO {
-        round_ccy(total_wip * scrap_qty / total_started_units, ccy)
-    } else {
-        Decimal::ZERO
-    };
-    if scrap_cost > Decimal::ZERO {
-        let engine = build_finance_engine(ws)?;
-        let stock_payload = StockEventPayload {
-            movement_type: MovementType::Scrap,
-            sap_code: "551-WIP".to_string(),
-            part_id: fg_part.clone(),
-            posting_date: req.date,
-            reference: format!("{wo_id}:SCRAP"),
-            base_unit: Unit::Ea,
-            base_qty: scrap_qty,
-            tx_qty: Qty::new(scrap_qty, Unit::Ea),
-            currency: ccy,
-            valuation_method: ValuationMethod::Fifo,
-            inventory_class: InventoryClass::Wip,
-            total_value: scrap_cost,
-            variance_account: Some(AccountCode::from(accounts::SCRAP_CYCLE_VARIANCE)),
-            variance_amount: Some(scrap_cost),
-            source_key: None,
-            dest_key: None,
-            lot_id: None,
-            serial_no: None,
-            order_id: Some(wo_id.to_string()),
-            wbs_id: None,
-            partner_company: None,
-            wip_delta: -scrap_cost,
-            layer_deltas: Vec::new(),
-            reservation_deltas: Vec::new(),
-            reason: Some(format!("Production scrap ({scrap_qty} units) on {wo_id}")),
-            journal_event_id: None,
-            paired_event_id: None,
-        };
-        let mut stock_ev = EventEnvelope::new(
-            ws.company().clone(),
-            Some(PlantId::new(DEFAULT_PLANT)),
-            &actor.id,
-            BOOKS_WRITER_ID,
-            "stock",
-            format!("{wo_id}:SCRAP"),
-            "stock.scrapped",
-            serde_json::Value::Null,
-        )
-        .with_occurred_at(date_to_utc(req.date));
-        let stock_ev_id = stock_ev.id;
-
-        let scrap_je = JournalEntry {
-            id: format!("WIP-SCRAP-{wo_id}"),
-            company: ws.company().clone(),
-            posting_date: req.date,
-            document_date: req.date,
-            period: FiscalPeriod::from_date(req.date),
-            reference: format!("WO:{wo_id}:SCRAP"),
-            source_event_id: Some(stock_ev_id),
-            reverses_entry_id: None,
-            lines: vec![
-                JournalLine::debit(
-                    accounts::SCRAP_CYCLE_VARIANCE,
-                    scrap_cost,
-                    ccy,
-                    format!("Scrap variance ({scrap_qty} units) on {wo_id}"),
-                ),
-                JournalLine::credit(
-                    accounts::INVENTORY_WIP,
-                    scrap_cost,
-                    ccy,
-                    format!("Scrap relieved from WIP on {wo_id}"),
-                )
-                .with_part(Some(fg_part.clone()), None),
-            ],
-            posted_by: actor.id.clone(),
-        };
-        let (posted_scrap, je_ev) = engine.prepare_journal(ws.store(), &actor, scrap_je)?;
-        let mut stock_payload = stock_payload;
-        stock_payload.journal_event_id = Some(je_ev.id);
-        stock_ev.payload = serde_json::to_value(&stock_payload)?;
-        ws.store().append(&[stock_ev, je_ev])?;
-        all_issue_je_ids.push(posted_scrap.entry.id);
-    }
-
-    // Step 2: Receive each serialized finished unit from WIP (`101-WO`: Dr 1320 FG / Cr 1310 WIP)
-    // absorbing exact remaining good WIP cost so 1310 WIP clears to 0.00!
-    let good_build_cost = total_wip - scrap_cost;
-    let actual_unit_cost = round_ccy(good_build_cost / req.units, ccy);
-    let fg_lot_opt = if primary_comp_lot.as_str().is_empty() {
-        None
-    } else {
-        Some(primary_comp_lot.clone())
-    };
-    let mut allocated = Decimal::ZERO;
-    let mut receipt_je_ids = Vec::with_capacity(serials.len());
-    for (idx, sn) in serials.iter().enumerate() {
-        let unit_val = if idx + 1 == serials.len() {
-            good_build_cost - allocated
-        } else {
-            actual_unit_cost
-        };
-        allocated += unit_val;
-        let mut fg_req = MovementRequest::goods_receipt_from_order(
-            ws.company().clone(),
-            PlantId::new(DEFAULT_PLANT),
-            StorageLocation::new(DEFAULT_STORAGE_LOCATION),
-            fg_part.clone(),
-            Qty::new(Decimal::ONE, Unit::Ea),
-            unit_val,
-            req.date,
-            wo_id,
-        );
-        fg_req.lot_id = fg_lot_opt.clone();
-        fg_req.serial_no = Some(SerialNo::new(sn.clone()));
-        fg_req.reference = format!("{wo_id}:{sn}");
-        let fg_res = LedgerService::post_movement(ws.store(), &actor, &policy, fg_req)?;
-        if let Some(j) = fg_res.journal_entry {
-            receipt_je_ids.push(j.id);
-        }
-    }
-
-    let issue_je_id = all_issue_je_ids.first().cloned().unwrap_or_default();
-    let rec = BooksBuildRecord {
-        work_order_id: wo_id.to_string(),
-        date: req.date,
-        component_part: primary_comp_part,
-        component_lot: primary_comp_lot,
-        finished_part: fg_part,
-        revision: rev,
-        units_built: req.units,
-        component_qty_per_unit: raw_components[0].qty_per_unit,
-        serials,
-        total_material_cost,
-        actual_unit_cost,
-        issue_journal_id: issue_je_id,
-        receipt_journal_ids: receipt_je_ids,
-        components: built_components,
-        labor_cost,
-        overhead_cost,
-        outside_process_cost,
-        scrap_qty,
-        scrap_cost,
-        total_build_cost: good_build_cost,
-        all_issue_journal_ids: all_issue_je_ids,
-    };
-    let ev = EventEnvelope::new(
-        ws.company().clone(),
-        Some(PlantId::new(DEFAULT_PLANT)),
-        &actor.id,
-        BOOKS_WRITER_ID,
-        "books_build",
-        wo_id,
-        "books.build_recorded",
-        serde_json::to_value(&rec)?,
-    )
-    .with_occurred_at(date_to_utc(req.date));
-    ws.store().append(&[ev])?;
-    Ok(rec)
-}
-
-pub fn list_builds(ws: &BooksWorkspace) -> ErpResult<Vec<BooksBuildRecord>> {
-    let events = ws.store().query(&EventFilter {
-        company: Some(ws.company().clone()),
-        aggregate_type: Some("books_build".to_string()),
-        event_type: Some("books.build_recorded".to_string()),
-        ..Default::default()
-    })?;
-    let mut out = Vec::new();
-    for ev in events {
-        out.push(serde_json::from_value(ev.payload)?);
-    }
-    Ok(out)
-}
-
 /// Projects live stock positions and FIFO valuation from `bomcad-ledger`, reconciling against GL inventory.
 pub fn list_stock(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<BooksStockReport> {
     let all_events = ws.store().query(&EventFilter {
@@ -1696,162 +1015,6 @@ pub fn list_stock(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<BooksStock
     })
 }
 
-/// Ships serialized finished goods from a work order (`601`: Dr 5000 COGS / Cr 1320 FG).
-/// Idempotent by `shipment_id`.
-pub fn ship_goods(ws: &BooksWorkspace, req: ShipGoodsRequest) -> ErpResult<BooksShipment> {
-    let actor = req
-        .sign_off
-        .require_confirmed(ws.company(), "books.shipments.record")?;
-    let ship_id = req.shipment_id.trim();
-    if ship_id.is_empty() {
-        return Err(ErpError::Validation("shipment_id must not be empty".into()));
-    }
-    if let Some(existing) = list_shipments(ws)?
-        .into_iter()
-        .find(|s| s.shipment_id == ship_id)
-    {
-        if existing.work_order_id == req.work_order_id.trim()
-            && existing.date == req.date
-            && existing.units_shipped == req.units
-            && (req.serials.is_empty()
-                || existing.serials.iter().map(String::as_str).eq(req.serials.iter().map(|s| s.trim())))
-        {
-            return Ok(existing);
-        }
-        return Err(ErpError::Validation(format!(
-            "shipment '{ship_id}' already exists with different delivery details"
-        )));
-    }
-
-    let build = list_builds(ws)?
-        .into_iter()
-        .find(|b| b.work_order_id == req.work_order_id.trim())
-        .ok_or_else(|| {
-            ErpError::NotFound(format!("work order '{}' not found", req.work_order_id))
-        })?;
-
-    if req.date < build.date {
-        return Err(ErpError::Validation("shipment predates its build".into()));
-    }
-    let units_usize: usize = req
-        .units
-        .normalize()
-        .to_string()
-        .parse()
-        .map_err(|_| ErpError::Validation("shipped units must be a positive integer".into()))?;
-    if units_usize == 0 {
-        return Err(ErpError::Validation("units must be positive".into()));
-    }
-
-    let ledger = StockLedger::project(ws.store(), ws.company())?;
-    let serials_to_ship: Vec<String> = if !req.serials.is_empty() {
-        if req.serials.len() != units_usize {
-            return Err(ErpError::Validation(format!(
-                "serial count ({}) must match shipped units ({units_usize})",
-                req.serials.len()
-            )));
-        }
-        let members: std::collections::BTreeSet<_> = build.serials.iter().map(String::as_str).collect();
-        if let Some(sn) = req.serials.iter().map(|s| s.trim()).find(|s| !members.contains(s)) {
-            return Err(ErpError::Validation(format!(
-                "serial '{sn}' does not belong to work order '{}'", build.work_order_id
-            )));
-        }
-        req.serials.iter().map(|s| s.trim().to_string()).collect()
-    } else {
-        let avail: Vec<String> = build
-            .serials
-            .iter()
-            .filter(|sn| ledger.active_serial_position(&SerialNo::new((*sn).clone())).is_some())
-            .take(units_usize)
-            .cloned()
-            .collect();
-        if avail.len() < units_usize {
-            return Err(ErpError::Validation(format!(
-                "work order '{}' only has {} unshipped serials available (requested {})",
-                build.work_order_id,
-                avail.len(),
-                units_usize
-            )));
-        }
-        avail
-    };
-
-    let policy = LedgerPolicy::new(ws.currency())
-        .with_writer(BOOKS_WRITER_ID)
-        .with_part(PartValuationConfig::new(
-            build.finished_part.clone(),
-            Unit::Ea,
-            ValuationMethod::Fifo,
-            InventoryClass::FinishedGoods,
-            ws.currency(),
-        ));
-
-    let mut total_cogs = Decimal::ZERO;
-    let mut je_ids = Vec::with_capacity(serials_to_ship.len());
-    for sn in &serials_to_ship {
-        let mut deliv = MovementRequest::sales_delivery(
-            ws.company().clone(),
-            PlantId::new(DEFAULT_PLANT),
-            StorageLocation::new(DEFAULT_STORAGE_LOCATION),
-            build.finished_part.clone(),
-            Qty::new(Decimal::ONE, Unit::Ea),
-            req.date,
-            format!("{ship_id}:{sn}"),
-        );
-        if !build.component_lot.as_str().is_empty() {
-            deliv.lot_id = Some(build.component_lot.clone());
-        }
-        deliv.serial_no = Some(SerialNo::new(sn.clone()));
-        let res = LedgerService::post_movement(ws.store(), &actor, &policy, deliv)?;
-        total_cogs += res.total_value.amount;
-        if let Some(j) = res.journal_entry {
-            je_ids.push(j.id);
-        }
-    }
-
-    let ship = BooksShipment {
-        shipment_id: ship_id.to_string(),
-        work_order_id: build.work_order_id,
-        date: req.date,
-        finished_part: build.finished_part,
-        revision: build.revision,
-        component_part: build.component_part,
-        component_lot: build.component_lot,
-        serials: serials_to_ship,
-        units_shipped: req.units,
-        total_cogs,
-        journal_entry_ids: je_ids,
-    };
-    let ev = EventEnvelope::new(
-        ws.company().clone(),
-        Some(PlantId::new(DEFAULT_PLANT)),
-        &actor.id,
-        BOOKS_WRITER_ID,
-        "books_shipment",
-        ship_id,
-        "books.shipment_recorded",
-        serde_json::to_value(&ship)?,
-    )
-    .with_occurred_at(date_to_utc(req.date));
-    ws.store().append(&[ev])?;
-    Ok(ship)
-}
-
-pub fn list_shipments(ws: &BooksWorkspace) -> ErpResult<Vec<BooksShipment>> {
-    let events = ws.store().query(&EventFilter {
-        company: Some(ws.company().clone()),
-        aggregate_type: Some("books_shipment".to_string()),
-        event_type: Some("books.shipment_recorded".to_string()),
-        ..Default::default()
-    })?;
-    let mut out = Vec::new();
-    for ev in events {
-        out.push(serde_json::from_value(ev.payload)?);
-    }
-    Ok(out)
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct InvoiceMetaPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1863,7 +1026,6 @@ struct InvoiceMetaPayload {
     customer_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     customer_document: Option<CustomerDocument>,
-    shipment_id: Option<String>,
     estimate_id: Option<String>,
     revenue_account: AccountCode,
     lines: Vec<InvoiceLineInput>,
@@ -2001,12 +1163,6 @@ fn prepare_invoice(
     if inv_id.is_empty() {
         return Err(ErpError::Validation("invoice_id must not be empty".into()));
     }
-    req.shipment_id = req
-        .shipment_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned);
     req.estimate_id = req
         .estimate_id
         .as_deref()
@@ -2355,7 +1511,6 @@ fn prepare_invoice(
             && existing.customer_id == req.customer_id.trim()
             && existing.customer_name == req.customer_name.trim()
             && existing.customer_document == req.customer_document
-            && existing.shipment_id == req.shipment_id
             && existing.estimate_id == req.estimate_id
             && existing.revenue_account == rev_acct
             && existing.lines == basic_lines
@@ -2378,41 +1533,6 @@ fn prepare_invoice(
             billed.invoice_id,
         )));
     }
-    if let Some(id) = req.shipment_id.as_deref() {
-        let delivery = list_shipments(ws)?
-            .into_iter()
-            .find(|s| s.shipment_id == id)
-            .ok_or_else(|| ErpError::NotFound(format!("shipment '{id}' not found")))?;
-        let mut quantity = Decimal::ZERO;
-        for line in req
-            .lines
-            .iter()
-            .filter(|line| !line.is_service && line.unit_price >= Decimal::ZERO)
-        {
-            let part = delivery.finished_part.as_str();
-            if !line.part_id.trim().is_empty() && line.part_id.trim() != part {
-                return Err(ErpError::Validation(format!(
-                    "shipment '{id}' contains '{part}', not '{}'",
-                    line.part_id
-                )));
-            }
-            quantity += line.quantity;
-        }
-        let billed: Decimal = prior
-            .iter()
-            .filter(|invoice| invoice.shipment_id.as_deref() == Some(id))
-            .flat_map(|invoice| &invoice.lines)
-            .filter(|line| !line.is_service && line.unit_price >= Decimal::ZERO)
-            .map(|line| line.quantity)
-            .sum();
-        if quantity.fract() != Decimal::ZERO || billed + quantity > delivery.units_shipped {
-            return Err(ErpError::Validation(format!(
-                "shipment '{id}' has {} units, {billed} already invoiced. Enter whole units within the remaining quantity.",
-                delivery.units_shipped
-            )));
-        }
-    }
-
     if let Some(sale) = &counter_sale {
         for (index, (line, item)) in tax_lines.iter_mut().zip(sale.items()).enumerate() {
             line.unit = item.unit;
@@ -2460,7 +1580,7 @@ fn prepare_invoice(
         payment_terms: if counter_sale.is_some() { "Paid at sale" } else { "Net 30" }.into(),
         payment_method: "AR".to_string(),
         payment_form: counter_sale.as_ref().map_or("card_or_transfer", |s| s.payment.label()).into(),
-        buyer_reference: req.customer_po.clone().or_else(|| req.shipment_id.clone()),
+        buyer_reference: req.customer_po.clone(),
         export_code: None,
         lines: tax_lines,
         subtotal,
@@ -2468,7 +1588,7 @@ fn prepare_invoice(
         withholding_total: Decimal::ZERO,
         grand_total,
         reference_po: req.customer_po.clone(),
-        reference_so: req.shipment_id.clone(),
+        reference_so: None,
         wbs_id: None,
         partner_company: None,
     };
@@ -2488,7 +1608,6 @@ fn prepare_invoice(
         customer_id: req.customer_id.trim().to_string(),
         customer_name: req.customer_name.trim().to_string(),
         customer_document: req.customer_document.clone(),
-        shipment_id: req.shipment_id.clone(),
         estimate_id: req.estimate_id.clone(),
         revenue_account: rev_acct.clone(),
         lines: basic_lines.clone(),
@@ -2569,7 +1688,6 @@ fn prepare_invoice(
         customer_id: req.customer_id.trim().to_string(),
         customer_name: req.customer_name.trim().to_string(),
         customer_document: req.customer_document,
-        shipment_id: req.shipment_id,
         estimate_id: req.estimate_id,
         revenue_account: rev_acct,
         lines: basic_lines,
@@ -2935,6 +2053,37 @@ pub fn record_customer_deposit(
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.deposits.record")?;
+    let deposit = prepare_customer_deposit(ws, &actor, req)?;
+    if !deposit.events.is_empty() {
+        ws.store().append_expected_all(&deposit.claims(), &deposit.events)?;
+    }
+    Ok(deposit.record)
+}
+
+/// A deposit ready to commit: its record, its journal and record events, and the streams that
+/// must still be at the versions it was prepared against. A deposit already recorded the same way
+/// comes back with no events.
+pub struct PreparedDeposit {
+    pub record: CustomerDepositRecord,
+    pub events: Vec<EventEnvelope>,
+    claims: Vec<(String, String, u64)>,
+}
+
+impl PreparedDeposit {
+    pub fn claims(&self) -> Vec<(&str, &str, u64)> {
+        self.claims
+            .iter()
+            .map(|(kind, id, version)| (kind.as_str(), id.as_str(), *version))
+            .collect()
+    }
+}
+
+/// Prepares a customer deposit without writing it, so an order award can commit it with the order.
+pub fn prepare_customer_deposit(
+    ws: &BooksWorkspace,
+    actor: &Actor,
+    req: RecordCustomerDepositRequest,
+) -> ErpResult<PreparedDeposit> {
     let dep_id = req.deposit_id.trim();
     if dep_id.is_empty() {
         return Err(ErpError::Validation("deposit_id must not be empty".into()));
@@ -2953,7 +2102,11 @@ pub fn record_customer_deposit(
             && existing.date == req.date
             && existing.customer_id == req.customer_id.trim()
         {
-            return Ok(existing);
+            return Ok(PreparedDeposit {
+                record: existing,
+                events: Vec::new(),
+                claims: Vec::new(),
+            });
         }
         return Err(ErpError::Validation(format!(
             "deposit_id '{dep_id}' already exists with different details"
@@ -3039,7 +2192,7 @@ pub fn record_customer_deposit(
         posted_by: actor.id.clone(),
     };
     let engine = build_finance_engine(ws)?;
-    let (posted, je_ev) = engine.prepare_journal(ws.store(), &actor, entry)?;
+    let (posted, je_ev) = engine.prepare_journal(ws.store(), actor, entry)?;
 
     let meta = CustomerDepositMetaPayload {
         deposit_id: dep_id.to_string(),
@@ -3070,9 +2223,9 @@ pub fn record_customer_deposit(
         serde_json::to_value(&meta)?,
     )
     .with_occurred_at(date_to_utc(req.date));
-    let mut expected = vec![
-        ("books_customer_deposit", dep_id, 0),
-        ("journal", je_id.as_str(), 0),
+    let mut claims = vec![
+        ("books_customer_deposit".to_string(), dep_id.to_string(), 0),
+        ("journal".to_string(), je_id.clone(), 0),
     ];
     if let Some(order) = meta.reference_order_id.as_deref() {
         let history = ws.store().query(&EventFilter {
@@ -3098,11 +2251,10 @@ pub fn record_customer_deposit(
                 "Order {order} is held for pickup. Take the full payment at the counter."
             )));
         }
-        expected.push(("so", order, history.len() as u64));
+        claims.push(("so".to_string(), order.to_string(), history.len() as u64));
     }
-    ws.store().append_expected_all(&expected, &[je_ev, meta_ev])?;
 
-    Ok(CustomerDepositRecord {
+    let record = CustomerDepositRecord {
         deposit_id: dep_id.to_string(),
         date: req.date,
         customer_id: meta.customer_id,
@@ -3118,6 +2270,11 @@ pub fn record_customer_deposit(
         description: desc,
         journal_entry_id: posted.entry.id,
         recognitions: Vec::new(),
+    };
+    Ok(PreparedDeposit {
+        record,
+        events: vec![je_ev, meta_ev],
+        claims,
     })
 }
 
@@ -3821,7 +2978,6 @@ pub fn list_customer_invoices(
             customer_id: m.customer_id,
             customer_name: m.customer_name,
             customer_document: m.customer_document,
-            shipment_id: m.shipment_id,
             estimate_id: m.estimate_id,
             revenue_account: m.revenue_account,
             lines: m.lines,
@@ -3874,7 +3030,6 @@ pub fn list_customer_invoices(
             customer_id: it.counterparty_tax_id,
             customer_name: it.counterparty_name,
             customer_document: None,
-            shipment_id: None,
             estimate_id: None,
             revenue_account: AccountCode::from(accounts::PRODUCT_REVENUE),
             lines: vec![],
@@ -3921,9 +3076,6 @@ pub fn list_customer_invoices(
 mod tests {
     use super::*;
     use crate::accounts::{OpeningBalanceLine, OpeningBalanceRequest, record_opening_balances};
-    use crate::purchasing::{
-        CreatePoRequest, ReceivePoRequest, create_purchase_order, receive_purchase_order,
-    };
     use crate::tax_payroll::{UpsertTaxProfileRequest, upsert_tax_profile};
     use crate::vault::CreateCompanyRequest;
     use bomcad_erp_core::Currency;
@@ -4008,7 +3160,6 @@ mod tests {
                 due_date: None,
                 customer_id: "C-OMAHA".into(),
                 customer_name: "Omaha Drone Club".into(),
-                shipment_id: None,
                 estimate_id: None,
                     customer_po: Some("PO-44".into()),
                 revenue_account: None,
@@ -4057,7 +3208,6 @@ mod tests {
                 due_date: None,
                 customer_id: "C-AMZ".into(),
                 customer_name: "Amazon Marketplace".into(),
-                shipment_id: None,
                 estimate_id: None,
                     customer_po: None,
                 revenue_account: None,
@@ -4092,64 +3242,46 @@ mod tests {
         assert!(inv_mkt.marketplace_facilitator);
         assert_eq!(inv_mkt.tax_amount, Decimal::ZERO);
 
-        // 2. Build 2 FG units ($80 each), ship 1, then run a $0.00 Warranty RMA Exchange
-        //    (defective unit -> 1340 Quarantine, replacement unit -> 1320 FG relieved to 5620 Warranty)!
-        create_purchase_order(
-            &ws,
-            CreatePoRequest {
-                po_id: "PO-PCB-1".into(),
-                date: d(2026, 6, 1),
-                vendor_id: "V-PCB".into(),
-                vendor_name: "Circuit Fab".into(),
-                part_id: "PCB-1".into(),
-                description: "Main PCB".into(),
-                quantity: dec("2"),
-                unit_price: dec("80.00"),
-                sign_off: owner(),
-            },
-        )
-        .unwrap();
-        receive_purchase_order(
-            &ws,
-            ReceivePoRequest {
-                receipt_id: "GR-PCB-1".into(),
-                po_id: "PO-PCB-1".into(),
-                date: d(2026, 6, 2),
-                lot_id: "LOT-PCB-1".into(),
-                quantity: dec("2"),
-                unit_cost: None,
-                sign_off: owner(),
-            },
-        )
-        .unwrap();
-        record_build(
-            &ws,
-            RecordBuildRequest {
-                work_order_id: "WO-DS-1".into(),
-                date: d(2026, 6, 3),
-                component_part: "PCB-1".into(),
-                component_lot: "LOT-PCB-1".into(),
-                finished_part: "DS-PRO".into(),
-                revision: "A".into(),
-                units: dec("2"),
-                component_qty_per_unit: dec("1"),
-                serials: vec!["SN-001".into(), "SN-002".into()],
-                sign_off: owner(),
-            },
-        )
-        .unwrap();
-        ship_goods(
-            &ws,
-            ShipGoodsRequest {
-                shipment_id: "SHIP-1".into(),
-                work_order_id: "WO-DS-1".into(),
-                date: d(2026, 6, 4),
-                units: dec("1"),
-                serials: vec!["SN-001".into()],
-                sign_off: owner(),
-            },
-        )
-        .unwrap();
+        // 2. Two sensors went on the shelf under their own serials at $80 each, and SN-001
+        //    shipped. It comes back for quarantine and SN-002 goes out as the no-charge
+        //    replacement, relieved to 5620 Warranty.
+        let shelf = LedgerPolicy::new(Currency::USD)
+            .with_writer(BOOKS_WRITER_ID)
+            .with_part(PartValuationConfig::new(
+                PartId::new("DS-PRO"),
+                Unit::Ea,
+                ValuationMethod::Fifo,
+                InventoryClass::FinishedGoods,
+                Currency::USD,
+            ));
+        let stocker = owner().require_confirmed(ws.company(), "stock").unwrap();
+        for serial in ["SN-001", "SN-002"] {
+            let mut received = MovementRequest::goods_receipt_po(
+                "DRIFT",
+                "DRIFT-01",
+                "MAIN",
+                "DS-PRO",
+                Qty::each(1),
+                dec("80.00"),
+                d(2026, 6, 3),
+                format!("GR-DS-1:{serial}"),
+            );
+            received.lot_id = Some(LotId::new("LOT-PCB-1"));
+            received.serial_no = Some(SerialNo::new(serial));
+            LedgerService::post_movement(ws.store(), &stocker, &shelf, received).unwrap();
+        }
+        let mut shipped = MovementRequest::sales_delivery(
+            ws.company().clone(),
+            PlantId::new("DRIFT-01"),
+            StorageLocation::new("MAIN"),
+            PartId::new("DS-PRO"),
+            Qty::each(1),
+            d(2026, 6, 4),
+            "SO-DS-1:SHP-1:SN-001".to_string(),
+        );
+        shipped.lot_id = Some(LotId::new("LOT-PCB-1"));
+        shipped.serial_no = Some(SerialNo::new("SN-001"));
+        LedgerService::post_movement(ws.store(), &stocker, &shelf, shipped).unwrap();
 
         let rma = record_warranty_rma_exchange(
             &ws,
@@ -4166,8 +3298,7 @@ mod tests {
                     destination: "quarantine".into(),
                     lot_id: Some("LOT-PCB-1".into()),
                     serial_no: Some("SN-001".into()),
-                    shipment_id: Some("SHIP-1".into()),
-                    unit_cost: None,
+                    unit_cost: Some(dec("80.00")),
                 }),
                 scrap_returned_unit: true,
                 replacement_part_id: Some("DS-PRO".into()),
@@ -4337,7 +3468,6 @@ mod tests {
             due_date: Some(d(2026, 6, 14)),
             customer_id: "CUST-MILL".into(),
             customer_name: "Cider Mill Buyer".into(),
-            shipment_id: None,
             estimate_id: None,
             revenue_account: Some("4000".into()),
             lines: vec![InvoiceLineInput {

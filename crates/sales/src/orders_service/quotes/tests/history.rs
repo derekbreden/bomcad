@@ -80,9 +80,9 @@ fn the_order_uses_the_buyers_po_and_terms_recorded_at_acceptance() {
         }}),
     )]).unwrap();
     let mut req = default_award_req();
-    assert!(award_quote(&db, caller, id, default_award_req()).is_err());
+    assert!(award_quote(&db, &books_dir(), caller, id, default_award_req()).is_err());
     req.customer_po = None;
-    let created = award_quote(&db, caller, id, req).unwrap();
+    let created = award_quote(&db, &books_dir(), caller, id, req).unwrap();
     let order = &created.data["sales_order_record"];
     assert_eq!(order["customer_po"], "PO-91");
     assert_eq!(order["payment_terms_days"], 14);
@@ -109,7 +109,7 @@ fn the_order_is_dated_the_day_the_customer_accepted() {
     )]).unwrap();
     let owner = Actor::system_admin("derek");
     let caller = SalesOrdersCaller { actor: &owner, is_agent: false };
-    let created = award_quote(&db, caller, id, AwardSalesQuoteRequest {
+    let created = award_quote(&db, &books_dir(), caller, id, AwardSalesQuoteRequest {
         utc_offset_minutes: Some(0),
         ..default_award_req()
     })

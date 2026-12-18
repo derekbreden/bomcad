@@ -160,7 +160,7 @@ fn rays_service_estimate_becomes_an_invoice_and_is_paid() {
     assert!(matches!(bill(&db, &directory, &ray, &id, "INV-RAY-2"), Err(SalesOrdersError::Conflict(_))));
     let mut award = default_award_req();
     award.selected_qty = FlexDec::Int(3);
-    let refused = award_quote(&db, caller, &id, award).expect_err("an invoiced quote cannot become an order");
+    let refused = award_quote(&db, directory.path(), caller, &id, award).expect_err("an invoiced quote cannot become an order");
     assert!(matches!(refused, SalesOrdersError::Conflict(ref m) if m.contains("INV-RAY-1")), "{refused:?}");
 
     let ws = open_books_workspace(&db, directory.path(), &CompanyCode::new("US01")).unwrap();
@@ -202,7 +202,7 @@ fn a_quote_that_became_an_order_cannot_also_be_invoiced() {
     let mut award = default_award_req();
     award.selected_qty = FlexDec::Int(2);
     award.customer_po = None;
-    award_quote(&db, caller, "QT-LABOR", award).unwrap();
+    award_quote(&db, directory.path(), caller, "QT-LABOR", award).unwrap();
     let refused = bill(&db, &directory, &owner, "QT-LABOR", "INV-LABOR").expect_err("an order bills its deliveries");
     assert!(matches!(refused, SalesOrdersError::Conflict(ref m) if m.contains("became order")), "{refused:?}");
 

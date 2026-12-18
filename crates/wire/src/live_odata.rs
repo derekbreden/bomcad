@@ -478,7 +478,7 @@ impl LiveODataProvider for TenantDbODataProvider {
             }
         }
 
-        // 3. Fallback for lightweight `po` rows in `proj_documents` (e.g. `books.po_created`)
+        // 3. Purchase orders known only as `proj_documents` rows, such as imported `po.created`
         for company in self.target_companies()? {
             for doc in self.db.query_documents(&company, Some("po"), None)? {
                 by_id
@@ -493,7 +493,7 @@ impl LiveODataProvider for TenantDbODataProvider {
     fn list_material_documents(&self) -> WireResult<Vec<MaterialDocumentHeaderEntity>> {
         let mut by_id: BTreeMap<String, MaterialDocumentHeaderEntity> = BTreeMap::new();
 
-        // 1. Live MATDOC `stock.*` events (MIGO 101, 261, 601, 301, 311, 551, 701/702, reversals)
+        // Each `stock.*` event is a material document (MIGO 101, 261, 601, 301, 311, 551, 701/702, reversals).
         let stock_events = self.db.query(&EventFilter {
             company: self.company_filter.clone(),
             aggregate_type: Some("stock".to_string()),
@@ -505,15 +505,6 @@ impl LiveODataProvider for TenantDbODataProvider {
             }
             if let Some(doc) = stock_event_to_material_doc(ev) {
                 by_id.insert(doc.material_document.clone(), doc);
-            }
-        }
-
-        // 2. Fallback for `books.po_received` receipt documents materialized in `proj_documents`
-        for company in self.target_companies()? {
-            for doc in self.db.query_documents(&company, Some("receipt"), None)? {
-                by_id
-                    .entry(doc.doc_id.clone())
-                    .or_insert_with(|| receipt_doc_to_material_doc(&doc));
             }
         }
 
@@ -1202,49 +1193,6 @@ fn stock_event_to_material_doc(ev: &EventEnvelope) -> Option<MaterialDocumentHea
         plant: header_plant,
         to_material_document_item: items,
     })
-}
-
-fn receipt_doc_to_material_doc(doc: &DocumentRow) -> MaterialDocumentHeaderEntity {
-    let payload: Value = serde_json::from_str(&doc.payload_json).unwrap_or(Value::Null);
-    let posting_date = doc
-        .doc_date
-        .as_deref()
-        .and_then(parse_ymd_opt)
-        .unwrap_or_else(|| Utc::now().date_naive());
-    let po_id = json_str(&payload, &["po_id"]).unwrap_or("").to_string();
-    let plant = json_str(&payload, &["plant", "plant_id"])
-        .unwrap_or("")
-        .to_string();
-    let total = Decimal::from_str(doc.total_str.trim()).unwrap_or(Decimal::ZERO);
-    let item = MaterialDocumentItemEntity {
-        material_document: doc.doc_id.clone(),
-        material_document_item: "0001".to_string(),
-        goods_movement_type: "101".to_string(),
-        material: json_str(&payload, &["part_id", "item_id"])
-            .unwrap_or("")
-            .to_string(),
-        plant: plant.clone(),
-        storage_location: json_str(&payload, &["storage_location", "sloc"])
-            .unwrap_or("RAW")
-            .to_string(),
-        quantity_in_entry_unit: json_decimal(&payload, &["qty", "quantity"]).unwrap_or(Decimal::ONE),
-        entry_unit: "EA".to_string(),
-        amount_in_company_currency: total.abs(),
-        company_code_currency: doc.currency.clone(),
-        debit_credit_code: "S".to_string(),
-        purchase_order: po_id.clone(),
-        manufacturing_order: String::new(),
-    };
-    MaterialDocumentHeaderEntity {
-        material_document: doc.doc_id.clone(),
-        material_document_year: posting_date.format("%Y").to_string(),
-        posting_date,
-        document_date: posting_date,
-        goods_movement_code: "01".to_string(),
-        reference_document: po_id,
-        plant,
-        to_material_document_item: vec![item],
-    }
 }
 
 fn sap_gm_code(bwart: &str) -> &'static str {

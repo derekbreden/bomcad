@@ -708,7 +708,6 @@ impl<'a> CounterCheckout<'a> {
             customer_id,
             customer_name,
             customer_po,
-            shipment_id: None,
             estimate_id: None,
             dimensions: None,
             revenue_account: None,

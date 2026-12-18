@@ -2,7 +2,7 @@ use super::*;
 use crate::orders_service::fulfillment::{RescheduleSalesOrderRequest, reschedule_order};
 use chrono::Duration;
 
-fn schedule_quote() -> TenantDb {
+fn schedule_quote() -> Arc<TenantDb> {
     let db = seed_quote_fixture("QT-BUILD");
     db.with_writer_tx(|tx| {
         let mut quote = MasterStore::get::<QuoteEstimateRecord>(tx, "QT-BUILD")?.unwrap();
@@ -41,6 +41,7 @@ fn order_date_at_the_desk_and_customer_date_reach_production_together() {
     let due = today + Duration::days(44);
     let result = award_quote(
         &db,
+        &books_dir(),
         caller,
         "QT-BUILD",
         AwardSalesQuoteRequest {
@@ -84,7 +85,7 @@ fn order_date_at_the_desk_and_customer_date_reach_production_together() {
             .data;
         assert_eq!(so.requested_date, Some(date));
         assert_eq!(so.lines[0].requested_date, Some(date));
-        let live = SalesOrder::replay_from_store_for_company(&db, &company, id).unwrap();
+        let live = SalesOrder::replay_from_store_for_company(db.as_ref(), &company, id).unwrap();
         assert_eq!(live.requested_delivery_date, date);
     };
     check(due);
@@ -124,6 +125,7 @@ fn an_invalid_build_window_leaves_the_quote_available() {
     for (start, due) in [(0, -1), (2, 1), (-1, 5)] {
         let err = award_quote(
             &db,
+            &books_dir(),
             caller,
             "QT-BUILD",
             AwardSalesQuoteRequest {
@@ -177,7 +179,7 @@ fn every_line_the_shop_makes_gets_its_own_work_order() {
     .unwrap();
     let owner = Actor::system_admin("derek");
     let caller = SalesOrdersCaller { actor: &owner, is_agent: false };
-    let result = award_quote(&db, caller, "QT-LINES", AwardSalesQuoteRequest {
+    let result = award_quote(&db, &books_dir(), caller, "QT-LINES", AwardSalesQuoteRequest {
         create_work_order: true,
         ..default_award_req()
     })

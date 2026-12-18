@@ -364,10 +364,27 @@ fn stage_shipment(
         (PlantId, PartId, StockBucket),
         BTreeMap<StorageLocation, LotBalances>,
     > = BTreeMap::new();
+    // Units on the shelf under their own serial numbers, oldest serial first.
+    let mut serialized: BTreeMap<
+        (PlantId, PartId, StockBucket, StorageLocation, Option<LotId>),
+        Vec<SerialNo>,
+    > = BTreeMap::new();
     for pos in ledger.positions() {
         let avail = pos.available();
         if avail <= Decimal::ZERO {
             continue;
+        }
+        if let Some(serial) = &pos.key.serial_no {
+            serialized
+                .entry((
+                    pos.key.plant.clone(),
+                    pos.key.part_id.clone(),
+                    pos.key.bucket.clone(),
+                    pos.key.storage_location.clone(),
+                    pos.key.lot_id.clone(),
+                ))
+                .or_default()
+                .push(serial.clone());
         }
         *stock
             .entry((
@@ -455,9 +472,35 @@ fn stage_shipment(
                 .unwrap_or_else(|| StorageLocation::new("MAIN"))
         };
 
+        let mut serial_nos: Vec<SerialNo> = l.serial_nos.iter().map(SerialNo::new).collect();
         if let (Some(line), Some(locations)) = (stocked, warehouses) {
             let lots = locations.entry(resolved_sloc.clone()).or_default();
             let available = lots.get(&line_lot).copied().unwrap_or_default();
+            let bucket = match &line.wbs_id {
+                Some(wbs) => StockBucket::ProjectQStock(wbs.clone()),
+                None => StockBucket::Unrestricted,
+            };
+            let units = serialized
+                .entry((
+                    line_plant.clone(),
+                    line.part_id.clone(),
+                    bucket,
+                    resolved_sloc.clone(),
+                    line_lot.clone(),
+                ))
+                .or_default();
+            let loose = available - Decimal::from(units.len());
+            // Units that went on the shelf by serial ship by serial: the oldest first, unless the
+            // order names them or loose stock covers the line.
+            if serial_nos.is_empty()
+                && ship_qty > loose
+                && ship_qty.fract().is_zero()
+                && Decimal::from(units.len()) >= ship_qty
+            {
+                units.sort();
+                let count = ship_qty.normalize().to_string().parse::<usize>().unwrap_or_default();
+                serial_nos = units.drain(..count).collect();
+            }
             if ship_qty > available {
                 let part = &line.part_id;
                 let number = line.line_no;
@@ -493,7 +536,7 @@ fn stage_shipment(
             quantity: ship_qty,
             storage_location: resolved_sloc,
             lot_id: line_lot,
-            serial_nos: l.serial_nos.iter().map(SerialNo::new).collect(),
+            serial_nos,
             source_bucket: None,
             consume_reservation: false,
         };

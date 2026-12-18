@@ -40,12 +40,12 @@ use crate::banking::{
     suggest_statement_categorizations, unmatch_statement_line, upsert_payee_rule,
 };
 use crate::builds_sales::{
-    CreateInvoiceV4Request, RecordBuildV2Request,
+    CreateInvoiceV4Request,
     RecordCustomerCreditV3Request, RecordCustomerPaymentV2Request, create_customer_invoice_v4,
-    create_payment_link, list_builds, list_customer_deposits,
-    list_customer_invoices, list_shipments, list_stock, record_build,
+    create_payment_link, list_customer_deposits,
+    list_customer_invoices, list_stock,
     record_customer_credit_v3, record_customer_deposit, record_customer_payment,
-    record_processor_payout, record_warranty_rma_exchange, recognize_customer_deposit, ship_goods,
+    record_processor_payout, record_warranty_rma_exchange, recognize_customer_deposit,
 };
 use crate::checks::{
     WriteCheckV2Request, build_voucher_check_doc, list_checks, next_check_number, render_check_pdf,
@@ -63,14 +63,13 @@ use crate::export_zip::{
 };
 use crate::pdf::render_invoice_pdf;
 use crate::purchasing::{
-    CreatePoV3Request, PayBillV2Request, ReceivePoV2Request, create_purchase_order_v3,
-    list_goods_receipts, list_purchase_orders, list_vendor_bills, pay_vendor_bill_v2,
-    receive_purchase_order, record_vendor_bill_submission, record_vendor_credit,
+    PayBillV2Request, list_vendor_bills, pay_vendor_bill_v2, record_vendor_bill_submission,
+    record_vendor_credit,
 };
 use crate::receipts::{approve_receipt, ingest_receipt, list_receipts};
 use crate::reports::{
-    PostManualJournalV2Request, close_month, dimension_profit_and_loss, evaluate_future_quote,
-    financial_statements, list_closed_periods, list_future_quotes, list_journal_entries,
+    PostManualJournalV2Request, close_month, dimension_profit_and_loss,
+    financial_statements, list_closed_periods, list_journal_entries,
     lock_tax_year, owner_dashboard, post_manual_journal_v2, reopen_month, reverse_journal,
 };
 use crate::tax_payroll::{
@@ -95,12 +94,8 @@ pub fn is_read_only_books_op(op: &str) -> bool {
             | "books.accounts.list"
             | "books.journal.list"
             | "books.cash.plan"
-            | "books.po.list"
-            | "books.receipts_po.list"
             | "books.bills.list"
-            | "books.builds.list"
             | "books.stock.list"
-            | "books.shipments.list"
             | "books.invoices.pdf"
             | "books.invoices.list"
             | "books.deposits.list"
@@ -146,7 +141,6 @@ pub fn is_read_only_books_op(op: &str) -> bool {
             | "books.reports.dimension_pnl"
             | "books.periods.list_closed"
             | "books.period.list_closed"
-            | "books.quote.list"
             | "books.export.accountant_zip"
             | "books.ag.grain.bins"
             | "books.ag.grain.bins.list"
@@ -252,14 +246,6 @@ pub fn dispatch_json_with_workspace(
             post_ws::<PostManualJournalV2Request, _>(ws, &params, post_manual_journal_v2)
         }
         "books.journal.reverse" => post_ws(ws, &params, reverse_journal),
-        "books.po.create" | "books.po.upsert" => {
-            post_ws::<CreatePoV3Request, _>(ws, &params, create_purchase_order_v3)
-        }
-        "books.po.list" => to_val(list_purchase_orders(ws)?),
-        "books.po.receive" => post_ws(ws, &params, |ws, r: ReceivePoV2Request| {
-            receive_purchase_order(ws, r)
-        }),
-        "books.receipts_po.list" => to_val(list_goods_receipts(ws)?),
         "books.bills.record" => post_ws(ws, &params, record_vendor_bill_submission),
         "books.bills.pay" => post_ws::<PayBillV2Request, _>(ws, &params, pay_vendor_bill_v2),
         "books.bills.credit" => post_ws(ws, &params, record_vendor_credit),
@@ -267,16 +253,10 @@ pub fn dispatch_json_with_workspace(
             let as_of = opt_date(&params, "as_of")?.unwrap_or_else(today_utc);
             to_val(list_vendor_bills(ws, as_of)?)
         }
-        "books.builds.record" => post_ws(ws, &params, |ws, r: RecordBuildV2Request| {
-            record_build(ws, r)
-        }),
-        "books.builds.list" => to_val(list_builds(ws)?),
         "books.stock.list" => {
             let as_of = opt_date(&params, "as_of")?.unwrap_or(NaiveDate::MAX);
             to_val(list_stock(ws, as_of)?)
         }
-        "books.shipments.record" => post_ws(ws, &params, ship_goods),
-        "books.shipments.list" => to_val(list_shipments(ws)?),
         "books.invoices.create" => {
             post_ws::<CreateInvoiceV4Request, _>(ws, &params, create_customer_invoice_v4)
         }
@@ -586,8 +566,6 @@ pub fn dispatch_json_with_workspace(
                 })?;
             to_val(dimension_profit_and_loss(ws, from, to, basis, dim_key)?)
         }
-        "books.quote.compare" => post_ws(ws, &params, evaluate_future_quote),
-        "books.quote.list" => to_val(list_future_quotes(ws)?),
         "books.period.close" => post_ws(ws, &params, close_month),
         "books.period.reopen" => post_ws(ws, &params, reopen_month),
         "books.periods.list_closed" | "books.period.list_closed" => {

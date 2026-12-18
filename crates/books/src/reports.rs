@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use bomcad_erp_core::{
     AccountCode, AccountType, Checkpoint, CostCenter, Currency, DimensionTags, ErpError, ErpResult,
-    EventEnvelope, EventFilter, EventId, EventStore, FiscalPeriod, JournalEntry, JournalLine,
+    EventFilter, EventId, EventStore, FiscalPeriod, JournalEntry, JournalLine,
     PeriodStatus, WbsId, accounts,
 };
 use bomcad_finance::{
@@ -31,20 +31,13 @@ use crate::banking::{
     active_paper_reconciliations_for_account, list_statement_lines, reconciliation_status,
 };
 use crate::builds_sales::{
-    BooksBuildRecord, BooksInvoice, BooksShipment, BooksStockReport, CustomerInvoicesReport,
-    list_builds, list_customer_invoices, list_shipments, list_stock,
+    BooksStockReport, CustomerInvoicesReport, list_customer_invoices, list_stock,
 };
 use crate::checks::{CheckStatus, VoidCheckRequest, list_checks, void_check};
 use crate::crm_service::list_service_customers;
-use crate::purchasing::{
-    BooksGoodsReceipt, BooksPurchaseOrder, VendorBillsReport, list_goods_receipts,
-    list_purchase_orders, list_vendor_bills,
-};
+use crate::purchasing::{VendorBillsReport, list_vendor_bills};
 use crate::receipts::{ReceiptRecord, list_receipts};
-use crate::types::{
-    AccountingBasis, ActionSignOff, BOOKS_WRITER_ID, EvidenceRef, date_to_utc, de_decimal_flex,
-    de_opt_decimal_flex, fmt_money_2, round_ccy,
-};
+use crate::types::{AccountingBasis, ActionSignOff, de_opt_decimal_flex, fmt_money_2, round_ccy};
 use crate::vault::{BooksWorkspace, VaultSummary};
 
 /// Multi-bank indirect cash flow reconciling across ALL `AccountRole::Bank` accounts (not just `1100`).
@@ -230,92 +223,6 @@ pub struct BooksFinancialStatements {
     pub balance_sheet_classification: Option<ClassifiedBalanceSheet>,
 }
 
-/// End-to-end hardware margin trace linking part, lot, work order, revision, serials, shipment & invoice.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BuildSaleMarginTrace {
-    pub work_order_id: String,
-    pub revision: String,
-    pub component_part: String,
-    pub component_lot: String,
-    pub finished_part: String,
-    pub serials: Vec<String>,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub units_built: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub actual_unit_cost: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub units_shipped: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub actual_cogs: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub invoiced_revenue: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub gross_profit: Decimal,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gross_margin_pct: Option<String>,
-    pub invoice_ids: Vec<String>,
-    pub shipment_ids: Vec<String>,
-    pub evidence: Vec<EvidenceRef>,
-}
-
-/// Isolated next-design / future quote cost comparison (NEVER mutates posted history or inventory).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FutureQuoteRequest {
-    pub proposal_id: String,
-    pub date: NaiveDate,
-    pub baseline_work_order_id: String,
-    pub proposed_revision: String,
-    pub proposed_part_id: String,
-    #[serde(deserialize_with = "de_decimal_flex")]
-    pub planned_units: Decimal,
-    #[serde(deserialize_with = "de_decimal_flex")]
-    pub proposed_unit_price: Decimal,
-    /// Optional explicit fit-check status (`"verified"`, `"unverified"`, `"blocked"`).
-    #[serde(default = "default_unverified")]
-    pub physical_fit_status: String,
-    #[serde(default)]
-    pub notes: String,
-    #[serde(default)]
-    pub sign_off: ActionSignOff,
-}
-
-fn default_unverified() -> String {
-    "unverified".to_string()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FutureQuoteComparison {
-    pub proposal_id: String,
-    pub date: NaiveDate,
-    pub baseline_work_order_id: String,
-    pub baseline_revision: String,
-    pub proposed_revision: String,
-    pub proposed_part_id: String,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub planned_units: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub baseline_actual_unit_cost: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub proposed_unit_price: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub baseline_cost_for_planned_units: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub proposed_cost_for_planned_units: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub possible_savings: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub historical_closed_gross_profit: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub historical_closed_net_income: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub change_to_historical_profit: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub existing_stock_value_unchanged: Decimal,
-    pub physical_fit_status: String,
-    pub uncertainties: Vec<String>,
-    pub posted_to_ledger: bool,
-}
-
 /// Request to close an accounting month (verifies Trial Balance & reconciled statements first).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloseMonthRequest {
@@ -342,8 +249,8 @@ pub struct MonthCloseReport {
     pub statements: BooksFinancialStatements,
 }
 
-/// Complete owner-facing dashboard covering the 5 Books areas (`Review`, `Money Out`, `Money In`,
-/// `Builds & Margin`, `Close & Vault`) for both Web and native Mac clients.
+/// The owner's snapshot of the books: statements, bills, invoices, stock, bank reconciliations
+/// and what waits for review.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnerDashboard {
     pub as_of: NaiveDate,
@@ -351,15 +258,9 @@ pub struct OwnerDashboard {
     pub period_status: PeriodStatus,
     pub statements: BooksFinancialStatements,
     pub accounts: Vec<BooksAccount>,
-    pub purchase_orders: Vec<BooksPurchaseOrder>,
-    pub goods_receipts: Vec<BooksGoodsReceipt>,
     pub vendor_bills: VendorBillsReport,
     pub customer_invoices: CustomerInvoicesReport,
-    pub builds: Vec<BooksBuildRecord>,
-    pub shipments: Vec<BooksShipment>,
     pub stock: BooksStockReport,
-    pub margin_traces: Vec<BuildSaleMarginTrace>,
-    pub future_quotes: Vec<FutureQuoteComparison>,
     pub reconciliations: Vec<ReconciliationReport>,
     pub unmatched_statement_lines: Vec<BankStatementLineView>,
     pub receipts_inbox: Vec<ReceiptRecord>,
@@ -4434,123 +4335,6 @@ pub fn reopen_month(
     })
 }
 
-/// Evaluates an isolated future revision quote against an actual historical work order without
-/// modifying posted inventory, journals, or closed-period profit.
-pub fn evaluate_future_quote(
-    ws: &BooksWorkspace,
-    req: FutureQuoteRequest,
-) -> ErpResult<FutureQuoteComparison> {
-    let actor = req
-        .sign_off
-        .require_confirmed(ws.company(), "books.quote.compare")?;
-    let prop_id = req.proposal_id.trim();
-    if prop_id.is_empty() {
-        return Err(ErpError::Validation("proposal_id must not be empty".into()));
-    }
-    if req.planned_units <= Decimal::ZERO || req.proposed_unit_price <= Decimal::ZERO {
-        return Err(ErpError::Validation(
-            "planned_units and proposed_unit_price must be positive".into(),
-        ));
-    }
-
-    let build = list_builds(ws)?
-        .into_iter()
-        .find(|b| b.work_order_id == req.baseline_work_order_id.trim())
-        .ok_or_else(|| {
-            ErpError::NotFound(format!(
-                "baseline work order '{}' not found",
-                req.baseline_work_order_id
-            ))
-        })?;
-
-    // Capture historical financials BEFORE & AFTER to prove zero mutation!
-    let hist_period = FiscalPeriod::from_date(build.date);
-    let hist_start = NaiveDate::from_ymd_opt(hist_period.year, hist_period.period as u32, 1)
-        .unwrap_or(build.date);
-    let hist_end = bomcad_finance::period_end_date(hist_period)?;
-    let before_stmts = financial_statements(ws, hist_start, hist_end, AccountingBasis::Accrual)?;
-    let before_stock = list_stock(ws, hist_end)?;
-
-    let ccy = ws.currency();
-    let prop_unit = round_ccy(req.proposed_unit_price, ccy);
-    let baseline_cost = round_ccy(build.actual_unit_cost * req.planned_units, ccy);
-    let proposed_cost = round_ccy(prop_unit * req.planned_units, ccy);
-    let possible_savings = baseline_cost - proposed_cost;
-
-    let mut uncertainties = vec![
-        format!(
-            "Physical fit status is '{}': verify clearance and mounting compatibility in Bomcad Fit before ordering.",
-            req.physical_fit_status
-        ),
-        "Assumes comparable reliability, flow/performance specs, warranty rate, and zero added tooling, assembly labor, or scrap.".to_string(),
-        format!(
-            "Applies ONLY to the next {} planned units ({}); existing on-hand stock ({}) and historical {} profit ({}) remain untouched.",
-            req.planned_units,
-            req.proposed_revision,
-            fmt_money_2(before_stock.total_stock_value),
-            hist_period.key(),
-            fmt_money_2(before_stmts.income_statement.net_income)
-        ),
-    ];
-    if !req.notes.trim().is_empty() {
-        uncertainties.push(format!("Owner note: {}", req.notes.trim()));
-    }
-
-    let comparison = FutureQuoteComparison {
-        proposal_id: prop_id.to_string(),
-        date: req.date,
-        baseline_work_order_id: build.work_order_id.clone(),
-        baseline_revision: build.revision.clone(),
-        proposed_revision: req.proposed_revision.trim().to_string(),
-        proposed_part_id: req.proposed_part_id.trim().to_string(),
-        planned_units: req.planned_units,
-        baseline_actual_unit_cost: build.actual_unit_cost,
-        proposed_unit_price: prop_unit,
-        baseline_cost_for_planned_units: baseline_cost,
-        proposed_cost_for_planned_units: proposed_cost,
-        possible_savings,
-        historical_closed_gross_profit: before_stmts.income_statement.gross_margin,
-        historical_closed_net_income: before_stmts.income_statement.net_income,
-        change_to_historical_profit: Decimal::ZERO,
-        existing_stock_value_unchanged: before_stock.total_stock_value,
-        physical_fit_status: req.physical_fit_status.clone(),
-        uncertainties,
-        posted_to_ledger: false,
-    };
-
-    // Persist proposal as an isolated non-GL event (`books_quote_proposal`) so it never touches GL or stock!
-    let ev = EventEnvelope::new(
-        ws.company().clone(),
-        None,
-        &actor.id,
-        BOOKS_WRITER_ID,
-        "books_quote_proposal",
-        prop_id,
-        "books.future_quote_recorded",
-        serde_json::to_value(&comparison)?,
-    )
-    .with_occurred_at(date_to_utc(req.date));
-    ws.store().append(&[ev])?;
-
-    Ok(comparison)
-}
-
-pub fn list_future_quotes(ws: &BooksWorkspace) -> ErpResult<Vec<FutureQuoteComparison>> {
-    let events = ws.store().query(&EventFilter {
-        company: Some(ws.company().clone()),
-        aggregate_type: Some("books_quote_proposal".to_string()),
-        event_type: Some("books.future_quote_recorded".to_string()),
-        ..Default::default()
-    })?;
-    let mut map: BTreeMap<String, FutureQuoteComparison> = BTreeMap::new();
-    for ev in events {
-        if let Ok(q) = serde_json::from_value::<FutureQuoteComparison>(ev.payload) {
-            map.insert(q.proposal_id.clone(), q);
-        }
-    }
-    Ok(map.into_values().collect())
-}
-
 /// Closes an accounting month after verifying balanced Trial Balance and zero bank reconciliation differences.
 pub fn close_month(ws: &BooksWorkspace, req: CloseMonthRequest) -> ErpResult<MonthCloseReport> {
     let actor = req
@@ -4723,100 +4507,10 @@ pub fn owner_dashboard(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<Owner
     let period_status = engine.period_status(ws.store(), ws.company(), period)?;
     let statements = financial_statements(ws, month_start, as_of, AccountingBasis::Accrual)?;
     let accounts = list_accounts(ws, as_of)?;
-    let purchase_orders = list_purchase_orders(ws)?;
-    let goods_receipts = list_goods_receipts(ws)?;
     let vendor_bills = list_vendor_bills(ws, as_of)?;
     let customer_invoices = list_customer_invoices(ws, as_of)?;
-    let mut builds = list_builds(ws)?;
-    builds.retain(|build| build.date <= as_of);
-    let mut shipments = list_shipments(ws)?;
-    shipments.retain(|shipment| shipment.date <= as_of);
     let stock = list_stock(ws, as_of)?;
-    let future_quotes = list_future_quotes(ws)?;
     let receipts_inbox = list_receipts(ws)?;
-
-    // Build end-to-end hardware margin traces (`Build -> Shipment -> Invoice -> Gross Margin`).
-    let mut margin_traces = Vec::new();
-    for b in &builds {
-        let rel_ships: Vec<&BooksShipment> = shipments
-            .iter()
-            .filter(|s| s.work_order_id == b.work_order_id)
-            .collect();
-        let ship_ids: Vec<String> = rel_ships.iter().map(|s| s.shipment_id.clone()).collect();
-        let units_shipped: Decimal = rel_ships.iter().map(|s| s.units_shipped).sum();
-        let actual_cogs: Decimal = rel_ships.iter().map(|s| s.total_cogs).sum();
-
-        let rel_invs: Vec<&BooksInvoice> = customer_invoices
-            .invoices
-            .iter()
-            .filter(|inv| {
-                inv.shipment_id
-                    .as_ref()
-                    .is_some_and(|sid| ship_ids.contains(sid))
-            })
-            .collect();
-        let inv_ids: Vec<String> = rel_invs.iter().map(|i| i.invoice_id.clone()).collect();
-        let invoiced_revenue: Decimal = rel_invs.iter().map(|i| i.subtotal).sum();
-        let gross_profit = invoiced_revenue - actual_cogs;
-        let gross_margin_pct = if invoiced_revenue.is_zero() {
-            None
-        } else {
-            let pct = (gross_profit / invoiced_revenue * Decimal::from(100))
-                .round_dp_with_strategy(2, RoundingStrategy::MidpointNearestEven);
-            Some(format!("{pct:.2}%"))
-        };
-
-        let mut evidence = vec![EvidenceRef {
-            kind: "build".to_string(),
-            id: b.work_order_id.clone(),
-            label: format!(
-                "Build {} · {} rev {} · lot {} @ ${}",
-                b.work_order_id,
-                b.component_part.as_str(),
-                b.revision,
-                b.component_lot.as_str(),
-                fmt_money_2(b.actual_unit_cost)
-            ),
-            attachment_id: None,
-            journal_entry_id: Some(b.issue_journal_id.clone()),
-            part_id: Some(b.component_part.as_str().to_string()),
-            lot_id: Some(b.component_lot.as_str().to_string()),
-            serial_no: b.serials.first().cloned(),
-            date: Some(b.date),
-        }];
-        for inv in &rel_invs {
-            evidence.push(EvidenceRef {
-                kind: "invoice".to_string(),
-                id: inv.invoice_id.clone(),
-                label: format!("Invoice {} ({})", inv.invoice_id, inv.customer_name),
-                attachment_id: None,
-                journal_entry_id: Some(inv.journal_entry_id.clone()),
-                part_id: Some(b.finished_part.as_str().to_string()),
-                lot_id: Some(b.component_lot.as_str().to_string()),
-                serial_no: None,
-                date: Some(inv.date),
-            });
-        }
-
-        margin_traces.push(BuildSaleMarginTrace {
-            work_order_id: b.work_order_id.clone(),
-            revision: b.revision.clone(),
-            component_part: b.component_part.as_str().to_string(),
-            component_lot: b.component_lot.as_str().to_string(),
-            finished_part: b.finished_part.as_str().to_string(),
-            serials: b.serials.clone(),
-            units_built: b.units_built,
-            actual_unit_cost: b.actual_unit_cost,
-            units_shipped,
-            actual_cogs,
-            invoiced_revenue,
-            gross_profit,
-            gross_margin_pct,
-            invoice_ids: inv_ids,
-            shipment_ids: ship_ids,
-            evidence,
-        });
-    }
 
     // Reconciliations and unmatched statement lines across all Bank/Credit Card accounts.
     let mut reconciliations = Vec::new();
@@ -4892,15 +4586,9 @@ pub fn owner_dashboard(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<Owner
         period_status,
         statements,
         accounts,
-        purchase_orders,
-        goods_receipts,
         vendor_bills,
         customer_invoices,
-        builds,
-        shipments,
         stock,
-        margin_traces,
-        future_quotes,
         reconciliations,
         unmatched_statement_lines,
         receipts_inbox,
@@ -4919,21 +4607,16 @@ mod tests {
         record_opening_balances, record_transfer, set_account_active,
     };
     use crate::builds_sales::{
-        BuildComponentInput, CreateInvoiceV2Request,
-        InvoiceLineV2, ProcessorPayoutRequest, ProcessorSettlementItem, RecordBuildV2Request,
+        CreateInvoiceV2Request, InvoiceLineV2, ProcessorPayoutRequest, ProcessorSettlementItem,
         RecordCustomerCreditV2Request, RecordCustomerPaymentV2Request, RmaRestockInput,
-        ShipGoodsRequest, create_customer_invoice,
-        record_build, record_customer_credit, record_customer_payment, record_processor_payout,
-        ship_goods,
+        create_customer_invoice, record_customer_credit, record_customer_payment,
+        record_processor_payout,
     };
     use crate::dispatch::dispatch_json;
     use crate::purchasing::{
-        BillLineInput, CreatePoV2Request, LandedCostChargeInput, PayBillRequest, PoLineInput,
-        ReceivePoLineInput, ReceivePoV2Request, RecordBillV2Request, create_purchase_order,
-        pay_vendor_bill, receive_purchase_order, record_vendor_bill,
+        BillLineInput, PayBillRequest, RecordBillV2Request, pay_vendor_bill, record_vendor_bill,
     };
     use crate::vault::CreateCompanyRequest;
-    use bomcad_erp_core::Unit;
     use serde_json::json;
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
@@ -5162,7 +4845,6 @@ mod tests {
                 due_date: Some(d(2026, 4, 7)),
                 customer_id: "C-CARGILL".into(),
                 customer_name: "Cargill Grain".into(),
-                shipment_id: None,
                 estimate_id: None,
                 customer_po: Some("TICKET-8841".into()),
                 revenue_account: None,
@@ -5432,7 +5114,7 @@ mod tests {
     }
 
     #[test]
-    fn landed_cost_and_margin_survive_quantity_breaks_returns_and_reopening() {
+    fn invoices_payments_returns_and_reopening_survive_together() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = new_vault(tmp.path(), "SHOP2", "Precision Shop & Service LLC");
 
@@ -5472,195 +5154,6 @@ mod tests {
             Some(AccountCode::from("6350"))
         );
 
-        // 2. Multi-line 6-dp PO ($1.333333/in bar stock + PCB) + Landed Cost capitalization -> 2110 == 0.00!
-        create_purchase_order(
-            &ws,
-            CreatePoV2Request {
-                po_id: "PO-MULTI-1".into(),
-                date: d(2026, 5, 1),
-                vendor_id: "V-METAL".into(),
-                vendor_name: "OnlineMetals & JLCPCB".into(),
-                part_id: String::new(),
-                description: "Bar stock & PCBs".into(),
-                quantity: None,
-                unit_price: None,
-                unit: None,
-                lines: vec![
-                    PoLineInput {
-                        part_id: "AL-6061-BAR".into(),
-                        description: "12-ft 6061 bar stock (144 in)".into(),
-                        quantity: dec("144"),
-                        unit_cost: dec("1.333333"),
-                        unit: Unit::In,
-                        line_no: Some(1),
-                    },
-                    PoLineInput {
-                        part_id: "PCB-REV2".into(),
-                        description: "Main controller PCB".into(),
-                        quantity: dec("10"),
-                        unit_cost: dec("10.80"),
-                        unit: Unit::Ea,
-                        line_no: Some(2),
-                    },
-                ],
-                sign_off: owner(),
-            },
-        )
-        .unwrap();
-        // Goods total = 192.00 + 108.00 = 300.00; Landed cost (DHL + tariff) = 60.00 -> Total 360.00!
-        let rec = receive_purchase_order(
-            &ws,
-            ReceivePoV2Request {
-                receipt_id: "REC-MULTI-1".into(),
-                po_id: "PO-MULTI-1".into(),
-                date: d(2026, 5, 3),
-                lot_id: String::new(),
-                quantity: None,
-                unit_cost: None,
-                unit: None,
-                lines: vec![
-                    ReceivePoLineInput {
-                        part_id: "AL-6061-BAR".into(),
-                        lot_id: "HEAT-A1".into(),
-                        quantity: dec("144"),
-                        unit_cost: None,
-                        unit: None,
-                    },
-                    ReceivePoLineInput {
-                        part_id: "PCB-REV2".into(),
-                        lot_id: "JLC-L1".into(),
-                        quantity: dec("10"),
-                        unit_cost: None,
-                        unit: None,
-                    },
-                ],
-                landed_cost_charges: vec![
-                    LandedCostChargeInput {
-                        description: "DHL Air Freight".into(),
-                        amount: dec("25.00"),
-                        clearing_account: None,
-                        allocation_method: None,
-                    },
-                    LandedCostChargeInput {
-                        description: "US Customs Tariff".into(),
-                        amount: dec("35.00"),
-                        clearing_account: None,
-                        allocation_method: None,
-                    },
-                ],
-                sign_off: owner(),
-            },
-        )
-        .unwrap();
-        assert_eq!(rec.goods_cost, dec("300.00"));
-        assert_eq!(rec.landed_cost_total, dec("60.00"));
-        assert_eq!(rec.total_cost, dec("360.00"));
-
-        // Match goods bill ($300) + DHL/tariff bill ($60.05 with $0.05 variance -> swept to 5100 PPV!)
-        record_vendor_bill(
-            &ws,
-            RecordBillV2Request {
-                bill_id: "BILL-GOODS".into(),
-                date: d(2026, 5, 4),
-                due_date: None,
-                vendor_id: "V-METAL".into(),
-                vendor_name: "OnlineMetals & JLCPCB".into(),
-                printed_reference: "INV-300".into(),
-                receipt_id: Some("REC-MULTI-1".into()),
-                offset_account: None,
-                description: "Goods".into(),
-                amount: Some(dec("300.00")),
-                lines: vec![],
-                dimensions: None,
-                final_receipt_match: false,
-                attachment_id: None,
-                sign_off: owner(),
-            },
-        )
-        .unwrap();
-        record_vendor_bill(
-            &ws,
-            RecordBillV2Request {
-                bill_id: "BILL-DHL".into(),
-                date: d(2026, 5, 4),
-                due_date: None,
-                vendor_id: "V-DHL".into(),
-                vendor_name: "DHL Express".into(),
-                printed_reference: "DHL-60".into(),
-                receipt_id: Some("REC-MULTI-1".into()),
-                offset_account: None,
-                description: "Freight & Tariff".into(),
-                amount: Some(dec("60.05")),
-                lines: vec![],
-                dimensions: None,
-                final_receipt_match: true,
-                attachment_id: None,
-                sign_off: owner(),
-            },
-        )
-        .unwrap();
-
-        let stmts_po = financial_statements(&ws, d(2026, 5, 1), d(2026, 5, 31), AccountingBasis::Accrual).unwrap();
-        assert_eq!(stmts_po.receipt_clearing_balance, dec("0.00"), "2110 GR/IR must reconcile to 0.00!");
-        assert_eq!(stmts_po.income_statement.purchase_price_variance, dec("0.05"));
-
-        // 3. Multi-component BOM build (bar stock in inches + PCB) + labor + overhead + outside process + scrap!
-        //    Build 4 good units + 1 scrap unit = 5 started (uses 5*6=30 in bar + 5 PCBs).
-        let build = record_build(
-            &ws,
-            RecordBuildV2Request {
-                work_order_id: "WO-BRACKET-1".into(),
-                date: d(2026, 5, 6),
-                component_part: String::new(),
-                component_lot: String::new(),
-                components: vec![
-                    BuildComponentInput {
-                        part_id: "AL-6061-BAR".into(),
-                        lot_id: Some("HEAT-A1".into()),
-                        qty_per_unit: dec("6"),
-                        unit: Some(Unit::In),
-                    },
-                    BuildComponentInput {
-                        part_id: "PCB-REV2".into(),
-                        lot_id: Some("JLC-L1".into()),
-                        qty_per_unit: dec("1"),
-                        unit: Some(Unit::Ea),
-                    },
-                ],
-                finished_part: "GIZMO-PRO".into(),
-                revision: "R2".into(),
-                units: dec("4"),
-                component_qty_per_unit: dec("1"),
-                serials: vec!["G01".into(), "G02".into(), "G03".into(), "G04".into()],
-                labor_cost: Some(dec("120.00")),
-                overhead_cost: Some(dec("40.00")),
-                outside_process_cost: Some(dec("60.00")),
-                scrap_qty: Some(dec("1")),
-                sign_off: owner(),
-            },
-        )
-        .unwrap();
-        assert_eq!(build.components.len(), 2);
-        assert!(build.scrap_cost > Decimal::ZERO);
-        assert!(build.total_build_cost > build.total_material_cost);
-        let stock_after_build = list_stock(&ws, d(2026, 5, 31)).unwrap();
-        assert!(stock_after_build.reconciles_to_gl);
-        assert_eq!(stock_after_build.total_wip_value, dec("0.00"));
-
-        // Ship 2 units
-        let ship = ship_goods(
-            &ws,
-            ShipGoodsRequest {
-                shipment_id: "SH-G1".into(),
-                work_order_id: "WO-BRACKET-1".into(),
-                date: d(2026, 5, 8),
-                units: dec("2"),
-                serials: vec!["G01".into(), "G02".into()],
-                sign_off: owner(),
-            },
-        )
-        .unwrap();
-
         // 4. Two invoices to one customer, the second mixing product and NRE.
         let inv1 = create_customer_invoice(
             &ws,
@@ -5670,7 +5163,6 @@ mod tests {
                 due_date: None,
                 customer_id: "C-AERO".into(),
                 customer_name: "Aero Robotics".into(),
-                shipment_id: None,
                 estimate_id: None,
                 customer_po: Some("PO-AERO-77".into()),
                 revenue_account: None,
@@ -5703,7 +5195,6 @@ mod tests {
                 due_date: None,
                 customer_id: "C-AERO".into(),
                 customer_name: "Aero Robotics".into(),
-                shipment_id: Some(ship.shipment_id.clone()),
                 estimate_id: None,
                 customer_po: Some("PO-AERO-77".into()),
                 revenue_account: None,
@@ -5774,8 +5265,7 @@ mod tests {
                     destination: "quarantine".into(),
                     lot_id: Some("HEAT-A1".into()),
                     serial_no: Some("G01".into()),
-                    shipment_id: Some(ship.shipment_id.clone()),
-                    unit_cost: None,
+                    unit_cost: Some(dec("80.00")),
                 }),
                 refund_from_account: Some("1100".into()),
                 sign_off: owner(),
@@ -7821,7 +7311,6 @@ mod tests {
                 due_date: Some(d(2026, 1, 20)),
                 customer_id: "C-ELEV".into(),
                 customer_name: "Heartland Elevator".into(),
-                shipment_id: None,
                 estimate_id: None,
                 customer_po: None,
                 revenue_account: None,
@@ -7992,7 +7481,6 @@ mod tests {
                 due_date: Some(d(2026, 8, 5)),
                 customer_id: "C-ELEV".into(),
                 customer_name: "Heartland Elevator".into(),
-                shipment_id: None,
                 estimate_id: None,
                 customer_po: None,
                 revenue_account: None,
@@ -8519,7 +8007,6 @@ mod tests {
                 due_date: Some(d(2026, 4, 15)),
                 customer_id: "C-MARKET".into(),
                 customer_name: "Lakeside Market".into(),
-                shipment_id: None,
                 estimate_id: None,
                 revenue_account: Some("4120".into()),
                 lines: vec![InvoiceLineInput {

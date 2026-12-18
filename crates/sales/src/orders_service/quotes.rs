@@ -17,18 +17,22 @@ pub use lifecycle::{
 };
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
 
 use bomcad_docs_pdf::{
     PartyAddress, QtyBreakTier as PdfQtyBreakTier, QuoteKind, QuoteLineItem, QuotePdfDoc,
     QuotePricing, quote::QuoteState, render_quote_pdf,
 };
+use bomcad_books::finance_service::{FinanceCaller, caller_sign_off, open_books_workspace};
+use bomcad_books::{RecordCustomerDepositRequest, prepare_customer_deposit};
 use bomcad_erp_core::calendar::business_date;
 use bomcad_erp_core::{
-    Actor, Authorizer, CompanyCode, CustomerId, ErpError, ErpResult, EventEnvelope, EventFilter, EventStore,
-    FiscalPeriod, InMemoryEventStore, JournalEntry, JournalLine, PartId, Permission, PlantId, Qty, Revision, Unit,
+    Actor, Authorizer, CompanyCode, CustomerId, ErpError, ErpResult, EventEnvelope, EventFilter,
+    EventStore, InMemoryEventStore, PartId, Permission, PlantId, Qty, Revision, Unit,
 };
 use bomcad_ledger::inventory_service::{
-    FlexDec, append_journal_entries_to_db, company_currency, default_plant_for_company,
+    FlexDec, company_currency, default_plant_for_company,
     enforce_read, enforce_write, enforce_write_any, list_all_master, parse_date_opt,
     resolve_company_code,
 };
@@ -510,11 +514,13 @@ pub fn create_quote(
 /// every other line the shop makes, and optionally posts a customer deposit
 /// (`Dr 1100 Cash / Cr 2400 Unearned Revenue`).
 pub fn award_quote(
-    db: &TenantDb,
+    tenant: &Arc<TenantDb>,
+    tenant_dir: &Path,
     caller: SalesOrdersCaller<'_>,
     quote_id: &str,
     mut req: AwardSalesQuoteRequest,
 ) -> SalesOrdersResult<SalesOrdersOutcome> {
+    let db: &TenantDb = tenant;
     let lc = caller.as_ledger_caller();
     let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
     enforce_write_any(lc, &company, None, PERMS_WRITE_OR_CANCEL_SALES)?;
@@ -1013,52 +1019,49 @@ pub fn award_quote(
     );
     staged.append(&[crm_converted_ev])?;
 
-    let mut deposit_json = Value::Null;
-    if let Some((pct, dep_amt)) = deposit_plan {
-        let dep_seq = db.next_sequence(&format!("DEP-{}", company.as_str()))?;
-        let dep_id = format!("DEP-{}-{dep_seq:04}", today.format("%Y"));
-        let je = JournalEntry {
-            id: format!("JE-{dep_id}"),
-            company: company.clone(),
-            posting_date: today,
-            document_date: today,
-            period: FiscalPeriod::from_date(today),
-            reference: format!("QUOTE-AWARD:{}:{}", quote.id, so_id),
-            source_event_id: None,
-            reverses_entry_id: None,
-            posted_by: caller.actor.id.clone(),
-            lines: vec![
-                JournalLine::debit(
-                    "1100",
-                    dep_amt,
-                    currency,
-                    format!(
+    // A deposit taken at award is a Books deposit on the order, committed with it.
+    let deposit = match deposit_plan {
+        Some((pct, dep_amt)) => {
+            let dep_seq = db.next_sequence(&format!("DEP-{}", company.as_str()))?;
+            let books = open_books_workspace(tenant, tenant_dir, &company)
+                .map_err(|e| SalesOrdersError::Internal(e.to_string()))?;
+            let sign_off = caller_sign_off(FinanceCaller {
+                actor: caller.actor,
+                display_name: &caller.actor.display_name,
+                is_agent: caller.is_agent,
+            });
+            Some(prepare_customer_deposit(
+                &books,
+                caller.actor,
+                RecordCustomerDepositRequest {
+                    deposit_id: format!("DEP-{}-{dep_seq:04}", today.format("%Y")),
+                    date: today,
+                    customer_id: customer.id.as_str().to_string(),
+                    customer_name: customer.name.clone(),
+                    amount: dep_amt,
+                    deposit_account: "1100".to_string(),
+                    deferred_revenue_account: None,
+                    target_revenue_account: None,
+                    reference_order_id: Some(so_id.clone()),
+                    description: format!(
                         "Customer deposit ({pct}%) on quote {} / SO {}",
                         quote.id, so_id
                     ),
-                ),
-                JournalLine::credit(
-                    "2400",
-                    dep_amt,
-                    currency,
-                    format!("Unearned customer deposit ({pct}%) on SO {}", so_id),
-                ),
-            ],
-        };
-        append_journal_entries_to_db(
-            &staged,
-            &caller.actor.id,
-            "sales-award",
-            Some(&plant),
-            std::slice::from_ref(&je),
-        )?;
-        deposit_json = json!({
-            "deposit_id": dep_id,
-            "amount": dep_amt.to_string(),
-            "account": "2400",
-            "journal_entry": je,
-        });
-    }
+                    dimensions: None,
+                    sign_off,
+                },
+            )?)
+        }
+        None => None,
+    };
+    let deposit_json = deposit.as_ref().map_or(Value::Null, |d| {
+        json!({
+            "deposit_id": d.record.deposit_id,
+            "amount": d.record.original_amount.to_string(),
+            "account": d.record.deferred_revenue_account,
+            "journal_entry_id": d.record.journal_entry_id,
+        })
+    });
 
     let events = staged.query(&EventFilter::default())?;
     db.with_writer_tx(|tx| {
@@ -1083,7 +1086,13 @@ pub fn award_quote(
         for (_, wo_rec) in &prepared_wo_bundle {
             MasterStore::create(tx, wo_rec)?;
         }
-        TenantDb::append_expected_in_tx(tx, &[("so", &so_id, 0)], &events)?;
+        let mut claims = vec![("so", so_id.as_str(), 0)];
+        let mut committed = events.clone();
+        if let Some(deposit) = &deposit {
+            claims.extend(deposit.claims());
+            committed.extend(deposit.events.iter().cloned());
+        }
+        TenantDb::append_expected_in_tx(tx, &claims, &committed)?;
         Ok(())
     })
     .map_err(|e| match e {
@@ -1349,7 +1358,12 @@ mod tests {
         assert_eq!(production_unit_price(&option), Decimal::from(20));
     }
 
-    fn seed_quote_fixture(quote_id: &str) -> TenantDb {
+    /// Where a test company keeps its Books attachments.
+    fn books_dir() -> std::path::PathBuf {
+        std::env::temp_dir().join("bomcad-sales-quote-tests")
+    }
+
+    fn seed_quote_fixture(quote_id: &str) -> Arc<TenantDb> {
         let db = TenantDb::open_in_memory().expect("in-memory tenant db");
         let plant: PlantRecord = serde_json::from_value(json!({
             "plant_id": "P100",
@@ -1406,7 +1420,7 @@ mod tests {
             Ok(())
         })
         .expect("seed quote fixture");
-        db
+        Arc::new(db)
     }
 
     #[test]
@@ -1429,10 +1443,10 @@ mod tests {
         assert!(saved.data["quote"]["lines"][0]["configuration_json"].get("pickup_hold").is_none());
         let mut award = default_award_req();
         award.plant = Some("P200".into());
-        assert!(award_quote(&db, caller, "QT-VALVE", award).is_err());
+        assert!(award_quote(&db, &books_dir(), caller, "QT-VALVE", award).is_err());
         let mut award = default_award_req();
         award.plant = None;
-        let result = award_quote(&db, caller, "QT-VALVE", award).unwrap();
+        let result = award_quote(&db, &books_dir(), caller, "QT-VALVE", award).unwrap();
         let order = &result.data["sales_order_record"];
         assert_eq!(order["requested_date"], (business_date(Utc::now(), None) + chrono::Duration::days(8)).to_string());
         let line = &order["lines"][0];
@@ -1442,7 +1456,7 @@ mod tests {
         assert!(line["configuration_json"].get("pickup_hold").is_none());
         assert_eq!(line["configuration_json"]["selections"]["seal_kit"], "Viton");
         assert_eq!(order["plant_id"], "P100");
-        let (stored, _) = super::super::ensure_so_in_event_store(&db, &db, &rep, &"US01".into(), order["id"].as_str().unwrap()).unwrap();
+        let (stored, _) = super::super::ensure_so_in_event_store(&db, db.as_ref(), &rep, &"US01".into(), order["id"].as_str().unwrap()).unwrap();
         assert!(stored.lines[0].promised_date.is_none());
     }
 
@@ -1466,6 +1480,7 @@ mod tests {
 
         let err = award_quote(
             &db,
+            &books_dir(),
             SalesOrdersCaller {
                 actor: &sales_rep,
                 is_agent: false,
@@ -1495,6 +1510,7 @@ mod tests {
         // SalesRep succeeds when awarding with zero deposit.
         let rep_ok = award_quote(
             &db,
+            &books_dir(),
             SalesOrdersCaller {
                 actor: &sales_rep,
                 is_agent: false,
@@ -1513,6 +1529,7 @@ mod tests {
         let db2 = seed_quote_fixture("QT-DEP-SOD-2");
         let acct_ok = award_quote(
             &db2,
+            &books_dir(),
             SalesOrdersCaller {
                 actor: &accountant,
                 is_agent: false,
@@ -1603,7 +1620,7 @@ mod tests {
             actor: &rep,
             is_agent: false,
         };
-        let err = award_quote(&db, caller, "QT-DECLINED", default_award_req())
+        let err = award_quote(&db, &books_dir(), caller, "QT-DECLINED", default_award_req())
             .expect_err("a declined quote cannot be awarded");
         assert!(matches!(err, SalesOrdersError::Conflict(_)), "{err:?}");
     }
@@ -1640,7 +1657,7 @@ mod tests {
         };
 
         for qid in ["QT-LAPSED", "QT-CRM-EXP"] {
-            let err = award_quote(&db, caller, qid, default_award_req())
+            let err = award_quote(&db, &books_dir(), caller, qid, default_award_req())
                 .expect_err("expired quote cannot be awarded");
             assert!(
                 matches!(err, SalesOrdersError::Validation(ref m) if m.contains("expired")),
@@ -1734,7 +1751,7 @@ mod tests {
         let mut req = default_award_req();
         req.create_work_order = true;
 
-        let err = award_quote(&db, caller, "QT-MMSTA-WO", req)
+        let err = award_quote(&db, &books_dir(), caller, "QT-MMSTA-WO", req)
             .expect_err("mmsta 02 item blocks award with work order");
         assert!(
             matches!(
@@ -1780,7 +1797,7 @@ mod tests {
             is_agent: false,
         };
 
-        let first = award_quote(&db, caller, "QT-DOUBLE-1", default_award_req())
+        let first = award_quote(&db, &books_dir(), caller, "QT-DOUBLE-1", default_award_req())
             .expect("initial award succeeds");
         assert_eq!(first.data["sales_order_record"]["payment_terms_days"], 0);
         let so_id = first.data["sales_order_record"]["id"]
@@ -1812,7 +1829,7 @@ mod tests {
             .len();
 
         // Direct second award is rejected with Conflict.
-        let second_err = award_quote(&db, caller, "QT-DOUBLE-1", default_award_req())
+        let second_err = award_quote(&db, &books_dir(), caller, "QT-DOUBLE-1", default_award_req())
             .expect_err("double award fails");
         assert!(
             matches!(second_err, SalesOrdersError::Conflict(ref m) if m.contains(&so_id)),
@@ -1829,7 +1846,7 @@ mod tests {
         })
         .expect("reset status");
 
-        let tampered_err = award_quote(&db, caller, "QT-DOUBLE-1", default_award_req())
+        let tampered_err = award_quote(&db, &books_dir(), caller, "QT-DOUBLE-1", default_award_req())
             .expect_err("quote with converted_so_id rejects re-award");
         assert!(
             matches!(tampered_err, SalesOrdersError::Conflict(_)),
@@ -1846,7 +1863,7 @@ mod tests {
         })
         .expect("clear converted_so_id");
 
-        let crm_blocked_err = award_quote(&db, caller, "QT-DOUBLE-1", default_award_req())
+        let crm_blocked_err = award_quote(&db, &books_dir(), caller, "QT-DOUBLE-1", default_award_req())
             .expect_err("the recorded conversion blocks re-award");
         assert!(
             matches!(crm_blocked_err, SalesOrdersError::Conflict(_)),

@@ -788,7 +788,7 @@ fn erp_configure_and_reconcile_tools_run_end_to_end() {
 }
 
 /// Helper seeding a realistic Books vault at `vault_dir` using the live `bomcad_books::dispatch_json`
-/// engine (opening cash, bank statement + payee rule, PO + 6-dp bar stock receipt, vendor bill,
+/// engine (opening cash, bank statement + payee rule, 6-dp bar stock on hand, vendor bill,
 /// customer invoice, dimension-tagged journal, 1099 ACH vs excluded card payments, and recurring
 /// service route + visit).
 fn seed_rich_books_vault(vault_dir: &Path, company_code: &str) {
@@ -825,33 +825,35 @@ fn seed_rich_books_vault(vault_dir: &Path, company_code: &str) {
         }),
     );
 
-    // 2. PO + Goods Receipt for 6061 aluminum bar stock (144 in @ $1.333333/in = $192.00)
-    call_books(
-        "books.po.create",
-        json!({
-            "po_id": "PO-BAR-01",
-            "date": "2026-04-02",
-            "vendor_id": "V-METALS",
-            "vendor_name": "Midwest Metals",
-            "part_id": "6061-BAR-12FT",
-            "description": "6061-T6 Round Bar 12ft",
-            "quantity": "144",
-            "unit_price": "1.333333",
-            "unit": "in",
-            "confirmed": true
-        }),
-    );
-    call_books(
-        "books.po.receive",
-        json!({
-            "receipt_id": "GR-BAR-01",
-            "po_id": "PO-BAR-01",
-            "date": "2026-04-05",
-            "quantity": "144",
-            "lot_id": "LOT-BAR-REM-01",
-            "confirmed": true
-        }),
-    );
+    // 2. 144 in of 6061 aluminum bar stock received at $1.333333/in ($192.00).
+    {
+        use bomcad_erp_core::{Actor, Currency, LotId, PartId, Qty, Unit};
+        use bomcad_ledger::{
+            InventoryClass, LedgerPolicy, LedgerService, MovementRequest, PartValuationConfig,
+            ValuationMethod,
+        };
+        let ws = bomcad_books::BooksWorkspace::open(vault_dir).expect("open seeded vault");
+        let policy = LedgerPolicy::new(Currency::USD).with_part(PartValuationConfig::new(
+            PartId::new("6061-BAR-12FT"),
+            Unit::In,
+            ValuationMethod::Fifo,
+            InventoryClass::Raw,
+            Currency::USD,
+        ));
+        let mut bar = MovementRequest::goods_receipt_po(
+            company_code,
+            format!("{company_code}-01"),
+            "MAIN",
+            "6061-BAR-12FT",
+            Qty::new(rust_decimal::Decimal::from(144), Unit::In),
+            "1.333333".parse().unwrap(),
+            chrono::NaiveDate::from_ymd_opt(2026, 4, 5).unwrap(),
+            "GR-BAR-01",
+        );
+        bar.lot_id = Some(LotId::new("LOT-BAR-REM-01"));
+        LedgerService::post_movement(ws.store(), &Actor::system_admin("owner"), &policy, bar)
+            .expect("receive bar stock");
+    }
 
     // 3. Multi-line vendor bill (open AP)
     call_books(
@@ -1490,33 +1492,45 @@ fn all_eight_propose_tools_validate_fail_closed_and_stage_into_tenant_db() {
     assert_eq!(p_po["proposal"]["payload"]["grand_total"], "240.00");
     assert_eq!(p_po["proposal"]["payload"]["lines"][0]["effective_landed_unit_cost_6dp"], "1.666667");
 
-    // ---- 6. propose_build (fail-closed self-cycle & stock shortage, then valid multi-component build) ----
-    let bad_cycle = kit.refused(
+    // ---- 6. propose_build (refuses an unknown part and a serial list short of the units, then stages) ----
+    db.with_writer_tx(|tx| {
+        bomcad_master::MasterStore::init_schema(tx)?;
+        bomcad_master::MasterStore::create(
+            tx,
+            &test_item_record(
+                "US01",
+                "PM-0001",
+                "Pump Mount Assembly",
+                bomcad_master::ItemKind::Manufactured,
+                bomcad_erp_core::Unit::Ea,
+                rust_decimal::Decimal::from(120),
+            ),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let unknown = kit.refused(
         "propose_build",
         json!({
             "tenant_dir": tenant_str,
-            "work_order_id": "WO-BAD",
+            "finished_part": "PM-9999",
+            "date": "2026-04-22",
+            "units": 2
+        }),
+    );
+    assert!(unknown.contains("WO-PART-404"), "{unknown}");
+
+    let short_serials = kit.refused(
+        "propose_build",
+        json!({
+            "tenant_dir": tenant_str,
             "finished_part": "PM-0001",
             "date": "2026-04-22",
             "units": 2,
-            "components": [{ "part_id": "PM-0001", "qty_per_unit": 1 }]
+            "serials": ["SN-PM-001"]
         }),
     );
-    assert!(bad_cycle.contains("WO-BOM-CYCLE-422"), "{bad_cycle}");
-
-    let bad_shortage = kit.refused(
-        "propose_build",
-        json!({
-            "tenant_dir": tenant_str,
-            "work_order_id": "WO-SHORT",
-            "finished_part": "PM-0001",
-            "date": "2026-04-22",
-            "units": 20,
-            "require_stock_available": true,
-            "components": [{ "part_id": "6061-BAR-12FT", "qty_per_unit": 10 }]
-        }),
-    );
-    assert!(bad_shortage.contains("WO-STK-409"), "{bad_shortage}");
+    assert!(short_serials.contains("WO-SER-422"), "{short_serials}");
 
     let p_build = kit.ok(
         "propose_build",
@@ -1528,16 +1542,12 @@ fn all_eight_propose_tools_validate_fail_closed_and_stage_into_tenant_db() {
             "plant": "US-01",
             "date": "2026-04-22",
             "units": 2,
-            "labor_cost": 180.00,
-            "overhead_cost": 95.00,
-            "scrap_qty": 0.5,
-            "serials": ["SN-PM-001", "SN-PM-002"],
-            "require_stock_available": true,
-            "components": [{ "part_id": "6061-BAR-12FT", "qty_per_unit": 12, "unit": "in", "scrap_pct": 5 }]
+            "serials": ["SN-PM-001", "SN-PM-002"]
         }),
     );
     assert_eq!(p_build["proposal"]["area"], "operations");
     assert_eq!(p_build["proposal"]["verification"]["passed"], true);
+    assert_eq!(p_build["proposal"]["payload"]["serials"], json!(["SN-PM-001", "SN-PM-002"]));
 
     // ---- 7. propose_journal (MUST FAIL CLOSED ON UNBALANCED JOURNAL + 1300 INVENTORY CONTROL!) ----
     let count_before_unbalanced = db.query_proposals(&CompanyCode::new("US01"), None).unwrap().len();
@@ -1739,17 +1749,19 @@ fn test_item_record(
 
 #[test]
 fn v2_mcp_propose_stage_and_execute_all_eight_on_single_tenant_db() {
-    use std::str::FromStr;
     use std::sync::Arc;
     use bomcad_books::{
-        AccountingBasis, ActionSignOff, BooksWorkspace, CreatePoV2Request, ImportStatementRequest,
-        OpeningBalanceLine, OpeningBalanceRequest, PoLineInput, ReceivePoRequest, StatementFormat,
-        create_purchase_order, financial_statements, import_statement, list_vendor_bills,
-        receive_purchase_order, record_opening_balances,
+        AccountingBasis, ActionSignOff, BooksWorkspace, ImportStatementRequest, OpeningBalanceLine,
+        OpeningBalanceRequest, StatementFormat, financial_statements, import_statement,
+        list_vendor_bills, record_opening_balances,
     };
+    use bomcad_ledger::StockLedger;
+    use bomcad_procure::service::ProcureCaller;
+    use bomcad_procure::service::orders::create_po;
+    use bomcad_procure::service::receipts::receive_po;
     use bomcad_copilots::ProposalBus;
     use bomcad_erp_core::contracts::ProposalStatus;
-    use bomcad_erp_core::{Actor, CompanyCode, PartId, PlantId, Revision, Role, Unit};
+    use bomcad_erp_core::{Actor, CompanyCode, PartId, PlantId, Revision, Role, SerialNo, Unit};
     use bomcad_master::{BomLineRecord, BomRecord, BusinessProfile, ItemKind, MasterStore};
     use bomcad_platform_db::TenantDb;
     use chrono::NaiveDate;
@@ -1779,6 +1791,17 @@ fn v2_mcp_propose_stage_and_execute_all_eight_on_single_tenant_db() {
                 ItemKind::Manufactured,
                 Unit::Ea,
                 Decimal::from(120),
+            ),
+        )?;
+        MasterStore::create(
+            conn,
+            &test_item_record(
+                "US01",
+                "6061-BAR-12FT",
+                "6061-T6 2x2 Bar 12ft",
+                ItemKind::Purchased,
+                Unit::In,
+                "1.333333".parse().unwrap(),
             ),
         )?;
         MasterStore::create(
@@ -1849,42 +1872,34 @@ fn v2_mcp_propose_stage_and_execute_all_eight_on_single_tenant_db() {
     )
     .unwrap();
 
-    // Receive 144 in of 6061-BAR-12FT @ $1.333333/in via real Books PO + receipt in TenantDb!
-    create_purchase_order(
-        &ws,
-        CreatePoV2Request {
-            po_id: "PO-SEED-BAR".into(),
-            date: NaiveDate::from_ymd_opt(2026, 4, 1).unwrap(),
-            vendor_id: "V-METALS".into(),
-            vendor_name: "Midwest Metals".into(),
-            part_id: String::new(),
-            description: String::new(),
-            quantity: None,
-            unit_price: None,
-            unit: None,
-            lines: vec![PoLineInput {
-                part_id: "6061-BAR-12FT".into(),
-                description: "6061-T6 2x2 Bar 12ft".into(),
-                quantity: Decimal::from(144),
-                unit: Unit::In,
-                unit_cost: Decimal::from_str("1.333333").unwrap(),
-                line_no: Some(1),
-            }],
-            sign_off: so.clone(),
-        },
+    // Procurement buys and receives 144 in of 6061-BAR-12FT at $1.333333/in at US-01.
+    let buyer = Actor::system_admin("derek");
+    let procure = ProcureCaller {
+        actor: &buyer,
+        display_name: "Derek",
+        is_agent: false,
+    };
+    create_po(
+        &db,
+        procure,
+        serde_json::from_value(json!({
+            "id": "PO-SEED-BAR", "company": "US01", "plant_id": "US-01", "vendor_id": "V-METALS",
+            "order_date": "2026-04-01",
+            "lines": [{ "line_no": 1, "item_id": "6061-BAR-12FT", "description": "6061-T6 2x2 Bar 12ft",
+                "qty_ordered": "144", "unit": "in", "unit_cost": "1.333333" }]
+        }))
+        .unwrap(),
     )
     .unwrap();
-    receive_purchase_order(
-        &ws,
-        ReceivePoRequest {
-            receipt_id: "GR-SEED-BAR".into(),
-            po_id: "PO-SEED-BAR".into(),
-            date: NaiveDate::from_ymd_opt(2026, 4, 5).unwrap(),
-            lot_id: "LOT-6061-01".into(),
-            quantity: Decimal::from(144),
-            unit_cost: Some(Decimal::from_str("1.333333").unwrap()),
-            sign_off: so.clone(),
-        },
+    receive_po(
+        &db,
+        procure,
+        "PO-SEED-BAR",
+        serde_json::from_value(json!({
+            "company": "US01", "receipt_id": "GR-SEED-BAR", "posting_date": "2026-04-05",
+            "lines": [{ "po_line_no": 1, "quantity_received": "144", "lot_id": "LOT-6061-01" }]
+        }))
+        .unwrap(),
     )
     .unwrap();
 
@@ -2036,22 +2051,18 @@ fn v2_mcp_propose_stage_and_execute_all_eight_on_single_tenant_db() {
         }),
     );
 
-    // BOM Build matching ProposalKind::Build -> executes real record_build!
+    // A build of two pump mounts: approval creates WO-PM-001 and completes it under two serials.
     let p_build = kit.ok(
         "propose_build",
         json!({
             "tenant_dir": tenant_str,
-            "work_order_id": "WO-V2-001",
+            "work_order_id": "WO-PM-001",
             "finished_part": "PM-0001",
             "revision": "A",
             "plant": "US-01",
             "date": "2026-04-22",
             "units": 2,
-            "labor_cost": 180.00,
-            "overhead_cost": 90.00,
-            "serials": ["SN-V2-01", "SN-V2-02"],
-            "require_stock_available": true,
-            "components": [{ "part_id": "6061-BAR-12FT", "qty_per_unit": 12, "unit": "in", "lot_id": "LOT-6061-01" }]
+            "serials": ["SN-PM-01", "SN-PM-02"]
         }),
     );
 
@@ -2114,6 +2125,19 @@ fn v2_mcp_propose_stage_and_execute_all_eight_on_single_tenant_db() {
             .unwrap_or_else(|e| panic!("execute_on_tenant failed for {pid}: {e}"));
         assert_eq!(executed.status, ProposalStatus::Executed, "failed executing {pid}");
     }
+
+    // Each pump mount is on the shelf under its serial, built from 24 in of the bar.
+    let ledger = StockLedger::project(db.as_ref(), &CompanyCode::new("US01")).unwrap();
+    for serial in ["SN-PM-01", "SN-PM-02"] {
+        let unit = ledger.active_serial_position(&SerialNo::new(serial)).expect("built under its serial");
+        assert_eq!(unit.key.part_id, PartId::new("PM-0001"));
+    }
+    let bar: Decimal = ledger
+        .non_zero_positions()
+        .filter(|pos| pos.key.part_id.as_str() == "6061-BAR-12FT")
+        .map(|pos| pos.on_hand)
+        .sum();
+    assert_eq!(bar, Decimal::from(120));
 
     // Verify Vendor Bill posted EXACT $225.00 (NOT $22,500.00!).
     let bills = list_vendor_bills(&ws, NaiveDate::from_ymd_opt(2026, 12, 31).unwrap()).unwrap();

@@ -98,7 +98,6 @@ const activityLabels = {
 };
 interface RichInvoiceRow extends Omit<DemoInvoice, "status"> {
   status: DemoInvoice["status"] | (typeof invoiceStatuses)[keyof typeof invoiceStatuses];
-  shipmentId?: string;
   counterSale?: CounterSale;
   returnedUnit?: string;
   paid?: string;
@@ -214,7 +213,6 @@ function formatInvoiceSource(inv: Record<string, unknown>, invoiceId: string): s
   if (inv.counter_sale) return "Counter sale";
   if (inv.visit_id) return "Job " + inv.visit_id;
   if (inv.estimate_id) return "Estimate";
-  if (inv.shipment_id) return "Shipment";
   if (Array.isArray(inv.lines) && inv.lines.length && inv.lines.every(line => line.is_service)) return "Service";
   if (invoiceId.toUpperCase().startsWith("BATCH-") || inv.batch_id) return "Batch";
   const revAcct = String(inv.revenue_account ?? "").trim();
@@ -254,7 +252,6 @@ export function extractLiveInvoices(raw: unknown): RichInvoiceRow[] | null {
       source: status === "Exchanged" ? "Warranty exchange" : parseDecimal(total) < 0 ? "Credit memo" : formatInvoiceSource(inv, id),
       counterSale: inv.counter_sale as CounterSale | undefined,
       returnedUnit: typeof inv.returned_unit === "string" ? inv.returned_unit : undefined,
-      shipmentId: typeof inv.shipment_id === "string" ? inv.shipment_id : undefined,
       paid: inv.amount_paid != null ? String(inv.amount_paid) : undefined,
       credited: inv.amount_credited != null ? String(inv.amount_credited) : undefined,
       lines: Array.isArray(inv.lines) ? inv.lines : undefined,
@@ -850,7 +847,6 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
               id: inv.id,
               issueDate: inv.issueDate,
               taxAmount: inv.taxAmount,
-              shipmentId: inv.shipmentId,
               counterSale: inv.counterSale,
               customerId: inv.customerId,
               customer: inv.customer,

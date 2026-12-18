@@ -78,9 +78,10 @@ Appearance (`light`/`dark`), density (`comfortable`/`dense`), PDF previews, file
 
 Books opens in a dedicated window scoped to a private per-company folder (**Company** menu to open,
 switch recent companies, or create a new company). Its five sidebar destinations are **Review**,
-**Money out**, **Money in**, **Banking**, and **Builds & close**, rendered by the same unified
-`web/app` host over the in-process `/api/*` bridge. Parts referenced in builds link directly
-back to the corresponding Engineering project in native 3D.
+**Money out**, **Money in**, **Banking**, and **Assets, loans & tax** (fixed assets and
+depreciation, loans, payroll liabilities and sales tax), rendered by the same unified `web/app`
+host over the in-process `/api/*` bridge. Purchase orders, receipts and builds are Operations
+records: Money out makes and receives purchase orders with the same drawers Purchasing uses.
 
 ## The stage
 

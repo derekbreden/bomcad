@@ -8,6 +8,7 @@ use super::*;
 use crate::accounts::{BooksAccount, account_input, prepare_account};
 use bomcad_erp_core::{Actor, EventId, InMemoryEventStore};
 use bomcad_finance::FinanceEngine;
+use bomcad_ledger::inventory_service::default_plant_for_company;
 use bomcad_master::ItemRecord;
 use bomcad_platform_db::TenantDb;
 use sha2::{Digest, Sha256};
@@ -23,6 +24,15 @@ pub fn record_customer_credit(
     req: impl Into<RecordCustomerCreditV3Request>,
 ) -> ErpResult<BooksInvoice> {
     record_customer_credit_v3(ws, req.into())
+}
+
+/// Returned goods with no shelf of their own go where received goods go: the company's first
+/// plant, in its MAIN location.
+fn company_plant(ws: &BooksWorkspace) -> ErpResult<PlantId> {
+    match ws.tenant_db() {
+        Some(db) => default_plant_for_company(db, ws.company()).map_err(|e| ErpError::Validation(e.to_string())),
+        None => Ok(PlantId::new(format!("{}-01", ws.company().as_str()))),
+    }
 }
 
 fn nonempty(value: &Option<String>) -> Option<&str> {
@@ -248,7 +258,7 @@ pub fn record_customer_credit_v3(
     if let Some(returned) = &req.rma_restock {
         returned_part = returned.part_id.trim().into();
         units = returned.quantity;
-        let name = posting.restock(returned, original.as_ref(), receipt_stock.as_ref())?;
+        let name = posting.restock(returned, receipt_stock.as_ref())?;
         primary_je_id = format!("RMA-{credit_id}");
         if description.is_empty() {
             description = name;
@@ -311,7 +321,6 @@ pub fn record_customer_credit_v3(
         customer_id: req.customer_id.clone(),
         customer_name: req.customer_name.clone(),
         customer_document: None,
-        shipment_id: None,
         estimate_id: None,
         revenue_account: revenue,
         lines,
@@ -610,7 +619,6 @@ impl CreditPosting<'_> {
     fn restock(
         &self,
         rma: &RmaRestockInput,
-        original: Option<&BooksInvoice>,
         receipt: Option<&receipt::ReturnStock>,
     ) -> ErpResult<String> {
         let Self {
@@ -692,10 +700,7 @@ impl CreditPosting<'_> {
                 loc.plant
             )));
         } else {
-            (
-                PlantId::new(DEFAULT_PLANT),
-                StorageLocation::new(DEFAULT_STORAGE_LOCATION),
-            )
+            (company_plant(ws)?, StorageLocation::new("MAIN"))
         };
         let (class, unit, method) = if let Some(r) = receipt {
             (r.item.inventory_class, r.item.unit, r.item.valuation_method)
@@ -730,28 +735,7 @@ impl CreditPosting<'_> {
                 "Check the stock unit for {part}. The receipt uses {unit}."
             )));
         }
-        let shipment =
-            nonempty(&rma.shipment_id).or_else(|| original.and_then(|i| i.shipment_id.as_deref()));
-        let cost = if let Some(cost) = rma.unit_cost {
-            cost
-        } else if let Some(sid) = shipment {
-            let ship = list_shipments(ws)?
-                .into_iter()
-                .find(|s| {
-                    s.shipment_id == sid
-                        && s.finished_part == part
-                        && s.date <= req.date
-                        && s.units_shipped > Decimal::ZERO
-                        && nonempty(&rma.serial_no)
-                            .is_none_or(|sn| s.serials.iter().any(|s| s == sn))
-                })
-                .ok_or_else(|| {
-                    ErpError::Validation(format!(
-                        "Check the shipment for {part} or enter its unit cost."
-                    ))
-                })?;
-            UnitCost::from_total_and_qty(ship.total_cogs, ship.units_shipped, ccy)?.amount()
-        } else {
+        let Some(cost) = rma.unit_cost else {
             return Err(ErpError::Validation(format!(
                 "Enter the cost of one {part} to put it back in stock."
             )));

@@ -19,7 +19,7 @@ public enum BooksSection: String, CaseIterable, Identifiable, Hashable, Sendable
     case moneyOut
     case moneyIn
     case reconcile
-    case builds
+    case assets
 
     public var id: String { rawValue }
 
@@ -29,7 +29,7 @@ public enum BooksSection: String, CaseIterable, Identifiable, Hashable, Sendable
         case .moneyOut: "Money out"
         case .moneyIn: "Money in"
         case .reconcile: "Banking"
-        case .builds: "Builds & close"
+        case .assets: "Assets, loans & tax"
         }
     }
 
@@ -39,7 +39,7 @@ public enum BooksSection: String, CaseIterable, Identifiable, Hashable, Sendable
         case .moneyOut: "arrow.up.right.square"
         case .moneyIn: "arrow.down.left.square"
         case .reconcile: "building.columns"
-        case .builds: "wrench.and.screwdriver"
+        case .assets: "archivebox"
         }
     }
 
@@ -49,7 +49,7 @@ public enum BooksSection: String, CaseIterable, Identifiable, Hashable, Sendable
         case .moneyOut: "books/money-out"
         case .moneyIn: "books/money-in"
         case .reconcile: "books/banking"
-        case .builds: "books/builds-close"
+        case .assets: "books/assets-tax"
         }
     }
 }

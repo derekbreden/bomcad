@@ -139,8 +139,8 @@ click.
 | `propose_quote` | A customer quote, standard or priced at several quantities, checked for distinct quantities, rates and revenue accounts. |
 | `propose_batch_invoices` | Invoices for a run of recurring service visits, checked for rates, an open period, and visits already billed. |
 | `propose_journal` | A journal entry, a CPA's year-end adjustment included. Refused when debits and credits differ, or when it posts to inventory accounts (`1300` to `1390`), an inactive account or a closed period. |
-| `propose_po` | A purchase order with unit costs to six decimal places, and estimated freight, duty and handling when given. |
-| `propose_build` | A build of an assembly: its components, labor, overhead, outside processing and scrap, serial numbers when given, and whether stock covers it. |
+| `propose_po` | A purchase order with unit costs to six decimal places, and estimated freight, duty and handling when given. Approved, it is the same purchase order Purchasing and Money Out show, and its receipt is what the supplier's bill matches. |
+| `propose_build` | A build of a manufactured part: approved, it completes the work order, creating one first when there is none, uses up the parts its bill of materials lists, and shelves each unit under its own serial number when serial numbers are given. Checked for the units, one serial per unit, the work order's part, and what stock covers today. |
 | `propose_eco` | An engineering change: the new revision, the bill of materials changes, and 3D clearance and shape checks when asked. Refused when parts collide. |
 | `propose_mrp_reschedule` | Moving or cancelling a purchase order, or moving a work order, as planning suggests, checked against the orders as they stand. |
 | `propose_stock_transfer` | Stock moved between plants, checked against what the sending plant has free (project stock excluded). Refused when it is short. |

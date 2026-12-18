@@ -29,14 +29,12 @@ use uuid::Uuid;
 
 use bomcad_books::{
     AccountRole, ActionSignOff, BankSplitLineInput, BatchInvoicingMode, BatchInvoicingRequest,
-    BillLineInput, BooksBuildComponent, BooksBuildRecord, BooksWorkspace,
-    BuildComponentInput, CreateFromLineRequest, CreateInvoiceV3Request,
-    CreatePoV2Request, CreateSplitFromLineRequest,
-    InvoiceLineInput, InvoiceLineV2, PoLineInput, RecordBillV2Request, RecordBuildV2Request,
+    BillLineInput, BooksWorkspace, CreateFromLineRequest, CreateInvoiceV3Request,
+    CreateSplitFromLineRequest, InvoiceLineInput, InvoiceLineV2, RecordBillV2Request,
     create_and_match_from_statement, create_customer_invoice_v3,
-    create_purchase_order, create_split_and_match_from_statement, dispatch_json_with_workspace,
+    create_split_and_match_from_statement, dispatch_json_with_workspace,
     is_read_only_books_op, list_service_customers, list_statement_lines, load_accounts_catalog,
-    record_build, record_vendor_bill, run_batch_invoicing,
+    record_vendor_bill, run_batch_invoicing,
 };
 use bomcad_compliance::UsRateTable;
 use bomcad_compliance::us_tax::{TaxableCategory, evaluate_category_taxability};
@@ -47,21 +45,25 @@ use bomcad_erp_core::contracts::{
 use bomcad_erp_core::{
     AccountCode, AccountType, Actor, Authorizer, CompanyCode, CostCenter, Currency, DimensionTags,
     ErpError, ErpResult, EventEnvelope, EventFilter, EventStore, FiscalPeriod, JournalEntry,
-    JournalLine, LotId, Money, PartId, PeriodStatus, Permission, PlantId, Qty, Revision, Role,
-    SerialNo, StorageLocation, Unit, VendorId, WbsId, accounts,
+    JournalLine, LotId, Money, PartId, PeriodStatus, Permission, PlantId, Revision, Role,
+    StorageLocation, Unit, VendorId, WbsId, accounts,
 };
 use bomcad_finance::FinanceEngine;
 use bomcad_fit::{CONTACT_RESIDUE_MM3, Options as FitOptions};
-use bomcad_ledger::{
-    InventoryClass, LedgerPolicy, LedgerService, MovementRequest, PartValuationConfig, StockBucket,
-    StockLedger, ValuationMethod,
-};
+use bomcad_ledger::{StockBucket, StockLedger};
 use bomcad_master::{
     BomLineRecord, BomRecord, CompanyRecord, CustomerRecord, EcoBomChangeRecord, EcoRecord,
     ItemRecord, LandedCostAllocationMethod, LandedCostLine, ListQuery, MasterStore, PlantRecord,
     PoLineRecord, PurchaseOrderRecord, PurchaseOrderStatus, QuoteEstimateRecord, RoutingRecord,
     SalesOrderNoteRecord, SalesOrderRecord, WorkOrderRecord,
+    WorkOrderStatus as MasterWorkOrderStatus,
 };
+use bomcad_ledger::inventory_service::FlexDec;
+use bomcad_ops::service::execution::{CompleteWorkOrderBody, complete_work_order};
+use bomcad_ops::service::work_orders::{
+    CreateWorkOrderBody, ReleaseWorkOrderBody, create_work_order, release_work_order,
+};
+use bomcad_ops::service::{OpsCaller, OpsServiceError};
 use bomcad_ops::{OpsEngine, WorkOrderId};
 use bomcad_platform_db::{EcoRow, StoRow, TenantDb};
 use bomcad_procure::{PoLine, PurchaseOrder};
@@ -97,8 +99,8 @@ pub enum ProposalKind {
     Quote,
     BatchInvoices,
     Journal,
-    Build,
     // Operations
+    Build,
     PurchaseOrder,
     StockTransfer,
     BomSubstitute,
@@ -912,178 +914,19 @@ pub struct BatchInvoicesPayload {
     pub invoices: Vec<BatchInvoiceItemPayload>,
 }
 
-/// Component consumption line inside [`BuildPayload`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BuildComponentPayload {
-    #[serde(alias = "item_id", alias = "component_item_id")]
-    pub part_id: String,
-    #[serde(
-        default,
-        alias = "qty_per",
-        deserialize_with = "de_opt_dec_flex",
-        serialize_with = "ser_opt_dec",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub qty_per_unit: Option<Decimal>,
-    #[serde(
-        default,
-        alias = "qty",
-        alias = "total_qty",
-        deserialize_with = "de_opt_dec_flex",
-        serialize_with = "ser_opt_dec",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub quantity: Option<Decimal>,
-    #[serde(
-        default,
-        deserialize_with = "de_opt_dec_flex",
-        serialize_with = "ser_opt_dec",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub gross_required: Option<Decimal>,
-    #[serde(
-        default,
-        deserialize_with = "de_opt_dec_flex",
-        serialize_with = "ser_opt_dec",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub scrap_pct: Option<Decimal>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unit: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lot_id: Option<String>,
-}
-
-impl BuildComponentPayload {
-    /// Resolves effective per-unit component quantity for `units` finished goods.
-    pub fn resolved_qty_per_unit(&self, units: Decimal) -> ErpResult<Decimal> {
-        if units <= Decimal::ZERO {
-            return Err(ErpError::Validation("build units must be positive".into()));
-        }
-        if let Some(gross) = self.gross_required
-            && gross > Decimal::ZERO
-        {
-            return Ok(gross / units);
-        }
-        if let Some(qpu) = self.qty_per_unit
-            && qpu > Decimal::ZERO
-        {
-            let scrap = self.scrap_pct.unwrap_or(Decimal::ZERO);
-            if scrap > Decimal::ZERO {
-                return Ok(qpu * (Decimal::ONE + scrap / Decimal::from(100)));
-            }
-            return Ok(qpu);
-        }
-        if let Some(total_q) = self.quantity
-            && total_q > Decimal::ZERO
-        {
-            return Ok(total_q / units);
-        }
-        Err(ErpError::Validation(format!(
-            "build component '{}' requires positive qty_per_unit, gross_required, or quantity",
-            self.part_id
-        )))
-    }
-}
-
-/// Optional nested conversion-cost structure inside [`BuildPayload`].
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct BuildConversionCostsPayload {
-    #[serde(
-        default,
-        alias = "labor",
-        deserialize_with = "de_opt_dec_flex",
-        serialize_with = "ser_opt_dec",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub labor_cost: Option<Decimal>,
-    #[serde(
-        default,
-        alias = "overhead",
-        deserialize_with = "de_opt_dec_flex",
-        serialize_with = "ser_opt_dec",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub overhead_cost: Option<Decimal>,
-    #[serde(
-        default,
-        alias = "outside_process",
-        deserialize_with = "de_opt_dec_flex",
-        serialize_with = "ser_opt_dec",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub outside_process_cost: Option<Decimal>,
-}
-
-/// Canonical payload for [`ProposalKind::Build`] (`"build"` / `"operations.bom_build"`).
+/// Canonical payload for [`ProposalKind::Build`]: complete a work order for the finished part,
+/// creating it first when there is none.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BuildPayload {
-    #[serde(
-        default,
-        alias = "build_id",
-        alias = "wo_id",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_order_id: Option<String>,
-    #[serde(
-        alias = "finished_item_id",
-        alias = "part_id",
-        alias = "assembly_id",
-        alias = "item_id"
-    )]
     pub finished_part: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
-    #[serde(default, alias = "build_date", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date: Option<String>,
-    #[serde(
-        alias = "quantity",
-        alias = "qty",
-        deserialize_with = "de_dec_flex",
-        serialize_with = "ser_dec"
-    )]
+    #[serde(deserialize_with = "de_dec_flex", serialize_with = "ser_dec")]
     pub units: Decimal,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub component_part: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub component_lot: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "de_opt_dec_flex",
-        serialize_with = "ser_opt_dec",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub component_qty_per_unit: Option<Decimal>,
-    #[serde(
-        default,
-        alias = "bom_lines",
-        alias = "component_consumption",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub components: Vec<BuildComponentPayload>,
-    #[serde(
-        default,
-        deserialize_with = "de_opt_dec_flex",
-        serialize_with = "ser_opt_dec",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub labor_cost: Option<Decimal>,
-    #[serde(
-        default,
-        deserialize_with = "de_opt_dec_flex",
-        serialize_with = "ser_opt_dec",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub overhead_cost: Option<Decimal>,
-    #[serde(
-        default,
-        deserialize_with = "de_opt_dec_flex",
-        serialize_with = "ser_opt_dec",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub outside_process_cost: Option<Decimal>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conversion_costs: Option<BuildConversionCostsPayload>,
     #[serde(
         default,
         deserialize_with = "de_opt_dec_flex",
@@ -1091,8 +934,10 @@ pub struct BuildPayload {
         skip_serializing_if = "Option::is_none"
     )]
     pub scrap_qty: Option<Decimal>,
-    #[serde(default, alias = "serial_numbers", skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub serials: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_location: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
 }
@@ -2821,15 +2666,12 @@ fn verify_build_payload(
     evidence: &mut serde_json::Map<String, Value>,
 ) {
     let p = &req.payload;
-    let item = get_opt_str(
-        p,
-        &["finished_part", "finished_item_id", "part_id", "assembly_id", "item_id"],
-    );
+    let item = get_opt_str(p, &["finished_part"]);
     if item.is_none() {
         checks.push(
             VerificationCheck::fail(
                 "build_item_present",
-                "Build proposal requires finished_part / finished_item_id / part_id",
+                "Build proposal requires finished_part",
             )
             .with_code("BUILD-ITEM-001"),
         );
@@ -2843,7 +2685,7 @@ fn verify_build_payload(
         );
     }
 
-    let qty = get_opt_dec(p, &["units", "quantity", "qty"]).unwrap_or(Decimal::ZERO);
+    let qty = get_opt_dec(p, &["units"]).unwrap_or(Decimal::ZERO);
     if qty <= Decimal::ZERO {
         checks.push(
             VerificationCheck::fail("build_qty_positive", format!("Build quantity must be positive, got {qty}"))
@@ -2859,10 +2701,7 @@ fn verify_build_payload(
         );
     }
 
-    if let Some(serials) = p
-        .get("serials")
-        .or_else(|| p.get("serial_numbers"))
-        .and_then(Value::as_array)
+    if let Some(serials) = p.get("serials").and_then(Value::as_array)
         && !serials.is_empty()
     {
         let units_int = qty.normalize().to_string().parse::<usize>().ok();
@@ -2888,42 +2727,6 @@ fn verify_build_payload(
         }
     }
 
-    if let Some(comps) = p
-        .get("components")
-        .or_else(|| p.get("bom_lines"))
-        .or_else(|| p.get("component_consumption"))
-        .and_then(Value::as_array)
-    {
-        let mut bad = Vec::new();
-        for (i, c) in comps.iter().enumerate() {
-            if get_opt_str(c, &["part_id", "item_id", "component_item_id"]).is_none() {
-                bad.push(format!("component {}: missing part_id", i + 1));
-            }
-            let cqty = get_opt_dec(
-                c,
-                &["qty_per_unit", "qty_per", "gross_required", "total_qty", "quantity", "qty"],
-            )
-            .unwrap_or(Decimal::ZERO);
-            if cqty <= Decimal::ZERO {
-                bad.push(format!("component {}: qty must be positive", i + 1));
-            }
-        }
-        if bad.is_empty() {
-            checks.push(
-                VerificationCheck::pass(
-                    "build_components_valid",
-                    format!("All {} build component line(s) valid", comps.len()),
-                )
-                .with_code("BUILD-COMP-001"),
-            );
-        } else {
-            checks.push(
-                VerificationCheck::fail("build_components_valid", bad.join("; "))
-                    .with_code("BUILD-COMP-001"),
-            );
-        }
-        evidence.insert("component_count".to_string(), json!(comps.len()));
-    }
     evidence.insert("quantity".to_string(), Value::String(qty.to_string()));
 }
 
@@ -5181,6 +4984,18 @@ fn parse_unit(val: Option<&str>) -> Unit {
     val.and_then(|s| Unit::parse(s).ok()).unwrap_or(Unit::Ea)
 }
 
+/// A work order's refusal, as the approval that asked for it reports it.
+fn work_order_refusal(err: OpsServiceError) -> ErpError {
+    match err {
+        OpsServiceError::Erp(err) => err,
+        OpsServiceError::NotFound(message) => ErpError::NotFound(message),
+        OpsServiceError::Validation(message)
+        | OpsServiceError::Forbidden(message)
+        | OpsServiceError::Conflict(message)
+        | OpsServiceError::Unprocessable { message, .. } => ErpError::Validation(message),
+    }
+}
+
 fn parse_date_or_today(val: Option<&str>) -> NaiveDate {
     val.and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
         .unwrap_or_else(|| Utc::now().date_naive())
@@ -6643,7 +6458,6 @@ fn execute_bus_proposal_internal(
                             due_date: Some(due_date),
                             customer_id: customer_id.to_string(),
                             customer_name: customer_name.to_string(),
-                            shipment_id: None,
                             estimate_id: None,
                             customer_po: None,
                             revenue_account: Some(resolved_rev.clone()),
@@ -6849,360 +6663,121 @@ fn execute_bus_proposal_internal(
                 ProposalPayload::Build(b) => b,
                 _ => unreachable!(),
             };
-            let build_id = parsed
+            let db = db_opt.ok_or_else(|| {
+                ErpError::Validation("Open the company to complete this work order.".into())
+            })?;
+            let finished_part = parsed.finished_part.trim();
+            if finished_part.is_empty() {
+                return Err(ErpError::Validation("Name the part this build makes.".into()));
+            }
+            if parsed.units <= Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "Build a positive number of units, not {}.",
+                    parsed.units
+                )));
+            }
+            let day = parse_date_or_today(parsed.date.as_deref()).to_string();
+            let company = proposal.company.as_str().to_string();
+            let caller = OpsCaller {
+                actor,
+                is_agent: false,
+            };
+            let requested = parsed
                 .work_order_id
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| format!("BLD-{}", proposal.id));
-            let finished_part = parsed.finished_part.trim();
-            if finished_part.is_empty() {
-                return Err(ErpError::Validation("build missing finished_part".into()));
-            }
-            let units = parsed.units;
-            if units <= Decimal::ZERO {
-                return Err(ErpError::Validation(format!(
-                    "build units must be positive, got {units}"
-                )));
-            }
-            let build_date = parse_date_or_today(parsed.date.as_deref());
-            let revision = parsed
-                .revision
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("R1")
-                .to_string();
-            let labor_cost = parsed
-                .labor_cost
-                .or_else(|| parsed.conversion_costs.as_ref().and_then(|c| c.labor_cost));
-            let overhead_cost = parsed
-                .overhead_cost
-                .or_else(|| parsed.conversion_costs.as_ref().and_then(|c| c.overhead_cost));
-            let outside_process_cost = parsed.outside_process_cost.or_else(|| {
-                parsed
-                    .conversion_costs
-                    .as_ref()
-                    .and_then(|c| c.outside_process_cost)
-            });
-            let scrap_qty = parsed.scrap_qty;
-
-            let mut build_components: Vec<BuildComponentInput> =
-                Vec::with_capacity(parsed.components.len());
-            for c in &parsed.components {
-                let qpu = c.resolved_qty_per_unit(units)?;
-                build_components.push(BuildComponentInput {
-                    part_id: c.part_id.trim().to_string(),
-                    lot_id: c
-                        .lot_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned),
-                    qty_per_unit: qpu,
-                    unit: c.unit.as_deref().and_then(|u| Unit::parse(u).ok()),
-                });
-            }
-            if build_components.is_empty()
-                && let Some(ref cp) = parsed.component_part
-                && !cp.trim().is_empty()
-            {
-                build_components.push(BuildComponentInput {
-                    part_id: cp.trim().to_string(),
-                    lot_id: parsed.component_lot.clone(),
-                    qty_per_unit: parsed.component_qty_per_unit.unwrap_or(Decimal::ONE),
-                    unit: None,
-                });
-            }
-
-            // Path A: Call REAL `bomcad_books::builds_sales::record_build` whenever BooksWorkspace
-            // is available AND components aren't exclusively staged in a non-MAIN custom plant.
-            if let Some(ws) = ws_opt {
-                let cur_ledger = StockLedger::project(ws.store(), ws.company())?;
-                let use_non_main_plant = !build_components.is_empty()
-                    && build_components.iter().all(|c| {
-                        let main_qty: Decimal = cur_ledger
-                            .non_zero_positions()
-                            .filter(|pos| {
-                                pos.key.part_id.as_str() == c.part_id
-                                    && pos.key.plant.as_str() == bomcad_books::DEFAULT_PLANT
-                                    && pos.key.bucket == StockBucket::Unrestricted
-                            })
-                            .map(|pos| pos.on_hand)
-                            .sum();
-                        let other_qty: Decimal = cur_ledger
-                            .non_zero_positions()
-                            .filter(|pos| {
-                                pos.key.part_id.as_str() == c.part_id
-                                    && pos.key.plant.as_str() != bomcad_books::DEFAULT_PLANT
-                                    && pos.key.bucket == StockBucket::Unrestricted
-                            })
-                            .map(|pos| pos.on_hand)
-                            .sum();
-                        main_qty < (units + scrap_qty.unwrap_or(Decimal::ZERO)) * c.qty_per_unit
-                            && other_qty >= (units + scrap_qty.unwrap_or(Decimal::ZERO)) * c.qty_per_unit
-                    });
-
-                if !build_components.is_empty() && !use_non_main_plant {
-                    let req = RecordBuildV2Request {
-                        work_order_id: build_id.clone(),
-                        date: build_date,
-                        component_part: parsed.component_part.clone().unwrap_or_default(),
-                        component_lot: parsed.component_lot.clone().unwrap_or_default(),
-                        components: build_components,
-                        finished_part: finished_part.to_string(),
-                        revision,
-                        units,
-                        component_qty_per_unit: parsed
-                            .component_qty_per_unit
-                            .unwrap_or(Decimal::ONE),
-                        serials: parsed.serials.clone(),
-                        labor_cost,
-                        overhead_cost,
-                        outside_process_cost,
-                        scrap_qty,
-                        sign_off: elevated_books_sign_off(actor, &sign_off),
-                    };
-                    let rec = record_build(ws, req)?;
-                    return Ok(json!({
-                        "action": "build_recorded",
-                        "build_id": rec.work_order_id,
-                        "work_order_id": rec.work_order_id,
-                        "finished_part": rec.finished_part,
-                        "part_id": rec.finished_part,
-                        "revision": rec.revision,
-                        "quantity": rec.units_built.to_string(),
-                        "serials": rec.serials,
-                        "total_material_cost": rec.total_material_cost.to_string(),
-                        "total_build_cost": rec.total_build_cost.to_string(),
-                        "actual_unit_cost": rec.actual_unit_cost.to_string(),
-                        "issue_journal_ids": rec.all_issue_journal_ids,
-                        "receipt_journal_ids": rec.receipt_journal_ids,
-                    }));
-                }
-            }
-
-            // Path B: Real FIFO `LedgerService` build + `books.build_recorded` (ZERO dead `wo.build_recorded` stub!)
-            // Handles raw `&dyn EventStore` callers AND builds whose raw stock was received at a custom plant/sloc.
-            let target_store: &dyn EventStore = match ws_opt {
-                Some(ws) => ws.store(),
-                None => store,
+                .filter(|id| !id.is_empty());
+            let existing = match requested {
+                Some(id) => db
+                    .with_reader(|conn| MasterStore::get::<WorkOrderRecord>(conn, id))?
+                    .map(|stored| stored.data)
+                    .filter(|order| order.company == proposal.company),
+                None => None,
             };
-            let ccy = ws_opt.map(BooksWorkspace::currency).unwrap_or(Currency::USD);
-            let units_usize: usize = units
-                .normalize()
-                .to_string()
-                .parse()
-                .map_err(|_| {
-                    ErpError::Validation("serialized build units must be a positive integer".into())
-                })?;
-            let serials: Vec<String> = if parsed.serials.is_empty() {
-                (1..=units_usize)
-                    .map(|i| format!("{build_id}-{i:02}"))
-                    .collect()
-            } else {
-                if parsed.serials.len() != units_usize {
-                    return Err(ErpError::Validation(format!(
-                        "serial count ({}) must match build units ({units_usize})",
-                        parsed.serials.len()
-                    )));
+            let work_order_id = match existing {
+                Some(order) => {
+                    if order.item_id.as_str() != finished_part {
+                        return Err(ErpError::Validation(format!(
+                            "Work order {} builds {}, not {finished_part}.",
+                            order.id, order.item_id
+                        )));
+                    }
+                    if order.status == MasterWorkOrderStatus::Planned {
+                        release_work_order(
+                            db,
+                            caller,
+                            &order.id,
+                            ReleaseWorkOrderBody {
+                                company: Some(company.clone()),
+                                release_date: Some(day.clone()),
+                                ..Default::default()
+                            },
+                        )
+                        .map_err(work_order_refusal)?;
+                    }
+                    order.id
                 }
-                parsed.serials.clone()
+                None => {
+                    let created = create_work_order(
+                        db,
+                        caller,
+                        CreateWorkOrderBody {
+                            id: requested.map(ToOwned::to_owned),
+                            company: Some(company.clone()),
+                            plant_id: proposal.plant.as_ref().map(|plant| plant.as_str().to_string()),
+                            item_id: finished_part.to_string(),
+                            revision: parsed.revision.clone(),
+                            qty_ordered: FlexDec::Str(parsed.units.to_string()),
+                            start_date: Some(day.clone()),
+                            due_date: Some(day.clone()),
+                            sales_order_id: None,
+                            wbs_id: None,
+                            bom_id: None,
+                            routing_id: None,
+                            cad_commit: None,
+                            quoted_total: None,
+                            auto_release: true,
+                            allow_missing_parts_override: false,
+                            override_reason: None,
+                            priority: None,
+                            is_rush: None,
+                        },
+                    )
+                    .map_err(work_order_refusal)?;
+                    created.data["record"]["id"]
+                        .as_str()
+                        .ok_or_else(|| ErpError::Validation("The work order was not created.".into()))?
+                        .to_string()
+                }
             };
-
-            let ledger_snap = StockLedger::project(target_store, &proposal.company)?;
-            let fg_part = PartId::new(finished_part);
-            let mut policy = LedgerPolicy::new(ccy)
-                .with_writer(writer_id)
-                .with_part(PartValuationConfig::new(
-                    fg_part.clone(),
-                    Unit::Ea,
-                    ValuationMethod::Fifo,
-                    InventoryClass::FinishedGoods,
-                    ccy,
-                ));
-
-            let scrap = scrap_qty.unwrap_or(Decimal::ZERO);
-            let started_units = units + scrap;
-            let mut total_material_cost = Decimal::ZERO;
-            let mut built_components = Vec::with_capacity(build_components.len());
-            let mut all_issue_je_ids = Vec::new();
-            let mut fg_plant = proposal
-                .plant
-                .clone()
-                .unwrap_or_else(|| PlantId::new(bomcad_books::DEFAULT_PLANT));
-            let mut fg_sloc = StorageLocation::new(bomcad_books::DEFAULT_STORAGE_LOCATION);
-
-            for comp in &build_components {
-                let comp_part = PartId::new(comp.part_id.as_str());
-                let pos_match = ledger_snap
-                    .non_zero_positions()
-                    .find(|pos| {
-                        pos.key.part_id == comp_part
-                            && pos.key.bucket == StockBucket::Unrestricted
-                            && pos.on_hand >= started_units * comp.qty_per_unit
-                    })
-                    .or_else(|| {
-                        ledger_snap.non_zero_positions().find(|pos| {
-                            pos.key.part_id == comp_part
-                                && pos.key.bucket == StockBucket::Unrestricted
-                        })
-                    });
-                let (comp_plant, comp_sloc, comp_unit) = match pos_match {
-                    Some(pos) => (
-                        pos.key.plant.clone(),
-                        pos.key.storage_location.clone(),
-                        comp.unit.unwrap_or(pos.base_unit),
-                    ),
-                    None => (
-                        fg_plant.clone(),
-                        fg_sloc.clone(),
-                        comp.unit.unwrap_or(Unit::Ea),
-                    ),
-                };
-                if proposal.plant.is_none() {
-                    fg_plant = comp_plant.clone();
-                    fg_sloc = comp_sloc.clone();
-                }
-                policy.register_part(PartValuationConfig::new(
-                    comp_part.clone(),
-                    comp_unit,
-                    ValuationMethod::Fifo,
-                    InventoryClass::Raw,
-                    ccy,
-                ));
-                let total_comp_qty = started_units * comp.qty_per_unit;
-                let mut issue_req = MovementRequest::goods_issue_to_order(
-                    proposal.company.clone(),
-                    comp_plant,
-                    comp_sloc,
-                    comp_part.clone(),
-                    Qty::new(total_comp_qty, comp_unit),
-                    build_date,
-                    &build_id,
-                );
-                issue_req.lot_id = comp.lot_id.as_deref().map(LotId::new);
-                let issue_res = LedgerService::post_movement(target_store, actor, &policy, issue_req)?;
-                let mat_cost = issue_res.total_value.amount;
-                let je_id = issue_res
-                    .journal_entry
-                    .as_ref()
-                    .map(|j| j.id.clone())
-                    .unwrap_or_default();
-                total_material_cost += mat_cost;
-                if !je_id.is_empty() {
-                    all_issue_je_ids.push(je_id.clone());
-                }
-                built_components.push(BooksBuildComponent {
-                    part_id: comp_part,
-                    lot_id: comp.lot_id.as_deref().map(LotId::new),
-                    qty_per_unit: comp.qty_per_unit,
-                    total_qty_issued: total_comp_qty,
-                    unit: comp_unit,
-                    material_cost: mat_cost,
-                    issue_journal_id: je_id,
-                });
-            }
-
-            let labor = round_ccy_2(labor_cost.unwrap_or(Decimal::ZERO));
-            let overhead = round_ccy_2(overhead_cost.unwrap_or(Decimal::ZERO));
-            let outside = round_ccy_2(outside_process_cost.unwrap_or(Decimal::ZERO));
-            let conversion = labor + overhead + outside;
-            let total_build_cost = round_ccy_2(total_material_cost + conversion);
-            let actual_unit_cost = if units > Decimal::ZERO {
-                (total_build_cost / units).round_dp(6)
-            } else {
-                Decimal::ZERO
-            };
-
-            let mut receipt_je_ids = Vec::with_capacity(serials.len());
-            let mut allocated_so_far = Decimal::ZERO;
-            for (idx, sn) in serials.iter().enumerate() {
-                let unit_val = if idx + 1 == serials.len() {
-                    (total_build_cost - allocated_so_far).max(Decimal::ZERO)
-                } else {
-                    let v = round_ccy_2(total_build_cost / units);
-                    allocated_so_far += v;
-                    v
-                };
-                let mut rcpt = MovementRequest::goods_receipt_from_order(
-                    proposal.company.clone(),
-                    fg_plant.clone(),
-                    fg_sloc.clone(),
-                    fg_part.clone(),
-                    Qty::each(1),
-                    unit_val,
-                    build_date,
-                    format!("{build_id}:{sn}"),
-                );
-                rcpt.serial_no = Some(SerialNo::new(sn.clone()));
-                let res = LedgerService::post_movement(target_store, actor, &policy, rcpt)?;
-                if let Some(j) = res.journal_entry {
-                    receipt_je_ids.push(j.id);
-                }
-            }
-
-            let primary_comp = built_components
-                .first()
-                .map(|c| c.part_id.clone())
-                .unwrap_or_else(|| PartId::new(""));
-            let primary_lot = built_components
-                .first()
-                .and_then(|c| c.lot_id.clone())
-                .unwrap_or_else(|| LotId::new(""));
-            let primary_qpu = built_components
-                .first()
-                .map(|c| c.qty_per_unit)
-                .unwrap_or(Decimal::ONE);
-            let build_record = BooksBuildRecord {
-                work_order_id: build_id.clone(),
-                date: build_date,
-                component_part: primary_comp,
-                component_lot: primary_lot,
-                finished_part: fg_part.clone(),
-                revision: revision.clone(),
-                units_built: units,
-                component_qty_per_unit: primary_qpu,
-                serials: serials.clone(),
-                total_material_cost,
-                actual_unit_cost,
-                issue_journal_id: all_issue_je_ids.first().cloned().unwrap_or_default(),
-                receipt_journal_ids: receipt_je_ids.clone(),
-                components: built_components,
-                labor_cost: labor,
-                overhead_cost: overhead,
-                outside_process_cost: outside,
-                scrap_qty: scrap,
-                scrap_cost: Decimal::ZERO,
-                total_build_cost,
-                all_issue_journal_ids: all_issue_je_ids.clone(),
-            };
-            let ev = EventEnvelope::new(
-                proposal.company.clone(),
-                Some(fg_plant),
-                &actor.id,
-                writer_id,
-                "books_build",
-                &build_id,
-                "books.build_recorded",
-                serde_json::to_value(&build_record)?,
-            );
-            target_store.append(&[ev])?;
+            let completed = complete_work_order(
+                db,
+                caller,
+                &work_order_id,
+                CompleteWorkOrderBody {
+                    company: Some(company),
+                    good_qty: FlexDec::Str(parsed.units.to_string()),
+                    scrap_qty: parsed.scrap_qty.map(|qty| FlexDec::Str(qty.to_string())),
+                    completion_date: Some(day),
+                    storage_location: parsed
+                        .storage_location
+                        .clone()
+                        .unwrap_or_else(|| "MAIN".to_string()),
+                    lot_id: None,
+                    backflush_remaining: Some(true),
+                    close_when_complete: Some(true),
+                    serials: parsed.serials.clone(),
+                },
+            )
+            .map_err(work_order_refusal)?;
             Ok(json!({
-                "action": "build_recorded",
-                "build_id": build_id,
-                "work_order_id": build_id,
+                "action": "work_order_completed",
+                "work_order_id": work_order_id,
                 "finished_part": finished_part,
-                "part_id": finished_part,
-                "revision": revision,
-                "quantity": units.to_string(),
-                "serials": serials,
-                "total_material_cost": total_material_cost.to_string(),
-                "total_build_cost": total_build_cost.to_string(),
-                "actual_unit_cost": actual_unit_cost.to_string(),
-                "issue_journal_ids": all_issue_je_ids,
-                "receipt_journal_ids": receipt_je_ids,
+                "quantity": parsed.units.to_string(),
+                "serials": parsed.serials,
+                "work_order": completed.data["work_order"],
+                "stock_event_ids": completed.data["stock_event_ids"],
             }))
         }
 
@@ -7228,12 +6803,6 @@ fn execute_bus_proposal_internal(
                 return Err(ErpError::Validation("purchase_order missing vendor_id".into()));
             }
             let vendor_id = VendorId::new(vendor_id_str);
-            let vendor_name = parsed
-                .vendor_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(vendor_id_str);
             let po_id = parsed
                 .po_id
                 .as_deref()
@@ -7319,43 +6888,7 @@ fn execute_bus_proposal_internal(
                 })
                 .collect::<ErpResult<Vec<_>>>()?;
 
-            // 1. If BooksWorkspace is mounted, also create the Books PO (`books.po_created`) FIRST
-            //    so `books.po.list` / `books.po.receive` stay unified, while `po.drafted` below
-            //    sets the authoritative plant & expected_date in `proj_purchase_orders`.
-            if let Some(ws) = ws_opt {
-                let books_lines: Vec<PoLineInput> = po_lines
-                    .iter()
-                    .map(|l| PoLineInput {
-                        part_id: l.part_id.as_str().to_string(),
-                        description: l.description.clone(),
-                        quantity: l.ordered_qty,
-                        unit_cost: l.unit_price,
-                        unit: l.unit,
-                        line_no: Some(l.line_no),
-                    })
-                    .collect();
-                let _ = create_purchase_order(
-                    ws,
-                    CreatePoV2Request {
-                        po_id: po_id.clone(),
-                        date: order_date,
-                        vendor_id: vendor_id_str.to_string(),
-                        vendor_name: vendor_name.to_string(),
-                        part_id: String::new(),
-                        description: parsed
-                            .notes
-                            .clone()
-                            .unwrap_or_else(|| proposal.title.clone()),
-                        quantity: None,
-                        unit_price: None,
-                        unit: None,
-                        lines: books_lines,
-                        sign_off: elevated_books_sign_off(actor, &sign_off),
-                    },
-                )?;
-            }
-
-            // 2. Emit canonical `bomcad-procure` `po.drafted` (+ `po.approved` when authorized).
+            // Procurement's purchase order: `po.drafted`, and `po.approved` when the approver may.
             let mut po = PurchaseOrder::draft(
                 po_id.clone(),
                 proposal.company.clone(),
@@ -7377,8 +6910,7 @@ fn execute_bus_proposal_internal(
                 po_approved = true;
             }
 
-            // 3. Persist real `PurchaseOrderRecord` into `MasterStore` (`Status::Issued`) so MD04,
-            //    MasterDataView, and `/procure/landed-cost` immediately see the PO!
+            // The master record is what Purchasing, planning and landed cost read.
             let mut master_persisted = false;
             if let Some(db) = db_opt {
                 let master_lines: Vec<PoLineRecord> = normalized_lines
@@ -9039,7 +8571,7 @@ fn apply_eco_bom_changes(
 mod tests {
     use super::*;
     use bomcad_configurator::{box_solid, finalize_scene};
-    use bomcad_erp_core::{InMemoryEventStore, Qty, WbsId};
+    use bomcad_erp_core::{InMemoryEventStore, Qty, SerialNo, WbsId};
     use bomcad_ledger::{LedgerPolicy, LedgerService, MovementRequest};
     use bomcad_platform_db::TenantDb;
 
@@ -9445,7 +8977,7 @@ mod tests {
     }
 
     #[test]
-    fn all_twelve_cross_domain_kinds_verify_reject_and_execute_with_tenant_db_filters() {
+    fn cross_domain_kinds_verify_reject_and_execute_with_tenant_db_filters() {
         let db = TenantDb::open_in_memory().expect("open TenantDb");
         db.with_writer_tx(|tx| bomcad_master::MasterStore::init_schema(tx))
             .expect("init master schema");
@@ -9512,15 +9044,6 @@ mod tests {
                         { "invoice_id": "INV-B1", "customer_id": "CUST-1", "total": "300.00" },
                         { "invoice_id": "INV-B2", "customer_id": "CUST-2", "total": "450.00" }
                     ]
-                }),
-            ),
-            (
-                WorkspaceArea::Books,
-                "build",
-                json!({
-                    "finished_item_id": "ASM-KIT-1",
-                    "quantity": "3",
-                    "components": [{ "part_id": "BOLT-M8", "quantity": "12" }]
                 }),
             ),
             (
@@ -9642,10 +9165,11 @@ mod tests {
     #[test]
     fn canonical_all_eight_proposal_kinds_execute_cleanly_on_tenant_db_books_workspace() {
         use bomcad_books::{
-            ImportStatementRequest, RawStatementLine, ReceivePoV2Request, StatementFormat,
-            StatementSignConvention, import_statement, list_builds, list_customer_invoices,
-            list_purchase_orders, list_vendor_bills, receive_purchase_order,
+            ImportStatementRequest, RawStatementLine, StatementFormat, StatementSignConvention,
+            import_statement, list_customer_invoices, list_vendor_bills,
         };
+        use bomcad_procure::service::ProcureCaller;
+        use bomcad_procure::service::receipts::receive_po;
         use bomcad_finance::FinanceEngine;
         use bomcad_master::{
             BomLineRecord, BomRecord, BusinessProfile, ItemKind, ItemRecord, RoutingOpRecord,
@@ -9844,8 +9368,8 @@ mod tests {
                 .unwrap_or_else(|e| panic!("execute {id} ({kind}) failed: {e}"))
             };
 
-        // 1. PurchaseOrder: preserves 6-dp `unit_cost_6dp`, `expected_delivery`, `landed_cost_estimate`,
-        //    writes BOTH Books PO AND real MasterStore PurchaseOrderRecord (Status::Issued)!
+        // 1. PurchaseOrder keeps the 6-dp unit cost, expected delivery and landed cost estimate on
+        //    procurement's purchase order, issued.
         let po_exec = run_proposal(
             "PROP-CANON-PO",
             WorkspaceArea::Operations,
@@ -9857,7 +9381,6 @@ mod tests {
                 "date": "2026-06-01",
                 "expected_delivery": "2026-06-15",
                 "currency": "USD",
-                "wbs": "WBS-PROD-1",
                 "landed_cost_estimate": {
                     "freight": "120.00",
                     "tariff_duty": "85.50",
@@ -9876,8 +9399,6 @@ mod tests {
         assert_eq!(po_res["master_store_persisted"], true);
         assert_eq!(po_res["status"], "issued");
         assert_eq!(po_res["estimated_total"]["amount"], "1480.00");
-        let books_pos = list_purchase_orders(&ws).expect("list books pos");
-        assert!(books_pos.iter().any(|p| p.po_id == "PO-JLC-100"));
         let master_po = db
             .with_reader(|conn| MasterStore::get::<PurchaseOrderRecord>(conn, "PO-JLC-100"))
             .expect("read master po")
@@ -9886,31 +9407,29 @@ mod tests {
         assert_eq!(master_po.data.lines[0].unit_cost, Decimal::new(14800000, 6));
         assert_eq!(master_po.data.landed_cost_charges.len(), 2);
 
-        // Receive 100 PCBAs into MAIN/WH-MAIN so the serialized Build below consumes REAL FIFO stock!
-        receive_purchase_order(
-            &ws,
-            ReceivePoV2Request {
-                receipt_id: "GR-JLC-100".into(),
-                po_id: "PO-JLC-100".into(),
-                date: NaiveDate::from_ymd_opt(2026, 6, 10).unwrap(),
-                lot_id: "LOT-JLC-A".into(),
-                quantity: Some(Decimal::new(100, 0)),
-                unit_cost: None,
-                unit: None,
-                lines: vec![],
-                landed_cost_charges: vec![],
-                sign_off: sign_off.clone(),
+        // Procurement receives the 100 PCBAs at MAIN, so the build below consumes them.
+        receive_po(
+            &db,
+            ProcureCaller {
+                actor: &admin,
+                display_name: "Admin",
+                is_agent: false,
             },
+            "PO-JLC-100",
+            serde_json::from_value(json!({
+                "company": "US01", "receipt_id": "GR-JLC-100", "posting_date": "2026-06-10",
+                "lines": [{ "po_line_no": 1, "quantity_received": "100", "lot_id": "LOT-JLC-A" }]
+            }))
+            .unwrap(),
         )
         .expect("receive PO");
 
-        // 2. Build (`"operations.bom_build"` alias!): MUST parse as `ProposalKind::Build`,
-        //    accept `WorkspaceArea::Operations`, call REAL `record_build` (FIFO consumption +
-        //    WIP/FG GL + conversion cost absorption + serial numbers)!
+        // 2. Build: completes a new work order for five sensors, each under its own serial.
         assert_eq!(
             ProposalKind::parse("operations.bom_build"),
             Some(ProposalKind::Build)
         );
+        let serials = ["DS-001", "DS-002", "DS-003", "DS-004", "DS-005"];
         let bld_exec = run_proposal(
             "PROP-CANON-BLD",
             WorkspaceArea::Operations,
@@ -9921,40 +9440,33 @@ mod tests {
                 "finished_part": "DRIFT-V1",
                 "revision": "A",
                 "units": "5",
-                "serial_numbers": ["DS-001", "DS-002", "DS-003", "DS-004", "DS-005"],
-                "component_consumption": [{
-                    "part_id": "PCBA-V1",
-                    "lot_id": "LOT-JLC-A",
-                    "total_qty": "5"
-                }],
-                "conversion_costs": {
-                    "labor_cost": "75.00",
-                    "overhead_cost": "25.00"
-                }
+                "serials": serials,
             }),
         );
         let bld_res = bld_exec.execution_result.as_ref().unwrap();
-        assert_eq!(bld_res["action"], "build_recorded");
+        assert_eq!(bld_res["action"], "work_order_completed");
+        assert_eq!(bld_res["work_order_id"], "WO-DRIFT-01");
         assert_eq!(bld_res["quantity"], "5");
-        assert_eq!(bld_res["total_material_cost"], "74.00");
-        assert_eq!(bld_res["total_build_cost"], "174.00");
-        assert_eq!(bld_res["serials"].as_array().unwrap().len(), 5);
-        let builds = list_builds(&ws).expect("list builds");
-        assert!(builds.iter().any(|b| b.work_order_id == "WO-DRIFT-01"));
-        // Verify FIFO raw stock deducted from 100 -> 95 and FG increased to 5!
-        let ledger = StockLedger::project(ws.store(), &co).expect("ledger");
+        let order = db
+            .with_reader(|conn| MasterStore::get::<WorkOrderRecord>(conn, "WO-DRIFT-01"))
+            .expect("read work order")
+            .expect("the build made its work order")
+            .data;
+        assert_eq!(order.qty_completed, Decimal::new(5, 0));
+        let ledger = StockLedger::project(db.as_ref(), &co).expect("ledger");
         let raw_on_hand: Decimal = ledger
             .non_zero_positions()
             .filter(|p| p.key.part_id.as_str() == "PCBA-V1")
             .map(|p| p.on_hand)
             .sum();
-        let fg_on_hand: Decimal = ledger
-            .non_zero_positions()
-            .filter(|p| p.key.part_id.as_str() == "DRIFT-V1")
-            .map(|p| p.on_hand)
-            .sum();
         assert_eq!(raw_on_hand, Decimal::new(95, 0));
-        assert_eq!(fg_on_hand, Decimal::new(5, 0));
+        for serial in serials {
+            let unit = ledger
+                .active_serial_position(&SerialNo::new(serial))
+                .expect("each sensor is on the shelf under its serial");
+            assert_eq!(unit.key.part_id.as_str(), "DRIFT-V1");
+            assert_eq!(unit.key.plant, plant);
+        }
 
         // 3. VendorBill: `quantity: 100, amount: "1480.00"` MUST NOT multiply 100 * 1480 = $148,000!
         let bill_exec = run_proposal(

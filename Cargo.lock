@@ -471,6 +471,7 @@ dependencies = [
  "bomcad-master",
  "bomcad-ops",
  "bomcad-platform-db",
+ "bomcad-procure",
  "cc",
  "chrono",
  "csv",

@@ -1008,8 +1008,8 @@ pub(crate) fn books_stock(tools: &Tools, arguments: &Map<String, Value>) -> Out<
                     continue;
                 }
                 unified_positions.push(serde_json::to_value(view).unwrap_or(Value::Null));
-                // Track standard linear-unit (`in`/`ft`) raw bar stock positions cleanly so
-                // legacy `books.po.receive` bar receipts still surface when RemnantLedger is empty.
+                // Linear (`in`/`ft`) raw bar stock received on purchase orders surfaces here
+                // when RemnantLedger has no remnants.
                 if matches!(position.base_unit, Unit::In | Unit::Ft)
                     && matches!(position.inventory_class, InventoryClass::Raw)
                 {

@@ -7,7 +7,7 @@ import Foundation
 /// - `#engineering/parts?part=PM-0001&mode=print&layer=12`
 /// - `#engineering/materials?part=PM-0001`
 /// - `#engineering/checks`, `#engineering/changes`, `#engineering/guides`
-/// - `#books/review`, `#books/money_out`, `#books/money_in`, `#books/banking`, `#books/builds_close`
+/// - `#books/review`, `#books/money_out`, `#books/money_in`, `#books/banking`, `#books/assets_tax`
 /// - `#overview`, `#copilots`, `#configurator`, `#eto-ecm`, `#mrp`, `#ledger`, `#mes`, `#wms-pm`, `#sap-atp`, `#field`, `#finance`, `#compliance`
 ///
 /// Security invariant (matching `web/app` navigation):
@@ -77,7 +77,7 @@ public enum DeepLinkRouter {
         case "bills", "expenses", "receipts", "vendors", "money-out": return .moneyOut
         case "invoices", "customers", "quotes", "money-in": return .moneyIn
         case "accounts", "reconcile", "transfers": return .banking
-        case "close", "reports", "statements", "builds-close": return .buildsClose
+        case "assets", "loans", "tax", "assets-tax": return .assetsTax
         default: return .review
         }
     }
