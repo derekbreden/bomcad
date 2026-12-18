@@ -4,8 +4,8 @@ import Engine
 import Foundation
 import Observation
 
-/// Thin native Books window state hosting the unified `web/app` bundle against a private
-/// per-company `/api` vault folder with macOS App Sandbox bookmark persistence.
+/// The Books window's state: the company folder it has open, which the `web/app` Books area reads
+/// through the in-process `/api`, and the sandbox bookmarks that reopen it.
 @MainActor
 @Observable
 public final class BooksModel {
@@ -14,11 +14,11 @@ public final class BooksModel {
     public private(set) var availableProjectRoot: String?
     @ObservationIgnored private var selectionID = UUID()
     @ObservationIgnored public var requests: Requests
-    @ObservationIgnored private let registry: BooksVaultRegistry
+    @ObservationIgnored private let registry: BooksCompanyRegistry
     @ObservationIgnored private let defaults: UserDefaults
 
-    public var vaultPath: String? {
-        didSet { if oldValue != vaultPath { clearCompany() } }
+    public var companyPath: String? {
+        didSet { if oldValue != companyPath { clearCompany() } }
     }
     public var section: BooksSection = .review
     public var reloadToken = 0
@@ -32,7 +32,7 @@ public final class BooksModel {
         didSet { defaults.set(appearance.rawValue, forKey: BooksAppearance.booksDefaultsKey) }
     }
 
-    public private(set) var vaultSummary: Loadable<BooksVaultSummary>?
+    public private(set) var companySummary: Loadable<BooksCompanySummary>?
     public private(set) var isRefreshing = false
     public var statusBanner: String?
     public var errorBanner: String?
@@ -40,11 +40,11 @@ public final class BooksModel {
     public init(
         projectRoot: String,
         requests: Requests,
-        registry: BooksVaultRegistry = .shared,
+        registry: BooksCompanyRegistry = .shared,
         defaults: UserDefaults = .standard,
         isStandalone: Bool = false,
         linkedProjectRoot: String? = nil,
-        initialVaultPath: String? = nil
+        companyPath: String? = nil
     ) {
         let root = FolderPath.standard(projectRoot)
         self.projectRoot = root
@@ -54,9 +54,9 @@ public final class BooksModel {
         self.defaults = defaults
         self.density = BooksDensity(rawValue: defaults.string(forKey: BooksDensity.booksDefaultsKey) ?? "") ?? .comfortable
         self.appearance = BooksAppearance(rawValue: defaults.string(forKey: BooksAppearance.booksDefaultsKey) ?? "") ?? .system
-        self.vaultPath = initialVaultPath
-            ?? linkedProjectRoot.flatMap { registry.linkedVaultPath(forProjectRoot: $0) }
-            ?? registry.linkedVaultPath(forProjectRoot: root)
+        self.companyPath = companyPath
+            ?? linkedProjectRoot.flatMap { registry.linkedCompanyPath(forProjectRoot: $0) }
+            ?? registry.linkedCompanyPath(forProjectRoot: root)
         setAvailableProjectRoot(linkedProjectRoot ?? (isStandalone ? nil : root))
     }
 
@@ -75,7 +75,7 @@ public final class BooksModel {
     }
 
     public var linkedProjectRoot: String? {
-        guard let path = vaultSummary?.value?.meta.linkedCadProject, path.hasPrefix("/"),
+        guard let path = companySummary?.value?.meta.linkedCadProject, path.hasPrefix("/"),
               !Self.isInternalFolder(path)
         else { return nil }
         let root = FolderPath.standard(path)
@@ -84,18 +84,18 @@ public final class BooksModel {
     }
 
     public var currency: String {
-        vaultSummary?.value?.meta.currency ?? "USD"
+        companySummary?.value?.meta.currency ?? "USD"
     }
 
     public var tenantSlug: String? {
-        vaultSummary?.value?.meta.tenantSlug
+        companySummary?.value?.meta.tenantSlug
     }
 
-    public var recentVaults: [BooksVaultRegistry.SavedVault] {
-        registry.recentVaults()
+    public var recentCompanies: [BooksCompanyRegistry.SavedCompany] {
+        registry.recentCompanies()
     }
 
-    public func createCompanyVault(
+    public func createCompany(
         at url: URL,
         companyCode: String,
         legalName: String,
@@ -146,8 +146,12 @@ public final class BooksModel {
             ]
         )
         guard reply.status == 201 || reply.status == 200 || reply.status == 409 else {
-            let detail = Data(base64Encoded: reply.body).flatMap { String(data: $0, encoding: .utf8) } ?? "HTTP \(reply.status)"
-            throw EngineError(code: "internal", message: "Couldn’t create company vault: \(detail)")
+            struct Refusal: Decodable {
+                struct Reason: Decodable { let message: String }
+                let error: Reason
+            }
+            let reason = Data(base64Encoded: reply.body).flatMap { try? JSONDecoder().decode(Refusal.self, from: $0).error.message }
+            throw EngineError(code: "internal", message: reason.map { "Couldn’t create this company: \($0)" } ?? "Couldn’t create this company.")
         }
 
         let link = linkCurrentProject ? availableProjectRoot : nil
@@ -163,25 +167,25 @@ public final class BooksModel {
         let encoded = try JSONEncoder().encode(meta)
         try encoded.write(to: marker, options: .atomic)
 
-        let summary = BooksVaultSummary(vaultPath: stdPath, meta: meta, eventCount: 0)
-        vaultPath = stdPath
+        let summary = BooksCompanySummary(path: stdPath, meta: meta, eventCount: 0)
+        companyPath = stdPath
         remember(summary, at: url)
         if let link, link != projectRoot {
-            registry.link(vaultPath: stdPath, toProjectRoot: link)
+            registry.link(companyPath: stdPath, toProjectRoot: link)
         }
         statusBanner = "Created books for \(cleanName)."
         reloadToken += 1
     }
 
-    public func openVault(at url: URL) async {
+    public func openCompany(at url: URL) async {
         registry.grantAccess(to: url)
-        await openVault(path: url.path(percentEncoded: false))
+        await openCompany(path: url.path(percentEncoded: false))
     }
 
-    public func openVault(path: String) async {
+    public func openCompany(path: String) async {
         let accessible = registry.ensureAccessible(path: path)
         let folder = URL(fileURLWithPath: accessible, isDirectory: true)
-        vaultPath = accessible
+        companyPath = accessible
         let currentSelection = selectionID
         isRefreshing = true
         errorBanner = nil
@@ -189,7 +193,7 @@ public final class BooksModel {
         defer { if selectionID == currentSelection { isRefreshing = false } }
 
         guard FolderPath.isCompanyFolder(folder) else {
-            vaultSummary = .failed(EngineError(code: "not_found", message: "This folder does not contain a Bomcad Books company."))
+            companySummary = .failed(EngineError(code: "not_found", message: "This folder does not contain a Bomcad Books company."))
             errorBanner = "Choose an existing Books company folder or create a new company."
             return
         }
@@ -198,20 +202,20 @@ public final class BooksModel {
             let meta = try readCompanyMeta(in: folder)
             let eventCount = await fetchTenantEventCount(dataDir: accessible, slug: meta.tenantSlug)
             guard selectionID == currentSelection else { return }
-            let summary = BooksVaultSummary(vaultPath: accessible, meta: meta, eventCount: eventCount)
+            let summary = BooksCompanySummary(path: accessible, meta: meta, eventCount: eventCount)
             remember(summary, at: folder)
             reloadToken += 1
         } catch {
             guard selectionID == currentSelection else { return }
-            vaultSummary = .failed(EngineError(error))
+            companySummary = .failed(EngineError(error))
             errorBanner = "Couldn’t open company records: \(error.localizedDescription)"
         }
     }
 
     public func reloadWebApp() {
         reloadToken += 1
-        if let path = vaultPath {
-            Task { await openVault(path: path) }
+        if let path = companyPath {
+            Task { await openCompany(path: path) }
         }
     }
 
@@ -222,21 +226,21 @@ public final class BooksModel {
         }
     }
 
-    private func remember(_ summary: BooksVaultSummary, at url: URL) {
-        vaultSummary = .loaded(summary)
+    private func remember(_ summary: BooksCompanySummary, at url: URL) {
+        companySummary = .loaded(summary)
         registry.record(
-            vaultURL: url,
+            folder: url,
             companyName: summary.meta.legalName,
             companyCode: summary.meta.companyCode,
             currency: summary.meta.currency
         )
-        registry.link(vaultPath: summary.vaultPath, toProjectRoot: projectRoot)
+        registry.link(companyPath: summary.path, toProjectRoot: projectRoot)
         showingSetup = false
     }
 
     private func clearCompany() {
         selectionID = UUID()
-        vaultSummary = nil
+        companySummary = nil
         isRefreshing = false
         statusBanner = nil
         errorBanner = nil

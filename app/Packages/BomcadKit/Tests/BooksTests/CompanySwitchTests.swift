@@ -12,7 +12,7 @@ struct CompanySwitchTests {
         defer { fixture.remove() }
 
         let standalone = fixture.model()
-        #expect(standalone.vaultPath == nil)
+        #expect(standalone.companyPath == nil)
         #expect(standalone.availableProjectRoot == nil)
 
         standalone.setAvailableProjectRoot(fixture.project.path)
@@ -20,10 +20,10 @@ struct CompanySwitchTests {
         standalone.setAvailableProjectRoot(fixture.root.path)
         #expect(standalone.availableProjectRoot == nil)
 
-        try await standalone.createCompanyVault(at: fixture.shop, companyCode: "A01", legalName: "Shop")
+        try await standalone.createCompany(at: fixture.shop, companyCode: "A01", legalName: "Shop")
         #expect(FolderPath.isCompanyFolder(fixture.shop))
         #expect(!FolderPath.isCompanyFolder(fixture.root))
-        #expect(standalone.vaultSummary?.value?.meta.linkedCadProject == nil)
+        #expect(standalone.companySummary?.value?.meta.linkedCadProject == nil)
         #expect(standalone.linkedProjectRoot == nil)
 
         let project = BooksModel(
@@ -32,18 +32,18 @@ struct CompanySwitchTests {
             registry: fixture.registry,
             defaults: fixture.defaults
         )
-        try await project.createCompanyVault(at: fixture.other, companyCode: "B02", legalName: "Other", currency: "EUR")
+        try await project.createCompany(at: fixture.other, companyCode: "B02", legalName: "Other", currency: "EUR")
         #expect(project.linkedProjectRoot == FolderPath.standard(fixture.project.path))
         #expect(standalone.companyName == "Shop")
-        #expect(fixture.model().vaultPath == FolderPath.standard(fixture.shop.path))
+        #expect(fixture.model().companyPath == FolderPath.standard(fixture.shop.path))
 
         let linked = fixture.model(project: fixture.project.path)
-        #expect(linked.vaultPath == FolderPath.standard(fixture.other.path))
+        #expect(linked.companyPath == FolderPath.standard(fixture.other.path))
 
         let restored = fixture.model(project: fixture.project.path, company: fixture.shop.path)
-        #expect(restored.vaultPath == fixture.shop.path)
+        #expect(restored.companyPath == fixture.shop.path)
 
-        await standalone.openVault(path: fixture.other.path)
+        await standalone.openCompany(path: fixture.other.path)
         #expect(standalone.linkedProjectRoot == FolderPath.standard(fixture.project.path))
         #expect(standalone.companyDetail == "B02 · EUR")
     }
@@ -53,12 +53,12 @@ struct CompanySwitchTests {
         defer { fixture.remove() }
 
         let books = fixture.model()
-        try await books.createCompanyVault(at: fixture.shop, companyCode: "A01", legalName: "Shop")
-        await books.openVault(path: fixture.project.path)
+        try await books.createCompany(at: fixture.shop, companyCode: "A01", legalName: "Shop")
+        await books.openCompany(path: fixture.project.path)
 
-        #expect(books.vaultSummary?.value == nil)
+        #expect(books.companySummary?.value == nil)
         #expect(books.errorBanner != nil)
-        #expect(fixture.model().vaultPath == FolderPath.standard(fixture.shop.path))
+        #expect(fixture.model().companyPath == FolderPath.standard(fixture.shop.path))
     }
 }
 
@@ -67,7 +67,7 @@ private struct Companies {
     let root = FileManager.default.temporaryDirectory.appending(path: "books-switch-\(UUID())")
     let suite = "test.bomcad.books.\(UUID())"
     let defaults: UserDefaults
-    let registry: BooksVaultRegistry
+    let registry: BooksCompanyRegistry
     let requests: Requests
     var shop: URL { root.appending(path: "shop") }
     var other: URL { root.appending(path: "other") }
@@ -76,7 +76,7 @@ private struct Companies {
     init() throws {
         let defaults = UserDefaults(suiteName: suite)!
         self.defaults = defaults
-        registry = BooksVaultRegistry(defaults: defaults)
+        registry = BooksCompanyRegistry(defaults: defaults)
         try FileManager.default.createDirectory(at: root.appending(path: "project"), withIntermediateDirectories: true)
         requests = Requests { _, raw in
             let obj = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any]
@@ -97,7 +97,7 @@ private struct Companies {
             defaults: defaults,
             isStandalone: true,
             linkedProjectRoot: project,
-            initialVaultPath: company
+            companyPath: company
         )
     }
 

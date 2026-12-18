@@ -4,23 +4,23 @@ import SwiftUI
 
 extension BooksModel {
     var companyName: String {
-        if let meta = vaultSummary?.value?.meta { return meta.legalName }
-        if vaultPath == nil { return "Choose a company" }
-        return vaultSummary?.error == nil ? "Opening company…" : "Company unavailable"
+        if let meta = companySummary?.value?.meta { return meta.legalName }
+        if companyPath == nil { return "Choose a company" }
+        return companySummary?.error == nil ? "Opening company…" : "Company unavailable"
     }
 
     var companyDetail: String? {
-        guard let meta = vaultSummary?.value?.meta else { return nil }
+        guard let meta = companySummary?.value?.meta else { return nil }
         return "\(meta.companyCode) · \(meta.currency)"
     }
 
     var folderLabel: String? {
-        vaultPath.map { ($0 as NSString).abbreviatingWithTildeInPath }
+        companyPath.map { ($0 as NSString).abbreviatingWithTildeInPath }
     }
 
     func chooseCompany() {
-        guard let folder = BooksVaultRegistry.chooseExistingVaultFolder() else { return }
-        Task { await openVault(at: folder) }
+        guard let folder = BooksCompanyRegistry.chooseCompanyFolder() else { return }
+        Task { await openCompany(at: folder) }
     }
 }
 
@@ -40,7 +40,7 @@ public struct BooksSidebar: View {
             .help(model.folderLabel ?? "Open or create a company")
             .accessibilityIdentifier("books.company")
 
-            if model.vaultPath != nil {
+            if model.companyPath != nil {
                 VStack(spacing: 1) {
                     ForEach(BooksSection.allCases) { section in
                         SidebarDestination(title: section.title, systemImage: section.symbol, selected: model.section == section) {
@@ -49,7 +49,7 @@ public struct BooksSidebar: View {
                         .accessibilityIdentifier("books.tab.\(section.rawValue)")
                     }
                 }
-                .disabled(model.vaultSummary?.value == nil)
+                .disabled(model.companySummary?.value == nil)
                 .padding(.horizontal, 10)
                 .padding(.bottom, 10)
             }
@@ -62,8 +62,8 @@ struct CompanyActions: View {
     let model: BooksModel
 
     var body: some View {
-        if let path = model.vaultPath, let folder = model.folderLabel {
-            if let summary = model.vaultSummary?.value {
+        if let path = model.companyPath, let folder = model.folderLabel {
+            if let summary = model.companySummary?.value {
                 Text("\(summary.meta.legalName) · \(summary.meta.companyCode) · \(summary.meta.currency)")
             }
             Text(folder)
@@ -76,14 +76,14 @@ struct CompanyActions: View {
         Button("Open Company…") { model.chooseCompany() }
         Button("New Company…") { model.showingSetup = true }
 
-        let recent = model.recentVaults.filter { $0.path != model.vaultPath }
+        let recent = model.recentCompanies.filter { $0.path != model.companyPath }
         if !recent.isEmpty {
             Section("Recent companies") {
-                ForEach(recent) { vault in
-                    let path = (vault.path as NSString).abbreviatingWithTildeInPath
-                    let identity = [vault.companyName, vault.companyCode, vault.currency].filter { !$0.isEmpty }.joined(separator: " · ")
+                ForEach(recent) { company in
+                    let path = (company.path as NSString).abbreviatingWithTildeInPath
+                    let identity = [company.companyName, company.companyCode, company.currency].filter { !$0.isEmpty }.joined(separator: " · ")
                     Button("\(identity)    \(path)") {
-                        Task { await model.openVault(path: vault.path) }
+                        Task { await model.openCompany(path: company.path) }
                     }
                 }
             }

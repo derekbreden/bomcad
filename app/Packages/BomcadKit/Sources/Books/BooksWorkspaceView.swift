@@ -32,18 +32,18 @@ public struct BooksWorkspaceView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            if model.vaultPath == nil {
+            if model.companyPath == nil {
                 BooksCompanySetupView(model: model)
             } else {
                 topBar
                 Divider()
                 banners
-                if let summary = model.vaultSummary?.value {
+                if let summary = model.companySummary?.value {
                     WebAppHostView(
                         config: WebAppHostConfig(
                             area: .books,
                             route: model.section.route,
-                            dataDir: summary.vaultPath,
+                            dataDir: summary.path,
                             tenantSlug: summary.meta.tenantSlug,
                             linkedProjectRoot: model.linkedProjectRoot,
                             dark: effectiveColorScheme == .dark,
@@ -60,8 +60,8 @@ public struct BooksWorkspaceView: View {
                             }
                         }
                     )
-                    .id("\(summary.vaultPath)-\(model.reloadToken)")
-                } else if model.isRefreshing || model.vaultSummary == nil {
+                    .id("\(summary.path)-\(model.reloadToken)")
+                } else if model.isRefreshing || model.companySummary == nil {
                     ProgressView("Opening books…")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
@@ -81,8 +81,8 @@ public struct BooksWorkspaceView: View {
         .preferredColorScheme(model.appearance.colorScheme)
         .task {
             model.requests = injected ?? .engine(tab.engine)
-            if let existing = model.vaultPath, !model.isRefreshing, model.vaultSummary?.value == nil {
-                await model.openVault(path: existing)
+            if let existing = model.companyPath, !model.isRefreshing, model.companySummary?.value == nil {
+                await model.openCompany(path: existing)
             }
         }
         .sheet(isPresented: $model.showingSetup) {
@@ -224,18 +224,16 @@ private struct BooksCompanySetupView: View {
     }
 
     private func createCompany() {
-        let suggested = legalName
+        let name = legalName
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "/", with: "-")
-        guard let url = BooksVaultRegistry.chooseNewVaultFolder(
-            suggestedName: suggested.isEmpty ? "My-Books-Company" : suggested
-        ) else { return }
+        guard let url = BooksCompanyRegistry.chooseNewCompanyFolder(named: name.isEmpty ? "My Company" : name) else { return }
         creating = true
         errorMessage = nil
         Task {
             defer { creating = false }
             do {
-                try await model.createCompanyVault(
+                try await model.createCompany(
                     at: url,
                     companyCode: companyCode,
                     legalName: legalName,
@@ -260,7 +258,7 @@ public struct BooksInspectorPane: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 Text("Company details").font(.headline)
-                if let summary = model.vaultSummary?.value {
+                if let summary = model.companySummary?.value {
                     Text(summary.meta.legalName).font(.body.weight(.medium))
                     if let detail = model.companyDetail { Text(detail).foregroundStyle(.secondary) }
                     LabeledContent("Tenant", value: summary.meta.tenantSlug)
