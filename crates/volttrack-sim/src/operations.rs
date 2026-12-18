@@ -948,11 +948,11 @@ fn populate_mes(
         "cable_saddle_body",
     )?;
 
-    // Replay fresh from server.sqlite to verify 100% deterministic `mes.*` persistence!
+    // Replay a fresh engine from the store to check every `mes.*` event persisted.
     let mut replayed = MesEngine::new("volttrack-sim-mes-replay");
     replayed
         .replay_from_store(store, None)
-        .context("replay MesEngine from server.sqlite")?;
+        .context("replay MesEngine from the store")?;
     ensure!(
         replayed.stations().len() == 3,
         "expected 3 replayed MES stations"
@@ -1208,7 +1208,7 @@ fn populate_maintenance(
         "EQ-WIND-DE01 meter crossing 10,000 cycles must auto-spawn due PM order"
     );
 
-    // Replay fresh from `server.sqlite` across both US-01 and DE-01 to prove deterministic persistence!
+    // Replay US-01 and DE-01 from the store to check maintenance events persisted.
     let rep_us = MaintenanceRegistry::replay(store, &PlantId::from("US-01"))
         .context("replay US-01 MaintenanceRegistry")?;
     let rep_de = MaintenanceRegistry::replay(store, &PlantId::from("DE-01"))

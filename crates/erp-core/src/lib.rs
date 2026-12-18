@@ -9,7 +9,6 @@
 //! - Append-only versioned [`EventEnvelope`], deterministic [`UpcasterRegistry`], and pluggable
 //!   [`EventStore`] backends:
 //!   - [`JsonlSqliteStore`] (Tier 1 solo/maker: conflict-free sharded Git JSONL + local SQLite WAL index)
-//!   - [`SqliteWalServerStore`] (Tier 2–4 embedded ACID factory server store)
 //!   - [`InMemoryEventStore`] (branchable what-if simulations)
 //! - Canonical [`JournalEntry`], [`DimensionTags`], [`TaxInvoice`], [`CompliancePack`], and
 //!   [`EInvoiceTransport`] contracts.

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use bomcad_erp_core::{
     AccountCode, AccountType, CompanyCode, Currency, ErpError, ErpResult, EventEnvelope, EventId,
-    EventStore, FxTable, PlantId, SqliteWalServerStore,
+    EventStore, FxTable, InMemoryEventStore, PlantId,
 };
 use bomcad_finance::{
     AccountDef, BalanceSheet, ChartOfAccounts, FinanceEngine, combine_balance_sheets,
@@ -252,10 +252,8 @@ pub fn read_attached_entity_balance_sheets(
             });
         }
 
-        let mem_store = SqliteWalServerStore::open_in_memory()?;
-        if !envelopes.is_empty() {
-            mem_store.append(&envelopes)?;
-        }
+        let mem_store = InMemoryEventStore::new();
+        mem_store.append(&envelopes)?;
 
         let engine = FinanceEngine::with_coa("finance-consolidation", coa);
         let mut bs = engine.balance_sheet(&mem_store, company, as_of)?;

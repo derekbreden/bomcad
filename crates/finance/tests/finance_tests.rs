@@ -9828,12 +9828,12 @@ fn rt1_p10_p1_02_partial_mr21_writedown_scales_ic_markup_and_reverses_cleanly() 
 
 #[test]
 fn two_desks_settle_a_bill_only_once() {
-    use bomcad_erp_core::SqliteWalServerStore;
+    use bomcad_platform_db::TenantDb;
     use std::sync::Barrier;
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("company.sqlite");
-    let store = SqliteWalServerStore::open(&path).unwrap();
+    let store = TenantDb::open(&path).unwrap();
     let engine = FinanceEngine::default();
     let actor = Actor::system_admin("accounting");
     let date = d(2026, 6, 30);
@@ -9847,9 +9847,9 @@ fn two_desks_settle_a_bill_only_once() {
     engine.post_ar_invoice(&store, &actor, &invoice, Currency::USD, None).unwrap();
 
     let barrier = Barrier::new(2);
-    let left = SqliteWalServerStore::open(&path).unwrap();
-    let right = SqliteWalServerStore::open(&path).unwrap();
-    let post = |desk: &str, connection: &SqliteWalServerStore| {
+    let left = TenantDb::open(&path).unwrap();
+    let right = TenantDb::open(&path).unwrap();
+    let post = |desk: &str, connection: &TenantDb| {
         barrier.wait();
         let payable = engine.post_ap_payment(connection, &actor, &ApPaymentRequest {
             payment_id: desk.into(),

@@ -1474,10 +1474,9 @@ fn what_if_scenario_direct_integration_with_exported_outages() {
 
 #[test]
 fn rt3_p2_008_concurrent_meter_readings_and_breakdowns_preserve_all_updates() {
-    use bomcad_erp_core::SqliteWalServerStore;
     use std::sync::{Arc, Barrier};
 
-    let store = Arc::new(SqliteWalServerStore::open_in_memory().unwrap());
+    let store = Arc::new(InMemoryEventStore::new());
     let tech = shop_operator();
     let company = CompanyCode::new("US01");
     let plant = PlantId::new("US-01");

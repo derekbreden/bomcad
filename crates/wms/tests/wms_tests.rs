@@ -1521,7 +1521,7 @@ fn rt3_p0_08_concurrent_confirm_pick_prevents_negative_and_phantom_stock() {
 
     // Case (a1): 4 threads concurrently picking 6 EA from a 10 EA bin/task -> exactly 1 succeeds,
     // remaining slot qty = 4 EA, zero negative slots, 100% conserved.
-    let store = Arc::new(bomcad_erp_core::SqliteWalServerStore::open_in_memory().unwrap());
+    let store = Arc::new(InMemoryEventStore::new());
     let session = Arc::new(ScanSession::new("occ-pick-6", co.clone(), plant.clone(), op.clone()));
     let bin = BinLocation::new(
         "A01-01",
@@ -1745,7 +1745,7 @@ fn rt3_p0_08_concurrent_pack_to_hu_prevents_double_packing() {
     let part = PartId::from("PACK-PART");
     let lot = LotId::from("LOT-P1");
 
-    let store = Arc::new(bomcad_erp_core::SqliteWalServerStore::open_in_memory().unwrap());
+    let store = Arc::new(InMemoryEventStore::new());
     let session = Arc::new(ScanSession::new("occ-pack", co.clone(), plant.clone(), op));
     let bin = BinLocation::new(
         "P01-01",

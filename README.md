@@ -120,12 +120,11 @@ bomcad sandbox hana-import bkq-demo --tenant hana-sandbox --mandt 100 --commit
 bomcad sandbox hana-coverage --tenant hana-sandbox
 bomcad sandbox hana-compare --tenant hana-sandbox
 
-# 3D Variant CPQ, statutory compliance validation, and Tier 1 -> Server SQLite graduation
+# 3D Variant CPQ and statutory compliance validation
 bomcad erp families
 bomcad erp configure VT-MCR drum_diameter_mm=600 motor_frame=IEC100 bracket_profile=Standard \
   travel_length_m=60 voltage=400V slip_ring_poles=8 atex_zone=Zone1 --mesh-out reel.mesh
 bomcad erp validate-compliance ./volttrack/compliance/mx-cfdi-domestic-2026-001.xml
-bomcad erp graduate ./solo-project --out ./factory/server.sqlite
 ```
 
 ### Run the 3-plant VoltTrack FY2026 digital twin

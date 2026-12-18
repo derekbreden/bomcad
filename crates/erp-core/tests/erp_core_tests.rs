@@ -5,6 +5,7 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use bomcad_erp_core::*;
+use bomcad_platform_db::TenantDb;
 
 struct DummyUpcasterV1ToV2;
 impl EventUpcaster for DummyUpcasterV1ToV2 {
@@ -106,7 +107,7 @@ fn rbac_scoping_and_agent_guardrails() {
 }
 
 #[test]
-fn jsonl_sqlite_sharding_git_rebuild_upcast_and_graduation() {
+fn jsonl_sqlite_sharding_git_rebuild_and_upcast() {
     let dir = TempDir::new().unwrap();
     let store = JsonlSqliteStore::open(dir.path()).unwrap();
 
@@ -174,28 +175,22 @@ fn jsonl_sqlite_sharding_git_rebuild_upcast_and_graduation() {
         .unwrap();
     assert_eq!(loaded_cp.state_hash, cp.state_hash);
 
-    // One-way solo -> server graduation
-    let server_db = dir.path().join("server.sqlite");
-    let server = SqliteWalServerStore::open(&server_db).unwrap();
-    let migrated = server.graduate_from_jsonl(&reopened).unwrap();
-    assert_eq!(migrated, 2);
-
-    // Optimistic concurrency on server store
+    // Optimistic concurrency on the rebuilt store
     let e3 = EventEnvelope::new(
         "US01",
         Some(PlantId::from("US-01")),
         "warehouse",
-        "server-1",
+        "macbook-c",
         "stock",
         "PM-0001",
         "stock.adjusted",
         json!({"qty": "1"}),
     );
-    assert!(server.append_expected("stock", "PM-0001", 1, &[e3.clone()]).is_err());
-    server.append_expected("stock", "PM-0001", 2, &[e3]).unwrap();
+    assert!(reopened.append_expected("stock", "PM-0001", 1, &[e3.clone()]).is_err());
+    reopened.append_expected("stock", "PM-0001", 2, &[e3]).unwrap();
 
-    // Branchable what-if fork from server snapshot leaves server untouched
-    let what_if = InMemoryEventStore::fork_from(&server).unwrap();
+    // Branchable what-if fork leaves the rebuilt store untouched
+    let what_if = InMemoryEventStore::fork_from(&reopened).unwrap();
     assert_eq!(what_if.latest_seq().unwrap(), 3);
     what_if
         .append(&[EventEnvelope::new(
@@ -210,7 +205,7 @@ fn jsonl_sqlite_sharding_git_rebuild_upcast_and_graduation() {
         )])
         .unwrap();
     assert_eq!(what_if.latest_seq().unwrap(), 4);
-    assert_eq!(server.latest_seq().unwrap(), 3);
+    assert_eq!(reopened.latest_seq().unwrap(), 3);
 }
 
 #[test]
@@ -1005,8 +1000,8 @@ fn competing_orders_cannot_claim_the_same_bill() {
     let tmp = TempDir::new().unwrap();
     let memory = InMemoryEventStore::new();
     let local = JsonlSqliteStore::open(tmp.path()).unwrap();
-    let server = SqliteWalServerStore::open(tmp.path().join("server.sqlite")).unwrap();
-    let stores: [&dyn EventStore; 3] = [&memory, &local, &server];
+    let workspace = TenantDb::open(tmp.path().join("workspace.sqlite")).unwrap();
+    let stores: [&dyn EventStore; 3] = [&memory, &local, &workspace];
     for store in stores {
         let post = |order: &str, bill: &str| {
             let event = |kind: &str, id: &str, name: &str| {
@@ -1028,42 +1023,4 @@ fn competing_orders_cannot_claim_the_same_bill() {
         post("order-2", "bill-2").unwrap();
         assert_eq!(store.export_snapshot().unwrap().len(), 4);
     }
-}
-
-#[test]
-fn a_multi_step_command_is_invisible_until_commit_and_rolls_back_on_drop() {
-    let tmp = TempDir::new().unwrap();
-    let path = tmp.path().join("commands.sqlite");
-    let observer = SqliteWalServerStore::open(&path).unwrap();
-    let start = || {
-        let mut writer = SqliteWalServerStore::open(&path).unwrap();
-        writer.begin_write().unwrap();
-        writer
-    };
-    let event = |kind: &str| {
-        EventEnvelope::new("US01", None, "owner", "test", kind, "WO1", kind, json!({}))
-    };
-    let attempt = start();
-    attempt.append(&[event("issue")]).unwrap();
-    assert_eq!(attempt.latest_seq().unwrap(), 1);
-    assert_eq!(observer.latest_seq().unwrap(), 0);
-    assert!(
-        attempt
-            .append_expected("issue", "WO1", 0, &[event("duplicate")])
-            .is_err()
-    );
-    drop(attempt);
-    assert_eq!(observer.latest_seq().unwrap(), 0);
-
-    let retry = start();
-    retry.append(&[event("issue")]).unwrap();
-    retry
-        .append_expected_all(
-            &[("issue", "WO1", 1), ("receipt", "WO1", 0)],
-            &[event("receipt")],
-        )
-        .unwrap();
-    assert_eq!(observer.latest_seq().unwrap(), 0);
-    retry.commit_write().unwrap();
-    assert_eq!(observer.latest_seq().unwrap(), 2);
 }
