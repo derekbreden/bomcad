@@ -28,6 +28,7 @@ test("a first inquiry reaches its own customer on the quote, PDF and email draft
     await button("+ New customer").click();
     await expect(field("Customer name")).toHaveValue("June Moreno");
     await field("Email").fill("june@example.com");
+    await page.getByText("Billing and delivery details", { exact: true }).click();
     await field("Payment terms (days)").fill("0");
     await page.screenshot({ path: info.outputPath("customer.png") });
     await button("Save customer").click();

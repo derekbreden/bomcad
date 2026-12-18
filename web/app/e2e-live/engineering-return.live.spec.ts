@@ -137,8 +137,8 @@ test("return a failed fit to the salesperson and keep customer acceptance on its
     await click("Create sales and work orders");
     const result = await awarded;
     expect(result.ok()).toBe(true);
-    const { sales_order_record: order, work_order: job }: {
-      sales_order_record: SalesOrderRecord; work_order: { id: string; item_id: string; sales_order_id: string; revision: string };
+    const { sales_order_record: order, work_orders: [job] }: {
+      sales_order_record: SalesOrderRecord; work_orders: { id: string; item_id: string; sales_order_id: string; revision: string }[];
     } = (await result.json()).data;
     const [line] = order.lines;
     expect(order.customer_po).toBe("HPR-836");

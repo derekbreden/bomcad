@@ -52,7 +52,7 @@ test("rescheduling a two-line order follows the buyer's date and keeps a separat
     const saved = (await orders()).find(o => o.data.id === id)!.data;
     expect([saved.requested_date, ...saved.lines.map(l => l.requested_date)]).toEqual(Array(3).fill(day(38)));
     await page.reload();
-    if (!await edit.isVisible()) await order.getByText(id, {exact:true}).click();
+    await expect(edit).toBeVisible();
     const download = page.waitForEvent("download");
     await page.getByTestId("so-action-ack-pdf").click();
     await (await download).saveAs(info.outputPath("acknowledgement.pdf"));

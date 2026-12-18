@@ -91,7 +91,8 @@ test("a dispatcher can find missing assignments and pick up unfinished work with
     await button("Back to calendar").click();
     await button("2 unassigned").click();
     await button("Assign crew").first().click();
-    await dialog.getByLabel("Assigned to").fill("East");
+    await dialog.getByRole("button", { name: "Enter a different crew" }).click();
+    await dialog.getByRole("textbox", { name: "Assigned to" }).fill("East");
     await post("move",{visits:[{visit_id:library.visit_id,revision:1}],from:tuesday,to:tuesday,
       assignment:{crew_id:"Our new crew", start_time:"08:30:00"}});
     await button("Save visit").click();
@@ -103,7 +104,7 @@ test("a dispatcher can find missing assignments and pick up unfinished work with
     await button("Cancel").click();
     await expect(dialog).not.toContainText("Birch Library");
     await button("Assign crew").click();
-    await dialog.getByLabel("Assigned to").fill("North");
+    await dialog.getByRole("combobox", { name: "Assigned to" }).selectOption("North");
     await button("Save visit").click();
     await expect(dialog).toContainText("Every scheduled visit this week has a crew.");
     await button("Back to calendar").click();

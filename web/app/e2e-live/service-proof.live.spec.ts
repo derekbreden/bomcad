@@ -136,7 +136,7 @@ test("a saved visit photo is available after billing and stays private until inc
   }
 });
 
-test("a rainout names both jobs and clears the warning as the affected visits change", async ({ page }, info) => {
+test("a rainout names the crew's booked visit and clears the warning as the affected visits change", async ({ page }, info) => {
   const server = await startLiveBomcadServer();
   try {
     await server.createTenant({ slug: "rain", legal_name: "Glassbird Window Cleaning", business_profile: "local_service" });
@@ -154,16 +154,17 @@ test("a rainout names both jobs and clears the warning as the affected visits ch
     await page.getByLabel("Selected day").fill("2026-12-14");
     await button("Select scheduled visits").click();
     const day = page.getByLabel("Move to", { exact: true });
-    const warning = page.getByRole("alert").filter({ hasText: "Blue crew" });
+    const warning = page.getByRole("status").filter({ hasText: "Crew already booked" });
     await day.fill("2026-12-16");
-    await button("Move 2 visits").click();
-    await expect(warning).toContainText(/6:15 AM.*East windows \(job 103\).*Front glass \(job 101\)/);
+    await expect(warning).toContainText("Harp Diner · 6:15 AM · Blue crew");
+    await expect(button("Move 2 visits")).toBeDisabled();
     await page.screenshot({ path: info.outputPath("rain.png") });
     await day.fill("2026-12-17");
     await expect(warning).toHaveCount(0);
+    await expect(button("Move 2 visits")).toBeEnabled();
     await day.fill("2026-12-16");
-    await button("Move 2 visits").click();
     await expect(warning).toBeVisible();
+    await expect(button("Move 2 visits")).toBeDisabled();
     await page.getByLabel("Move Fig & Lime Cafe").uncheck();
     await expect(warning).toHaveCount(0);
     await button("Move 1 visit").click();

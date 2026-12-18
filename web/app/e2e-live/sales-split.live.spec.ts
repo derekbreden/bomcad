@@ -70,12 +70,19 @@ test("two urgent valves ship while the backorder keeps the remaining production"
 
   try {
     await server.authenticatePage(page, "#midwest/operations/orders");
+    await expect(id("so-row-" + original)).toBeVisible();
     await page.goto(orderPage(original));
     const initial = await diagnostics(original);
     const deadline = initial.order.requested_date!;
     await expect(detail).toContainText("4 short");
     await split(28, dayAfter(todayIsoDate(), 2), false);
-    await expect(id("so-lines-availability-table")).toContainText("2 available now");
+    const orderLine = (n: number) => id("so-lines-availability-table").getByRole("row")
+      .filter({ has: page.getByRole("button", { name: "Actions for line " + n, exact: true }) });
+    await expect(orderLine(2).getByText("14 available for this order", { exact: true })).toBeVisible();
+    await expect(orderLine(2)).not.toContainText("short");
+    await expect(orderLine(1).getByText("12 available for this order", { exact: true })).toBeVisible();
+    await expect(orderLine(1)).toContainText("12 due");
+    await expect(orderLine(1)).toContainText("4 short");
     await split(12, deadline, true);
     const ship = id("so-action-ship");
     await expect(ship).toBeEnabled();
@@ -143,7 +150,7 @@ test("two urgent valves ship while the backorder keeps the remaining production"
     expect(Number(partial.short_by_date)).toBe(4);
     expect(partial.expected_receipts).toMatchObject([{ id: wo, qty: "7" }]);
     await page.goto(orderPage(child));
-    await expect(detail).toContainText("5 available now");
+    await expect(detail.getByText("5 available for this order", { exact: true })).toBeVisible();
     await expect(detail).toContainText("4 short");
     await page.screenshot({ path: info.outputPath("partial.png") });
     await checkStock("reserve", 5);
@@ -167,7 +174,7 @@ test("two urgent valves ship while the backorder keeps the remaining production"
     expect(Number(finished.short_by_date)).toBe(4);
     expect(finished.expected_receipts ?? []).toHaveLength(0);
     await page.goto(orderPage(child));
-    await expect(detail).toContainText("12 available now");
+    await expect(detail.getByText("12 available for this order", { exact: true })).toBeVisible();
     await expect(detail).toContainText("4 short");
     await page.screenshot({ path: info.outputPath("finished.png") });
   } finally {
@@ -207,9 +214,10 @@ test("an earlier backorder cannot ship late production or count the same valves 
     });
 
     await server.authenticatePage(page, "#midwest/operations/orders");
+    await expect(page.getByTestId("so-row-" + child)).toBeVisible();
     await page.goto(orderPage(child));
     const detail = page.getByTestId("sales-order-detail-panel");
-    await expect(detail).toContainText("14 available now");
+    await expect(detail.getByText("14 available for this order", { exact: true })).toBeVisible();
     await expect(detail).toContainText("2 short");
     await page.screenshot({ path: info.outputPath("early.png") });
     const company = page.getByRole("combobox", { name: "Company scope selector" });
