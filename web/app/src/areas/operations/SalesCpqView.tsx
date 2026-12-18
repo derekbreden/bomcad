@@ -11900,8 +11900,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         variant="modal"
         width="lg"
         testId="quote-revise-modal"
-        title={`Create Quote Revision — ${reviseQuoteTarget?.id ?? ""}`}
-        subtitle="Edit pricing, quantities, lines, or validity. The prior revision is marked Superseded automatically."
+        title={`Revise ${reviseQuoteTarget?.id ?? ""}`}
         footer={
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
             <button type="button" className="btn" onClick={() => setReviseQuoteTarget(null)}>
@@ -11915,7 +11914,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               disabled={submittingRevision}
             >
               <GitBranch size={13} />
-              <span>{submittingRevision ? "Creating Revision…" : "Save New Revision"}</span>
+              <span>{submittingRevision ? "Saving…" : "Save revision"}</span>
             </button>
           </div>
         }
