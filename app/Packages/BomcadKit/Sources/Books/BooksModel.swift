@@ -163,9 +163,8 @@ public final class BooksModel {
             fiscalYearStartMonth: fiscalStartMonth,
             linkedCadProject: link
         )
-        let marker = url.appending(path: "books-company.json")
         let encoded = try JSONEncoder().encode(meta)
-        try encoded.write(to: marker, options: .atomic)
+        try encoded.write(to: url.appending(path: FolderPath.companyMarker), options: .atomic)
 
         let summary = BooksCompanySummary(path: stdPath, meta: meta, eventCount: 0)
         companyPath = stdPath
@@ -247,31 +246,8 @@ public final class BooksModel {
     }
 
     private func readCompanyMeta(in folder: URL) throws -> BooksCompanyMeta {
-        let v2Marker = folder.appending(path: "books-company.json")
-        if let data = try? Data(contentsOf: v2Marker),
-           let meta = try? JSONDecoder().decode(BooksCompanyMeta.self, from: data)
-        {
-            return meta
-        }
-        // Support reading metadata from a legacy vault.json so existing companies remain accessible.
-        let legacy = folder.appending(path: "vault.json")
-        let data = try Data(contentsOf: legacy)
-        struct LegacyVaultMeta: Decodable {
-            let company_code: String
-            let legal_name: String
-            let currency: String
-            let fiscal_year_start_month: Int?
-            let linked_cad_project: String?
-        }
-        let decoded = try JSONDecoder().decode(LegacyVaultMeta.self, from: data)
-        return BooksCompanyMeta(
-            tenantSlug: Self.slugify(decoded.company_code),
-            companyCode: decoded.company_code,
-            legalName: decoded.legal_name,
-            currency: decoded.currency,
-            fiscalYearStartMonth: decoded.fiscal_year_start_month ?? 1,
-            linkedCadProject: decoded.linked_cad_project
-        )
+        let data = try Data(contentsOf: folder.appending(path: FolderPath.companyMarker))
+        return try JSONDecoder().decode(BooksCompanyMeta.self, from: data)
     }
 
     private func fetchTenantEventCount(dataDir: String, slug: String) async -> Int {
