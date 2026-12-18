@@ -449,6 +449,7 @@ test.describe("Toby at DriftSense Labs", () => {
     await server.authenticatePage(page, "#driftsense-labs/engineering/parts");
 
     await expect(page.getByLabel("Company scope selector")).toHaveValue("driftsense-labs");
+    await page.getByText("DS-PROBE-V1", { exact: true }).first().click();
     await expect(page.getByRole("heading", { name: "DS-PROBE-V1" })).toBeVisible();
     const switchStudio = page.getByTestId("studio-switcher");
 
