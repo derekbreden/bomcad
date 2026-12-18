@@ -8,7 +8,7 @@ it("starts a draft from what the asking screen knows, needed by its earliest dat
     { item_id: "BLANK", qty: 4, unit: "EA", unit_cost: "9.400000", needed_by: "2026-12-30", work_order_id: "WO-7" },
     { item_id: "BAR", qty: 2, unit: "feet", needed_by: "2026-12-21", promised: "2026-12-19" },
   ] }, true);
-  expect(draft).toMatchObject({ id: "", supplier: "V-MILLER", plantId: "P1", status: "draft", neededBy: "2026-12-21" });
+  expect(draft).toMatchObject({ id: "", supplierId: "V-MILLER", plantId: "P1", status: "draft", neededBy: "2026-12-21" });
   expect(draft.lines.map((line) => [line.unit, line.unit_cost, line.work_order_id, line.vendor_promise_date]))
     .toEqual([["ea", "9.40", "WO-7", ""], ["ft", "", "", "2026-12-19"]]);
   expect(startingDraft({ status: "issued", lines: [] }, false).status).toBe("draft");

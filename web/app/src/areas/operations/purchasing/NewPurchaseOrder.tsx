@@ -51,14 +51,13 @@ const EXPENSE_ACCOUNT_PRESETS = [
 
 /** Fills each line's name, unit and cost from the catalog, and the supplier the parts are usually bought from. */
 function fromCatalog(draft: OrderDraft, items: ItemRecord[], plant: string): OrderDraft {
-  let supplier = draft.supplier;
+  let supplierId = draft.supplierId || (draft.supplier ? "" : undefined);
   const lines = draft.lines.map((line) => {
     const item = items.find((it) => it.id === line.item_id || (it.sku && it.sku === line.item_id));
     if (!item) return { ...line, unit: line.unit || "ea" };
     const mrp = item.plant_mrp ?? {};
-    supplier ||= mrp[plant]?.preferred_vendor_id?.trim()
-      || Object.values(mrp).map((settings) => settings.preferred_vendor_id?.trim()).find(Boolean)
-      || "";
+    supplierId ??= mrp[plant]?.preferred_vendor_id?.trim()
+      || Object.values(mrp).map((settings) => settings.preferred_vendor_id?.trim()).find(Boolean);
     return {
       ...line,
       description: !line.description || line.description === line.item_id ? item.name : line.description,
@@ -66,7 +65,7 @@ function fromCatalog(draft: OrderDraft, items: ItemRecord[], plant: string): Ord
       unit_cost: line.unit_cost || shownPrice(item.standard_unit_cost_6dp),
     };
   });
-  return { ...draft, supplier, lines };
+  return { ...draft, supplierId: supplierId ?? "", supplier: draft.supplier || supplierId || "", lines };
 }
 
 /** The one purchase order form. Whatever screen opens it says what it already knows in `start`;
@@ -91,7 +90,7 @@ export function NewPurchaseOrder({
   const sapTerms = useSapTerms();
   const place = usePlaceOrder();
   const hasRecords = isLiveServerConnected || inBrowserSample;
-  const { suppliers: everySupplier } = useSuppliers(true);
+  const { suppliers: everySupplier, loading: suppliersLoading } = useSuppliers(true);
   const suppliers = useMemo(
     () => everySupplier.filter((supplier) => !supplier.company || supplier.company === activeCompany),
     [everySupplier, activeCompany],
@@ -161,11 +160,11 @@ export function NewPurchaseOrder({
   }, [matching, plantsReady, defaultPlantId]);
 
   useEffect(() => {
-    const chosen = !typed && suppliers.find((supplier) => supplier.id === draft.supplier);
+    const chosen = !typed && everySupplier.find((supplier) => supplier.id === draft.supplierId);
     if (chosen && supplierLabel(chosen) !== draft.supplier) {
       setDraft((current) => ({ ...current, supplier: supplierLabel(chosen) }));
     }
-  }, [typed, suppliers, draft.supplier]);
+  }, [typed, everySupplier, draft.supplierId, draft.supplier]);
 
   useEffect(() => {
     if (matching || asked) return;
@@ -173,7 +172,9 @@ export function NewPurchaseOrder({
     if (!draft.supplier) supplierField.current?.focus();
   }, [matching, asked, draft.supplier]);
 
-  const known = findSupplier(suppliers, draft.supplier);
+  const known = draft.supplierId
+    ? everySupplier.find((supplier) => supplier.id === draft.supplierId)
+    : findSupplier(suppliers, draft.supplier);
   const currency = known?.currency?.trim().toUpperCase() || currencyOf(companiesQuery.data, activeCompany);
   const total = draft.lines.reduce(
     (sum, line) => sum + Math.max(0, parseDecimal(line.qty_ordered)) * Math.max(0, parseDecimal(line.unit_cost)),
@@ -251,7 +252,7 @@ export function NewPurchaseOrder({
               form="new-po-form"
               className="btn btn-primary"
               data-testid="submit-new-po-btn"
-              disabled={submitting}
+              disabled={submitting || suppliersLoading}
             >
               <ShoppingCart size={13} />
               <span>
@@ -290,7 +291,7 @@ export function NewPurchaseOrder({
               value={draft.supplier}
               onChange={(e) => {
                 setTyped(true);
-                change({ supplier: e.target.value });
+                change({ supplier: e.target.value, supplierId: findSupplier(suppliers, e.target.value)?.id ?? "" });
               }}
             />
           </div>

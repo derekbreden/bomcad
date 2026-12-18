@@ -65,7 +65,7 @@ export function usePurchasingRights() {
   const caps = useCapabilities();
   const allowed = (granted: boolean) => !inBrowserSample && (!isLiveServerConnected || granted);
   return {
-    canApprovePo: allowed(caps.can_approve_po || caps.can_manage_procurement),
+    canApprovePo: allowed(caps.can_approve_po),
     canCreateDraftPo: allowed(caps.can_create_draft_po || caps.can_approve_po || caps.can_manage_procurement),
     canPostStock: allowed(caps.can_post_stock),
   };
@@ -135,8 +135,8 @@ export function useIssueOrder() {
   return { issuing, issue };
 }
 
-/** Places a written purchase order with procurement, adding its supplier first when the name is
- * new to the company. `suppliers` are the ones the draft was written against. */
+/** Places a written purchase order with procurement, adding its supplier first when the draft
+ * names one the company does not have. `suppliers` are the ones the draft was written against. */
 export function usePlaceOrder() {
   const { activeTenant, activeCompany, isLiveServerConnected, liveAuthenticated } = useAppState();
   const client = useQueryClient();
@@ -146,11 +146,14 @@ export function usePlaceOrder() {
     retry: false,
   });
   return async (draft: OrderDraft, suppliers: VendorRecord[]): Promise<PurchaseOrderRecord> => {
-    const known = findSupplier(suppliers.filter((s) => !s.company || s.company === activeCompany), draft.supplier);
+    const known = draft.supplierId
+      ? suppliers.find((s) => s.id === draft.supplierId)
+      : findSupplier(suppliers.filter((s) => !s.company || s.company === activeCompany), draft.supplier);
     const currency = known?.currency?.trim().toUpperCase() || currencyOf(companies.data, activeCompany);
     const name = draft.supplier.trim();
+    let vendorId = draft.supplierId || known?.id;
     if (!isLiveServerConnected) {
-      const request = orderRequest(draft, known?.id ?? name, activeCompany, currency);
+      const request = orderRequest(draft, vendorId ?? name, activeCompany, currency);
       const record: PurchaseOrderRecord = {
         ...request,
         id: request.id ?? `PO-${new Date().getFullYear()}-${String(Date.now()).slice(-4)}`,
@@ -159,12 +162,12 @@ export function usePlaceOrder() {
       changePreviewOrders(client, activeTenant, (orders) => [record, ...orders]);
       return record;
     }
-    let vendorId = known?.id;
     if (!vendorId) {
       vendorId = unused("V-" + (partNumber(name) || "SUPPLIER"), (code) => suppliers.some((s) => s.id.toLowerCase() === code));
       await bomcadApi.createMaster(activeTenant, "vendors", {
         id: vendorId, company: activeCompany, code: vendorId, name, currency, payment_terms_days: 30,
       });
+      await client.invalidateQueries({ queryKey: ["master", activeTenant, "vendors"] });
     }
     const { record } = await bomcadApi.createProcurePurchaseOrder(
       activeTenant, orderRequest(draft, vendorId, activeCompany, currency));

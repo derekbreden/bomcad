@@ -44,7 +44,9 @@ export interface DraftLine {
 export interface OrderDraft {
   /** Empty for the company's next number. */
   id: string;
-  /** A supplier's name, code or id as typed; a name no supplier has is a new supplier. */
+  /** The chosen supplier's id; empty while `supplier` names no supplier yet. */
+  supplierId: string;
+  /** The supplier as shown or typed; a name no supplier has is a new supplier. */
   supplier: string;
   plantId: string;
   status: "draft" | "issued";
@@ -83,6 +85,7 @@ export const validQuantity = (text: string) => decimalText.test(text.trim()) && 
 export function startingDraft(start: PurchaseOrderStart, canApprovePo: boolean): OrderDraft {
   return {
     id: "",
+    supplierId: start.supplier ?? "",
     supplier: start.supplier ?? "",
     plantId: start.plant ?? "",
     status: canApprovePo ? (start.status ?? "issued") : "draft",

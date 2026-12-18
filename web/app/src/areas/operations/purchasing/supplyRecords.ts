@@ -37,7 +37,8 @@ const PREVIEW_SUPPLIERS: VendorRecord[] = [
   { id: "VEND-ANO-02", company: "US01", code: "MW-ANO", name: "Midwest Anodize & Plating LLC", currency: "USD" },
 ];
 
-/** The company's suppliers and their names; a preview with no company connected shows its own. */
+/** The company's suppliers and their names, and whether they are still loading; a preview with no
+ * company connected shows its own. */
 export function useSuppliers(enabled: boolean) {
   const { activeTenant, isLiveServerConnected, liveAuthenticated } = useAppState();
   const query = useQuery({
@@ -49,8 +50,8 @@ export function useSuppliers(enabled: boolean) {
   return useMemo(() => {
     const suppliers = hasRecords ? activeRecords(query.data) : PREVIEW_SUPPLIERS;
     const names = new Map(suppliers.map((vendor) => [vendor.id, vendor.name || vendor.code || vendor.id]));
-    return { suppliers, supplierName: (id: string) => names.get(id) ?? id };
-  }, [hasRecords, query.data]);
+    return { suppliers, supplierName: (id: string) => names.get(id) ?? id, loading: query.isLoading };
+  }, [hasRecords, query.data, query.isLoading]);
 }
 
 export function plantList(list: MasterList<PlantRecord> | undefined, hasRecords: boolean, company: string): PlantRecord[] {

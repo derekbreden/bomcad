@@ -116,7 +116,8 @@ const owner: Partial<CapabilityMap> = {
   can_post_stock: true, can_release_production: true, can_edit_engineering_master: true, can_approve_po: true,
 };
 
-function plainOrder({ known = false, vendors = [] as unknown[], blank = {} as Record<string, unknown>, shelved = true, history = true } = {}) {
+function plainOrder({ known = false, vendors = [] as unknown[], blank = {} as Record<string, unknown>, shelved = true,
+  history = true, refused = 0 } = {}) {
   const order: SalesOrderRecord = {
     company, plant_id, id: "SO-2", customer_id: "C2", order_date: "2026-12-15", currency: "USD", status: "confirmed",
     lines: [{ line_no: 10, item_id: "PA-100", description: "Pump adapter", qty_ordered: "12", unit: "ea", unit_price: "38.50" }],
@@ -126,12 +127,17 @@ function plainOrder({ known = false, vendors = [] as unknown[], blank = {} as Re
       { part_id: "BLANK-6061", unit: "ea", qty_required: "12" },
     ] : [] };
   const writes: { method: string; path: string; body: unknown }[] = [];
+  const suppliers = [...vendors];
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const path = new URL(String(input), "http://localhost").pathname;
     const ok = (data: unknown) => jsonResp({ ok: true, data });
     if (init?.method === "POST" || init?.method === "PUT") {
       const body = JSON.parse(String(init.body));
       writes.push({ method: init.method, path, body });
+      if (path.endsWith("/master/vendors")) suppliers.push({ id: body.id, archived: false, data: body });
+      if (path.endsWith("/procure/purchase-orders") && refused-- > 0) {
+        return jsonResp({ ok: false, error: { code: "VALIDATION", message: "Choose a unit the part is bought in." } }, 422);
+      }
       return ok(path.endsWith("/procure/purchase-orders") ? { record: { id: "PO-2026-0001", ...body } } : {});
     }
     if (path.endsWith("/ops/work-orders")) return ok({ work_orders: [job] });
@@ -142,7 +148,7 @@ function plainOrder({ known = false, vendors = [] as unknown[], blank = {} as Re
         base_unit: "ea", standard_unit_cost_6dp: "9.25", default_sell_price: "0", ...blank } }] : [],
     ] });
     if (path.endsWith("/master/boms")) return ok({ items: [] });
-    if (path.endsWith("/master/vendors")) return ok({ items: vendors });
+    if (path.endsWith("/master/vendors")) return ok({ items: suppliers });
     if (path.endsWith("/availability")) return ok({ all_available: !known, components: known ? [{
       part_id: "BLANK-6061", description: "6061 blank", unit: "ea", qty_required: "12", qty_remaining: "12",
       available: "8", shortfall: "4", incoming_qty: "0",
@@ -227,6 +233,21 @@ it("adds a new supplier on the first purchase", async () => {
   } });
   expect(writes[1]).toMatchObject({ body: { vendor_id: "V-MILLER-METALS", lines: [expect.objectContaining({
     qty_ordered: "4", unit_cost: "9.25", work_order_id: "WO-7" })] } });
+});
+
+it("adds a new supplier once, even when its first order is refused", async () => {
+  const writes = plainOrder({ known: true, refused: 1 });
+  fireEvent.click(await screen.findByRole("button", { name: "Buy 4…" }));
+  const drawer = within(await screen.findByTestId("new-po-modal"));
+  fireEvent.change(drawer.getByLabelText("Supplier"), { target: { value: "Miller Metals" } });
+  fireEvent.click(drawer.getByRole("button", { name: "Issue Purchase Order" }));
+  expect(await screen.findByText(/Choose a unit the part is bought in/)).toBeVisible();
+  await waitFor(() => expect(drawer.getByRole("button", { name: "Issue Purchase Order" })).toBeEnabled());
+  fireEvent.click(drawer.getByRole("button", { name: "Issue Purchase Order" }));
+  await waitFor(() => expect(screen.queryByTestId("new-po-modal")).toBeNull());
+  expect(writes.map(({ path, body }) => [path.split("/").pop(), (body as { vendor_id?: string }).vendor_id])).toEqual([
+    ["vendors", undefined], ["purchase-orders", "V-MILLER-METALS"], ["purchase-orders", "V-MILLER-METALS"],
+  ]);
 });
 
 it("counts a part the company has never stocked before buying the rest", async () => {
