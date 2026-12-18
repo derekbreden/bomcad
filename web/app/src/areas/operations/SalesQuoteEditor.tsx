@@ -470,7 +470,7 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
         </details>}
       </fieldset>
       <aside className="sq-summary">
-        <h2>{customer?.name || "Quote total"}</h2>
+        <h2>{customer?.name || (service ? "Estimate total" : "Quote total")}</h2>
         {offer ? <OfferCosts offer={offer} extra={fixed} setExtra={setFixed} time={time} onTime={setTime}/> : <>
         <strong className="sq-total">{pricedLines.length ? formatMoney(subtotal) : "—"}</strong>
         <small>{totalLabel} · before tax</small>
