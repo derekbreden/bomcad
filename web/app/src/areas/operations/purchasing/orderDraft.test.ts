@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
-import { findSupplier, orderRequest, shownPrice, startingDraft } from "./orderDraft";
+import type { ItemRecord } from "../../../types/domain";
+import { findSupplier, orderRequest, ordersBySupplier, sharedSupplier, shortageStart, shownPrice, startingDraft } from "./orderDraft";
 
 const supplier = (id: string, name: string) => ({ id, company: "US01", code: id, name, currency: "USD" });
 
@@ -37,4 +38,20 @@ it("finds a supplier by id before name or code, and shows only known prices", ()
   expect(findSupplier(suppliers, "miller")?.id).toBe("MILLER");
   expect(findSupplier(suppliers, "Miller Metal")).toBeUndefined();
   expect([shownPrice("12.500000"), shownPrice("0"), shownPrice(""), shownPrice("x")]).toEqual(["12.50", "", "", ""]);
+});
+
+const item = (id: string, mrp: Record<string, string>) => ({ id, sku: id, plant_mrp: Object.fromEntries(
+  Object.entries(mrp).map(([plant, supplier]) => [plant, { preferred_vendor_id: supplier }])) }) as unknown as ItemRecord;
+
+it("gives parts a supplier only when every part is usually bought from it", () => {
+  const items = [item("ENCL", { P1: "V-A" }), item("BOARD", { P1: "V-B", P2: "V-A" }), item("CLAMP", {}), item("LID", { P2: "V-A" })];
+  expect(sharedSupplier(["ENCL", "LID"], items, "P1")).toBe("V-A");
+  expect(sharedSupplier(["ENCL", "BOARD"], items, "P1")).toBeUndefined();
+  expect(sharedSupplier(["ENCL", "BOARD"], items, "P2")).toBe("V-A");
+  expect(sharedSupplier(["ENCL", "CLAMP"], items, "P1")).toBeUndefined();
+  const start = { plant: "P1", lines: ["CLAMP", "ENCL", "BOARD", "LID"].map((id) => ({ item_id: id, qty: 1 })) };
+  expect(ordersBySupplier(start, items).map((order) => [order.supplier, order.lines.map((line) => line.item_id)]))
+    .toEqual([["V-A", ["ENCL", "LID"]], ["V-B", ["BOARD"]], [undefined, ["CLAMP"]]]);
+  expect(ordersBySupplier({ ...start, supplier: "V-C" }, items)).toHaveLength(1);
+  expect(shortageStart(JSON.stringify([{ part_id: "ENCL", shortfall: "2", plant_id: "P1" }]))?.plant).toBe("P1");
 });

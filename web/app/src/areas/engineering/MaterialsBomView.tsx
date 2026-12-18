@@ -23,7 +23,7 @@ import type {
 } from "../../types/domain";
 import type { MultiPlantPartDto } from "../operations/InventoryRemnantsView";
 import { NewPurchaseOrder } from "../operations/purchasing/NewPurchaseOrder";
-import type { PurchaseOrderStart } from "../operations/purchasing/orderDraft";
+import { ordersBySupplier, type PurchaseOrderStart } from "../operations/purchasing/orderDraft";
 import { ChangeStudy, changeableLines, monitorMountExample } from "./ChangeStudy";
 import { BuildQueue } from "./BuildQueue";
 import "./bomEditor.css";
@@ -478,24 +478,22 @@ export function MaterialsBomView() {
     }
   };
 
-  /** One purchase order for each plant the short purchased parts are used in. */
-  const shortageOrders = (): PurchaseOrderStart[] => {
-    const byPlant = new Map<string, typeof buyShortageLines>();
-    for (const line of buyShortageLines) {
-      const plant = line.plantId || bomPlantId || defaultPlantId;
-      byPlant.set(plant, [...(byPlant.get(plant) ?? []), line]);
-    }
-    return Array.from(byPlant, ([plant, plantLines]) => ({
-      plant,
-      lines: plantLines.map((line) => ({
-        item_id: line.id,
-        description: line.name,
-        qty: line.moqRoundedOrderQty || line.shortageQty,
-        unit: line.unit,
-        unit_cost: line.unitCost === null ? undefined : String(line.unitCost),
-      })),
-    }));
-  };
+  const byPlant = new Map<string, typeof buyShortageLines>();
+  for (const line of buyShortageLines) {
+    const plant = line.plantId || bomPlantId || defaultPlantId;
+    byPlant.set(plant, [...(byPlant.get(plant) ?? []), line]);
+  }
+  /** One purchase order for each plant the short purchased parts are used in and each supplier they are usually bought from. */
+  const shortageOrders = Array.from(byPlant, ([plant, plantLines]) => ordersBySupplier({
+    plant,
+    lines: plantLines.map((line) => ({
+      item_id: line.id,
+      description: line.name,
+      qty: line.moqRoundedOrderQty || line.shortageQty,
+      unit: line.unit,
+      unit_cost: line.unitCost === null ? undefined : String(line.unitCost),
+    })),
+  }, liveItems)).flat();
 
   const startEco = (partId: string, fromRev?: string) => {
     if (partId) setSelectedPartId(partId);
@@ -979,10 +977,13 @@ export function MaterialsBomView() {
                   type="button"
                   className="btn btn-primary"
                   data-testid="create-shortage-po-btn"
-                  onClick={() => setOrdering(shortageOrders())}
+                  onClick={() => setOrdering(shortageOrders)}
                 >
                   <ShoppingCart size={13} />
-                  <span>Order {countOf(buyShortageLines.length, "short part")}</span>
+                  <span>
+                    Order {countOf(buyShortageLines.length, "short part")}
+                    {shortageOrders.length > 1 && ` · ${countOf(shortageOrders.length, "supplier")}`}
+                  </span>
                 </button>
               )}
             </div>

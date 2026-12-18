@@ -1,6 +1,6 @@
 import { parseDecimal, todayIsoDate, validDate } from "../../../lib/format";
 import { stockUnit } from "../../../lib/stockUnits";
-import type { VendorRecord } from "../../../types/domain";
+import type { ItemRecord, VendorRecord } from "../../../types/domain";
 
 export type LineCategory = "stock" | "non_stock" | "service";
 
@@ -114,9 +114,11 @@ export function shortageStart(raw: string): PurchaseOrderStart | null {
       shortfall?: string;
       unit?: string;
       required_date?: string;
+      plant_id?: string;
     }>;
     if (!Array.isArray(parsed) || parsed.length === 0) return null;
     return {
+      plant: parsed.find((part) => part.plant_id)?.plant_id,
       lines: parsed.map((part) => ({
         item_id: String(part.part_id ?? ""),
         description: String(part.description ?? part.part_id ?? ""),
@@ -128,6 +130,37 @@ export function shortageStart(raw: string): PurchaseOrderStart | null {
   } catch {
     return null;
   }
+}
+
+const catalogItem = (items: ItemRecord[], id: string) =>
+  items.find((item) => item.id === id || (item.sku && item.sku === id));
+
+/** The supplier a part is usually bought from at the plant, else at any plant. */
+export function usualSupplier(item: ItemRecord | undefined, plant?: string) {
+  const mrp = item?.plant_mrp ?? {};
+  return (plant && mrp[plant]?.preferred_vendor_id?.trim())
+    || Object.values(mrp).map((settings) => settings.preferred_vendor_id?.trim()).find(Boolean)
+    || undefined;
+}
+
+/** The supplier every listed part is usually bought from; none when a part has none or they
+ * differ, so one part's usual supplier is never another part's. */
+export function sharedSupplier(itemIds: string[], items: ItemRecord[], plant?: string) {
+  const usual = new Set(itemIds.map((id) => usualSupplier(catalogItem(items, id), plant)));
+  return usual.size === 1 ? [...usual][0] : undefined;
+}
+
+/** One purchase order for each supplier the parts are usually bought from, then one for the
+ * parts no supplier usually sells. A start that names its supplier stays whole. */
+export function ordersBySupplier(start: PurchaseOrderStart, items: ItemRecord[]): PurchaseOrderStart[] {
+  if (start.supplier || start.lines.length < 2) return [start];
+  const bySupplier = new Map<string | undefined, StartingLine[]>();
+  for (const line of start.lines) {
+    const supplier = usualSupplier(catalogItem(items, line.item_id), start.plant);
+    bySupplier.set(supplier, [...(bySupplier.get(supplier) ?? []), line]);
+  }
+  const orders = [...bySupplier].map(([supplier, lines]) => ({ ...start, supplier, lines }));
+  return [...orders.filter((order) => order.supplier), ...orders.filter((order) => !order.supplier)];
 }
 
 export const supplierLabel = (supplier: VendorRecord) => supplier.name || supplier.code || supplier.id;

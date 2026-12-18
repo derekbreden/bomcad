@@ -126,6 +126,7 @@ export function WoReleaseModal({
           description: mp.description,
           shortfall: mp.shortfall,
           unit: mp.unit,
+          plant_id: report.plant_id,
         })),
       ),
     });

@@ -19,6 +19,7 @@ import { shelfQueries } from "../shelfData";
 import {
   blankLine,
   findSupplier,
+  sharedSupplier,
   shownPrice,
   startingDraft,
   supplierLabel,
@@ -49,15 +50,12 @@ const EXPENSE_ACCOUNT_PRESETS = [
   { code: "6500", label: "6500 General & Admin Expense" },
 ] as const;
 
-/** Fills each line's name, unit and cost from the catalog, and the supplier the parts are usually bought from. */
+/** Fills each line's name, unit and cost from the catalog, and the supplier when every part is
+ * usually bought from the same one. */
 function fromCatalog(draft: OrderDraft, items: ItemRecord[], plant: string): OrderDraft {
-  let supplierId = draft.supplierId || (draft.supplier ? "" : undefined);
   const lines = draft.lines.map((line) => {
     const item = items.find((it) => it.id === line.item_id || (it.sku && it.sku === line.item_id));
     if (!item) return { ...line, unit: line.unit || "ea" };
-    const mrp = item.plant_mrp ?? {};
-    supplierId ??= mrp[plant]?.preferred_vendor_id?.trim()
-      || Object.values(mrp).map((settings) => settings.preferred_vendor_id?.trim()).find(Boolean);
     return {
       ...line,
       description: !line.description || line.description === line.item_id ? item.name : line.description,
@@ -65,7 +63,9 @@ function fromCatalog(draft: OrderDraft, items: ItemRecord[], plant: string): Ord
       unit_cost: line.unit_cost || shownPrice(item.standard_unit_cost_6dp),
     };
   });
-  return { ...draft, supplierId: supplierId ?? "", supplier: draft.supplier || supplierId || "", lines };
+  const supplierId = draft.supplierId
+    || (draft.supplier ? "" : sharedSupplier(draft.lines.map((line) => line.item_id), items, plant) ?? "");
+  return { ...draft, supplierId, supplier: draft.supplier || supplierId, lines };
 }
 
 /** The one purchase order form. Whatever screen opens it says what it already knows in `start`;
