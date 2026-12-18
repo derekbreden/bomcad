@@ -497,7 +497,6 @@ fn ingest_commerce_orders_into_books(
                 revenue_account: None,
                 deduction_expense_account: None,
                 dimensions: None,
-                option_label: None,
             }]
         } else {
             order
@@ -512,7 +511,6 @@ fn ingest_commerce_orders_into_books(
                     revenue_account: None,
                     deduction_expense_account: None,
                     dimensions: None,
-                    option_label: None,
                 })
                 .collect()
         };
@@ -530,7 +528,6 @@ fn ingest_commerce_orders_into_books(
                 customer_name: cust_id,
                 shipment_id: None,
                 estimate_id: None,
-                selected_option_index: None,
                 customer_po: Some(order.order_number.clone()),
                 revenue_account: None,
                 lines,

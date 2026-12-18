@@ -24,14 +24,17 @@ const groups = [
   { id: "sent", title: "Awaiting reply" },
   { id: "accepted", title: "Accepted" },
   { id: "converted", title: "Ordered" },
+  { id: "invoiced", title: "Invoiced" },
   { id: "closed", title: "Closed" },
 ];
 
+/** Where a quote stands: an order or an invoice made from it, else its lifecycle. */
 export function quoteStage(quote: UnifiedQuoteRow) {
   if (quote.convertedSoId) return "converted";
+  if (quote.invoiceId) return "invoiced";
   const status = quote.status.toLowerCase();
   if (status === "approved") return "accepted";
-  if (["expired", "declined", "superseded"].includes(status)) return "closed";
+  if (["expired", "declined", "converted"].includes(status)) return "closed";
   return status;
 }
 
@@ -39,12 +42,13 @@ export function salesQuoteLabel(quote: UnifiedQuoteRow) {
   const stage = quoteStage(quote);
   if (stage === "accepted") return "Accepted";
   if (stage === "converted") return "Ordered";
+  if (stage === "invoiced") return "Invoiced";
+  if (stage === "closed" && quote.status.toLowerCase() === "converted") return "Closed";
   return formatStatusLabel(quote.status);
 }
 
 function nextAction(quote: UnifiedQuoteRow, correction?: Correction) {
   if (correction) return correction.replacement ? "View correction" : correction.draft ? "Review terms" : "Check revision";
-  if (quote.source === "books_estimate") return "View estimate";
   switch (quoteStage(quote)) {
     case "draft": return "Review quote";
     case "sent": return "Record reply";

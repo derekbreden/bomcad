@@ -1,17 +1,17 @@
-//! Keep the salesperson who sent the offer separate from whoever recorded the reply.
+//! What happened to each quote's current revision: who sent it, and the buyer's acceptance.
+//! A revision starts the record again as a draft.
 use super::*;
+use super::lifecycle::{EV_ACCEPTED, EV_CONVERTED, EV_EXPIRED, EV_REVISED, EV_SENT, QUOTE_AGG};
 
 #[derive(Default)]
 pub(crate) struct History {
     pub(super) accepted_terms: Option<reply::AcceptedTerms>,
     pub status: String,
     accepted_at: Option<DateTime<Utc>>,
-    customer_po: Option<String>,
+    pub(super) customer_po: Option<String>,
     sent_by: Option<String>,
     buyer_note: Option<String>,
     request: Option<String>,
-    predecessor: Option<String>,
-    replacement: Option<String>,
 }
 
 impl History {
@@ -53,8 +53,6 @@ impl History {
             ("sent_by", &self.sent_by),
             ("buyer_note", &self.buyer_note),
             ("customer_request", &self.request),
-            ("previous_quote_id", &self.predecessor),
-            ("superseded_by_quote_id", &self.replacement),
         ] {
             if let Some(value) = value {
                 row[key] = json!(value);
@@ -64,11 +62,12 @@ impl History {
 }
 
 pub(super) fn read(db: &TenantDb, company: &CompanyCode) -> ErpResult<BTreeMap<String, History>> {
-    let events = db.query(&EventFilter {
+    let mut events = db.query(&EventFilter {
         company: Some(company.clone()),
-        aggregate_type: Some(CRM_QUOTE_LIFECYCLE_AGG.to_string()),
+        aggregate_type: Some(QUOTE_AGG.to_string()),
         ..Default::default()
     })?;
+    events.sort_by_key(|event| event.seq);
     let mut quotes = BTreeMap::<String, History>::new();
     for event in events {
         let field = |key: &str| {
@@ -78,39 +77,32 @@ pub(super) fn read(db: &TenantDb, company: &CompanyCode) -> ErpResult<BTreeMap<S
                 .filter(|s| !s.is_empty())
         };
         match event.event_type.as_str() {
-            CRM_EV_QUOTE_REVISED => {
-                if let (Some(prior), Some(next)) =
-                    (field("previous_quote_id"), field("new_quote_id"))
-                {
-                    let previous = quotes.entry(prior.into()).or_default();
-                    previous.status = "superseded".into();
-                    previous.replacement = Some(next.into());
-                    let revision = quotes.entry(next.into()).or_default();
-                    revision.status = "draft".into();
-                    revision.predecessor = Some(prior.into());
-                    revision.request = field("customer_request").map(String::from);
-                }
+            EV_REVISED => {
+                quotes.insert(event.aggregate_id.clone(), History {
+                    status: "draft".into(),
+                    request: field("customer_request").map(String::from),
+                    ..Default::default()
+                });
             }
-            CRM_EV_QUOTE_LIFECYCLE_CHANGED => {
-                if let (Some(id), Some(status)) = (field("quote_id"), field("to_status")) {
-                    let row = quotes.entry(id.into()).or_default();
-                    row.status = status.to_ascii_lowercase();
-                    if row.status == "sent" {
-                        row.sent_by = Some(event.actor_id.clone());
-                    }
-                    if row.status == "accepted" {
-                        row.accepted_terms = event
-                            .payload
-                            .get("accepted_terms")
-                            .filter(|t| !t.is_null())
-                            .cloned()
-                            .map(serde_json::from_value)
-                            .transpose()?;
-                        row.customer_po = field("customer_po").map(String::from);
-                        row.buyer_note = field("notes").map(String::from);
-                        row.accepted_at = event.payload.get("occurred_at").cloned()
-                            .and_then(|at| serde_json::from_value(at).ok());
-                    }
+            EV_SENT | EV_ACCEPTED | EV_EXPIRED | EV_CONVERTED => {
+                let Some(status) = field("to_status") else { continue };
+                let row = quotes.entry(event.aggregate_id.clone()).or_default();
+                row.status = status.to_ascii_lowercase();
+                if row.status == "sent" {
+                    row.sent_by = Some(event.actor_id.clone());
+                }
+                if row.status == "accepted" {
+                    row.accepted_terms = event
+                        .payload
+                        .get("accepted_terms")
+                        .filter(|t| !t.is_null())
+                        .cloned()
+                        .map(serde_json::from_value)
+                        .transpose()?;
+                    row.customer_po = field("customer_po").map(String::from);
+                    row.buyer_note = field("notes").map(String::from);
+                    row.accepted_at = event.payload.get("occurred_at").cloned()
+                        .and_then(|at| serde_json::from_value(at).ok());
                 }
             }
             _ => {}

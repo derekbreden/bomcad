@@ -29,11 +29,11 @@ use uuid::Uuid;
 
 use bomcad_books::{
     AccountRole, ActionSignOff, BankSplitLineInput, BatchInvoicingMode, BatchInvoicingRequest,
-    BillLineInput, BooksBuildComponent, BooksBuildRecord, BooksEstimate, BooksWorkspace,
-    BuildComponentInput, CreateEstimateV2Request, CreateFromLineRequest, CreateInvoiceV3Request,
-    CreatePoV2Request, CreateSplitFromLineRequest, EstimateMode, EstimateOptionTotal,
+    BillLineInput, BooksBuildComponent, BooksBuildRecord, BooksWorkspace,
+    BuildComponentInput, CreateFromLineRequest, CreateInvoiceV3Request,
+    CreatePoV2Request, CreateSplitFromLineRequest,
     InvoiceLineInput, InvoiceLineV2, PoLineInput, RecordBillV2Request, RecordBuildV2Request,
-    create_and_match_from_statement, create_customer_invoice_v3, create_estimate,
+    create_and_match_from_statement, create_customer_invoice_v3,
     create_purchase_order, create_split_and_match_from_statement, dispatch_json_with_workspace,
     is_read_only_books_op, list_service_customers, list_statement_lines, load_accounts_catalog,
     record_build, record_vendor_bill, run_batch_invoicing,
@@ -59,12 +59,14 @@ use bomcad_ledger::{
 use bomcad_master::{
     BomLineRecord, BomRecord, CompanyRecord, CustomerRecord, EcoBomChangeRecord, EcoRecord,
     ItemRecord, LandedCostAllocationMethod, LandedCostLine, ListQuery, MasterStore, PlantRecord,
-    PoLineRecord, PurchaseOrderRecord, PurchaseOrderStatus, RoutingRecord, SalesOrderNoteRecord,
-    SalesOrderRecord, WorkOrderRecord,
+    PoLineRecord, PurchaseOrderRecord, PurchaseOrderStatus, QuoteEstimateRecord, RoutingRecord,
+    SalesOrderNoteRecord, SalesOrderRecord, WorkOrderRecord,
 };
 use bomcad_ops::{OpsEngine, WorkOrderId};
 use bomcad_platform_db::{EcoRow, StoRow, TenantDb};
 use bomcad_procure::{PoLine, PurchaseOrder};
+use bomcad_sales::orders_service::quotes::{CreateSalesQuoteRequest, create_quote};
+use bomcad_sales::orders_service::{SalesOrdersCaller, SalesOrdersError};
 use bomcad_scene::{Format, Scene, Solid, Units, Up};
 
 use crate::queue::{
@@ -6208,6 +6210,9 @@ fn execute_bus_proposal_internal(
                 ProposalPayload::Quote(q) => q,
                 _ => unreachable!(),
             };
+            let db = db_opt.ok_or_else(|| {
+                ErpError::Validation("Approve quote proposals in a company workspace.".into())
+            })?;
             let quote_id = parsed
                 .quote_id
                 .as_deref()
@@ -6222,12 +6227,6 @@ fn execute_bus_proposal_internal(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("UNKNOWN");
-            let customer_name = parsed
-                .customer_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(customer_id);
             let ccy = parse_currency(parsed.currency.as_deref());
             let quote_date = parse_date_or_today(parsed.date.as_deref());
             let valid_until = parsed
@@ -6241,187 +6240,105 @@ fn execute_bus_proposal_internal(
                 return Err(ErpError::Validation("quote requires at least one line or tier".into()));
             }
             let header_setup = parsed.setup_fee.unwrap_or(Decimal::ZERO);
-
-            let inv_lines_v2: Vec<InvoiceLineV2> = rows
+            let tax = round_ccy_2(parsed.estimated_tax.unwrap_or(Decimal::ZERO));
+            let description = |index: usize, row: &QuoteLinePayload| {
+                row.description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| row.option_label.clone().filter(|s| !s.trim().is_empty()))
+                    .unwrap_or_else(|| format!("Line {}", index + 1))
+            };
+            // Each quantity is its own offer: tiers are never summed.
+            let tiers: Vec<Value> = rows
                 .iter()
                 .enumerate()
                 .map(|(idx, r)| {
-                    let label = r
-                        .option_label
-                        .clone()
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| {
-                            is_qty_breaks.then(|| format!("Qty {}", r.quantity.normalize()))
-                        });
-                    let desc = r
-                        .description
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned)
-                        .unwrap_or_else(|| {
-                            if let Some(ref l) = label {
-                                l.clone()
-                            } else {
-                                format!("Line {}", idx + 1)
-                            }
-                        });
-                    InvoiceLineV2 {
-                        part_id: r
-                            .part_id
-                            .clone()
-                            .or_else(|| parsed.part_id.clone())
-                            .unwrap_or_default(),
-                        description: desc,
-                        quantity: r.quantity,
-                        unit_price: r.unit_price,
-                        is_service: r.is_service,
-                        revenue_account: r.revenue_account.clone(),
-                        deduction_expense_account: None,
-                        dimensions: None,
-                        option_label: label,
-                    }
-                })
-                .collect();
-
-            // Distinct tier rows for qty_breaks — NEVER sum mutually exclusive tiers!
-            let tier_summaries: Vec<Value> = rows
-                .iter()
-                .enumerate()
-                .map(|(idx, r)| {
-                    let ext = round_ccy_2(r.quantity * r.unit_price);
-                    let row_setup = round_ccy_2(r.setup_fee.unwrap_or(header_setup));
-                    let tier_total = round_ccy_2(ext + row_setup);
-                    let label = r
-                        .option_label
-                        .clone()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| format!("Qty {}", r.quantity.normalize()));
+                    let extended = round_ccy_2(r.quantity * r.unit_price);
+                    let setup = round_ccy_2(r.setup_fee.unwrap_or(header_setup));
                     json!({
                         "option_index": idx,
-                        "option_label": label,
+                        "option_label": r
+                            .option_label
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| format!("Qty {}", r.quantity.normalize())),
                         "quantity": r.quantity.normalize().to_string(),
                         "unit_price": r.unit_price.normalize().to_string(),
-                        "setup_fee": row_setup.to_string(),
-                        "extended_total": ext.to_string(),
-                        "tier_total": tier_total.to_string(),
+                        "setup_fee": setup.to_string(),
+                        "extended_total": extended.to_string(),
+                        "tier_total": round_ccy_2(extended + setup).to_string(),
                         "lead_time": r.lead_time,
                     })
                 })
                 .collect();
-
-            let (standard_subtotal, standard_total, estimate_mode) = if is_qty_breaks {
-                (None, None, EstimateMode::QtyBreaks)
+            let options: Vec<Value> = tiers
+                .iter()
+                .map(|tier| {
+                    json!({
+                        "option_id": format!("QTY-{}", tier["quantity"].as_str().unwrap_or_default()),
+                        "label": tier["option_label"],
+                        "qty": tier["quantity"],
+                        "setup_fee": tier["setup_fee"],
+                        "unit_price": tier["unit_price"],
+                        "total_price": tier["tier_total"],
+                    })
+                })
+                .collect();
+            let lines: Vec<Value> = if is_qty_breaks {
+                Vec::new()
             } else {
-                let sub: Decimal = rows
-                    .iter()
-                    .map(|r| round_ccy_2(r.quantity * r.unit_price))
-                    .sum();
-                let tax = round_ccy_2(parsed.estimated_tax.unwrap_or(Decimal::ZERO));
-                let tot = round_ccy_2(sub + round_ccy_2(header_setup) + tax);
-                (Some(sub), Some(tot), EstimateMode::Standard)
-            };
-
-            if let Some(ws) = ws_opt {
-                let _est = create_estimate(
-                    ws,
-                    CreateEstimateV2Request {
-                        estimate_id: quote_id.clone(),
-                        date: quote_date,
-                        valid_until: Some(valid_until),
-                        customer_id: customer_id.to_string(),
-                        customer_name: customer_name.to_string(),
-                        mode: estimate_mode,
-                        lines: inv_lines_v2.clone(),
-                        estimated_tax: parsed.estimated_tax,
-                        customer_document: None,
-                        sign_off: elevated_books_sign_off(actor, &sign_off),
-                    },
-                )?;
-            } else {
-                let basic_lines: Vec<InvoiceLineInput> =
-                    inv_lines_v2.iter().map(InvoiceLineV2::to_basic).collect();
-                let option_totals: Vec<EstimateOptionTotal> = if is_qty_breaks {
-                    inv_lines_v2
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, l)| EstimateOptionTotal {
-                            option_index: idx,
-                            option_label: l
-                                .option_label
-                                .clone()
-                                .unwrap_or_else(|| format!("Qty {}", l.quantity.normalize())),
-                            quantity: l.quantity,
-                            unit_price: l.unit_price,
-                            extended_total: round_ccy_2(l.quantity * l.unit_price),
+                rows.iter()
+                    .enumerate()
+                    .map(|(idx, r)| {
+                        let part = r.part_id.clone().or_else(|| parsed.part_id.clone());
+                        json!({
+                            "line_no": (idx + 1) * 10,
+                            "item_id": part.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()),
+                            "description": description(idx, r),
+                            "qty": r.quantity.normalize().to_string(),
+                            "unit": "ea",
+                            "unit_price": r.unit_price.round_dp(2).to_string(),
+                            "line_total": round_ccy_2(r.quantity * r.unit_price.round_dp(2)).to_string(),
+                            "taxable": !tax.is_zero(),
                         })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let est = BooksEstimate {
-                    estimate_id: quote_id.clone(),
-                    date: quote_date,
-                    valid_until,
-                    customer_id: customer_id.to_string(),
-                    customer_name: customer_name.to_string(),
-                    lines: basic_lines,
-                    subtotal: standard_subtotal.unwrap_or(Decimal::ZERO),
-                    estimated_tax: round_ccy_2(parsed.estimated_tax.unwrap_or(Decimal::ZERO)),
-                    total: standard_total.unwrap_or(Decimal::ZERO),
-                    status: "open".to_string(),
-                    customer_document: None,
-                    converted_invoice_id: None,
-                    mode: estimate_mode,
-                    converted_invoice_ids: Vec::new(),
-                    line_details: inv_lines_v2.clone(),
-                    option_totals,
-                };
-                let ev_est = EventEnvelope::new(
-                    proposal.company.clone(),
-                    proposal.plant.clone(),
-                    &actor.id,
-                    writer_id,
-                    "books_estimate",
-                    &quote_id,
-                    "books.estimate_created",
-                    serde_json::to_value(&est)?,
-                );
-                store.append(&[ev_est])?;
-            }
-
-            let quote_event_payload = json!({
+                    })
+                    .collect()
+            };
+            let title = match rows.len() {
+                1 => description(0, &rows[0]),
+                n => format!("{} + {} more", description(0, &rows[0]), n - 1),
+            };
+            let request: CreateSalesQuoteRequest = serde_json::from_value(json!({
                 "id": quote_id,
+                "company": proposal.company.as_str(),
                 "customer_id": customer_id,
-                "customer_name": customer_name,
-                "date": quote_date.to_string(),
+                "title": title,
+                "quote_date": quote_date.to_string(),
                 "valid_until": valid_until.to_string(),
-                "mode": if is_qty_breaks { "qty_breaks" } else { "standard" },
-                "setup_fee": round_ccy_2(header_setup).to_string(),
-                "total_amount": standard_total.map(|d| d.to_string()),
-                "currency": ccy.as_str(),
-                "lines": inv_lines_v2,
-                "tiers": if is_qty_breaks { Value::Array(tier_summaries.clone()) } else { Value::Null },
-            });
-            let ev = EventEnvelope::new(
-                proposal.company.clone(),
-                proposal.plant.clone(),
-                &actor.id,
-                writer_id,
-                "quote",
-                &quote_id,
-                "quote.created",
-                quote_event_payload,
-            );
-            store.append(&[ev])?;
+                "mode": if is_qty_breaks { "mutually_exclusive_qty_breaks" } else { "standard_lines" },
+                "lines": lines,
+                "qty_options": if is_qty_breaks { options } else { Vec::new() },
+                "tax_amount": tax.to_string(),
+                "notes": parsed.notes,
+            }))?;
+            let saved = create_quote(db, SalesOrdersCaller { actor, is_agent: false }, request)
+                .map_err(|e| match e {
+                    SalesOrdersError::Erp(err) => err,
+                    other => ErpError::Validation(other.to_string()),
+                })?;
+            let quote: QuoteEstimateRecord = serde_json::from_value(saved.data["quote"].clone())?;
+            let total = (!is_qty_breaks)
+                .then(|| round_ccy_2(quote.lines.iter().map(|l| l.line_total).sum::<Decimal>() + tax));
             Ok(json!({
                 "action": "quote_created",
-                "quote_id": quote_id,
+                "quote_id": quote.id,
                 "customer_id": customer_id,
                 "mode": if is_qty_breaks { "qty_breaks" } else { "standard" },
                 "setup_fee": round_ccy_2(header_setup).to_string(),
-                "total": standard_total.map(|d| d.to_string()),
-                "option_totals": if is_qty_breaks { Value::Array(tier_summaries) } else { json!([]) },
+                "total": total.map(|d| d.to_string()),
+                "option_totals": if is_qty_breaks { Value::Array(tiers) } else { json!([]) },
                 "currency": ccy.as_str(),
             }))
         }
@@ -6662,7 +6579,6 @@ fn execute_bus_proposal_internal(
                                 .or_else(|| Some(resolved_rev.clone())),
                             deduction_expense_account: None,
                             dimensions: l_dims,
-                            option_label: None,
                         });
                     }
                 } else {
@@ -6699,7 +6615,6 @@ fn execute_bus_proposal_internal(
                         revenue_account: Some(resolved_rev.clone()),
                         deduction_expense_account: None,
                         dimensions: base_dims.clone(),
-                        option_label: None,
                     });
                 }
 
@@ -6730,7 +6645,6 @@ fn execute_bus_proposal_internal(
                             customer_name: customer_name.to_string(),
                             shipment_id: None,
                             estimate_id: None,
-                            selected_option_index: None,
                             customer_po: None,
                             revenue_account: Some(resolved_rev.clone()),
                             lines: inv_lines,
@@ -9705,13 +9619,17 @@ mod tests {
             .expect("batch approve all");
         assert_eq!(approved.len(), ids.len());
 
+        // The quote engine saves quotes in a company's own records.
+        let run = |bus: &mut ProposalBus, id: &str| match bus.proposals.get(id).map(|p| p.kind.as_str()) {
+            Some("quote") => bus.execute_on_tenant(&db, None, id, &admin, ActionSignOff::owner_confirmed(&admin.id)),
+            _ => execute_proposal(bus, &db, id, &admin),
+        };
         for id in &ids {
-            let ex = execute_proposal(&mut bus, &db, id, &admin)
-                .unwrap_or_else(|e| panic!("failed executing {id}: {e}"));
+            let ex = run(&mut bus, id).unwrap_or_else(|e| panic!("failed executing {id}: {e}"));
             assert_eq!(ex.status, ProposalStatus::Executed);
             assert!(ex.execution_result.is_some());
             // Idempotent guard: second execution always fails!
-            assert!(execute_proposal(&mut bus, &db, id, &admin).is_err());
+            assert!(run(&mut bus, id).is_err());
         }
 
         // Verify replay matches live state 100%
@@ -9726,7 +9644,7 @@ mod tests {
         use bomcad_books::{
             ImportStatementRequest, RawStatementLine, ReceivePoV2Request, StatementFormat,
             StatementSignConvention, import_statement, list_builds, list_customer_invoices,
-            list_estimates, list_purchase_orders, list_vendor_bills, receive_purchase_order,
+            list_purchase_orders, list_vendor_bills, receive_purchase_order,
         };
         use bomcad_finance::FinanceEngine;
         use bomcad_master::{
@@ -10266,13 +10184,14 @@ mod tests {
         assert_eq!(opt_totals[0]["tier_total"], "2450.00");
         assert_eq!(opt_totals[1]["extended_total"], "7000.00");
         assert_eq!(opt_totals[2]["extended_total"], "19500.00");
-        let ests = list_estimates(&ws).expect("list estimates");
-        let est = ests
-            .iter()
-            .find(|e| e.estimate_id == "QT-CNC-500")
-            .expect("estimate persisted in books");
-        assert_eq!(est.mode, EstimateMode::QtyBreaks);
-        assert_eq!(est.option_totals.len(), 3);
+        let quote = db
+            .with_reader(|conn| MasterStore::get::<QuoteEstimateRecord>(conn, "QT-CNC-500"))
+            .unwrap()
+            .expect("quote saved by the quote engine")
+            .data;
+        assert_eq!(quote.mode, bomcad_master::QuoteMode::MutuallyExclusiveQtyBreaks);
+        assert_eq!(quote.qty_options.len(), 3);
+        assert_eq!(quote.qty_options[0].total_price, Decimal::new(245000, 2));
 
         // 7. Journal: preserves `DimensionTags` (including custom keys), `cost_center`, `wbs`, and `period_13`!
         let je_exec = run_proposal(

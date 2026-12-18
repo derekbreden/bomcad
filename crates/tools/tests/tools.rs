@@ -789,8 +789,8 @@ fn erp_configure_and_reconcile_tools_run_end_to_end() {
 
 /// Helper seeding a realistic Books vault at `vault_dir` using the live `bomcad_books::dispatch_json`
 /// engine (opening cash, bank statement + payee rule, PO + 6-dp bar stock receipt, vendor bill,
-/// customer invoice + Qty-Break estimate, dimension-tagged journal, 1099 ACH vs excluded card
-/// payments, and recurring service route + visit).
+/// customer invoice, dimension-tagged journal, 1099 ACH vs excluded card payments, and recurring
+/// service route + visit).
 fn seed_rich_books_vault(vault_dir: &Path, company_code: &str) {
     let vp = vault_dir.display().to_string();
     let call_books = |op: &str, mut params: Value| -> Value {
@@ -871,23 +871,7 @@ fn seed_rich_books_vault(vault_dir: &Path, company_code: &str) {
         }),
     );
 
-    // 4. Customer estimate (Qty Breaks) + Customer Invoice (open AR)
-    call_books(
-        "books.estimates.create",
-        json!({
-            "estimate_id": "EST-CNC-01",
-            "date": "2026-04-12",
-            "valid_until": "2026-05-12",
-            "customer_id": "CUST-AERO",
-            "customer_name": "Aero Dynamics",
-            "mode": "qty_breaks",
-            "confirmed": true,
-            "lines": [
-                { "description": "Bracket Qty 10", "quantity": "10", "unit_price": "45.00" },
-                { "description": "Bracket Qty 100", "quantity": "100", "unit_price": "28.00" }
-            ]
-        }),
-    );
+    // 4. Customer invoice (open AR)
     call_books(
         "books.invoices.create",
         json!({
@@ -1179,15 +1163,13 @@ fn books_master_and_proposal_read_tools_work_end_to_end() {
     assert_eq!(stock["measured_quantities"]["in"], "144");
     assert_eq!(stock["total_units"], "0");
 
-    // 5. `books_invoices` — customer invoices + Qty-Break estimate (open as of Apr 30, overdue as of Jun 1)
+    // 5. `books_invoices` — customer invoices (open as of Apr 30, overdue as of Jun 1)
     let invs = kit.ok(
         "books_invoices",
         json!({ "tenant_dir": tenant_str, "as_of": "2026-04-30", "status": "open" }),
     );
     assert_eq!(invs["invoice_count"], 1);
     assert_eq!(invs["invoices"][0]["invoice_id"], "INV-2026-01");
-    assert_eq!(invs["estimate_count"], 1);
-    assert_eq!(invs["estimates"][0]["estimate_id"], "EST-CNC-01");
     let invs_overdue = kit.ok(
         "books_invoices",
         json!({ "tenant_dir": tenant_str, "as_of": "2026-06-01", "status": "overdue", "include_estimates": false }),

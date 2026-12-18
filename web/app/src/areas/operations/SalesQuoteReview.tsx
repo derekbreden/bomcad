@@ -28,6 +28,7 @@ import { workspaceSalesCopy } from "../books/workspaceSalesCopy";
 import { WorkspaceServiceSale } from "./WorkspaceServiceSale";
 import { savedServiceSalePdf } from "./guest/guestSalesCopy";
 import type { GuestSalesRecord } from "./guest/guestSalesRecord";
+import { billsAsService, invoiceForQuote } from "../books/quoteInvoice";
 
 type RecordAction = "send" | "accept" | "expire";
 interface ReviewProps {
@@ -45,6 +46,8 @@ interface ReviewProps {
   canRevise: boolean;
   canReviseEstimate: boolean;
   canOrder: boolean;
+  /** Whether the person may post the invoice for a quote's service work. */
+  canInvoice: boolean;
   canCreateItem: boolean;
   kinds?: ReadonlyMap<string, string>;
   busy: boolean;
@@ -54,12 +57,13 @@ interface ReviewProps {
   onCheck: (part: string, quantity: number, plant: string, byDate?: string,
     checked?: (plant: string, date: string) => void) => void;
   onOpenOrder: (id: string) => void;
+  onOpenInvoice: (id: string) => void;
   onRevise: () => void;
   onHistory: () => void;
   onReply?: (input: ReplyInput) => void;
 }
 
-export function SalesQuoteReview({ tenant, company, seller, quote, original, correction, onOpenQuote, onCorrect, email, live, canWrite, canRevise, canReviseEstimate, canOrder, canCreateItem, kinds, busy, onRecord, onOrder, plants, onCheck, onOpenOrder, onRevise, onHistory, onReply }: ReviewProps) {
+export function SalesQuoteReview({ tenant, company, seller, quote, original, correction, onOpenQuote, onCorrect, email, live, canWrite, canRevise, canReviseEstimate, canOrder, canInvoice, canCreateItem, kinds, busy, onRecord, onOrder, plants, onCheck, onOpenOrder, onOpenInvoice, onRevise, onHistory, onReply }: ReviewProps) {
   const client = useQueryClient();
   const { navigate } = useAppState();
   const [channel, setChannel] = useState("");
@@ -82,7 +86,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
   for (const id of demand.keys()) if (nonStock(kinds?.get(id))) demand.delete(id);
   const study = studyOf(quote);
   const decision = useStudyDecision(tenant, study);
-  const held = study && quote.source === "sales_quote" && quote.status.toLowerCase() === "draft" && !quote.convertedSoId &&
+  const held = study && quote.status.toLowerCase() === "draft" && !quote.convertedSoId &&
     decision.data && !decision.isFetching && !decision.isError && reviewMatches(decision.data.issue, study) &&
     editableReturn(tenant, decision.data, quote.id) ? decision.data.issue : undefined;
   const approved = study && decision.data && approvedChange(decision.data.issue, study) && !decision.isFetching && !decision.isError;
@@ -92,26 +96,28 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
   const [previewLink, setPreviewLink] = useState<{ blob: Blob; url: string }>();
   const [preview, setPreview] = useState(false);
   const [editingEstimate, setEditingEstimate] = useState<GuestSalesRecord>();
+  const [invoicing, setInvoicing] = useState<GuestSalesRecord>();
   const stage = quoteStage(quote);
-  const estimate = quote.source === "books_estimate";
   const customerDocument = quote.customerDocument;
   const editable = customerDocument?.editable_copy;
-  const estimateRevision = editable?.revisions.at(-1)?.revision;
+  const estimate = Boolean(editable);
   const mayEditEstimate = live && estimate && canReviseEstimate && quote.customerId
     && editable?.kind === "estimate" && editable.id === quote.id
-    && stage !== "converted" && ["open", "sent", "draft", "expired"].includes(quote.status.toLowerCase());
+    && ["sent", "draft", "expired"].includes(stage);
+  const bill = { ...quote, tax: quote.tax, document: customerDocument };
+  const mayInvoice = live && canInvoice && ["draft", "sent", "accepted", "expired"].includes(stage) && !correction
+    && billsAsService(bill, kinds ?? new Map());
   const browserEstimate = !live && !!quote.seller;
   const customerEstimate = estimate || browserEstimate;
   const active = live && !estimate;
   const shareable = !correction && portable(quote) && (stage === "draft" || stage === "sent");
   const address = (recipient ?? email).trim();
-  const machining = !live && tenant === machiningCompany.slug && quote.source === "sales_quote"
+  const machining = !live && tenant === machiningCompany.slug
     && quoteStudies({ lines: quote.lines, qty_options: quote.qtyOptions }).length > 0;
   const doc = useQuery({
-    queryKey: ["sales-quote-document", tenant, company, quote.source, quote.id, quote.status, quote.offerKey, estimateRevision],
-    queryFn: async () => !live ? sampleQuoteDocument(quote, seller) : estimate
-      ? savedServiceSalePdf(editable) ?? bomcadApi.downloadBooksEstimatePdf(tenant, quote.id, { company })
-      : bomcadApi.downloadSalesQuotePdf(tenant, quote.id, { company }),
+    queryKey: ["sales-quote-document", tenant, company, quote.id, quote.revision, quote.status, quote.offerKey],
+    queryFn: async () => !live ? sampleQuoteDocument(quote, seller)
+      : savedServiceSalePdf(editable) ?? bomcadApi.downloadSalesQuotePdf(tenant, quote.id, { company }),
     staleTime: Infinity, gcTime: 0, retry: false,
   });
   const saved = doc.data;
@@ -175,10 +181,8 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
           <span className={`sq-status is-${stage}`} data-testid={`quote-status-${quote.id}`}>{label}</span>
           <SourceOrder quote={quote} onOpen={onOpenOrder}/>
           {active && <button type="button" className="btn-link" onClick={onHistory}><History size={14}/> History</button>}
-          {quote.previousQuote && <button className="btn-link" type="button" onClick={() => onOpenQuote(quote.previousQuote!)}>Previous · {quote.previousQuote}</button>}
-          {quote.nextQuote && <button className="btn-link" type="button" onClick={() => onOpenQuote(quote.nextQuote!)}>Revised offer · {quote.nextQuote}</button>}
           {original && <button type="button" className="btn-link" onClick={() => onOpenQuote(original.id)}>Original quote · {original.id}</button>}
-          {active && canRevise && !correction && stage !== "converted" && stage !== "accepted" && quote.status !== "superseded" && (
+          {active && canRevise && !correction && ["draft", "sent", "closed"].includes(stage) && quote.status !== "converted" && (
             <button type="button" className="btn-link" data-testid={`quote-revise-${quote.id}`} onClick={onRevise}>Revise quote</button>
           )}
           {mayEditEstimate && <button type="button" className="btn-link" onClick={() => {
@@ -215,7 +219,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
           <div className="sq-paper">
             <div className="sq-document-id">
               <strong>{seller}</strong><span>{customerEstimate ? "Estimate" : "Quote"} {quote.id}
-                {estimateRevision && estimateRevision > 1 ? ` · Revision ${estimateRevision}` : ""}</span>
+                {quote.revision > 1 ? ` · Revision ${quote.revision}` : ""}</span>
             </div>
             <div className="sq-address">
               <div><small>Prepared for</small><h2>{quote.customerName}</h2></div>
@@ -251,6 +255,9 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
           ...editingEstimate.draft, customer: quote.customerName,
           dueDate: quote.validUntil ?? editingEstimate.draft.dueDate,
         } }} onClose={() => setEditingEstimate(undefined)} />}
+      {invoicing && <WorkspaceServiceSale tenant={tenant} company={company} record={invoicing} quote={quote.id}
+        customer={{ id: quote.customerId, name: quote.customerName }}
+        onClose={() => setInvoicing(undefined)} onSaved={saved => onOpenInvoice(saved.id)} />}
       <aside className="sq-summary">
         {!customerEstimate && steps.includes(stage) && (
           <ol className="sq-steps">
@@ -391,9 +398,16 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
             ))}
           </section>
         )}
+        {mayInvoice && !confirm && <button type="button" className={estimate || stage === "accepted" ? "btn btn-primary" : "btn"}
+          data-testid={`quote-invoice-${quote.id}`} onClick={() => setInvoicing(invoiceForQuote(bill, seller))}>
+          Make invoice <ArrowRight size={14}/>
+        </button>}
         {!orderQty && createOrder}
         {quote.convertedSoId && <button type="button" className="btn btn-primary" onClick={() => onOpenOrder(quote.convertedSoId!)}>
           Open {quote.convertedSoId} <ArrowRight size={14}/>
+        </button>}
+        {quote.invoiceId && <button type="button" className="btn btn-primary" onClick={() => onOpenInvoice(quote.invoiceId!)}>
+          Open {quote.invoiceId} <ArrowRight size={14}/>
         </button>}
       </aside>
     </div>

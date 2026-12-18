@@ -24,7 +24,7 @@ export function buyerMessage(quote: UnifiedQuoteRow, seller: string, sample: boo
   const details = [
     (quote.seller || seller) + " · " + (sample ? "Sample quote " : "Quote ") + quote.id,
     "For " + quote.customerName + " · " + formatShortDate(quote.date, true),
-    quote.previousQuote && "Replaces " + quote.previousQuote,
+    quote.revision > 1 && "Revision " + quote.revision,
     "",
     quote.title,
     item && item !== quote.title && item,
@@ -93,7 +93,7 @@ export function buyerDocument(quote: UnifiedQuoteRow, seller: string, sample: bo
     '<section class="intro"><small>Prepared for ',esc(quote.customerName),'</small><h1>',esc(quote.title),'</h1>',
     options[0] && quote.qtyOptions[0].batch ? '<p>' + esc(quote.qtyOptions[0].batch!.description) + '</p>' : '',
     identity ? '<p class="part">' + esc(identity.partId) + ' · Rev ' + esc(identity.toRevision) + '</p>' : '',
-    quote.previousQuote ? '<p class="revision">Replaces ' + esc(quote.previousQuote) + '</p>' : '',
+    quote.revision > 1 ? '<p class="revision">Revision ' + quote.revision + '</p>' : '',
     '<dl><div><dt>Issued</dt><dd>',when(quote.date),'</dd></div>',
     quote.validUntil && !confirmed ? '<div><dt>Valid through</dt><dd>' + when(quote.validUntil) + '</dd></div>' : '',
     ship ? '<div><dt>Ship requested</dt><dd>' + when(ship) + '</dd></div>' : '',

@@ -7,9 +7,8 @@ import { SalesCpqView } from "./SalesCpqView";
 import { readInquiry, readQuoteSheet } from "./SalesQuoteInput";
 import { quoteDraft, sampleQuoteDocument } from "./SalesQuoteDocument";
 import type { SalesItem, UnifiedQuoteRow } from "./SalesQuoteModel";
-import { guestSaleTotals, newGuestSale, reviewGuestSale } from "./guest/guestSalesRecord";
-import { workspaceSalesRequest } from "../books/workspaceSalesCopy";
-import { moneyString } from "../books/receiptAmounts";
+import { newGuestSale, reviewGuestSale } from "./guest/guestSalesRecord";
+import { estimateQuoteRequest } from "../books/workspaceSalesCopy";
 import * as customerPdf from "./guest/GuestSalesPdf";
 
 vi.mock("./guest/GuestSalesPdf", () => ({ customerCopyPdf: vi.fn() }));
@@ -19,7 +18,7 @@ const valve: SalesItem = {
 };
 const northstar = { id: "C1", name: "Northstar", email: "orders@customer.example" };
 const quote: UnifiedQuoteRow = {
-  id: "Q1", source: "sales_quote", customerId: "C1", customerName: northstar.name, title: "Pressure valves",
+  id: "Q1", revision: 1, customerId: "C1", customerName: northstar.name, title: "Pressure valves",
   date: "2026-01-01", validUntil: "2026-01-31", status: "draft", mode: "standard_lines",
   totalDisplay: "$590.00", qtyOptions: [],
   lines: [{ line_no: 10, item_id: valve.id, description: valve.name, qty: "1", unit_price: "590.00", unit: "ea" }],
@@ -218,7 +217,7 @@ it("keeps a priced Sales estimate subtotal visible until the rest of the lines a
   expect(save).toBeEnabled();
 });
 
-it("revises a Books estimate in place and prints the new customer copy", async () => {
+it("revises an estimate's customer copy under its number and prints the new copy", async () => {
   const draft = newGuestSale("estimate");
   Object.assign(draft.draft, {
     seller: "Blue Cable Electric", customer: "Morgan Ellis", job: "Garage outlet", notes: "Old note",
@@ -228,31 +227,26 @@ it("revises a Books estimate in place and prints the new customer copy", async (
     ],
   });
   const original = reviewGuestSale(draft);
-  const request = workspaceSalesRequest(original, "US01").payload;
   const customerId = "CUST-WORKSPACE-123";
   const customerName = "Ellis Workshop";
-  let estimate = { ...request, customer_id: customerId, customer_name: customerName, total: "465.00", status: "open" };
-  const writes: unknown[] = [];
+  let quote: Record<string, unknown> = {
+    ...estimateQuoteRequest(original, "US01", customerId), revision: 1, status: "sent", lifecycle_status: "sent",
+    offer_buyer: customerName, converted_invoice_ids: [],
+  };
+  const writes: Array<Record<string, unknown>> = [];
   const print = vi.spyOn(customerPdf, "customerCopyPdf").mockResolvedValue(new Blob(["%PDF"], { type: "application/pdf" }));
   const savedFiles = vi.spyOn(format, "triggerBlobDownload").mockImplementation(() => {});
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const path = new URL(String(input), "http://localhost").pathname;
     const data = JSON.parse(String(init?.body ?? "{}"));
     const ok = (value: unknown) => jsonResp({ ok: true, data: value });
-    if (path.endsWith("/books/op/books.estimates.list")) {
-      expect(data).toMatchObject({ company: "US01" });
-      return ok({ estimates: [estimate] });
-    }
-    if (path.endsWith("/books/op/books.estimates.create")) {
+    if (path.endsWith("/sales/quotes") && init?.method === "POST") {
       writes.push(data);
-      const updated = data.customer_document.editable_copy;
-      estimate = { ...estimate, ...data, total: moneyString(guestSaleTotals(updated.draft).total, 2) };
       if (writes.length === 1) return jsonResp({ error: "Connection interrupted" }, 503);
-      return ok(estimate);
+      quote = { ...quote, ...data, revision: data.customer_document.editable_copy.revisions.length, status: "draft", lifecycle_status: "draft" };
+      return ok({ quote });
     }
-    if (path.endsWith("/sales/quotes")) return ok({ quotes: [{
-      id: original.id, customer_id: customerId, title: "Garage outlet", status: "sent", notes: "Old note",
-    }] });
+    if (path.endsWith("/sales/quotes")) return ok({ quotes: [quote] });
     return ok({ items: [], quotes: [], follow_ups: [] });
   });
 
@@ -283,7 +277,7 @@ it("revises a Books estimate in place and prints the new customer copy", async (
   expect(writes).toHaveLength(2);
   expect(writes[0]).toEqual(writes[1]);
   expect(writes[1]).toMatchObject({
-    company: "US01", customer_id: customerId, customer_name: customerName, estimate_id: original.id,
+    id: original.id, company: "US01", customer_id: customerId, title: "Garage outlet",
     customer_document: { editable_copy: {
       id: original.id,
       revisions: [
@@ -303,11 +297,12 @@ it("revises a Books estimate in place and prints the new customer copy", async (
   expect(screen.queryByRole("button", { name: "Revise estimate" })).not.toBeInTheDocument();
   readOnly.unmount();
 
-  estimate.status = "converted";
+  quote = { ...quote, status: "converted", lifecycle_status: "converted", converted_invoice_ids: ["INV-1"] };
   mount({ can_post_invoice: true });
   fireEvent.click(await screen.findByTestId(`quote-row-${original.id}`));
   expect(await screen.findByText(/Revision 2/)).toBeVisible();
   expect(screen.queryByRole("button", { name: "Revise estimate" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: /Open INV-1/ })).toBeVisible();
 });
 
 it("uses the priced inquiry to create a saved document, then records delivery and acceptance only on confirmation", async () => {

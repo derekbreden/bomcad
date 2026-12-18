@@ -1,6 +1,6 @@
 import { PostingAccountSelect, usePostingAccounts, depositRoles } from "./PostingAccountSelect";
-import { creditNumber, moneyString } from "../receiptAmounts";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import { creditNumber } from "../receiptAmounts";
+import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Plus,
@@ -19,8 +19,6 @@ import {
 } from "../../../lib/states";
 import { getProfileConfig } from "../../../lib/profiles";
 import { useAppState } from "../../../state/AppStateContext";
-import { WorkspaceServiceSale } from "../../operations/WorkspaceServiceSale";
-import { newGuestSale, type GuestSalesRecord } from "../../operations/guest/guestSalesRecord";
 import { ContactPickerField, contactIdForName, useMasterContacts } from "./ContactsBookPanel";
 import { SearchSelect, pickDefaultAccount, type SearchSelectOption } from "./SearchSelect";
 
@@ -124,13 +122,7 @@ interface InvoicePrefill {
   estimatedTax?: string;
 }
 
-export interface InvoicePrefillFromEstimate extends InvoicePrefill {
-  estimateId: string;
-  order?: undefined;
-}
-
 export interface DeliveryInvoice extends InvoicePrefill {
-  estimateId?: undefined;
   order: {
     id: string;
     invoiceId: string;
@@ -167,7 +159,7 @@ function addDaysIso(baseIso: string, days: number): string {
 export interface CreateInvoiceModalProps {
   open: boolean;
   onClose: () => void;
-  prefill?: InvoicePrefillFromEstimate | DeliveryInvoice | null;
+  prefill?: DeliveryInvoice | null;
   onPosted?: (date: string, invoiceId: string) => void;
   onCreatedPreview?: (invoice: {
     id: string;
@@ -225,7 +217,6 @@ export function CreateInvoiceModal({
   const savedCustomer = customers.data?.find(contact => contact.id === customerId);
   const days = order ? order.termsDays ?? 30 : savedCustomer?.paymentTermsDays ?? 30;
   const dueDate = dueOverride ?? addDaysIso(date, days);
-  const [estimateId, setEstimateId] = useState("");
   const [revenueAccount, setRevenueAccount] = useState(booksDefaults.revenueAccounts[0] ?? "");
   const [revenueAccountTouched, setRevenueAccountTouched] = useState(false);
   const [enterpriseTag, setEnterpriseTag] = useState("");
@@ -266,7 +257,6 @@ export function CreateInvoiceModal({
     setRevenueAccountTouched(false);
     setRevenueAccount(resolvedDefaultRevenueAccount);
     if (prefill) {
-      setEstimateId(prefill.estimateId ?? "");
       setCustomerId(prefill.customerId || "");
       setCustomerName(prefill.customerName || "");
       setTaxAmount(prefill.estimatedTax ?? "0.00");
@@ -296,8 +286,6 @@ export function CreateInvoiceModal({
               },
             ],
       );
-    } else {
-      setEstimateId("");
     }
   }, [open, prefill, order]);
 
@@ -425,7 +413,6 @@ export function CreateInvoiceModal({
           }
         : {}),
       ...(customerPo.trim() ? { customer_po: customerPo.trim() } : {}),
-      ...(estimateId.trim() ? { estimate_id: estimateId.trim() } : {}),
       ...(depositAppliedNum > 0
         ? {
             deposit_credit_applied: depositAppliedNum.toFixed(decimals),
@@ -444,7 +431,6 @@ export function CreateInvoiceModal({
         else await bomcadApi.booksOp(activeTenant, "books.invoices.create", payload);
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: ["books-invoices", activeTenant] }),
-          queryClient.invalidateQueries({ queryKey: ["books-estimates", activeTenant] }),
           queryClient.invalidateQueries({ queryKey: ["books-deposits", activeTenant] }),
           queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
           queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
@@ -473,9 +459,7 @@ export function CreateInvoiceModal({
       dueDate: dueDate || date,
       total: grandTotal.toFixed(2),
       balanceDue: netBalanceDue.toFixed(2),
-      source: estimateId.trim()
-        ? `Estimate ${estimateId.trim()}`
-        : isAgFarm
+      source: isAgFarm
           ? "Farm Sales Invoice"
           : `Invoice (${stateInfo.code})`,
     });
@@ -886,334 +870,6 @@ export function CreateInvoiceModal({
             Grand Total {money(grandTotal)} · Net Due {money(netBalanceDue)}
           </span>
         </div>
-      </form>
-    </DrawerModal>
-  );
-}
-
-export interface CreateEstimateModalProps {
-  open: boolean;
-  onClose: () => void;
-  currency?: string;
-  company?: string;
-  seller?: string;
-  onSaved?: (record: GuestSalesRecord) => void;
-}
-
-type EstimateLine = Pick<DraftInvoiceLine, "id" | "description" | "quantity" | "unit_price">;
-
-function hasUnitPrice(text: string) {
-  const amount = text.replace(/[$,\s]/g, "");
-  return amount !== "" && Number.isFinite(Number(amount));
-}
-
-function estimateDecimal(text: string) {
-  const [coefficient, exponent = "0"] = text.split("e");
-  const [whole, fraction = ""] = coefficient.split(".");
-  return { value: BigInt(whole + fraction), places: fraction.length - Number(exponent) };
-}
-
-function estimateMinorUnits(quantity: string, price: string, digits: number) {
-  const units = estimateDecimal(quantity);
-  const rate = estimateDecimal(price);
-  const product = units.value * rate.value;
-  const places = units.places + rate.places - digits;
-  if (places <= 0) return product * 10n ** BigInt(-places);
-
-  // Books rounds each line to the nearest minor unit, with ties to even.
-  const divisor = 10n ** BigInt(places);
-  const amount = product / divisor;
-  const remainder = product % divisor;
-  const twiceRemainder = 2n * (remainder < 0n ? -remainder : remainder);
-  if (twiceRemainder > divisor || (twiceRemainder === divisor && amount % 2n !== 0n)) {
-    return amount + (product < 0n ? -1n : 1n);
-  }
-  return amount;
-}
-
-export function CreateEstimateModal({ open, onClose, currency = "USD", company, seller, onSaved }: CreateEstimateModalProps) {
-  const { activeTenant, activeTenantObj, liveAuthenticated } = useAppState();
-  const [draftKey, setDraftKey] = useState(0);
-  const [quantityQuote, setQuantityQuote] = useState(false);
-  const service = currency === "USD" && liveAuthenticated;
-  const companyCode = company ?? activeTenantObj?.companies?.[0] ?? "US01";
-  const businessName = seller ?? activeTenantObj?.legal_name ?? "";
-  const closeOptions = () => { if (quantityQuote) setQuantityQuote(false); else onClose(); };
-  return <>
-    {service && <NewServiceEstimate key={activeTenant + ":" + companyCode + ":" + draftKey} open={open && !quantityQuote} tenant={activeTenant}
-      company={companyCode} seller={businessName} onClose={onClose} onQuantityQuote={() => setQuantityQuote(true)}
-      onSaved={record => {
-        setDraftKey(key => key + 1);
-        onSaved?.(record);
-      }}/>}
-    {(!service || quantityQuote) && <EstimateDraft key={draftKey} open={open} onClose={closeOptions} currency={currency}
-      company={company} optionsOnly={service}
-      onSaved={() => {
-        setDraftKey(key => key + 1);
-        setQuantityQuote(false);
-        onClose();
-      }} />}
-  </>;
-}
-
-function NewServiceEstimate({ seller, ...props }: Pick<
-  React.ComponentProps<typeof WorkspaceServiceSale>,
-  "open" | "tenant" | "company" | "onSaved" | "onClose" | "onQuantityQuote"
-> & { seller: string }) {
-  const [record] = useState(() => {
-    const blank = newGuestSale("estimate");
-    return { ...blank, draft: { ...blank.draft, seller } };
-  });
-  return <WorkspaceServiceSale {...props} record={record}/>;
-}
-
-function EstimateDraft({ open, onClose, onSaved, currency, company, optionsOnly }: {
-  open: boolean;
-  onClose: () => void;
-  onSaved: () => void;
-  currency: string;
-  company?: string;
-  optionsOnly: boolean;
-}) {
-  const { activeTenant, isLiveServerConnected, pushToast, reportApiError } = useAppState();
-  const queryClient = useQueryClient();
-  const today = useMemo(() => todayIsoDate(), []);
-  const [defaultId] = useState(() => {
-    const suffix = Array.from(crypto.getRandomValues(new Uint32Array(2)),
-      (value) => value.toString(16).toUpperCase().padStart(8, "0")).join("");
-    return `EST-${today.replace(/-/g, "")}-${suffix}`;
-  });
-  const [estimateId, setEstimateId] = useState(defaultId);
-  const [date, setDate] = useState(today);
-  const [validUntil, setValidUntil] = useState(() => addDaysIso(today, 30));
-  const [customerId, setCustomerId] = useState("");
-  const [customerName, setCustomerName] = useState("");
-  const [mode, setMode] = useState<"standard" | "qty_breaks">(optionsOnly ? "qty_breaks" : "standard");
-  const [lines, setLines] = useState<EstimateLine[]>([
-    { id: "1", description: "", quantity: "1", unit_price: "" },
-  ]);
-  const [estimatedTax, setEstimatedTax] = useState("0.00");
-  const [submitting, setSubmitting] = useState(false);
-  const submitLocked = useRef(false);
-  const nextLineId = useRef(2);
-  const hasMultipleLines = lines.length > 1;
-  const unpricedLine = lines.find((line) => !hasUnitPrice(line.unit_price));
-  const digits = currencyMinorUnits(currency);
-  const currencyLabel = currency === "USD" ? "$" : currency;
-  const pricedLines = lines.filter((line) => hasUnitPrice(line.unit_price)).map((line) => ({
-    part_id: "",
-    description: line.description.trim() || "Quoted Scope",
-    quantity: parseDecimal(line.quantity).toString(),
-    unit_price: parseDecimal(line.unit_price).toFixed(digits),
-    is_service: true,
-  }));
-  const tax = mode === "standard" ? estimateMinorUnits("1", parseDecimal(estimatedTax).toString(), digits) : 0n;
-  const subtotal = pricedLines.reduce((sum, line) => sum + estimateMinorUnits(line.quantity, line.unit_price, digits), 0n);
-  const totalLabel = mode === "qty_breaks" ? "Option total"
-    : unpricedLine && pricedLines.length > 0 ? "Priced lines subtotal" : "Estimate total";
-  const displayedTotal = unpricedLine ? subtotal : subtotal + tax;
-  const closeDraft = () => {
-    if (!submitLocked.current) onClose();
-  };
-
-  const addLine = () => {
-    const id = String(nextLineId.current++);
-    setLines((current) => [...current, { id, description: "", quantity: "1", unit_price: "" }]);
-  };
-  const updateLine = (id: string, field: Exclude<keyof EstimateLine, "id">, value: string) => {
-    setLines((current) => current.map((line) => line.id === id ? { ...line, [field]: value } : line));
-  };
-
-  const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    if (submitLocked.current) return;
-    if (unpricedLine) {
-      const input = e.currentTarget.querySelector<HTMLInputElement>(`#est-price-${unpricedLine.id}`);
-      input?.setCustomValidity("Enter a unit price.");
-      input?.reportValidity();
-      return;
-    }
-
-    const payload = {
-      ...(company && { company }),
-      estimate_id: estimateId.trim() || defaultId,
-      date,
-      valid_until: validUntil || undefined,
-      customer_id: customerId.trim() || contactIdForName("customers", customerName),
-      customer_name: customerName.trim() || "Customer",
-      mode,
-      lines: pricedLines,
-      estimated_tax: moneyString(tax, digits),
-    };
-
-    if (isLiveServerConnected) {
-      submitLocked.current = true;
-      setSubmitting(true);
-      try {
-        await bomcadApi.booksOp(activeTenant, "books.estimates.create", payload);
-        await queryClient.invalidateQueries({ queryKey: ["books-estimates", activeTenant] });
-        pushToast({
-          tone: "ok",
-          title: `Saved Estimate ${payload.estimate_id}`,
-          detail: "Non-posting estimate ready to convert into a customer invoice.",
-        });
-        onSaved();
-      } catch (err) {
-        reportApiError(`Create estimate ${payload.estimate_id}`, err);
-      } finally {
-        submitLocked.current = false;
-        setSubmitting(false);
-      }
-      return;
-    }
-
-    pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
-  };
-
-  return (
-    <DrawerModal
-      open={open}
-      onClose={closeDraft}
-      title={optionsOnly ? "Quote quantity options" : "New estimate"}
-      subtitle="Nothing posts until the customer accepts and it becomes an invoice."
-      width="md"
-      testId="create-estimate-drawer"
-      footer={
-        <>
-          <div role="status" style={{ marginRight: "auto" }}>
-            <span className="cell-muted">{totalLabel}</span>{" "}
-            <strong className="money">{pricedLines.length > 0 ? formatMoney(moneyString(displayedTotal, digits), currency) : "—"}</strong>
-          </div>
-          <button type="button" className="btn" onClick={closeDraft} disabled={submitting}>
-            Cancel
-          </button>
-          <button
-            type="submit"
-            form="create-estimate-form"
-            className="btn btn-primary"
-            disabled={submitting}
-          >
-            {submitting ? "Saving…" : "Save Estimate"}
-          </button>
-        </>
-      }
-    >
-      <form
-        id="create-estimate-form"
-        onSubmit={(e) => void handleSubmit(e)}
-        style={{ display: "flex", flexDirection: "column", gap: 10 }}
-      >
-        <div className="form-grid">
-          <div className="field">
-            <label htmlFor="est-id">Estimate #</label>
-            <input
-              id="est-id"
-              className="input mono"
-              value={estimateId}
-              onChange={(e) => setEstimateId(e.target.value)}
-              required
-            />
-          </div>
-          {!optionsOnly && <div className="field">
-            <label htmlFor="est-mode">Pricing Mode</label>
-            <select
-              id="est-mode"
-              className="select"
-              value={mode}
-              onChange={(e) =>
-                setMode(e.target.value === "qty_breaks" && !hasMultipleLines ? "qty_breaks" : "standard")
-              }
-            >
-              <option value="standard">Standard Line Items</option>
-              <option value="qty_breaks" disabled={hasMultipleLines}>Mutually Exclusive Qty Breaks</option>
-            </select>
-            {hasMultipleLines && <small className="cell-muted">Remove extra lines to use quantity breaks.</small>}
-          </div>}
-          <div className="field">
-            <label htmlFor="est-date">Date</label>
-            <input
-              id="est-date"
-              type="date"
-              className="input mono"
-              value={date}
-              onChange={(e) => setDate(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="est-valid">Valid Until</label>
-            <input
-              id="est-valid"
-              type="date"
-              className="input mono"
-              value={validUntil}
-              onChange={(e) => setValidUntil(e.target.value)}
-            />
-          </div>
-        </div>
-        <ContactPickerField
-          kind="customers"
-          label="Saved Customer (Optional)"
-          selectedId={customerId}
-          selectedName={customerName}
-          testId="estimate-customer-picker"
-          onSelect={(cust) => {
-            setCustomerId(cust.id);
-            setCustomerName(cust.name);
-          }}
-        />
-        <div className="field">
-          <label htmlFor="est-cust-name">Customer Name</label>
-          <input
-            id="est-cust-name"
-            className="input"
-            value={customerName}
-            onChange={(e) => setCustomerName(e.target.value)}
-            required
-          />
-        </div>
-        <div className="card" style={{ margin: 0 }}>
-          <div className="card-header">
-            <span className="card-title">Estimate line items</span>
-            {mode === "standard" && <button type="button" className="btn" onClick={addLine}>
-              <Plus size={12} /> Add line
-            </button>}
-          </div>
-          <div className="card-body" style={{ display: "grid", gap: 10 }}>
-            {lines.map((line, index) => (
-              <div key={line.id} role="group" aria-label={`Estimate line ${index + 1}`}
-                style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "end" }}>
-                <div className="field" style={{ flex: "2 1 190px" }}>
-                  <label htmlFor={`est-desc-${line.id}`}>Description</label>
-                  <input id={`est-desc-${line.id}`} className="input" required
-                    value={line.description} onChange={(e) => updateLine(line.id, "description", e.target.value)} />
-                </div>
-                <div className="field" style={{ flex: "1 1 70px" }}>
-                  <label htmlFor={`est-qty-${line.id}`}>Quantity</label>
-                  <input id={`est-qty-${line.id}`} className="input mono num" inputMode="decimal"
-                    value={line.quantity} onChange={(e) => updateLine(line.id, "quantity", e.target.value)} />
-                </div>
-                <div className="field" style={{ flex: "1 1 105px" }}>
-                  <label htmlFor={`est-price-${line.id}`}>Unit Price ({currencyLabel})</label>
-                  <input id={`est-price-${line.id}`} className="input mono num" inputMode="decimal" required
-                    value={line.unit_price} onChange={(e) => {
-                      const input = e.currentTarget;
-                      input.setCustomValidity("");
-                      updateLine(line.id, "unit_price", input.value);
-                    }} />
-                </div>
-                {hasMultipleLines && <button type="button" className="btn btn-icon btn-ghost"
-                  aria-label={`Remove estimate line ${index + 1}`} onClick={() => setLines((current) => current.filter((row) => row.id !== line.id))}>
-                  <Trash2 size={13} />
-                </button>}
-              </div>
-            ))}
-          </div>
-        </div>
-        {mode === "standard" && <div className="field">
-          <label htmlFor="est-tax">Estimated Tax ({currencyLabel})</label>
-          <input id="est-tax" className="input mono num" inputMode="decimal"
-            value={estimatedTax} onChange={(e) => setEstimatedTax(e.target.value)} />
-        </div>}
       </form>
     </DrawerModal>
   );

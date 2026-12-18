@@ -2,8 +2,9 @@ import { useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { formatApiError } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
-import { ContactPickerField, contactIdForName } from "../books/components/ContactsBookPanel";
-import { saveWorkspaceSale, type WorkspaceSalesCustomer } from "../books/workspaceSalesCopy";
+import { ContactPickerField } from "../books/components/ContactsBookPanel";
+import { saveWorkspaceSale, type CatalogItem, type WorkspaceSalesCustomer } from "../books/workspaceSalesCopy";
+import { useCatalog } from "./useMaterialRecords";
 import { ServiceSaleEditor } from "./ServiceSaleEditor";
 import { salesCopyBody } from "./SalesCustomerCopy";
 import { guestCustomerCopy } from "./guest/guestSalesCopy";
@@ -22,14 +23,15 @@ interface Props {
   company: string;
   record: GuestSalesRecord;
   customer?: WorkspaceSalesCustomer;
+  /** The quote an invoice bills, posted with it. */
+  quote?: string;
   /** A record brought in from the browser tool, finished here before it is saved. */
   importing?: boolean;
   onClose: () => void;
   onSaved?: (record: GuestSalesRecord) => void;
-  onQuantityQuote?: () => void;
 }
 
-export function WorkspaceServiceSale({ open = true, tenant, company, record, customer, importing = false, onClose, onSaved, onQuantityQuote }: Props) {
+export function WorkspaceServiceSale({ open = true, tenant, company, record, customer, quote, importing = false, onClose, onSaved }: Props) {
   const [draft, setDraft] = useState(record.draft);
   const [selectedCustomer, setSelectedCustomer] = useState(customer);
   const [review, setReview] = useState<GuestSalesRecord>();
@@ -39,6 +41,7 @@ export function WorkspaceServiceSale({ open = true, tenant, company, record, cus
   const submitted = useRef<GuestSalesRecord>(undefined);
   const client = useQueryClient();
   const invoice = record.kind === "invoice";
+  const catalog = useCatalog<CatalogItem>(tenant, "items", open && !invoice);
   const revising = !importing && record.revisions.length > 0;
   const editing = { ...record, draft };
   const close = () => { if (!saving.current) onClose(); };
@@ -57,8 +60,7 @@ export function WorkspaceServiceSale({ open = true, tenant, company, record, cus
     setError("");
     setBusy(true);
     try {
-      const destination = selectedCustomer ?? (importing ? undefined : { id: contactIdForName("customers", reviewed.draft.customer) });
-      await saveWorkspaceSale(client, tenant, company, reviewed, destination);
+      await saveWorkspaceSale(client, tenant, company, reviewed, { customer: selectedCustomer, items: catalog.data, quote });
       onSaved?.(reviewed);
       onClose();
     } catch (problem) {
@@ -111,9 +113,7 @@ export function WorkspaceServiceSale({ open = true, tenant, company, record, cus
               change({ ...draft, customer: contact.name });
               setSelectedCustomer(contact);
             }}/>}
-          submitLabel={invoice ? "Review invoice" : revising ? "Save revision" : "Save estimate"}
-          actions={onQuantityQuote && <button type="button" className="btn-link" disabled={busy}
-            onClick={onQuantityQuote}>Quote quantity options</button>} />}
+          submitLabel={invoice ? "Review invoice" : revising ? "Save revision" : "Save estimate"} />}
     </div>
   </DrawerModal>;
 }

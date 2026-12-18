@@ -860,7 +860,6 @@ pub fn record_grain_scale_ticket(
             revenue_account: Some(rev_acct.as_str().to_string()),
             deduction_expense_account: None,
             dimensions: Some(base_dims.clone()),
-            option_label: None,
         }];
         for (label, amt, hint, line_ded_acct) in &resolved_deductions {
             let mut d_dims = base_dims.clone().with_tax_line_hint(*hint);
@@ -876,7 +875,6 @@ pub fn record_grain_scale_ticket(
                 revenue_account: None,
                 deduction_expense_account: Some(line_ded_acct.as_str().to_string()),
                 dimensions: Some(d_dims),
-                option_label: None,
             });
         }
         let inv = create_customer_invoice(
@@ -889,7 +887,6 @@ pub fn record_grain_scale_ticket(
                 customer_name: req.elevator_name.trim().to_string(),
                 shipment_id: None,
                 estimate_id: None,
-                selected_option_index: None,
                 customer_po: Some(tid.to_string()),
                 revenue_account: Some(rev_acct.as_str().to_string()),
                 lines: inv_lines,

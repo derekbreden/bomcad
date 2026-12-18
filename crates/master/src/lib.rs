@@ -2,6 +2,7 @@
 //! and industry-specific Chart of Accounts templates over tenant SQLite WAL connections.
 
 pub mod coa_templates;
+mod customer_document;
 pub mod eco_workflows;
 pub mod governance;
 mod sales_prices;
@@ -16,6 +17,7 @@ pub use coa_templates::{
     account_type_to_str, ag_farm_schedule_f_line_hint, ag_farm_template_account,
     coa_template_for_profile, template_account_for_profile,
 };
+pub use customer_document::CustomerDocument;
 pub use eco_workflows::{
     EcoWorkflowChecklistTemplate, EcoWorkflowSnapshot, EcoWorkflowStage,
     capture_eco_workflow_snapshot, encode_workflow_stages_json, ensure_default_eco_workflows,

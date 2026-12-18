@@ -118,7 +118,7 @@ pub enum QuoteState {
 pub enum QuoteKind {
     /// A sales quote.
     Quotation(QuoteState),
-    /// A Books estimate.
+    /// An estimate written as the customer's copy.
     Estimate,
 }
 

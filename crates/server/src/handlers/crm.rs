@@ -3,11 +3,10 @@ use bomcad_crm::{
     CreateBlanketOrderRequest, CreateBlanketReleaseRequest, CreateOpportunityRequest,
     CreateRmaLineInput, CreateRmaRequest, CrmContext, CrmEngine, FlexAddressInput,
     IssueCreditMemoRequest, ListFollowUpsQuery, ListOpportunitiesQuery, MemberInfo,
-    QuoteActionRequest, QuoteLineOverrideInput, ReceiveRmaLineInput, ReceiveRmaRequest,
-    ReviseQuoteRequest, UpdateActivityRequest, UpdateOpportunityRequest, UpsertShipToRequest,
+    ReceiveRmaLineInput, ReceiveRmaRequest, UpdateActivityRequest, UpdateOpportunityRequest,
+    UpsertShipToRequest,
 };
 use bomcad_erp_core::Permission;
-use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
@@ -26,11 +25,6 @@ pub(crate) const PERMS_SALES_WRITE: &[Permission] = &[Permission::WriteSales, Pe
 pub(crate) const PERMS_CUSTOMER_ADMIN: &[Permission] = &[
     Permission::WriteSales,
     Permission::ManageFinanceMaster,
-    Permission::Admin,
-];
-pub(crate) const PERMS_QUOTE_REVISE: &[Permission] = &[
-    Permission::WriteSales,
-    Permission::ConfigureQuote,
     Permission::Admin,
 ];
 pub(crate) const PERMS_RMA_CREATE: &[Permission] = &[
@@ -348,90 +342,6 @@ pub async fn create_blanket_release(
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
-// ---------------------------------------------------------------- Quote Revisions & Lifecycle
-
-#[derive(Deserialize)]
-pub struct QuoteHistoryQuery {
-    pub company: Option<String>,
-    pub utc_offset_minutes: Option<i16>,
-}
-
-impl QuerySchema for QuoteHistoryQuery {
-    fn query_params(reg: &mut SchemaRegistry) -> Vec<QueryParamSpec> {
-        vec![qparam("company", String::schema(reg)), qparam("utc_offset_minutes", i32::schema(reg))]
-    }
-}
-
-pub async fn get_quote_revisions(
-    ctx: TenantContext,
-    PathParams(path): PathParams<CrmIdPath>,
-    QueryParams(q): QueryParams<QuoteHistoryQuery>,
-) -> ApiResult<JsonValue> {
-    let members = load_crm_members(&ctx)?;
-    let crm = CrmContext {
-        actor: ctx.actor(),
-        members: &members,
-    };
-    let data = CrmEngine::get_quote_revisions(&ctx.db, &crm, &path.id, q.company.as_deref(), q.utc_offset_minutes)?;
-    Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
-}
-
-pub async fn revise_quote(
-    ctx: TenantContext,
-    PathParams(path): PathParams<CrmIdPath>,
-    OptionalJsonBody(req): OptionalJsonBody<ReviseQuoteRequest>,
-) -> ApiCreatedResult<JsonValue> {
-    let members = load_crm_members(&ctx)?;
-    let crm = CrmContext {
-        actor: ctx.actor(),
-        members: &members,
-    };
-    let data = CrmEngine::revise_quote(&ctx.db, &crm, &path.id, req)?;
-    Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
-}
-
-pub async fn send_quote(
-    ctx: TenantContext,
-    PathParams(path): PathParams<CrmIdPath>,
-    OptionalJsonBody(req): OptionalJsonBody<QuoteActionRequest>,
-) -> ApiResult<JsonValue> {
-    let members = load_crm_members(&ctx)?;
-    let crm = CrmContext {
-        actor: ctx.actor(),
-        members: &members,
-    };
-    let data = CrmEngine::send_quote(&ctx.db, &crm, &path.id, req)?;
-    Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
-}
-
-pub async fn accept_quote(
-    ctx: TenantContext,
-    PathParams(path): PathParams<CrmIdPath>,
-    OptionalJsonBody(req): OptionalJsonBody<QuoteActionRequest>,
-) -> ApiResult<JsonValue> {
-    let members = load_crm_members(&ctx)?;
-    let crm = CrmContext {
-        actor: ctx.actor(),
-        members: &members,
-    };
-    let data = CrmEngine::accept_quote(&ctx.db, &crm, &path.id, req)?;
-    Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
-}
-
-pub async fn expire_quote(
-    ctx: TenantContext,
-    PathParams(path): PathParams<CrmIdPath>,
-    OptionalJsonBody(req): OptionalJsonBody<QuoteActionRequest>,
-) -> ApiResult<JsonValue> {
-    let members = load_crm_members(&ctx)?;
-    let crm = CrmContext {
-        actor: ctx.actor(),
-        members: &members,
-    };
-    let data = CrmEngine::expire_quote(&ctx.db, &crm, &path.id, req)?;
-    Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
-}
-
 // ---------------------------------------------------------------- RMAs & AR Credit Memos
 
 pub async fn list_rmas(
@@ -653,41 +563,6 @@ impl_object_schema!(CreateBlanketReleaseRequest, "CreateBlanketReleaseRequest", 
     "ship_to_id": Option<String> => opt,
     "notes": Option<String> => opt,
     "lines": Vec<BlanketReleaseLineInput>,
-});
-
-impl_object_schema!(QuoteLineOverrideInput, "QuoteLineOverrideInput", {
-    "item_id": Option<String> => opt,
-    "description": String,
-    "qty": Decimal,
-    "unit": Option<String> => opt,
-    "unit_price": Decimal,
-    "taxable": bool => opt,
-});
-
-impl_object_schema!(ReviseQuoteRequest, "ReviseQuoteRequest", {
-    "utc_offset_minutes": Option<i32> => opt,
-    "offer_key": Option<String> => opt,
-    "customer_request": Option<String> => opt,
-    "proposed_lines": Option<Vec<JsonValue>> => opt,
-    "company": Option<String> => opt,
-    "title": Option<String> => opt,
-    "notes": Option<String> => opt,
-    "valid_until": Option<String> => opt,
-    "tax_amount": Option<Decimal> => opt,
-    "lines": Option<Vec<QuoteLineOverrideInput>> => opt,
-    "reason": Option<String> => opt,
-});
-
-impl_object_schema!(QuoteActionRequest, "QuoteActionRequest", {
-    "utc_offset_minutes": Option<i32> => opt,
-    "offer_key": Option<String> => opt,
-    "company": Option<String> => opt,
-    "recipient_email": Option<String> => opt,
-    "customer_po": Option<String> => opt,
-    "selected_qty": Option<Decimal> => opt,
-    "notes": Option<String> => opt,
-    "reason": Option<String> => opt,
-    "accepted_on": Option<NaiveDate> => opt,
 });
 
 impl_object_schema!(CreateRmaLineInput, "CreateRmaLineInput", {

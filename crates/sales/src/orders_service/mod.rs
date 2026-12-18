@@ -1,7 +1,6 @@
-//! Tenant-scoped sales order fulfillment, quantity-break quoting, quote awarding,
-//! quote PDF rendering, and Books estimate conversion workflows.
+//! Tenant-scoped sales order fulfillment, quantity-break quoting, quote awarding and
+//! invoicing, and quote PDF rendering.
 
-pub mod estimate_convert;
 pub mod fulfillment;
 pub mod margin;
 pub mod pickup;
@@ -76,7 +75,7 @@ impl SalesOrdersOutcome {
     }
 }
 
-/// Domain errors returned by sales order fulfillment, quoting, and estimate conversion.
+/// Domain errors returned by sales order fulfillment and quoting.
 #[derive(Debug, Error)]
 pub enum SalesOrdersError {
     #[error("{0}")]

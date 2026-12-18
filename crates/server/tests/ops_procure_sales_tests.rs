@@ -59,7 +59,8 @@ async fn end_to_end_work_orders_procurement_and_sales_orders() {
         "/api/tenants/{tenant}/sales/quotes",
         "/api/tenants/{tenant}/sales/quotes/{id}/award",
         "/api/tenants/{tenant}/sales/quotes/{id}/pdf",
-        "/api/tenants/{tenant}/ops/estimates/{estimate_id}/convert-to-sales-order",
+        "/api/tenants/{tenant}/sales/quotes/{id}/invoice",
+        "/api/tenants/{tenant}/sales/quotes/{id}/revise",
     ] {
         assert!(
             spec["paths"].get(path).is_some(),
@@ -1030,25 +1031,41 @@ async fn end_to_end_work_orders_procurement_and_sales_orders() {
     assert_eq!(money(&actual["contribution"]), rust_decimal::Decimal::from(496) - cost);
     assert_eq!(actual["can_invoice"], false);
 
-    // Estimate -> Sales Order -> Reschedule -> Cancel.
-    let (st, _, est_conv) = send_json(
+    // A second quote -> Sales Order -> Reschedule -> Cancel.
+    let (st, _, second) = send_json(
         &router,
         json_req(
             Method::POST,
-            "/api/tenants/ops-exec-co/ops/estimates/EST-2026-01/convert-to-sales-order",
+            "/api/tenants/ops-exec-co/sales/quotes",
             Some(&owner_auth),
             None,
             Some(json!({
+                "id": "QT-EXEC-2",
+                "company": "US01",
                 "customer_id": "C-ACME",
-                "lines": [
-                    { "item_id": "SERVICE", "description": "Field commissioning", "qty": 1, "unit_price": 450.00 }
-                ]
+                "title": "Field commissioning bracket",
+                "lines": [{
+                    "line_no": 10, "item_id": "FG-BRACKET", "description": "Machined Bracket",
+                    "qty": "1", "unit": "ea", "unit_price": "450.00", "line_total": "450.00"
+                }]
             })),
         ),
     )
     .await;
+    assert_eq!(st, StatusCode::CREATED, "{second}");
+    let (st, _, est_conv) = send_json(
+        &router,
+        json_req(
+            Method::POST,
+            "/api/tenants/ops-exec-co/sales/quotes/QT-EXEC-2/award",
+            Some(&owner_auth),
+            None,
+            Some(json!({ "selected_qty": 1 })),
+        ),
+    )
+    .await;
     assert_eq!(st, StatusCode::CREATED, "{est_conv}");
-    let est_so_id = est_conv["data"]["sales_order"]["id"].as_str().unwrap();
+    let est_so_id = est_conv["data"]["sales_order_record"]["id"].as_str().unwrap();
 
     let future_req_date = (chrono::Utc::now().date_naive() + chrono::Duration::days(30)).to_string();
     let (st, _, so_resched) = send_json(

@@ -1963,6 +1963,8 @@ export function MasterDataView() {
     if (tab === "work-orders") {
       return false;
     }
+    // Quotes are written and revised in Quotes or Money In, which keep their history.
+    if (tab === "quotes" && action !== "archive" && action !== "restore") return false;
     if (!isLiveServerConnected || caps.is_admin) return true;
     switch (tab) {
       case "items":

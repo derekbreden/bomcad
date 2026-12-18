@@ -261,23 +261,6 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
-    "/api/tenants/{tenant}/books/estimates/{id}/pdf": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Render a Books estimate PDF from its record */
-        get: operations["get_books_estimate_pdf"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/tenants/{tenant}/books/op/{op}": {
         parameters: {
             query?: never;
@@ -831,91 +814,6 @@ export type paths = {
         head?: never;
         /** Update a CRM sales opportunity */
         patch: operations["update_opportunity"];
-        trace?: never;
-    };
-    "/api/tenants/{tenant}/crm/quotes/{id}/accept": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Mark a quote revision as accepted */
-        post: operations["accept_quote"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/tenants/{tenant}/crm/quotes/{id}/expire": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Mark a quote revision as expired */
-        post: operations["expire_quote"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/tenants/{tenant}/crm/quotes/{id}/revise": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Create a new revision of a quote */
-        post: operations["revise_quote"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/tenants/{tenant}/crm/quotes/{id}/revisions": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get quote revision chain */
-        get: operations["get_quote_revisions"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/tenants/{tenant}/crm/quotes/{id}/send": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Mark a quote revision as sent */
-        post: operations["send_quote"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
         trace?: never;
     };
     "/api/tenants/{tenant}/crm/rmas": {
@@ -3571,23 +3469,6 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
-    "/api/tenants/{tenant}/ops/estimates/{estimate_id}/convert-to-sales-order": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Convert a Books estimate into a catalog-backed sales order */
-        post: operations["convert_estimate_to_sales_order"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/tenants/{tenant}/ops/multi-plant-stock": {
         parameters: {
             query?: never;
@@ -5095,6 +4976,23 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/tenants/{tenant}/sales/quotes/{id}/accept": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Record the customer's acceptance of a quote */
+        post: operations["accept_sales_quote"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tenants/{tenant}/sales/quotes/{id}/award": {
         parameters: {
             query?: never;
@@ -5112,6 +5010,40 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/tenants/{tenant}/sales/quotes/{id}/expire": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Close a draft or sent quote as expired */
+        post: operations["expire_sales_quote"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tenants/{tenant}/sales/quotes/{id}/invoice": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Post a quote's service work as an invoice that links to the quote */
+        post: operations["invoice_sales_quote"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tenants/{tenant}/sales/quotes/{id}/pdf": {
         parameters: {
             query?: never;
@@ -5119,10 +5051,61 @@ export type paths = {
             path?: never;
             cookie?: never;
         };
-        /** Render a persisted sales quote as a white-label PDF document */
+        /** Render a quote, or an estimate as its customer copy, as a PDF */
         get: operations["get_sales_quote_pdf"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tenants/{tenant}/sales/quotes/{id}/revise": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Revise a quote under the same number */
+        post: operations["revise_sales_quote"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tenants/{tenant}/sales/quotes/{id}/revisions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List a quote's revisions, earliest first */
+        get: operations["list_sales_quote_revisions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tenants/{tenant}/sales/quotes/{id}/send": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Record that a quote was sent */
+        post: operations["send_sales_quote"];
         delete?: never;
         options?: never;
         head?: never;
@@ -5630,18 +5613,6 @@ export type components = {
         };
         /** @enum {string} */
         ContactAction: "plan" | "reply" | "ask" | "withdraw";
-        ConvertEstimateToSalesOrderRequest: {
-            company?: string;
-            currency?: string;
-            customer_id?: string;
-            customer_name?: string;
-            customer_po?: string;
-            lines?: unknown[];
-            plant?: string;
-            requested_ship_date?: string;
-            /** Format: int32 */
-            utc_offset_minutes?: number;
-        };
         ConvertPlannedOrderRequest: {
             allow_missing_parts_override?: boolean;
             auto_release?: boolean;
@@ -5983,6 +5954,7 @@ export type components = {
         };
         CreateSalesQuoteRequest: {
             company?: string;
+            customer_document?: unknown;
             customer_id: string;
             id?: string;
             lines?: unknown[];
@@ -6508,6 +6480,21 @@ export type components = {
             qty_tolerance_pct?: unknown;
             stage_proposals?: boolean;
             vendor_id?: string;
+        };
+        InvoiceQuoteLine: {
+            description: string;
+            quantity: unknown;
+            unit_price: unknown;
+        };
+        InvoiceQuoteRequest: {
+            company?: string | null;
+            customer_document?: unknown;
+            date?: string | null;
+            due_date?: string | null;
+            invoice_id: string;
+            lines?: components["schemas"]["InvoiceQuoteLine"][] | null;
+            tax_amount?: unknown;
+            utc_offset_minutes?: number | null;
         };
         Issue: {
             assignee_id?: string | null;
@@ -7175,16 +7162,16 @@ export type components = {
             offer_key?: string | null;
             reason?: string | null;
             recipient_email?: string | null;
-            selected_qty?: (string | number) | null;
+            selected_qty?: unknown;
             utc_offset_minutes?: number | null;
         };
         QuoteLineOverrideInput: {
             description: string;
             item_id?: string | null;
-            qty: string | number;
+            qty: unknown;
             taxable?: boolean;
             unit?: string | null;
-            unit_price: string | number;
+            unit_price: unknown;
         };
         ReceivePoRequest: {
             company?: string;
@@ -7461,7 +7448,7 @@ export type components = {
             offer_key?: string | null;
             proposed_lines?: unknown[] | null;
             reason?: string | null;
-            tax_amount?: (string | number) | null;
+            tax_amount?: unknown;
             title?: string | null;
             utc_offset_minutes?: number | null;
             valid_until?: string | null;
@@ -8630,47 +8617,6 @@ export interface operations {
         };
     };
     get_books_check_pdf: {
-        parameters: {
-            query?: {
-                company?: string;
-                draw_form_guides?: boolean;
-                include_drawings?: boolean;
-                internal_draft_preview?: boolean;
-                offset_x_mm?: number;
-                offset_y_mm?: number;
-                preprinted_stock?: boolean;
-                stock?: string;
-            };
-            header?: never;
-            path: {
-                id: string;
-                tenant: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Success */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "*/*": string;
-                };
-            };
-            /** @description Canonical error envelope */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorEnvelope"];
-                };
-            };
-        };
-    };
-    get_books_estimate_pdf: {
         parameters: {
             query?: {
                 company?: string;
@@ -10271,195 +10217,6 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["UpdateOpportunityRequest"];
-            };
-        };
-        responses: {
-            /** @description Success */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
-                        data?: unknown;
-                    };
-                };
-            };
-            /** @description Canonical error envelope */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorEnvelope"];
-                };
-            };
-        };
-    };
-    accept_quote: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-                tenant: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": components["schemas"]["QuoteActionRequest"];
-            };
-        };
-        responses: {
-            /** @description Success */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
-                        data?: unknown;
-                    };
-                };
-            };
-            /** @description Canonical error envelope */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorEnvelope"];
-                };
-            };
-        };
-    };
-    expire_quote: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-                tenant: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": components["schemas"]["QuoteActionRequest"];
-            };
-        };
-        responses: {
-            /** @description Success */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
-                        data?: unknown;
-                    };
-                };
-            };
-            /** @description Canonical error envelope */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorEnvelope"];
-                };
-            };
-        };
-    };
-    revise_quote: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-                tenant: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": components["schemas"]["ReviseQuoteRequest"];
-            };
-        };
-        responses: {
-            /** @description Created */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
-                        data?: unknown;
-                    };
-                };
-            };
-            /** @description Canonical error envelope */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorEnvelope"];
-                };
-            };
-        };
-    };
-    get_quote_revisions: {
-        parameters: {
-            query?: {
-                company?: string;
-                utc_offset_minutes?: number;
-            };
-            header?: never;
-            path: {
-                id: string;
-                tenant: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Success */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
-                        data?: unknown;
-                    };
-                };
-            };
-            /** @description Canonical error envelope */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorEnvelope"];
-                };
-            };
-        };
-    };
-    send_quote: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-                tenant: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": components["schemas"]["QuoteActionRequest"];
             };
         };
         responses: {
@@ -17533,44 +17290,6 @@ export interface operations {
             };
         };
     };
-    convert_estimate_to_sales_order: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                estimate_id: string;
-                tenant: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ConvertEstimateToSalesOrderRequest"];
-            };
-        };
-        responses: {
-            /** @description Created */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
-                        data?: unknown;
-                    };
-                };
-            };
-            /** @description Canonical error envelope */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorEnvelope"];
-                };
-            };
-        };
-    };
     get_multi_plant_stock: {
         parameters: {
             query?: {
@@ -21314,6 +21033,44 @@ export interface operations {
             };
         };
     };
+    accept_sales_quote: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["QuoteActionRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
     award_sales_quote: {
         parameters: {
             query?: never;
@@ -21327,6 +21084,82 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["AwardSalesQuoteRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    expire_sales_quote: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["QuoteActionRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    invoice_sales_quote: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InvoiceQuoteRequest"];
             };
         };
         responses: {
@@ -21374,6 +21207,119 @@ export interface operations {
                 };
                 content: {
                     "*/*": string;
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    revise_sales_quote: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ReviseQuoteRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_sales_quote_revisions: {
+        parameters: {
+            query?: {
+                company?: string;
+                utc_offset_minutes?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    send_sales_quote: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["QuoteActionRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: unknown;
+                    };
                 };
             };
             /** @description Canonical error envelope */

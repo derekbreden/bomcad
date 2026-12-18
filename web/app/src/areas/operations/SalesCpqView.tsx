@@ -113,7 +113,6 @@ import { SampleBuild } from "./SampleBuild";
 import { ProductionBuild } from "./ProductionBuild";
 import { SalesQuoteReview } from "./SalesQuoteReview";
 import { readCustomerDocument } from "../books/workspaceSalesCopy";
-import { lineMinorUnits, moneyString } from "../books/receiptAmounts";
 import { inBrowserSample } from "../../lib/browserSample";
 import "./SalesQuotes.css";
 import "./SalesOrders.css";
@@ -406,19 +405,19 @@ interface ConfiguratorComponentAtpView {
 }
 
 interface QuoteRevisionEntry {
-  quote_id: string;
-  revision_number: number;
+  revision: number;
   title: string;
   quote_date: string;
   valid_until?: string | null;
   lifecycle_status: string;
   grand_total: string | null;
   option_count?: number;
-  parent_quote_id?: string | null;
-  superseded_by_quote_id?: string | null;
   sent_at?: string | null;
   accepted_at?: string | null;
   expired_at?: string | null;
+  revised_at?: string | null;
+  customer_request?: string | null;
+  reason?: string | null;
 }
 
 interface OrderRescueModalState {
@@ -446,13 +445,6 @@ function mapDepartmentToHub(raw?: string | null): "finance" | "engineering" | "o
     return "sales";
   }
   return "operations";
-}
-
-function splitQuoteBaseAndRevision(quoteId: string): { baseId: string; revNum: number } {
-  const match = /^(.*)-R(\d+)$/i.exec(quoteId.trim());
-  if (!match) return { baseId: quoteId.trim(), revNum: 1 };
-  const parsed = Number.parseInt(match[2], 10);
-  return { baseId: match[1], revNum: Number.isFinite(parsed) && parsed > 0 ? parsed : 1 };
 }
 
 function formatHubDepartmentLabel(dept?: string | null): string {
@@ -575,15 +567,15 @@ function isIsoDateStrictlyBefore(dateStr: string | null | undefined, todayIso: s
 }
 
 function getQuoteAwardBlockReason(
-  quote: { status: string; convertedSoId?: string; validUntil?: string },
+  quote: { status: string; convertedSoId?: string; invoiceId?: string; validUntil?: string },
   todayIso: string,
 ): string | null {
   const statusLower = quote.status.trim().toLowerCase();
+  if (quote.invoiceId) {
+    return "Quote is already on invoice " + quote.invoiceId;
+  }
   if (statusLower === "converted" || Boolean(quote.convertedSoId)) {
     return "Quote has already been converted to a Sales Order";
-  }
-  if (statusLower === "superseded") {
-    return "Superseded quote cannot be awarded — use the latest revision";
   }
   if (statusLower === "expired") {
     return "Expired quote cannot be awarded";
@@ -599,7 +591,6 @@ function getQuoteAwardBlockReason(
 
 function formatQuoteStatusDisplay(status: string): string {
   const lower = status.trim().toLowerCase();
-  if (lower === "superseded") return "Superseded";
   if (lower === "expired") return "Expired";
   if (lower === "declined") return "Declined";
   return formatStatusLabel(status);
@@ -1975,7 +1966,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   const [awardParts, setAwardParts] = useState<Record<number, string>>({});
   const [addAwardPart, setAddAwardPart] = useState<number | null>(null);
   const tierAward = awardQuoteTarget?.mode === "mutually_exclusive_qty_breaks";
-  const missingAwardItems = awardQuoteTarget?.source !== "sales_quote" ? [] :
+  const missingAwardItems = !awardQuoteTarget ? [] :
     tierAward && !awardQuoteTarget.lines.length
       ? [{ line_no: 10, unit: "ea", unit_price: awardQuoteTarget.qtyOptions[0]?.unitPrice, description: awardQuoteTarget.title, configuration_json: null }]
       : awardQuoteTarget.lines.filter((line) => !line.item_id && !line.configured_sku);
@@ -2383,19 +2374,6 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     retry: false,
   });
 
-  const booksEstimatesQuery = useQuery({
-    queryKey: ["books-estimates", activeTenant, activeCompany],
-    queryFn: async () => {
-      try {
-        return await bomcadApi.booksOp<unknown>(activeTenant, "books.estimates.list", { company: activeCompany });
-      } catch {
-        return { estimates: [] };
-      }
-    },
-    enabled: liveAuthenticated && workspace === "quotes",
-    retry: false,
-  });
-
   const configuratorFamiliesQuery = useQuery({
     queryKey: ["configurator-families", activeTenant, activeCompany],
     queryFn: () => bomcadApi.getConfiguratorFamilies(activeTenant, activeCompany),
@@ -2409,9 +2387,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     queryKey: ["quote-revisions", activeTenant, quoteRevisionsModalId],
     queryFn: async () =>
       (await bomcadApi.listQuoteRevisions(activeTenant, quoteRevisionsModalId!)) as unknown as {
-        base_quote_id?: string;
-        latest_revision_id?: string | null;
-        active_revision_id?: string | null;
+        revision: number;
         revisions: QuoteRevisionEntry[];
       },
     enabled: liveAuthenticated && Boolean(quoteRevisionsModalId),
@@ -4305,13 +4281,6 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         ...(validLines.length > 0 ? { lines: validLines } : {}),
       };
       const res = await bomcadApi.reviseQuote(activeTenant, reviseQuoteTarget.id, payload);
-      const revObj = (res.quote ?? res.revised_quote ?? {}) as Record<string, unknown>;
-      const revId =
-        typeof revObj.id === "string"
-          ? revObj.id
-          : typeof res.quote_id === "string"
-            ? res.quote_id
-            : "";
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["sales-quotes", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["sales-customer-360", activeTenant] }),
@@ -4319,11 +4288,10 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
       ]);
       pushToast({
         tone: "ok",
-        title: revId ? `Created revision ${revId}` : `Revised quote ${reviseQuoteTarget.id}`,
-        detail: `${reviseQuoteTarget.id} marked Superseded.`,
+        title: `Saved revision ${String(res.revision)} of ${reviseQuoteTarget.id}`,
       });
       setReviseQuoteTarget(null);
-      if (revId) setFocusedQuoteId(revId);
+      setFocusedQuoteId(reviseQuoteTarget.id);
     } catch (err) {
       reportApiError(`Revise quote ${reviseQuoteTarget.id}`, err);
     } finally {
@@ -4559,12 +4527,9 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   };
 
   /** A quote prints from its saved record: the customer's terms, address and options as recorded. */
-  const downloadSavedQuotePdf = async (quoteId: string, source: UnifiedQuoteRow["source"] = "sales_quote") => {
+  const downloadSavedQuotePdf = async (quoteId: string) => {
     try {
-      const pdf =
-        source === "books_estimate"
-          ? await bomcadApi.downloadBooksEstimatePdf(activeTenant, quoteId, { company: activeCompany })
-          : await bomcadApi.downloadSalesQuotePdf(activeTenant, quoteId, { company: activeCompany });
+      const pdf = await bomcadApi.downloadSalesQuotePdf(activeTenant, quoteId, { company: activeCompany });
       triggerBlobDownload(pdf.blob, pdf.filename);
       pushToast({ tone: "ok", title: `Downloaded ${pdf.filename}` });
     } catch (err) {
@@ -4577,64 +4542,26 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     if (savedId) await downloadSavedQuotePdf(savedId);
   };
 
-  // Unified Quotes & Books Estimates list
+  // Every quote and estimate, as the quote engine keeps them
   const unifiedQuotes = useMemo<UnifiedQuoteRow[]>(() => {
-    const byId = new Map<string, UnifiedQuoteRow>();
-    const rawSalesQuotes = quotesQuery.data?.quotes ?? [];
-
-    const maxRevByBase = new Map<string, number>();
-    for (let i = 0; i < rawSalesQuotes.length; i++) {
-      const qId = String(rawSalesQuotes[i].id ?? `QTE-${i + 1}`);
-      const { baseId, revNum } = splitQuoteBaseAndRevision(qId);
-      const prev = maxRevByBase.get(baseId) ?? 0;
-      if (revNum > prev) maxRevByBase.set(baseId, revNum);
-    }
-
     const todayIso = todayIsoDate();
-
-    for (let i = 0; i < rawSalesQuotes.length; i++) {
-      const q = rawSalesQuotes[i];
+    return (quotesQuery.data?.quotes ?? []).map((q, i) => {
       const qId = String(q.id ?? `QTE-${i + 1}`);
       const qCustId = String(q.customer_id ?? "");
-      const qTitle = String(q.title ?? qId);
-      const { baseId, revNum } = splitQuoteBaseAndRevision(qId);
       const masterStatusRaw = String(q.status ?? "").trim();
-      const masterStatusLower = masterStatusRaw.toLowerCase();
-      const lifecycleRaw =
-        typeof q.lifecycle_status === "string" ? q.lifecycle_status.trim() : "";
-      const lifecycleLower = lifecycleRaw.toLowerCase();
+      const lifecycleRaw = typeof q.lifecycle_status === "string" ? q.lifecycle_status.trim() : "";
       const rawStatus = lifecycleRaw || masterStatusRaw || "draft";
       const rawLower = rawStatus.toLowerCase();
       const convertedSoId = q.converted_so_id ? String(q.converted_so_id) : undefined;
+      const invoiceId = Array.isArray(q.converted_invoice_ids) && q.converted_invoice_ids.length
+        ? String(q.converted_invoice_ids[0]) : undefined;
       const validUntilStr = q.valid_until ? String(q.valid_until).trim() : undefined;
-      const isConverted =
-        masterStatusLower === "converted" ||
-        lifecycleLower === "converted" ||
-        Boolean(convertedSoId);
-      const isSupersededRevision =
-        rawLower === "superseded" ||
-        (rawLower === "declined" &&
-          lifecycleLower !== "expired" &&
-          (maxRevByBase.get(baseId) ?? 1) > revNum);
-      const isExpired =
-        !isConverted &&
-        !isSupersededRevision &&
-        (lifecycleLower === "expired" ||
-          rawLower === "expired" ||
-          (rawLower !== "declined" && isIsoDateStrictlyBefore(validUntilStr, todayIso)));
-      const qStatus = isSupersededRevision
-        ? "superseded"
-        : isConverted
-          ? "converted"
-          : isExpired
-            ? "expired"
-            : rawStatus;
-      const rawOpts = Array.isArray(q.qty_options)
-        ? (q.qty_options as Array<Record<string, unknown>>)
-        : [];
-      const rawLines = Array.isArray(q.lines)
-        ? (q.lines as Array<Record<string, unknown>>)
-        : [];
+      const isConverted = rawLower === "converted" || Boolean(convertedSoId) || Boolean(invoiceId);
+      const isExpired = !isConverted && (rawLower === "expired" ||
+        (rawLower !== "declined" && isIsoDateStrictlyBefore(validUntilStr, todayIso)));
+      const qStatus = isConverted ? "converted" : isExpired ? "expired" : rawStatus;
+      const rawOpts = Array.isArray(q.qty_options) ? (q.qty_options as Array<Record<string, unknown>>) : [];
+      const rawLines = Array.isArray(q.lines) ? (q.lines as Array<Record<string, unknown>>) : [];
       const qtyOptions = rawOpts.map((o) => ({
         qty: String(o.qty ?? "1"),
         unitPrice: String(o.unit_price ?? "0.00"),
@@ -4687,15 +4614,15 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         totalDisplay = formatMoney(sum);
       }
 
-      const isMirroredEstimate = qId.toUpperCase().startsWith("EST-");
-      byId.set(qId, {
+      const document = readCustomerDocument(q.customer_document);
+      return {
         id: qId,
-        source: isMirroredEstimate ? "books_estimate" : "sales_quote",
+        revision: Number(q.revision ?? 1),
         customerId: qCustId,
         customerName: q.offer_buyer ? String(q.offer_buyer) : resolveCustomerName(qCustId),
-        title: qTitle,
+        title: String(q.title ?? qId),
         date: String(q.quote_date ?? ""),
-        validUntil: q.valid_until ? String(q.valid_until) : undefined,
+        validUntil: validUntilStr,
         mode: isQtyBreak ? "mutually_exclusive_qty_breaks" : "standard_lines",
         status: qStatus,
         totalDisplay,
@@ -4705,87 +4632,19 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         tax: q.tax_amount ? String(q.tax_amount) : undefined,
         paymentDays: q.payment_terms_days != null ? Number(q.payment_terms_days) : undefined,
         offerKey: q.offer_key ? String(q.offer_key) : undefined,
-        seller: q.offer_seller ? String(q.offer_seller) : undefined,
+        seller: document?.seller ?? (q.offer_seller ? String(q.offer_seller) : undefined),
+        customerDocument: document,
         printableJob: typeof q.printable_job === "string" ? q.printable_job : undefined,
         buyerNote: q.buyer_note ? String(q.buyer_note) : undefined,
         customerRequest: q.customer_request ? String(q.customer_request) : undefined,
-        previousQuote: q.previous_quote_id ? String(q.previous_quote_id) : undefined,
-        nextQuote: q.superseded_by_quote_id ? String(q.superseded_by_quote_id) : undefined,
-        convertedSoId: q.converted_so_id ? String(q.converted_so_id) : undefined,
+        convertedSoId,
+        invoiceId,
         qtyOptions,
         lines,
         notes: q.notes ? String(q.notes) : undefined,
-      });
-    }
-
-    // Merge any Books Estimates not yet in MasterStore
-    const rawBooks = booksEstimatesQuery.data;
-    const estList: Array<Record<string, unknown>> = Array.isArray(rawBooks)
-      ? (rawBooks as Array<Record<string, unknown>>)
-      : rawBooks &&
-          typeof rawBooks === "object" &&
-          Array.isArray((rawBooks as Record<string, unknown>).estimates)
-        ? ((rawBooks as Record<string, unknown>).estimates as Array<Record<string, unknown>>)
-        : [];
-
-    for (let i = 0; i < estList.length; i++) {
-      const est = estList[i];
-      const estId = String(est.estimate_id ?? est.id ?? `EST-${i + 1}`);
-      const cid = String(est.customer_id ?? "");
-      const cname = String(est.customer_name ?? resolveCustomerName(cid));
-      const document = readCustomerDocument(est.customer_document);
-      const mirrored = byId.get(estId);
-      if (mirrored && !document) continue;
-      const rawEstLines = Array.isArray(est.lines)
-        ? (est.lines as Array<Record<string, unknown>>)
-        : [];
-      const lines = rawEstLines.map((line, index) => {
-        const quantity = String(line.quantity ?? "1");
-        const unitPrice = String(line.unit_price ?? "0.00");
-        const subtotal = document ? lineMinorUnits(quantity, unitPrice, 2) : null;
-        return {
-          line_no: (index + 1) * 10,
-          item_id: line.part_id ? String(line.part_id) : undefined,
-          description: String(line.description ?? ""),
-          qty: quantity,
-          unit: document?.units[index] ?? "ea",
-          unit_price: unitPrice,
-          line_total: subtotal === null ? undefined : moneyString(subtotal, 2),
-        };
-      });
-      const estRawStatus = String(est.status ?? "open").trim() || "open";
-      const estLower = estRawStatus.toLowerCase();
-      const estValidUntil = est.valid_until ? String(est.valid_until).trim() : undefined;
-      const estConverted = estLower === "converted" || mirrored?.status === "converted"
-        || Boolean(est.converted_invoice_id || mirrored?.convertedSoId);
-      const estExpired =
-        !estConverted &&
-        estLower !== "superseded" &&
-        estLower !== "declined" &&
-        (estLower === "expired" || isIsoDateStrictlyBefore(estValidUntil, todayIso));
-      byId.set(estId, {
-        ...mirrored,
-        id: estId,
-        source: "books_estimate",
-        customerId: cid,
-        customerName: cname,
-        title: document?.job || lines[0]?.description || `Books Estimate ${estId}`,
-        date: String(est.date ?? ""),
-        validUntil: estValidUntil,
-        mode: "standard_lines",
-        status: estConverted ? "converted" : estExpired ? "expired" : estRawStatus,
-        totalDisplay: formatMoney(String(est.total ?? est.subtotal ?? "0")),
-        notes: document?.notes,
-        tax: est.estimated_tax != null ? String(est.estimated_tax) : mirrored?.tax,
-        seller: document?.seller,
-        customerDocument: document,
-        qtyOptions: [],
-        lines,
-      });
-    }
-
-    return Array.from(byId.values());
-  }, [quotesQuery.data, booksEstimatesQuery.data, customerMap]);
+      } satisfies UnifiedQuoteRow;
+    });
+  }, [quotesQuery.data, customerMap]);
 
   const focusedQuote = unifiedQuotes.find((quote) => quote.id === focusedQuoteId);
   const corrections = useQuoteCorrections(activeTenant, activeCompany, unifiedQuotes, subtab === "quotes" && canStartSale);
@@ -4840,9 +4699,6 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
       let createdSoId = "";
       let createdWos: Record<string, unknown>[] = [];
 
-      const isMasterPersisted = (quotesQuery.data?.quotes ?? []).some(
-        (q) => String(q.id ?? "") === awardQuoteTarget.id,
-      );
       const effectiveDepositPct =
         canPostDeposit && awardDepositPct.trim() && parseDecimal(awardDepositPct) > 0
           ? awardDepositPct.trim()
@@ -4856,7 +4712,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         }
         createdSoId = sampleQuoteOrder(queryClient, activeTenant, activeCompany, awardQuoteTarget,
           awardPlant, awardCustomerPo, awardParts, awardShip);
-      } else if (isMasterPersisted) {
+      } else {
         const res = await bomcadApi.awardSalesQuote(activeTenant, awardQuoteTarget.id, {
           selected_qty:
             awardQuoteTarget.mode === "mutually_exclusive_qty_breaks"
@@ -4879,39 +4735,12 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             "",
         );
         createdWos = (res.work_orders ?? []) as Record<string, unknown>[];
-      } else {
-        // Books-only estimate not yet mirrored: route through backend estimate converter so catalog service SKUs are auto-ensured
-        const custObj = customerMap.get(awardQuoteTarget.customerId);
-        const plantId = livePlants[0]?.data?.plant_id ?? livePlants[0]?.id ?? undefined;
-        const converted = await bomcadApi.convertBooksEstimateToSalesOrder(
-          activeTenant,
-          awardQuoteTarget.id,
-          {
-            company: activeCompany,
-            plant: plantId,
-            customer_id: awardQuoteTarget.customerId || undefined,
-            customer_name: custObj?.name || undefined,
-            requested_ship_date: awardShip,
-            customer_po: awardCustomerPo.trim() || awardQuoteTarget.id,
-            lines: awardQuoteTarget.lines.map((l) => {
-              const rawSku = l.item_id?.trim() ?? "";
-              return {
-                item_id: rawSku && rawSku.toUpperCase() !== "SERVICE" ? rawSku : undefined,
-                description: l.description || awardQuoteTarget.title,
-                qty: l.qty || "1",
-                unit_price: parseDecimal(l.unit_price).toFixed(2),
-              };
-            }),
-          },
-        );
-        createdSoId = converted.sales_order?.id || "";
       }
 
       if (!inBrowserSample) await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["sales-quotes", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["sales-customer-360", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["master-quotes", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["books-estimates", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["sales-orders-readiness", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["master-work-orders", activeTenant] }),
@@ -4934,7 +4763,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         detail: [
           woToastSegment,
           awardCustomerPo.trim() ? `PO ${awardCustomerPo.trim()}` : "",
-          isMasterPersisted && effectiveDepositPct ? `${effectiveDepositPct}% deposit` : "",
+          effectiveDepositPct ? `${effectiveDepositPct}% deposit` : "",
         ]
           .filter(Boolean)
           .join(" · "),
@@ -8472,6 +8301,11 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               canReviseEstimate={liveAuthenticated && !caps.is_agent &&
                 (caps.can_write_sales || caps.can_post_invoice || caps.can_post_journal)}
               canOrder={canStartSale && (isLiveServerConnected || inBrowserSample) && !getQuoteAwardBlockReason(focusedQuote, todayIsoDate())}
+              canInvoice={isLiveServerConnected && !caps.is_agent && (caps.can_post_invoice || caps.can_post_journal)}
+              onOpenInvoice={(id) => {
+                emitNavHints({ "bomcad.books.focusInvoiceId": id });
+                navigate("books.money-in");
+              }}
               canCreateItem={inBrowserSample || canEditCatalog}
               kinds={kinds}
               busy={quoteLifecycleBusyId === focusedQuote.id}
@@ -11288,7 +11122,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               </select>
             </div>
           )}
-          {awardQuoteTarget?.source === "sales_quote" && (awardPlant || livePlants.length > 0) && (
+          {awardQuoteTarget && (awardPlant || livePlants.length > 0) && (
             <div className="field" style={{ gridColumn: "1 / -1" }}>
               <label htmlFor="award-plant">Fulfillment plant</label>
               <select id="award-plant" className="select" required disabled={Boolean(routedPlant)} value={awardPlant} onChange={(e) => setAwardPlant(e.target.value)}>
@@ -11318,7 +11152,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             />
           </div>
 
-          {!inBrowserSample && awardQuoteTarget?.source === "sales_quote" && <>
+          {!inBrowserSample && awardQuoteTarget && <>
           {canPostDeposit ? (
             <div className="field">
               <label htmlFor="award-deposit">Customer Deposit (%)</label>
@@ -12275,8 +12109,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         variant="modal"
         width="lg"
         testId="quote-revisions-modal"
-        title={`Quote Revision History — ${quoteRevisionsQuery.data?.base_quote_id ?? quoteRevisionsModalId ?? ""}`}
-        subtitle="Chronological revision lineage and lifecycle transitions."
+        title={`Revisions of ${quoteRevisionsModalId ?? ""}`}
       >
         {quoteRevisionsQuery.isLoading ? (
           <div className="cell-muted" style={{ fontSize: "var(--text-sm)" }}>
@@ -12291,13 +12124,12 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             <table className="data-table stack-on-phone">
               <thead>
                 <tr>
-                  <th>Quote #</th>
-                  <th>Rev</th>
+                  <th>Revision</th>
                   <th>Date</th>
                   <th>Valid Until</th>
                   <th className="align-right">Total</th>
                   <th>Status</th>
-                  <th>Superseded By</th>
+                  <th>Customer request</th>
                 </tr>
               </thead>
               <tbody>
@@ -12305,13 +12137,12 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                   const revStatusLower = String(rev.lifecycle_status ?? "").trim().toLowerCase();
                   const revExpired =
                     revStatusLower === "expired" ||
-                    (revStatusLower !== "converted" &&
-                      revStatusLower !== "superseded" &&
-                      revStatusLower !== "declined" &&
+                    (!["converted", "revised", "declined"].includes(revStatusLower) &&
                       isIsoDateStrictlyBefore(rev.valid_until, todayIsoDate()));
                   const revDisplayStatus = revExpired
                     ? "Expired"
-                    : formatQuoteStatusDisplay(rev.lifecycle_status);
+                    : revStatusLower === "revised" ? (rev.revised_at ? "Revised " + formatShortDate(rev.revised_at.slice(0, 10), true) : "Revised")
+                      : formatQuoteStatusDisplay(rev.lifecycle_status);
                   const revSignalTone =
                     revStatusLower === "converted"
                       ? "ok"
@@ -12323,9 +12154,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                             ? "err"
                             : "neutral";
                   return (
-                    <tr key={rev.quote_id} style={{ cursor: "default" }}>
-                      <td className="mono" style={{ fontWeight: 700 }}>{rev.quote_id}</td>
-                      <td data-label="Rev" className="mono">R{rev.revision_number}</td>
+                    <tr key={rev.revision} style={{ cursor: "default" }}>
+                      <td className="mono" style={{ fontWeight: 700 }}>{rev.revision}</td>
                       <td data-label="Date" className="mono date-cell">{rev.quote_date}</td>
                       <td data-label="Valid Until" className="mono date-cell">{rev.valid_until || "—"}</td>
                       <td data-label="Total" className="r num money">{rev.grand_total == null ? rev.option_count + " quantities" : formatMoney(rev.grand_total)}</td>
@@ -12335,7 +12165,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                           <span>{revDisplayStatus}</span>
                         </span>
                       </td>
-                      <td data-label="Superseded By" className="mono cell-muted">{rev.superseded_by_quote_id || "—"}</td>
+                      <td data-label="Customer request" className="cell-muted">{rev.customer_request || rev.reason || "—"}</td>
                     </tr>
                   );
                 })}

@@ -164,7 +164,7 @@ export function comparisons(order: SalesOrderRecord, history: History) {
     o.currency === order.currency && o.customer_id === order.customer_id && o.status !== "cancelled")
     .sort((a, b) => rank(b) - rank(a) || b.order_date.localeCompare(a.order_date) || b.id.localeCompare(a.id))
     .map(other => ({ key: "order/" + other.id, order: other }));
-  const quotes = history.quotes.filter(q => q.customerId === order.customer_id && q.source === "sales_quote" &&
+  const quotes = history.quotes.filter(q => q.customerId === order.customer_id &&
     order.currency === "USD" && (q.lines.length || q.qtyOptions.length))
     .sort((a, b) => Number(b.id === quoteId) - Number(a.id === quoteId) || b.date.localeCompare(a.date) || b.id.localeCompare(a.id))
     .flatMap(quote => {

@@ -9,7 +9,7 @@ use bomcad_books::{
     BooksWorkspace, PaperReconcileHistoryRequest, PaperReconcileStatusRequest,
     bank_statement_document, build_voucher_check_doc, build_voucher_check_docs,
     company_branding_from_workspace,
-    de_opt_decimal_flex, list_accounts, paper_reconcile_history, render_estimate_pdf,
+    de_opt_decimal_flex, list_accounts, paper_reconcile_history,
 };
 use bomcad_docs_pdf::{
     CheckStubLine, VoucherCheckDoc, VoucherCheckRenderOptions, render_bank_recon_pdf,
@@ -232,20 +232,6 @@ pub fn render_books_check_by_id(
     let bytes = render_voucher_check_pdf_with_options(&doc, &opts)
         .map_err(|e| DocsError::Validation(format!("voucher check PDF rendering failed: {e}")))?;
     Ok(pdf_artifact(bytes, &format!("check-{}", doc.check_number)))
-}
-
-/// Prints a Books estimate from its record.
-pub fn render_books_estimate_by_id(
-    db: &Arc<TenantDb>,
-    tenant_dir: &Path,
-    caller: DocsCaller<'_>,
-    estimate_id: &str,
-    query: &HydratedPdfQuery,
-) -> DocsResult<PdfArtifact> {
-    let company = resolve_and_enforce_read(db, caller, query.company.as_deref())?;
-    let ws = open_books_workspace(db, tenant_dir, &company)?;
-    let (filename, bytes) = render_estimate_pdf(&ws, estimate_id)?;
-    Ok(pdf_artifact(bytes, &filename))
 }
 
 pub fn render_bank_reconciliation(

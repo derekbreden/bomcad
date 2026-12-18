@@ -30,7 +30,6 @@ const BOOKS_FINANCE_KEY_ROOTS = [
   "finance-dimension-pnl",
   "books-overview-statements",
   "books-invoices",
-  "books-estimates",
   "books-deposits",
   "books-bills",
   "books-statements",

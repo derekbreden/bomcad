@@ -697,7 +697,6 @@ fn is_readonly_api_request(method: &Method, api_path: &str) -> bool {
                     | "books.cash.plan"
                     | "books.builds.list"
                     | "books.stock.list"
-                    | "books.estimates.list"
                     | "books.shipments.list"
                     | "books.invoices.list"
                     | "books.statements.list"

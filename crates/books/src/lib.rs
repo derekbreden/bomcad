@@ -32,10 +32,7 @@ pub use checks::*;
 pub use crm_service::*;
 pub use dispatch::{dispatch_json, dispatch_json_with_workspace, is_read_only_books_op};
 pub use export_zip::*;
-pub use pdf::{
-    company_branding_from_workspace, is_live_payment_url, render_domestic_invoice_pdf,
-    render_estimate_pdf,
-};
+pub use pdf::{company_branding_from_workspace, is_live_payment_url, render_domestic_invoice_pdf};
 pub use purchasing::*;
 pub use receipts::*;
 pub use reports::*;

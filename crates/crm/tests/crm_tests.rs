@@ -6,8 +6,8 @@ use bomcad_crm::{
     CreateBlanketOrderRequest, CreateBlanketReleaseRequest, CreateOpportunityRequest,
     CreateRmaLineInput, CreateRmaRequest, CrmContext, CrmEngine, FlexAddressInput,
     IssueCreditMemoRequest, ListFollowUpsQuery, ListOpportunitiesQuery, MemberInfo,
-    QuoteActionRequest, QuoteLineOverrideInput, ReceiveRmaLineInput, ReceiveRmaRequest,
-    ReviseQuoteRequest, UpdateActivityRequest, UpdateOpportunityRequest, UpsertShipToRequest,
+    ReceiveRmaLineInput, ReceiveRmaRequest, UpdateActivityRequest, UpdateOpportunityRequest,
+    UpsertShipToRequest,
 };
 use bomcad_erp_core::{Actor, CompanyCode, ErpError, Role};
 use bomcad_ledger::StockLedger;
@@ -157,7 +157,7 @@ fn an_undated_estimate_request_stays_in_follow_ups_until_completed() {
 }
 
 #[test]
-fn crm_end_to_end_opportunities_activities_accounts_blankets_quotes_and_rmas() {
+fn crm_end_to_end_opportunities_activities_accounts_blankets_and_rmas() {
     let (db, dir) = seed_tenant();
     let members = vec![
         member("u-shari", "Shari Chen", "shari@volt.test", Role::SalesRep, true),
@@ -429,50 +429,7 @@ fn crm_end_to_end_opportunities_activities_accounts_blankets_quotes_and_rmas() {
         Err(ErpError::Validation(_))
     ));
 
-    // 5. Quote revision lifecycle: Draft -> Revise (R1 superseded, R2 draft) -> Send -> Accept.
-    let rev = CrmEngine::revise_quote(
-        &db,
-        &ctx,
-        "QT-1001",
-        ReviseQuoteRequest {
-            company: Some("US01".into()),
-            lines: Some(vec![QuoteLineOverrideInput {
-                item_id: Some("PART-VALVE-01".into()),
-                description: "High-Pressure Check Valve (Rev B)".into(),
-                qty: Decimal::new(10, 0),
-                unit: Some("ea".into()),
-                unit_price: Decimal::new(115, 0),
-                taxable: false,
-            }]),
-            reason: Some("Volume discount".into()),
-            ..Default::default()
-        },
-    )
-    .expect("revise quote");
-    let r2_id = rev["quote"]["id"].as_str().expect("r2 id").to_string();
-    assert_eq!(r2_id, "QT-1001-R2");
-
-    let sent = CrmEngine::send_quote(
-        &db,
-        &ctx,
-        &r2_id,
-        QuoteActionRequest {
-            recipient_email: Some("orders@midwestpump.test".into()),
-            ..Default::default()
-        },
-    )
-    .expect("send r2");
-    assert_eq!(sent["lifecycle_status"], "sent");
-
-    let accepted = CrmEngine::accept_quote(&db, &ctx, &r2_id, QuoteActionRequest::default())
-        .expect("accept r2");
-    assert_eq!(accepted["lifecycle_status"], "accepted");
-
-    let chain = CrmEngine::get_quote_revisions(&db, &ctx, &r2_id, Some("US01"), None).expect("revisions");
-    assert_eq!(chain["total"], 2);
-    assert_eq!(chain["active_revision_id"], "QT-1001-R2");
-
-    // 6. RMA: Authorize -> Receive into StockLedger Quarantine -> Post AR Credit Memo GL Journal.
+    // 5. RMA: Authorize -> Receive into StockLedger Quarantine -> Post AR Credit Memo GL Journal.
     let rma = CrmEngine::create_rma(
         &db,
         &ctx,

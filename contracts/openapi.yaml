@@ -846,29 +846,6 @@ components:
         - ask
         - withdraw
       type: string
-    ConvertEstimateToSalesOrderRequest:
-      properties:
-        company:
-          type: string
-        currency:
-          type: string
-        customer_id:
-          type: string
-        customer_name:
-          type: string
-        customer_po:
-          type: string
-        lines:
-          items: {}
-          type: array
-        plant:
-          type: string
-        requested_ship_date:
-          type: string
-        utc_offset_minutes:
-          format: int32
-          type: integer
-      type: object
     ConvertPlannedOrderRequest:
       properties:
         allow_missing_parts_override:
@@ -1734,6 +1711,7 @@ components:
       properties:
         company:
           type: string
+        customer_document: {}
         customer_id:
           type: string
         id:
@@ -3071,6 +3049,51 @@ components:
           type: boolean
         vendor_id:
           type: string
+      type: object
+    InvoiceQuoteLine:
+      properties:
+        description:
+          type: string
+        quantity: {}
+        unit_price: {}
+      required:
+        - description
+        - quantity
+        - unit_price
+      type: object
+    InvoiceQuoteRequest:
+      properties:
+        company:
+          anyOf:
+            - type: string
+            - type: "null"
+        customer_document: {}
+        date:
+          anyOf:
+            - format: date
+              type: string
+            - type: "null"
+        due_date:
+          anyOf:
+            - format: date
+              type: string
+            - type: "null"
+        invoice_id:
+          type: string
+        lines:
+          anyOf:
+            - items:
+                $ref: "#/components/schemas/InvoiceQuoteLine"
+              type: array
+            - type: "null"
+        tax_amount: {}
+        utc_offset_minutes:
+          anyOf:
+            - format: int32
+              type: integer
+            - type: "null"
+      required:
+        - invoice_id
       type: object
     Issue:
       properties:
@@ -4818,12 +4841,7 @@ components:
           anyOf:
             - type: string
             - type: "null"
-        selected_qty:
-          anyOf:
-            - oneOf:
-                - type: string
-                - type: number
-            - type: "null"
+        selected_qty: {}
         utc_offset_minutes:
           anyOf:
             - format: int32
@@ -4838,20 +4856,14 @@ components:
           anyOf:
             - type: string
             - type: "null"
-        qty:
-          oneOf:
-            - type: string
-            - type: number
+        qty: {}
         taxable:
           type: boolean
         unit:
           anyOf:
             - type: string
             - type: "null"
-        unit_price:
-          oneOf:
-            - type: string
-            - type: number
+        unit_price: {}
       required:
         - description
         - qty
@@ -5570,12 +5582,7 @@ components:
           anyOf:
             - type: string
             - type: "null"
-        tax_amount:
-          anyOf:
-            - oneOf:
-                - type: string
-                - type: number
-            - type: "null"
+        tax_amount: {}
         title:
           anyOf:
             - type: string
@@ -7802,87 +7809,6 @@ paths:
         kind: tenant
         permissions:
           - read_all
-  /api/tenants/{tenant}/books/estimates/{id}/pdf:
-    get:
-      operationId: get_books_estimate_pdf
-      parameters:
-        - in: path
-          name: tenant
-          required: true
-          schema:
-            type: string
-        - in: path
-          name: id
-          required: true
-          schema:
-            type: string
-        - in: query
-          name: company
-          required: false
-          schema:
-            type: string
-        - in: query
-          name: internal_draft_preview
-          required: false
-          schema:
-            type: boolean
-        - in: query
-          name: include_drawings
-          required: false
-          schema:
-            type: boolean
-        - in: query
-          name: preprinted_stock
-          required: false
-          schema:
-            type: boolean
-        - in: query
-          name: stock
-          required: false
-          schema:
-            type: string
-        - in: query
-          name: draw_form_guides
-          required: false
-          schema:
-            type: boolean
-        - in: query
-          name: offset_x_mm
-          required: false
-          schema:
-            format: double
-            type: number
-        - in: query
-          name: offset_y_mm
-          required: false
-          schema:
-            format: double
-            type: number
-      responses:
-        "200":
-          content:
-            "*/*":
-              schema:
-                format: binary
-                type: string
-          description: Success
-        default:
-          content:
-            "application/json":
-              schema:
-                $ref: "#/components/schemas/ApiErrorEnvelope"
-          description: Canonical error envelope
-      security:
-        - cookieAuth: []
-        - bearerAuth: []
-      summary: Render a Books estimate PDF from its record
-      tags:
-        - docs
-      x-bomcad-access:
-        allow_agent: true
-        kind: tenant
-        permissions:
-          - read_all
   /api/tenants/{tenant}/books/op/{op}:
     post:
       operationId: execute_books_op
@@ -9887,256 +9813,6 @@ paths:
         - cookieAuth: []
         - bearerAuth: []
       summary: Update a CRM sales opportunity
-      tags:
-        - crm
-      x-bomcad-access:
-        allow_agent: false
-        kind: tenant
-        permissions:
-          - write_sales
-          - admin
-  /api/tenants/{tenant}/crm/quotes/{id}/accept:
-    post:
-      operationId: accept_quote
-      parameters:
-        - in: path
-          name: tenant
-          required: true
-          schema:
-            type: string
-        - in: path
-          name: id
-          required: true
-          schema:
-            type: string
-      requestBody:
-        content:
-          "application/json":
-            schema:
-              $ref: "#/components/schemas/QuoteActionRequest"
-        required: false
-      responses:
-        "200":
-          content:
-            "application/json":
-              schema:
-                allOf:
-                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
-                  - properties:
-                      data: {}
-                    type: object
-          description: Success
-        default:
-          content:
-            "application/json":
-              schema:
-                $ref: "#/components/schemas/ApiErrorEnvelope"
-          description: Canonical error envelope
-      security:
-        - cookieAuth: []
-        - bearerAuth: []
-      summary: Mark a quote revision as accepted
-      tags:
-        - crm
-      x-bomcad-access:
-        allow_agent: false
-        kind: tenant
-        permissions:
-          - write_sales
-          - admin
-  /api/tenants/{tenant}/crm/quotes/{id}/expire:
-    post:
-      operationId: expire_quote
-      parameters:
-        - in: path
-          name: tenant
-          required: true
-          schema:
-            type: string
-        - in: path
-          name: id
-          required: true
-          schema:
-            type: string
-      requestBody:
-        content:
-          "application/json":
-            schema:
-              $ref: "#/components/schemas/QuoteActionRequest"
-        required: false
-      responses:
-        "200":
-          content:
-            "application/json":
-              schema:
-                allOf:
-                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
-                  - properties:
-                      data: {}
-                    type: object
-          description: Success
-        default:
-          content:
-            "application/json":
-              schema:
-                $ref: "#/components/schemas/ApiErrorEnvelope"
-          description: Canonical error envelope
-      security:
-        - cookieAuth: []
-        - bearerAuth: []
-      summary: Mark a quote revision as expired
-      tags:
-        - crm
-      x-bomcad-access:
-        allow_agent: false
-        kind: tenant
-        permissions:
-          - write_sales
-          - admin
-  /api/tenants/{tenant}/crm/quotes/{id}/revise:
-    post:
-      operationId: revise_quote
-      parameters:
-        - in: path
-          name: tenant
-          required: true
-          schema:
-            type: string
-        - in: path
-          name: id
-          required: true
-          schema:
-            type: string
-      requestBody:
-        content:
-          "application/json":
-            schema:
-              $ref: "#/components/schemas/ReviseQuoteRequest"
-        required: false
-      responses:
-        "201":
-          content:
-            "application/json":
-              schema:
-                allOf:
-                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
-                  - properties:
-                      data: {}
-                    type: object
-          description: Created
-        default:
-          content:
-            "application/json":
-              schema:
-                $ref: "#/components/schemas/ApiErrorEnvelope"
-          description: Canonical error envelope
-      security:
-        - cookieAuth: []
-        - bearerAuth: []
-      summary: Create a new revision of a quote
-      tags:
-        - crm
-      x-bomcad-access:
-        allow_agent: false
-        kind: tenant
-        permissions:
-          - write_sales
-          - configure_quote
-          - admin
-  /api/tenants/{tenant}/crm/quotes/{id}/revisions:
-    get:
-      operationId: get_quote_revisions
-      parameters:
-        - in: path
-          name: tenant
-          required: true
-          schema:
-            type: string
-        - in: path
-          name: id
-          required: true
-          schema:
-            type: string
-        - in: query
-          name: company
-          required: false
-          schema:
-            type: string
-        - in: query
-          name: utc_offset_minutes
-          required: false
-          schema:
-            format: int32
-            type: integer
-      responses:
-        "200":
-          content:
-            "application/json":
-              schema:
-                allOf:
-                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
-                  - properties:
-                      data: {}
-                    type: object
-          description: Success
-        default:
-          content:
-            "application/json":
-              schema:
-                $ref: "#/components/schemas/ApiErrorEnvelope"
-          description: Canonical error envelope
-      security:
-        - cookieAuth: []
-        - bearerAuth: []
-      summary: Get quote revision chain
-      tags:
-        - crm
-      x-bomcad-access:
-        allow_agent: true
-        kind: tenant
-        permissions:
-          - read_all
-  /api/tenants/{tenant}/crm/quotes/{id}/send:
-    post:
-      operationId: send_quote
-      parameters:
-        - in: path
-          name: tenant
-          required: true
-          schema:
-            type: string
-        - in: path
-          name: id
-          required: true
-          schema:
-            type: string
-      requestBody:
-        content:
-          "application/json":
-            schema:
-              $ref: "#/components/schemas/QuoteActionRequest"
-        required: false
-      responses:
-        "200":
-          content:
-            "application/json":
-              schema:
-                allOf:
-                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
-                  - properties:
-                      data: {}
-                    type: object
-          description: Success
-        default:
-          content:
-            "application/json":
-              schema:
-                $ref: "#/components/schemas/ApiErrorEnvelope"
-          description: Canonical error envelope
-      security:
-        - cookieAuth: []
-        - bearerAuth: []
-      summary: Mark a quote revision as sent
       tags:
         - crm
       x-bomcad-access:
@@ -19687,56 +19363,6 @@ paths:
         kind: tenant
         permissions:
           - read_all
-  /api/tenants/{tenant}/ops/estimates/{estimate_id}/convert-to-sales-order:
-    post:
-      operationId: convert_estimate_to_sales_order
-      parameters:
-        - in: path
-          name: tenant
-          required: true
-          schema:
-            type: string
-        - in: path
-          name: estimate_id
-          required: true
-          schema:
-            type: string
-      requestBody:
-        content:
-          "application/json":
-            schema:
-              $ref: "#/components/schemas/ConvertEstimateToSalesOrderRequest"
-        required: true
-      responses:
-        "201":
-          content:
-            "application/json":
-              schema:
-                allOf:
-                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
-                  - properties:
-                      data: {}
-                    type: object
-          description: Created
-        default:
-          content:
-            "application/json":
-              schema:
-                $ref: "#/components/schemas/ApiErrorEnvelope"
-          description: Canonical error envelope
-      security:
-        - cookieAuth: []
-        - bearerAuth: []
-      summary: Convert a Books estimate into a catalog-backed sales order
-      tags:
-        - sales
-      x-bomcad-access:
-        allow_agent: false
-        kind: tenant
-        permissions:
-          - write_sales
-          - manage_finance_master
-          - manage_master_data
   /api/tenants/{tenant}/ops/multi-plant-stock:
     get:
       operationId: get_multi_plant_stock
@@ -24722,6 +24348,56 @@ paths:
           - configure_quote
           - manage_finance_master
           - manage_master_data
+  /api/tenants/{tenant}/sales/quotes/{id}/accept:
+    post:
+      operationId: accept_sales_quote
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/QuoteActionRequest"
+        required: false
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: "Record the customer's acceptance of a quote"
+      tags:
+        - sales
+      x-bomcad-access:
+        allow_agent: false
+        kind: tenant
+        permissions:
+          - write_sales
+          - manage_finance_master
+          - manage_master_data
   /api/tenants/{tenant}/sales/quotes/{id}/award:
     post:
       operationId: award_sales_quote
@@ -24772,6 +24448,105 @@ paths:
           - write_sales
           - manage_finance_master
           - manage_master_data
+  /api/tenants/{tenant}/sales/quotes/{id}/expire:
+    post:
+      operationId: expire_sales_quote
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/QuoteActionRequest"
+        required: false
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Close a draft or sent quote as expired
+      tags:
+        - sales
+      x-bomcad-access:
+        allow_agent: false
+        kind: tenant
+        permissions:
+          - write_sales
+          - manage_finance_master
+          - manage_master_data
+  /api/tenants/{tenant}/sales/quotes/{id}/invoice:
+    post:
+      operationId: invoice_sales_quote
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/InvoiceQuoteRequest"
+        required: true
+      responses:
+        "201":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Created
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: "Post a quote's service work as an invoice that links to the quote"
+      tags:
+        - sales
+      x-bomcad-access:
+        allow_agent: false
+        kind: tenant
+        permissions:
+          - post_invoice
+          - post_journal
   /api/tenants/{tenant}/sales/quotes/{id}/pdf:
     get:
       operationId: get_sales_quote_pdf
@@ -24814,7 +24589,7 @@ paths:
       security:
         - cookieAuth: []
         - bearerAuth: []
-      summary: Render a persisted sales quote as a white-label PDF document
+      summary: "Render a quote, or an estimate as its customer copy, as a PDF"
       tags:
         - sales
       x-bomcad-access:
@@ -24822,6 +24597,160 @@ paths:
         kind: tenant
         permissions:
           - read_all
+  /api/tenants/{tenant}/sales/quotes/{id}/revise:
+    post:
+      operationId: revise_sales_quote
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/ReviseQuoteRequest"
+        required: false
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Revise a quote under the same number
+      tags:
+        - sales
+      x-bomcad-access:
+        allow_agent: false
+        kind: tenant
+        permissions:
+          - write_sales
+          - configure_quote
+          - manage_finance_master
+          - manage_master_data
+  /api/tenants/{tenant}/sales/quotes/{id}/revisions:
+    get:
+      operationId: list_sales_quote_revisions
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: company
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: utc_offset_minutes
+          required: false
+          schema:
+            format: int32
+            type: integer
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: "List a quote's revisions, earliest first"
+      tags:
+        - sales
+      x-bomcad-access:
+        allow_agent: true
+        kind: tenant
+        permissions:
+          - read_all
+  /api/tenants/{tenant}/sales/quotes/{id}/send:
+    post:
+      operationId: send_sales_quote
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/QuoteActionRequest"
+        required: false
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Record that a quote was sent
+      tags:
+        - sales
+      x-bomcad-access:
+        allow_agent: false
+        kind: tenant
+        permissions:
+          - write_sales
+          - manage_finance_master
+          - manage_master_data
   /api/tenants/{tenant}/tokens:
     get:
       operationId: list_tokens

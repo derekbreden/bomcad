@@ -1926,32 +1926,22 @@ export const bomcadApi = {
       `/tenants/${encodeURIComponent(tenant)}/sales/quotes/${encodeURIComponent(id)}/award`,
       { method: "POST", body: withLocalDay(payload) },
     ),
-  convertBooksEstimateToSalesOrder: (
+  /** Bills a quote's service work: one invoice that links to the quote and carries its copy. */
+  invoiceSalesQuote: (
     tenant: string,
-    estimateId: string,
+    id: string,
     payload: {
       company?: string;
-      plant?: string;
-      customer_id?: string;
-      customer_name?: string;
-      currency?: string;
-      requested_ship_date?: string;
-      customer_po?: string;
-      lines: Array<{
-        item_id?: string;
-        description: string;
-        qty: string | number;
-        unit_price: string | number;
-      }>;
+      invoice_id: string;
+      date?: string;
+      due_date?: string;
+      lines?: Array<{ description: string; quantity: string; unit_price: string }>;
+      tax_amount?: string;
+      customer_document?: Record<string, unknown>;
     },
   ) =>
-    apiRequest<{
-      sales_order: SalesOrderRecord;
-      sales_order_record?: SalesOrderRecord;
-      service_item_id?: string | null;
-      estimate_id?: string;
-    }>(
-      `/tenants/${encodeURIComponent(tenant)}/ops/estimates/${encodeURIComponent(estimateId)}/convert-to-sales-order`,
+    apiRequest<{ quote: Record<string, unknown>; invoice: Record<string, unknown> }>(
+      `/tenants/${encodeURIComponent(tenant)}/sales/quotes/${encodeURIComponent(id)}/invoice`,
       { method: "POST", body: withLocalDay(payload) },
     ),
   downloadSalesQuotePdf: (tenant: string, id: string, query?: { company?: string }) =>
@@ -2090,12 +2080,6 @@ export const bomcadApi = {
         },
         accept: "application/pdf",
       },
-    ),
-  /** An estimate as the customer receives it, from its record in Books. */
-  downloadBooksEstimatePdf: (tenant: string, estimateId: string, query?: { company?: string }) =>
-    apiDownloadBinary(
-      `/tenants/${encodeURIComponent(tenant)}/books/estimates/${encodeURIComponent(estimateId)}/pdf`,
-      { method: "GET", query, accept: "application/pdf" },
     ),
   /** A VOID specimen to hold over check stock and set the printer's offsets. */
   downloadCheckAlignmentTestPdf: (
@@ -3034,30 +3018,30 @@ export const bomcadApi = {
 
   listQuoteRevisions: (tenant: string, quoteId: string) =>
     apiRequest<Record<string, unknown>>(
-      `/tenants/${encodeURIComponent(tenant)}/crm/quotes/${encodeURIComponent(quoteId)}/revisions`, { query: withLocalDay() },
+      `/tenants/${encodeURIComponent(tenant)}/sales/quotes/${encodeURIComponent(quoteId)}/revisions`, { query: withLocalDay() },
     ),
 
   reviseQuote: (tenant: string, quoteId: string, payload?: Record<string, unknown>) =>
     apiRequest<Record<string, unknown>>(
-      `/tenants/${encodeURIComponent(tenant)}/crm/quotes/${encodeURIComponent(quoteId)}/revise`,
+      `/tenants/${encodeURIComponent(tenant)}/sales/quotes/${encodeURIComponent(quoteId)}/revise`,
       { method: "POST", body: withLocalDay(payload) },
     ),
 
   sendQuote: (tenant: string, quoteId: string, payload?: Record<string, unknown>) =>
     apiRequest<Record<string, unknown>>(
-      `/tenants/${encodeURIComponent(tenant)}/crm/quotes/${encodeURIComponent(quoteId)}/send`,
+      `/tenants/${encodeURIComponent(tenant)}/sales/quotes/${encodeURIComponent(quoteId)}/send`,
       { method: "POST", body: withLocalDay(payload) },
     ),
 
   acceptQuote: (tenant: string, quoteId: string, payload?: Record<string, unknown>) =>
     apiRequest<Record<string, unknown>>(
-      `/tenants/${encodeURIComponent(tenant)}/crm/quotes/${encodeURIComponent(quoteId)}/accept`,
+      `/tenants/${encodeURIComponent(tenant)}/sales/quotes/${encodeURIComponent(quoteId)}/accept`,
       { method: "POST", body: withLocalDay(payload) },
     ),
 
   expireQuote: (tenant: string, quoteId: string, payload?: Record<string, unknown>) =>
     apiRequest<Record<string, unknown>>(
-      `/tenants/${encodeURIComponent(tenant)}/crm/quotes/${encodeURIComponent(quoteId)}/expire`,
+      `/tenants/${encodeURIComponent(tenant)}/sales/quotes/${encodeURIComponent(quoteId)}/expire`,
       { method: "POST", body: withLocalDay(payload) },
     ),
 

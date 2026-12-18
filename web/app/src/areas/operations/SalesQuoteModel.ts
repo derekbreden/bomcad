@@ -15,7 +15,8 @@ export type SalesItem = Partial<Pick<ItemRecord, "kind">> & Pick<ItemRecord, "id
 
 export interface UnifiedQuoteRow {
   id: string;
-  source: "sales_quote" | "books_estimate";
+  /** Revisions keep the quote's number and count up from 1. */
+  revision: number;
   customerId: string;
   customerName: string;
   title: string;
@@ -25,6 +26,8 @@ export interface UnifiedQuoteRow {
   status: string;
   totalDisplay: string;
   convertedSoId?: string;
+  /** The invoice that billed the quote's service work. */
+  invoiceId?: string;
   customerPo?: string;
   sentByMe?: boolean;
   qtyOptions: Array<{ qty: string; unitPrice: string; setupFee: string; totalPrice: string; label?: string; leadDays?: number; selected?: boolean; batch?: QuoteLineRecord }>;
@@ -53,8 +56,6 @@ export interface UnifiedQuoteRow {
   printableJob?: string;
   customerRequest?: string;
   buyerNote?: string;
-  previousQuote?: string;
-  nextQuote?: string;
 }
 
 export const VALID_UNITS = unitOptions.map(option => option.value);

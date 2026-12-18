@@ -46,6 +46,8 @@ interface EditorProps {
   onCancel: () => void;
   onConfigure: () => void;
   onSaved: (id: string) => void;
+  /** The save button's words where the quote is saved without opening it, such as Money In. */
+  saveLabel?: string;
 }
 
 function validForMonth() {
@@ -74,7 +76,7 @@ function RepeatEditor(props: EditorProps & {repeat: SalesOrderRecord}) {
   return <QuoteForm {...props} history={history}/>;
 }
 
-function QuoteForm({ tenant, company, source, study: draft, batches, original, request: estimate, repeat, reply, live, service, canAddItems, customers: savedCustomers, items: savedItems, onCancel, onConfigure, onSaved, history }: EditorProps & {history?: PriorOrder}) {
+function QuoteForm({ tenant, company, source, study: draft, batches, original, request: estimate, repeat, reply, live, service, canAddItems, customers: savedCustomers, items: savedItems, onCancel, onConfigure, onSaved, saveLabel, history }: EditorProps & {history?: PriorOrder}) {
   const serviceEstimate = service && source === "blank" && !repeat && !reply;
   const needsSellerName = serviceEstimate && inBrowserSample && !live;
   const queryClient = useQueryClient();
@@ -508,7 +510,7 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
         </>}
         {error && <p role="alert">{error}</p>}
         <button type="submit" className="btn btn-primary" data-testid="save-standard-quote-btn" disabled={saving || !!issue}>
-          {saving ? "Saving…" : reply ? "Save revised draft" : original ? "Save corrected draft" : live ? "Save and review" : serviceEstimate ? "Review estimate" : "Review sample quote"} <ArrowRight size={14}/>
+          {saving ? "Saving…" : reply ? "Save revised draft" : original ? "Save corrected draft" : saveLabel ?? (live ? "Save and review" : serviceEstimate ? "Review estimate" : "Review sample quote")} <ArrowRight size={14}/>
         </button>
         {issue && <small className="sq-issue">{issue}</small>}
         <button type="button" className="btn-link" disabled={saving} onClick={onCancel}>Cancel</button>

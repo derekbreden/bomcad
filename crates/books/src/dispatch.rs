@@ -40,10 +40,10 @@ use crate::banking::{
     suggest_statement_categorizations, unmatch_statement_line, upsert_payee_rule,
 };
 use crate::builds_sales::{
-    CreateEstimateV2Request, CreateInvoiceV4Request, RecordBuildV2Request,
+    CreateInvoiceV4Request, RecordBuildV2Request,
     RecordCustomerCreditV3Request, RecordCustomerPaymentV2Request, create_customer_invoice_v4,
-    create_estimate, create_payment_link, list_builds, list_customer_deposits,
-    list_customer_invoices, list_estimates, list_shipments, list_stock, record_build,
+    create_payment_link, list_builds, list_customer_deposits,
+    list_customer_invoices, list_shipments, list_stock, record_build,
     record_customer_credit_v3, record_customer_deposit, record_customer_payment,
     record_processor_payout, record_warranty_rma_exchange, recognize_customer_deposit, ship_goods,
 };
@@ -100,7 +100,6 @@ pub fn is_read_only_books_op(op: &str) -> bool {
             | "books.bills.list"
             | "books.builds.list"
             | "books.stock.list"
-            | "books.estimates.list"
             | "books.shipments.list"
             | "books.invoices.pdf"
             | "books.invoices.list"
@@ -276,10 +275,6 @@ pub fn dispatch_json_with_workspace(
             let as_of = opt_date(&params, "as_of")?.unwrap_or(NaiveDate::MAX);
             to_val(list_stock(ws, as_of)?)
         }
-        "books.estimates.create" => post_ws(ws, &params, |ws, r: CreateEstimateV2Request| {
-            create_estimate(ws, r)
-        }),
-        "books.estimates.list" => to_val(list_estimates(ws)?),
         "books.shipments.record" => post_ws(ws, &params, ship_goods),
         "books.shipments.list" => to_val(list_shipments(ws)?),
         "books.invoices.create" => {

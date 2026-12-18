@@ -24,13 +24,15 @@ use bomcad_books::{
     AccountingBasis, BooksWorkspace, DEFAULT_CREW_HOURLY_RATE, DEFAULT_SERVICE_MILEAGE_RATE,
     compute_1099_summary, dimension_profit_and_loss, financial_statements,
     job_profitability_report, job_profitability_report_with_rates, list_customer_invoices,
-    list_estimates, list_payee_rules, list_recurring_routes, list_statement_lines, list_stock,
+    list_payee_rules, list_recurring_routes, list_statement_lines, list_stock,
     list_vendor_bills, load_accounts_catalog, owner_dashboard, suggest_statement_categorizations,
 };
 use bomcad_erp_core::contracts::{DeepLink, WorkspaceArea};
 use bomcad_erp_core::{CompanyCode, ErpError, EventFilter, EventStore, Unit};
 use bomcad_ledger::{InventoryClass, StockLedger, UnifiedStockPositionView};
-use bomcad_master::{BusinessProfile, CompanyRecord, EntityKind, ListQuery, MasterStore};
+use bomcad_master::{
+    BusinessProfile, CompanyRecord, EntityKind, ListQuery, MasterStore, QuoteEstimateRecord,
+};
 use bomcad_mcp::ToolResult;
 use bomcad_platform_db::{ProposalRow, TENANT_DB_FILENAME, TenantDb};
 use chrono::{Datelike, NaiveDate, Utc};
@@ -1105,27 +1107,32 @@ pub(crate) fn books_invoices(tools: &Tools, arguments: &Map<String, Value>) -> O
         })
         .collect();
 
-    let estimates = if include_estimates {
-        let all_est = list_estimates(&resolved.ws).map_err(|e| {
-            ToolResult::error(
-                format!("failed listing estimates/quotes: {e}"),
-                "Check the Books vault estimates log.",
-            )
-        })?;
-        all_est
-            .into_iter()
-            .filter(|est| {
-                customer_filter.is_none_or(|c| {
-                    est.customer_id.eq_ignore_ascii_case(c)
-                        || est
-                            .customer_name
-                            .to_ascii_lowercase()
-                            .contains(&c.to_ascii_lowercase())
-                })
+    let estimates: Vec<QuoteEstimateRecord> = match resolved.ws.tenant_db() {
+        Some(db) if include_estimates => db
+            .with_reader(|conn| {
+                MasterStore::list::<QuoteEstimateRecord>(
+                    conn,
+                    &ListQuery {
+                        company: Some(resolved.company.as_str().to_string()),
+                        limit: Some(500),
+                        ..Default::default()
+                    },
+                )
             })
-            .collect()
-    } else {
-        Vec::new()
+            .map_err(|e| {
+                ToolResult::error(
+                    format!("failed listing quotes and estimates: {e}"),
+                    "Check the company's quotes.",
+                )
+            })?
+            .items
+            .into_iter()
+            .map(|stored| stored.data)
+            .filter(|quote| {
+                customer_filter.is_none_or(|c| quote.customer_id.as_str().eq_ignore_ascii_case(c))
+            })
+            .collect(),
+        _ => Vec::new(),
     };
 
     let link = DeepLink::new(

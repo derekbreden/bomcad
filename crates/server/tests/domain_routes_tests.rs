@@ -258,15 +258,16 @@ async fn end_to_end_escalations_and_crm_http_workflows_with_openapi_validation()
         &router,
         json_req(
             Method::POST,
-            "/api/tenants/volt/crm/quotes/QT-1/revise",
+            "/api/tenants/volt/sales/quotes/QT-1/revise",
             Some(&sales_tok),
             None,
-            None,
+            Some(json!({ "company": "US01" })),
         ),
     )
     .await;
-    assert_eq!(st, StatusCode::CREATED, "{rev}");
-    assert_eq!(rev["data"]["quote"]["id"], "QT-1-R2");
+    assert_eq!(st, StatusCode::OK, "{rev}");
+    assert_eq!(rev["data"]["quote"]["id"], "QT-1");
+    assert_eq!(rev["data"]["quote"]["revision"], 2);
 
     let (st, _, rma) = send_json(
         &router,

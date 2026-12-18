@@ -1,7 +1,7 @@
 use axum::http::{HeaderName, StatusCode};
 use bomcad_docs::commercial::{
     BankReconciliationPdfRequest, BatchVoucherCheckPdfRequest, CheckAlignmentTestRequest,
-    render_bank_reconciliation, render_books_check_by_id, render_books_estimate_by_id,
+    render_bank_reconciliation, render_books_check_by_id,
     render_check_alignment_test, render_checks_batch,
 };
 use bomcad_docs::compliance::{
@@ -204,17 +204,6 @@ pub async fn get_books_check_pdf(
     let tenant_dir = ctx.tenant_dir()?;
     with_docs_caller(&ctx, |caller| {
         render_books_check_by_id(&ctx.db, &tenant_dir, caller, &path.id, &query)
-    })
-}
-
-pub async fn get_books_estimate_pdf(
-    ctx: TenantContext,
-    PathParams(path): PathParams<DocumentIdPath>,
-    QueryParams(query): QueryParams<HydratedPdfQuery>,
-) -> Result<BinaryReply, ApiError> {
-    let tenant_dir = ctx.tenant_dir()?;
-    with_docs_caller(&ctx, |caller| {
-        render_books_estimate_by_id(&ctx.db, &tenant_dir, caller, &path.id, &query)
     })
 }
 
