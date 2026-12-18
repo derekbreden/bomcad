@@ -52,10 +52,15 @@ test("one order runs from quote to payment in an empty company, asking each thin
     await button("Save materials", build).click();
     await expect(build).toContainText("12 needed · 8 available");
     await expect(build).toContainText("4 short");
-    await build.getByLabel("Supplier").fill("Miller Metals");
-    await expect(build.getByLabel("Price each")).toHaveValue("9.25");
+    await expect(build).toContainText("$9.25 each");
+    await button("Buy 4…", build).click();
+    const drawer = page.getByTestId("new-po-modal");
+    await expect(drawer.getByLabel("Supplier", { exact: true })).toBeFocused();
+    await page.keyboard.type("Miller Metals");
+    await expect(drawer.getByLabel("Unit Cost (USD)")).toHaveValue("9.25");
+    await expect(drawer.getByRole("button", { name: /^WO-/ })).toBeVisible();
     await page.screenshot({ path: info.outputPath("needs.png") });
-    await button("Buy 4", build).click();
+    await button("Issue Purchase Order", drawer).click();
     await expect(build).toContainText("4 incoming");
     await expect(build).toContainText("Miller Metals");
     const purchase = await build.getByRole("button", { name: /^PO-/ }).innerText();
@@ -101,11 +106,13 @@ test("one order runs from quote to payment in an empty company, asking each thin
     await accept("RI-4502");
     await page.getByRole("button", { name: "Create sales and work orders" }).click();
     await expect(build).toContainText("12 short");
-    await expect(build.getByLabel("Supplier")).toHaveValue("Miller Metals");
-    await expect(build.getByLabel("Price each")).toHaveValue("9.25");
+    await expect(build).toContainText("Miller Metals · $9.25 each · $111.00");
     await expect(build.getByLabel("On hand")).toHaveCount(0);
     await expect(page.getByTestId("sales-order-detail-panel")).not.toContainText("Shipping address is missing");
     await page.screenshot({ path: info.outputPath("again.png") });
+    await button("Buy 12", build).click();
+    await expect(build).toContainText("12 incoming");
+    await expect(page.getByTestId("new-po-modal")).toHaveCount(0);
   } finally {
     await server.stop();
   }

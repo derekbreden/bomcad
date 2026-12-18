@@ -147,6 +147,7 @@ import type {
   PcMarsMigrationRequest,
   PostEcoCommentRequest,
   PurchaseOrderPdfRequest,
+  PurchaseOrderRecord,
   PushEcoToWorkOrdersRequest,
   PushEcoToWorkOrdersResponse,
   QualityCapaDto,
@@ -2764,7 +2765,7 @@ export const bomcadApi = {
     ),
 
   createProcurePurchaseOrder: (tenant: string, payload: Record<string, unknown>) =>
-    apiRequest<Record<string, unknown>>(
+    apiRequest<{ record: PurchaseOrderRecord }>(
       `/tenants/${encodeURIComponent(tenant)}/procure/purchase-orders`,
       { method: "POST", body: payload },
     ),

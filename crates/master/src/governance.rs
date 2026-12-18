@@ -11,9 +11,8 @@ use thiserror::Error;
 use crate::schema::has_master_schema;
 use crate::store::{ListQuery, MasterStore};
 use crate::types::{
-    BomRecord, CustomerRecord, EntityKind, ItemRecord, MasterEntity, PurchaseOrderRecord,
-    PurchaseOrderStatus, RoutingRecord, SalesOrderLineRecord, SalesOrderRecord, SalesOrderStatus,
-    WorkOrderRecord, WorkOrderStatus,
+    BomRecord, CustomerRecord, EntityKind, ItemRecord, MasterEntity, RoutingRecord,
+    SalesOrderLineRecord, SalesOrderRecord, SalesOrderStatus, WorkOrderRecord, WorkOrderStatus,
 };
 
 /// Live shop-floor WIP state projected from the operations engine for master-data integrity checks.
@@ -164,19 +163,11 @@ pub fn permissions_for_master_kind(
             Permission::ManageFinanceMaster,
             Permission::ManageMasterData,
         ],
-        EntityKind::PurchaseOrder => match action {
-            MasterWriteAction::Create | MasterWriteAction::Update => &[
-                Permission::ManageProcurementMaster,
-                Permission::ApprovePo,
-                Permission::EditPlanningParams,
-                Permission::ManageMasterData,
-            ],
-            MasterWriteAction::Archive | MasterWriteAction::Restore => &[
-                Permission::ManageProcurementMaster,
-                Permission::ApprovePo,
-                Permission::ManageMasterData,
-            ],
-        },
+        EntityKind::PurchaseOrder => &[
+            Permission::ManageProcurementMaster,
+            Permission::ApprovePo,
+            Permission::ManageMasterData,
+        ],
         EntityKind::Customer | EntityKind::QuoteEstimate | EntityKind::SalesOrder => &[
             Permission::WriteSales,
             Permission::ManageFinanceMaster,
@@ -310,13 +301,6 @@ fn has_finance_or_admin_control(actor: &Actor) -> bool {
             || actor.has_permission(Permission::Admin))
 }
 
-fn has_procurement_po_issue_control(actor: &Actor) -> bool {
-    !is_agent_actor(actor)
-        && (actor.has_permission(Permission::ApprovePo)
-            || actor.has_permission(Permission::ManageProcurementMaster)
-            || actor.has_permission(Permission::ManageMasterData))
-}
-
 fn is_planner_only_item_editor(actor: &Actor) -> bool {
     !is_agent_actor(actor)
         && actor.has_permission(Permission::EditPlanningParams)
@@ -328,11 +312,6 @@ fn is_planner_only_item_editor(actor: &Actor) -> bool {
 
 fn norm_opt_control(v: &Option<String>) -> Option<&str> {
     v.as_deref().map(str::trim).filter(|s| !s.is_empty())
-}
-
-fn is_non_stock_po_category(raw: &str) -> bool {
-    let norm = raw.trim().to_ascii_lowercase();
-    matches!(norm.as_str(), "non_stock" | "n" | "service" | "d")
 }
 
 /// Checks whether an item's plant-specific or global material status (`MMSTA`) blocks `action`
@@ -635,26 +614,6 @@ pub(crate) fn validate_master_create_governance(
                     return Err(MasterError::Forbidden(
                         "Finance or Admin permission is required to set sales order credit_status, delivery_block, or billing_block.".into(),
                     ));
-                }
-            }
-        }
-        EntityKind::PurchaseOrder => {
-            if let Ok(po) = serde_json::from_value::<PurchaseOrderRecord>(payload.clone()) {
-                if !has_procurement_po_issue_control(actor) && po.status != PurchaseOrderStatus::Draft
-                {
-                    return Err(MasterError::Forbidden(
-                        "Buyer approval is required to issue a purchase order; planners may only create draft purchase orders.".into(),
-                    ));
-                }
-                for line in &po.lines {
-                    if !is_non_stock_po_category(&line.item_category) {
-                        check_item_mmsta_block_db(
-                            db,
-                            line.item_id.as_str(),
-                            po.plant_id.as_str(),
-                            "PO",
-                        )?;
-                    }
                 }
             }
         }
@@ -1438,26 +1397,6 @@ pub(crate) fn validate_master_update_governance(
                         ));
                     }
                     validate_sales_order_shipped_lines(cur, &incoming)?;
-                }
-            }
-        }
-        EntityKind::PurchaseOrder if !has_procurement_po_issue_control(actor) => {
-            if let Ok(incoming) = serde_json::from_value::<PurchaseOrderRecord>(payload.clone()) {
-                if incoming.status != PurchaseOrderStatus::Draft {
-                    return Err(MasterError::Forbidden(
-                        "Buyer approval is required to issue a purchase order; planners may only edit draft purchase orders.".into(),
-                    ));
-                }
-                if let Some(existing) = db.with_reader(|conn| {
-                    if !has_master_schema(conn)? {
-                        return Ok(None);
-                    }
-                    MasterStore::get::<PurchaseOrderRecord>(conn, path_id)
-                })? && existing.data.status != PurchaseOrderStatus::Draft
-                {
-                    return Err(MasterError::Forbidden(
-                        "Buyer approval is required to modify an issued or closed purchase order.".into(),
-                    ));
                 }
             }
         }

@@ -26,6 +26,7 @@ use crate::{PoLine, PoLineUpdate, PoStatus, PurchaseOrder, PurchaseOrderUpdate};
 use super::{
     PERMS_PO_DRAFT_OR_EXPEDITE, ProcureCaller, ProcureOutcome, ProcureServiceError,
     ProcureServiceResult, default_unit_ea, ensure_po_in_event_store, lookup_po_scope_readonly,
+    next_po_id,
 };
 
 #[derive(Debug, Deserialize)]
@@ -73,6 +74,9 @@ pub struct CreatePoRequest {
     pub order_date: Option<String>,
     #[serde(default)]
     pub expected_date: Option<String>,
+    /// When the parts are needed; the expected delivery when omitted.
+    #[serde(default)]
+    pub required_date: Option<String>,
     #[serde(default)]
     pub currency: Option<String>,
     #[serde(default)]
@@ -219,12 +223,11 @@ pub fn create_po(
     let order_date = parse_date_opt(req.order_date.as_deref(), "order_date")?
         .unwrap_or_else(|| Utc::now().date_naive());
     let expected_date = parse_date_opt(req.expected_date.as_deref(), "expected_date")?;
+    let required_date =
+        parse_date_opt(req.required_date.as_deref(), "required_date")?.or(expected_date);
     let po_id = match req.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(explicit) => explicit.to_string(),
-        None => {
-            let seq = db.next_sequence(&format!("PO-{}", company.as_str()))?;
-            format!("PO-{}-{seq:04}", order_date.format("%Y"))
-        }
+        None => next_po_id(db, &company, order_date)?,
     };
 
     let mut po_lines = Vec::with_capacity(req.lines.len());
@@ -374,7 +377,7 @@ pub fn create_po(
         },
         lines: master_lines,
         landed_cost_charges: Vec::new(),
-        required_date: expected_date,
+        required_date,
         vendor_confirmed_date: None,
         vendor_ack_status: None,
         carrier: None,
@@ -1201,6 +1204,7 @@ mod tests {
                 vendor_id: "V-STEEL".into(),
                 order_date: Some("2026-06-01".into()),
                 expected_date: Some("2026-06-12".into()),
+                required_date: None,
                 currency: Some("USD".into()),
                 status: Some("issued".into()),
                 is_subcontract: false,
@@ -1348,6 +1352,7 @@ mod tests {
                 vendor_id: "V-STEEL".into(),
                 order_date: Some("2026-06-01".into()),
                 expected_date: Some(expected.into()),
+                required_date: None,
                 currency: Some("USD".into()),
                 status: Some("issued".into()),
                 is_subcontract: false,
@@ -1427,6 +1432,7 @@ mod tests {
                     vendor_id: vendor.into(),
                     order_date: Some("2026-12-16".into()),
                     expected_date: None,
+                    required_date: None,
                     currency: None,
                     status: Some(status.into()),
                     is_subcontract: false,
@@ -1495,6 +1501,137 @@ mod tests {
             kept(),
             (Some("V-MILLER".into()), vec!["9.75 from 1".into(), "8.5 from 50".into()])
         );
+    }
+
+    /// A draft for 40 bars from V-STEEL at P100, expected June 8.
+    fn draft_request(id: Option<&str>, needed: Option<&str>) -> CreatePoRequest {
+        CreatePoRequest {
+            id: id.map(Into::into),
+            company: Some("US01".into()),
+            plant_id: Some("P100".into()),
+            vendor_id: "V-STEEL".into(),
+            order_date: Some("2026-06-01".into()),
+            expected_date: Some("2026-06-08".into()),
+            required_date: needed.map(Into::into),
+            currency: None,
+            status: Some("draft".into()),
+            is_subcontract: false,
+            parent_wo_id: None,
+            lines: vec![CreatePoLineInput {
+                line_no: None,
+                item_id: "BAR-4140".into(),
+                description: None,
+                unit_cost: FlexDec::Str("25.00".into()),
+                unit: "ea".into(),
+                qty_ordered: FlexDec::Int(40),
+                require_mtr_cert: false,
+                item_category: None,
+                expense_account: None,
+                cost_center: None,
+                vendor_promise_date: None,
+                work_order_id: None,
+                wbs_id: None,
+                required_date: needed.map(Into::into),
+            }],
+        }
+    }
+
+    #[test]
+    fn an_order_keeps_when_its_parts_are_needed_apart_from_their_expected_delivery() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        let actor = Actor::system_admin("buyer-1");
+        let caller = ProcureCaller {
+            actor: &actor,
+            display_name: "Buyer One",
+            is_agent: false,
+        };
+        seed_procure_master(&db, &co);
+        let order = |id: &str, needed: Option<&str>| {
+            create_po(&db, caller, draft_request(Some(id), needed)).expect("create PO");
+            db.with_reader(|c| MasterStore::get::<PurchaseOrderRecord>(c, id))
+                .unwrap()
+                .unwrap()
+                .data
+        };
+
+        let needed = order("PO-NEEDED", Some("2026-06-15"));
+        assert_eq!(needed.expected_date, Some(d(2026, 6, 8)));
+        assert_eq!(needed.required_date, Some(d(2026, 6, 15)));
+        assert_eq!(needed.lines[0].required_date, Some(d(2026, 6, 15)));
+        assert_eq!(needed.lines[0].vendor_promise_date, Some(d(2026, 6, 8)));
+        assert_eq!(order("PO-EXPECTED", None).required_date, Some(d(2026, 6, 8)));
+    }
+
+    #[test]
+    fn an_order_takes_the_next_number_no_order_has() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        let actor = Actor::system_admin("buyer-1");
+        let caller = ProcureCaller {
+            actor: &actor,
+            display_name: "Buyer One",
+            is_agent: false,
+        };
+        seed_procure_master(&db, &co);
+        create_po(&db, caller, draft_request(Some("PO-2026-0001"), None)).expect("numbered by hand");
+        let next = |db: &TenantDb| {
+            create_po(db, caller, draft_request(None, None)).expect("numbered by the company").data
+                ["record"]["id"]
+                .clone()
+        };
+        assert_eq!(next(&db), json!("PO-2026-0002"));
+        assert_eq!(next(&db), json!("PO-2026-0003"));
+    }
+
+    #[test]
+    fn an_order_refuses_a_part_blocked_for_buying_and_leaves_issuing_to_buyers() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        seed_procure_master(&db, &co);
+        db.with_writer_tx(|tx| {
+            let blocked: ItemRecord = serde_json::from_value(json!({
+                "id": "BOLT-M6", "company": "US01", "sku": "BOLT-M6", "name": "M6 hex bolt",
+                "kind": "purchased", "base_unit": "ea", "standard_unit_cost_6dp": "0.25",
+                "default_sell_price": "0.50", "material_status": "01 - Blocked for procurement",
+            }))
+            .expect("item");
+            MasterStore::create(tx, &blocked)?;
+            Ok(())
+        })
+        .expect("seed a blocked part");
+        let buyer = Actor::system_admin("buyer-1");
+        let planner = Actor {
+            roles: vec![bomcad_erp_core::Role::Planner],
+            ..Actor::system_admin("planner-1")
+        };
+        let buying = ProcureCaller {
+            actor: &buyer,
+            display_name: "Buyer One",
+            is_agent: false,
+        };
+        let planning = ProcureCaller {
+            actor: &planner,
+            display_name: "Planner One",
+            is_agent: false,
+        };
+
+        let mut bolts = draft_request(None, None);
+        bolts.lines[0].item_id = "BOLT-M6".into();
+        let refused = create_po(&db, buying, bolts);
+        assert!(
+            matches!(&refused, Err(ProcureServiceError::Validation(m)) if m.contains("blocked for purchasing")),
+            "{refused:?}"
+        );
+        let issued = CreatePoRequest {
+            status: Some("issued".into()),
+            ..draft_request(None, None)
+        };
+        assert!(matches!(
+            create_po(&db, planning, issued),
+            Err(ProcureServiceError::Erp(ErpError::Unauthorized { .. }))
+        ));
+        create_po(&db, planning, draft_request(None, None)).expect("a planner's draft");
     }
 
     #[test]

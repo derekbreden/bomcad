@@ -37,6 +37,13 @@ export function partNumber(name: string) {
   return name.toUpperCase().replace(/[^A-Z0-9]+/g, "-").slice(0, 40).replace(/^-|-$/g, "");
 }
 
+/** The code itself, or the first of code-2, code-3… that `taken` (given lowercase) does not claim. */
+export function unused(base: string, taken: (code: string) => boolean) {
+  let code = base;
+  for (let n = 2; taken(code.toLowerCase()); n++) code = `${base}-${n}`;
+  return code;
+}
+
 function positionName(row: StockPositionRow) {
   return [row.storageLocation, row.lotId && "Lot " + row.lotId, row.serialNo && "Serial " + row.serialNo].filter(Boolean).join(" · ");
 }

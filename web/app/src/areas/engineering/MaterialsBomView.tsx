@@ -22,14 +22,12 @@ import type {
   VendorRecord,
 } from "../../types/domain";
 import type { MultiPlantPartDto } from "../operations/InventoryRemnantsView";
+import { NewPurchaseOrder } from "../operations/purchasing/NewPurchaseOrder";
+import { ordersBySupplier, type PurchaseOrderStart } from "../operations/purchasing/orderDraft";
 import { ChangeStudy, changeableLines, monitorMountExample } from "./ChangeStudy";
 import { BuildQueue } from "./BuildQueue";
 import "./bomEditor.css";
 import { buildPlan, componentUsage, coveredAssemblies, materialCost, materialQty, standardCost, type BomExplosionLine, type PartStock, type PlantStock } from "./buildPlan";
-
-function formatCost(unitCost: number | null, qty = 1) {
-  return unitCost === null ? "Pending" : formatMoney(unitCost * qty);
-}
 
 function priced(line: BomExplosionLine): line is BomExplosionLine & { unitCost: number } {
   return line.unitCost !== null;
@@ -132,11 +130,6 @@ function newBomLine(index: number): BomLineRecord {
   return { component_item_id: "", qty_per: "1", unit: "ea", operation_seq: (index + 1) * 10 };
 }
 
-function normalizeRustUnit(raw: string | undefined): string {
-  const lower = (raw ?? "ea").trim().toLowerCase();
-  return VALID_RUST_UNITS.has(lower) ? lower : "ea";
-}
-
 export function MaterialsBomView() {
   const queryClient = useQueryClient();
   const caps = useCapabilities();
@@ -159,8 +152,6 @@ export function MaterialsBomView() {
   const canEditBom = !inBrowserSample && (!isLiveServerConnected || caps.can_edit_engineering_master);
   const canCreatePo =
     !isLiveServerConnected || caps.can_create_draft_po || caps.can_manage_procurement;
-  const canIssuePoDirectly =
-    !isLiveServerConnected || caps.can_approve_po || caps.can_manage_procurement;
   const canRunAnalyzer =
     !isLiveServerConnected ||
     caps.can_write_draft ||
@@ -173,13 +164,9 @@ export function MaterialsBomView() {
   const [bomSelectionTouched, setBomSelectionTouched] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [study, setStudy] = useState<{ tenant: string; bomId?: string; component?: string; mountExample?: boolean }>();
-  const [poModalOpen, setPoModalOpen] = useState(false);
+  const [ordering, setOrdering] = useState<PurchaseOrderStart[]>([]);
   const [queueTenant, setQueueTenant] = useState("");
   const queueOpen = !!queueTenant && queueTenant === activeTenant;
-  const [poVendorId, setPoVendorId] = useState("");
-  const [poExpectedDate, setPoExpectedDate] = useState(() => todayIsoDate(14));
-  const [poSaveAsDraft, setPoSaveAsDraft] = useState(!canIssuePoDirectly);
-  const [creatingPo, setCreatingPo] = useState(false);
   const [runningAnalyzer, setRunningAnalyzer] = useState(false);
   const [proposalSummary, setProposalSummary] = useState("");
 
@@ -491,108 +478,22 @@ export function MaterialsBomView() {
     }
   };
 
-  const handleCreateShortagePo = async () => {
-    if (buyShortageLines.length === 0) {
-      pushToast({
-        tone: "info",
-        title: "No purchased shortage lines to order",
-        detail:
-          makeShortageLines.length > 0
-            ? `Short parts are made in-house and need a work order: ${makeShortageLines.map((l) => l.id).join(", ")}.`
-            : "All purchased BOM components are covered by available stock.",
-      });
-      setPoModalOpen(false);
-      return;
-    }
-    if (!buyShortageLines.every(priced)) return;
-    if (!isLiveServerConnected) {
-      pushToast({
-        tone: "info",
-        title: `Preview shortage PO (${countOf(buyShortageLines.length, "purchased line")})`,
-        detail: `Total purchased shortage value ${formatCost(buyShortageValue)}. Connect to your Bomcad workspace to save this draft PO.`,
-      });
-      setPoModalOpen(false);
-      return;
-    }
-    if (!liveAuthenticated) {
-      pushToast({
-        tone: "info",
-        title: "Sign in required",
-        detail: "Sign in to create a draft purchase order.",
-      });
-      return;
-    }
-
-    const vendorId = poVendorId.trim();
-    const selectedVendor = liveVendors.find((v) => v.id === vendorId);
-    if (!selectedVendor) {
-      pushToast({ tone: "warn", title: "Choose a supplier for this order." });
-      return;
-    }
-    const poCurrency = selectedVendor.currency?.trim().toUpperCase() || "USD";
-    const effectiveDraft = !canIssuePoDirectly || poSaveAsDraft;
-    const poStatus = effectiveDraft ? "draft" : "issued";
-    const expectedDate = poExpectedDate || todayIsoDate(14);
-    // Each component is ordered into the plant that consumes it.
-    const linesByPlant = new Map<string, typeof buyShortageLines>();
-    for (const line of buyShortageLines) {
-      const plantId = line.plantId || bomPlantId || defaultPlantId;
-      linesByPlant.set(plantId, [...(linesByPlant.get(plantId) ?? []), line]);
-    }
-    const stamp = Date.now().toString().slice(-6);
-    const payloads = Array.from(linesByPlant.entries()).map(([plantId, plantLines]) => ({
-      id: linesByPlant.size > 1 ? `PO-BOM-${stamp}-${plantId}` : `PO-BOM-${stamp}`,
-      company: activeCompany,
-      plant_id: plantId,
-      vendor_id: vendorId,
-      order_date: todayIsoDate(),
-      expected_date: expectedDate,
-      required_date: expectedDate,
-      currency: poCurrency,
-      status: poStatus,
-      lines: plantLines.map((l, idx) => ({
-        line_no: idx + 1,
-        item_id: l.id,
-        description: l.name,
-        unit_cost: l.unitCost.toFixed(6),
-        unit: normalizeRustUnit(l.unit),
-        qty_ordered: String(l.moqRoundedOrderQty || l.shortageQty),
-        required_date: expectedDate,
-      })),
-    }));
-    setCreatingPo(true);
-    try {
-      for (const payload of payloads) {
-        if (caps.can_manage_procurement) {
-          await bomcadApi.createMaster(activeTenant, "purchase-orders", payload);
-        } else {
-          await bomcadApi.createProcurePurchaseOrder(activeTenant, payload);
-        }
-      }
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "purchase-orders"] }),
-        queryClient.invalidateQueries({ queryKey: ["ops-multi-plant-stock", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["mrp-md04", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["mrp-md07", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
-      ]);
-      const poIds = payloads.map((p) => p.id).join(", ");
-      pushToast({
-        tone: "ok",
-        title: effectiveDraft ? `Saved draft ${poIds}` : `Issued ${poIds}`,
-        detail: `${countOf(buyShortageLines.length, "purchased line")} for vendor ${vendorId}${
-          makeShortageLines.length > 0
-            ? ` · made in-house, not ordered: ${makeShortageLines.map((l) => l.id).join(", ")}`
-            : ""
-        }`,
-      });
-      setPoModalOpen(false);
-    } catch (err) {
-      reportApiError("Create shortage PO", err);
-    } finally {
-      setCreatingPo(false);
-    }
-  };
+  const byPlant = new Map<string, typeof buyShortageLines>();
+  for (const line of buyShortageLines) {
+    const plant = line.plantId || bomPlantId || defaultPlantId;
+    byPlant.set(plant, [...(byPlant.get(plant) ?? []), line]);
+  }
+  /** One purchase order for each plant the short purchased parts are used in and each supplier they are usually bought from. */
+  const shortageOrders = Array.from(byPlant, ([plant, plantLines]) => ordersBySupplier({
+    plant,
+    lines: plantLines.map((line) => ({
+      item_id: line.id,
+      description: line.name,
+      qty: line.moqRoundedOrderQty || line.shortageQty,
+      unit: line.unit,
+      unit_cost: line.unitCost === null ? undefined : String(line.unitCost),
+    })),
+  }, liveItems)).flat();
 
   const startEco = (partId: string, fromRev?: string) => {
     if (partId) setSelectedPartId(partId);
@@ -1076,14 +977,13 @@ export function MaterialsBomView() {
                   type="button"
                   className="btn btn-primary"
                   data-testid="create-shortage-po-btn"
-                  onClick={() => {
-                    if (!canIssuePoDirectly) setPoSaveAsDraft(true);
-                    setPoVendorId("");
-                    setPoModalOpen(true);
-                  }}
+                  onClick={() => setOrdering(shortageOrders)}
                 >
                   <ShoppingCart size={13} />
-                  <span>Order {countOf(buyShortageLines.length, "short part")}</span>
+                  <span>
+                    Order {countOf(buyShortageLines.length, "short part")}
+                    {shortageOrders.length > 1 && ` · ${countOf(shortageOrders.length, "supplier")}`}
+                  </span>
                 </button>
               )}
             </div>
@@ -1280,136 +1180,12 @@ export function MaterialsBomView() {
         )}
       </div>
 
-      {/* Create Shortage PO Drawer (Purchased / Buy components only) */}
-      <DrawerModal
-        open={poModalOpen}
-        onClose={() => setPoModalOpen(false)}
-        title="Create Shortage Purchase Order"
-        subtitle={`${countOf(buyShortageLines.length, "purchased line")} short for ${countOf(buildQty, "unit")}`}
-        variant="drawer"
-        width="md"
-        testId="create-shortage-po-drawer"
-        footer={
-          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-            <button type="button" className="btn" onClick={() => setPoModalOpen(false)}>
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              data-testid="confirm-create-shortage-po-btn"
-              disabled={creatingPo || buyShortageLines.length === 0 || buyShortageValue === null || (isLiveServerConnected && !poVendorId)}
-              onClick={() => void handleCreateShortagePo()}
-            >
-              <ShoppingCart size={13} />
-              <span>
-                {creatingPo
-                  ? "Creating PO…"
-                  : poSaveAsDraft
-                    ? "Save draft PO"
-                    : "Issue PO"}
-              </span>
-            </button>
-          </div>
-        }
-      >
-        <div className="form-grid" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          {makeShortageLines.length > 0 && (
-            <div className="banner banner-info" data-testid="make-shortage-skip-note">
-              <span>
-                Made in-house, so not on this order:{" "}
-                <span className="mono">{makeShortageLines.map((l) => l.id).join(", ")}</span>
-              </span>
-            </div>
-          )}
-
-          <label className="form-field">
-            <span>Supplier</span>
-            <select
-              className="select"
-              value={poVendorId}
-              onChange={(e) => setPoVendorId(e.target.value)}
-            >
-              <option value="">
-                {vendorsQuery.isLoading ? "Loading suppliers…" : liveVendors.length ? "Choose a supplier" : "No suppliers available"}
-              </option>
-              {liveVendors.map((v) => (
-                <option key={v.id} value={v.id}>
-                  {v.code || v.id} — {v.name}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <label className="form-field">
-            <span>Expected Delivery Date</span>
-            <input
-              type="date"
-              className="input mono"
-              value={poExpectedDate}
-              onChange={(e) => setPoExpectedDate(e.target.value)}
-            />
-          </label>
-
-          <label
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 8,
-              fontSize: "var(--text-sm)",
-              cursor: canIssuePoDirectly ? "pointer" : "not-allowed",
-            }}
-          >
-            <input
-              type="checkbox"
-              data-testid="shortage-po-save-draft-checkbox"
-              checked={!canIssuePoDirectly || poSaveAsDraft}
-              disabled={!canIssuePoDirectly}
-              onChange={(e) => setPoSaveAsDraft(e.target.checked)}
-            />
-            <span>
-              <strong>Save as Draft</strong> — hold PO in Draft instead of issuing immediately into {showSapCodes ? "MD04" : "active"} supply
-            </span>
-          </label>
-
-          <div className="table-wrap">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Purchased Part</th>
-                  <th>Plant</th>
-                  <th className="align-right">Order Qty</th>
-                  <th className="align-right">Unit Cost</th>
-                  <th className="align-right">Line Total</th>
-                </tr>
-              </thead>
-              <tbody>
-                {buyShortageLines.map((l) => {
-                  const qty = l.moqRoundedOrderQty || l.shortageQty;
-                  return (
-                    <tr key={l.key}>
-                      <td>
-                        <div className="mono" style={{ fontWeight: 650 }}>{l.id}</div>
-                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                          {l.name}
-                        </div>
-                      </td>
-                      <td className="mono">{l.plantId || bomPlantId || defaultPlantId}</td>
-                      <td className="align-right mono num">{qty} {l.unit}</td>
-                      <td className="align-right money">
-                        {l.unitCost === null ? (
-                          <button type="button" className="btn-link" onClick={() => openMasterItem(l)}>Set cost</button>
-                        ) : formatMoney(l.unitCost)}
-                      </td>
-                      <td className="align-right money">{formatCost(l.unitCost, qty)}</td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </DrawerModal>
+      {ordering[0] && (
+        <NewPurchaseOrder
+          start={ordering[0]}
+          onClose={(placed) => setOrdering((queue) => (placed ? queue.slice(1) : []))}
+        />
+      )}
       <datalist id="bom-where-used-part-options">
         {liveItems.map((it) => (
           <option key={it.id} value={it.id}>

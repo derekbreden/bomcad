@@ -102,6 +102,10 @@ fn quote_engine_only() -> MasterError {
     MasterError::Validation("Save quotes from Quotes or Money In.".into())
 }
 
+fn procurement_only() -> MasterError {
+    MasterError::Validation("Save purchase orders from Purchasing.".into())
+}
+
 /// Stateless domain engine for master-data CRUD, governance, Chart of Accounts, sequences,
 /// and reverse-BOM where-used queries backed by [`TenantDb`].
 pub struct MasterEngine;
@@ -171,6 +175,9 @@ impl MasterEngine {
         if T::KIND == EntityKind::QuoteEstimate {
             return Err(quote_engine_only());
         }
+        if T::KIND == EntityKind::PurchaseOrder {
+            return Err(procurement_only());
+        }
         let perms = permissions_for_master_kind(T::KIND, MasterWriteAction::Create);
         require_human_with_any_permission(actor, perms)?;
         validate_master_create_governance(db, actor, T::KIND, &payload)?;
@@ -210,6 +217,9 @@ impl MasterEngine {
         })?;
         if kind == EntityKind::QuoteEstimate {
             return Err(quote_engine_only());
+        }
+        if kind == EntityKind::PurchaseOrder {
+            return Err(procurement_only());
         }
         require_human_with_any_permission(
             actor,

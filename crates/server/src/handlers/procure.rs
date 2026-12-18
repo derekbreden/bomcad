@@ -105,6 +105,7 @@ impl ApiSchema for CreatePoRequest {
                 ("vendor_id", String::schema(r), true),
                 ("order_date", String::schema(r), false),
                 ("expected_date", String::schema(r), false),
+                ("required_date", String::schema(r), false),
                 ("currency", String::schema(r), false),
                 ("status", String::schema(r), false),
                 ("is_subcontract", bool::schema(r), false),

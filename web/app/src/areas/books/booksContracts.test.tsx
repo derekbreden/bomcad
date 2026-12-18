@@ -942,7 +942,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
         return jsonResp({ ok: true, data: { gr_id: "GR-930" } });
       }
       if (url.pathname.endsWith("/procure/purchase-orders")) {
-        return jsonResp({ ok: true, data: { id: body.id, status: body.status } });
+        return jsonResp({ ok: true, data: { record: { ...body, id: "PO-2026-0904" } } });
       }
       return jsonResp({ ok: true, data: {} });
     });
@@ -955,7 +955,8 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "New Purchase Order" }));
     const drawer = within(await screen.findByTestId("new-po-modal"));
-    await waitFor(() => expect(drawer.getByLabelText("Supplier")).toHaveValue("V-BRKT"));
+    await waitFor(() => expect(drawer.getByLabelText("Supplier")).toHaveFocus());
+    fireEvent.change(drawer.getByLabelText("Supplier"), { target: { value: "Bracketworks Supply" } });
     fireEvent.change(drawer.getByPlaceholderText("Choose or enter part ID"), { target: { value: "BRKT-30" } });
     expect(drawer.getByDisplayValue("Steel bracket")).toBeInTheDocument();
     fireEvent.click(drawer.getByRole("button", { name: "Issue Purchase Order" }));

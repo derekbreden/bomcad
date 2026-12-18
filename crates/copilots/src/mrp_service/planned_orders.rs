@@ -9,8 +9,7 @@ use bomcad_erp_core::{
 };
 use bomcad_master::{
     BomRecord, MasterStore, PlannedOrderKind as MasterPlannedOrderKind, PlannedOrderRecord,
-    PlannedOrderStatus, PoLineRecord, PurchaseOrderRecord, PurchaseOrderStatus,
-    PurchaseRequisitionRecord, PurchaseRequisitionStatus, SpecialProcurement,
+    PlannedOrderStatus, PurchaseRequisitionRecord, PurchaseRequisitionStatus, SpecialProcurement,
     WorkOrderComponentRecord, WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
     check_item_mmsta_block_db, has_master_schema,
 };
@@ -23,7 +22,10 @@ use bomcad_ops::{
     SubcontractOperation, WorkCenter, WorkCenterId, WorkCenterKind, WorkOrderId,
 };
 use bomcad_platform_db::{StoRow, TenantDb};
-use bomcad_procure::{PoLine, PurchaseOrder};
+use bomcad_ledger::inventory_service::FlexDec;
+use bomcad_procure::service::ProcureCaller;
+use bomcad_procure::service::ProcureServiceError;
+use bomcad_procure::service::orders::{CreatePoLineInput, CreatePoRequest, create_po};
 use chrono::{Duration, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -187,6 +189,17 @@ pub const PERMS_CONVERT_ANY: &[Permission] = &[
 
 fn has_any_human_perm(caller: &MrpCaller, perms: &[Permission]) -> bool {
     !caller.is_agent && perms.iter().any(|perm| caller.actor.has_permission(*perm))
+}
+
+fn map_procure_err(err: ProcureServiceError) -> MrpError {
+    match err {
+        ProcureServiceError::BadRequest(m) | ProcureServiceError::Validation(m) => MrpError::Validation(m),
+        ProcureServiceError::NotFound(m) => MrpError::NotFound(m),
+        ProcureServiceError::Forbidden(m) => MrpError::Forbidden(m),
+        ProcureServiceError::Conflict(m) => MrpError::Conflict(m),
+        ProcureServiceError::Internal(m) => MrpError::Internal(m),
+        ProcureServiceError::Erp(e) => e.into(),
+    }
 }
 
 fn map_master_err(err: bomcad_master::MasterError) -> MrpError {
@@ -559,97 +572,56 @@ pub(crate) fn convert_single_planned_order(
                 check_item_mmsta_block_db(db, part_id.as_str(), plant_id.as_str(), "PO")
                     .map_err(map_master_err)?;
                 let vendor = preferred_vendor.unwrap_or_else(|| VendorId::new("V-DEFAULT"));
-                let seq = db.next_sequence("PO")?;
-                let po_id = format!("PO-{seq:06}");
-                let desc = item_rec
+                let description = item_rec
                     .map(|i| i.name.clone())
                     .unwrap_or_else(|| part_id.as_str().to_string());
-                let po_status = if want_issued {
-                    PurchaseOrderStatus::Issued
-                } else {
-                    PurchaseOrderStatus::Draft
-                };
-                let po_rec = PurchaseOrderRecord {
-                    id: po_id.clone(),
-                    company: company.clone(),
-                    plant_id: plant_id.clone(),
-                    vendor_id: vendor.clone(),
-                    order_date: planning_date,
-                    expected_date: Some(due_date),
-                    currency: hydrated.currency,
-                    is_subcontract,
-                    parent_wo_id: None,
-                    status: po_status,
-                    lines: vec![PoLineRecord {
-                        line_no: 1,
-                        item_id: part_id.clone(),
-                        description: desc.clone(),
-                        unit_cost,
-                        unit,
-                        qty_ordered: qty,
-                        qty_received: Decimal::ZERO,
-                        require_mtr_cert: false,
-                        item_category: "stock".to_string(),
-                        expense_account: None,
-                        cost_center: None,
-                        vendor_promise_date: None,
-                        work_order_id: None,
-                        wbs_id: None,
-                        required_date: None,
-                        vendor_confirmed_date: None,
-                    }],
-                    landed_cost_charges: Vec::new(),
-                    required_date: None,
-                    vendor_confirmed_date: None,
-                    vendor_ack_status: None,
-                    carrier: None,
-                    tracking_number: None,
-                    expedite_notes: Vec::new(),
-                };
-                db.with_writer_tx(|tx| {
-                    MasterStore::create(tx, &po_rec)?;
-                    Ok(())
-                })?;
-
-                let po_line = PoLine {
-                    line_no: 1,
-                    part_id: part_id.clone(),
-                    description: desc,
-                    ordered_qty: qty,
-                    received_qty: Decimal::ZERO,
-                    invoiced_qty: Decimal::ZERO,
-                    unit,
-                    unit_price: unit_cost,
-                    weight_kg_per_unit: None,
-                    wbs_id: seg_wbs_id.clone(),
-                    expected_delivery: Some(due_date),
-                };
-                let mut po_agg = PurchaseOrder::draft(
-                    po_id.clone(),
-                    company.clone(),
-                    plant_id.clone(),
-                    vendor,
-                    hydrated.currency,
-                    hydrated.currency,
-                    Decimal::ONE,
-                    None,
-                    vec![po_line],
-                    &caller.actor,
+                let created = create_po(
                     db,
-                    "mrp-convert",
-                )?;
-                if want_issued {
-                    po_agg.approve(&caller.actor, db, "mrp-convert")?;
-                }
-
+                    ProcureCaller {
+                        actor: &caller.actor,
+                        display_name: &caller.actor.display_name,
+                        is_agent: caller.is_agent,
+                    },
+                    CreatePoRequest {
+                        id: None,
+                        company: Some(company.as_str().to_string()),
+                        plant_id: Some(plant_id.as_str().to_string()),
+                        vendor_id: vendor.as_str().to_string(),
+                        order_date: Some(planning_date.to_string()),
+                        expected_date: Some(due_date.to_string()),
+                        required_date: Some(due_date.to_string()),
+                        currency: Some(hydrated.currency.as_str().to_string()),
+                        status: Some(if want_issued { "issued" } else { "draft" }.to_string()),
+                        is_subcontract,
+                        parent_wo_id: None,
+                        lines: vec![CreatePoLineInput {
+                            line_no: None,
+                            item_id: part_id.as_str().to_string(),
+                            description: Some(description),
+                            unit_cost: FlexDec::Str(unit_cost.to_string()),
+                            unit: unit.code().to_string(),
+                            qty_ordered: FlexDec::Str(qty.to_string()),
+                            require_mtr_cert: false,
+                            item_category: None,
+                            expense_account: None,
+                            cost_center: None,
+                            vendor_promise_date: None,
+                            work_order_id: None,
+                            wbs_id: seg_wbs_id.as_ref().map(|w| w.as_str().to_string()),
+                            required_date: Some(due_date.to_string()),
+                        }],
+                    },
+                )
+                .map_err(map_procure_err)?;
+                let record = created.data["record"].clone();
                 (
                     if is_subcontract {
                         "subcontract_purchase_order"
                     } else {
                         "purchase_order"
                     },
-                    po_id,
-                    serde_json::to_value(&po_rec).unwrap_or(Value::Null),
+                    record["id"].as_str().unwrap_or_default().to_string(),
+                    record,
                 )
             }
             "sto" | "stock_transfer_order" | "transfer" => {

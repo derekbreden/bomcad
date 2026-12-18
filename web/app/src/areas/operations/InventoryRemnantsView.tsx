@@ -70,7 +70,8 @@ import {
   PoNewRequisitionModal,
   type ExtendedRequisitionRecord,
 } from "./PoNewRequisitionModal";
-import { NewPurchaseOrder, shortageStart, type PurchaseOrderStart } from "./purchasing/NewPurchaseOrder";
+import { NewPurchaseOrder } from "./purchasing/NewPurchaseOrder";
+import { ordersBySupplier, shortageStart, type PurchaseOrderStart } from "./purchasing/orderDraft";
 import { PurchaseOrderTable } from "./purchasing/PurchaseOrderTable";
 import {
   changePreviewOrders,
@@ -689,7 +690,8 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   const [mvtReason, setMvtReason] = useState("");
   const [submittingMovement, setSubmittingMovement] = useState(false);
 
-  const [ordering, setOrdering] = useState<PurchaseOrderStart | null>(null);
+  const [ordering, setOrdering] = useState<PurchaseOrderStart[]>([]);
+  const [missingParts, setMissingParts] = useState<PurchaseOrderStart | null>(null);
   const { issuing: issuingPoId, issue: handleIssuePo } = useIssueOrder();
 
   // Modal: + New Purchase Requisition (Stock & Non-Stock)
@@ -775,7 +777,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       section === "purchasing" ? consumeNavHint("bomcad.purchasing.orderMissingParts") : null;
     const shortage = rawMissing ? shortageStart(rawMissing) : null;
     if (shortage) {
-      setOrdering(shortage);
+      setMissingParts(shortage);
       hintedTab = "purchasing";
     }
     if (hintedTab) {
@@ -813,7 +815,8 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     mountedTenantKeyRef.current = key;
 
     setReplacement(undefined);
-    setOrdering(null);
+    setOrdering([]);
+    setMissingParts(null);
     const consumed = applyInventoryNavHints();
     if (!consumed && Date.now() - lastAppliedNavHintAtRef.current > 2000) {
       setSubtab(section === "purchasing" ? "purchasing" : wantHana ? "hana-mmbe" : "shelf");
@@ -1036,6 +1039,12 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     () => catalogItems(itemsQuery.data, hasRecords, activeCompany),
     [itemsQuery.data, hasRecords, activeCompany],
   );
+  const catalogKnown = !hasRecords || itemsQuery.isSuccess || itemsQuery.isError;
+  useEffect(() => {
+    if (!missingParts || !catalogKnown) return;
+    setOrdering(ordersBySupplier(missingParts, itemsList));
+    setMissingParts(null);
+  }, [missingParts, catalogKnown, itemsList]);
 
   const plantsList = useMemo(
     () => plantList(plantsQuery.data, hasRecords, activeCompany),
@@ -1920,7 +1929,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     setMovementDrawerOpen(true);
   };
 
-  const openNewPoModal = (row?: ShelfPartRow) => setOrdering({
+  const openNewPoModal = (row?: ShelfPartRow) => setOrdering([{
     plant: shelfPlantFilter || undefined,
     lines: row
       ? [{
@@ -1931,7 +1940,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
           unit_cost: parseDecimal(row.unitCost) > 0 ? row.unitCost : undefined,
         }]
       : [],
-  });
+  }]);
 
   const openShelfMm02 = (row: ShelfPartRow) => {
     const entry = itemEntryById.get(row.partId);
@@ -4804,7 +4813,12 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         ))}
       </datalist>
 
-      {ordering && <NewPurchaseOrder start={ordering} onClose={() => setOrdering(null)} />}
+      {ordering[0] && (
+        <NewPurchaseOrder
+          start={ordering[0]}
+          onClose={(placed) => setOrdering((queue) => (placed ? queue.slice(1) : []))}
+        />
+      )}
 
       <PoNewRequisitionModal
         open={newReqOpen}

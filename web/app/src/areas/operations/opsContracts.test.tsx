@@ -1208,7 +1208,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
         });
       }
       if (url.pathname.endsWith("/procure/purchase-orders")) {
-        return jsonResp({ ok: true, data: { id: "PO-DRAFT-1", status: "draft" } });
+        return jsonResp({ ok: true, data: { record: { ...parsedBody, id: "PO-DRAFT-1" } } });
       }
       if (url.pathname.endsWith("/ecm/ecos")) {
         return jsonResp({ ok: true, data: { ecos: [] } });
@@ -1245,13 +1245,14 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     await waitFor(() => {
       expect(screen.getByTestId("new-po-status-readonly")).toBeInTheDocument();
     });
+    fireEvent.change(screen.getByLabelText("Supplier"), { target: { value: "SealCo" } });
     fireEvent.click(screen.getByTestId("submit-new-po-btn"));
 
     await waitFor(() => {
       expect(requests.some((r) => r.method === "POST" && r.path.endsWith("/procure/purchase-orders"))).toBe(true);
     });
     const draftPoReq = requests.find((r) => r.method === "POST" && r.path.endsWith("/procure/purchase-orders"))!;
-    expect((draftPoReq.body as Record<string, unknown>).status).toBe("draft");
+    expect(draftPoReq.body).toMatchObject({ status: "draft", vendor_id: "VEND-SEAL" });
     expect(requests.some((r) => r.method === "POST" && r.path.endsWith("/master/purchase-orders"))).toBe(false);
   });
 
@@ -1293,7 +1294,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
         return jsonResp({ ok: true, data: { gr_id: "GR-931" } });
       }
       if (url.pathname.endsWith("/procure/purchase-orders")) {
-        return jsonResp({ ok: true, data: { id: body.id, status: body.status } });
+        return jsonResp({ ok: true, data: { record: { ...body, id: "PO-2026-0904" } } });
       }
       return jsonResp({ ok: true, data: { items: [] } });
     });
@@ -1308,17 +1309,17 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     });
 
     const drawer = within(await screen.findByTestId("new-po-modal"));
-    await waitFor(() => expect(drawer.getByLabelText("Supplier")).toHaveValue("V-BRKT"));
-    expect(drawer.getByDisplayValue("12.500000")).toBeInTheDocument();
-    expect(drawer.getByLabelText("Expected Delivery Date")).toHaveValue("2026-12-30");
+    await waitFor(() => expect(drawer.getByLabelText("Supplier")).toHaveValue("Bracketworks Supply"));
+    expect(drawer.getByLabelText(/^Unit Cost/)).toHaveValue("12.50");
+    expect(drawer.getByLabelText("Needed By")).toHaveValue("2026-12-30");
     fireEvent.click(drawer.getByTestId("submit-new-po-btn"));
     await waitFor(() => expect(screen.queryByTestId("new-po-modal")).toBeNull());
     expect(requests.find((r) => r.method === "POST" && r.path.endsWith("/procure/purchase-orders"))!.body).toMatchObject({
       vendor_id: "V-BRKT",
       plant_id: "US01-01",
       status: "issued",
-      expected_date: "2026-12-30",
-      lines: [{ item_id: "BRKT-30", description: "Steel bracket", qty_ordered: "7", unit: "ea", unit_cost: "12.50", vendor_promise_date: "2026-12-30" }],
+      expected_date: "2026-12-30", required_date: "2026-12-30",
+      lines: [{ item_id: "BRKT-30", description: "Steel bracket", qty_ordered: "7", unit: "ea", unit_cost: "12.50", required_date: "2026-12-30" }],
     });
 
     fireEvent.click(await screen.findByTestId("po-receive-btn-PO-903"));
@@ -1612,12 +1613,12 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     expect(screen.getByTestId("md-new-record-btn")).toBeInTheDocument();
 
     fireEvent.change(picker, { target: { value: "purchase-orders" } });
-    expect(screen.getByTestId("md-new-record-btn")).toHaveTextContent(/New Draft PO/i);
-    await waitFor(() => {
-      expect(screen.getByTestId("md-edit-btn-PO-DRAFT-10")).toBeInTheDocument();
-    });
-    expect(screen.queryByTestId("md-edit-btn-PO-ISSUED-11")).not.toBeInTheDocument();
+    expect(await screen.findByTestId("md-open-po-btn-PO-DRAFT-10")).toHaveTextContent("Open in Purchasing");
+    expect(screen.getByTestId("md-open-po-btn-PO-ISSUED-11")).toBeInTheDocument();
     expect(screen.queryByTestId("md-archive-btn-PO-DRAFT-10")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("md-new-record-btn"));
+    expect(screen.getByTestId("md-new-record-btn")).toHaveTextContent(/New Draft PO/i);
+    expect(within(await screen.findByTestId("new-po-modal")).getByTestId("new-po-status-readonly")).toBeInTheDocument();
   });
 
   it("PlanningApsView hides PO cancel actions for Planner while preserving WO cancel actions", async () => {

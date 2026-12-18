@@ -35,6 +35,7 @@
 .build-part:last-child { border-bottom: 1px solid var(--line-default); }
 .build-receipt { margin-top: 8px; display: grid; gap: 8px; }
 .build-buy label { display: flex; align-items: center; gap: 7px; }
+.build-buy-actions { display: flex; gap: 7px; margin-left: auto; }
 .build-buy .input { width: 86px; font-variant-numeric: tabular-nums; }
 .build-reserve input { margin: 0; accent-color: var(--accent-ink); }
 .build-short { color: var(--warn-ink); }
@@ -62,6 +63,7 @@
 .production-action .build-buy .select { width: auto; max-width: 100%; }
 @container (width < 325px) {
   .build-buy .btn,
+  .build-buy-actions,
   .order-build > .btn { width: 100%; }
   .build-buy .input { width: 65px; }
   .build-part-info { align-items: flex-start; }

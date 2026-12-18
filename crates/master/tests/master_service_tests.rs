@@ -23,7 +23,6 @@ fn master_engine_reads_stay_read_only_and_enforce_governance_and_where_used() {
 
     let admin = actor("u-admin", vec![Role::Admin], vec!["US01"]);
     let sales = actor("u-sales", vec![Role::SalesRep], vec!["US01"]);
-    let planner = actor("u-planner", vec![Role::Planner], vec!["US01"]);
     let eng = actor("u-eng", vec![Role::Engineer], vec!["US01"]);
 
     // Reads on a fresh TenantDb do not create master tables.
@@ -120,52 +119,26 @@ fn master_engine_reads_stay_read_only_and_enforce_governance_and_where_used() {
         MasterEngine::create_entity(&db, &eng, "items", item_json).expect("item");
     }
 
-    // Creating a PO for an MMSTA-01 blocked item fails with MaterialStatusBlocked.
-    assert!(matches!(
-        MasterEngine::create_entity(
-            &db,
-            &admin,
-            "purchase-orders",
-            json!({
-                "id": "PO-1",
-                "company": "US01",
-                "plant_id": "US-01",
-                "vendor_id": "V-1",
-                "currency": "USD",
-                "order_date": "2026-06-01",
-                "status": "draft",
-                "lines": [{
-                    "line_no": 1,
-                    "item_id": "BOLT-M6",
-                    "description": "M6 Hex Bolt",
-                    "qty_ordered": "100",
-                    "unit": "ea",
-                    "unit_cost": "0.25"
-                }]
-            }),
-        ),
-        Err(MasterError::MaterialStatusBlocked { .. })
-    ));
-
-    // Planner cannot create an issued PO (must be Draft).
-    assert!(matches!(
-        MasterEngine::create_entity(
-            &db,
-            &planner,
-            "purchase-orders",
-            json!({
-                "id": "PO-2",
-                "company": "US01",
-                "plant_id": "US-01",
-                "vendor_id": "V-1",
-                "currency": "USD",
-                "order_date": "2026-06-01",
-                "status": "issued",
-                "lines": []
-            }),
-        ),
-        Err(MasterError::Forbidden(_))
-    ));
+    // Purchase orders are written by procurement, never as master data.
+    let po = json!({
+        "id": "PO-1",
+        "company": "US01",
+        "plant_id": "US-01",
+        "vendor_id": "V-1",
+        "currency": "USD",
+        "order_date": "2026-06-01",
+        "status": "draft",
+        "lines": []
+    });
+    for written in [
+        MasterEngine::create_entity(&db, &admin, "purchase-orders", po.clone()),
+        MasterEngine::update_entity(&db, &admin, "purchase-orders", "PO-1", 1, po),
+    ] {
+        assert!(
+            matches!(&written, Err(MasterError::Validation(m)) if m == "Save purchase orders from Purchasing."),
+            "{written:?}"
+        );
+    }
 
     // Released Rev A BOM vs Draft BOM edit-in-place guard.
     MasterEngine::create_entity(

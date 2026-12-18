@@ -24,11 +24,12 @@ test("a stockroom can supply a crew and order replacements without a BOM", async
       id: "V1", code: "V1", name: "Filter Supply", company, currency: "USD",
       payment_terms_days: 15, track_1099: false, form_1099_type: "none", is_subcontractor: false,
     });
-    await post("/master/purchase-orders", {
-      id: "PO-100", company, plant_id: plant, vendor_id: "V1", order_date: today, currency: "USD",
-      status: "partially_received", is_subcontract: false, landed_cost_charges: [],
-      lines: [{ line_no: 1, item_id: part, description: "Filter packs", qty_ordered: "12", qty_received: "4",
-        unit: "ea", unit_cost: "8.25", require_mtr_cert: false }],
+    await post("/procure/purchase-orders", {
+      id: "PO-100", company, plant_id: plant, vendor_id: "V1", order_date: today, currency: "USD", status: "issued",
+      lines: [{ line_no: 1, item_id: part, description: "Filter packs", qty_ordered: "12", unit: "ea", unit_cost: "8.25" }],
+    });
+    await post("/procure/purchase-orders/PO-100/receive", {
+      company, posting_date: today, storage_location: "A-4", lines: [{ po_line_no: 1, quantity_received: "4" }],
     });
     await server.authenticatePage(page, `#${tenant}/operations/inventory`);
     const main = page.getByRole("main");

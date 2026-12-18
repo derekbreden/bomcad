@@ -12,18 +12,17 @@ use bomcad_ledger::inventory_service::{
     enforce_write_any, list_all_master, parse_date_opt, resolve_company_code, trim_non_empty,
 };
 use bomcad_master::{
-    Form1099Type, ItemRecord, MasterStore, PoLineRecord, PurchaseOrderRecord, PurchaseOrderStatus,
+    Form1099Type, ItemRecord, MasterStore, PurchaseOrderRecord, PurchaseOrderStatus,
     PurchaseRequisitionRecord, PurchaseRequisitionStatus, VendorRecord, WorkOrderRecord,
 };
-use bomcad_ops::service::hydration::{check_item_mmsta_block_db, is_non_stock_po_line_category};
+use bomcad_ops::service::hydration::is_non_stock_po_line_category;
 use bomcad_platform_db::TenantDb;
 use chrono::{NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::{PoLine, PurchaseOrder};
-
+use super::orders::{CreatePoLineInput, CreatePoRequest, create_po};
 use super::{
     FlexAddress, NonStockPrMeta, OneTimeVendorRequestRecord, PERMS_NON_STOCK_PR,
     PERMS_OTV_DECISION, PERMS_OTV_REQUEST, ProcureCaller, ProcureOutcome, ProcureServiceError,
@@ -244,9 +243,6 @@ pub fn convert_requisitions_to_po(
                 pr.id, pending_otv.id, pending_otv.vendor_name
             )));
         }
-        if !is_non_stock_po_line_category(&pr.item_category) {
-            check_item_mmsta_block_db(db, pr.item_id.as_str(), pr.plant_id.as_str(), "PO")?;
-        }
     }
 
     let vendor_id = req
@@ -305,12 +301,8 @@ pub fn convert_requisitions_to_po(
         None => vendor_currency.unwrap_or(functional_currency),
     };
 
-    let po_seq = db.next_sequence(&format!("PO-{}", company.as_str()))?;
-    let po_id = format!("PO-{}-{po_seq:04}", order_date.format("%Y"));
-
-    let mut po_lines = Vec::with_capacity(req_records.len());
-    let mut master_lines = Vec::with_capacity(req_records.len());
-    let mut pr_conversion_events = Vec::new();
+    let mut lines = Vec::with_capacity(req_records.len());
+    let mut non_stock = Vec::new();
     for (idx, stored) in req_records.iter().enumerate() {
         let pr = &stored.data;
         let ns_meta = ns_meta_map.get(&pr.id);
@@ -365,100 +357,57 @@ pub fn convert_requisitions_to_po(
             .clone()
             .or_else(|| ns_meta.and_then(|m| m.work_order_id.clone()));
         let line_no = ((idx + 1) * 10) as u32;
-        po_lines.push(PoLine {
-            line_no,
-            part_id: pr.item_id.clone(),
-            description: desc.clone(),
-            ordered_qty: pr.qty,
-            received_qty: Decimal::ZERO,
-            invoiced_qty: Decimal::ZERO,
-            unit: pr.unit,
-            unit_price: unit_cost,
-            weight_kg_per_unit: None,
-            wbs_id: None,
-            expected_delivery: Some(expected_date),
-        });
-        master_lines.push(PoLineRecord {
-            line_no,
-            item_id: pr.item_id.clone(),
-            description: desc,
-            unit_cost,
-            unit: pr.unit,
-            qty_ordered: pr.qty,
-            qty_received: Decimal::ZERO,
-            require_mtr_cert,
-            item_category: item_category.clone(),
-            expense_account: expense_account.clone(),
-            cost_center: cost_center.clone(),
-            vendor_promise_date: Some(expected_date),
-            work_order_id: work_order_id.clone(),
-            wbs_id: None,
-            required_date: Some(pr.needed_date),
-            vendor_confirmed_date: None,
-        });
         if is_non_stock {
-            pr_conversion_events.push(EventEnvelope::new(
-                company.clone(),
-                Some(pr.plant_id.clone()),
-                &caller.actor.id,
-                "procure",
-                "procure_non_stock_pr",
-                &pr.id,
-                "procure.non_stock_pr_converted",
-                json!({
-                    "pr_id": pr.id,
-                    "po_id": po_id,
-                    "line_no": line_no,
-                    "vendor_id": vendor_id.as_str(),
-                    "item_category": item_category,
-                    "expense_account": expense_account,
-                    "cost_center": cost_center,
-                    "work_order_id": work_order_id,
-                    "converted_by": caller.actor.id,
-                }),
-            ));
+            non_stock.push(json!({
+                "pr_id": pr.id,
+                "line_no": line_no,
+                "vendor_id": vendor_id.as_str(),
+                "item_category": item_category,
+                "expense_account": expense_account,
+                "cost_center": cost_center,
+                "work_order_id": work_order_id,
+                "converted_by": caller.actor.id,
+            }));
         }
+        lines.push(CreatePoLineInput {
+            line_no: Some(line_no),
+            item_id: pr.item_id.as_str().to_string(),
+            description: Some(desc),
+            unit_cost: FlexDec::Str(unit_cost.to_string()),
+            unit: pr.unit.code().to_string(),
+            qty_ordered: FlexDec::Str(pr.qty.to_string()),
+            require_mtr_cert,
+            item_category: Some(item_category),
+            expense_account,
+            cost_center,
+            vendor_promise_date: Some(expected_date.to_string()),
+            work_order_id,
+            wbs_id: None,
+            required_date: Some(pr.needed_date.to_string()),
+        });
     }
 
-    let mut po = PurchaseOrder::draft(
-        &po_id,
-        company.clone(),
-        plant.clone(),
-        vendor_id.clone(),
-        currency,
-        functional_currency,
-        Decimal::ONE,
-        None,
-        po_lines,
-        caller.actor,
+    let created = create_po(
         db,
-        "procure",
+        caller,
+        CreatePoRequest {
+            id: None,
+            company: Some(company.as_str().to_string()),
+            plant_id: Some(plant.as_str().to_string()),
+            vendor_id: vendor_id.as_str().to_string(),
+            order_date: Some(order_date.to_string()),
+            expected_date: Some(expected_date.to_string()),
+            required_date: req_records.iter().map(|r| r.data.needed_date).min().map(|d| d.to_string()),
+            currency: Some(currency.as_str().to_string()),
+            status: Some("issued".into()),
+            is_subcontract: false,
+            parent_wo_id: None,
+            lines,
+        },
     )?;
-    po.approve(caller.actor, db, "procure")?;
-
-    let master_po = PurchaseOrderRecord {
-        id: po_id.clone(),
-        company: company.clone(),
-        plant_id: plant,
-        vendor_id,
-        order_date,
-        expected_date: Some(expected_date),
-        currency,
-        is_subcontract: false,
-        parent_wo_id: None,
-        status: PurchaseOrderStatus::Issued,
-        lines: master_lines,
-        landed_cost_charges: Vec::new(),
-        required_date: req_records.iter().map(|r| r.data.needed_date).min(),
-        vendor_confirmed_date: None,
-        vendor_ack_status: None,
-        carrier: None,
-        tracking_number: None,
-        expedite_notes: Vec::new(),
-    };
+    let po_id = created.data["record"]["id"].as_str().unwrap_or_default().to_string();
 
     db.with_writer_tx(|tx| {
-        MasterStore::create(tx, &master_po)?;
         for stored in &req_records {
             let mut updated_pr = stored.data.clone();
             updated_pr.status = PurchaseRequisitionStatus::Converted;
@@ -468,6 +417,23 @@ pub fn convert_requisitions_to_po(
         Ok(())
     })?;
 
+    let pr_conversion_events: Vec<EventEnvelope> = non_stock
+        .into_iter()
+        .map(|mut payload| {
+            payload["po_id"] = json!(po_id);
+            let pr_id = payload["pr_id"].as_str().unwrap_or_default().to_string();
+            EventEnvelope::new(
+                company.clone(),
+                Some(plant.clone()),
+                &caller.actor.id,
+                "procure",
+                "procure_non_stock_pr",
+                &pr_id,
+                "procure.non_stock_pr_converted",
+                payload,
+            )
+        })
+        .collect();
     if !pr_conversion_events.is_empty() {
         db.append(&pr_conversion_events)?;
     }
@@ -481,8 +447,8 @@ pub fn convert_requisitions_to_po(
     });
     Ok(ProcureOutcome::with_event(
         json!({
-            "purchase_order": po,
-            "record": master_po,
+            "purchase_order": created.data["purchase_order"],
+            "record": created.data["record"],
             "converted_requisition_ids": req.requisition_ids,
         }),
         event,
@@ -1550,7 +1516,7 @@ pub fn get_non_stock_trace(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::PoStatus;
+    use crate::{PoStatus, PurchaseOrder};
     use bomcad_erp_core::{Actor, CompanyCode, ErpError, Role};
     use bomcad_master::{BusinessProfile, CompanyRecord, PlantRecord, PostalAddress};
 

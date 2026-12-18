@@ -280,7 +280,7 @@ test.describe("Elena at Prairie Valve", () => {
       },
     });
 
-    await server.apiFetch(`/tenants/${tenant}/master/purchase-orders`, {
+    await server.apiFetch(`/tenants/${tenant}/procure/purchase-orders`, {
       method: "POST",
       body: {
         id: "PO-4500091200",

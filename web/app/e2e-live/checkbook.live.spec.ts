@@ -33,7 +33,7 @@ test("a split check can only post for the amount written", async ({ page }, test
     await expect(print).toBeDisabled();
     await page.screenshot({ path: testInfo.outputPath("unassigned.png") });
     await drawer.locator("#cb-chk-line-amt-1").fill("320");
-    await expect(total).toHaveText("Categories match");
+    await expect(total).toHaveText("Amounts add up");
     await expect(print).toBeEnabled();
     await page.screenshot({ path: testInfo.outputPath("balanced.png") });
     const [posted] = await Promise.all([

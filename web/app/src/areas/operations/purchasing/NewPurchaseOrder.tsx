@@ -1,73 +1,46 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { Plus, ShoppingCart, Trash2 } from "lucide-react";
-import { bomcadApi } from "../../../api/client";
 import { DrawerModal } from "../../../components/DrawerModal";
+import { RecordLink } from "../../../components/RecordLink";
 import { inBrowserSample } from "../../../lib/browserSample";
 import { formatStatusLabel } from "../../../lib/enumLabels";
-import { countOf, formatMoney, parseDecimal, todayIsoDate, validDate } from "../../../lib/format";
+import { countOf, formatMoney, parseDecimal } from "../../../lib/format";
 import { unitOptions } from "../../../lib/stockUnits";
 import { useAppState } from "../../../state/AppStateContext";
 import type {
   CompanyRecord,
   ItemRecord,
   PlantRecord,
-  PoLineRecord,
   PurchaseOrderRecord,
   WorkOrderRecord,
 } from "../../../types/domain";
 import { shelfQueries } from "../shelfData";
-import { changePreviewOrders, usePurchasingRights } from "./purchaseOrders";
 import {
+  blankLine,
+  findSupplier,
+  sharedSupplier,
+  shownPrice,
+  startingDraft,
+  supplierLabel,
+  validPrice,
+  validQuantity,
+  type DraftLine,
+  type LineCategory,
+  type OrderDraft,
+  type PurchaseOrderStart,
+} from "./orderDraft";
+import { usePlaceOrder, usePurchasingRights } from "./purchaseOrders";
+import {
+  activeRecords,
   catalogItems,
   currencyOf,
   masterRecords,
   openWorkOrderList,
   plantList,
-  refreshSupply,
   useSapTerms,
   useSuppliers,
 } from "./supplyRecords";
-
-type LineCategory = "stock" | "non_stock" | "service";
-
-interface DraftLine {
-  item_category: LineCategory;
-  item_id: string;
-  description: string;
-  qty_ordered: string;
-  unit: string;
-  unit_cost: string;
-  expense_account: string;
-  cost_center: string;
-  work_order_id: string;
-  vendor_promise_date: string;
-}
-
-interface Draft {
-  id: string;
-  vendorId: string;
-  plantId: string;
-  status: "draft" | "issued";
-  expected: string;
-  lines: DraftLine[];
-}
-
-/** A part someone means to buy, and how many. */
-export interface StartingLine {
-  item_id: string;
-  description?: string;
-  qty: number;
-  unit?: string;
-  unit_cost?: string;
-  needed_by?: string;
-}
-
-/** What a new purchase order starts from: the plant it is for and the parts already chosen. */
-export interface PurchaseOrderStart {
-  plant?: string;
-  lines: StartingLine[];
-}
 
 const EXPENSE_ACCOUNT_PRESETS = [
   { code: "6320", label: "6320 Shop Supplies" },
@@ -77,90 +50,33 @@ const EXPENSE_ACCOUNT_PRESETS = [
   { code: "6500", label: "6500 General & Admin Expense" },
 ] as const;
 
-function blankLine(expected: string): DraftLine {
-  return {
-    item_category: "stock",
-    item_id: "",
-    description: "",
-    qty_ordered: "10",
-    unit: "ea",
-    unit_cost: "0.00",
-    expense_account: "6320",
-    cost_center: "",
-    work_order_id: "",
-    vendor_promise_date: expected,
-  };
-}
-
-/** The order a handoff of missing parts asks for, or nothing when it names none. */
-export function shortageStart(raw: string): PurchaseOrderStart | null {
-  try {
-    const parsed = JSON.parse(raw) as Array<{
-      part_id?: string;
-      description?: string;
-      shortfall?: string;
-      unit?: string;
-      required_date?: string;
-    }>;
-    if (!Array.isArray(parsed) || parsed.length === 0) return null;
-    return {
-      lines: parsed.map((part) => ({
-        item_id: String(part.part_id ?? ""),
-        description: String(part.description ?? part.part_id ?? ""),
-        qty: Math.max(1, parseDecimal(String(part.shortfall ?? "1"))),
-        unit: String(part.unit ?? "ea").toLowerCase(),
-        needed_by: part.required_date,
-      })),
-    };
-  } catch {
-    return null;
-  }
-}
-
-function startingDraft(start: PurchaseOrderStart, canApprovePo: boolean): Draft {
-  const expected = start.lines.map((line) => line.needed_by).filter(validDate).sort()[0] ?? todayIsoDate(7);
-  return {
-    id: `PO-${new Date().getFullYear()}-${String(Date.now()).slice(-4)}`,
-    vendorId: "",
-    plantId: start.plant ?? "",
-    status: canApprovePo ? "issued" : "draft",
-    expected,
-    lines: start.lines.length
-      ? start.lines.map((line) => ({
-          ...blankLine(line.needed_by || expected),
-          item_id: line.item_id,
-          description: line.description ?? line.item_id,
-          qty_ordered: String(line.qty),
-          unit: line.unit || "ea",
-          unit_cost: line.unit_cost ?? "0.00",
-        }))
-      : [blankLine(expected)],
-  };
-}
-
-/** Fills each line's name, unit and cost from the catalog, and the supplier the parts are usually bought from. */
-function fromCatalog(draft: Draft, items: ItemRecord[], plant: string): Draft {
-  let vendorId = draft.vendorId;
+/** Fills each line's name, unit and cost from the catalog, and the supplier when every part is
+ * usually bought from the same one. */
+function fromCatalog(draft: OrderDraft, items: ItemRecord[], plant: string): OrderDraft {
   const lines = draft.lines.map((line) => {
     const item = items.find((it) => it.id === line.item_id || (it.sku && it.sku === line.item_id));
-    if (!item) return line;
-    const mrp = item.plant_mrp ?? {};
-    vendorId ||= mrp[plant]?.preferred_vendor_id?.trim()
-      || Object.values(mrp).map((settings) => settings.preferred_vendor_id?.trim()).find(Boolean)
-      || "";
+    if (!item) return { ...line, unit: line.unit || "ea" };
     return {
       ...line,
       description: !line.description || line.description === line.item_id ? item.name : line.description,
-      unit: item.base_unit || line.unit,
-      unit_cost: parseDecimal(line.unit_cost) <= 0 && parseDecimal(item.standard_unit_cost_6dp) > 0
-        ? item.standard_unit_cost_6dp
-        : line.unit_cost,
+      unit: line.unit || item.base_unit || "ea",
+      unit_cost: line.unit_cost || shownPrice(item.standard_unit_cost_6dp),
     };
   });
-  return { ...draft, vendorId, lines };
+  const supplierId = draft.supplierId
+    || (draft.supplier ? "" : sharedSupplier(draft.lines.map((line) => line.item_id), items, plant) ?? "");
+  return { ...draft, supplierId, supplier: draft.supplier || supplierId, lines };
 }
 
-export function NewPurchaseOrder({ start, onClose }: { start: PurchaseOrderStart; onClose: () => void }) {
+/** The one purchase order form. Whatever screen opens it says what it already knows in `start`;
+ * `onClose` receives the order when one was placed. */
+export function NewPurchaseOrder({
+  start,
+  onClose,
+}: {
+  start: PurchaseOrderStart;
+  onClose: (placed?: PurchaseOrderRecord) => void;
+}) {
   const {
     activeTenant,
     activeCompany,
@@ -170,11 +86,15 @@ export function NewPurchaseOrder({ start, onClose }: { start: PurchaseOrderStart
     pushToast,
     reportApiError,
   } = useAppState();
-  const client = useQueryClient();
   const { canApprovePo } = usePurchasingRights();
   const sapTerms = useSapTerms();
+  const place = usePlaceOrder();
   const hasRecords = isLiveServerConnected || inBrowserSample;
-  const { suppliers, supplierName } = useSuppliers(true);
+  const { suppliers: everySupplier, loading: suppliersLoading } = useSuppliers(true);
+  const suppliers = useMemo(
+    () => everySupplier.filter((supplier) => !supplier.company || supplier.company === activeCompany),
+    [everySupplier, activeCompany],
+  );
   const plantsQuery = useQuery({
     ...masterRecords<PlantRecord>(activeTenant, "plants"),
     enabled: liveAuthenticated,
@@ -216,11 +136,16 @@ export function NewPurchaseOrder({ start, onClose }: { start: PurchaseOrderStart
   const [opened, setOpened] = useState(start);
   const [draft, setDraft] = useState(() => startingDraft(start, canApprovePo));
   const [matching, setMatching] = useState(start.lines.length > 0);
+  const [asked, setAsked] = useState(false);
+  const [typed, setTyped] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const supplierField = useRef<HTMLInputElement>(null);
   if (opened !== start) {
     setOpened(start);
     setDraft(startingDraft(start, canApprovePo));
     setMatching(start.lines.length > 0);
+    setAsked(false);
+    setTyped(false);
   }
 
   useEffect(() => {
@@ -230,21 +155,35 @@ export function NewPurchaseOrder({ start, onClose }: { start: PurchaseOrderStart
   }, [matching, itemsReady, items, defaultPlantId]);
 
   useEffect(() => {
-    if (matching) return;
-    setDraft((current) => {
-      const vendorId = current.vendorId || suppliers[0]?.id || "";
-      const plantId = current.plantId || (plantsReady ? defaultPlantId : "");
-      return vendorId === current.vendorId && plantId === current.plantId ? current : { ...current, vendorId, plantId };
-    });
-  }, [matching, suppliers, defaultPlantId, plantsReady]);
+    if (matching || !plantsReady) return;
+    setDraft((current) => (current.plantId ? current : { ...current, plantId: defaultPlantId }));
+  }, [matching, plantsReady, defaultPlantId]);
 
-  const currency = suppliers.find((v) => v.id === draft.vendorId)?.currency?.trim().toUpperCase()
-    || currencyOf(companiesQuery.data, activeCompany);
+  useEffect(() => {
+    const chosen = !typed && everySupplier.find((supplier) => supplier.id === draft.supplierId);
+    if (chosen && supplierLabel(chosen) !== draft.supplier) {
+      setDraft((current) => ({ ...current, supplier: supplierLabel(chosen) }));
+    }
+  }, [typed, everySupplier, draft.supplierId, draft.supplier]);
+
+  useEffect(() => {
+    if (matching || asked) return;
+    setAsked(true);
+    if (!draft.supplier) supplierField.current?.focus();
+  }, [matching, asked, draft.supplier]);
+
+  const known = draft.supplierId
+    ? everySupplier.find((supplier) => supplier.id === draft.supplierId)
+    : findSupplier(suppliers, draft.supplier);
+  const currency = known?.currency?.trim().toUpperCase() || currencyOf(companiesQuery.data, activeCompany);
   const total = draft.lines.reduce(
     (sum, line) => sum + Math.max(0, parseDecimal(line.qty_ordered)) * Math.max(0, parseDecimal(line.unit_cost)),
     0,
   );
-  const change = (patch: Partial<Draft>) => setDraft((current) => ({ ...current, ...patch }));
+  const jobs = useMemo(() => activeRecords(workOrdersQuery.data), [workOrdersQuery.data]);
+  const forOrders = [...new Set(draft.lines.map((line) => line.work_order_id.trim()).filter(Boolean))]
+    .map((id) => ({ id, sale: jobs.find((job) => job.id === id)?.sales_order_id }));
+  const change = (patch: Partial<OrderDraft>) => setDraft((current) => ({ ...current, ...patch }));
   const changeLine = (index: number, patch: (line: DraftLine) => Partial<DraftLine>) =>
     setDraft((current) => ({
       ...current,
@@ -253,73 +192,32 @@ export function NewPurchaseOrder({ start, onClose }: { start: PurchaseOrderStart
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const vendorId = draft.vendorId.trim();
-    if (!vendorId) {
+    if (!draft.supplier.trim()) {
       pushToast({ tone: "error", title: "Please choose or enter a supplier" });
       return;
     }
-    const builtLines: PoLineRecord[] = draft.lines
-      .filter((l) => l.item_id.trim().length > 0 || l.description.trim().length > 0)
-      .map((l, idx) => {
-        const itemId =
-          l.item_id.trim() ||
-          `${l.item_category === "service" ? "SVC" : "NS"}-${String(idx + 1).padStart(2, "0")}`;
-        const qty = Math.max(0, parseDecimal(l.qty_ordered));
-        const unitCost = Math.max(0, parseDecimal(l.unit_cost));
-        const isExpense = l.item_category === "non_stock" || l.item_category === "service";
-        return {
-          line_no: (idx + 1) * 10,
-          item_id: itemId,
-          description: l.description.trim() || itemId,
-          qty_ordered: qty > 0 ? String(qty) : "1",
-          qty_received: "0",
-          unit: (l.unit || "ea").toLowerCase(),
-          unit_cost: unitCost.toFixed(2),
-          require_mtr_cert: false,
-          item_category: l.item_category,
-          ...(isExpense && l.expense_account.trim() ? { expense_account: l.expense_account.trim() } : {}),
-          ...(isExpense && l.cost_center.trim() ? { cost_center: l.cost_center.trim() } : {}),
-          ...(isExpense && l.work_order_id.trim() ? { work_order_id: l.work_order_id.trim() } : {}),
-          ...(draft.expected.trim() ? { required_date: draft.expected.trim() } : {}),
-          ...(l.vendor_promise_date.trim() ? { vendor_promise_date: l.vendor_promise_date.trim() } : {}),
-        };
-      });
-
-    if (builtLines.length === 0) {
+    const written = (line: DraftLine) => line.item_id.trim().length > 0 || line.description.trim().length > 0;
+    if (!draft.lines.some(written)) {
       pushToast({ tone: "error", title: "Add at least one line item to the purchase order" });
       return;
     }
-
-    const poId = draft.id.trim() || `PO-${new Date().getFullYear()}-${String(Date.now()).slice(-4)}`;
-    const status: "draft" | "issued" = canApprovePo ? draft.status : "draft";
-    const payload: Record<string, unknown> = {
-      id: poId,
-      company: activeCompany,
-      plant_id: draft.plantId.trim() || start.plant || defaultPlantId,
-      vendor_id: vendorId,
-      order_date: todayIsoDate(),
-      expected_date: draft.expected.trim() || undefined,
-      required_date: draft.expected.trim() || undefined,
-      currency,
-      is_subcontract: false,
-      status,
-      lines: builtLines,
-    };
-
+    const unclear = draft.lines.findIndex(
+      (line) => written(line) && !(validQuantity(line.qty_ordered) && validPrice(line.unit_cost)),
+    );
+    if (unclear >= 0) {
+      pushToast({ tone: "error", title: `Check the quantity and unit cost on line ${(unclear + 1) * 10}` });
+      return;
+    }
     setSubmitting(true);
     try {
-      if (isLiveServerConnected) {
-        await bomcadApi.createProcurePurchaseOrder(activeTenant, payload);
-        await refreshSupply(client, activeTenant);
-      } else {
-        changePreviewOrders(client, activeTenant, (orders) => [payload as unknown as PurchaseOrderRecord, ...orders]);
-      }
+      const placed = await place({ ...draft, status: canApprovePo ? draft.status : "draft" }, everySupplier);
+      const status = placed.status ?? draft.status;
       pushToast({
         tone: "ok",
-        title: status === "draft" ? `Created Draft Purchase Order ${poId}` : `Issued Purchase Order ${poId}`,
-        detail: `${countOf(builtLines.length, "line")} for ${supplierName(vendorId)} (${formatStatusLabel(status)}).`,
+        title: status === "draft" ? `Created Draft Purchase Order ${placed.id}` : `Issued Purchase Order ${placed.id}`,
+        detail: `${countOf(placed.lines.length, "line")} for ${known ? supplierLabel(known) : draft.supplier.trim()} (${formatStatusLabel(status)}).`,
       });
-      onClose();
+      onClose(placed);
     } catch (err) {
       reportApiError("Create Purchase Order", err);
     } finally {
@@ -330,7 +228,7 @@ export function NewPurchaseOrder({ start, onClose }: { start: PurchaseOrderStart
   return (
     <DrawerModal
       open
-      onClose={onClose}
+      onClose={() => onClose()}
       title="New Purchase Order"
       subtitle="Create a purchase order for stock parts, direct-expense shop supplies, or outside services."
       variant="drawer"
@@ -346,7 +244,7 @@ export function NewPurchaseOrder({ start, onClose }: { start: PurchaseOrderStart
             </span>
           </div>
           <div style={{ display: "flex", gap: 8 }}>
-            <button type="button" className="btn" onClick={onClose}>
+            <button type="button" className="btn" onClick={() => onClose()}>
               Cancel
             </button>
             <button
@@ -354,7 +252,7 @@ export function NewPurchaseOrder({ start, onClose }: { start: PurchaseOrderStart
               form="new-po-form"
               className="btn btn-primary"
               data-testid="submit-new-po-btn"
-              disabled={submitting}
+              disabled={submitting || suppliersLoading}
             >
               <ShoppingCart size={13} />
               <span>
@@ -376,39 +274,41 @@ export function NewPurchaseOrder({ start, onClose }: { start: PurchaseOrderStart
             <input
               id="po-id-input"
               className="input mono"
-              required
+              placeholder="Automatic"
               value={draft.id}
               onChange={(e) => change({ id: e.target.value })}
             />
           </div>
           <div className="field">
-            <label htmlFor="po-vendor-select">Supplier</label>
-            {suppliers.length > 0 ? (
-              <select
-                id="po-vendor-select"
-                className="select"
-                required
-                value={draft.vendorId}
-                onChange={(e) => change({ vendorId: e.target.value })}
-              >
-                <option value="">Choose supplier…</option>
-                {suppliers.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.name} ({v.code || v.id})
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <input
-                id="po-vendor-select"
-                className="input mono"
-                required
-                placeholder="e.g. VEND-SUPPLIER-01"
-                value={draft.vendorId}
-                onChange={(e) => change({ vendorId: e.target.value })}
-              />
-            )}
+            <label htmlFor="po-supplier">Supplier</label>
+            <input
+              ref={supplierField}
+              id="po-supplier"
+              className="input"
+              list="po-supplier-options"
+              autoComplete="off"
+              required
+              value={draft.supplier}
+              onChange={(e) => {
+                setTyped(true);
+                change({ supplier: e.target.value, supplierId: findSupplier(suppliers, e.target.value)?.id ?? "" });
+              }}
+            />
           </div>
+          {forOrders.length > 0 && (
+            <div className="field" style={{ gridColumn: "1 / -1" }}>
+              <label htmlFor="po-for">For</label>
+              <output id="po-for">
+                {forOrders.map(({ id, sale }, index) => (
+                  <span key={id}>
+                    {index > 0 && " · "}
+                    Work order <RecordLink kind="work_order" id={id} onOpen={() => onClose()} />
+                    {sale && <> for sales order <RecordLink kind="sales_order" id={sale} onOpen={() => onClose()} /></>}
+                  </span>
+                ))}
+              </output>
+            </div>
+          )}
           <div className="field" style={{ gridColumn: "1 / -1" }}>
             <label htmlFor="po-plant-select">Location / Plant</label>
             {plants.length > 0 ? (
@@ -435,13 +335,13 @@ export function NewPurchaseOrder({ start, onClose }: { start: PurchaseOrderStart
             )}
           </div>
           <div className="field">
-            <label htmlFor="po-expected-date">Expected Delivery Date</label>
+            <label htmlFor="po-needed-by">Needed By</label>
             <input
-              id="po-expected-date"
+              id="po-needed-by"
               type="date"
               className="input mono"
-              value={draft.expected}
-              onChange={(e) => change({ expected: e.target.value })}
+              value={draft.neededBy}
+              onChange={(e) => change({ neededBy: e.target.value })}
             />
           </div>
           <div className="field">
@@ -475,7 +375,7 @@ export function NewPurchaseOrder({ start, onClose }: { start: PurchaseOrderStart
             type="button"
             className="btn"
             data-testid="po-add-line-btn"
-            onClick={() => change({ lines: [...draft.lines, blankLine(draft.expected)] })}
+            onClick={() => change({ lines: [...draft.lines, blankLine()] })}
           >
             <Plus size={12} />
             <span>Add Line</span>
@@ -516,10 +416,10 @@ export function NewPurchaseOrder({ start, onClose }: { start: PurchaseOrderStart
                 </div>
                 <div className="form-grid">
                   <div className="field">
-                    <label>Line Category</label>
+                    <label htmlFor={`po-line-${idx}-category`}>Line Category</label>
                     <select
+                      id={`po-line-${idx}-category`}
                       className="select"
-                      aria-label={`Line ${idx + 1} category`}
                       value={line.item_category}
                       onChange={(e) => {
                         const category = e.target.value as LineCategory;
@@ -540,8 +440,9 @@ export function NewPurchaseOrder({ start, onClose }: { start: PurchaseOrderStart
                     </select>
                   </div>
                   <div className="field">
-                    <label>Part / Item Code</label>
+                    <label htmlFor={`po-line-${idx}-item`}>Part / Item Code</label>
                     <input
+                      id={`po-line-${idx}-item`}
                       className="input mono"
                       list="po-part-options"
                       placeholder={isExpense ? "e.g. SHOP-GLOVES" : "Choose or enter part ID"}
@@ -555,10 +456,7 @@ export function NewPurchaseOrder({ start, onClose }: { start: PurchaseOrderStart
                             ? {
                                 description: matched.name,
                                 unit: matched.base_unit || l.unit,
-                                unit_cost:
-                                  parseDecimal(matched.standard_unit_cost_6dp) > 0
-                                    ? matched.standard_unit_cost_6dp
-                                    : l.unit_cost,
+                                unit_cost: shownPrice(matched.standard_unit_cost_6dp) || l.unit_cost,
                               }
                             : {}),
                         }));
@@ -566,8 +464,9 @@ export function NewPurchaseOrder({ start, onClose }: { start: PurchaseOrderStart
                     />
                   </div>
                   <div className="field">
-                    <label>Description</label>
+                    <label htmlFor={`po-line-${idx}-description`}>Description</label>
                     <input
+                      id={`po-line-${idx}-description`}
                       className="input"
                       placeholder="Part or supply description"
                       value={line.description}
@@ -575,17 +474,20 @@ export function NewPurchaseOrder({ start, onClose }: { start: PurchaseOrderStart
                     />
                   </div>
                   <div className="field">
-                    <label>Quantity</label>
+                    <label htmlFor={`po-line-${idx}-qty`}>Quantity</label>
                     <input
+                      id={`po-line-${idx}-qty`}
                       className="input mono num"
+                      inputMode="decimal"
                       required
                       value={line.qty_ordered}
                       onChange={(e) => changeLine(idx, () => ({ qty_ordered: e.target.value }))}
                     />
                   </div>
                   <div className="field">
-                    <label>Unit</label>
+                    <label htmlFor={`po-line-${idx}-unit`}>Unit</label>
                     <select
+                      id={`po-line-${idx}-unit`}
                       className="select mono"
                       value={line.unit}
                       onChange={(e) => changeLine(idx, () => ({ unit: e.target.value }))}
@@ -594,17 +496,20 @@ export function NewPurchaseOrder({ start, onClose }: { start: PurchaseOrderStart
                     </select>
                   </div>
                   <div className="field">
-                    <label>Unit Cost ({currency})</label>
+                    <label htmlFor={`po-line-${idx}-cost`}>Unit Cost ({currency})</label>
                     <input
+                      id={`po-line-${idx}-cost`}
                       className="input mono num"
+                      inputMode="decimal"
                       required
                       value={line.unit_cost}
                       onChange={(e) => changeLine(idx, () => ({ unit_cost: e.target.value }))}
                     />
                   </div>
                   <div className="field">
-                    <label>Supplier Promise Date</label>
+                    <label htmlFor={`po-line-${idx}-promised`}>Supplier Promise Date</label>
                     <input
+                      id={`po-line-${idx}-promised`}
                       type="date"
                       className="input mono"
                       value={line.vendor_promise_date}
@@ -614,8 +519,9 @@ export function NewPurchaseOrder({ start, onClose }: { start: PurchaseOrderStart
                   {isExpense && (
                     <>
                       <div className="field">
-                        <label>Expense Account</label>
+                        <label htmlFor={`po-line-${idx}-account`}>Expense Account</label>
                         <input
+                          id={`po-line-${idx}-account`}
                           className="input mono"
                           list="po-expense-account-options"
                           placeholder="6320"
@@ -624,8 +530,9 @@ export function NewPurchaseOrder({ start, onClose }: { start: PurchaseOrderStart
                         />
                       </div>
                       <div className="field">
-                        <label>Cost Center</label>
+                        <label htmlFor={`po-line-${idx}-cost-center`}>Cost Center</label>
                         <input
+                          id={`po-line-${idx}-cost-center`}
                           className="input mono"
                           data-testid={`po-line-cost-center-${idx}`}
                           placeholder="e.g. SHOP-CNC"
@@ -634,11 +541,12 @@ export function NewPurchaseOrder({ start, onClose }: { start: PurchaseOrderStart
                         />
                       </div>
                       <div className="field">
-                        <label>
+                        <label htmlFor={`po-line-${idx}-work-order`}>
                           Work Order / Job{sapTerms ? " (Account F)" : ""}
                         </label>
                         {openWorkOrders.length > 0 ? (
                           <select
+                            id={`po-line-${idx}-work-order`}
                             className="select mono"
                             data-testid={`po-line-work-order-${idx}`}
                             value={line.work_order_id}
@@ -653,6 +561,7 @@ export function NewPurchaseOrder({ start, onClose }: { start: PurchaseOrderStart
                           </select>
                         ) : (
                           <input
+                            id={`po-line-${idx}-work-order`}
                             className="input mono"
                             data-testid={`po-line-work-order-${idx}`}
                             placeholder="Optional WO #"
@@ -668,6 +577,11 @@ export function NewPurchaseOrder({ start, onClose }: { start: PurchaseOrderStart
             );
           })}
         </div>
+        <datalist id="po-supplier-options">
+          {suppliers.map((supplier) => (
+            <option key={supplier.id} value={supplierLabel(supplier)} />
+          ))}
+        </datalist>
         <datalist id="po-part-options">
           {items.map((it) => (
             <option key={it.id} value={it.id}>

@@ -393,7 +393,7 @@ async fn end_to_end_white_label_pdf_and_compliance_packet_routes() {
         &router,
         json_req(
             Method::POST,
-            "/api/tenants/docs-mfg/master/purchase-orders",
+            "/api/tenants/docs-mfg/procure/purchase-orders",
             Some(&owner_auth),
             None,
             Some(json!({

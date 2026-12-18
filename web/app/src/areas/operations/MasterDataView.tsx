@@ -25,6 +25,10 @@ import {
   type VendorRecord,
   type WorkCenterRecord,
 } from "../../types/domain";
+import { useOpenRecord } from "../../components/RecordLink";
+import { NewPurchaseOrder } from "./purchasing/NewPurchaseOrder";
+import type { PurchaseOrderStart } from "./purchasing/orderDraft";
+import { usePurchasingRights } from "./purchasing/purchaseOrders";
 import { itemCatalog } from "./shelfData";
 import { MrpItemMasterModal } from "./MrpItemMasterModal";
 
@@ -380,10 +384,7 @@ interface OrderLineDraft {
   description: string;
   qty_ordered: string;
   unit: string;
-  unit_amount: string;
-  item_category: "stock" | "non_stock" | "service";
-  expense_account: string;
-  vendor_promise_date: string;
+  unit_price: string;
   requested_date: string;
   preserved?: Record<string, unknown>;
 }
@@ -395,43 +396,26 @@ function createEmptyOrderLine(lineNo: number): OrderLineDraft {
     description: "",
     qty_ordered: "1",
     unit: "ea",
-    unit_amount: "0.00",
-    item_category: "stock",
-    expense_account: "",
-    vendor_promise_date: "",
+    unit_price: "0.00",
     requested_date: "",
   };
 }
 
-function extractOrderLinesFromRaw(
-  raw: Record<string, unknown>,
-  kind: "sales-orders" | "purchase-orders",
-): OrderLineDraft[] {
+function extractOrderLinesFromRaw(raw: Record<string, unknown>): OrderLineDraft[] {
   if (!Array.isArray(raw.lines)) return [];
-  return (raw.lines as Array<Record<string, unknown>>).map((l, idx) => {
-    const rawCat = String(l.item_category ?? "stock").toLowerCase();
-    const itemCategory: OrderLineDraft["item_category"] =
-      rawCat === "non_stock" ? "non_stock" : rawCat === "service" ? "service" : "stock";
-    return {
-      line_no: Number(l.line_no ?? (idx + 1) * 10),
-      item_id: String(l.item_id ?? ""),
-      description: String(l.description ?? ""),
-      qty_ordered: String(l.qty_ordered ?? "1"),
-      unit: String(l.unit ?? "ea"),
-      unit_amount: String(kind === "sales-orders" ? (l.unit_price ?? "0.00") : (l.unit_cost ?? "0.00")),
-      item_category: itemCategory,
-      expense_account: String(l.expense_account ?? ""),
-      vendor_promise_date: String(l.vendor_promise_date ?? ""),
-      requested_date: String(l.requested_date ?? ""),
-      preserved: l,
-    };
-  });
+  return (raw.lines as Array<Record<string, unknown>>).map((l, idx) => ({
+    line_no: Number(l.line_no ?? (idx + 1) * 10),
+    item_id: String(l.item_id ?? ""),
+    description: String(l.description ?? ""),
+    qty_ordered: String(l.qty_ordered ?? "1"),
+    unit: String(l.unit ?? "ea"),
+    unit_price: String(l.unit_price ?? "0.00"),
+    requested_date: String(l.requested_date ?? ""),
+    preserved: l,
+  }));
 }
 
-function buildOrderLinesPayload(
-  drafts: OrderLineDraft[],
-  kind: "sales-orders" | "purchase-orders",
-): Array<Record<string, unknown>> {
+function buildOrderLinesPayload(drafts: OrderLineDraft[]): Array<Record<string, unknown>> {
   return drafts
     .filter((d) => d.item_id.trim().length > 0 || d.description.trim().length > 0)
     .map((d, idx) => {
@@ -439,38 +423,16 @@ function buildOrderLinesPayload(
       const itemId = d.item_id.trim() || `ITEM-${idx + 1}`;
       const desc = d.description.trim() || itemId;
       const lineNo = d.line_no > 0 ? d.line_no : (idx + 1) * 10;
-      const qtyOrdered = decVal(d.qty_ordered, "1");
-      const unit = strVal(d.unit, "ea").toLowerCase();
-      const unitAmount = decVal(d.unit_amount, "0.00");
-
-      if (kind === "sales-orders") {
-        return {
-          ...base,
-          line_no: lineNo,
-          item_id: itemId,
-          description: desc,
-          qty_ordered: qtyOrdered,
-          qty_shipped: base.qty_shipped !== undefined ? String(base.qty_shipped) : "0",
-          unit,
-          unit_price: unitAmount,
-          ...(d.requested_date.trim() ? { requested_date: d.requested_date.trim() } : {}),
-        };
-      }
-
-      const isExpense = d.item_category === "non_stock" || d.item_category === "service";
       return {
         ...base,
         line_no: lineNo,
         item_id: itemId,
         description: desc,
-        qty_ordered: qtyOrdered,
-        qty_received: base.qty_received !== undefined ? String(base.qty_received) : "0",
-        unit,
-        unit_cost: unitAmount,
-        require_mtr_cert: Boolean(base.require_mtr_cert ?? false),
-        item_category: d.item_category,
-        ...(isExpense && d.expense_account.trim() ? { expense_account: d.expense_account.trim() } : {}),
-        ...(d.vendor_promise_date.trim() ? { vendor_promise_date: d.vendor_promise_date.trim() } : {}),
+        qty_ordered: decVal(d.qty_ordered, "1"),
+        qty_shipped: base.qty_shipped !== undefined ? String(base.qty_shipped) : "0",
+        unit: strVal(d.unit, "ea").toLowerCase(),
+        unit_price: decVal(d.unit_price, "0.00"),
+        ...(d.requested_date.trim() ? { requested_date: d.requested_date.trim() } : {}),
       };
     });
 }
@@ -613,10 +575,13 @@ function normalizeCustomerTierValue(rawTier: unknown): string {
   return matched ? matched.value : s;
 }
 
+/** The kinds of record written here; purchase orders are written in Purchasing's drawer. */
+type WrittenKind = Exclude<MasterEntitySlug, "purchase-orders">;
+
 /**
- * The fields of each kind of record, matching `crates/master/src/types.rs` for all 21 `EntityKind`s.
+ * The fields of each kind of record written here, matching `crates/master/src/types.rs`.
  */
-const ENTITY_FORM_SCHEMA: Record<MasterEntitySlug, EntityFormSchema> = {
+const ENTITY_FORM_SCHEMA: Record<WrittenKind, EntityFormSchema> = {
   companies: {
     codeLabel: "Company Code",
     codePlaceholder: "US02",
@@ -1287,47 +1252,6 @@ const ENTITY_FORM_SCHEMA: Record<MasterEntitySlug, EntityFormSchema> = {
     }),
   },
 
-  "purchase-orders": {
-    codeLabel: "PO ID",
-    codePlaceholder: "PO-4501",
-    nameLabel: "Vendor ID",
-    namePlaceholder: "VEND-RYERSON",
-    extraFields: [
-      { key: "plant_id", label: "Plant ID", input: "text", placeholder: "Default plant", width: 115 },
-      { key: "order_date", label: "Order Date", input: "date", width: 138 },
-      { key: "currency", label: "Currency", input: "text", defaultValue: "USD", width: 84 },
-      { key: "is_subcontract", label: "Subcontract", input: "checkbox", defaultValue: false },
-    ],
-    buildCreatePayload: ({ id, name, company, defaultPlant, values }) => ({
-      id,
-      company,
-      plant_id: strVal(values.plant_id, defaultPlant),
-      vendor_id: name,
-      order_date: strVal(values.order_date, todayIsoDate()),
-      currency: strVal(values.currency, "USD").toUpperCase(),
-      is_subcontract: boolVal(values.is_subcontract, false),
-      status: "issued",
-      lines: [],
-    }),
-    extractEditValues: (raw, fallbackName) => ({
-      displayName: String(raw.vendor_id ?? fallbackName),
-      values: {
-        plant_id: String(raw.plant_id ?? ""),
-        order_date: String(raw.order_date ?? todayIsoDate()),
-        currency: String(raw.currency ?? "USD"),
-        is_subcontract: Boolean(raw.is_subcontract),
-      },
-    }),
-    applyEditPayload: (existing, displayName, values) => ({
-      ...existing,
-      vendor_id: displayName,
-      plant_id: strVal(values.plant_id, String(existing.plant_id ?? "")),
-      order_date: strVal(values.order_date, String(existing.order_date ?? todayIsoDate())),
-      currency: strVal(values.currency, String(existing.currency ?? "USD")).toUpperCase(),
-      is_subcontract: boolVal(values.is_subcontract, false),
-    }),
-  },
-
   requisitions: {
     codeLabel: "Requisition ID",
     codePlaceholder: "PR-2026-01",
@@ -1733,10 +1657,13 @@ const ENTITY_FORM_SCHEMA: Record<MasterEntitySlug, EntityFormSchema> = {
   },
 };
 
+function formSchema(kind: MasterEntitySlug): EntityFormSchema | undefined {
+  return kind === "purchase-orders" ? undefined : ENTITY_FORM_SCHEMA[kind];
+}
+
 function defaultFieldValuesForKind(kind: MasterEntitySlug, defaultPlant: string): Record<string, string | boolean> {
-  const schema = ENTITY_FORM_SCHEMA[kind];
   const out: Record<string, string | boolean> = {};
-  for (const field of schema.extraFields) {
+  for (const field of formSchema(kind)?.extraFields ?? []) {
     if (field.key === "plant_id") {
       out[field.key] = defaultPlant;
     } else if (field.input === "date") {
@@ -1956,8 +1883,9 @@ export function MasterDataView() {
     navigate("ops.mes");
   };
 
-  const canIssuePurchaseOrder =
-    !isLiveServerConnected || caps.is_admin || caps.can_approve_po || caps.can_manage_procurement;
+  const { canApprovePo } = usePurchasingRights();
+  const openRecord = useOpenRecord();
+  const [ordering, setOrdering] = useState<PurchaseOrderStart | null>(null);
 
   const canTabAction = (tab: MasterViewTab, action: MasterWriteAction): boolean => {
     if (tab === "work-orders") {
@@ -1965,6 +1893,8 @@ export function MasterDataView() {
     }
     // Quotes are written and revised in Quotes or Money In, which keep their history.
     if (tab === "quotes" && action !== "archive" && action !== "restore") return false;
+    // Purchase orders are written in Purchasing's drawer and changed in Purchasing.
+    if (tab === "purchase-orders" && action === "update") return false;
     if (!isLiveServerConnected || caps.is_admin) return true;
     switch (tab) {
       case "items":
@@ -2114,14 +2044,7 @@ export function MasterDataView() {
   const canUpdateCurrentTab = canTabAction(activeTab, "update");
   const canArchiveCurrentTab = canTabAction(activeTab, "archive");
   const canRestoreCurrentTab = canTabAction(activeTab, "restore");
-  const canUpdateRow = (row: MasterRow): boolean => {
-    if (!canUpdateCurrentTab) return false;
-    if (kind === "purchase-orders" && !canIssuePurchaseOrder) {
-      return row.status.toLowerCase() === "draft";
-    }
-    return true;
-  };
-  const isOrderKind = !isAccountsTab && (kind === "sales-orders" || kind === "purchase-orders");
+  const isOrderKind = !isAccountsTab && kind === "sales-orders";
   const isBomKind = !isAccountsTab && kind === "boms";
   const isRoutingKind = !isAccountsTab && kind === "routings";
   const isCustomerKind = !isAccountsTab && kind === "customers";
@@ -2226,7 +2149,7 @@ export function MasterDataView() {
     visibleTabs.find((t) => t.slug === activeTab) ??
     MASTER_ENTITY_KINDS.find((k) => k.slug === activeTab) ??
     { slug: activeTab, label: activeTab === "accounts" ? "Accounts" : "Records" };
-  const currentSchema = ENTITY_FORM_SCHEMA[kind];
+  const currentSchema = formSchema(kind);
 
   const rows = useMemo<MasterRow[]>(() => {
     if (isAccountsTab) return [];
@@ -2263,14 +2186,15 @@ export function MasterDataView() {
       setMm02Modal({ open: true, mode: "edit", row });
       return;
     }
+    if (!currentSchema) return;
     setEditingRow(row);
     setEditJsonMode(false);
     const raw = row.rawData ?? { id: row.id, company: activeCompany, code: row.code, name: row.name };
     const extracted = currentSchema.extractEditValues(raw, row.name);
     setEditName(extracted.displayName);
     setEditValues(extracted.values);
-    if (kind === "sales-orders" || kind === "purchase-orders") {
-      const existingLines = extractOrderLinesFromRaw(raw, kind);
+    if (kind === "sales-orders") {
+      const existingLines = extractOrderLinesFromRaw(raw);
       setEditOrderLines(existingLines.length > 0 ? existingLines : [createEmptyOrderLine(10)]);
     } else {
       setEditOrderLines([]);
@@ -2309,9 +2233,10 @@ export function MasterDataView() {
     displayName: string,
     values: Record<string, string | boolean>,
   ): Record<string, unknown> => {
+    if (!currentSchema) return base;
     const editedPayload = currentSchema.applyEditPayload(base, displayName, values, defaultPlant);
-    if (kind === "sales-orders" || kind === "purchase-orders") {
-      const builtLines = buildOrderLinesPayload(editOrderLines, kind);
+    if (kind === "sales-orders") {
+      const builtLines = buildOrderLinesPayload(editOrderLines);
       return {
         ...editedPayload,
         lines: builtLines.length > 0 ? builtLines : Array.isArray(base.lines) ? base.lines : [],
@@ -2337,7 +2262,7 @@ export function MasterDataView() {
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isAccountsTab || !newName.trim()) return;
+    if (isAccountsTab || !currentSchema || !newName.trim()) return;
     const code = (
       newCode.trim() || `${kind.slice(0, 3).toUpperCase()}-${rows.length + 1}`
     ).toUpperCase();
@@ -2350,12 +2275,8 @@ export function MasterDataView() {
       values: extraValues,
     });
     let payload: Record<string, unknown> = basePayload;
-    if (kind === "sales-orders" || kind === "purchase-orders") {
-      payload = {
-        ...basePayload,
-        ...(kind === "purchase-orders" && !canIssuePurchaseOrder ? { status: "draft" } : {}),
-        lines: buildOrderLinesPayload(createOrderLines, kind),
-      };
+    if (kind === "sales-orders") {
+      payload = { ...basePayload, lines: buildOrderLinesPayload(createOrderLines) };
     } else if (kind === "boms") {
       payload = { ...basePayload, lines: buildBomLinesPayload(createBomLines) };
     } else if (kind === "routings") {
@@ -2387,7 +2308,7 @@ export function MasterDataView() {
       id: code,
       code,
       name: newName.trim(),
-      status: kind === "purchase-orders" && !canIssuePurchaseOrder ? "draft" : "active",
+      status: "active",
       version: 1,
       meta: `Company ${activeCompany}`,
       rawData: payload,
@@ -2590,7 +2511,7 @@ export function MasterDataView() {
         return;
       }
     } else {
-      if (!editName.trim()) return;
+      if (!currentSchema || !editName.trim()) return;
       const base =
         editingRow.rawData ??
         currentSchema.buildCreatePayload({
@@ -2811,18 +2732,24 @@ export function MasterDataView() {
             <div onClick={(e) => e.stopPropagation()}>
               <RowActionMenu
                 primary={
-                  canUpdateRow(row.original)
+                  kind === "purchase-orders"
                     ? {
-                        label:
-                          kind === "items"
-                            ? caps.can_edit_engineering_master || !isLiveServerConnected
-                              ? "Edit"
-                              : "Edit MRP"
-                            : "Edit",
-                        testId: `md-edit-btn-${row.original.id}`,
-                        onClick: () => openEditDrawer(row.original),
+                        label: "Open in Purchasing",
+                        testId: `md-open-po-btn-${row.original.id}`,
+                        onClick: () => openRecord("purchase_order", row.original.id),
                       }
-                    : undefined
+                    : canUpdateCurrentTab
+                      ? {
+                          label:
+                            kind === "items"
+                              ? caps.can_edit_engineering_master || !isLiveServerConnected
+                                ? "Edit"
+                                : "Edit MRP"
+                              : "Edit",
+                          testId: `md-edit-btn-${row.original.id}`,
+                          onClick: () => openEditDrawer(row.original),
+                        }
+                      : undefined
                 }
                 overflow={
                   canArchiveCurrentTab
@@ -2867,7 +2794,7 @@ export function MasterDataView() {
       canUpdateCurrentTab,
       canArchiveCurrentTab,
       canRestoreCurrentTab,
-      canIssuePurchaseOrder,
+      openRecord,
       caps.can_edit_engineering_master,
       navigate,
     ],
@@ -3023,7 +2950,6 @@ export function MasterDataView() {
   };
 
   const renderOrderLinesEditor = (
-    orderKind: "sales-orders" | "purchase-orders",
     lines: OrderLineDraft[],
     setLines: React.Dispatch<React.SetStateAction<OrderLineDraft[]>>,
     prefix: "create" | "edit",
@@ -3041,7 +2967,7 @@ export function MasterDataView() {
     >
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
         <span style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-secondary)" }}>
-          {orderKind === "sales-orders" ? "Sales Order Line Items" : "Purchase Order Line Items"} ({lines.length})
+          Sales Order Line Items ({lines.length})
         </span>
         <button
           type="button"
@@ -3064,36 +2990,11 @@ export function MasterDataView() {
             key={`${prefix}-line-${idx}`}
             style={{
               display: "grid",
-              gridTemplateColumns:
-                orderKind === "purchase-orders"
-                  ? "1.1fr 1.3fr 1.4fr 0.65fr 0.75fr 0.85fr auto"
-                  : "1.3fr 1.5fr 0.7fr 0.8fr 0.9fr auto",
+              gridTemplateColumns: "1.3fr 1.5fr 0.7fr 0.8fr 0.9fr auto",
               gap: 6,
               alignItems: "end",
             }}
           >
-            {orderKind === "purchase-orders" && (
-              <div className="field">
-                <label>Category</label>
-                <select
-                  className="select"
-                  value={line.item_category}
-                  onChange={(e) =>
-                    setLines((prev) =>
-                      prev.map((l, i) =>
-                        i === idx
-                          ? { ...l, item_category: e.target.value as OrderLineDraft["item_category"] }
-                          : l,
-                      ),
-                    )
-                  }
-                >
-                  <option value="stock">Stock</option>
-                  <option value="non_stock">Non-Stock</option>
-                  <option value="service">Service</option>
-                </select>
-              </div>
-            )}
             <div className="field">
               <label>Part ID</label>
               <input
@@ -3114,10 +3015,7 @@ export function MasterDataView() {
                               ? {
                                   description: matched.name,
                                   unit: matched.base_unit || l.unit,
-                                  unit_amount:
-                                    orderKind === "sales-orders"
-                                      ? matched.default_sell_price || l.unit_amount
-                                      : matched.standard_unit_cost_6dp || l.unit_amount,
+                                  unit_price: matched.default_sell_price || l.unit_price,
                                 }
                               : {}),
                           }
@@ -3171,13 +3069,13 @@ export function MasterDataView() {
               </select>
             </div>
             <div className="field">
-              <label>{orderKind === "sales-orders" ? "Unit Price" : "Unit Cost"}</label>
+              <label>Unit Price</label>
               <input
                 className="input mono num"
-                value={line.unit_amount}
+                value={line.unit_price}
                 onChange={(e) =>
                   setLines((prev) =>
-                    prev.map((l, i) => (i === idx ? { ...l, unit_amount: e.target.value } : l)),
+                    prev.map((l, i) => (i === idx ? { ...l, unit_price: e.target.value } : l)),
                   )
                 }
               />
@@ -3994,13 +3892,15 @@ export function MasterDataView() {
               type="button"
               className="btn btn-primary"
               data-testid="md-new-record-btn"
-              onClick={() => setCreateDrawerOpen(true)}
+              onClick={() => (kind === "purchase-orders" ? setOrdering({ lines: [] }) : setCreateDrawerOpen(true))}
             >
               <Plus size={14} />
               <span>
-                {kind === "purchase-orders" && !canIssuePurchaseOrder
-                  ? "New Draft PO"
-                  : `New ${currentTabMeta.label}`}
+                {kind !== "purchase-orders"
+                  ? `New ${currentTabMeta.label}`
+                  : canApprovePo
+                    ? "New Purchase Order"
+                    : "New Draft PO"}
               </span>
             </button>
           )}
@@ -4054,6 +3954,8 @@ export function MasterDataView() {
           )}
         </select>
       </div>
+
+      {ordering && <NewPurchaseOrder start={ordering} onClose={() => setOrdering(null)} />}
 
       {/* Modal: Create Record (for non-Item entities, keeping the catalog table clean above the fold) */}
       <DrawerModal
@@ -4149,7 +4051,7 @@ export function MasterDataView() {
               />
             </div>
           </form>
-        ) : (
+        ) : currentSchema && (
           <form
             id="md-create-form"
             onSubmit={handleCreate}
@@ -4192,13 +4094,7 @@ export function MasterDataView() {
                 </button>
               </div>
             )}
-            {isOrderKind &&
-              renderOrderLinesEditor(
-                kind as "sales-orders" | "purchase-orders",
-                createOrderLines,
-                setCreateOrderLines,
-                "create",
-              )}
+            {isOrderKind && renderOrderLinesEditor(createOrderLines, setCreateOrderLines, "create")}
             {isBomKind && renderBomLinesEditor(createBomLines, setCreateBomLines, "create")}
             {isRoutingKind && renderRoutingOpsEditor(createRoutingOps, setCreateRoutingOps, "create")}
             {isCustomerKind &&
@@ -4311,7 +4207,7 @@ export function MasterDataView() {
           </>
         }
       >
-        {editingRow && (
+        {editingRow && currentSchema && (
           <form id="md-edit-form" onSubmit={handleSaveEdit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             {caps.is_admin && (
             <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center" }}>
@@ -4359,13 +4255,7 @@ export function MasterDataView() {
                 {currentSchema.extraFields.map((field) =>
                   renderSchemaField(field, editValues, setEditValues, "md-edit"),
                 )}
-                {isOrderKind &&
-                  renderOrderLinesEditor(
-                    kind as "sales-orders" | "purchase-orders",
-                    editOrderLines,
-                    setEditOrderLines,
-                    "edit",
-                  )}
+                {isOrderKind && renderOrderLinesEditor(editOrderLines, setEditOrderLines, "edit")}
                 {isBomKind && renderBomLinesEditor(editBomLines, setEditBomLines, "edit")}
                 {isRoutingKind && renderRoutingOpsEditor(editRoutingOps, setEditRoutingOps, "edit")}
                 {isCustomerKind &&
