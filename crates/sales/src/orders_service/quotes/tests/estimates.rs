@@ -142,6 +142,7 @@ fn rays_service_estimate_becomes_an_invoice_and_is_paid() {
     })).unwrap())
     .unwrap();
     let id = saved.data["quote"]["id"].as_str().unwrap().to_owned();
+    assert!(id.starts_with("EST-2026-"), "a service company numbers its estimates: {id}");
 
     let invoiced = bill(&db, &directory, &ray, &id, "INV-RAY-1").unwrap();
     let invoice = &invoiced.data["invoice"];

@@ -323,7 +323,7 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
   const shipDateField = <label className="sq-field">Requested ship date
     <input type="date" className="input" value={shipDate} min={today} onChange={(e) => setShipDate(e.target.value)}/>
   </label>;
-  const quoteNumber = live && !reply && <label className="sq-field">Quote number
+  const quoteNumber = live && !reply && <label className="sq-field">{service ? "Estimate number" : "Quote number"}
     <input className="input" value={reference} placeholder="Automatic" onChange={(e) => setReference(e.target.value)} />
   </label>;
   const CostSummary = serviceEstimate ? "details" : "div";

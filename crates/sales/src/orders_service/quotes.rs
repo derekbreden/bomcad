@@ -202,6 +202,14 @@ pub fn evaluate_quote_matrix(
     Ok(SalesOrdersOutcome::ok(value))
 }
 
+/// A service company's quotes are its customers' estimates: numbered and printed as estimates.
+fn service_company(db: &TenantDb, company: &CompanyCode) -> SalesOrdersResult<bool> {
+    let profile = db.with_reader(|conn| {
+        Ok(MasterStore::get::<bomcad_master::CompanyRecord>(conn, company.as_str())?.map(|c| c.data.business_profile))
+    })?;
+    Ok(profile == Some(bomcad_master::BusinessProfile::LocalService))
+}
+
 fn resolve_quote_lifecycle_status(
     quote: &QuoteEstimateRecord,
     recorded: Option<&str>,
@@ -417,8 +425,9 @@ pub fn create_quote(
     let quote_id = match explicit {
         Some(id) => id.to_string(),
         None => {
-            let seq = db.next_sequence(&format!("QT-{}", company.as_str()))?;
-            format!("QT-{}-{seq:04}", quote_date.format("%Y"))
+            let prefix = if service_company(db, &company)? { "EST" } else { "QT" };
+            let seq = db.next_sequence(&format!("{prefix}-{}", company.as_str()))?;
+            format!("{prefix}-{}-{seq:04}", quote_date.format("%Y"))
         }
     };
     let mode = req.mode.unwrap_or_else(|| {
@@ -1169,10 +1178,7 @@ pub fn render_quote_pdf_bytes(
     }
 
     let copy = quote.customer_document.as_ref();
-    let profile = db.with_reader(|conn| {
-        Ok(MasterStore::get::<bomcad_master::CompanyRecord>(conn, company.as_str())?.map(|c| c.data.business_profile))
-    })?;
-    let estimate = copy.is_some() || profile == Some(bomcad_master::BusinessProfile::LocalService);
+    let estimate = copy.is_some() || service_company(db, &company)?;
     let mut branding = company_branding(db, &company)?;
     if let Some(seller) = copy.map(|c| c.seller.trim())
         && !seller.is_empty()

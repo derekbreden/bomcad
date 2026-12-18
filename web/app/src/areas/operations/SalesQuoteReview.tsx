@@ -48,6 +48,8 @@ interface ReviewProps {
   canOrder: boolean;
   /** Whether the person may post the invoice for a quote's service work. */
   canInvoice: boolean;
+  /** A service company's quotes print as estimates. */
+  serviceCompany?: boolean;
   canCreateItem: boolean;
   kinds?: ReadonlyMap<string, string>;
   busy: boolean;
@@ -63,7 +65,7 @@ interface ReviewProps {
   onReply?: (input: ReplyInput) => void;
 }
 
-export function SalesQuoteReview({ tenant, company, seller, quote, original, correction, onOpenQuote, onCorrect, email, live, canWrite, canRevise, canReviseEstimate, canOrder, canInvoice, canCreateItem, kinds, busy, onRecord, onOrder, plants, onCheck, onOpenOrder, onOpenInvoice, onRevise, onHistory, onReply }: ReviewProps) {
+export function SalesQuoteReview({ tenant, company, seller, quote, original, correction, onOpenQuote, onCorrect, email, live, canWrite, canRevise, canReviseEstimate, canOrder, canInvoice, serviceCompany, canCreateItem, kinds, busy, onRecord, onOrder, plants, onCheck, onOpenOrder, onOpenInvoice, onRevise, onHistory, onReply }: ReviewProps) {
   const client = useQueryClient();
   const { navigate } = useAppState();
   const [channel, setChannel] = useState("");
@@ -218,7 +220,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
         ) : (
           <div className="sq-paper">
             <div className="sq-document-id">
-              <strong>{seller}</strong><span>{customerEstimate ? "Estimate" : "Quote"} {quote.id}
+              <strong>{seller}</strong><span>{customerEstimate || serviceCompany ? "Estimate" : "Quote"} {quote.id}
                 {quote.revision > 1 ? ` · Revision ${quote.revision}` : ""}</span>
             </div>
             <div className="sq-address">
@@ -242,7 +244,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
                 {customerDocument && Number(quote.tax) > 0 && <div>
                   <span>Sales tax</span><span /><strong>{formatMoney(quote.tax)}</strong>
                 </div>}
-                <div className="sq-sum"><span>{estimate ? "Estimate" : "Total before tax"}</span><strong>{quote.totalDisplay}</strong></div>
+                <div className="sq-sum"><span>{estimate ? "Estimate" : serviceCompany ? "Estimate before tax" : "Total before tax"}</span><strong>{quote.totalDisplay}</strong></div>
               </div>
             )}
             {quote.notes && <p className="sq-terms">{quote.notes}</p>}

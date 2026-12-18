@@ -2393,6 +2393,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     enabled: liveAuthenticated && Boolean(quoteRevisionsModalId),
     retry: false,
   });
+  const revisionRequests = (quoteRevisionsQuery.data?.revisions ?? []).some(rev => rev.customer_request || rev.reason);
 
   const hanaSalesQuery = useQuery({
     queryKey: ["hana-sales-orders", activeTenant],
@@ -4615,6 +4616,10 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
       }
 
       const document = readCustomerDocument(q.customer_document);
+      if (document && !isQtyBreak && lines.length > 0) {
+        totalDisplay = formatMoney(lines.reduce((acc, l) => acc + parseDecimal(l.qty) * parseDecimal(l.unit_price), 0)
+          + parseDecimal(q.tax_amount ? String(q.tax_amount) : "0"));
+      }
       return {
         id: qId,
         revision: Number(q.revision ?? 1),
@@ -8302,6 +8307,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                 (caps.can_write_sales || caps.can_post_invoice || caps.can_post_journal)}
               canOrder={canStartSale && (isLiveServerConnected || inBrowserSample) && !getQuoteAwardBlockReason(focusedQuote, todayIsoDate())}
               canInvoice={isLiveServerConnected && !caps.is_agent && (caps.can_post_invoice || caps.can_post_journal)}
+              serviceCompany={profileConfig.profile === "local_service"}
               onOpenInvoice={(id) => {
                 emitNavHints({ "bomcad.books.focusInvoiceId": id });
                 navigate("books.money-in");
@@ -12129,7 +12135,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                   <th>Valid Until</th>
                   <th className="align-right">Total</th>
                   <th>Status</th>
-                  <th>Customer request</th>
+                  {revisionRequests && <th>Customer request</th>}
                 </tr>
               </thead>
               <tbody>
@@ -12141,7 +12147,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                       isIsoDateStrictlyBefore(rev.valid_until, todayIsoDate()));
                   const revDisplayStatus = revExpired
                     ? "Expired"
-                    : revStatusLower === "revised" ? (rev.revised_at ? "Revised " + formatShortDate(rev.revised_at.slice(0, 10), true) : "Revised")
+                    : revStatusLower === "revised" ? (rev.revised_at ? "Revised " + formatShortDate(rev.revised_at, true) : "Revised")
                       : formatQuoteStatusDisplay(rev.lifecycle_status);
                   const revSignalTone =
                     revStatusLower === "converted"
@@ -12165,7 +12171,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                           <span>{revDisplayStatus}</span>
                         </span>
                       </td>
-                      <td data-label="Customer request" className="cell-muted">{rev.customer_request || rev.reason || "—"}</td>
+                      {revisionRequests && <td data-label="Customer request" className="cell-muted">{rev.customer_request || rev.reason || "—"}</td>}
                     </tr>
                   );
                 })}

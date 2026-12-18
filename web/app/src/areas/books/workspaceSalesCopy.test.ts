@@ -41,7 +41,7 @@ describe("workspace sales copies", () => {
       quote_date: fields.date,
       valid_until: fields.dueDate,
       tax_amount: "8.50",
-      lines: [{ line_no: 1, description: "Install outlet", qty: "2.250000", unit: "hr", unit_price: "100.00", line_total: "225.00" }],
+      lines: [{ line_no: 1, description: "Install outlet", qty: "2.25", unit: "hr", unit_price: "100.00", line_total: "225.00" }],
       customer_document: {
         job: fields.job, notes: fields.notes, units: ["hr"], editable_copy: estimate,
         address: { street: "48 Elm Avenue", street2: "Unit 2", city: "Allston", state: "MA", postal_code: "02134", country_iso2: "US" },
