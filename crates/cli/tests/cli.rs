@@ -677,7 +677,7 @@ fn open_prints_what_a_project_holds() {
 
     let reply = json_of(&bomcad(&repo(), &["--no-daemon", "--json", "project", "examples/bracket"]));
     assert_eq!(reply["ok"], true);
-    assert_eq!(reply["result"]["counts"]["parts"], 11);
+    assert_eq!(reply["result"]["counts"]["parts"], 13);
     assert_eq!(reply["result"]["places"], json!(["parts", "checks"]));
     let link = text_of(&bomcad(&repo(), &["--no-daemon", "--link", "project", "examples/bracket"]));
     assert_eq!(link, format!("https://bomcad.com/open#parts?in={}&project=bracket\n", example("bracket").display()));
@@ -703,10 +703,13 @@ fn parts_lists_sections_and_links() {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines[0], "Products");
     assert!(lines[1].starts_with("  bracket "), "{text}");
-    assert_eq!(lines[2], "stl");
-    assert_eq!(lines.len(), 13, "{text}");
+    assert_eq!(lines[2], "bracket");
+    assert_eq!(lines.len(), 16, "{text}");
     assert_eq!(lines[1], "  bracket           file      3d");
-    assert_eq!(lines[3], "  stl/base_plate    file      3d           base_plate");
+    assert_eq!(lines[3], "  bracket-b         file      3d");
+    assert_eq!(lines[4], "  bracket-c         file      3d");
+    assert_eq!(lines[5], "stl");
+    assert_eq!(lines[6], "  stl/base_plate    file      3d           base_plate");
     let pump = example("pump-mount");
     let found = text_of(&bomcad(&pump, &["--no-daemon", "parts", "bracket"]));
     assert_eq!(found.lines().collect::<Vec<_>>(), ["Made", "  PM-0003  made      3d print fit Bracket"]);
