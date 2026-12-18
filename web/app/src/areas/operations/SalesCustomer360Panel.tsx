@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Calendar, CheckCircle2, Copy, CreditCard,
-  Mail, MapPin, Package, Phone, Plus, RotateCcw, Save, Search,
+  Mail, MapPin, Package, Phone, Plus, Save, Search,
   Trash2, TrendingUp, UserPlus, Users,
 } from "lucide-react";
 import { bomcadApi } from "../../api/client";
@@ -16,6 +16,7 @@ import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import { emitNavHints } from "../../lib/navHints";
 import { jobStatus, useJobs, visitWhen } from "../issues/work";
 import { CustomerAccountHistory } from "./CustomerAccountHistory";
+import { CustomerReturns } from "./CustomerReturns";
 import { customerSearchText } from "./customerSearch";
 import { CUSTOMER_TIER_OPTIONS } from "../../types/domain";
 import type { CustomerContactRecord, CustomerRecord, InspectedRecord, ItemRecord, PostalAddress } from "../../types/domain";
@@ -59,11 +60,6 @@ interface CrmBlanketOrderDto {
   currency: string; status: string; agreed_qty: string; released_qty: string; remaining_qty: string;
   remaining_value: string; release_count: number;
   lines: Array<{ line_no: number; item_id: string; description: string; remaining_qty: string }>;
-}
-interface CrmRmaDto {
-  id: string; customer_id: string; sales_order_id?: string | null; plant_id: string; currency: string;
-  status: string; reason: string; authorized_total: string; credit_memo_id?: string | null;
-  lines: Array<{ line_no: number; item_id: string; qty_remaining: string; qty_received?: string }>;
 }
 
 const OPP_STAGES = [
@@ -121,9 +117,6 @@ export function SalesCustomer360Panel({
   const canWriteSales = !caps.is_agent && (caps.can_write_sales || caps.is_admin);
   const canRequestRelease = !caps.is_agent && (caps.can_write_sales || caps.can_write_draft || caps.is_admin);
   const canManageOwner = !caps.is_agent && (caps.can_write_sales || caps.can_manage_finance_master || caps.is_admin);
-  const canCreateRma = !caps.is_agent && (caps.can_write_sales || caps.can_manage_quality || caps.is_admin);
-  const canReceiveRma = !caps.is_agent && (caps.can_post_stock || caps.can_manage_quality || caps.is_admin);
-  const canCreditRma = !caps.is_agent && (caps.can_post_journal || caps.can_manage_finance_master || caps.is_admin);
   const queryClient = useQueryClient();
 
   const invalidate = (...keys: Array<readonly unknown[]>) =>
@@ -175,16 +168,6 @@ export function SalesCustomer360Panel({
   const [releaseLineQtys, setReleaseLineQtys] = useState<Record<number, string>>({});
   const [releasingBlanket, setReleasingBlanket] = useState(false);
 
-  const [newRmaOpen, setNewRmaOpen] = useState(false);
-  const [rmaForm, setRmaForm] = useState({ soId: "", reason: "", itemId: "", qty: "1", price: "", disposition: "quarantine" });
-  const [savingRma, setSavingRma] = useState(false);
-  const [receiveTarget, setReceiveTarget] = useState<CrmRmaDto | null>(null);
-  const [receiveBucket, setReceiveBucket] = useState<"quarantine" | "unrestricted">("quarantine");
-  const [receiveSloc, setReceiveSloc] = useState("RMA-QUAR");
-  const [receiveNotes, setReceiveNotes] = useState("");
-  const [receivingRma, setReceivingRma] = useState(false);
-  const [creditingRmaId, setCreditingRmaId] = useState<string | null>(null);
-  const [escalatingRmaId, setEscalatingRmaId] = useState<string | null>(null);
 
   const priceListsQuery = useQuery({
     queryKey: ["sales-price-lists", tenant, company],
@@ -260,17 +243,10 @@ export function SalesCustomer360Panel({
     retry: false,
   });
 
-  const rmasQuery = useQuery({
-    queryKey: ["crm-rmas", tenant, company],
-    queryFn: async () => (await bomcadApi.listCrmRmas(tenant, { company })) as unknown as { rmas: CrmRmaDto[] },
-    enabled: isLiveServerConnected && innerTab === "rmas",
-    retry: false,
-  });
-
   const catalogItemsQuery = useQuery({
     queryKey: ["master-items-sales", tenant],
     queryFn: () => bomcadApi.listMaster<ItemRecord>(tenant, "items", { company, limit: 250 }),
-    enabled: isLiveServerConnected && (innerTab === "blanket" || innerTab === "rmas"),
+    enabled: isLiveServerConnected && innerTab === "blanket",
     retry: false,
   });
   const catalogItems = useMemo(() => (catalogItemsQuery.data?.items ?? []).filter((it) => !it.archived), [catalogItemsQuery.data]);
@@ -288,12 +264,7 @@ export function SalesCustomer360Panel({
   const selectedEntry = useMemo(() => customers.find((c) => c.id === selectedCustomerId) ?? null, [customers, selectedCustomerId]);
   const c360 = customer360Query.data ?? null;
   const customerBlankets = useMemo(() => (blanketOrdersQuery.data?.blanket_orders ?? []).filter((b) => !selectedCustomerId || b.customer_id === selectedCustomerId), [blanketOrdersQuery.data, selectedCustomerId]);
-  const customerRmas = useMemo(() => (rmasQuery.data?.rmas ?? []).filter((r) => !selectedCustomerId || r.customer_id === selectedCustomerId), [rmasQuery.data, selectedCustomerId]);
   const customerOrders = useMemo(() => c360?.orders ?? [], [c360]);
-  const selectedRmaOrder = useMemo(
-    () => customerOrders.find((o) => o.id === rmaForm.soId) ?? null,
-    [customerOrders, rmaForm.soId],
-  );
 
   const inspectCustomer360 = () => {
     if (!c360) return;
@@ -594,97 +565,6 @@ export function SalesCustomer360Panel({
         detail: `${countOf(linesToRelease.length, "line")} scheduled for ${releaseDate}.`,
       });
     } catch (err) { onError("Release blanket PO", err); } finally { setReleasingBlanket(false); }
-  };
-
-  const handleCreateRma = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedCustomerId || !rmaForm.reason.trim() || !rmaForm.itemId.trim()) return;
-    setSavingRma(true);
-    try {
-      await bomcadApi.createCrmRma(tenant, {
-        company, customer_id: selectedCustomerId, sales_order_id: rmaForm.soId.trim() || undefined,
-        reason: rmaForm.reason.trim(),
-        lines: [{ item_id: rmaForm.itemId.trim(), qty_authorized: Math.max(1, parseDecimal(rmaForm.qty)).toString(), unit_price: rmaForm.price.trim() ? parseDecimal(rmaForm.price).toFixed(2) : undefined, disposition: rmaForm.disposition }],
-      });
-      await invalidate(["crm-rmas", tenant]);
-      setRmaForm((p) => ({ ...p, soId: "", reason: "", itemId: "", price: "" }));
-      setNewRmaOpen(false);
-      onToast({ tone: "ok", title: "RMA authorized" });
-    } catch (err) { onError("Create RMA", err); } finally { setSavingRma(false); }
-  };
-
-  const handleReceiveRma = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!receiveTarget) return;
-    const linesToReceive = receiveTarget.lines.filter((l) => parseDecimal(l.qty_remaining) > 0).map((l) => ({ item_id: l.item_id, qty_received: l.qty_remaining }));
-    if (linesToReceive.length === 0) return;
-    setReceivingRma(true);
-    try {
-      await bomcadApi.receiveCrmRma(tenant, receiveTarget.id, {
-        company, bucket: receiveBucket, storage_location: receiveSloc.trim() || undefined,
-        inspection_notes: receiveNotes.trim() || undefined, lines: linesToReceive,
-      });
-      await invalidate(["crm-rmas", tenant]);
-      setReceiveTarget(null);
-      setReceiveNotes("");
-      onToast({ tone: "ok", title: `Received return stock for ${receiveTarget.id}` });
-    } catch (err) { onError("Receive RMA return", err); } finally { setReceivingRma(false); }
-  };
-
-  const handleIssueRmaCredit = async (rma: CrmRmaDto) => {
-    setCreditingRmaId(rma.id);
-    try {
-      const res = (await bomcadApi.issueCrmRmaCreditMemo(tenant, rma.id, { company })) as Record<string, unknown>;
-      await invalidate(
-        ["crm-rmas", tenant],
-        ["sales-customer-360", tenant],
-        ["sales-orders-readiness", tenant],
-        ["sales-order-diagnostics", tenant],
-      );
-      const creditMemoObj =
-        res.credit_memo && typeof res.credit_memo === "object"
-          ? (res.credit_memo as Record<string, unknown>)
-          : null;
-      const cmId =
-        typeof creditMemoObj?.credit_memo_id === "string" && creditMemoObj.credit_memo_id.trim()
-          ? creditMemoObj.credit_memo_id
-          : typeof res.credit_memo_id === "string"
-            ? res.credit_memo_id
-            : "";
-      onToast({ tone: "ok", title: cmId ? `Issued Credit Memo ${cmId}` : `Issued credit memo for ${rma.id}` });
-    } catch (err) { onError("Issue RMA credit memo", err); } finally { setCreditingRmaId(null); }
-  };
-
-  const handleEscalateRmaToFinance = async (rma: CrmRmaDto) => {
-    setEscalatingRmaId(rma.id);
-    try {
-      const custName = c360?.customer.name ?? selectedEntry?.data.name ?? rma.customer_id;
-      const res = await bomcadApi.createHubEscalation(tenant, {
-        company,
-        department: "finance",
-        title: `Credit memo requested for RMA ${rma.id}`,
-        summary: `Requesting Finance to issue AR credit memo (${formatMoney(rma.authorized_total, rma.currency)}) for RMA ${rma.id}${rma.sales_order_id ? ` (SO ${rma.sales_order_id})` : ""} — ${rma.reason}. Status: ${formatStatusLabel(rma.status)}.`,
-        priority: "normal",
-        pre_order: false,
-        entity_kind: rma.sales_order_id ? "sales_order" : "customer",
-        entity_id: rma.sales_order_id || rma.customer_id,
-        customer_id: rma.customer_id,
-        customer_name: custName,
-      });
-      const ticketId = String(
-        res.id ?? (res.escalation as Record<string, unknown> | undefined)?.id ?? "",
-      );
-      await invalidate(["hub-escalations-summary", tenant], ["hub-escalations", tenant]);
-      onToast({
-        tone: "ok",
-        title: ticketId ? `Escalated ${rma.id} to Finance (${ticketId})` : `Escalated ${rma.id} to Finance`,
-        detail: "Logged in Escalations Hub for Finance credit memo review.",
-      });
-    } catch (err) {
-      onError("Escalate RMA to Finance", err);
-    } finally {
-      setEscalatingRmaId(null);
-    }
   };
 
   const account = c360?.customer ?? selectedEntry?.data;
@@ -1561,225 +1441,11 @@ export function SalesCustomer360Panel({
             </div>
           )}
 
-          {/* RMAs & RETURNS */}
-          {innerTab === "rmas" && (
-            <div className="card-body" data-testid="crm-rmas-panel" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}><RotateCcw size={13} /><span>RMAs, Return Receipts &amp; Credit Memos</span></h3>
-                {canCreateRma && (
-                  <button type="button" className="btn btn-primary" data-testid="crm-new-rma-btn" onClick={() => setNewRmaOpen((v) => !v)}>
-                    <Plus size={13} /><span>{newRmaOpen ? "Cancel" : "Authorize RMA"}</span>
-                  </button>
-                )}
-              </div>
-
-              {newRmaOpen && canCreateRma && (
-                <form onSubmit={(e) => void handleCreateRma(e)} className="card" style={{ padding: 12, display: "flex", flexDirection: "column", gap: 8 }}>
-                  <div className="form-grid">
-                    <div className="field">
-                      <label htmlFor="rma-so-select">Linked Sales Order</label>
-                      <select
-                        id="rma-so-select"
-                        data-testid="rma-so-select"
-                        className="select"
-                        value={rmaForm.soId}
-                        onChange={(e) => {
-                          const nextSoId = e.target.value;
-                          const matchedSo = customerOrders.find((o) => o.id === nextSoId);
-                          const firstLine = matchedSo?.lines?.[0];
-                          setRmaForm((p) => ({
-                            ...p,
-                            soId: nextSoId,
-                            itemId: firstLine?.item_id ?? p.itemId,
-                            qty: firstLine?.qty_ordered ?? p.qty,
-                            price: firstLine?.unit_price ? parseDecimal(firstLine.unit_price).toFixed(2) : p.price,
-                          }));
-                        }}
-                      >
-                        <option value="">Standalone RMA (No Sales Order)</option>
-                        {customerOrders.map((o) => (
-                          <option key={o.id} value={o.id}>
-                            {o.id} · {o.order_date} · {formatStatusLabel(o.status ?? "confirmed")}
-                            {o.customer_po ? ` · PO ${o.customer_po}` : ""}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div className="field">
-                      <label htmlFor="rma-item-select">Return Item / Part</label>
-                      {catalogItems.length > 0 || (selectedRmaOrder?.lines?.length ?? 0) > 0 ? (
-                        <select
-                          id="rma-item-select"
-                          data-testid="rma-item-select"
-                          className="select"
-                          value={rmaForm.itemId}
-                          required
-                          onChange={(e) => {
-                            const nextItem = e.target.value;
-                            const soLine = selectedRmaOrder?.lines?.find((l) => l.item_id === nextItem);
-                            const catItem = catalogItems.find((it) => (it.data.id || it.id) === nextItem);
-                            const nextPrice = soLine?.unit_price
-                              ? parseDecimal(soLine.unit_price).toFixed(2)
-                              : catItem && parseDecimal(catItem.data.default_sell_price) > 0
-                                ? parseDecimal(catItem.data.default_sell_price).toFixed(2)
-                                : rmaForm.price;
-                            setRmaForm((p) => ({
-                              ...p,
-                              itemId: nextItem,
-                              qty: soLine?.qty_ordered ?? p.qty,
-                              price: nextPrice,
-                            }));
-                          }}
-                        >
-                          <option value="">Select part to return…</option>
-                          {selectedRmaOrder && (selectedRmaOrder.lines ?? []).length > 0 && (
-                            <optgroup label={`Lines on ${selectedRmaOrder.id}`}>
-                              {selectedRmaOrder.lines.map((l) => (
-                                <option key={`so-${l.line_no}-${l.item_id}`} value={l.item_id}>
-                                  {l.item_id} — {l.description} ({l.qty_ordered} @ {formatMoney(l.unit_price, selectedRmaOrder.currency)})
-                                </option>
-                              ))}
-                            </optgroup>
-                          )}
-                          {catalogItems.length > 0 && (
-                            <optgroup label="Catalog Parts">
-                              {catalogItems.map((it) => (
-                                <option key={it.id} value={it.data.id || it.id}>
-                                  {it.data.sku || it.id} — {it.data.name}
-                                </option>
-                              ))}
-                            </optgroup>
-                          )}
-                        </select>
-                      ) : (
-                        <input
-                          id="rma-item-select"
-                          className="input mono"
-                          value={rmaForm.itemId}
-                          onChange={(e) => setRmaForm((p) => ({ ...p, itemId: e.target.value }))}
-                          required
-                          placeholder="Item ID / SKU"
-                        />
-                      )}
-                    </div>
-                    <div className="field">
-                      <label htmlFor="rma-reason">Return Reason</label>
-                      <input id="rma-reason" className="input" value={rmaForm.reason} onChange={(e) => setRmaForm((p) => ({ ...p, reason: e.target.value }))} required placeholder="e.g. Damaged in transit" />
-                    </div>
-                    <div className="field">
-                      <label htmlFor="rma-qty">Qty · Unit Price · Disposition</label>
-                      <div style={{ display: "grid", gridTemplateColumns: "80px 1fr 120px", gap: 6 }}>
-                        <input id="rma-qty" type="number" min={1} className="input mono num" value={rmaForm.qty} onChange={(e) => setRmaForm((p) => ({ ...p, qty: e.target.value }))} required placeholder="Qty" />
-                        <input type="number" step="0.01" min={0} className="input mono num" value={rmaForm.price} onChange={(e) => setRmaForm((p) => ({ ...p, price: e.target.value }))} placeholder="Unit Price" aria-label="RMA unit price" />
-                        <select className="select" value={rmaForm.disposition} onChange={(e) => setRmaForm((p) => ({ ...p, disposition: e.target.value }))} aria-label="RMA disposition">
-                          <option value="quarantine">Quarantine</option><option value="restock">Restock</option><option value="scrap">Scrap</option>
-                        </select>
-                      </div>
-                    </div>
-                  </div>
-                  <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                    <button type="submit" className="btn btn-primary" disabled={savingRma}>{savingRma ? "Creating…" : "Authorize RMA"}</button>
-                  </div>
-                </form>
-              )}
-
-              {receiveTarget && (
-                <form onSubmit={(e) => void handleReceiveRma(e)} className="card" style={{ padding: 12, display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", background: "var(--bg-panel)" }}>
-                  <strong className="mono">Receive {receiveTarget.id}</strong>
-                  <select className="select" style={{ width: 150 }} value={receiveBucket} onChange={(e) => { const b = e.target.value as "quarantine" | "unrestricted"; setReceiveBucket(b); setReceiveSloc(b === "quarantine" ? "RMA-QUAR" : "WH-MAIN"); }}>
-                    <option value="quarantine">Quarantine Stock</option><option value="unrestricted">Unrestricted Stock</option>
-                  </select>
-                  <input className="input mono" style={{ width: 120 }} value={receiveSloc} onChange={(e) => setReceiveSloc(e.target.value)} placeholder="Storage loc" />
-                  <input className="input" style={{ flex: 1, minWidth: 160 }} value={receiveNotes} onChange={(e) => setReceiveNotes(e.target.value)} placeholder="Inspection notes" />
-                  <button type="submit" className="btn btn-primary" disabled={receivingRma}>{receivingRma ? "Posting…" : "Post Return Receipt"}</button>
-                  <button type="button" className="btn" onClick={() => setReceiveTarget(null)}>Cancel</button>
-                </form>
-              )}
-
-              <div className="table-wrap">
-                <table className="data-table stack-on-phone">
-                  <thead><tr><th>RMA #</th><th>Reason &amp; Order</th><th className="align-right">Authorized</th><th>Status</th><th>Credit Memo</th><th className="align-right">Actions</th></tr></thead>
-                  <tbody>
-                    {customerRmas.length === 0 ? (
-                      <tr><td colSpan={6} className="cell-muted">No RMAs on file for this customer.</td></tr>
-                    ) : (
-                      customerRmas.map((r) => {
-                        const hasRemaining = r.lines.some((l) => parseDecimal(l.qty_remaining) > 0);
-                        const statusLower = (r.status ?? "").toLowerCase();
-                        const isReceivedOrInspected =
-                          statusLower === "received" ||
-                          statusLower === "partially_received" ||
-                          statusLower === "inspected" ||
-                          r.lines.some((l) => parseDecimal(l.qty_received ?? "0") > 0);
-                        const canOfferCredit = canCreditRma && !r.credit_memo_id && statusLower !== "closed";
-                        const canOfferEscalate = !canCreditRma && canRequestRelease && !r.credit_memo_id && statusLower !== "closed";
-                        const showReceivePrimary =
-                          canReceiveRma && hasRemaining && statusLower !== "credited" && statusLower !== "closed";
-                        const creditAction = {
-                          label: creditingRmaId === r.id ? "Issuing…" : "Issue Credit Memo",
-                          disabled: creditingRmaId === r.id || !isReceivedOrInspected,
-                          title: !isReceivedOrInspected
-                            ? "Receive RMA return before issuing credit"
-                            : "Issue AR credit memo for received return",
-                          testId: `rma-credit-btn-${r.id}`,
-                          onClick: () => void handleIssueRmaCredit(r),
-                        };
-                        const escalateAction = {
-                          label: escalatingRmaId === r.id ? "Escalating…" : "Escalate to Finance",
-                          disabled: escalatingRmaId === r.id,
-                          title: !isReceivedOrInspected
-                            ? "Receive RMA return before issuing credit; escalates request to Finance"
-                            : "Create a Finance escalation to issue an AR credit memo",
-                          testId: `rma-escalate-finance-btn-${r.id}`,
-                          onClick: () => void handleEscalateRmaToFinance(r),
-                        };
-                        return (
-                          <tr key={r.id} style={{ cursor: "default" }}>
-                            <td className="mono" style={{ fontWeight: 700 }}>{r.id}</td>
-                            <td data-label="Reason & Order">
-                              <div>{r.reason}</div>
-                              <div className="cell-muted mono" style={{ fontSize: "11px" }}>{r.sales_order_id ? `SO ${r.sales_order_id}` : "Standalone"} · Plant {r.plant_id}</div>
-                            </td>
-                            <td data-label="Authorized" className="r num money">{formatMoney(r.authorized_total, r.currency)}</td>
-                            <td data-label="Status"><span className="status-signal neutral"><span className="dot" /><span>{formatStatusLabel(r.status)}</span></span></td>
-                            <td data-label="Credit Memo" className="mono" style={{ fontSize: "11.5px" }}>
-                              {r.credit_memo_id ? (
-                                r.credit_memo_id
-                              ) : !isReceivedOrInspected && statusLower !== "closed" ? (
-                                <span className="cell-muted" style={{ fontFamily: "inherit" }}>
-                                  Receive RMA return before issuing credit
-                                </span>
-                              ) : (
-                                "—"
-                              )}
-                            </td>
-                            <td className="r">
-                              <RowActionMenu
-                                primary={
-                                  showReceivePrimary
-                                    ? { label: "Receive", onClick: () => setReceiveTarget(r) }
-                                    : canOfferCredit
-                                      ? creditAction
-                                      : canOfferEscalate
-                                        ? escalateAction
-                                        : undefined
-                                }
-                                overflow={[
-                                  ...(showReceivePrimary && canOfferCredit ? [creditAction] : []),
-                                  ...(showReceivePrimary && canOfferEscalate ? [escalateAction] : []),
-                                  ...(r.sales_order_id ? [{ label: `Open Order ${r.sales_order_id}`, onClick: () => onOpenOrder(r.sales_order_id!) }] : []),
-                                ]}
-                                menuLabel={`Actions for RMA ${r.id}`}
-                              />
-                            </td>
-                          </tr>
-                        );
-                      })
-                    )}
-                  </tbody>
-                </table>
-              </div>
-            </div>
+          {innerTab === "rmas" && selectedCustomerId && (
+            <CustomerReturns tenant={tenant} company={company}
+              customer={{ id: selectedCustomerId, name: detailName ?? selectedCustomerId }}
+              orders={customerOrders} onOpenOrder={onOpenOrder} onOpenBooksReceivables={onOpenBooksReceivables}
+              onToast={onToast} onError={onError} />
           )}
         </section>
       )}

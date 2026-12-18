@@ -10,7 +10,7 @@ import {
 import { DrawerModal } from "../../../components/DrawerModal";
 import { bomcadApi, formatApiError } from "../../../api/client";
 import type { CounterSale } from "../../../types/counter";
-import type { ItemRecord, PostalAddress } from "../../../types/domain";
+import type { PostalAddress } from "../../../types/domain";
 import { currencyMinorUnits, formatMoney, formatShortDate, parseDecimal, paymentTermsLabel, todayIsoDate } from "../../../lib/format";
 import {
   LOCAL_JURISDICTION_PRESETS,
@@ -20,6 +20,7 @@ import {
 import { getProfileConfig } from "../../../lib/profiles";
 import { useAppState } from "../../../state/AppStateContext";
 import { ContactPickerField, contactIdForName, useMasterContacts } from "./ContactsBookPanel";
+import { returnShelf, useReturnStock } from "./returnShelf";
 import { SearchSelect, pickDefaultAccount, type SearchSelectOption } from "./SearchSelect";
 
 /** Chooses an open invoice by customer, invoice number, due date and balance. */
@@ -1176,21 +1177,22 @@ export interface CreditMemoRmaModalProps {
   onClose: () => void;
   onPosted?: (date: string, id: string) => void;
   defaultInvoice?: InvoiceModalInvoiceSummary | null;
+  /** A return from Sales whose goods are back: the credit covers them and restocks nothing. */
+  rma?: ReturnToCredit;
+}
+
+/** A return authorized in Sales, with its goods received. */
+export interface ReturnToCredit {
+  id: string;
+  company: string;
+  customerId: string;
+  customer: string;
+  reason: string;
+  receivedTotal: string;
+  goods: string;
 }
 
 type CreditAction = "account" | "apply" | "refund" | "exchange";
-
-interface ReturnShelf {
-  part_id: string;
-  plant: string;
-  storage_location: string;
-  bucket: string | { kind: string };
-  unit_cost: string;
-}
-
-function shelfLabel(shelf: ReturnShelf) {
-  return [shelf.plant, shelf.storage_location].join(" · ");
-}
 
 function creditFor(invoice?: InvoiceModalInvoiceSummary | null) {
   const balance = parseDecimal(invoice?.balanceDue);
@@ -1205,18 +1207,18 @@ export function CreditMemoRmaModal(props: CreditMemoRmaModalProps) {
   return props.open ? <CreditForm {...props} /> : null;
 }
 
-function CreditForm({ defaultInvoice, onClose, onPosted }: CreditMemoRmaModalProps) {
-  const { activeTenant, activeTenantObj, liveAuthenticated, isLiveServerConnected, pushToast } = useAppState();
+function CreditForm({ defaultInvoice, rma, onClose, onPosted }: CreditMemoRmaModalProps) {
+  const { activeTenant, isLiveServerConnected, pushToast } = useAppState();
   const queryClient = useQueryClient();
   const [creditId, setCreditId] = useState(creditNumber);
   const [date, setDate] = useState(() => [todayIsoDate(), defaultInvoice?.issueDate ?? ""].sort()[1]);
   const [invoice, setInvoice] = useState(defaultInvoice);
   const [action, setAction] = useState<CreditAction>(parseDecimal(invoice?.balanceDue) > 0 ? "apply" : "account");
-  const [customerId, setCustomerId] = useState(invoice?.customerId ?? "");
-  const [customerName, setCustomerName] = useState(invoice?.customer ?? "");
-  const [amount, setAmount] = useState(creditFor(invoice).amount);
-  const [tax, setTax] = useState(creditFor(invoice).tax);
-  const [description, setDescription] = useState("");
+  const [customerId, setCustomerId] = useState(rma?.customerId ?? invoice?.customerId ?? "");
+  const [customerName, setCustomerName] = useState(rma?.customer ?? invoice?.customer ?? "");
+  const [amount, setAmount] = useState(rma ? parseDecimal(rma.receivedTotal).toFixed(2) : creditFor(invoice).amount);
+  const [tax, setTax] = useState(rma ? "0.00" : creditFor(invoice).tax);
+  const [description, setDescription] = useState(rma ? `Return ${rma.id} · ${rma.reason}` : "");
   const [returned, setReturned] = useState(false);
   const [part, setPart] = useState("");
   const [qty, setQty] = useState("1");
@@ -1234,35 +1236,14 @@ function CreditForm({ defaultInvoice, onClose, onPosted }: CreditMemoRmaModalPro
   const refundAccounts = usePostingAccounts(refund)
     .filter(a => a.role === "bank" || a.role === "processor_clearing");
   const applying = action === "apply";
-  const restock = exchange || returned;
+  const restock = !rma && (exchange || returned);
   const target = applying ? invoice : null;
   const total = exchange ? 0 : parseDecimal(amount);
   const included = exchange ? 0 : parseDecimal(tax);
-  const stock = useQuery({
-    queryKey: ["ledger-stock", activeTenant],
-    queryFn: () => bomcadApi.getStockLedger(activeTenant, { company: activeTenantObj?.companies?.[0] }),
-    enabled: liveAuthenticated && restock,
-    retry: false,
-  });
-  const catalog = useQuery({
-    queryKey: ["master", activeTenant, "items"],
-    queryFn: () => bomcadApi.listMaster<ItemRecord>(activeTenant, "items", { include_archived: false }),
-    enabled: liveAuthenticated && restock,
-    retry: false,
-  });
-  const items = catalog.data?.items ?? [];
-  const positions = Array.isArray(stock.data?.positions) ? stock.data.positions as ReturnShelf[] : [];
-  const shelves = positions.filter(p => p.part_id === part.trim()
-    && (typeof p.bucket === "string" ? p.bucket : p.bucket.kind).toLowerCase() === "unrestricted");
-  const locations = [...new Set(shelves.map(shelfLabel))];
-  const shelf = locations.length === 1 ? shelves[0] : shelves.find(p => shelfLabel(p) === location);
-  const stockCost = new Set(shelves.filter(p => shelf && shelfLabel(p) === shelfLabel(shelf))
-    .map(p => parseDecimal(p.unit_cost)).filter(n => n > 0));
-  const item = items.find(i => i.id === part.trim());
-  const knownCost = stockCost.size === 1 ? [...stockCost][0] : parseDecimal(item?.data.standard_unit_cost_6dp);
+  const stock = useReturnStock(restock);
+  const { item, locations, shelf, knownCost, costSource, needShelf } = returnShelf(stock, part, location);
   const unitCost = cost ?? (knownCost > 0 ? String(knownCost) : "");
   const remaining = parseDecimal(target?.balanceDue) - total;
-  const needShelf = locations.length > 1 && !shelf;
   const valid = creditId.trim() && customerName.trim() && date && (exchange || (total > 0 && included >= 0 && included <= total))
     && (!refund || refundAccounts.some(a => a.code === refundAccount))
     && (!applying || (target && remaining >= 0))
@@ -1271,7 +1252,7 @@ function CreditForm({ defaultInvoice, onClose, onPosted }: CreditMemoRmaModalPro
   const button = exchange ? "Record exchange" : refund ? "Record refund" : applying ? "Issue and apply credit" : "Issue credit";
   const useInvoice = (_id: string, summary?: InvoiceModalInvoiceSummary) => {
     setInvoice(summary);
-    if (!summary) return;
+    if (!summary || rma) return;
     setCustomerId(summary.customerId ?? "");
     setCustomerName(summary.customer);
     setAmount(creditFor(summary).amount);
@@ -1290,8 +1271,21 @@ function CreditForm({ defaultInvoice, onClose, onPosted }: CreditMemoRmaModalPro
     setError("");
     const id = creditId.trim();
     const destinationCode = exchange ? "quarantine" : destination;
+    const settle = {
+      ...(target && { apply_to_invoice_id: target.id }),
+      ...(refund && { refund_from_account: refundAccount }),
+    };
     try {
-      await bomcadApi.booksOp(activeTenant, "books.invoices.credit", {
+      if (rma) await bomcadApi.creditCrmRma(activeTenant, rma.id, {
+        company: rma.company,
+        credit_id: id,
+        date,
+        amount: (total - included).toFixed(2),
+        tax_amount: included.toFixed(2),
+        description: description.trim(),
+        ...settle,
+      });
+      else await bomcadApi.booksOp(activeTenant, "books.invoices.credit", {
         credit_id: id,
         date,
         customer_id: customerId || contactIdForName("customers", customerName),
@@ -1299,8 +1293,7 @@ function CreditForm({ defaultInvoice, onClose, onPosted }: CreditMemoRmaModalPro
         amount: (total - included).toFixed(2),
         tax_amount: included.toFixed(2),
         description: description.trim(),
-        ...(target && { apply_to_invoice_id: target.id }),
-        ...(refund && { refund_from_account: refundAccount }),
+        ...settle,
         ...(restock && {
           rma_restock: {
             part_id: part.trim(),
@@ -1321,12 +1314,13 @@ function CreditForm({ defaultInvoice, onClose, onPosted }: CreditMemoRmaModalPro
       await Promise.all([
         "books-invoices", "statements", "overview",
         ...(restock ? ["ledger-stock", "ledger-movements", "ledger-reconcile", "ops-multi-plant-stock"] : []),
+        ...(rma ? ["crm-rmas", "sales-customer-360"] : []),
       ].map(key => queryClient.invalidateQueries({ queryKey: [key, activeTenant] })));
       const title = exchange ? `Exchanged ${part} for ${replacement}`
         : target ? `Applied ${formatMoney(total)} to ${target.id}`
         : refund ? `Recorded a ${formatMoney(total)} refund`
         : `${customerName} has ${formatMoney(total)} in credit`;
-      pushToast({ tone: "ok", title, detail: restock
+      pushToast({ tone: "ok", title, detail: rma ? `${id} · ${rma.goods}` : restock
         ? `${qty} × ${part} ${destinationCode === "fg" ? "returned to stock" : "held for inspection"}.`
         : id });
       onPosted?.(date, id);
@@ -1340,7 +1334,8 @@ function CreditForm({ defaultInvoice, onClose, onPosted }: CreditMemoRmaModalPro
 
   return (
     <DrawerModal open onClose={() => { if (!submitting) onClose(); }}
-      title={exchange ? "Warranty exchange" : "Credit memo or return"} width="md" testId="credit-memo-rma-drawer"
+      title={rma ? `Credit return ${rma.id}` : exchange ? "Warranty exchange" : "Credit memo or return"}
+      width="md" testId="credit-memo-rma-drawer"
       footer={<>
         <button type="button" className="btn" disabled={submitting} onClick={onClose}>Cancel</button>
         <button type="submit" form="credit-memo-form" className="btn btn-primary" disabled={submitting || !valid}>
@@ -1368,7 +1363,7 @@ function CreditForm({ defaultInvoice, onClose, onPosted }: CreditMemoRmaModalPro
             <option value="account">Leave a credit on the customer’s account</option>
             <option value="apply">Issue a new credit against an invoice</option>
             <option value="refund">Record a refund</option>
-            <option value="exchange">Exchange under warranty at no charge</option>
+            {!rma && <option value="exchange">Exchange under warranty at no charge</option>}
           </select>
         </div>
         {refund && <div className="field">
@@ -1380,10 +1375,10 @@ function CreditForm({ defaultInvoice, onClose, onPosted }: CreditMemoRmaModalPro
           <div className="field">
             <label htmlFor="cm-apply-inv">Invoice</label>
             <OpenInvoiceSelect id="cm-apply-inv" value={invoice?.id ?? ""} date={date}
-              onChange={useInvoice} testId="credit-apply-invoice" />
+              customerId={rma?.customerId} onChange={useInvoice} testId="credit-apply-invoice" />
           </div>
           {target && <div>{target.customer} · {formatMoney(target.balanceDue)} due on {target.id}</div>}
-        </> : <div className="form-grid">
+        </> : rma ? <div>{rma.customer}</div> : <div className="form-grid">
           <ContactPickerField kind="customers" label="Saved customer" selectedId={customerId}
             selectedName={customerName} testId="credit-customer-picker"
             onSelect={cust => { setCustomerId(cust.id); setCustomerName(cust.name); setInvoice(null); }} />
@@ -1412,13 +1407,14 @@ function CreditForm({ defaultInvoice, onClose, onPosted }: CreditMemoRmaModalPro
           <label htmlFor="cm-desc">Reason or receipt number</label>
           <input id="cm-desc" className="input" value={description} onChange={e => setDescription(e.target.value)} />
         </div>
-        {!exchange && <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        {rma ? <div className="cell-muted">Returned · {rma.goods}</div>
+          : !exchange && <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <input type="checkbox" checked={returned} onChange={e => setReturned(e.target.checked)} />
           Return an item to inventory
         </label>}
         {restock && <>
           <datalist id="return-items">
-            {items.map(item => <option key={item.id} value={item.id}>{item.data.name}</option>)}
+            {stock.items.map(item => <option key={item.id} value={item.id}>{item.data.name}</option>)}
           </datalist>
           <div className="form-grid">
             <div className="field">
@@ -1444,8 +1440,7 @@ function CreditForm({ defaultInvoice, onClose, onPosted }: CreditMemoRmaModalPro
               <label htmlFor="cm-rma-cost">Cost per item</label>
               <input id="cm-rma-cost" className="input mono num" type="number" min="0.000001" step="0.000001"
                 required value={unitCost} onChange={e => setCost(e.target.value)} />
-              <small>{cost == null && knownCost > 0 ? stockCost.size === 1 ? "Stock cost · " + shelfLabel(shelf!) : "Catalog cost"
-                : "What the item cost you"}</small>
+              <small>{cost == null && costSource ? costSource : "What the item cost you"}</small>
             </div>
             <div className="field">
               <label htmlFor="cm-rma-dest">Where does it go?</label>

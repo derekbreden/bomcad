@@ -108,8 +108,8 @@ pub fn route_table() -> RouteTable {
         .route("/api/tenants/{tenant}/crm/rmas", get(crm::list_rmas), gate::tenant_read(), doc("crm", "list_rmas", "List customer return authorizations"))
         .route("/api/tenants/{tenant}/crm/rmas", post(crm::create_rma), gate::tenant_human_any(crm::PERMS_RMA_CREATE), doc("crm", "create_rma", "Authorize a customer return (RMA)"))
         .route("/api/tenants/{tenant}/crm/rmas/{id}", get(crm::get_rma), gate::tenant_read(), doc("crm", "get_rma", "Get one customer return authorization"))
-        .route("/api/tenants/{tenant}/crm/rmas/{id}/receive", post(crm::receive_rma), gate::tenant_human_any(crm::PERMS_RMA_RECEIVE), doc("crm", "receive_rma", "Receive returned stock for an RMA into inventory"))
-        .route("/api/tenants/{tenant}/crm/rmas/{id}/credit-memo", post(crm::issue_rma_credit_memo), gate::tenant_human_any(crm::PERMS_RMA_CREDIT), doc("crm", "issue_rma_credit_memo", "Post an AR credit memo journal entry for an RMA"))
+        .route("/api/tenants/{tenant}/crm/rmas/{id}/receive", post(crm::receive_rma), gate::tenant_human_any(crm::PERMS_RMA_RECEIVE), doc("crm", "receive_rma", "Put a return's goods back on the shelf, hold them for inspection or scrap them"))
+        .route("/api/tenants/{tenant}/crm/rmas/{id}/credit", post(crm::credit_rma), gate::tenant_human_any(crm::PERMS_RMA_CREDIT), doc("crm", "credit_rma", "Credit or refund the goods a return received"))
         // Master Data, Chart of Accounts & Document Sequences
         .route("/api/tenants/{tenant}/master/accounts", get(master::list_accounts), gate::tenant_read(), doc("master", "list_accounts", "List Chart of Accounts entries"))
         .route("/api/tenants/{tenant}/master/accounts", post(master::upsert_account), gate::tenant_human_any(bomcad_master::FINANCE_MASTER_PERMS), doc("master", "upsert_account", "Create or update a Chart of Accounts entry"))

@@ -2892,7 +2892,7 @@ export const bomcadApi = {
       { method: "POST", body: payload },
     ),
 
-  // CRM opportunities, forecast, activities, ship-to locations, blanket orders, quote revisions, and RMAs
+  // CRM opportunities, forecast, activities, ship-to locations, blanket orders, quote revisions, and returns
   listCrmOpportunities: (tenant: string, query?: Record<string, string | undefined>) =>
     apiRequest<Record<string, unknown>>(
       `/tenants/${encodeURIComponent(tenant)}/crm/opportunities`,
@@ -3064,10 +3064,10 @@ export const bomcadApi = {
       { method: "POST", body: payload },
     ),
 
-  issueCrmRmaCreditMemo: (tenant: string, rmaId: string, payload?: Record<string, unknown>) =>
+  creditCrmRma: (tenant: string, rmaId: string, payload: Record<string, unknown>) =>
     apiRequest<Record<string, unknown>>(
-      `/tenants/${encodeURIComponent(tenant)}/crm/rmas/${encodeURIComponent(rmaId)}/credit-memo`,
-      { method: "POST", body: payload ?? {} },
+      `/tenants/${encodeURIComponent(tenant)}/crm/rmas/${encodeURIComponent(rmaId)}/credit`,
+      { method: "POST", body: payload },
     ),
 
   // 2D drawing redlining, comparison, and special-order ECO impact

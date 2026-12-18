@@ -109,6 +109,8 @@ interface RichInvoiceRow extends Omit<DemoInvoice, "status"> {
   customerDocument?: CustomerDocument;
   taxAmount?: string;
   paymentLinkUrl?: string;
+  /** The return in Sales whose goods this credit covers. */
+  rmaId?: string;
 }
 
 function invoiceVisitDates(visits: Job[]) {
@@ -259,6 +261,7 @@ export function extractLiveInvoices(raw: unknown): RichInvoiceRow[] | null {
       payments: inBrowserSample && Array.isArray(inv.payments) ? inv.payments : undefined,
       paymentLinkUrl:
         typeof inv.payment_link_url === "string" ? inv.payment_link_url : undefined,
+      rmaId: typeof inv.rma_id === "string" ? inv.rma_id : undefined,
     };
   });
 }
@@ -585,6 +588,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
             ] : undefined,
           items: [
             { label: "Issued", value: formatShortDate(inv.issueDate, true) },
+            ...(inv.rmaId ? [{ label: "Return", value: inv.rmaId, mono: true }] : []),
             ...(document?.job ? [{ label: "Job", value: document.job }] : []),
             { label: exchange ? "Customer charge" : memo ? "Credit issued" : inv.counterSale ? "Receipt total" : "Invoice total", value: amount(inv.total), mono: true },
             ...(inv.taxAmount && parseDecimal(inv.taxAmount)

@@ -249,6 +249,37 @@ fn an_exchange_keeps_the_scrapped_cost_and_counts_the_replacement_once() {
 }
 
 #[test]
+fn goods_a_return_received_in_sales_count_against_the_credit_that_covers_them() {
+    let shop = Shop::new();
+    shop.order("SO1", "USD");
+    shop.invoice("INV1", "C1", "3");
+    shop.save("SO1", json!({"action":"link","document_id":"INV1"}))
+        .unwrap();
+    shop.event("books_invoice","CR2","books.credit_recorded",json!({"invoice":{
+        "invoice_id":"CR2","customer_id":"C1","date":"2026-04-04","subtotal":"0","grand_total":"0","lines":[],
+        "rma_id":"RMA-00001"
+    }}));
+    for (event, reference, value) in [
+        ("stock.rma_restocked", "RMA:RMA-00001", "10"),
+        ("stock.rma_scrapped", "RMA-SCRAP:RMA-00001", "4"),
+        ("stock.rma_restocked", "RMA:RMA-00002", "99"),
+    ] {
+        shop.event("stock","PART",event,json!({"reference":reference,"currency":"USD","posting_date":"2026-04-04","total_value":value}));
+    }
+    let view = shop
+        .save("SO1", json!({"action":"link","document_id":"CR2"}))
+        .unwrap();
+    assert_eq!(view.return_cost_change, Decimal::new(-6, 0));
+    let returned: Vec<_> = view
+        .entries
+        .iter()
+        .filter(|e| e.kind == "restocked" || e.kind == "scrapped")
+        .collect();
+    assert_eq!(returned.len(), 2);
+    assert!(returned.iter().all(|e| e.reference == "CR2"));
+}
+
+#[test]
 fn staff_permissions_and_shop_scope_apply_before_costs_are_exposed() {
     let mut shop = Shop::new();
     shop.order("SO1", "USD");

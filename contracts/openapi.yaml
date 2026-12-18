@@ -1651,7 +1651,7 @@ components:
           anyOf:
             - type: string
             - type: "null"
-        disposition:
+        destination:
           anyOf:
             - type: string
             - type: "null"
@@ -1696,10 +1696,6 @@ components:
             $ref: "#/components/schemas/CreateRmaLineInput"
           type: array
         notes:
-          anyOf:
-            - type: string
-            - type: "null"
-        plant_id:
           anyOf:
             - type: string
             - type: "null"
@@ -1885,6 +1881,49 @@ components:
       required:
         - item_id
         - qty_ordered
+      type: object
+    CreditRmaRequest:
+      properties:
+        amount:
+          anyOf:
+            - oneOf:
+                - type: string
+                - type: number
+            - type: "null"
+        apply_to_invoice_id:
+          anyOf:
+            - type: string
+            - type: "null"
+        company:
+          anyOf:
+            - type: string
+            - type: "null"
+        credit_id:
+          type: string
+        date:
+          anyOf:
+            - type: string
+            - type: "null"
+        description:
+          anyOf:
+            - type: string
+            - type: "null"
+        refund_from_account:
+          anyOf:
+            - type: string
+            - type: "null"
+        revenue_account:
+          anyOf:
+            - type: string
+            - type: "null"
+        tax_amount:
+          anyOf:
+            - oneOf:
+                - type: string
+                - type: number
+            - type: "null"
+      required:
+        - credit_id
       type: object
     CrmPostalAddressInput:
       properties:
@@ -3466,41 +3505,6 @@ components:
         - causes
         - caused_by
       type: string
-    IssueRmaCreditMemoRequest:
-      properties:
-        adjustment_reason:
-          anyOf:
-            - type: string
-            - type: "null"
-        allow_without_receipt:
-          type: boolean
-        amount:
-          anyOf:
-            - oneOf:
-                - type: string
-                - type: number
-            - type: "null"
-        ar_account:
-          anyOf:
-            - type: string
-            - type: "null"
-        company:
-          anyOf:
-            - type: string
-            - type: "null"
-        memo:
-          anyOf:
-            - type: string
-            - type: "null"
-        posting_date:
-          anyOf:
-            - type: string
-            - type: "null"
-        revenue_account:
-          anyOf:
-            - type: string
-            - type: "null"
-      type: object
     IssueType:
       enum:
         - epic
@@ -4897,9 +4901,17 @@ components:
       type: object
     ReceiveRmaLineInput:
       properties:
+        destination:
+          anyOf:
+            - type: string
+            - type: "null"
         item_id:
           type: string
         lot_id:
+          anyOf:
+            - type: string
+            - type: "null"
+        plant:
           anyOf:
             - type: string
             - type: "null"
@@ -4907,6 +4919,14 @@ components:
           oneOf:
             - type: string
             - type: number
+        serial_no:
+          anyOf:
+            - type: string
+            - type: "null"
+        storage_location:
+          anyOf:
+            - type: string
+            - type: "null"
         unit_cost:
           anyOf:
             - oneOf:
@@ -4919,10 +4939,6 @@ components:
       type: object
     ReceiveRmaRequest:
       properties:
-        bucket:
-          anyOf:
-            - type: string
-            - type: "null"
         company:
           anyOf:
             - type: string
@@ -4935,15 +4951,7 @@ components:
           items:
             $ref: "#/components/schemas/ReceiveRmaLineInput"
           type: array
-        plant_id:
-          anyOf:
-            - type: string
-            - type: "null"
         posting_date:
-          anyOf:
-            - type: string
-            - type: "null"
-        storage_location:
           anyOf:
             - type: string
             - type: "null"
@@ -9960,9 +9968,9 @@ paths:
         kind: tenant
         permissions:
           - read_all
-  /api/tenants/{tenant}/crm/rmas/{id}/credit-memo:
+  /api/tenants/{tenant}/crm/rmas/{id}/credit:
     post:
-      operationId: issue_rma_credit_memo
+      operationId: credit_rma
       parameters:
         - in: path
           name: tenant
@@ -9978,8 +9986,8 @@ paths:
         content:
           "application/json":
             schema:
-              $ref: "#/components/schemas/IssueRmaCreditMemoRequest"
-        required: false
+              $ref: "#/components/schemas/CreditRmaRequest"
+        required: true
       responses:
         "201":
           content:
@@ -10000,7 +10008,7 @@ paths:
       security:
         - cookieAuth: []
         - bearerAuth: []
-      summary: Post an AR credit memo journal entry for an RMA
+      summary: Credit or refund the goods a return received
       tags:
         - crm
       x-bomcad-access:
@@ -10050,7 +10058,7 @@ paths:
       security:
         - cookieAuth: []
         - bearerAuth: []
-      summary: Receive returned stock for an RMA into inventory
+      summary: "Put a return's goods back on the shelf, hold them for inspection or scrap them"
       tags:
         - crm
       x-bomcad-access:
@@ -10058,8 +10066,6 @@ paths:
         kind: tenant
         permissions:
           - post_stock
-          - manage_quality
-          - admin
   /api/tenants/{tenant}/docs/bank-reconciliation:
     post:
       operationId: render_bank_reconciliation_pdf

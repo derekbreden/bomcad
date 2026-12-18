@@ -558,7 +558,7 @@ function isOrderPartiallyShipped(order?: ExtendedSalesOrderRecord | null): boole
 }
 
 const PARTIALLY_SHIPPED_CANCEL_TOOLTIP =
-  "Partially shipped orders cannot be cancelled — close remaining open lines or issue an RMA";
+  "Partially shipped orders cannot be cancelled — close remaining open lines or authorize a return";
 
 function isIsoDateStrictlyBefore(dateStr: string | null | undefined, todayIso: string): boolean {
   const trimmed = (dateStr ?? "").trim();

@@ -874,7 +874,7 @@ mod tests {
         }
     }
 
-    fn memo(id: &str, amount: &str) -> crate::RecordCustomerCreditV3Request {
+    fn memo(id: &str, amount: &str) -> crate::RecordCustomerCreditRequest {
         serde_json::from_value(serde_json::json!({
             "credit_id": id, "date": "2026-06-04", "customer_id": "LEE", "customer_name": "Lee Bell",
             "amount": amount, "description": "Returned rear light, receipt 747",

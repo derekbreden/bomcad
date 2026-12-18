@@ -288,12 +288,12 @@ async fn end_to_end_escalations_and_crm_http_workflows_with_openapi_validation()
     assert_eq!(st, StatusCode::CREATED, "{rma}");
     let rma_id = rma["data"]["id"].as_str().expect("rma id").to_string();
 
-    // SalesRep receives 403 before body parsing on credit-memo posting (finance SOD).
+    // A sales rep may authorize a return but not credit it.
     let (st, _, sod_err) = send_json(
         &router,
         Request::builder()
             .method(Method::POST)
-            .uri(format!("/api/tenants/volt/crm/rmas/{rma_id}/credit-memo"))
+            .uri(format!("/api/tenants/volt/crm/rmas/{rma_id}/credit"))
             .header(AUTHORIZATION, &sales_tok)
             .header(CONTENT_TYPE, "application/json")
             .body(Body::from("{invalid json"))
@@ -303,21 +303,22 @@ async fn end_to_end_escalations_and_crm_http_workflows_with_openapi_validation()
     assert_eq!(st, StatusCode::FORBIDDEN, "{sod_err}");
     assert_matches_openapi(
         &spec,
-        "/api/tenants/{tenant}/crm/rmas/{id}/credit-memo",
+        "/api/tenants/{tenant}/crm/rmas/{id}/credit",
         Method::POST,
         st,
         &sod_err,
     );
 
-    // Accountant cannot credit before physical return receipt without explicit concession override.
+    // Nothing is credited before the goods come back.
+    let credit = json!({ "credit_id": "CR-100", "date": "2026-06-12" });
     let (st, _, unrecv_err) = send_json(
         &router,
         json_req(
             Method::POST,
-            &format!("/api/tenants/volt/crm/rmas/{rma_id}/credit-memo"),
+            &format!("/api/tenants/volt/crm/rmas/{rma_id}/credit"),
             Some(&acct_tok),
             None,
-            None,
+            Some(credit.clone()),
         ),
     )
     .await;
@@ -331,35 +332,40 @@ async fn end_to_end_escalations_and_crm_http_workflows_with_openapi_validation()
             Some(&wh_tok),
             None,
             Some(json!({
-                "bucket": "quarantine",
-                "lines": [{ "item_id": "PART-1", "qty_received": 2 }]
+                "posting_date": "2026-06-10",
+                "lines": [{ "item_id": "PART-1", "qty_received": 2, "unit_cost": "40.00" }]
             })),
         ),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{recv}");
+    assert_eq!(recv["data"]["goods"][0]["destination"], "quarantine");
+    assert_eq!(recv["data"]["goods"][0]["plant"], "US-01");
 
     let (st, _, cm) = send_json(
         &router,
         json_req(
             Method::POST,
-            &format!("/api/tenants/volt/crm/rmas/{rma_id}/credit-memo"),
+            &format!("/api/tenants/volt/crm/rmas/{rma_id}/credit"),
             Some(&acct_tok),
             None,
-            None,
+            Some(credit),
         ),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{cm}");
     assert_matches_openapi(
         &spec,
-        "/api/tenants/{tenant}/crm/rmas/{id}/credit-memo",
+        "/api/tenants/{tenant}/crm/rmas/{id}/credit",
         Method::POST,
         st,
         &cm,
     );
-    assert_eq!(cm["data"]["credit_memo"]["credit_total"], "200.00");
     assert_eq!(cm["data"]["rma"]["status"], "credited");
+    assert_eq!(cm["data"]["rma"]["credit_id"], "CR-100");
+    assert_eq!(cm["data"]["rma"]["credit_total"], "200.00");
+    assert_eq!(cm["data"]["credit"]["rma_id"], rma_id.as_str());
+    assert_eq!(cm["data"]["credit"]["status"], "credit_open");
 }
 
 #[tokio::test]

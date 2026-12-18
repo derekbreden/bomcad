@@ -346,6 +346,7 @@ fn custom_accounts_multi_bank_transfers_partials_credits_overdue_and_two_vendors
             description: "Goodwill credit".into(),
             apply_to_invoice_id: Some("INV-SVC-1".into()),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();

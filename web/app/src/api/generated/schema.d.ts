@@ -851,7 +851,7 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
-    "/api/tenants/{tenant}/crm/rmas/{id}/credit-memo": {
+    "/api/tenants/{tenant}/crm/rmas/{id}/credit": {
         parameters: {
             query?: never;
             header?: never;
@@ -860,8 +860,8 @@ export type paths = {
         };
         get?: never;
         put?: never;
-        /** Post an AR credit memo journal entry for an RMA */
-        post: operations["issue_rma_credit_memo"];
+        /** Credit or refund the goods a return received */
+        post: operations["credit_rma"];
         delete?: never;
         options?: never;
         head?: never;
@@ -877,7 +877,7 @@ export type paths = {
         };
         get?: never;
         put?: never;
-        /** Receive returned stock for an RMA into inventory */
+        /** Put a return's goods back on the shelf, hold them for inspection or scrap them */
         post: operations["receive_rma"];
         delete?: never;
         options?: never;
@@ -5938,7 +5938,7 @@ export type components = {
         };
         CreateRmaLineInput: {
             description?: string | null;
-            disposition?: string | null;
+            destination?: string | null;
             item_id: string;
             line_no?: number | null;
             qty_authorized: string | number;
@@ -5950,7 +5950,6 @@ export type components = {
             customer_id?: string | null;
             lines: components["schemas"]["CreateRmaLineInput"][];
             notes?: string | null;
-            plant_id?: string | null;
             reason: string;
             sales_order_id?: string | null;
         };
@@ -6023,6 +6022,17 @@ export type components = {
             sales_order_id?: string;
             start_date?: string;
             wbs_id?: string;
+        };
+        CreditRmaRequest: {
+            amount?: (string | number) | null;
+            apply_to_invoice_id?: string | null;
+            company?: string | null;
+            credit_id: string;
+            date?: string | null;
+            description?: string | null;
+            refund_from_account?: string | null;
+            revenue_account?: string | null;
+            tax_amount?: (string | number) | null;
         };
         CrmPostalAddressInput: {
             city?: string | null;
@@ -6623,16 +6633,6 @@ export type components = {
         };
         /** @enum {string} */
         IssueRelation: "blocks" | "is_blocked_by" | "relates_to" | "duplicates" | "duplicated_by" | "clones" | "causes" | "caused_by";
-        IssueRmaCreditMemoRequest: {
-            adjustment_reason?: string | null;
-            allow_without_receipt?: boolean;
-            amount?: (string | number) | null;
-            ar_account?: string | null;
-            company?: string | null;
-            memo?: string | null;
-            posting_date?: string | null;
-            revenue_account?: string | null;
-        };
         /** @enum {string} */
         IssueType: "epic" | "story" | "task" | "bug" | "subtask" | "change_request";
         JiraExportEcoInput: {
@@ -7185,19 +7185,20 @@ export type components = {
             storage_location?: string;
         };
         ReceiveRmaLineInput: {
+            destination?: string | null;
             item_id: string;
             lot_id?: string | null;
+            plant?: string | null;
             qty_received: string | number;
+            serial_no?: string | null;
+            storage_location?: string | null;
             unit_cost?: (string | number) | null;
         };
         ReceiveRmaRequest: {
-            bucket?: string | null;
             company?: string | null;
             inspection_notes?: string | null;
             lines: components["schemas"]["ReceiveRmaLineInput"][];
-            plant_id?: string | null;
             posting_date?: string | null;
-            storage_location?: string | null;
         };
         ReceiveTransferBody: {
             company?: string;
@@ -10352,7 +10353,7 @@ export interface operations {
             };
         };
     };
-    issue_rma_credit_memo: {
+    credit_rma: {
         parameters: {
             query?: never;
             header?: never;
@@ -10362,9 +10363,9 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: {
+        requestBody: {
             content: {
-                "application/json": components["schemas"]["IssueRmaCreditMemoRequest"];
+                "application/json": components["schemas"]["CreditRmaRequest"];
             };
         };
         responses: {

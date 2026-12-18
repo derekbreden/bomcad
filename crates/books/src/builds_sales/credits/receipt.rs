@@ -15,7 +15,8 @@ fn first_line() -> usize {
     1
 }
 
-pub(super) struct ReturnStock {
+/// The shelf, price and cost of the item a counter receipt sold.
+pub(in crate::builds_sales) struct ReturnStock {
     pub plant: PlantId,
     pub item: CounterItem,
     pub unit_price: Decimal,
@@ -26,7 +27,7 @@ pub(super) fn return_to_receipt(
     ws: &BooksWorkspace,
     store: &InMemoryEventStore,
     actor: &Actor,
-    req: &mut RecordCustomerCreditV3Request,
+    req: &mut RecordCustomerCreditRequest,
     id: &str,
 ) -> ErpResult<ReturnStock> {
     let invalid = || ErpError::Validation("Choose a paid counter receipt in this company.".into());

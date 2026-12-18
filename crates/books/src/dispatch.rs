@@ -41,11 +41,11 @@ use crate::banking::{
 };
 use crate::builds_sales::{
     CreateInvoiceV4Request,
-    RecordCustomerCreditV3Request, RecordCustomerPaymentV2Request, create_customer_invoice_v4,
+    RecordCustomerCreditRequest, RecordCustomerPaymentV2Request, create_customer_invoice_v4,
     create_payment_link, list_customer_deposits,
     list_customer_invoices, list_stock,
-    record_customer_credit_v3, record_customer_deposit, record_customer_payment,
-    record_processor_payout, record_warranty_rma_exchange, recognize_customer_deposit,
+    record_customer_credit, record_customer_deposit, record_customer_payment,
+    record_processor_payout, recognize_customer_deposit,
 };
 use crate::checks::{
     WriteCheckV2Request, build_voucher_check_doc, list_checks, next_check_number, render_check_pdf,
@@ -262,9 +262,8 @@ pub fn dispatch_json_with_workspace(
         }
         "books.invoices.apply_credit" => post_ws(ws, &params, crate::builds_sales::apply_customer_credit),
         "books.invoices.credit" => {
-            post_ws::<RecordCustomerCreditV3Request, _>(ws, &params, record_customer_credit_v3)
+            post_ws::<RecordCustomerCreditRequest, _>(ws, &params, record_customer_credit)
         }
-        "books.rma.warranty_exchange" => post_ws(ws, &params, record_warranty_rma_exchange),
         "books.invoices.pdf" => {
             let inv_id = req_str(&params, "invoice_id")?;
             let (filename, bytes) = render_invoice_pdf(

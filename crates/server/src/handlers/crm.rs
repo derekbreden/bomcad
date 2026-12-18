@@ -1,8 +1,8 @@
 use bomcad_crm::{
     AssignCustomerOwnerRequest, BlanketLineInput, BlanketReleaseLineInput, CreateActivityRequest,
     CreateBlanketOrderRequest, CreateBlanketReleaseRequest, CreateOpportunityRequest,
-    CreateRmaLineInput, CreateRmaRequest, CrmContext, CrmEngine, FlexAddressInput,
-    IssueCreditMemoRequest, ListFollowUpsQuery, ListOpportunitiesQuery, MemberInfo,
+    CreateRmaLineInput, CreateRmaRequest, CreditRmaRequest, CrmContext, CrmEngine,
+    FlexAddressInput, ListFollowUpsQuery, ListOpportunitiesQuery, MemberInfo,
     ReceiveRmaLineInput, ReceiveRmaRequest, UpdateActivityRequest, UpdateOpportunityRequest,
     UpsertShipToRequest,
 };
@@ -13,8 +13,7 @@ use serde_json::Value as JsonValue;
 
 use crate::caller::TenantContext;
 use crate::envelope::{
-    ApiCreated, ApiCreatedResult, ApiError, ApiOk, ApiResult, JsonBody, OptionalJsonBody,
-    PathParams, QueryParams,
+    ApiCreated, ApiCreatedResult, ApiError, ApiOk, ApiResult, JsonBody, PathParams, QueryParams,
 };
 use crate::handlers::escalations::CompanyQuery;
 use crate::schema::{
@@ -32,11 +31,7 @@ pub(crate) const PERMS_RMA_CREATE: &[Permission] = &[
     Permission::ManageQuality,
     Permission::Admin,
 ];
-pub(crate) const PERMS_RMA_RECEIVE: &[Permission] = &[
-    Permission::PostStock,
-    Permission::ManageQuality,
-    Permission::Admin,
-];
+pub(crate) const PERMS_RMA_RECEIVE: &[Permission] = &[Permission::PostStock];
 pub(crate) const PERMS_RMA_CREDIT: &[Permission] = &[
     Permission::PostJournal,
     Permission::ManageFinanceMaster,
@@ -342,7 +337,7 @@ pub async fn create_blanket_release(
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
-// ---------------------------------------------------------------- RMAs & AR Credit Memos
+// ---------------------------------------------------------------- Returns
 
 pub async fn list_rmas(
     ctx: TenantContext,
@@ -390,27 +385,27 @@ pub async fn receive_rma(
     JsonBody(req): JsonBody<ReceiveRmaRequest>,
 ) -> ApiResult<JsonValue> {
     let members = load_crm_members(&ctx)?;
+    let tenant_dir = ctx.tenant_dir()?;
     let crm = CrmContext {
         actor: ctx.actor(),
         members: &members,
     };
-    let data = CrmEngine::receive_rma(&ctx.db, &crm, &path.id, req)?;
+    let data = CrmEngine::receive_rma(&ctx.db, &crm, &tenant_dir, &path.id, req)?;
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
 }
 
-pub async fn issue_rma_credit_memo(
+pub async fn credit_rma(
     ctx: TenantContext,
     PathParams(path): PathParams<CrmIdPath>,
-    OptionalJsonBody(req): OptionalJsonBody<IssueCreditMemoRequest>,
+    JsonBody(req): JsonBody<CreditRmaRequest>,
 ) -> ApiCreatedResult<JsonValue> {
     let members = load_crm_members(&ctx)?;
-    let attachments_dir = ctx.tenant_dir()?.join("attachments");
+    let tenant_dir = ctx.tenant_dir()?;
     let crm = CrmContext {
         actor: ctx.actor(),
         members: &members,
     };
-    let data =
-        CrmEngine::issue_rma_credit_memo(&ctx.db, &crm, &attachments_dir, &path.id, req)?;
+    let data = CrmEngine::credit_rma(&ctx.db, &crm, &tenant_dir, &path.id, req)?;
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
@@ -572,14 +567,13 @@ impl_object_schema!(CreateRmaLineInput, "CreateRmaLineInput", {
     "qty_authorized": Decimal,
     "unit_price": Option<Decimal> => opt,
     "unit": Option<String> => opt,
-    "disposition": Option<String> => opt,
+    "destination": Option<String> => opt,
 });
 
 impl_object_schema!(CreateRmaRequest, "CreateRmaRequest", {
     "company": Option<String> => opt,
     "sales_order_id": Option<String> => opt,
     "customer_id": Option<String> => opt,
-    "plant_id": Option<String> => opt,
     "reason": String,
     "notes": Option<String> => opt,
     "lines": Vec<CreateRmaLineInput>,
@@ -588,27 +582,29 @@ impl_object_schema!(CreateRmaRequest, "CreateRmaRequest", {
 impl_object_schema!(ReceiveRmaLineInput, "ReceiveRmaLineInput", {
     "item_id": String,
     "qty_received": Decimal,
-    "lot_id": Option<String> => opt,
+    "destination": Option<String> => opt,
     "unit_cost": Option<Decimal> => opt,
+    "lot_id": Option<String> => opt,
+    "serial_no": Option<String> => opt,
+    "plant": Option<String> => opt,
+    "storage_location": Option<String> => opt,
 });
 
 impl_object_schema!(ReceiveRmaRequest, "ReceiveRmaRequest", {
     "company": Option<String> => opt,
-    "plant_id": Option<String> => opt,
-    "storage_location": Option<String> => opt,
-    "bucket": Option<String> => opt,
     "posting_date": Option<String> => opt,
     "inspection_notes": Option<String> => opt,
     "lines": Vec<ReceiveRmaLineInput>,
 });
 
-impl_object_schema!(IssueCreditMemoRequest, "IssueRmaCreditMemoRequest", {
+impl_object_schema!(CreditRmaRequest, "CreditRmaRequest", {
     "company": Option<String> => opt,
-    "posting_date": Option<String> => opt,
-    "revenue_account": Option<String> => opt,
-    "ar_account": Option<String> => opt,
-    "memo": Option<String> => opt,
+    "credit_id": String,
+    "date": Option<String> => opt,
     "amount": Option<Decimal> => opt,
-    "allow_without_receipt": bool => opt,
-    "adjustment_reason": Option<String> => opt,
+    "tax_amount": Option<Decimal> => opt,
+    "description": Option<String> => opt,
+    "apply_to_invoice_id": Option<String> => opt,
+    "refund_from_account": Option<String> => opt,
+    "revenue_account": Option<String> => opt,
 });

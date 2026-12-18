@@ -974,6 +974,15 @@ pub(crate) fn prepare_account(
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.accounts.create")?;
+    prepare_account_by(ws, &actor, req)
+}
+
+/// Stages a new account for `actor`, whom the caller has already authorized.
+pub(crate) fn prepare_account_by(
+    ws: &BooksWorkspace,
+    actor: &bomcad_erp_core::Actor,
+    req: CreateAccountV2Request,
+) -> ErpResult<(BooksAccount, EventEnvelope)> {
     let code_str = req.code.trim();
     let name_str = req.name.trim();
     if code_str.is_empty() || name_str.is_empty() {

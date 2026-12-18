@@ -1,16 +1,18 @@
 use std::sync::Arc;
 
-use bomcad_books::BooksWorkspace;
+use bomcad_books::{
+    ActionSignOff, BooksWorkspace, CreateInvoiceRequest, InvoiceLineInput, build_finance_engine,
+    create_customer_invoice, list_customer_invoices,
+};
 use bomcad_crm::{
     AssignCustomerOwnerRequest, BlanketLineInput, BlanketReleaseLineInput, CreateActivityRequest,
     CreateBlanketOrderRequest, CreateBlanketReleaseRequest, CreateOpportunityRequest,
-    CreateRmaLineInput, CreateRmaRequest, CrmContext, CrmEngine, FlexAddressInput,
-    IssueCreditMemoRequest, ListFollowUpsQuery, ListOpportunitiesQuery, MemberInfo,
-    ReceiveRmaLineInput, ReceiveRmaRequest, UpdateActivityRequest, UpdateOpportunityRequest,
-    UpsertShipToRequest,
+    CreateRmaRequest, CreditRmaRequest, CrmContext, CrmEngine, FlexAddressInput,
+    ListFollowUpsQuery, ListOpportunitiesQuery, MemberInfo, ReceiveRmaRequest,
+    UpdateActivityRequest, UpdateOpportunityRequest, UpsertShipToRequest,
 };
-use bomcad_erp_core::{Actor, CompanyCode, ErpError, Role};
-use bomcad_ledger::StockLedger;
+use bomcad_erp_core::{Actor, CompanyCode, ErpError, EventFilter, EventStore, Role};
+use bomcad_ledger::{StockBucket, StockLedger};
 use bomcad_master::{
     CompanyRecord, CustomerRecord, ItemRecord, MasterStore, PlantRecord, QuoteEstimateRecord,
     SalesOrderRecord,
@@ -157,8 +159,8 @@ fn an_undated_estimate_request_stays_in_follow_ups_until_completed() {
 }
 
 #[test]
-fn crm_end_to_end_opportunities_activities_accounts_blankets_and_rmas() {
-    let (db, dir) = seed_tenant();
+fn crm_end_to_end_opportunities_activities_accounts_and_blankets() {
+    let (db, _dir) = seed_tenant();
     let members = vec![
         member("u-shari", "Shari Chen", "shari@volt.test", Role::SalesRep, true),
         member("u-admin", "Derek Admin", "derek@volt.test", Role::Admin, true),
@@ -428,153 +430,182 @@ fn crm_end_to_end_opportunities_activities_accounts_blankets_and_rmas() {
         ),
         Err(ErpError::Validation(_))
     ));
+}
 
-    // 5. RMA: Authorize -> Receive into StockLedger Quarantine -> Post AR Credit Memo GL Journal.
+fn person(id: &str, role: Role) -> Actor {
+    Actor {
+        id: id.into(),
+        display_name: id.into(),
+        roles: vec![role],
+        allowed_companies: vec![CompanyCode::new("US01")],
+        allowed_plants: vec![],
+    }
+}
+
+fn restocks(db: &TenantDb) -> usize {
+    db.query(&EventFilter {
+        aggregate_type: Some("stock".into()),
+        event_type: Some("stock.rma_restocked".into()),
+        ..Default::default()
+    })
+    .expect("stock events")
+    .len()
+}
+
+#[test]
+fn a_return_waits_for_its_goods_restocks_once_and_credits_through_books() {
+    let (db, dir) = seed_tenant();
+    let company = CompanyCode::new("US01");
+    let ws = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db),
+        company.clone(),
+        dir.path().join("attachments"),
+        None,
+    )
+    .expect("books");
+    create_customer_invoice(
+        &ws,
+        CreateInvoiceRequest {
+            invoice_id: "INV-1001".into(),
+            date: chrono::NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(),
+            due_date: None,
+            customer_id: "CUST-001".into(),
+            customer_name: "Midwest Pump Co".into(),
+            estimate_id: None,
+            revenue_account: None,
+            lines: vec![InvoiceLineInput {
+                part_id: "PART-VALVE-01".into(),
+                description: "High-Pressure Check Valve".into(),
+                quantity: Decimal::new(4, 0),
+                unit_price: Decimal::new(120, 0),
+                is_service: false,
+            }],
+            tax_amount: None,
+            tax_note: String::new(),
+            sign_off: ActionSignOff::owner_confirmed("u-ruth"),
+        },
+    )
+    .expect("invoice");
+
+    let shari = person("u-shari", Role::SalesRep);
+    let walt = person("u-walt", Role::WarehouseOperator);
+    let quality = person("u-quinn", Role::QualityInspector);
+    let ruth = person("u-ruth", Role::Accountant);
+    let tenant = dir.path();
+
     let rma = CrmEngine::create_rma(
         &db,
-        &ctx,
-        CreateRmaRequest {
-            company: Some("US01".into()),
-            sales_order_id: Some(so_id),
-            customer_id: None,
-            plant_id: None,
-            reason: "Damaged seal in transit".into(),
-            notes: None,
-            lines: vec![CreateRmaLineInput {
-                line_no: None,
-                item_id: "PART-VALVE-01".into(),
-                description: None,
-                qty_authorized: Decimal::new(2, 0),
-                unit_price: None,
-                unit: None,
-                disposition: Some("quarantine".into()),
-            }],
-        },
+        &CrmContext { actor: &shari, members: &[] },
+        serde_json::from_value::<CreateRmaRequest>(json!({
+            "company": "US01", "customer_id": "CUST-001", "reason": "Seals leak",
+            "lines": [{ "item_id": "PART-VALVE-01", "qty_authorized": "3", "destination": "fg" }]
+        }))
+        .unwrap(),
     )
-    .expect("create rma");
-    let rma_id = rma["id"].as_str().expect("rma id").to_string();
-    assert_eq!(rma["authorized_total"], "240.00");
+    .expect("authorize before the goods arrive");
+    let id = rma["id"].as_str().unwrap().to_string();
+    assert_eq!(rma["status"], "authorized");
+    assert_eq!(rma["authorized_total"], "360.00");
 
-    // Unreceived RMA cannot be credited without explicit non-return concession override + reason.
-    assert!(matches!(
-        CrmEngine::issue_rma_credit_memo(
+    let credit = |actor: &Actor, credit_id: &str| {
+        CrmEngine::credit_rma(
             &db,
-            &ctx,
-            &dir.path().join("attachments"),
-            &rma_id,
-            IssueCreditMemoRequest::default(),
-        ),
-        Err(ErpError::Validation(_))
-    ));
-    assert!(matches!(
-        CrmEngine::issue_rma_credit_memo(
+            &CrmContext { actor, members: &[] },
+            tenant,
+            &id,
+            serde_json::from_value::<CreditRmaRequest>(json!({
+                "company": "US01", "credit_id": credit_id, "date": "2026-06-12",
+                "apply_to_invoice_id": "INV-1001"
+            }))
+            .unwrap(),
+        )
+    };
+    assert!(credit(&ruth, "CR-1").unwrap_err().to_string().contains("Receive the goods"));
+
+    let receive = |actor: &Actor, body: serde_json::Value| {
+        CrmEngine::receive_rma(
             &db,
-            &ctx,
-            &dir.path().join("attachments"),
-            &rma_id,
-            IssueCreditMemoRequest {
-                allow_without_receipt: true,
-                adjustment_reason: Some("   ".into()),
-                ..Default::default()
-            },
-        ),
-        Err(ErpError::Validation(_))
-    ));
+            &CrmContext { actor, members: &[] },
+            tenant,
+            &id,
+            serde_json::from_value::<ReceiveRmaRequest>(body).unwrap(),
+        )
+    };
+    let two = json!({ "company": "US01", "posting_date": "2026-06-10",
+        "lines": [{ "item_id": "PART-VALVE-01", "qty_received": "2", "unit_cost": "45" }] });
+    assert!(matches!(receive(&quality, two.clone()), Err(ErpError::Unauthorized { .. })));
+    let partial = receive(&walt, two).expect("receive part of the return");
+    assert_eq!(partial["rma"]["status"], "partially_received");
+    assert_eq!(partial["goods"][0]["plant"], "US-01");
+    assert_eq!(partial["goods"][0]["storage_location"], "MAIN");
+    assert_eq!(partial["goods"][0]["destination"], "fg");
+    assert_eq!(partial["goods"][0]["value"].as_str().unwrap().parse::<Decimal>().unwrap(), Decimal::new(90, 0));
 
-    let received = CrmEngine::receive_rma(
-        &db,
-        &ctx,
-        &rma_id,
-        ReceiveRmaRequest {
-            company: Some("US01".into()),
-            plant_id: None,
-            storage_location: None,
-            bucket: Some("quarantine".into()),
-            posting_date: Some("2026-06-20".into()),
-            inspection_notes: Some("Received 2 units to RMA-QUAR".into()),
-            lines: vec![ReceiveRmaLineInput {
-                item_id: "PART-VALVE-01".into(),
-                qty_received: Decimal::new(2, 0),
-                lot_id: Some("LOT-RET-1".into()),
-                unit_cost: None,
-            }],
-        },
-    )
-    .expect("receive rma");
-    assert_eq!(received["rma"]["status"], "received");
-    assert_eq!(received["stock_movements"][0]["bucket"], "quarantine");
+    let too_many = json!({ "company": "US01",
+        "lines": [{ "item_id": "PART-VALVE-01", "qty_received": "2", "unit_cost": "45" }] });
+    assert!(receive(&walt, too_many).unwrap_err().to_string().contains("expects 1 more"));
+    let last = receive(&walt, json!({ "company": "US01", "posting_date": "2026-06-11",
+        "lines": [{ "item_id": "PART-VALVE-01", "qty_received": "1", "unit_cost": "45",
+                    "destination": "scrap" }] }))
+    .expect("scrap the last one");
+    assert_eq!(last["rma"]["status"], "received");
+    assert_eq!(last["rma"]["received_total"], "360.00");
 
-    let ledger = StockLedger::project(db.as_ref(), &CompanyCode::new("US01")).expect("ledger");
-    let total_on_hand: Decimal = ledger.positions().map(|p| p.on_hand).sum();
-    assert_eq!(total_on_hand, Decimal::new(2, 0));
-
-    let credited = CrmEngine::issue_rma_credit_memo(
-        &db,
-        &ctx,
-        &dir.path().join("attachments"),
-        &rma_id,
-        IssueCreditMemoRequest {
-            posting_date: Some("2026-06-21".into()),
-            ..Default::default()
-        },
-    )
-    .expect("issue credit memo");
-    assert_eq!(credited["credit_memo"]["credit_total"], "240.00");
-    assert_eq!(credited["rma"]["status"], "credited");
-
-    // Duplicate credit memo is rejected.
-    assert!(matches!(
-        CrmEngine::issue_rma_credit_memo(
-            &db,
-            &ctx,
-            &dir.path().join("attachments"),
-            &rma_id,
-            IssueCreditMemoRequest::default(),
-        ),
-        Err(ErpError::Validation(_))
-    ));
-
-    // Non-return price concession on an unreceived RMA succeeds when explicitly justified.
-    let concession_rma = CrmEngine::create_rma(
-        &db,
-        &ctx,
-        CreateRmaRequest {
-            company: Some("US01".into()),
-            sales_order_id: None,
-            customer_id: Some("CUST-001".into()),
-            plant_id: None,
-            reason: "Cosmetic scratch concession".into(),
-            notes: None,
-            lines: vec![CreateRmaLineInput {
-                line_no: None,
-                item_id: "PART-VALVE-01".into(),
-                description: None,
-                qty_authorized: Decimal::new(1, 0),
-                unit_price: Some(Decimal::new(120, 0)),
-                unit: None,
-                disposition: None,
-            }],
-        },
-    )
-    .expect("create concession rma");
-    let conc_id = concession_rma["id"].as_str().expect("conc id").to_string();
-    let conc_cm = CrmEngine::issue_rma_credit_memo(
-        &db,
-        &ctx,
-        &dir.path().join("attachments"),
-        &conc_id,
-        IssueCreditMemoRequest {
-            posting_date: Some("2026-06-22".into()),
-            amount: Some(Decimal::new(35, 0)),
-            allow_without_receipt: true,
-            adjustment_reason: Some("Agreed cosmetic allowance without return".into()),
-            ..Default::default()
-        },
-    )
-    .expect("issue concession credit memo");
-    assert_eq!(conc_cm["credit_memo"]["credit_total"], "35.00");
+    let stock = StockLedger::project(db.as_ref(), &company).expect("ledger");
+    let shelf = stock
+        .positions()
+        .find(|p| p.key.bucket == StockBucket::Unrestricted && !p.on_hand.is_zero())
+        .expect("back in stock");
+    assert_eq!(shelf.key.storage_location.as_str(), "MAIN");
+    assert_eq!(shelf.on_hand, Decimal::new(2, 0));
     assert_eq!(
-        conc_cm["credit_memo"]["adjustment_reason"],
-        "Agreed cosmetic allowance without return"
+        stock.positions().map(|p| p.on_hand).sum::<Decimal>(),
+        Decimal::new(2, 0)
     );
+    assert_eq!(restocks(&db), 2);
+
+    assert!(matches!(credit(&walt, "CR-1"), Err(ErpError::Unauthorized { .. })));
+    let credited = credit(&ruth, "CR-1").expect("credit the received goods");
+    assert_eq!(credited["rma"]["status"], "credited");
+    assert_eq!(credited["rma"]["credit_id"], "CR-1");
+    assert_eq!(credited["rma"]["credit_total"], "360.00");
+    assert_eq!(credited["credit"]["rma_id"], id.as_str());
+    assert_eq!(credited["credit"]["status"], "applied");
+    assert_eq!(restocks(&db), 2, "the credit does not shelve the goods again");
+    assert_eq!(credit(&ruth, "CR-1").expect("the same credit again")["credit"]["invoice_id"], "CR-1");
+    assert!(credit(&ruth, "CR-2").unwrap_err().to_string().contains("was credited on CR-1"));
+    assert!(
+        receive(&walt, json!({ "company": "US01",
+            "lines": [{ "item_id": "PART-VALVE-01", "qty_received": "1", "unit_cost": "45" }] }))
+        .unwrap_err()
+        .to_string()
+        .contains("was credited on CR-1")
+    );
+
+    let money_in = list_customer_invoices(&ws, chrono::NaiveDate::from_ymd_opt(2026, 6, 30).unwrap())
+        .expect("money in");
+    let memo = money_in.invoices.iter().find(|i| i.invoice_id == "CR-1").expect("credit in Money In");
+    assert_eq!(memo.rma_id.as_deref(), Some(id.as_str()));
+    assert_eq!(memo.grand_total, Decimal::new(-360, 0));
+    assert_eq!(memo.lines[0].part_id, "PART-VALVE-01");
+    assert_eq!(memo.lines[0].quantity, Decimal::new(3, 0));
+    let invoice = money_in.invoices.iter().find(|i| i.invoice_id == "INV-1001").unwrap();
+    assert_eq!(invoice.open_amount, Decimal::new(120, 0));
+    assert!(money_in.reconciles_to_gl);
+
+    let tb = build_finance_engine(&ws)
+        .unwrap()
+        .trial_balance(ws.store(), &company, chrono::NaiveDate::from_ymd_opt(2026, 6, 30).unwrap())
+        .unwrap();
+    assert_eq!(tb.account_debit_minus_credit("1320"), Decimal::new(90, 0));
+    assert_eq!(tb.account_debit_minus_credit("5000"), Decimal::new(-135, 0));
+    assert_eq!(tb.account_debit_minus_credit("2110"), Decimal::ZERO);
+    assert_eq!(tb.account_debit_minus_credit("1200"), Decimal::new(120, 0));
+    let journals = db
+        .query(&EventFilter {
+            aggregate_type: Some("journal".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(journals.iter().all(|j| !j.aggregate_id.starts_with("JE-CM")));
 }
