@@ -19,7 +19,7 @@ esac
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 
-for tool in cargo xcodegen xcodebuild; do
+for tool in cargo npm xcodegen xcodebuild; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "build-app: $tool is not on PATH; install it and run again." >&2
         exit 69
@@ -31,6 +31,15 @@ if [ ! -f "$root/step/node_modules/occt-import-js/dist/occt-import-js.wasm" ]; t
     echo "build-app: the STEP reader is not installed; run 'npm ci' in $root/step and run again." >&2
     exit 69
 fi
+
+# The app hosts the web app, and its engine carries the 3D viewer and the remote app.
+for package in web/app web/mcp-app; do
+    if [ ! -d "$root/$package/node_modules" ]; then
+        npm --prefix "$root/$package" ci
+    fi
+    npm --prefix "$root/$package" run build
+done
+npm --prefix "$root/web/remote" run build
 
 cd "$root"
 # The library is linked into an app that runs on macOS 26 and later.

@@ -18,7 +18,7 @@ pub const MIME: &str = "text/html;profile=mcp-app";
 /// Maximum raw geometry payload sent to the inline MCP App iframe (matches host resource caps).
 const MAX_VIEWER_BYTES: usize = 10 * 1024 * 1024;
 
-const BUNDLED_HTML: &str = include_str!("../../../web/mcp-app/dist/viewer.html");
+const BUNDLED_HTML: &str = include_str!(concat!(env!("OUT_DIR"), "/viewer.html"));
 
 fn html_for(surface: &str) -> String {
     let base = std::env::var("BOMCAD_VIEWER_HTML")

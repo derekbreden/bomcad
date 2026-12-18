@@ -11,7 +11,7 @@ const FILES: &[(&str, &str)] = &[
     ("remote.css", "/* bomcad remote placeholder stylesheet */\n"),
     (
         "remote.js",
-        "export function mount(root) { root.textContent = 'Bomcad Remote UI bundle is not built yet.'; }\n",
+        "export function mount(root) { root.textContent = 'This copy of Bomcad has no remote app built. In the repository, run npm --prefix web/remote ci and npm --prefix web/remote run build, then build Bomcad again.'; }\n",
     ),
     ("edges-worker.js", "/* bomcad edges-worker placeholder */\n"),
 ];
@@ -21,14 +21,16 @@ fn main() {
     let dist_dir = manifest_dir.join("../../web/remote/dist");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("remote_dist");
 
-    println!("cargo:rerun-if-changed={}", dist_dir.display());
-    println!("cargo:rerun-if-env-changed=BOMCAD_REMOTE_DIST");
+    if dist_dir.is_dir() {
+        println!("cargo:rerun-if-changed={}", dist_dir.display());
+    } else {
+        println!("cargo:rerun-if-changed={}", manifest_dir.join("../../web/remote").display());
+    }
 
     fs::create_dir_all(&out_dir).expect("create OUT_DIR/remote_dist");
 
     for &(name, fallback) in FILES {
         let src = dist_dir.join(name);
-        println!("cargo:rerun-if-changed={}", src.display());
         let dst = out_dir.join(name);
         if src.is_file() {
             copy_file(&src, &dst);

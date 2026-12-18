@@ -20,7 +20,6 @@ import type { BusinessProfile } from "../../src/types/domain";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_APP_DIR = path.resolve(__dirname, "../..");
 const REPO_ROOT = path.resolve(WEB_APP_DIR, "../..");
-const DEFAULT_WEB_DIST_DIR = path.join(WEB_APP_DIR, "dist");
 const SCREENSHOTS_DIR = path.join(WEB_APP_DIR, "test-results", "live-screenshots");
 
 export interface LiveTenantCreateInput {
@@ -201,12 +200,13 @@ export async function startLiveBomcadServer(
   options: LiveServerOptions = {},
 ): Promise<LiveBomcadServer> {
   const binaryPath = resolveBomcadBinary(options.binaryPath);
-  const bundle = process.env.BOMCAD_TEST_WEB || DEFAULT_WEB_DIST_DIR;
+  const bundle = process.env.BOMCAD_TEST_WEB;
+  if (!bundle) {
+    throw new Error("Run the live walks with --config=playwright.live.config.ts, which builds the web app as it is now.");
+  }
   const webDir = bundle === "embedded" ? undefined : path.resolve(bundle);
   if (webDir && !fs.existsSync(path.join(webDir, "index.html"))) {
-    throw new Error(
-      `Built web bundle not found at ${webDir}. Run 'cd web/app && npm run build' before live E2E tests.`,
-    );
+    throw new Error(`BOMCAD_TEST_WEB names ${webDir}, which holds no built web app.`);
   }
 
   const workspaceDir = await fsp.mkdtemp(path.join(os.tmpdir(), "bomcad-live-e2e-"));

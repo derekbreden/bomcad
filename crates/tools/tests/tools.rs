@@ -689,7 +689,8 @@ fn mcp_app_viewer_resources_and_tools_work() {
     let panel_html = kit.rpc("resources/read", json!({"uri": "ui://bomcad/viewer.html"}))["result"]["contents"][0].clone();
     assert_eq!(panel_html["mimeType"], "text/html;profile=mcp-app");
     let panel_text = panel_html["text"].as_str().unwrap();
-    assert!(panel_text.contains("<bomcad-viewer") && panel_text.contains("data-surface=\"panel\""), "panel html missing viewer");
+    assert!(panel_text == include_str!(concat!(env!("OUT_DIR"), "/viewer.html")), "panel html is not the page this build carries");
+    assert!(panel_text.contains("data-surface=\"panel\""), "panel html missing panel surface");
     assert!(panel_text.len() < 10 * 1024 * 1024, "panel html exceeds 10 MiB cap");
 
     let file_html = kit.rpc("resources/read", json!({"uri": "ui://bomcad/file-viewer.html"}))["result"]["contents"][0].clone();

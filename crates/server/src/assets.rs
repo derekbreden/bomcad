@@ -132,7 +132,9 @@ fn serve_embedded_response(path: &str) -> Response {
 async fn status_landing_page() -> Html<&'static str> {
     Html(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>Bomcad</title></head>\
-         <body><h1>Bomcad Server</h1><p>API available at <code>/api/status</code> and <code>/api/openapi.json</code>.</p></body></html>",
+         <body><h1>Bomcad</h1><p>This copy of Bomcad has no web app built. In the repository, run \
+         <code>npm --prefix web/app ci</code> and <code>npm --prefix web/app run build</code>, then \
+         start the server again.</p><p>The API answers at <code>/api/status</code>.</p></body></html>",
     )
 }
 

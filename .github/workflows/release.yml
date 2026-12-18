@@ -89,11 +89,14 @@ jobs:
         with:
           key: server-${{ matrix.platform }}
 
-      - name: Build web application
-        working-directory: web/app
+      - name: Build the web app and 3D viewer
+        shell: bash
         run: |
-          npm ci
-          npm run build
+          set -euo pipefail
+          npm --prefix web/app ci
+          npm --prefix web/app run build
+          npm --prefix web/mcp-app ci
+          npm --prefix web/mcp-app run build
 
       - name: Match the geometry libraries to the Mac target
         if: runner.os == 'macOS'
@@ -357,11 +360,14 @@ jobs:
             . -> target
             desktop/tauri/src-tauri -> target
 
-      - name: Build web application
-        working-directory: web/app
+      - name: Build the web app and 3D viewer
+        shell: bash
         run: |
-          npm ci
-          npm run build
+          set -euo pipefail
+          npm --prefix web/app ci
+          npm --prefix web/app run build
+          npm --prefix web/mcp-app ci
+          npm --prefix web/mcp-app run build
 
       - name: Match the geometry libraries to the Mac target
         if: runner.os == 'macOS'

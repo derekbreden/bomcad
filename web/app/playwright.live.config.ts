@@ -7,6 +7,7 @@ const channel =
 export default defineConfig({
   testDir: "./e2e-live",
   testMatch: "**/*.live.spec.ts",
+  globalSetup: "./e2e-live/helpers/currentWebApp.ts",
   outputDir: "./test-results/live-artifacts",
   fullyParallel: false,
   workers: 1,

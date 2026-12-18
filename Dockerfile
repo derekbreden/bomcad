@@ -17,6 +17,10 @@ COPY examples/bracket/*.step ./examples/bracket/
 COPY step/browser.js step/convert.cjs step/NOTICE.txt ./step/
 COPY web/app ./web/app
 RUN npm --prefix web/app run build
+COPY web/mcp-app/package.json web/mcp-app/package-lock.json ./web/mcp-app/
+RUN npm --prefix web/mcp-app ci
+COPY web/mcp-app/build.mjs web/mcp-app/index.html web/mcp-app/main.js ./web/mcp-app/
+RUN npm --prefix web/mcp-app run build
 
 COPY step/package.json step/package-lock.json ./step/
 RUN npm --prefix step ci --omit=dev
@@ -52,7 +56,7 @@ COPY crates ./crates
 COPY examples/pump-mount ./examples/pump-mount
 COPY examples/ranch-monitor/cad ./examples/ranch-monitor/cad
 COPY step/convert.cjs step/jsc.js ./step/
-COPY web/mcp-app/dist/viewer.html ./web/mcp-app/dist/viewer.html
+COPY --from=web-builder /src/web/mcp-app/dist/viewer.html ./web/mcp-app/dist/viewer.html
 COPY --from=web-builder /src/web/app/dist ./web/app/dist
 
 RUN cargo build --release --locked -p bomcad --bin bomcad \

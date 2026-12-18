@@ -73,22 +73,20 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
     }
 }
 
+/// A release carries the web app built beside it. A development build carries none and serves
+/// `web/app/dist` from disk, so it always shows the latest build there.
 fn main() {
-    println!("cargo:rerun-if-changed=../../web/app/dist");
-    println!("cargo:rerun-if-env-changed=BOMCAD_SKIP_EMBED_WEB");
-
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR must be set"));
     let out_file = out_dir.join("embedded_web_dist.rs");
 
-    let skip = env::var("BOMCAD_SKIP_EMBED_WEB")
-        .ok()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let release = env::var("PROFILE").is_ok_and(|profile| profile == "release");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let dist_dir = manifest_dir.join("../../web/app/dist");
 
     let mut f = fs::File::create(&out_file).expect("create embedded_web_dist.rs");
-    if skip || !dist_dir.join("index.html").is_file() {
+    if !release || !dist_dir.join("index.html").is_file() {
+        println!("cargo:rerun-if-changed=../../web/app/package.json");
         writeln!(f, "pub fn has_embedded() -> bool {{ false }}").unwrap();
         writeln!(
             f,
@@ -98,6 +96,7 @@ fn main() {
         return;
     }
 
+    println!("cargo:rerun-if-changed=../../web/app/dist");
     let canon_dist = fs::canonicalize(&dist_dir).unwrap_or(dist_dir);
     let mut files = Vec::new();
     collect_files(&canon_dist, &canon_dist, &mut files);

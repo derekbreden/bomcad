@@ -18,5 +18,6 @@ deploy
 **/node_modules
 **/__pycache__
 web/app/dist
+web/mcp-app/dist
 web/remote
 step/node_modules

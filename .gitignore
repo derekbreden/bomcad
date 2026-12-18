@@ -16,3 +16,8 @@ app/DerivedData/
 app/*.xcodeproj/
 desktop/tauri/src-tauri/resources/step/occt-import-js.*
 desktop/tauri/src-tauri/resources/step/license.*.txt
+
+# Built web apps: each build makes its own from source.
+web/app/dist/
+web/remote/dist/
+web/mcp-app/dist/

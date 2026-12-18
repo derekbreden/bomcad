@@ -19,6 +19,9 @@ import { chromium } from "playwright";
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 const OUT = process.env.SCREENS_DIR ?? path.join(REPO, "docs/images/app");
 const DIST = process.env.WEB_DIR ?? path.join(REPO, "web/app/dist");
+if (!fs.existsSync(path.join(DIST, "index.html"))) {
+  throw new Error(`No web app is built at ${DIST}. Run (cd web/app && npm run build) first, or set WEB_DIR.`);
+}
 const SERVER = process.env.BOMCAD_BIN ?? path.join(REPO, "target/debug/bomcad");
 const CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const PORT = Number(process.env.PORT ?? 3597);

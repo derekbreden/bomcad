@@ -2,7 +2,7 @@
 # Build the unified Bomcad desktop application and installers for the current host OS.
 #
 # Steps:
-#   1. Build web/app/dist
+#   1. Build web/app/dist and web/mcp-app/dist
 #   2. Build the release `bomcad` sidecar binary (`cargo build --release -p bomcad --bin bomcad`)
 #   3. Stage `target/release/bomcad[.exe]` into `desktop/tauri/src-tauri/binaries/bomcad-<triple>[.exe]`
 #   4. Package the Tauri v2 desktop bundle (`npm --prefix desktop/tauri run build`)
@@ -37,7 +37,7 @@ case "$TARGET_TRIPLE" in
     *-windows-*) EXE_EXT=".exe" ;;
 esac
 
-echo "==> [1/4] Building web application (web/app/dist)"
+echo "==> [1/4] Building the web app (web/app/dist) and 3D viewer (web/mcp-app/dist)"
 if [ ! -d "$ROOT/web/app/node_modules" ]; then
     if [ -f "$ROOT/web/app/package-lock.json" ]; then
         npm --prefix "$ROOT/web/app" ci
@@ -46,6 +46,10 @@ if [ ! -d "$ROOT/web/app/node_modules" ]; then
     fi
 fi
 npm --prefix "$ROOT/web/app" run build
+if [ ! -d "$ROOT/web/mcp-app/node_modules" ]; then
+    npm --prefix "$ROOT/web/mcp-app" ci
+fi
+npm --prefix "$ROOT/web/mcp-app" run build
 
 echo "==> [2/4] Compiling bomcad release sidecar ($TARGET_TRIPLE)"
 (
