@@ -74,7 +74,7 @@ struct CompanyActions: View {
         }
 
         Button("Open Company…") { model.chooseCompany() }
-        Button("New Company or Restore Backup…") { model.showingSetup = true }
+        Button("New Company…") { model.showingSetup = true }
 
         let recent = model.recentVaults.filter { $0.path != model.vaultPath }
         if !recent.isEmpty {

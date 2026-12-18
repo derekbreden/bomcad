@@ -208,11 +208,6 @@ public final class BooksModel {
         }
     }
 
-    public func detachVault() {
-        vaultPath = nil
-        registry.unlinkProjectRoot(projectRoot)
-    }
-
     public func reloadWebApp() {
         reloadToken += 1
         if let path = vaultPath {

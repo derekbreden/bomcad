@@ -46,11 +46,6 @@ struct CompanySwitchTests {
         await standalone.openVault(path: fixture.other.path)
         #expect(standalone.linkedProjectRoot == FolderPath.standard(fixture.project.path))
         #expect(standalone.companyDetail == "B02 · EUR")
-
-        standalone.detachVault()
-        #expect(standalone.companyDetail == nil)
-        #expect(fixture.model().vaultPath == nil)
-        #expect(fixture.model(project: fixture.project.path).vaultPath == FolderPath.standard(fixture.other.path))
     }
 
     @Test func openingAnInvalidFolderClearsThePreviousCompany() async throws {
