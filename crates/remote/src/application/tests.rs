@@ -50,3 +50,23 @@ fn grant_enforces_non_admin_roles_and_live_project_lifetime() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn grant_refuses_a_books_company_folder() {
+    let base = std::env::temp_dir().join(format!("bomcad-remote-company-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let root = base.canonicalize().unwrap();
+    let alive = Arc::new(());
+    let engineer = || summary(json!({ "operations": "engineer" }));
+
+    assert!(Grant::new(engineer(), (&root, Arc::downgrade(&alive))).is_ok());
+    fs::write(root.join("books-company.json"), "{}").unwrap();
+    let refused = Grant::new(engineer(), (&root, Arc::downgrade(&alive))).err();
+    assert_eq!(
+        refused.map(|e| e.to_string()).as_deref(),
+        Some("Choose the open project workspace.")
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

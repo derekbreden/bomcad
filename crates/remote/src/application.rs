@@ -95,7 +95,9 @@ impl Grant {
         let (root, open) = project;
         let canonical = root.canonicalize()?;
         ensure!(
-            canonical == root && canonical.is_dir() && !canonical.join("vault.json").exists(),
+            canonical == root
+                && canonical.is_dir()
+                && !canonical.join("books-company.json").exists(),
             "Choose the open project workspace."
         );
         ensure!(

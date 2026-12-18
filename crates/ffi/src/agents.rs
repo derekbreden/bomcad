@@ -34,7 +34,7 @@ use std::{
 /// How many ports past the one asked for `next_free` tries.
 const NEXT_FREE: u16 = 20;
 
-/// The folders of the projects, Books vaults, and workspaces the app has open, shared with `remote`.
+/// The folders of the projects, Books companies and workspaces the app has open, shared with `remote`.
 struct AppFolders {
     open: Arc<bomcad_remote::OpenProjects>,
     api_roots: Mutex<BTreeSet<PathBuf>>,
@@ -176,7 +176,7 @@ fn validate_api_root(path: &Path, require_existing_workspace: bool) -> Option<Pa
                 return None;
             }
             let canon = path.canonicalize().ok()?;
-            if require_existing_workspace && canon.join("vault.json").is_file() {
+            if require_existing_workspace && canon.join("books-company.json").is_file() {
                 return None;
             }
             if has_symlink_db_entry(&canon) {
@@ -197,15 +197,10 @@ fn has_symlink_db_entry(root: &Path) -> bool {
         "auth.sqlite-wal",
         "auth.sqlite-shm",
         "auth.sqlite-journal",
-        "server.sqlite",
-        "server.sqlite-wal",
-        "server.sqlite-shm",
-        "server.sqlite-journal",
         "workspace.sqlite",
         "workspace.sqlite-wal",
         "workspace.sqlite-shm",
         "workspace.sqlite-journal",
-        "vault.json",
         "tenants",
     ] {
         if let Ok(meta) = fs::symlink_metadata(root.join(name))
@@ -569,8 +564,21 @@ mod tests {
     }
 
     #[test]
-    fn standalone_books_and_v2_tenant_roots_are_authorized_and_confined() {
-        let base = std::env::temp_dir().join(format!("bomcad-ffi-agents-v2-{}", std::process::id()));
+    fn a_books_company_folder_is_an_api_root_but_not_a_project_workspace() {
+        let folder = std::env::temp_dir().join(format!("bomcad-ffi-agents-company-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(super::validate_api_root(&folder, true).is_some());
+
+        std::fs::write(folder.join("books-company.json"), "{}").unwrap();
+        assert!(super::validate_api_root(&folder, true).is_none());
+        assert!(super::validate_api_root(&folder, false).is_some());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn books_company_roots_are_authorized_and_confined() {
+        let base = std::env::temp_dir().join(format!("bomcad-ffi-agents-books-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let cache = base.join("cache");
         let books_dir = base.join("acme-books");
@@ -586,7 +594,7 @@ mod tests {
         assert_eq!(started["result"]["on"], true, "{started}");
         let port = started["result"]["port"].as_u64().unwrap() as u16;
 
-        // Provision a standalone Books tenant via api.request (same flow as BooksModel.swift).
+        // Create the company the way the Books window does, through api.request.
         let create_body = json!({
             "slug": "acme-books",
             "legal_name": "Acme Books LLC",
@@ -610,7 +618,7 @@ mod tests {
 
         let tenant_dir = books_dir.join("tenants/acme-books").canonicalize().unwrap();
 
-        // Authorized standalone tenant root succeeds over MCP even with no open CAD projects.
+        // The company's tenant answers over MCP with no project open.
         let (status, summary) = post(
             port,
             &token,
@@ -638,7 +646,7 @@ mod tests {
         );
         assert_eq!(denied_traversal["result"]["isError"], true, "{denied_traversal}");
 
-        // Closing the API root revokes MCP access to that standalone Books folder.
+        // Closing the company's API root ends MCP access to it.
         let closed = call(engine, json!({ "op": "api.close", "data_dir": books_dir }));
         assert_eq!(closed["ok"], true, "{closed}");
         let (_, after_close) = post(
