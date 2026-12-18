@@ -70,7 +70,8 @@ import {
   PoNewRequisitionModal,
   type ExtendedRequisitionRecord,
 } from "./PoNewRequisitionModal";
-import { NewPurchaseOrder, shortageStart, type PurchaseOrderStart } from "./purchasing/NewPurchaseOrder";
+import { NewPurchaseOrder } from "./purchasing/NewPurchaseOrder";
+import { shortageStart, type PurchaseOrderStart } from "./purchasing/orderDraft";
 import { PurchaseOrderTable } from "./purchasing/PurchaseOrderTable";
 import {
   changePreviewOrders,

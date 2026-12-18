@@ -1,4 +1,5 @@
 import { useId, useState } from "react";
+import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
 import { bomcadApi } from "../../api/client";
 import { RecordLink } from "../../components/RecordLink";
@@ -8,24 +9,19 @@ import type {
   BomRecord, ItemRecord, PirBreak, PurchaseOrderRecord, VendorRecord, WorkOrderComponentAvailability, WorkOrderRecord,
 } from "../../types/domain";
 import { materialQty } from "../engineering/buildPlan";
-import { partNumber } from "./InventoryCount";
+import { partNumber, unused } from "./InventoryCount";
 import { validCost } from "./orderBuild";
+import { NewPurchaseOrder } from "./purchasing/NewPurchaseOrder";
+import { shownPrice, startingDraft, type PurchaseOrderStart } from "./purchasing/orderDraft";
+import { usePlaceOrder } from "./purchasing/purchaseOrders";
 import { useCatalog } from "./useMaterialRecords";
 
 export type Post = (action: () => Promise<unknown>) => void;
 export interface ShelfPosition { plant: string; part_id: string; storage_location: string }
 
 const quantity = (text: string) => /^\d+(\.\d+)?$/.test(text.trim());
-const plain = (cost: string | number | undefined) => Number(cost) > 0
-  ? Number(cost).toFixed(6).replace(/(\.\d\d\d*?)0+$/, "$1") : "";
 const matches = (typed: string, ...names: (string | undefined)[]) =>
   !!typed && names.some(name => name?.trim().toLowerCase() === typed.toLowerCase());
-
-function unused(base: string, taken: (code: string) => boolean) {
-  let code = base;
-  for (let n = 2; taken(code.toLowerCase()); n++) code = `${base}-${n}`;
-  return code;
-}
 
 function supplierPrice(tiers: PirBreak[] | undefined, qty: number) {
   return tiers?.filter(tier => Number(tier.min_qty) <= qty && Number(tier.unit_price_6dp) > 0)
@@ -145,7 +141,8 @@ export function CountMaterial({ item, job, location, post }: {
   </form>;
 }
 
-/** A shortage becomes a purchase order for this work order, at the price the item's usual supplier charges. */
+/** A shortage is bought for this work order. From the item's usual supplier at their price it takes
+ * one click; otherwise, or to change the order, it opens in the purchase order drawer. */
 export function BuyMaterial({ part, item, job, vendors, currency, post }: {
   part: WorkOrderComponentAvailability;
   item: ItemRecord;
@@ -154,55 +151,36 @@ export function BuyMaterial({ part, item, job, vendors, currency, post }: {
   currency: string;
   post: Post;
 }) {
-  const { activeTenant: tenant } = useAppState();
-  const list = useId();
+  const place = usePlaceOrder();
+  const [changing, setChanging] = useState<PurchaseOrderStart | null>(null);
   const settings = item.plant_mrp?.[job.plant_id];
   const reserve = part.unit === item.base_unit ? Number(settings?.safety_stock ?? 0) : 0;
-  const short = Number(part.shortfall);
+  const amount = materialQty(Number(part.shortfall) + reserve);
   const usual = vendors.find(vendor => vendor.id === settings?.preferred_vendor_id);
-  const [amount, setAmount] = useState(String(materialQty(short + reserve)));
-  const [supplier, setSupplier] = useState(usual?.name ?? "");
-  const [price, setPrice] = useState(() =>
-    plain((usual && supplierPrice(settings?.pir_price_breaks, short + reserve)) || item.standard_unit_cost_6dp));
-  const typed = supplier.trim();
-  const known = vendors.find(vendor => matches(typed, vendor.name, vendor.code, vendor.id));
-  const valid = !!typed && validCost(price) && validCost(amount);
-  const buy = () => post(async () => {
-    let vendor = known?.id;
-    if (!vendor) {
-      vendor = unused("V-" + (partNumber(typed) || "SUPPLIER"), code => vendors.some(row => row.id.toLowerCase() === code));
-      await bomcadApi.createMaster(tenant, "vendors", {
-        id: vendor, company: job.company, code: vendor, name: typed, currency, payment_terms_days: 30,
-      });
-    }
-    await bomcadApi.createProcurePurchaseOrder(tenant, {
-      company: job.company, plant_id: job.plant_id, vendor_id: vendor,
-      lines: [{
-        item_id: part.part_id, description: item.name, qty_ordered: amount, unit: part.unit,
-        unit_cost: price.trim(), work_order_id: job.id, required_date: job.start_date,
-      }],
-    });
-  });
-  return <form className="build-receipt" onSubmit={event => { event.preventDefault(); if (valid) buy(); }}>
-    {reserve > 0 && <label className="build-reserve">
-      <input type="checkbox" checked={Number(amount) >= short + reserve}
-        onChange={event => setAmount(String(materialQty(short + (event.target.checked ? reserve : 0))))} />
-      Keep {reserve} in safety stock
-    </label>}
-    <div className="material-entry">
-      <label>Supplier
-        <input className="input" list={list} value={supplier} onChange={event => setSupplier(event.target.value)} />
-        <datalist id={list}>{vendors.map(vendor => <option key={vendor.id} value={vendor.name} />)}</datalist>
-      </label>
-      <label>Price each
-        <input className="input" inputMode="decimal" value={price} onChange={event => setPrice(event.target.value)} />
-      </label>
-    </div>
-    <div className="build-buy">
-      <span>{valid && formatMoney(Number(amount) * Number(price), currency)}</span>
-      <button type="submit" className="btn btn-primary" disabled={!valid}>Buy {amount}</button>
-    </div>
-  </form>;
+  const price = shownPrice((usual && supplierPrice(settings?.pir_price_breaks, amount)) || item.standard_unit_cost_6dp);
+  const start: PurchaseOrderStart = {
+    supplier: usual?.id, plant: job.plant_id, status: "issued",
+    lines: [{
+      item_id: part.part_id, description: item.name, qty: amount, unit: part.unit, unit_cost: price,
+      needed_by: job.start_date, work_order_id: job.id,
+    }],
+  };
+  const known = !!usual && validCost(price);
+  return <div className="build-buy">
+    <span>{[
+      usual?.name,
+      price && formatMoney(price, currency) + " each",
+      known && formatMoney(amount * Number(price), currency),
+      reserve > 0 && reserve + " for safety stock",
+    ].filter(Boolean).join(" · ")}</span>
+    <span className="build-buy-actions">
+      {known && <button type="button" className="btn" onClick={() => setChanging(start)}>Change</button>}
+      <button type="button" className="btn btn-primary" onClick={() => known
+        ? post(() => place(startingDraft(start, true), vendors))
+        : setChanging(start)}>Buy {amount}{known ? "" : "…"}</button>
+    </span>
+    {changing && createPortal(<NewPurchaseOrder start={changing} onClose={() => setChanging(null)} />, document.body)}
+  </div>;
 }
 
 /** Parts on order for the build arrive from the order itself, against their purchase order. */

@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { jsonResp, renderLive } from "../../test/liveView";
 import type { CapabilityMap, SalesOrderRecord } from "../../types/domain";
 import { ProductionBuild } from "./ProductionBuild";
@@ -130,8 +130,9 @@ function plainOrder({ known = false, vendors = [] as unknown[], blank = {} as Re
     const path = new URL(String(input), "http://localhost").pathname;
     const ok = (data: unknown) => jsonResp({ ok: true, data });
     if (init?.method === "POST" || init?.method === "PUT") {
-      writes.push({ method: init.method, path, body: JSON.parse(String(init.body)) });
-      return ok({});
+      const body = JSON.parse(String(init.body));
+      writes.push({ method: init.method, path, body });
+      return ok(path.endsWith("/procure/purchase-orders") ? { record: { id: "PO-2026-0001", ...body } } : {});
     }
     if (path.endsWith("/ops/work-orders")) return ok({ work_orders: [job] });
     if (path.endsWith("/master/items")) return ok({ items: [
@@ -177,35 +178,55 @@ it("asks once what a plain order's item is made from and keeps it for the next b
   ]);
 });
 
-it("buys a shortage for the work order at the usual supplier's price", async () => {
-  const writes = plainOrder({
-    known: true,
-    vendors: [{ id: "V-MILLER", archived: false, data: { id: "V-MILLER", company, code: "V-MILLER", name: "Miller Metals", currency: "USD" } }],
-    blank: { plant_mrp: { P1: { preferred_vendor_id: "V-MILLER", pir_price_breaks: [
-      { min_qty: "1", unit_price_6dp: "9.400000", currency: "USD" },
-    ] } } },
-  });
+const miller = { id: "V-MILLER", archived: false, data: { id: "V-MILLER", company, code: "V-MILLER", name: "Miller Metals", currency: "USD" } };
+const usualPrice = { plant_mrp: { P1: { preferred_vendor_id: "V-MILLER", pir_price_breaks: [
+  { min_qty: "1", unit_price_6dp: "9.400000", currency: "USD" },
+] } } };
+
+it("buys a shortage for the work order from its usual supplier at their price in one click", async () => {
+  const writes = plainOrder({ known: true, vendors: [miller], blank: usualPrice });
   expect(await screen.findByText("4 short")).toBeVisible();
-  expect(screen.getByLabelText("Supplier")).toHaveValue("Miller Metals");
-  expect(screen.getByLabelText("Price each")).toHaveValue("9.40");
+  expect(screen.getByText("Miller Metals · $9.40 each · $37.60")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Buy 4" }));
   await waitFor(() => expect(writes).toHaveLength(1));
   expect(writes[0]).toEqual({ method: "POST", path: expect.stringMatching(/\/procure\/purchase-orders$/), body: {
-    company: "US01", plant_id: "P1", vendor_id: "V-MILLER", lines: [{ item_id: "BLANK-6061", description: "6061 blank",
-      qty_ordered: "4", unit: "ea", unit_cost: "9.40", work_order_id: "WO-7", required_date: "2026-12-17" }],
+    company: "US01", plant_id: "P1", vendor_id: "V-MILLER", order_date: expect.any(String),
+    expected_date: "2026-12-17", required_date: "2026-12-17", currency: "USD", is_subcontract: false, status: "issued",
+    lines: [{ line_no: 10, item_id: "BLANK-6061", description: "6061 blank", qty_ordered: "4", unit: "ea", unit_cost: "9.40",
+      item_category: "stock", work_order_id: "WO-7", required_date: "2026-12-17" }],
   } });
+  expect(screen.queryByTestId("new-po-modal")).toBeNull();
+});
+
+it("changes a usual purchase in the purchase order drawer, for the work order it was opened from", async () => {
+  const writes = plainOrder({ known: true, vendors: [miller], blank: usualPrice });
+  fireEvent.click(await screen.findByRole("button", { name: "Change" }));
+  const drawer = within(await screen.findByTestId("new-po-modal"));
+  await waitFor(() => expect(drawer.getByLabelText("Supplier")).toHaveValue("Miller Metals"));
+  expect(drawer.getByRole("button", { name: "WO-7" })).toBeVisible();
+  expect(drawer.getByDisplayValue("9.40")).toBeVisible();
+  fireEvent.change(drawer.getByDisplayValue("4"), { target: { value: "10" } });
+  fireEvent.click(drawer.getByRole("button", { name: "Issue Purchase Order" }));
+  await waitFor(() => expect(screen.queryByTestId("new-po-modal")).toBeNull());
+  expect(writes).toEqual([expect.objectContaining({ body: expect.objectContaining({ vendor_id: "V-MILLER", lines: [
+    expect.objectContaining({ item_id: "BLANK-6061", qty_ordered: "10", unit_cost: "9.40", work_order_id: "WO-7" }),
+  ] }) })]);
 });
 
 it("adds a new supplier on the first purchase", async () => {
   const writes = plainOrder({ known: true });
-  expect(await screen.findByLabelText("Price each")).toHaveValue("9.25");
-  fireEvent.change(screen.getByLabelText("Supplier"), { target: { value: "Miller Metals" } });
-  fireEvent.click(screen.getByRole("button", { name: "Buy 4" }));
+  expect(await screen.findByText("$9.25 each")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Buy 4…" }));
+  const drawer = within(await screen.findByTestId("new-po-modal"));
+  await waitFor(() => expect(drawer.getByLabelText("Supplier")).toHaveFocus());
+  fireEvent.change(drawer.getByLabelText("Supplier"), { target: { value: "Miller Metals" } });
+  fireEvent.click(drawer.getByRole("button", { name: "Issue Purchase Order" }));
   await waitFor(() => expect(writes).toHaveLength(2));
   expect(writes[0]).toEqual({ method: "POST", path: expect.stringMatching(/\/master\/vendors$/), body: {
     id: "V-MILLER-METALS", company: "US01", code: "V-MILLER-METALS", name: "Miller Metals", currency: "USD", payment_terms_days: 30,
   } });
-  expect(writes[1]).toMatchObject({ body: { vendor_id: "V-MILLER-METALS", lines: [expect.objectContaining({ unit_cost: "9.25" })] } });
+  expect(writes[1]).toMatchObject({ body: { vendor_id: "V-MILLER-METALS", lines: [expect.objectContaining({
+    qty_ordered: "4", unit_cost: "9.25", work_order_id: "WO-7" })] } });
 });
 
 it("counts a part the company has never stocked before buying the rest", async () => {
@@ -220,7 +241,7 @@ it("counts a part the company has never stocked before buying the rest", async (
 
 it("does not ask to count a part that ran out", async () => {
   plainOrder({ known: true, shelved: false, history: true });
-  expect(await screen.findByRole("button", { name: "Buy 4" })).toBeVisible();
+  expect(await screen.findByRole("button", { name: "Buy 4…" })).toBeVisible();
   await waitFor(() => expect(vi.mocked(globalThis.fetch).mock.calls.some(([input]) =>
     String(input).includes("/ledger/movements"))).toBe(true));
   await new Promise(resolve => setTimeout(resolve, 20));

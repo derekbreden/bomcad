@@ -152,6 +152,7 @@ export function refreshSupply(client: QueryClient, tenant: string) {
     ["master", tenant, "purchase-orders"],
     ["master", tenant, "requisitions"],
     ["master", tenant, "vendors"],
+    ["master", tenant, "items"],
     ["procure-buyer-queue", tenant],
     ["procure-otv-requests", tenant],
     ["procure-non-stock-trace", tenant],

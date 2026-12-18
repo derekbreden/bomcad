@@ -5,8 +5,10 @@ import { inBrowserSample } from "../../../lib/browserSample";
 import { formatStatusLabel } from "../../../lib/enumLabels";
 import { parseDecimal } from "../../../lib/format";
 import { useAppState, useCapabilities } from "../../../state/AppStateContext";
-import type { PurchaseOrderRecord, StatusTone } from "../../../types/domain";
-import { activeRecords, masterRecords, refreshSupply } from "./supplyRecords";
+import type { CompanyRecord, PurchaseOrderRecord, StatusTone, VendorRecord } from "../../../types/domain";
+import { partNumber, unused } from "../InventoryCount";
+import { findSupplier, orderRequest, type OrderDraft } from "./orderDraft";
+import { activeRecords, currencyOf, masterRecords, refreshSupply } from "./supplyRecords";
 
 const PREVIEW_ORDERS: PurchaseOrderRecord[] = [
   {
@@ -131,4 +133,42 @@ export function useIssueOrder() {
     }
   };
   return { issuing, issue };
+}
+
+/** Places a written purchase order with procurement, adding its supplier first when the name is
+ * new to the company. `suppliers` are the ones the draft was written against. */
+export function usePlaceOrder() {
+  const { activeTenant, activeCompany, isLiveServerConnected, liveAuthenticated } = useAppState();
+  const client = useQueryClient();
+  const companies = useQuery({
+    ...masterRecords<CompanyRecord>(activeTenant, "companies"),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+  return async (draft: OrderDraft, suppliers: VendorRecord[]): Promise<PurchaseOrderRecord> => {
+    const known = findSupplier(suppliers.filter((s) => !s.company || s.company === activeCompany), draft.supplier);
+    const currency = known?.currency?.trim().toUpperCase() || currencyOf(companies.data, activeCompany);
+    const name = draft.supplier.trim();
+    if (!isLiveServerConnected) {
+      const request = orderRequest(draft, known?.id ?? name, activeCompany, currency);
+      const record: PurchaseOrderRecord = {
+        ...request,
+        id: request.id ?? `PO-${new Date().getFullYear()}-${String(Date.now()).slice(-4)}`,
+        lines: request.lines.map((line) => ({ ...line, qty_received: "0" })),
+      };
+      changePreviewOrders(client, activeTenant, (orders) => [record, ...orders]);
+      return record;
+    }
+    let vendorId = known?.id;
+    if (!vendorId) {
+      vendorId = unused("V-" + (partNumber(name) || "SUPPLIER"), (code) => suppliers.some((s) => s.id.toLowerCase() === code));
+      await bomcadApi.createMaster(activeTenant, "vendors", {
+        id: vendorId, company: activeCompany, code: vendorId, name, currency, payment_terms_days: 30,
+      });
+    }
+    const { record } = await bomcadApi.createProcurePurchaseOrder(
+      activeTenant, orderRequest(draft, vendorId, activeCompany, currency));
+    await refreshSupply(client, activeTenant);
+    return record;
+  };
 }
