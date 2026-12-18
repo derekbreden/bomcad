@@ -180,7 +180,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
         <div className="sq-document-bar">
           <span className={`sq-status is-${stage}`} data-testid={`quote-status-${quote.id}`}>{label}</span>
           <SourceOrder quote={quote} onOpen={onOpenOrder}/>
-          {active && <button type="button" className="btn-link" onClick={onHistory}><History size={14}/> History</button>}
+          {live && <button type="button" className="btn-link" onClick={onHistory}><History size={14}/> History</button>}
           {original && <button type="button" className="btn-link" onClick={() => onOpenQuote(original.id)}>Original quote · {original.id}</button>}
           {active && canRevise && !correction && ["draft", "sent", "closed"].includes(stage) && quote.status !== "converted" && (
             <button type="button" className="btn-link" data-testid={`quote-revise-${quote.id}`} onClick={onRevise}>Revise quote</button>

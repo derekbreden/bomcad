@@ -255,6 +255,23 @@ fn an_estimate_copy_arriving_again_revises_the_quote_and_bills_the_current_copy(
 }
 
 #[test]
+fn an_estimate_arriving_at_its_second_revision_keeps_the_first_in_its_history() {
+    let (_directory, db) = service_company();
+    let ray = Actor::system_admin("ray");
+    let caller = SalesOrdersCaller { actor: &ray, is_agent: false };
+    create_quote(&db, caller, arriving("CUST-MORGAN", &[3, 4])).unwrap();
+    let history = quote_revisions(&db, caller, ESTIMATE, Default::default()).unwrap().data;
+    let revisions = history["revisions"].as_array().unwrap();
+    assert_eq!(history["revision"], 2);
+    assert_eq!(revisions.len(), 2);
+    assert_eq!(revisions[0]["revision"], 1);
+    assert_eq!(revisions[0]["lifecycle_status"], "revised");
+    assert_eq!(revisions[0]["grand_total"], "308.50");
+    assert_eq!(revisions[1]["revision"], 2);
+    assert_eq!(revisions[1]["grand_total"], "408.50");
+}
+
+#[test]
 fn an_invoice_brought_in_first_is_linked_when_its_estimate_arrives() {
     let (directory, db) = service_company();
     let ray = Actor::system_admin("ray");

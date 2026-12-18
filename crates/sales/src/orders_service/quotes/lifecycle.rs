@@ -559,7 +559,50 @@ fn grand_total(quote: &QuoteEstimateRecord) -> Option<Decimal> {
     subtotal.map(|amount| (amount + quote.tax_amount).round_dp(2))
 }
 
-/// Every revision of one quote, earliest first, each with when it was sent and answered.
+/// Revisions the customer's copy holds from before the quote came into the workspace, with the
+/// totals the copy shows.
+fn earlier_copy_revisions(first: &QuoteEstimateRecord) -> Vec<Value> {
+    let Some(revisions) = first
+        .customer_document
+        .as_ref()
+        .and_then(|document| document.editable_copy.as_ref())
+        .and_then(|copy| copy["revisions"].as_array())
+    else {
+        return Vec::new();
+    };
+    let amount = |value: &Value| {
+        value.as_str().and_then(|text| text.trim().parse::<Decimal>().ok()).unwrap_or_default()
+    };
+    revisions
+        .iter()
+        .enumerate()
+        .filter(|(_, revision)| revision["revision"].as_u64().is_some_and(|n| n < u64::from(first.revision)))
+        .map(|(index, revision)| {
+            let fields = &revision["fields"];
+            let subtotal: Decimal = fields["lines"]
+                .as_array()
+                .map(|lines| {
+                    lines.iter().map(|line| (amount(&line["quantity"]) * amount(&line["unitPrice"])).round_dp(2)).sum()
+                })
+                .unwrap_or_default();
+            json!({
+                "revision": revision["revision"],
+                "title": fields["job"],
+                "quote_date": fields["date"],
+                "valid_until": fields["dueDate"].as_str().filter(|day| !day.is_empty()),
+                "lifecycle_status": "revised",
+                "option_count": 0,
+                "tax_amount": format!("{:.2}", amount(&fields["tax"])),
+                "grand_total": format!("{:.2}", subtotal + amount(&fields["tax"])),
+                "notes": fields["notes"],
+                "revised_at": revisions.get(index + 1).map(|next| next["savedAt"].clone()),
+            })
+        })
+        .collect()
+}
+
+/// Every revision of one quote, earliest first, each with when it was sent and answered. An
+/// estimate that arrived with earlier revisions in its customer copy lists those first.
 pub fn quote_revisions(
     db: &TenantDb,
     caller: SalesOrdersCaller<'_>,
@@ -593,11 +636,15 @@ pub fn quote_revisions(
     };
     let mut revisions = Vec::new();
     let mut moments = serde_json::Map::new();
+    let mut first = Some(&stored.data);
     for event in events {
         match event.event_type.as_str() {
             EV_REVISED => {
                 let revised: Revised = serde_json::from_value(event.payload)
                     .map_err(|e| SalesOrdersError::Internal(format!("reading revision: {e}")))?;
+                if first.take().is_some() {
+                    revisions.extend(earlier_copy_revisions(&revised.previous));
+                }
                 let mut entry = describe(&revised.previous, "revised");
                 for (key, value) in std::mem::take(&mut moments) {
                     entry[key] = value;
@@ -621,6 +668,9 @@ pub fn quote_revisions(
             }
             _ => {}
         }
+    }
+    if let Some(only) = first {
+        revisions.extend(earlier_copy_revisions(only));
     }
     let status = current_status(db, &stored.data, today)?;
     let mut latest = describe(&stored.data, &status);
