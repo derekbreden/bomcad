@@ -5217,7 +5217,6 @@ DATA:OFXSGML
                     due_date: Some(d(2026, 6, 27)),
                     customer_id: format!("HOME-{i}"),
                     customer_name: format!("Homeowner {i}"),
-                    shipment_id: None,
                     estimate_id: None,
                     revenue_account: Some("4300".into()),
                     lines: vec![InvoiceLineInput {

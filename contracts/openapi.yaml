@@ -790,6 +790,10 @@ components:
         lot_id:
           type: string
         scrap_qty: {}
+        serials:
+          items:
+            type: string
+          type: array
         storage_location:
           type: string
       required:

@@ -72,7 +72,6 @@ function OpenInvoiceSelect({
             balanceDue: String(inv.open_amount ?? inv.balance_due ?? "0"),
             taxAmount: String(inv.tax_amount ?? "0"),
             issueDate: String(inv.date ?? ""),
-            shipmentId: typeof inv.shipment_id === "string" ? inv.shipment_id : undefined,
           },
           label: String(inv.customer_name ?? "Customer"),
           detail: [`Invoice ${invoiceNumber}`, due ? `due ${formatShortDate(due, true)}` : null]
@@ -98,7 +97,6 @@ function OpenInvoiceSelect({
 export interface InvoiceModalInvoiceSummary {
   counterSale?: CounterSale;
   taxAmount?: string;
-  shipmentId?: string;
   issueDate?: string;
   id: string;
   customerId?: string;
@@ -1606,14 +1604,13 @@ function CreditForm({ defaultInvoice, onClose, onPosted }: CreditMemoRmaModalPro
     .map(p => parseDecimal(p.unit_cost)).filter(n => n > 0));
   const item = items.find(i => i.id === part.trim());
   const knownCost = stockCost.size === 1 ? [...stockCost][0] : parseDecimal(item?.data.standard_unit_cost_6dp);
-  const shipment = target?.shipmentId;
-  const unitCost = cost ?? (!shipment && knownCost > 0 ? String(knownCost) : "");
+  const unitCost = cost ?? (knownCost > 0 ? String(knownCost) : "");
   const remaining = parseDecimal(target?.balanceDue) - total;
   const needShelf = locations.length > 1 && !shelf;
   const valid = creditId.trim() && customerName.trim() && date && (exchange || (total > 0 && included >= 0 && included <= total))
     && (!refund || refundAccounts.some(a => a.code === refundAccount))
     && (!applying || (target && remaining >= 0))
-    && (!restock || (part.trim() && parseDecimal(qty) > 0 && !needShelf && (parseDecimal(unitCost) > 0 || (!unitCost && shipment))))
+    && (!restock || (part.trim() && parseDecimal(qty) > 0 && !needShelf && parseDecimal(unitCost) > 0))
     && (!exchange || replacement.trim());
   const button = exchange ? "Record exchange" : refund ? "Record refund" : applying ? "Issue and apply credit" : "Issue credit";
   const useInvoice = (_id: string, summary?: InvoiceModalInvoiceSummary) => {
@@ -1790,10 +1787,9 @@ function CreditForm({ defaultInvoice, onClose, onPosted }: CreditMemoRmaModalPro
             <div className="field">
               <label htmlFor="cm-rma-cost">Cost per item</label>
               <input id="cm-rma-cost" className="input mono num" type="number" min="0.000001" step="0.000001"
-                required={!shipment} value={unitCost} onChange={e => setCost(e.target.value)} />
-              <small>{shipment && !unitCost ? "From shipment " + shipment
-                : cost == null && knownCost > 0 ? stockCost.size === 1 ? "Stock cost · " + shelfLabel(shelf!) : "Catalog cost"
-                  : "What the item cost you"}</small>
+                required value={unitCost} onChange={e => setCost(e.target.value)} />
+              <small>{cost == null && knownCost > 0 ? stockCost.size === 1 ? "Stock cost · " + shelfLabel(shelf!) : "Catalog cost"
+                : "What the item cost you"}</small>
             </div>
             <div className="field">
               <label htmlFor="cm-rma-dest">Where does it go?</label>

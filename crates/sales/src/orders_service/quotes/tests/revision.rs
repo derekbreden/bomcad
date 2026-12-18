@@ -135,7 +135,7 @@ fn customer_acceptance_alone_cannot_release_the_build_or_leave_a_sku_on_file() {
     };
     let mut request = default_award_req();
     request.create_work_order = true;
-    let err = award_quote(&db, caller, "QT-REV", request).unwrap_err();
+    let err = award_quote(&db, &books_dir(), caller, "QT-REV", request).unwrap_err();
     assert!(err.to_string().contains("engineering review"), "{err}");
     db.with_reader(|conn| {
         assert!(MasterStore::get::<ItemRecord>(conn, "PART-DEP-1-B-QT-REV")?.is_none());

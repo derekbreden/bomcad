@@ -88,9 +88,9 @@ describe("SSE Invalidator, Parser & Bearer Fetch Stream Fallback", () => {
       expect(roots.has("master")).toBe(true);
     }
 
-    // po.* -> MoneyOutView (books-pos, books-po-receipts) + ledger-stock + MRP
+    // po.* -> purchase orders (master) and their receipts (books-po-receipts) + ledger-stock + MRP
     const poRoots = rootNames(tenant, "po.received");
-    expect(poRoots.has("books-pos")).toBe(true);
+    expect(poRoots.has("master")).toBe(true);
     expect(poRoots.has("books-po-receipts")).toBe(true);
     expect(poRoots.has("ledger-stock")).toBe(true);
     expect(poRoots.has("mrp-md04")).toBe(true);

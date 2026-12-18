@@ -4017,7 +4017,6 @@ mod tests {
                 due_date: Some(nd(2026, 3, 25)),
                 customer_id: "ADM".into(),
                 customer_name: "ADM Grain Elevator".into(),
-                shipment_id: None,
                 estimate_id: None,
                 revenue_account: Some("4000".into()),
                 lines: vec![InvoiceLineInput {
@@ -6345,7 +6344,6 @@ mod tests {
                 due_date: Some(nd(2026, 2, 15)),
                 customer_id: "C-COOP".into(),
                 customer_name: "Prairie Elevator".into(),
-                shipment_id: None,
                 estimate_id: None,
                 revenue_account: Some("4120".into()),
                 lines: vec![InvoiceLineInput {

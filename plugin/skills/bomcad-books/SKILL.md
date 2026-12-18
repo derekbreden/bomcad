@@ -51,6 +51,8 @@ Every `propose_*` tool (5 Books tools here, out of 11 platform-wide) runs determ
 - `propose_batch_invoices` — stage a recurring-route batch invoicing run across customer properties. Validates positive rates, open fiscal period, and duplicate property/visit billing guards.
 - `propose_journal` — stage a manual or December Period-13 CPA adjusting journal entry. **Fails closed deterministically** if `total_debits != total_credits`, if any account is inactive, if an inventory control account (`1300..1390`) is targeted directly, or if the fiscal period is closed.
 
+Purchase orders and builds are not Books drafts. `propose_po` stages procurement's purchase order, and a supplier bill matches the goods receipt posted against it (`receipt_id` on the bill is that receipt's `GR-…` number). `propose_build` completes a work order. Both are described in the **bomcad-ops** skill.
+
 If a `propose_*` tool returns a deterministic verification error, fix the source inputs (or ask the user to confirm ambiguous items) rather than guessing or forcing entries.
 
 ## 5. Return clickable deep links for 1-click human approval

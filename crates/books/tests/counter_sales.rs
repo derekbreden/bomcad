@@ -309,7 +309,7 @@ fn cash_sale_uses_fifo_cost_and_reopens_as_a_paid_receipt_without_a_delivery() {
     assert_eq!(invoice.amount_paid, Decimal::from(24));
     assert_eq!(invoice.tax_amount, Decimal::ZERO);
     assert_eq!(invoice.date, invoice.due_date);
-    assert!(invoice.shipment_id.is_none() && invoice.ship_to_street.is_none());
+    assert!(invoice.ship_to_street.is_none());
     assert_eq!(invoice.lines[0].description, "Firefly USB rear light");
     let recorded = invoice.counter_sale.as_ref().unwrap();
     assert_eq!(recorded.payment, CounterPayment::Cash);

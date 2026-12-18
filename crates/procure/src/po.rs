@@ -775,15 +775,15 @@ struct PoApprovedPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct PoReceivedPayload {
-    receipt: GoodsReceipt,
+pub(crate) struct PoReceivedPayload {
+    pub(crate) receipt: GoodsReceipt,
     new_status: PoStatus,
     /// Exact FX rate applied when booking this GR into 2110 GR/IR Clearing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    fx_rate_to_functional: Option<Decimal>,
+    pub(crate) fx_rate_to_functional: Option<Decimal>,
     /// Exact per-line functional amounts credited to 2110 GR/IR Clearing on this GR.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    line_functional_amounts: Vec<(u32, Decimal)>,
+    pub(crate) line_functional_amounts: Vec<(u32, Decimal)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -691,21 +691,17 @@ fn is_readonly_api_request(method: &Method, api_path: &str) -> bool {
                 "books.vault.summary"
                     | "books.dashboard"
                     | "books.accounts.list"
-                    | "books.po.list"
                     | "books.receipts_po.list"
                     | "books.bills.list"
                     | "books.cash.plan"
-                    | "books.builds.list"
                     | "books.stock.list"
                     | "books.estimates.list"
-                    | "books.shipments.list"
                     | "books.invoices.list"
                     | "books.statements.list"
                     | "books.reconcile.status"
                     | "books.receipts.list"
                     | "books.tax.quote"
                     | "books.reports.statements"
-                    | "books.quote.list"
             );
         }
     }

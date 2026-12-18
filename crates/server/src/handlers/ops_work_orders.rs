@@ -211,6 +211,7 @@ impl ApiSchema for CompleteWorkOrderBody {
                 ("lot_id", String::schema(r), false),
                 ("backflush_remaining", bool::schema(r), false),
                 ("close_when_complete", bool::schema(r), false),
+                ("serials", Vec::<String>::schema(r), false),
             ])
         })
     }

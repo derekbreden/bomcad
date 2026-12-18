@@ -53,7 +53,6 @@ const BOOKS_FINANCE_KEY_ROOTS = [
   "books-checks-next-number",
   "books-1099",
   "books-accounts",
-  "books-pos",
   "books-po-receipts",
   "books",
 ] as const;
@@ -74,7 +73,6 @@ const OPS_MRP_LEDGER_KEY_ROOTS = [
   "master-work-orders",
   "master-sales-orders",
   "master-plants",
-  "books-pos",
   "books-po-receipts",
   "sales-quotes",
   "master",

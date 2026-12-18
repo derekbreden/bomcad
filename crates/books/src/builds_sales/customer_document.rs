@@ -223,7 +223,6 @@ mod tests {
             due_date: None,
             customer_id: CUSTOMER.to_owned(),
             customer_name: "Morgan Ellis".to_owned(),
-            shipment_id: None,
             estimate_id: Some(ESTIMATE.to_owned()),
             revenue_account: None,
             lines: vec![],

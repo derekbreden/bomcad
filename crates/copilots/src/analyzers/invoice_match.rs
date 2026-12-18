@@ -2,15 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use bomcad_books::purchasing::{BooksGoodsReceipt, BooksPurchaseOrder};
 use bomcad_books::receipts::{extract_receipt_fields_locally, extract_text_from_pdf_bytes};
 use bomcad_erp_core::contracts::{ProposalRecord, ProposalSource, WorkspaceArea};
 use bomcad_erp_core::{
     Actor, Authorizer, CompanyCode, Currency, ErpError, ErpResult, EventFilter, EventStore,
-    InMemoryEventStore, Money, PartId, Permission, PlantId, Role, Unit, ValidationReport, VendorId,
+    InMemoryEventStore, Money, PartId, Permission, PlantId, Role, ValidationReport, VendorId,
 };
 use bomcad_master::{
-    CompanyRecord, MasterStore, PlantRecord, PurchaseOrderRecord, PurchaseOrderStatus, VendorRecord,
+    CompanyRecord, MasterStore, PurchaseOrderRecord, PurchaseOrderStatus, VendorRecord,
 };
 use bomcad_platform_db::TenantDb;
 use bomcad_procure::{
@@ -387,21 +386,13 @@ fn resolve_text_invoice(fmt: &str, raw: &str) -> ErpResult<ResolvedInvoiceInput>
     }
 }
 
-struct HydratedPurchaseOrders {
-    orders: Vec<PurchaseOrder>,
-    vendor_name_map: BTreeMap<String, VendorId>,
-}
-
 fn hydrate_live_purchase_orders(
     db: &TenantDb,
     company: &CompanyCode,
-    default_plant: &PlantId,
     functional_currency: Currency,
     actor: &Actor,
-) -> ErpResult<HydratedPurchaseOrders> {
+) -> ErpResult<Vec<PurchaseOrder>> {
     let mut by_id: BTreeMap<String, PurchaseOrder> = BTreeMap::new();
-    let mut vendor_name_map: BTreeMap<String, VendorId> = BTreeMap::new();
-
     let po_events = db.query(&EventFilter {
         company: Some(company.clone()),
         aggregate_type: Some("po".to_string()),
@@ -505,216 +496,7 @@ fn hydrate_live_purchase_orders(
         );
     }
 
-    let books_po_events = db.query(&EventFilter {
-        company: Some(company.clone()),
-        aggregate_type: Some("books_po".to_string()),
-        event_type: Some("books.po_created".to_string()),
-        ..Default::default()
-    })?;
-    let books_receipt_events = db.query(&EventFilter {
-        company: Some(company.clone()),
-        aggregate_type: Some("books_receipt".to_string()),
-        event_type: Some("books.po_received".to_string()),
-        ..Default::default()
-    })?;
-
-    let mut books_receipts_by_po: BTreeMap<String, Vec<BooksGoodsReceipt>> = BTreeMap::new();
-    for ev in books_receipt_events {
-        if let Ok(rec) = serde_json::from_value::<BooksGoodsReceipt>(ev.payload) {
-            books_receipts_by_po
-                .entry(rec.po_id.clone())
-                .or_default()
-                .push(rec);
-        }
-    }
-
-    for ev in books_po_events {
-        let Ok(bpo) = serde_json::from_value::<BooksPurchaseOrder>(ev.payload) else {
-            continue;
-        };
-        if !bpo.vendor_name.trim().is_empty() && !bpo.vendor_id.trim().is_empty() {
-            vendor_name_map.insert(
-                bpo.vendor_name.trim().to_ascii_uppercase(),
-                VendorId::new(bpo.vendor_id.trim()),
-            );
-        }
-        if by_id.contains_key(&bpo.po_id) {
-            continue;
-        }
-        let po_plant = ev.plant.clone().unwrap_or_else(|| default_plant.clone());
-        let allowed = actor.can_access_scope(company, Some(&po_plant))
-            || (po_plant.as_str() == "MAIN"
-                && actor.can_access_scope(company, Some(default_plant)));
-        if !allowed {
-            continue;
-        }
-
-        let mut lines: Vec<PoLine> = if !bpo.lines.is_empty() {
-            bpo.lines
-                .iter()
-                .enumerate()
-                .map(|(idx, l)| PoLine {
-                    line_no: if l.line_no > 0 {
-                        l.line_no
-                    } else {
-                        (idx + 1) as u32
-                    },
-                    part_id: l.part_id.clone(),
-                    description: l.description.clone(),
-                    ordered_qty: l.quantity,
-                    received_qty: Decimal::ZERO,
-                    invoiced_qty: Decimal::ZERO,
-                    unit: l.unit,
-                    unit_price: l.unit_cost,
-                    weight_kg_per_unit: None,
-                    wbs_id: None,
-                    expected_delivery: Some(bpo.date),
-                })
-                .collect()
-        } else {
-            vec![PoLine {
-                line_no: 1,
-                part_id: bpo.part_id.clone(),
-                description: bpo.description.clone(),
-                ordered_qty: bpo.quantity,
-                received_qty: Decimal::ZERO,
-                invoiced_qty: Decimal::ZERO,
-                unit: Unit::Ea,
-                unit_price: bpo.unit_price,
-                weight_kg_per_unit: None,
-                wbs_id: None,
-                expected_delivery: Some(bpo.date),
-            }]
-        };
-
-        let mut receipts: Vec<GoodsReceipt> = Vec::new();
-        let bpo_vendor = VendorId::new(if bpo.vendor_id.trim().is_empty() {
-            "V-SUPPLIER"
-        } else {
-            bpo.vendor_id.trim()
-        });
-
-        if let Some(brecs) = books_receipts_by_po.get(&bpo.po_id) {
-            for rec in brecs {
-                let mut gr_lines = Vec::new();
-                if !rec.lines.is_empty() {
-                    for rl in &rec.lines {
-                        let line_idx = lines
-                            .iter()
-                            .position(|l| l.part_id == rl.part_id)
-                            .or_else(|| (!lines.is_empty()).then_some(0));
-                        if let Some(idx) = line_idx {
-                            let pl = &mut lines[idx];
-                            pl.received_qty += rl.quantity;
-                            let goods_price = if rl.goods_unit_cost > Decimal::ZERO {
-                                rl.goods_unit_cost
-                            } else {
-                                pl.unit_price
-                            };
-                            gr_lines.push(GoodsReceiptLine {
-                                po_line_no: pl.line_no,
-                                part_id: rl.part_id.clone(),
-                                quantity_received: rl.quantity,
-                                unit: rl.unit,
-                                unit_price: goods_price,
-                                extended_value: Money::new(
-                                    rl.quantity * goods_price,
-                                    functional_currency,
-                                )
-                                .rounded(),
-                                lot_id: Some(rl.lot_id.clone()),
-                                wbs_id: None,
-                                storage_location: Some("MAIN".to_string()),
-                            });
-                        }
-                    }
-                } else {
-                    let line_idx = lines
-                        .iter()
-                        .position(|l| l.part_id == rec.part_id)
-                        .or_else(|| (!lines.is_empty()).then_some(0));
-                    if let Some(idx) = line_idx {
-                        let pl = &mut lines[idx];
-                        pl.received_qty += rec.quantity;
-                        let goods_price = if rec.unit_cost > Decimal::ZERO {
-                            rec.unit_cost
-                        } else {
-                            pl.unit_price
-                        };
-                        gr_lines.push(GoodsReceiptLine {
-                            po_line_no: pl.line_no,
-                            part_id: rec.part_id.clone(),
-                            quantity_received: rec.quantity,
-                            unit: pl.unit,
-                            unit_price: goods_price,
-                            extended_value: Money::new(
-                                rec.quantity * goods_price,
-                                functional_currency,
-                            )
-                            .rounded(),
-                            lot_id: Some(rec.lot_id.clone()),
-                            wbs_id: None,
-                            storage_location: Some("MAIN".to_string()),
-                        });
-                    }
-                }
-                if !gr_lines.is_empty() {
-                    receipts.push(GoodsReceipt {
-                        gr_id: rec.receipt_id.clone(),
-                        po_id: bpo.po_id.clone(),
-                        company: company.clone(),
-                        plant: po_plant.clone(),
-                        vendor_id: bpo_vendor.clone(),
-                        receipt_date: rec.date,
-                        currency: functional_currency,
-                        delivery_note: None,
-                        journal_entry_id: rec.journal_entry_id.clone(),
-                        received_by: "books".to_string(),
-                        lines: gr_lines,
-                    });
-                }
-            }
-        }
-
-        let total_ordered: Decimal = lines.iter().map(|l| l.ordered_qty).sum();
-        let total_received: Decimal = lines.iter().map(|l| l.received_qty).sum();
-        let status = if bpo.status.eq_ignore_ascii_case("cancelled") {
-            PoStatus::Cancelled
-        } else if total_ordered > Decimal::ZERO && total_received >= total_ordered {
-            PoStatus::Received
-        } else if total_received > Decimal::ZERO {
-            PoStatus::PartiallyReceived
-        } else {
-            PoStatus::Approved
-        };
-
-        by_id.insert(
-            bpo.po_id.clone(),
-            PurchaseOrder {
-                id: bpo.po_id,
-                company: company.clone(),
-                plant: po_plant,
-                vendor_id: bpo_vendor,
-                currency: functional_currency,
-                functional_currency,
-                fx_rate_to_functional: Decimal::ONE,
-                status,
-                rfq_id: None,
-                created_by: "books".to_string(),
-                approved_by: Some("books".to_string()),
-                created_at: now,
-                approved_at: Some(now),
-                lines,
-                receipts,
-                cancel_reason: None,
-            },
-        );
-    }
-
-    Ok(HydratedPurchaseOrders {
-        orders: by_id.into_values().collect(),
-        vendor_name_map,
-    })
+    Ok(by_id.into_values().collect())
 }
 
 struct ExtractedUnstructuredLine {
@@ -1571,18 +1353,12 @@ pub fn run_invoice_match_analyzer(
         .as_ref()
         .map(|c| c.base_currency)
         .unwrap_or(Currency::USD);
-    let plants = list_all_master::<PlantRecord>(db, &company)?;
-    let default_plant = plant
-        .clone()
-        .or_else(|| plants.first().map(|p| p.plant_id.clone()))
-        .unwrap_or_else(|| PlantId::new(format!("{}-01", company.as_str())));
-
     let resolved_input = resolve_incoming_invoice(&req_body)?;
-    let hydrated_pos =
-        hydrate_live_purchase_orders(db, &company, &default_plant, functional_currency, actor)?;
+    let purchase_orders =
+        hydrate_live_purchase_orders(db, &company, functional_currency, actor)?;
 
     let mut vendor_tax_id_map = BTreeMap::new();
-    let mut vendor_name_map = hydrated_pos.vendor_name_map;
+    let mut vendor_name_map = BTreeMap::new();
     for v in list_all_master::<VendorRecord>(db, &company)? {
         if let Some(tin) = v
             .tax_id_tin
@@ -1631,7 +1407,7 @@ pub fn run_invoice_match_analyzer(
                 posting_date,
                 tolerance,
                 payload,
-                purchase_orders: hydrated_pos.orders,
+                purchase_orders,
                 po_id_hint: req_body.po_id_hint,
                 vendor_id_override,
                 vendor_tax_id_map,
@@ -1659,7 +1435,7 @@ pub fn run_invoice_match_analyzer(
                 &detected_format,
                 "json_invoice_parser",
                 parsed,
-                &hydrated_pos.orders,
+                &purchase_orders,
                 req_body.po_id_hint.as_deref(),
                 vendor_id_override.as_ref(),
                 &vendor_tax_id_map,
@@ -1680,7 +1456,7 @@ pub fn run_invoice_match_analyzer(
                 &text,
                 req_body.filename.as_deref(),
                 posting_date,
-                &hydrated_pos.orders,
+                &purchase_orders,
                 req_body.po_id_hint.as_deref(),
             );
             let rep = evaluate_unstructured_invoice_match(
@@ -1692,7 +1468,7 @@ pub fn run_invoice_match_analyzer(
                 &detected_format,
                 &validator,
                 parsed,
-                &hydrated_pos.orders,
+                &purchase_orders,
                 req_body.po_id_hint.as_deref(),
                 vendor_id_override.as_ref(),
                 &vendor_tax_id_map,

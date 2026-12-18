@@ -8,10 +8,6 @@ use bomcad_erp_core::{Actor, CompanyCode, Currency, ErpError, ErpResult, Role, U
 /// Canonical writer ID for Books domain events.
 pub const BOOKS_WRITER_ID: &str = "bomcad-books";
 
-/// Canonical default plant & storage location for single-site small-business vaults.
-pub const DEFAULT_PLANT: &str = "MAIN";
-pub const DEFAULT_STORAGE_LOCATION: &str = "WH-MAIN";
-
 /// Accounting reporting basis toggle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -158,26 +154,6 @@ impl Default for ProviderBoundaryStatus {
             live_money_connected: false,
         }
     }
-}
-
-/// Clickable evidence pointer shared across Web and native Mac Books views.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EvidenceRef {
-    pub kind: String,
-    pub id: String,
-    pub label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attachment_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub journal_entry_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub part_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lot_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub serial_no: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub date: Option<NaiveDate>,
 }
 
 /// Flexible decimal deserializer accepting `"300.00"` strings or numeric JSON values.

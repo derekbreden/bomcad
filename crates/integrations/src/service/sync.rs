@@ -528,7 +528,6 @@ fn ingest_commerce_orders_into_books(
                 due_date: Some(date),
                 customer_id: cust_id.clone(),
                 customer_name: cust_id,
-                shipment_id: None,
                 estimate_id: None,
                 selected_option_index: None,
                 customer_po: Some(order.order_number.clone()),

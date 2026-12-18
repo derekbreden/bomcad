@@ -880,8 +880,6 @@ fn execute_proposal_in_tenant(
                 | ProposalKind::VendorBill
                 | ProposalKind::Quote
                 | ProposalKind::BatchInvoices
-                | ProposalKind::Build
-                | ProposalKind::PurchaseOrder
         )
     );
     let mut res = if needs_books_ws {

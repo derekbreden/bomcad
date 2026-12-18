@@ -1,7 +1,7 @@
 //! Small-business Books engine and portable per-customer private SQLite company vaults.
 //!
-//! Every financial entry posts through [`bomcad_finance::FinanceEngine`] and every stock/build/
-//! shipment posts through [`bomcad_ledger::LedgerService`] into one isolated `server.sqlite`
+//! Every financial entry posts through [`bomcad_finance::FinanceEngine`] and every stock movement
+//! through [`bomcad_ledger::LedgerService`] into one isolated `server.sqlite`
 //! workspace (`<vault>/vault.json`, `<vault>/server.sqlite`, `<vault>/attachments/`).
 
 pub mod accounts;

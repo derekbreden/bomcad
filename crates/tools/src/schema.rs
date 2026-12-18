@@ -1131,45 +1131,23 @@ pub(crate) fn propose_tools() -> Vec<Tool> {
 
     // 6. propose_build
     let mut build_props = proposal_common_properties();
-    build_props.push(("work_order_id", text("Work order identifier (e.g. \"WO-2026-009\").")));
-    build_props.push(("finished_part", text("Finished assembly or manufactured part ID.")));
-    build_props.push(("revision", text("Optional part revision (default \"A\").")));
-    build_props.push(("plant", text("Optional manufacturing plant code.")));
-    build_props.push(("date", text("Build date in ISO YYYY-MM-DD format.")));
-    build_props.push(("units", decimal_input("Positive number of finished units to build (> 0).")));
-    build_props.push(("labor_cost", decimal_input("Optional direct labor absorption cost (>= 0).")));
-    build_props.push(("overhead_cost", decimal_input("Optional manufacturing overhead cost (>= 0).")));
-    build_props.push(("outside_process_cost", decimal_input("Optional outside processing/subcontract cost (>= 0).")));
-    build_props.push(("scrap_qty", decimal_input("Optional expected or actual scrap quantity (>= 0).")));
+    build_props.push(("work_order_id", text("Work order to complete. When no work order has this number, approval creates one for the finished part.")));
+    build_props.push(("finished_part", text("The manufactured part the build makes. Its BOM supplies the components.")));
+    build_props.push(("revision", text("Optional part revision for a new work order.")));
+    build_props.push(("plant", text("Optional plant code for a new work order.")));
+    build_props.push(("date", text("Completion date in ISO YYYY-MM-DD format.")));
+    build_props.push(("units", decimal_input("Positive number of finished units (> 0).")));
+    build_props.push(("scrap_qty", decimal_input("Optional units scrapped while building (>= 0).")));
     build_props.push((
         "serials",
         json!({
             "type": "array",
             "items": { "type": "string", "minLength": 1 },
-            "description": "Optional finished-unit serial numbers (when supplied, count must equal `units` with no duplicates)."
+            "description": "Optional serial numbers, one for each finished unit with no duplicates. Each unit goes on the shelf under its own serial."
         }),
     ));
-    build_props.push(("require_stock_available", json!({ "type": "boolean", "description": "When true and a Books vault is present, fail closed if live FIFO stock cannot cover all components (default false)." })));
-    build_props.push(("notes", text("Optional shop-floor build notes.")));
-    build_props.push((
-        "components",
-        json!({
-            "type": "array",
-            "minItems": 1,
-            "description": "Non-empty BOM components consumed by this build.",
-            "items": {
-                "type": "object",
-                "required": ["part_id", "qty_per_unit"],
-                "properties": {
-                    "part_id": text("Component part ID (cannot equal finished_part)."),
-                    "qty_per_unit": decimal_input("Positive component quantity required per finished unit (> 0)."),
-                    "unit": text("Optional unit of measure (default \"ea\")."),
-                    "lot_id": text("Optional component FIFO lot identifier."),
-                    "scrap_pct": decimal_input("Optional component scrap percentage in [0, 100).")
-                }
-            }
-        }),
-    ));
+    build_props.push(("storage_location", text("Optional storage location for the finished units (default \"MAIN\").")));
+    build_props.push(("notes", text("Optional build notes.")));
 
     // 7. propose_journal
     let mut journal_props = proposal_common_properties();
@@ -1301,14 +1279,15 @@ pub(crate) fn propose_tools() -> Vec<Tool> {
         .annotations(stages),
         Tool::new(
             "propose_build",
-            "Stage a deterministically verified multi-component BOM build (with direct labor, overhead, outside \
-             processing, scrap, and optional serial validation + live FIFO stock coverage check) into the tenant's \
-             Pending Review inbox (`proposal.created`). NEVER directly posts inventory issues or WIP/FG movements. \
-             Returns the verified ProposalRecord and clickable deep_link. \
-             Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"work_order_id\": \"WO-2026-009\", \"finished_part\": \"PM-0001\", \"date\": \"2026-04-18\", \"units\": 5, \"components\": [{\"part_id\": \"PM-0003\", \"qty_per_unit\": 1}]}.",
-            object(build_props, &["work_order_id", "finished_part", "date", "units", "components"]),
+            "Stage a build into the tenant's Pending Review inbox (`proposal.created`): approving it completes a \
+             work order for a manufactured part, creating the work order first when there is none, backflushes its \
+             BOM components, and puts each finished unit on the shelf under its own serial number when serials are \
+             given. Checks the units, the serials, the work order and what stock covers today; staging posts \
+             nothing. Returns the verified ProposalRecord and clickable deep_link. \
+             Example: {\"tenant_dir\": \"/path/to/tenants/acme\", \"work_order_id\": \"WO-2026-009\", \"finished_part\": \"PM-0001\", \"date\": \"2026-04-18\", \"units\": 2, \"serials\": [\"PM-0001-001\", \"PM-0001-002\"]}.",
+            object(build_props, &["finished_part", "date", "units"]),
         )
-        .title("Propose BOM build")
+        .title("Propose build")
         .annotations(stages),
         Tool::new(
             "propose_journal",

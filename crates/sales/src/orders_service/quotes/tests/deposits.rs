@@ -22,10 +22,11 @@ fn a_declined_deposit_cannot_leave_a_collectible_order() {
         "PO-1",
     );
     let policy = build_tenant_ledger_policy(&db, &company, "stock").unwrap();
-    LedgerService::post_movement(&db, &actor, &policy, stock).unwrap();
+    LedgerService::post_movement(db.as_ref(), &actor, &policy, stock).unwrap();
     let award = |id, pct| {
         award_quote(
             &db,
+            &books_dir(),
             SalesOrdersCaller {
                 actor: &actor,
                 is_agent: false,

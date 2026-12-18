@@ -85,7 +85,6 @@ pub(super) fn return_to_receipt(
         .ok_or_else(|| ErpError::Validation("Choose the returned item.".into()))?;
     if rma.part_id != item.part_id
         || !matches!(rma.destination.as_str(), "fg" | "quarantine")
-        || rma.shipment_id.is_some()
         || rma.unit_cost.is_some()
         || req.return_location.is_some()
         || rma.serial_no.is_some()

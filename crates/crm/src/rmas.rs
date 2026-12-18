@@ -1603,7 +1603,6 @@ mod tests {
                 due_date: NaiveDate::from_ymd_opt(2026, 7, 1),
                 customer_id: "CUST-AR-1".to_string(),
                 customer_name: "Northstar Heavy Equipment".to_string(),
-                shipment_id: None,
                 estimate_id: None,
                 revenue_account: None,
                 lines: vec![InvoiceLineInput {

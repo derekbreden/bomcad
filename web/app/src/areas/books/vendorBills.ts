@@ -9,6 +9,8 @@ export interface RichBillRow extends DemoVendorBill {
   form1099Type?: string;
   lineAccounts?: string[];
   attachmentId?: string;
+  /** The goods received this bill pays for. */
+  receiptId?: string;
 }
 
 export function vendorBillQuery(tenant: string, viewer: string | undefined, day: string) {
@@ -46,12 +48,18 @@ export function extractLiveBills(raw: unknown): RichBillRow[] | null {
       form1099Type: typeof b.form_1099_type === "string" ? b.form_1099_type : undefined,
       lineAccounts,
       attachmentId: typeof b.attachment_id === "string" ? b.attachment_id : undefined,
+      receiptId: typeof b.receipt_id === "string" && b.receipt_id ? b.receipt_id : undefined,
     };
   });
 }
 
 export function billVendorKey(b: RichBillRow): string {
   return (b.vendorId?.trim() || b.vendor.trim()).toLowerCase();
+}
+
+/** The reference a bill is known by: the vendor's printed number when there is one. */
+export function billReference(bill: RichBillRow): string {
+  return bill.poRef && bill.poRef !== "—" ? bill.poRef : bill.id;
 }
 
 export function billKey(bill: RichBillRow) {

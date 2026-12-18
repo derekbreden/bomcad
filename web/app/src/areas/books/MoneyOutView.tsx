@@ -22,7 +22,7 @@ import { RowActionMenu } from "../../components/RowActionMenu";
 import { bomcadApi } from "../../api/client";
 import { DEMO_BILLS } from "../../data/demoWorkspace";
 import {
-  billKey, billSearchText, billStatus, billVendorKey, extractLiveBills, vendorBillQuery, type RichBillRow,
+  billKey, billReference, billSearchText, billStatus, billVendorKey, extractLiveBills, vendorBillQuery, type RichBillRow,
 } from "./vendorBills";
 import { formatStatusLabel } from "../../lib/enumLabels";
 import {
@@ -37,6 +37,12 @@ import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { usePageAddress } from "../../lib/usePageAddress";
 import { getProfileConfig } from "../../lib/profiles";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
+import { useQueryErrorToast } from "../../api/useQueryErrorToast";
+import { NewPurchaseOrder, type PurchaseOrderStart } from "../operations/purchasing/NewPurchaseOrder";
+import { PurchaseOrderTable } from "../operations/purchasing/PurchaseOrderTable";
+import { usePurchaseOrders, usePurchasingRights } from "../operations/purchasing/purchaseOrders";
+import { useSuppliers } from "../operations/purchasing/supplyRecords";
+import { goodsReceipts, receiptItems, receiptValue, type GoodsReceipt } from "./goodsReceipts";
 import type {
   AllocationBasis,
   LandedCostCharge,
@@ -64,7 +70,6 @@ import {
   NachaAchModal,
   NewVendorBillModal,
   PayBillModal,
-  PurchaseOrderModal,
   VendorTaxProfileModal,
 } from "./components/VendorBillCheckModals";
 import { VendorInvoiceOriginal } from "./components/VendorInvoiceSource";
@@ -83,48 +88,16 @@ interface Vendor1099Row {
   exclusionReason?: string;
 }
 
-interface LivePoRow {
-  po_id: string;
-  date: string;
-  vendor_name: string;
-  part_id: string;
-  total_amount: string;
-  status: string;
-}
-
-interface ProcurementReceipt {
-  gr_id: string;
-  po_id: string;
-  receipt_date: string;
-  plant: string;
-  lines: {
-    part_id: string;
-    quantity_received: string;
-    unit: string;
-    storage_location?: string;
-    extended_value: { amount: string; currency: string };
-  }[];
-}
-
-function receiptLabels(receipt: ProcurementReceipt) {
-  const parts = receipt.lines.map(line => line.part_id);
-  const quantities = receipt.lines.map(line => `${line.quantity_received} ${line.unit}`);
-  const total = receipt.lines.reduce((sum, line) => sum + parseDecimal(line.extended_value.amount), 0);
+function receiptLabels(receipt: GoodsReceipt) {
+  const items = receiptItems(receipt);
+  const { amount, currency } = receiptValue(receipt);
   return {
-    parts: parts.join(", "),
-    quantities: quantities.join(", "),
-    label: receipt.lines.map((line, i) => [line.part_id + " × " + quantities[i], line.storage_location].filter(Boolean).join(" · ")).join(", "),
+    parts: receipt.lines.map(line => line.part_id).join(", "),
+    quantities: receipt.lines.map(line => `${line.quantity_received} ${line.unit}`).join(", "),
+    label: receipt.lines.map((line, i) => [items[i], line.storage_location].filter(Boolean).join(" · ")).join(", "),
     detail: [receipt.gr_id, receipt.plant, formatShortDate(receipt.receipt_date, true)].join(" · "),
-    amount: formatMoney(total, receipt.lines[0].extended_value.currency),
+    amount: formatMoney(amount, currency),
   };
-}
-
-function extractArrayField(raw: unknown, key: string): Array<Record<string, unknown>> | null {
-  if (Array.isArray(raw)) return raw as Array<Record<string, unknown>>;
-  if (raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>)[key])) {
-    return (raw as Record<string, unknown>)[key] as Array<Record<string, unknown>>;
-  }
-  return null;
 }
 
 function mapVendor1099List(
@@ -188,17 +161,6 @@ function extractLive1099Summary(
   };
 }
 
-function extractLivePos(raw: unknown): LivePoRow[] {
-  return (extractArrayField(raw, "purchase_orders") ?? []).map((p, idx) => ({
-    po_id: String(p.po_id ?? p.id ?? `PO-${idx + 1}`),
-    date: String(p.date ?? p.order_date ?? ""),
-    vendor_name: String(p.vendor_name ?? p.vendor_id ?? "Supplier"),
-    part_id: String(p.part_id ?? ""),
-    total_amount: String(p.total_amount ?? "0.00"),
-    status: String(p.status ?? "open"),
-  }));
-}
-
 function formatBill1099Label(raw?: string): string | null {
   if (!raw) return null;
   const k = raw.trim().toLowerCase();
@@ -211,10 +173,6 @@ function formatBill1099Label(raw?: string): string | null {
 
 function billSelectionKey(b: RichBillRow): string {
   return JSON.stringify([billVendorKey(b), b.id, b.openAmount]);
-}
-
-function billReference(b: RichBillRow): string {
-  return b.poRef && b.poRef !== "—" ? b.poRef : b.id;
 }
 
 function formatEntityTypeLabel(raw: string | undefined): string {
@@ -247,6 +205,7 @@ export function MoneyOutView() {
     reportApiError,
   } = useAppState();
   const caps = useCapabilities();
+  const { canApprovePo, canCreateDraftPo } = usePurchasingRights();
   const queryClient = useQueryClient();
 
   const profileCfg = useMemo(
@@ -298,7 +257,8 @@ export function MoneyOutView() {
     vendorId?: string;
     amount: string;
   } | null>(null);
-  const [poModalMode, setPoModalMode] = useState<null | "create" | "receive">(null);
+  const [ordering, setOrdering] = useState<PurchaseOrderStart | null>(null);
+  const [selectedPo, setSelectedPo] = useState<string | null>(null);
   const [w9ModalOpen, setW9ModalOpen] = useState(false);
   const [nachaModalOpen, setNachaModalOpen] = useState(false);
   const [voidCheckTarget, setVoidCheckTarget] = useState<VoidConfirmTarget | null>(null);
@@ -400,20 +360,13 @@ export function MoneyOutView() {
     enabled: liveAuthenticated,
     retry: false,
   });
-  const posQuery = useQuery({
-    queryKey: ["books-pos", activeTenant],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.po.list", {}),
-    enabled: liveAuthenticated,
-    retry: false,
-  });
+  const { orders: purchaseOrders, query: posQuery } = usePurchaseOrders(subtab === "landed");
+  const { supplierName } = useSuppliers(subtab === "landed");
   const grsQuery = useQuery({
-    queryKey: ["books-po-receipts", activeTenant, "landed"],
-    queryFn: () => bomcadApi.booksOp<ProcurementReceipt[]>(activeTenant, "books.receipts_po.list", {
-      for_landed_cost: true,
-    }),
+    ...goodsReceipts(activeTenant),
     enabled: liveAuthenticated && subtab === "landed",
-    retry: false,
   });
+  useQueryErrorToast("purchase orders", posQuery.error, liveAuthenticated && subtab === "landed");
 
   useEffect(() => {
     const nextNum = nextCheckNumQuery.data?.next_check_number;
@@ -438,10 +391,11 @@ export function MoneyOutView() {
   useEffect(() => {
     setCheckExpenseAccount("");
   }, [activeTenant]);
-  const livePos = useMemo(() => extractLivePos(posQuery.data), [posQuery.data]);
-  const liveGrs = useMemo(() => Array.isArray(grsQuery.data)
-    ? grsQuery.data.filter(g => g.gr_id && g.po_id && g.lines?.length)
-    : [], [grsQuery.data]);
+  const liveGrs = useMemo(() => grsQuery.data ?? [], [grsQuery.data]);
+  const landedPoChoices = useMemo(() => {
+    const received = new Set(liveGrs.map(g => g.po_id));
+    return [...purchaseOrders].sort((a, b) => Number(received.has(b.id)) - Number(received.has(a.id)));
+  }, [purchaseOrders, liveGrs]);
   const onlyPo = liveGrs.length && liveGrs.every(g => g.po_id === liveGrs[0].po_id) ? liveGrs[0].po_id : "";
   const landedPo = chosenPo ?? (isLiveServerConnected ? onlyPo : "PO-4418");
   const matchingReceipts = liveGrs.filter(g => g.po_id === landedPo.trim());
@@ -458,6 +412,8 @@ export function MoneyOutView() {
   useEffect(() => {
     setChosenPo(undefined);
     setChosenReceipt(undefined);
+    setOrdering(null);
+    setSelectedPo(null);
     setFreightAmt(isLiveServerConnected ? "" : "340.00");
     setTariffAmt(isLiveServerConnected ? "" : "185.00");
     setFreightVendorId("");
@@ -1293,35 +1249,28 @@ export function MoneyOutView() {
 
       {subtab === "landed" && showLandedCostTab && (
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <div className="card">
+            <div className="card-header">
+              <h2 className="card-title">Purchase orders</h2>
+              {canCreateDraftPo && (
+                <button type="button" className="btn" data-testid="new-po-btn" onClick={() => setOrdering({ lines: [] })}>
+                  <Plus size={12} />
+                  <span>{canApprovePo ? "New Purchase Order" : "New Draft PO"}</span>
+                </button>
+              )}
+            </div>
+            <PurchaseOrderTable selectedId={selectedPo} onSelect={setSelectedPo} />
+          </div>
+
           <form className="card" onSubmit={(e) => void handleApplyLandedCost(e)}>
             <div className="card-header">
               <h2 className="card-title">Freight and duty on received goods</h2>
-                {(caps.can_manage_procurement || caps.can_post_journal) && (
-                  <div style={{ display: "flex", gap: 6 }}>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => setPoModalMode("create")}
-                    >
-                      <Plus size={12} />
-                      <span>New PO</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => setPoModalMode("receive")}
-                    >
-                      <Truck size={12} />
-                      <span>Receive PO</span>
-                    </button>
-                  </div>
-                )}
             </div>
             <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               <datalist id="live-po-list">
-                {livePos.map((p) => (
-                  <option key={p.po_id} value={p.po_id}>
-                    {p.po_id} — {p.vendor_name}
+                {landedPoChoices.map((po) => (
+                  <option key={po.id} value={po.id}>
+                    {po.id} — {supplierName(po.vendor_id)}
                   </option>
                 ))}
               </datalist>
@@ -1663,7 +1612,7 @@ export function MoneyOutView() {
         />
       )}
       <PayBillModal open={Boolean(payBillTarget)} onClose={() => setPayBillTarget(null)} bill={payBillTarget} />
-      <PurchaseOrderModal open={Boolean(poModalMode)} onClose={() => setPoModalMode(null)} mode={poModalMode ?? "create"} defaultPoId={landedPo} />
+      {ordering && <NewPurchaseOrder start={ordering} onClose={() => setOrdering(null)} />}
       <VendorTaxProfileModal open={w9ModalOpen} onClose={() => setW9ModalOpen(false)} />
       <NachaAchModal open={nachaModalOpen} onClose={() => setNachaModalOpen(false)} />
       <CompanyTaxInfoModal

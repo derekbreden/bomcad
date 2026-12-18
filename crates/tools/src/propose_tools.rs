@@ -25,7 +25,7 @@ use bomcad_books::{
 };
 use bomcad_copilots::{
     BankCategorizationItemPayload, BankCategorizationSplitPayload, BankCategorizationsPayload,
-    BatchInvoiceItemPayload, BatchInvoicesPayload, BuildComponentPayload, BuildPayload,
+    BatchInvoiceItemPayload, BatchInvoicesPayload, BuildPayload,
     EcoBomChangePayload, EcoProposalPayload, JournalLinePayload, JournalPayload,
     LandedCostEstimatePayload, PROPOSAL_AGGREGATE_TYPE, ProposalBus, ProposalKind, ProposalPayload,
     PurchaseOrderLinePayload, PurchaseOrderPayload, QuoteLinePayload, QuotePayload,
@@ -40,7 +40,9 @@ use bomcad_erp_core::{
     JournalLine, PeriodStatus, PlantId, Role,
 };
 use bomcad_ledger::{StockBucket, StockLedger};
-use bomcad_master::{CompanyRecord, ItemRecord, ListQuery, MasterStore, PlantRecord, VendorRecord};
+use bomcad_master::{
+    CompanyRecord, ItemRecord, ListQuery, MasterStore, PlantRecord, VendorRecord, WorkOrderRecord,
+};
 use bomcad_mcp::ToolResult;
 use chrono::{Datelike, NaiveDate};
 use rust_decimal::{Decimal, RoundingStrategy};
@@ -2378,34 +2380,16 @@ fn stage_canonical_payload_value(
 
 pub(crate) fn propose_build(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
     let resolved = resolve_tenant_db_stage(tools, arguments)?;
-    let work_order_id = req_str(arguments, "work_order_id")?;
     let finished_part = req_str(arguments, "finished_part")?;
-    let revision = opt_str(arguments, "revision").unwrap_or("A");
+    let work_order_id = opt_str(arguments, "work_order_id");
+    let revision = opt_str(arguments, "revision");
     let date = parse_req_date(arguments, "date")?;
     let plant = opt_str(arguments, "plant").map(PlantId::new);
+    let storage_location = opt_str(arguments, "storage_location");
     let units = parse_opt_decimal(arguments, "units")?.ok_or_else(|| {
         ToolResult::error("missing required `units`", "Pass a positive build quantity.")
     })?;
-    let components = arguments
-        .get("components")
-        .and_then(Value::as_array)
-        .filter(|a| !a.is_empty())
-        .ok_or_else(|| {
-            ToolResult::error(
-                "missing or empty `components` array",
-                "Pass at least one BOM component in `components`.",
-            )
-        })?;
-
-    let labor_cost = parse_opt_decimal(arguments, "labor_cost")?.unwrap_or(Decimal::ZERO);
-    let overhead_cost = parse_opt_decimal(arguments, "overhead_cost")?.unwrap_or(Decimal::ZERO);
-    let outside_process_cost =
-        parse_opt_decimal(arguments, "outside_process_cost")?.unwrap_or(Decimal::ZERO);
-    let scrap_qty = parse_opt_decimal(arguments, "scrap_qty")?.unwrap_or(Decimal::ZERO);
-    let require_stock_available = arguments
-        .get("require_stock_available")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let scrap_qty = parse_opt_decimal(arguments, "scrap_qty")?;
 
     let mut checks = Vec::new();
     if units <= Decimal::ZERO {
@@ -2420,41 +2404,18 @@ pub(crate) fn propose_build(tools: &Tools, arguments: &Map<String, Value>) -> Ou
         checks.push(
             VerificationCheck::pass(
                 "positive_build_units",
-                format!("Build {units} unit(s) of {finished_part} rev {revision}"),
+                format!("Build {} unit(s) of {finished_part}", units.normalize()),
             )
             .with_code("WO-QTY-200"),
         );
     }
-
-    if labor_cost < Decimal::ZERO
-        || overhead_cost < Decimal::ZERO
-        || outside_process_cost < Decimal::ZERO
-        || scrap_qty < Decimal::ZERO
-    {
+    if scrap_qty.is_some_and(|qty| qty < Decimal::ZERO) {
         checks.push(
-            VerificationCheck::fail(
-                "non_negative_conversion_costs",
-                "labor_cost, overhead_cost, outside_process_cost, and scrap_qty must all be >= 0",
-            )
-            .with_code("WO-COST-422"),
-        );
-    } else {
-        checks.push(
-            VerificationCheck::pass(
-                "non_negative_conversion_costs",
-                format!(
-                    "Conversion costs verified: labor {}, overhead {}, outside process {}, scrap qty {}",
-                    fmt_2(labor_cost),
-                    fmt_2(overhead_cost),
-                    fmt_2(outside_process_cost),
-                    scrap_qty.normalize()
-                ),
-            )
-            .with_code("WO-COST-200"),
+            VerificationCheck::fail("non_negative_scrap", "scrap_qty must be >= 0")
+                .with_code("WO-SCRAP-422"),
         );
     }
 
-    // Validate serial numbers when provided.
     let serials: Vec<String> = arguments
         .get("serials")
         .and_then(Value::as_array)
@@ -2491,14 +2452,76 @@ pub(crate) fn propose_build(tools: &Tools, arguments: &Map<String, Value>) -> Ou
         }
     }
 
-    // Load LIVE unrestricted stock directly from StockLedger over the attached BooksWorkspace
-    // (TenantDb in v2; legacy vault for v1 fixtures), falling back to TenantDb directly.
-    let stock_store: &dyn EventStore = match &resolved.books_ws {
-        Some(ws) => ws.store(),
-        None => resolved.db.as_ref(),
+    // The work order the approval completes: the named one, or a new one for the finished part.
+    let existing = match work_order_id {
+        Some(id) => resolved
+            .db
+            .with_reader(|conn| MasterStore::get::<WorkOrderRecord>(conn, id))
+            .ok()
+            .flatten()
+            .map(|stored| stored.data)
+            .filter(|order| order.company == resolved.company),
+        None => None,
     };
+    let components = match &existing {
+        Some(order) => {
+            if order.item_id.as_str() == finished_part {
+                checks.push(
+                    VerificationCheck::pass(
+                        "work_order_builds_part",
+                        format!("Work order {} builds {finished_part}", order.id),
+                    )
+                    .with_code("WO-PART-200"),
+                );
+            } else {
+                checks.push(
+                    VerificationCheck::fail(
+                        "work_order_builds_part",
+                        format!("Work order {} builds {}, not {finished_part}", order.id, order.item_id),
+                    )
+                    .with_code("WO-PART-409"),
+                );
+            }
+            order.components.clone()
+        }
+        None => {
+            let known = resolved
+                .db
+                .with_reader(|conn| MasterStore::get::<ItemRecord>(conn, finished_part))
+                .ok()
+                .flatten()
+                .is_some();
+            if known {
+                checks.push(
+                    VerificationCheck::pass(
+                        "finished_part_in_catalog",
+                        format!("A new work order will build {finished_part} from its BOM"),
+                    )
+                    .with_code("WO-PART-200"),
+                );
+            } else {
+                checks.push(
+                    VerificationCheck::fail(
+                        "finished_part_in_catalog",
+                        format!("{finished_part} is not an item in this company"),
+                    )
+                    .with_code("WO-PART-404"),
+                );
+            }
+            bomcad_ops::service::hydration::build_wo_components_from_bom(
+                resolved.db.as_ref(),
+                &resolved.company,
+                &bomcad_erp_core::PartId::new(finished_part),
+                None,
+                units.max(Decimal::ZERO),
+            )
+            .unwrap_or_default()
+        }
+    };
+
+    // What stock covers today; the approval checks again when it completes the work order.
     let live_stock_by_part: BTreeMap<String, Decimal> =
-        StockLedger::project(stock_store, &resolved.company)
+        StockLedger::project(resolved.db.as_ref(), &resolved.company)
             .map(|ledger| {
                 let mut by_part: BTreeMap<String, Decimal> = BTreeMap::new();
                 for pos in ledger.non_zero_positions() {
@@ -2511,181 +2534,52 @@ pub(crate) fn propose_build(tools: &Tools, arguments: &Map<String, Value>) -> Ou
                 by_part
             })
             .unwrap_or_default();
-
-    let mut canonical_components: Vec<BuildComponentPayload> = Vec::with_capacity(components.len());
     let mut stock_coverage = Vec::new();
     let mut shortages = Vec::new();
-
-    for (idx, raw) in components.iter().enumerate() {
-        let Some(obj) = raw.as_object() else {
-            checks.push(VerificationCheck::fail(
-                format!("component_{idx}_object"),
-                format!("components[{idx}] must be an object"),
-            ));
-            continue;
-        };
-        let Some(part_id) = obj
-            .get("part_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            checks.push(VerificationCheck::fail(
-                format!("component_{idx}_part_id"),
-                format!("components[{idx}] missing required `part_id`"),
-            ));
-            continue;
-        };
-        if part_id.eq_ignore_ascii_case(finished_part) {
-            checks.push(
-                VerificationCheck::fail(
-                    "acyclic_bom",
-                    format!(
-                        "BOM self-cycle: component '{part_id}' cannot equal finished_part '{finished_part}'"
-                    ),
-                )
-                .with_code("WO-BOM-CYCLE-422"),
-            );
-        }
-        let Some(qpu_val) = obj.get("qty_per_unit") else {
-            checks.push(VerificationCheck::fail(
-                format!("component_{idx}_qty_per_unit"),
-                format!("components[{idx}] missing required `qty_per_unit`"),
-            ));
-            continue;
-        };
-        let qty_per_unit = parse_decimal_val(qpu_val, &format!("components[{idx}].qty_per_unit"))?;
-        if qty_per_unit <= Decimal::ZERO {
-            checks.push(
-                VerificationCheck::fail(
-                    format!("component_{idx}_qty_per_unit"),
-                    format!("component '{part_id}' qty_per_unit must be > 0, got {qty_per_unit}"),
-                )
-                .with_code("WO-BOM-QTY-422"),
-            );
-        }
-        let scrap_pct = match obj.get("scrap_pct") {
-            None | Some(Value::Null) => Decimal::ZERO,
-            Some(v) => parse_decimal_val(v, &format!("components[{idx}].scrap_pct"))?,
-        };
-        if scrap_pct < Decimal::ZERO || scrap_pct >= Decimal::from(100) {
-            checks.push(
-                VerificationCheck::fail(
-                    format!("component_{idx}_scrap_pct"),
-                    format!(
-                        "component '{part_id}' scrap_pct must be in [0, 100), got {scrap_pct}"
-                    ),
-                )
-                .with_code("WO-SCRAP-422"),
-            );
-        }
-
-        let gross_required =
-            round_6(units * qty_per_unit * (Decimal::ONE + scrap_pct / Decimal::from(100)));
-        let total_with_build_scrap = round_6(
-            (units + scrap_qty) * qty_per_unit * (Decimal::ONE + scrap_pct / Decimal::from(100)),
-        );
+    for component in &components {
+        let required = (component.qty_required - component.qty_issued).max(Decimal::ZERO);
         let available = live_stock_by_part
-            .get(part_id)
+            .get(component.part_id.as_str())
             .copied()
             .unwrap_or(Decimal::ZERO);
-        let shortage = (total_with_build_scrap - available).max(Decimal::ZERO);
+        let shortage = (required - available).max(Decimal::ZERO);
         if shortage > Decimal::ZERO {
             shortages.push(format!(
-                "{part_id} (need {}, on hand {})",
-                total_with_build_scrap.normalize(),
+                "{} (need {}, on hand {})",
+                component.part_id,
+                required.normalize(),
                 available.normalize()
             ));
         }
-
         stock_coverage.push(json!({
-            "part_id": part_id,
-            "gross_required": gross_required.normalize().to_string(),
-            "total_required_with_scrap": total_with_build_scrap.normalize().to_string(),
+            "part_id": component.part_id.as_str(),
+            "required": required.normalize().to_string(),
             "live_on_hand": available.normalize().to_string(),
             "shortage": shortage.normalize().to_string(),
         }));
-        canonical_components.push(BuildComponentPayload {
-            part_id: part_id.to_string(),
-            qty_per_unit: Some(qty_per_unit),
-            quantity: None,
-            gross_required: Some(gross_required),
-            scrap_pct: (!scrap_pct.is_zero()).then_some(scrap_pct),
-            unit: Some(
-                obj.get("unit")
-                    .and_then(Value::as_str)
-                    .unwrap_or("ea")
-                    .to_string(),
-            ),
-            lot_id: obj
-                .get("lot_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned),
-        });
     }
-
-    if require_stock_available && !shortages.is_empty() {
-        checks.push(
-            VerificationCheck::fail(
-                "live_stock_coverage",
-                format!(
-                    "insufficient FIFO stock for component(s): {}",
-                    shortages.join(", ")
-                ),
-            )
-            .with_code("WO-STK-409"),
-        );
-    } else if !canonical_components.is_empty() {
-        checks.push(
-            VerificationCheck::pass(
-                "bom_components_verified",
-                format!(
-                    "Validated {} BOM component(s) for {work_order_id} (acyclic)",
-                    canonical_components.len()
-                ),
-            )
-            .with_code("WO-BOM-200"),
-        );
-    }
-
-    let component_count = canonical_components.len();
-    let conversion_total = round_2(labor_cost + overhead_cost + outside_process_cost);
 
     let canonical = ProposalPayload::Build(BuildPayload {
-        work_order_id: Some(work_order_id.to_string()),
+        work_order_id: work_order_id.map(ToOwned::to_owned),
         finished_part: finished_part.to_string(),
-        revision: Some(revision.to_string()),
+        revision: revision.map(ToOwned::to_owned),
         date: Some(date.to_string()),
         units,
-        component_part: None,
-        component_lot: None,
-        component_qty_per_unit: None,
-        components: canonical_components,
-        labor_cost: Some(round_2(labor_cost)),
-        overhead_cost: Some(round_2(overhead_cost)),
-        outside_process_cost: Some(round_2(outside_process_cost)),
-        conversion_costs: None,
-        scrap_qty: (!scrap_qty.is_zero()).then_some(scrap_qty),
-        serials,
+        scrap_qty: scrap_qty.filter(|qty| !qty.is_zero()),
+        serials: serials.clone(),
+        storage_location: storage_location.map(ToOwned::to_owned),
         notes: opt_str(arguments, "notes").map(ToOwned::to_owned),
     });
 
+    let target = existing
+        .as_ref()
+        .map(|order| order.id.clone())
+        .unwrap_or_else(|| "a new work order".to_string());
     let evidence = BTreeMap::from([
-        ("work_order_id".to_string(), json!(work_order_id)),
+        ("work_order".to_string(), json!(target)),
         ("finished_part".to_string(), json!(finished_part)),
-        ("revision".to_string(), json!(revision)),
         ("units".to_string(), json!(units.normalize().to_string())),
-        ("component_count".to_string(), json!(component_count)),
-        (
-            "conversion_total".to_string(),
-            json!(fmt_2(conversion_total)),
-        ),
-        (
-            "scrap_qty".to_string(),
-            json!(scrap_qty.normalize().to_string()),
-        ),
+        ("serials".to_string(), json!(serials)),
         ("stock_coverage".to_string(), json!(stock_coverage)),
         ("shortages".to_string(), json!(shortages)),
     ]);
@@ -2697,12 +2591,12 @@ pub(crate) fn propose_build(tools: &Tools, arguments: &Map<String, Value>) -> Ou
         ProposalKind::Build,
         "WO",
         plant,
-        vec![Role::Planner, Role::Accountant, Role::Admin],
-        format!("Approve BOM build {work_order_id} ({finished_part})"),
+        vec![Role::ShopFloorOperator, Role::Admin],
+        format!("Approve building {} {finished_part}", units.normalize()),
         format!(
-            "Staged BOM build {work_order_id} for {} x {finished_part} rev {revision} with {} components.",
+            "Completes {target} for {} x {finished_part}{}.",
             units.normalize(),
-            components.len()
+            if serials.is_empty() { String::new() } else { format!(", serials {}", serials.join(", ")) }
         ),
         canonical,
         Map::new(),

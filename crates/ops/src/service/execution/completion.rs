@@ -1,8 +1,9 @@
 //! Receive a completed lot and settle its issued materials, labor and machine costs.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_erp_core::{
-    EventId, JournalEntry, LotId, PartId, Permission, Qty, StorageLocation, accounts,
+    CompanyCode, EventId, JournalEntry, LotId, PartId, Permission, Qty, SerialNo, StorageLocation,
+    accounts,
 };
 use bomcad_ledger::inventory_service::{
     FlexDec, append_journal_entries_to_db, build_tenant_ledger_policy, enforce_write,
@@ -10,7 +11,7 @@ use bomcad_ledger::inventory_service::{
 };
 use bomcad_ledger::{
     InventoryClass, LedgerPolicy, LedgerService, MovementRequest, MovementType, StockBucket,
-    ValuationMethod,
+    StockLedger, ValuationMethod,
 };
 use bomcad_master::{MasterStore, SalesOrderRecord, WorkOrderRecord};
 use bomcad_platform_db::TenantDb;
@@ -47,6 +48,48 @@ pub struct CompleteWorkOrderBody {
     pub backflush_remaining: Option<bool>,
     #[serde(default)]
     pub close_when_complete: Option<bool>,
+    /// One serial number per finished unit. Each unit goes on the shelf under its own serial.
+    #[serde(default)]
+    pub serials: Vec<String>,
+}
+
+/// The finished units' serial numbers: one for each good unit, each new to the shelf.
+fn finished_serials(
+    db: &TenantDb,
+    company: &CompanyCode,
+    serials: &[String],
+    good_qty: Decimal,
+) -> OpsServiceResult<Vec<SerialNo>> {
+    let serials: Vec<&str> = serials
+        .iter()
+        .map(|serial| serial.trim())
+        .filter(|serial| !serial.is_empty())
+        .collect();
+    if serials.is_empty() {
+        return Ok(Vec::new());
+    }
+    if Decimal::from(serials.len()) != good_qty {
+        return Err(OpsServiceError::Validation(format!(
+            "Enter one serial number for each of the {} finished units.",
+            good_qty.normalize()
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    if let Some(repeated) = serials.iter().find(|serial| !seen.insert(**serial)) {
+        return Err(OpsServiceError::Validation(format!(
+            "Serial {repeated} is entered twice."
+        )));
+    }
+    let ledger = StockLedger::project(db, company)?;
+    if let Some(on_hand) = serials
+        .iter()
+        .find(|serial| ledger.active_serial_position(&SerialNo::new(**serial)).is_some())
+    {
+        return Err(OpsServiceError::Validation(format!(
+            "Serial {on_hand} is already in stock."
+        )));
+    }
+    Ok(serials.into_iter().map(SerialNo::new).collect())
 }
 
 // A dedicated make-to-order lot carries its own material and conversion costs through each build.
@@ -173,6 +216,7 @@ pub fn complete_work_order(
         )));
     }
     let target = ops.receipt_target(&order, good_qty, scrap_qty)?;
+    let serials = finished_serials(db, &order.company, &req.serials, good_qty)?;
     let completion_date = parse_date_opt(req.completion_date.as_deref(), "completion_date")?
         .unwrap_or_else(|| Utc::now().date_naive());
     let policy = build_tenant_ledger_policy(db, &order.company, "ops-complete")?;
@@ -264,51 +308,77 @@ pub fn complete_work_order(
         Some(wbs) => StockBucket::ProjectQStock(wbs.clone()),
         None => StockBucket::Unrestricted,
     };
-    let mvt = MovementRequest {
-        movement_type: MovementType::GoodsReceiptFromOrder,
-        company: out.order.company.clone(),
-        plant: out.order.plant.clone(),
-        storage_location: StorageLocation::new(req.storage_location),
-        part_id: out.order.part_id.clone(),
-        qty: Qty::new(good_qty, base_unit),
-        posting_date: completion_date,
-        occurred_at: None,
-        bucket,
-        dest_plant: None,
-        dest_storage_location: None,
-        dest_bucket: None,
-        unit_cost: Some(fg_unit_cost),
-        currency: Some(out.order.currency),
-        fx_rate: None,
-        lot_id: req.lot_id.map(LotId::new),
-        serial_no: None,
-        reference: format!("FG-{wo_id_str}"),
-        order_id: Some(wo_id_str.to_string()),
-        planned_qty: Some(out.order.planned_qty),
-        wbs_id: out.order.wbs_id.clone(),
-        cost_center: None,
-        partner_company: None,
-        source_plant: None,
-        source_storage_location: None,
-        consume_reservation: false,
-        reason: Some(format!("Work order {wo_id_str} completion FG receipt")),
-        git_commit: out.order.git_commit.clone(),
-        correlation_id: None,
-        reverses_event_id: None,
-        service_fee_total: None,
-        dest_inventory_class: Some(InventoryClass::FinishedGoods),
-        target_layer_id: None,
+    // Serialized units arrive one at a time and share the receipt's cost to the cent.
+    let receipts: Vec<(Qty, Decimal, Option<SerialNo>)> = if serials.is_empty() {
+        vec![(Qty::new(good_qty, base_unit), fg_unit_cost, None)]
+    } else {
+        let count = Decimal::from(serials.len());
+        let share = (receipt_cost / count).round_dp(2);
+        let last = serials.len() - 1;
+        serials
+            .into_iter()
+            .enumerate()
+            .map(|(index, serial)| {
+                let cost = if index == last {
+                    receipt_cost - share * (count - Decimal::ONE)
+                } else {
+                    share
+                };
+                (Qty::new(Decimal::ONE, base_unit), cost, Some(serial))
+            })
+            .collect()
     };
-    let mvt_res = LedgerService::post_movement(db, caller.actor, &policy, mvt)?;
+    let mut stock_event_ids = Vec::with_capacity(receipts.len());
+    let mut fg_journal_entries = Vec::new();
+    for (qty, unit_cost, serial_no) in receipts {
+        let mvt = MovementRequest {
+            movement_type: MovementType::GoodsReceiptFromOrder,
+            company: out.order.company.clone(),
+            plant: out.order.plant.clone(),
+            storage_location: StorageLocation::new(&req.storage_location),
+            part_id: out.order.part_id.clone(),
+            qty,
+            posting_date: completion_date,
+            occurred_at: None,
+            bucket: bucket.clone(),
+            dest_plant: None,
+            dest_storage_location: None,
+            dest_bucket: None,
+            unit_cost: Some(unit_cost),
+            currency: Some(out.order.currency),
+            fx_rate: None,
+            lot_id: req.lot_id.clone().map(LotId::new),
+            serial_no,
+            reference: format!("FG-{wo_id_str}"),
+            order_id: Some(wo_id_str.to_string()),
+            planned_qty: Some(out.order.planned_qty),
+            wbs_id: out.order.wbs_id.clone(),
+            cost_center: None,
+            partner_company: None,
+            source_plant: None,
+            source_storage_location: None,
+            consume_reservation: false,
+            reason: Some(format!("Work order {wo_id_str} completion FG receipt")),
+            git_commit: out.order.git_commit.clone(),
+            correlation_id: None,
+            reverses_event_id: None,
+            service_fee_total: None,
+            dest_inventory_class: Some(InventoryClass::FinishedGoods),
+            target_layer_id: None,
+        };
+        let posted = LedgerService::post_movement(db, caller.actor, &policy, mvt)?;
+        stock_event_ids.push(posted.stock_event_id);
+        fg_journal_entries.extend(posted.journal_entry);
+    }
 
     let extra_jes: Vec<JournalEntry> = out
         .journal_entries
         .into_iter()
         .filter_map(|je| {
-            if mvt_res.journal_entry.is_some() {
-                remaining_settlement(je)
-            } else {
+            if fg_journal_entries.is_empty() {
                 Some(je)
+            } else {
+                remaining_settlement(je)
             }
         })
         .collect();
@@ -341,8 +411,8 @@ pub fn complete_work_order(
     Ok(OpsOutcome::with_event(
         json!({
             "work_order": final_order,
-            "stock_event_id": mvt_res.stock_event_id,
-            "fg_journal_entry": mvt_res.journal_entry,
+            "stock_event_ids": stock_event_ids,
+            "fg_journal_entries": fg_journal_entries,
             "extra_journal_entries": extra_jes,
             "backflush_stock_event_ids": backflush_stock_event_ids,
             "backflush_journal_entries": backflush_jes,
@@ -353,7 +423,7 @@ pub fn complete_work_order(
             "work_order_id": wo_id_str,
             "good_qty": good_qty.to_string(),
             "scrap_qty": scrap_qty.to_string(),
-            "stock_event_id": mvt_res.stock_event_id,
+            "stock_event_ids": stock_event_ids,
             "actor": caller.actor.id,
         }),
     ))

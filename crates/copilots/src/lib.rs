@@ -49,7 +49,7 @@ pub use invoice_match::{
 pub use proposal_bus::{
     BankCategorizationItemPayload, BankCategorizationSplitPayload, BankCategorizationsPayload,
     BatchInvoiceItemPayload, BatchInvoiceLinePayload, BatchInvoicesPayload, BlockReleasePayload,
-    BomSubstitutePayload, BuildComponentPayload, BuildConversionCostsPayload, BuildPayload,
+    BomSubstitutePayload, BuildPayload,
     CancelPoPayload, CreditReleasePayload, EVENT_ECO_PROPOSAL_RELEASED, EVENT_PROPOSAL_APPROVED,
     EVENT_PROPOSAL_CREATED, EVENT_PROPOSAL_EXECUTED, EVENT_PROPOSAL_EXECUTION_CLAIMED,
     EVENT_PROPOSAL_EXECUTION_FAILED, EVENT_PROPOSAL_REJECTED, EVENT_SAP_REPAIR_APPLIED,

@@ -887,7 +887,6 @@ pub fn record_grain_scale_ticket(
                 due_date: Some(defer_date),
                 customer_id: req.elevator_customer_id.trim().to_string(),
                 customer_name: req.elevator_name.trim().to_string(),
-                shipment_id: None,
                 estimate_id: None,
                 selected_option_index: None,
                 customer_po: Some(tid.to_string()),

@@ -807,16 +807,26 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
             extended_value: { amount: "3200.00", currency: "USD" },
           }],
         });
-        return jsonResp({ ok: true, data: parsedBody.for_landed_cost ? [
+        return jsonResp({ ok: true, data: [
           receipt("GR-901", "PO-901", "BRKT-22"),
           receipt("GR-902", "PO-901", "BRKT-24"),
           receipt("GR-903", "PO-902", "BRKT-26"),
-        ] : [] });
+        ] });
+      }
+      if (url.pathname.endsWith("/master/purchase-orders")) {
+        const order = (id: string, status: string) => ({ id, version: 1, archived: false, data: {
+          id, company: "US01", plant_id: "P1", vendor_id: "V-BRKT", order_date: "2026-05-20", currency: "USD", status,
+          lines: [{ line_no: 10, item_id: "BRKT-22", description: "Steel bracket", unit: "ea", unit_cost: "80.00", qty_ordered: "40", qty_received: "40" }],
+        } });
+        return jsonResp({ ok: true, data: { items: [order("PO-899", "issued"), order("PO-901", "received"), order("PO-902", "received")], total: 3 } });
       }
       if (url.pathname.endsWith("/master/vendors")) {
         return jsonResp({
           ok: true,
-          data: { items: [{ id: "V-DHL", version: 1, archived: false, data: { id: "V-DHL", code: "V-DHL", name: "DHL Global Forwarding" } }], total: 1 },
+          data: { items: [
+            { id: "V-DHL", version: 1, archived: false, data: { id: "V-DHL", code: "V-DHL", name: "DHL Global Forwarding" } },
+            { id: "V-BRKT", version: 1, archived: false, data: { id: "V-BRKT", code: "V-BRKT", name: "Bracketworks Supply" } },
+          ], total: 2 },
         });
       }
       return jsonResp({ ok: true, data: {} });
@@ -829,6 +839,14 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     expect(screen.queryByText("BILL-701")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: /POs & Landed Cost/i }));
+    expect(await screen.findByTestId("po-row-PO-901")).toHaveTextContent("Bracketworks Supply");
+    await waitFor(() => {
+      expect(Array.from(document.querySelectorAll("#live-po-list option"), (o) => o.textContent)).toEqual([
+        "PO-901 — Bracketworks Supply",
+        "PO-902 — Bracketworks Supply",
+        "PO-899 — Bracketworks Supply",
+      ]);
+    });
     fireEvent.change(screen.getByLabelText(/^Purchase Order$/i), { target: { value: "PO-901" } });
     const grInput = await screen.findByTestId("landed-goods-receipt");
     const submit = screen.getByTestId("capitalize-landed-cost-btn");
@@ -869,6 +887,9 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     });
     const lcReq = requests.find((r) => r.path.endsWith("/procure/landed-cost"))!;
     expect(lcReq.method).toBe("POST");
+    expect(requests.filter((r) => r.path.endsWith("/books/op/books.receipts_po.list")).map((r) => r.body))
+      .toContainEqual({});
+    expect(requests.some((r) => /books\.po\./.test(r.path))).toBe(false);
     const lcBody = lcReq.body as {
       po_id: string;
       gr_id: string;
@@ -944,6 +965,144 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
 
     await waitFor(() => {
       expect(requests.some((r) => r.path.endsWith("/books/checks/CHK-5001/pdf"))).toBe(true);
+    });
+  });
+
+  it("makes and receives a purchase order in Money Out with Purchasing's drawers, then shows the new receipt", async () => {
+    const requests: CapturedRequest[] = [];
+    let received = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" && init.body ? JSON.parse(init.body) : undefined;
+      requests.push({ method, path: url.pathname, search: url.search, body });
+      const list = (items: Array<{ id: string; [key: string]: unknown }>) =>
+        jsonResp({ ok: true, data: { items: items.map((data) => ({ id: data.id, version: 1, archived: false, data })), total: items.length } });
+      if (url.pathname.endsWith("/master/purchase-orders")) {
+        return list([{
+          id: "PO-903", company: "US01", plant_id: "P1", vendor_id: "V-BRKT", order_date: "2026-12-01",
+          currency: "USD", status: received ? "received" : "issued",
+          lines: [{ line_no: 10, item_id: "BRKT-30", description: "Steel bracket", unit: "ea", unit_cost: "12.50", qty_ordered: "25", qty_received: received ? "25" : "0" }],
+        }]);
+      }
+      if (url.pathname.endsWith("/master/vendors")) {
+        return list([{ id: "V-BRKT", company: "US01", code: "BRKT", name: "Bracketworks Supply", currency: "USD" }]);
+      }
+      if (url.pathname.endsWith("/master/plants")) {
+        return list([{ id: "P1", plant_id: "P1", company: "US01", name: "Main plant", country_iso2: "US", timezone: "America/Chicago", calendar_code: "US_STD" }]);
+      }
+      if (url.pathname.endsWith("/master/items")) {
+        return list([{ id: "BRKT-30", company: "US01", sku: "BRKT-30", name: "Steel bracket", kind: "purchased", base_unit: "ea", standard_unit_cost_6dp: "12.500000", default_sell_price: "20.00" }]);
+      }
+      if (url.pathname.endsWith("/books/op/books.receipts_po.list")) {
+        return jsonResp({ ok: true, data: received ? [{
+          gr_id: "GR-930", po_id: "PO-903", plant: "P1", vendor_id: "V-BRKT", receipt_date: "2026-12-17",
+          lines: [{ part_id: "BRKT-30", quantity_received: "25", unit: "ea", extended_value: { amount: "312.50", currency: "USD" } }],
+        }] : [] });
+      }
+      if (url.pathname.endsWith("/procure/purchase-orders/PO-903/receive")) {
+        received = true;
+        return jsonResp({ ok: true, data: { gr_id: "GR-930" } });
+      }
+      if (url.pathname.endsWith("/procure/purchase-orders")) {
+        return jsonResp({ ok: true, data: { id: body.id, status: body.status } });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    renderLiveView("toby-gizmo", "hardware_d2c", <MoneyOutView />);
+    fireEvent.click(screen.getByRole("button", { name: /POs & Landed Cost/i }));
+    const row = await screen.findByTestId("po-row-PO-903");
+    expect(row).toHaveTextContent("Bracketworks Supply");
+    expect(row).toHaveTextContent("25 ea Steel bracket");
+
+    fireEvent.click(screen.getByRole("button", { name: "New Purchase Order" }));
+    const drawer = within(await screen.findByTestId("new-po-modal"));
+    await waitFor(() => expect(drawer.getByLabelText("Supplier")).toHaveValue("V-BRKT"));
+    fireEvent.change(drawer.getByPlaceholderText("Choose or enter part ID"), { target: { value: "BRKT-30" } });
+    expect(drawer.getByDisplayValue("Steel bracket")).toBeInTheDocument();
+    fireEvent.click(drawer.getByRole("button", { name: "Issue Purchase Order" }));
+    await waitFor(() => expect(screen.queryByTestId("new-po-modal")).toBeNull());
+    const created = requests.find((r) => r.method === "POST" && r.path.endsWith("/procure/purchase-orders"))!;
+    expect(created.body).toMatchObject({
+      vendor_id: "V-BRKT",
+      plant_id: "P1",
+      status: "issued",
+      lines: [{ item_id: "BRKT-30", description: "Steel bracket", qty_ordered: "10", unit: "ea", unit_cost: "12.50" }],
+    });
+
+    const receiptLoads = () => requests.filter((r) => r.path.endsWith("/books/op/books.receipts_po.list")).length;
+    const loadsBefore = receiptLoads();
+    fireEvent.click(screen.getByTestId("po-receive-btn-PO-903"));
+    const receive = within(await screen.findByTestId("receive-po-modal"));
+    expect(receive.getByText("Receive Delivery · PO-903")).toBeInTheDocument();
+    fireEvent.click(receive.getByRole("button", { name: "Confirm Receipt" }));
+    await waitFor(() => expect(screen.queryByTestId("receive-po-modal")).toBeNull());
+    expect(requests.find((r) => r.path.endsWith("/procure/purchase-orders/PO-903/receive"))!.body).toMatchObject({
+      storage_location: "MAIN",
+      lines: [{ po_line_no: 10, quantity_received: "25" }],
+    });
+    expect(await screen.findByRole("button", { name: "GR-930" })).toBeInTheDocument();
+    expect(receiptLoads()).toBeGreaterThan(loadsBefore);
+    expect(screen.queryByTestId("po-receive-btn-PO-903")).toBeNull();
+    expect(requests.some((r) => /books\.po\./.test(r.path))).toBe(false);
+  });
+
+  it("matches a new bill to goods received: waiting receipts first, the receipt's supplier, and GR/IR for its value", async () => {
+    const posts: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const path = new URL(String(input), "http://localhost").pathname;
+      const receipt = (gr_id: string, receipt_date: string, part_id: string, quantity_received: string, amount: string) => ({
+        gr_id, po_id: "PO-903", plant: "P1", vendor_id: "V-BRKT", receipt_date,
+        lines: [{ part_id, quantity_received, unit: "ea", extended_value: { amount, currency: "USD" } }],
+      });
+      if (path.endsWith("/books/op/books.receipts_po.list")) {
+        return jsonResp({ ok: true, data: [
+          receipt("GR-920", "2026-12-15", "BRKT-30", "10", "125.00"),
+          receipt("GR-930", "2026-12-01", "BRKT-30", "25", "312.50"),
+        ] });
+      }
+      if (path.endsWith("/books/op/books.bills.list")) {
+        return jsonResp({ ok: true, data: { bills: [{
+          bill_id: "BILL-77", printed_reference: "INV-5521", vendor_id: "V-BRKT", vendor_name: "Bracketworks Supply",
+          date: "2026-12-16", due_date: "2027-01-15", amount: "125.00", open_amount: "125.00", status: "open", receipt_id: "GR-920",
+        }] } });
+      }
+      if (path.endsWith("/master/vendors")) {
+        return jsonResp({ ok: true, data: { items: [
+          { id: "V-BRKT", version: 1, archived: false, data: { id: "V-BRKT", code: "BRKT", name: "Bracketworks Supply" } },
+        ], total: 1 } });
+      }
+      if (path.endsWith("/books/op/books.bills.record")) posts.push(JSON.parse(String(init?.body)));
+      return jsonResp({ ok: true, data: [] });
+    });
+    renderLiveView("toby-gizmo", "hardware_d2c", (
+      <NewVendorBillModal open onClose={() => {}} defaultPayeePlaceholder="Supplier"
+        coaAccounts={[
+          { code: "2110", name: "Receipt Clearing (GR/IR)" },
+          { code: "6320", name: "Office Supplies" },
+        ]}/>
+    ));
+    const drawer = within(await screen.findByTestId("new-vendor-bill-drawer"));
+    const goods = drawer.getByLabelText("Goods received on this bill (optional)");
+    fireEvent.focus(goods);
+    const options = () => within(screen.getByTestId("vendor-bill-goods-receipt-listbox")).getAllByRole("option");
+    await waitFor(() => expect(options().map((option) => option.textContent)).toEqual([
+      "BRKT-30 × 25 ea PO-903 · Dec 1, 2026 $312.50",
+      "BRKT-30 × 10 ea PO-903 · Dec 15, 2026 · on bill INV-5521 $125.00",
+    ]));
+    fireEvent.click(options()[0]);
+
+    expect(drawer.getByLabelText("Vendor Name")).toHaveValue("Bracketworks Supply");
+    expect(drawer.getByRole("combobox", { name: "GL Account" })).toHaveValue("2110 — Receipt Clearing (GR/IR)");
+    expect(drawer.getByLabelText("Amount ($)")).toHaveValue("312.50");
+    fireEvent.click(drawer.getByRole("button", { name: "Post Bill ($312.50)" }));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]).toMatchObject({
+      receipt_id: "GR-930",
+      vendor_id: "V-BRKT",
+      vendor_name: "Bracketworks Supply",
+      lines: [{ account_code: "2110", amount: "312.50" }],
     });
   });
 
