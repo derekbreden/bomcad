@@ -40,9 +40,8 @@ pub(crate) fn apply_customer_credit(
     if bill.open_amount != req.balance_due {
         return Err(changed());
     }
-    let used = stage_credit(ws, &staged, &actor, memo, bill, req.amount, req.date)?;
-    let result = used.payload.clone();
-    commit_staged(ws, &staged, start, vec![used], None).map_err(|err| match err {
+    let result = stage_credit(ws, &staged, &actor, memo, bill, req.amount, req.date)?;
+    commit_staged(ws, &staged, start, Vec::new(), None).map_err(|err| match err {
         ErpError::ConcurrencyConflict { .. } => changed(),
         other => other,
     })?;
@@ -72,7 +71,7 @@ pub(in crate::builds_sales) fn stage_credit(
     bill: &BooksInvoice,
     amount: Decimal,
     date: NaiveDate,
-) -> ErpResult<EventEnvelope> {
+) -> ErpResult<serde_json::Value> {
     let ccy = ws.currency();
     if amount <= Decimal::ZERO || round_ccy(amount, ccy) != amount {
         return Err(ErpError::Validation(format!(
@@ -112,24 +111,11 @@ pub(in crate::builds_sales) fn stage_credit(
         amount,
         date,
     )?;
-    let result = serde_json::json!({
+    Ok(serde_json::json!({
         "credit_id": memo.invoice_id,
         "invoice_id": bill.invoice_id,
         "credit_remaining": (available - amount).to_string(),
         "balance_due": (bill.open_amount - amount).to_string(),
         "application": application,
-    });
-    // Finance posts against the invoice. Advance the memo in the same write so two
-    // tills applying it to different invoices cannot both spend the same balance.
-    Ok(EventEnvelope::new(
-        ws.company().clone(),
-        None,
-        &actor.id,
-        BOOKS_WRITER_ID,
-        "books_invoice",
-        &memo.invoice_id,
-        "books.credit_used",
-        result,
-    )
-    .with_occurred_at(date_to_utc(date)))
+    }))
 }

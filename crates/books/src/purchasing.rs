@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use bomcad_erp_core::{
     AccountCode, AccountType, Actor, DimensionTags, ErpError, ErpResult, EventEnvelope,
-    EventFilter, EventStore, InvoiceKind, PartId, PartyTaxInfo, TaxInvoice, TaxInvoiceLine, Unit,
-    accounts,
+    EventFilter, EventStore, InMemoryEventStore, InvoiceKind, PartId, PartyTaxInfo, TaxInvoice,
+    TaxInvoiceLine, Unit, accounts,
 };
 use bomcad_finance::{
     AgingBucket, ApPaymentRequest, SubledgerDistributionLine, SubledgerKind,
@@ -1101,6 +1101,14 @@ pub fn record_vendor_credit(
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.bills.credit")?;
+    ws.post_events(|| prepare_vendor_credit(ws, &actor, &req))
+}
+
+fn prepare_vendor_credit(
+    ws: &BooksWorkspace,
+    actor: &Actor,
+    req: &RecordVendorCreditRequest,
+) -> ErpResult<(BooksBill, Vec<EventEnvelope>)> {
     let credit_id = req.credit_id.trim();
     if credit_id.is_empty() {
         return Err(ErpError::Validation("credit_id must not be empty".into()));
@@ -1174,30 +1182,37 @@ pub fn record_vendor_credit(
     };
 
     let engine = build_finance_engine(ws)?;
-    let posted = engine.post_ap_invoice(
+    let (posted, mut events) = engine.prepare_ap_invoice(
         ws.store(),
-        &actor,
+        actor,
         &credit_inv,
         ws.currency(),
         Some(offset.code.clone()),
     )?;
 
-    if let Some(ref target_bill) = req.apply_to_bill_id {
-        let target_internal =
-            resolve_bill_internal_id(ws, target_bill, Some(&req.vendor_id))?;
+    if let Some(target_bill) = &req.apply_to_bill_id {
+        let target = resolve_bill_internal_id(ws, target_bill, Some(&req.vendor_id))?;
+        // Finance must see the new credit when checking both balances and their histories.
+        let staged = InMemoryEventStore::fork_from(ws.store())?;
+        staged.append(&events)?;
+        let start = staged.latest_seq()?;
         engine.apply_credit_note(
-            ws.store(),
-            &actor,
+            &staged,
+            actor,
             SubledgerKind::Ap,
             ws.company(),
             &internal_credit_id,
-            &target_internal,
+            &target,
             amt,
             req.date,
         )?;
+        events.extend(staged.query(&EventFilter {
+            since_seq: Some(start),
+            ..Default::default()
+        })?);
     }
 
-    Ok(BooksBill {
+    let bill = BooksBill {
         internal_bill_id: internal_credit_id,
         bill_id: credit_id.to_string(),
         vendor_id: req.vendor_id.trim().to_string(),
@@ -1224,7 +1239,8 @@ pub fn record_vendor_credit(
         journal_entry_id: posted.journal.entry.id,
         attachment_id: None,
         lines: Vec::new(),
-    })
+    };
+    Ok((bill, events))
 }
 
 /// Returns all vendor bills with live open/overdue balances from `bomcad-finance` verified against GL `2100`.
@@ -1685,3 +1701,6 @@ mod tests {
     }
 
 }
+
+#[cfg(test)]
+mod payables;

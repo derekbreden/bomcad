@@ -736,8 +736,7 @@ impl<'a> CounterCheckout<'a> {
         let engine = build_finance_engine(ws)?;
         let credit = req.credit_amount();
         if let Some(memo) = memo {
-            let used = credits::stage_credit(ws, staged, actor, memo, &invoice, credit, req.date)?;
-            staged.append(&[used])?;
+            credits::stage_credit(ws, staged, actor, memo, &invoice, credit, req.date)?;
         }
         if let Some(code) = req.payment.account() {
             let account = require_active_account(&load_accounts_catalog(ws)?, code)?;

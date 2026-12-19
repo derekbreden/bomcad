@@ -1348,7 +1348,10 @@ pub(crate) fn extract_document_projections(ev: &EventEnvelope) -> Vec<DocumentPr
             let doc_id = get_str(p, &["internal_bill_id", "invoice_id", "bill_id", "id"])
                 .unwrap_or(&ev.aggregate_id)
                 .to_string();
-            let total = get_decimal(p, &["amount", "grand_total", "total", "functional_grand_total"]);
+            let credit = et == "ap.invoice_posted" && get_str(p, &["kind"]) == Some("credit_note");
+            let total = get_decimal(p, &["amount", "grand_total", "total", "functional_grand_total"])
+                .map(|n| if credit { -n } else { n });
+            let status = if credit { "credit_open" } else { "open" };
             let doc_date = get_str(p, &["date", "issue_date", "posting_date"])
                 .map(ToOwned::to_owned)
                 .or_else(|| Some(ev.occurred_at.date_naive().to_string()));
@@ -1358,7 +1361,7 @@ pub(crate) fn extract_document_projections(ev: &EventEnvelope) -> Vec<DocumentPr
                 company,
                 party_id: get_str(p, &["vendor_id", "counterparty_id", "party_id"])
                     .map(ToOwned::to_owned),
-                status: Some(get_str(p, &["status"]).unwrap_or("open").to_string()),
+                status: Some(get_str(p, &["status"]).unwrap_or(status).to_string()),
                 doc_date,
                 due_date: get_str(p, &["due_date"]).map(ToOwned::to_owned),
                 total,
@@ -1388,21 +1391,25 @@ pub(crate) fn extract_document_projections(ev: &EventEnvelope) -> Vec<DocumentPr
             }]
         }
         "ap.payment_posted" | "ap.credit_note_applied" => {
-            let doc_id = get_str(p, &["invoice_id", "bill_id"])
+            let doc_id = get_str(p, &["target_invoice_id", "invoice_id", "bill_id"])
                 .unwrap_or(&ev.aggregate_id)
                 .to_string();
             let amount = get_decimal(p, &["amount", "applied_amount", "credit_amount"])
                 .unwrap_or(Decimal::ZERO);
-            let settled_status = if et == "ap.credit_note_applied" {
-                "credited".to_string()
-            } else {
-                "paid".to_string()
-            };
-            vec![DocumentProjection::ApplyPayment {
+            let credit = et == "ap.credit_note_applied";
+            let mut updates = vec![DocumentProjection::ApplyPayment {
                 doc_id,
                 amount,
-                settled_status,
-            }]
+                settled_status: if credit { "credited" } else { "paid" }.into(),
+            }];
+            if credit && let Some(id) = get_str(p, &["credit_note_id"]) {
+                updates.push(DocumentProjection::ApplyPayment {
+                    doc_id: id.into(),
+                    amount: -amount,
+                    settled_status: "applied".into(),
+                });
+            }
+            updates
         }
         "bill.paid" => {
             let doc_id = get_str(p, &["bill_id", "id"])
@@ -2338,10 +2345,12 @@ fn apply_document_in_tx(
                 .optional()?;
             if let Some(ebal) = existing {
                 let (new_bal_str, remaining) = sub_decimal_str(&ebal, amount);
-                let next_status = if remaining <= Decimal::ZERO {
-                    settled_status
-                } else {
+                let next_status = if amount < Decimal::ZERO && remaining < Decimal::ZERO {
+                    "credit_open".to_string()
+                } else if remaining > Decimal::ZERO {
                     "partially_paid".to_string()
+                } else {
+                    settled_status
                 };
                 tx.execute(
                     "UPDATE proj_documents SET balance_str = ?1, status = ?2, updated_seq = ?3 WHERE doc_id = ?4",

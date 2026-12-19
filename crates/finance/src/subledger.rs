@@ -496,36 +496,25 @@ fn make_line(
     }
 }
 
-/// Capture both identities before reading the open balance. Another writer may collect
-/// the same invoice with a different payment ID, or apply the same ID to a different bill.
-struct SettlementVersions {
-    subledger: String,
-    invoice_id: String,
-    invoice: u64,
-    journal: u64,
-}
+/// Read both streams before checking balances. A cash settlement consumes a journal ID,
+/// while a credit application spends the available balance on a second document.
+struct SettlementVersions<'a>([(&'a str, &'a str, u64); 2]);
 
-impl SettlementVersions {
+impl<'a> SettlementVersions<'a> {
     fn read(
         store: &dyn EventStore,
-        subledger: &str,
-        invoice_id: &str,
-        journal_id: &str,
+        document: (&'a str, &'a str),
+        source: (&'a str, &'a str),
     ) -> ErpResult<Self> {
-        let version = |kind: &str, id: &str| -> ErpResult<u64> {
+        let version = |(kind, id): (&'a str, &'a str)| -> ErpResult<_> {
             let events = store.query(&EventFilter {
                 aggregate_type: Some(kind.into()),
                 aggregate_id: Some(id.into()),
                 ..Default::default()
             })?;
-            Ok(events.len() as u64)
+            Ok((kind, id, events.len() as u64))
         };
-        Ok(Self {
-            subledger: subledger.into(),
-            invoice_id: invoice_id.into(),
-            invoice: version(subledger, invoice_id)?,
-            journal: version("journal", journal_id)?,
-        })
+        Ok(Self([version(document)?, version(source)?]))
     }
 
     fn commit(
@@ -538,23 +527,12 @@ impl SettlementVersions {
     ) -> ErpResult<PostedJournal> {
         let (journal, events) =
             engine.prepare_journal_checked(store, actor, entry, vec![settlement])?;
-        self.append(store, &journal, &events)?;
+        self.append(store, &events)?;
         Ok(journal)
     }
 
-    fn append(
-        self,
-        store: &dyn EventStore,
-        journal: &PostedJournal,
-        events: &[EventEnvelope],
-    ) -> ErpResult<()> {
-        store.append_expected_all(
-            &[
-                (&self.subledger, &self.invoice_id, self.invoice),
-                ("journal", &journal.entry.id, self.journal),
-            ],
-            events,
-        )?;
+    fn append(self, store: &dyn EventStore, events: &[EventEnvelope]) -> ErpResult<()> {
+        store.append_expected_all(&self.0, events)?;
         Ok(())
     }
 }
@@ -1195,9 +1173,10 @@ impl FinanceEngine {
         payment: &ApPaymentRequest,
     ) -> ErpResult<SubledgerSettlementPosting> {
         let je_id = format!("AP-PAY-{}", payment.payment_id);
-        let versions = SettlementVersions::read(store, "ap", &payment.invoice_id, &je_id)?;
+        let versions =
+            SettlementVersions::read(store, ("ap", &payment.invoice_id), ("journal", &je_id))?;
         let (posted, events) = self.prepare_ap_payment(store, actor, payment)?;
-        versions.append(store, &posted.journal, &events)?;
+        versions.append(store, &events)?;
         Ok(posted)
     }
 
@@ -1913,6 +1892,9 @@ impl FinanceEngine {
             return Err(ErpError::Validation("refund amount must be positive".into()));
         }
 
+        let je_id = format!("AR-REFUND-{}", req.refund_id);
+        let versions =
+            SettlementVersions::read(store, ("ar", &req.credit_note_id), ("journal", &je_id))?;
         let open_items = self.open_ar_items(store, &req.company, NaiveDate::MAX)?;
         let cn = open_items
             .into_iter()
@@ -1952,9 +1934,6 @@ impl FinanceEngine {
             .cash_account
             .clone()
             .unwrap_or_else(|| AccountCode::from(accounts::CASH));
-        let je_id = format!("AR-REFUND-{}", req.refund_id);
-        let versions = SettlementVersions::read(store, "ar", &cn.invoice_id, &je_id)?;
-
         let lines = vec![
             make_line(
                 cn.control_account.clone(),
@@ -1996,7 +1975,7 @@ impl FinanceEngine {
         let sub_payload = SubledgerSettlementPayload {
             settlement_id: req.refund_id.clone(),
             invoice_id: cn.invoice_id.clone(),
-            journal_entry_id: je_id,
+            journal_entry_id: je_id.clone(),
             settlement_date: req.refund_date,
             currency: req.currency,
             functional_currency: fn_ccy,
@@ -2058,7 +2037,8 @@ impl FinanceEngine {
         }
 
         let je_id = format!("AR-REC-{}", receipt.receipt_id);
-        let versions = SettlementVersions::read(store, "ar", &receipt.invoice_id, &je_id)?;
+        let versions =
+            SettlementVersions::read(store, ("ar", &receipt.invoice_id), ("journal", &je_id))?;
 
         // Validate remaining open balance across ALL unreversed settlements regardless of date
         // so backdated receipts cannot double-settle an already settled invoice.
@@ -2359,7 +2339,7 @@ impl FinanceEngine {
         let sub_payload = SubledgerSettlementPayload {
             settlement_id: receipt.receipt_id.clone(),
             invoice_id: receipt.invoice_id.clone(),
-            journal_entry_id: je_id,
+            journal_entry_id: je_id.clone(),
             settlement_date: receipt.receipt_date,
             currency: receipt.currency,
             functional_currency: fn_ccy,
@@ -2497,6 +2477,15 @@ impl FinanceEngine {
             ));
         }
 
+        let (agg_type, ev_type, used_type) = match kind {
+            SubledgerKind::Ap => ("ap", "ap.credit_note_applied", "ap.credit_note_used"),
+            SubledgerKind::Ar => ("ar", "ar.credit_note_applied", "ar.credit_note_used"),
+        };
+        let versions = SettlementVersions::read(
+            store,
+            (agg_type, target_invoice_id),
+            (agg_type, credit_note_id),
+        )?;
         let open_items = self.compute_open_items(store, company, kind, NaiveDate::MAX)?;
         let cn = open_items
             .iter()
@@ -2801,10 +2790,6 @@ impl FinanceEngine {
             ));
         }
 
-        let (agg_type, ev_type) = match kind {
-            SubledgerKind::Ap => ("ap", "ap.credit_note_applied"),
-            SubledgerKind::Ar => ("ar", "ar.credit_note_applied"),
-        };
         let app_id = format!("CN-APP-{credit_note_id}-{target_invoice_id}-{}", EventId::now());
         let je_id = if gl_lines.is_empty() {
             None
@@ -2839,7 +2824,22 @@ impl FinanceEngine {
         .with_occurred_at(date_to_utc(apply_date));
         let ev_id = ev.id;
 
-        if let Some(entry_id) = je_id {
+        // The application carries the amounts. Its link on the credit stream also
+        // invalidates a concurrent application to a different invoice.
+        let mut used = EventEnvelope::new(
+            company.clone(),
+            None,
+            &actor.id,
+            &self.writer_id,
+            agg_type,
+            credit_note_id,
+            used_type,
+            serde_json::json!({ "application_id": app_id, "target_invoice_id": target_invoice_id }),
+        )
+        .with_occurred_at(ev.occurred_at);
+        used.causation_id = Some(ev_id);
+        let events = vec![ev, used];
+        let events = if let Some(entry_id) = je_id {
             let entry = JournalEntry {
                 id: entry_id,
                 company: company.clone(),
@@ -2852,10 +2852,11 @@ impl FinanceEngine {
                 lines: gl_lines,
                 posted_by: actor.id.clone(),
             };
-            self.post_journal_checked(store, actor, entry, vec![ev])?;
+            self.prepare_journal_checked(store, actor, entry, events)?.1
         } else {
-            store.append(&[ev])?;
-        }
+            events
+        };
+        versions.append(store, &events)?;
         Ok(ev_id)
     }
 
