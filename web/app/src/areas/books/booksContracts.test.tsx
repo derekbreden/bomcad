@@ -2483,6 +2483,18 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       }
       requests.push({ method, path: url.pathname, search: url.search, body: parsedBody });
 
+      if (url.pathname.endsWith("/books/op/books.deposits.list")) {
+        const deposit = {
+          deposit_id: "grain", customer_id: "CUST-VALLEY-GRAIN-ELEVATOR", date: "2025-01-01",
+          remaining_amount: "150.00", description: "Corn advance", deferred_revenue_account: "2410",
+        };
+        return jsonResp({ ok: true, data: [
+          deposit,
+          { ...deposit, deposit_id: "beans", description: "Soybeans", remaining_amount: "50.00" },
+          { ...deposit, deposit_id: "later", description: "Next harvest", date: "2099-01-01" },
+          { ...deposit, deposit_id: "other", description: "Wheat", customer_id: "CUST-OTHER" },
+        ] });
+      }
       if (url.pathname.endsWith("/books/op/books.accounts.list")) {
         return jsonResp({
           ok: true,
@@ -2936,7 +2948,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     expect(roleSelect.value).toBe("custom_legacy_role");
     coaView.unmount();
 
-    // 5. InvoiceModals dynamic GL 4120, hidden 50-state tax on ag_farm, wires deposit_credit_applied + deferred_revenue_account
+    // A partial advance on a grain sale comes from the selected deposit.
     const invModal = renderLiveView(
       "callahan-farm",
       "ag_farm",
@@ -2949,7 +2961,18 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     fireEvent.change(screen.getByLabelText(/Customer Name/i), { target: { value: "Valley Grain Elevator" } });
     fireEvent.change(screen.getByLabelText(/^Description$/i), { target: { value: "Corn Sales" } });
     fireEvent.change(screen.getByLabelText(/Unit Price/i), { target: { value: "500.00" } });
-    fireEvent.change(screen.getByLabelText(/Apply Deposit Credit/i), { target: { value: "100.00" } });
+    fireEvent.click(await screen.findByRole("button", { name: "Apply $50.00" }));
+    expect(screen.queryByText(/Next harvest|Wheat/)).toBeNull();
+    expect(screen.getByText(/Net Due/)).toHaveTextContent("$450.00");
+    fireEvent.change(screen.getByLabelText(/Customer Name/i), { target: { value: "Another elevator" } });
+    expect(screen.queryByLabelText("Amount applied")).toBeNull();
+    expect(screen.getByText(/Net Due/)).toHaveTextContent("$500.00");
+    fireEvent.change(screen.getByLabelText(/Customer Name/i), { target: { value: "Valley Grain Elevator" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply $150.00" }));
+    fireEvent.change(screen.getByLabelText("Amount applied"), { target: { value: "151.00" } });
+    expect(screen.getByTestId("submit-create-invoice-btn")).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("Amount applied"), { target: { value: "100.00" } });
+    expect(screen.getByText(/Net Due/)).toHaveTextContent("$400.00");
     fireEvent.click(screen.getByTestId("submit-create-invoice-btn"));
     await waitFor(() => {
       expect(requests.some((r) => r.path.endsWith("/books/op/books.invoices.create"))).toBe(true);
@@ -2957,8 +2980,9 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     const invReq = requests.find((r) => r.path.endsWith("/books/op/books.invoices.create"))!;
     expect(invReq.body).toMatchObject({
       revenue_account: "4120",
+      deposit_id: "grain",
       deposit_credit_applied: "100.00",
-      deferred_revenue_account: "2400",
+      deferred_revenue_account: "2410",
     });
     invModal.unmount();
 

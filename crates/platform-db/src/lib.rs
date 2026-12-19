@@ -242,6 +242,33 @@ mod tests {
     }
 
     #[test]
+    fn same_number_on_a_bill_and_two_companies_invoices_keeps_three_balances() {
+        let db = TenantDb::open_in_memory().unwrap();
+        let event = |company: &str, stream: &str, kind: &str, payload| {
+            EventEnvelope::new(company, None, "desk", "test", stream, "108", kind, payload)
+        };
+        db.append(&[
+            event("A", "ar", "ar.invoice_posted", json!({"invoice_id":"108","grand_total":"200"})),
+            event("B", "ar", "ar.invoice_posted", json!({"invoice_id":"108","grand_total":"400"})),
+            event("A", "ap", "ap.invoice_posted", json!({"invoice_id":"108","grand_total":"90"})),
+            event("A", "ar", "ar.receipt_posted", json!({"invoice_id":"108","amount":"60"})),
+            event("A", "ap", "ap.payment_posted", json!({"invoice_id":"108","amount":"20"})),
+        ]).unwrap();
+        let balances = |company: &str, kind| {
+            db.query_documents(&CompanyCode::new(company), Some(kind), None).unwrap()
+                .into_iter().map(|row| row.balance_str.parse::<Decimal>().unwrap()).collect::<Vec<_>>()
+        };
+        let check = || {
+            assert_eq!(balances("A", "invoice"), [Decimal::from(140)]);
+            assert_eq!(balances("B", "invoice"), [Decimal::from(400)]);
+            assert_eq!(balances("A", "vendor_bill"), [Decimal::from(70)]);
+        };
+        check();
+        db.rebuild_projections().unwrap();
+        check();
+    }
+
+    #[test]
     fn atomic_projections_and_rebuild_projections_exact_parity() {
         let db = TenantDb::open_in_memory().expect("open in-memory db");
         db.set_tenant_metadata(Some("parity_co"), Some("enterprise"))

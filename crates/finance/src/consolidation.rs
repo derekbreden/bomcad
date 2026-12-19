@@ -142,6 +142,33 @@ pub struct CombinedBalanceSheet {
     pub is_balanced: bool,
 }
 
+fn common_amount(left: Decimal, right: Decimal) -> Decimal {
+    crate::elimination::reciprocal(
+        (left, left.cmp(&Decimal::ZERO)),
+        (right, right.cmp(&Decimal::ZERO)),
+        left.cmp(&right),
+    )
+    .unwrap_or_default()
+}
+
+pub(crate) fn trading_partner(line: &bomcad_erp_core::JournalLine) -> Option<&str> {
+    line.partner_company.as_ref().map(CompanyCode::as_str).or_else(|| {
+        let custom = &line.dimensions.as_ref()?.custom;
+        ["RASSC", "rassc", "VBUND", "vbund"].iter()
+            .find_map(|key| custom.get(*key).map(String::as_str))
+    }).map(str::trim).filter(|code| !code.is_empty())
+}
+
+fn resolve_partner(raw: &str, members: &BTreeSet<CompanyCode>) -> CompanyCode {
+    let exact = CompanyCode::new(raw);
+    if members.contains(&exact) {
+        return exact;
+    }
+    let stripped = sap_alpha_strip(raw);
+    members.iter().find(|m| sap_alpha_strip(m.as_str()) == stripped)
+        .cloned().unwrap_or(exact)
+}
+
 /// Combines pre-computed entity [`BalanceSheet`] snapshots (including from separate per-LLC
 /// vaults such as `Voss Farm` + `Voss Land`) into one balanced [`CombinedBalanceSheet`],
 /// translating via `fx` when needed and eliminating matched `1250`/`2300` intercompany balances.
@@ -157,6 +184,17 @@ pub fn combine_balance_sheets(
         ));
     }
 
+    let mut members = BTreeSet::new();
+    for bs in sheets {
+        if bs.as_of != as_of || !members.insert(bs.company.clone()) {
+            return Err(ErpError::Validation(format!(
+                "Expected one balance sheet for {} dated {as_of}", bs.company
+            )));
+        }
+    }
+    let mut pairs = BTreeMap::<(CompanyCode, CompanyCode), (Decimal, Decimal)>::new();
+    let ic_rec_code = AccountCode::from(accounts::INTERCOMPANY_RECEIVABLE);
+    let ic_pay_code = AccountCode::from(accounts::INTERCOMPANY_PAYABLE);
     let mut assets: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
     let mut liabilities: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
     let mut equity_accounts: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
@@ -168,16 +206,58 @@ pub fn combine_balance_sheets(
         let mut ent_liabs = Decimal::ZERO;
         let mut ent_eq = Decimal::ZERO;
 
+        let mut unassigned = crate::IntercompanyBalance::default();
         for (code, val) in &bs.assets {
+            if sap_alpha_strip(code.as_str()) == accounts::INTERCOMPANY_RECEIVABLE {
+                unassigned.receivable += *val;
+                continue;
+            }
             let t = translate_amount(*val, rate, reporting_currency);
-            *assets.entry(code.clone()).or_insert(Decimal::ZERO) += t;
+            *assets.entry(code.clone()).or_default() += t;
             ent_assets += t;
         }
         for (code, val) in &bs.liabilities {
+            if sap_alpha_strip(code.as_str()) == accounts::INTERCOMPANY_PAYABLE {
+                unassigned.payable += *val;
+                continue;
+            }
             let t = translate_amount(*val, rate, reporting_currency);
-            *liabilities.entry(code.clone()).or_insert(Decimal::ZERO) += t;
+            *liabilities.entry(code.clone()).or_default() += t;
             ent_liabs += t;
         }
+        let mut by_partner = BTreeMap::<CompanyCode, crate::IntercompanyBalance>::new();
+        for (partner, balance) in &bs.intercompany {
+            let id = resolve_partner(partner.as_str(), &members);
+            let b = by_partner.entry(id).or_default();
+            b.receivable += balance.receivable;
+            b.payable += balance.payable;
+            unassigned.receivable -= balance.receivable;
+            unassigned.payable -= balance.payable;
+        }
+        // In a two-company rent ledger the only possible internal counterparty
+        // is the other company. With more members unassigned lines stay open.
+        if members.len() == 2 && bs.intercompany.is_empty()
+            && let Some(other) = members.iter().find(|c| **c != bs.company)
+        {
+            by_partner.insert(other.clone(), std::mem::take(&mut unassigned));
+        }
+        let translate = |amount| translate_amount(amount, rate, reporting_currency);
+        let mut receivable = translate(unassigned.receivable);
+        let mut payable = translate(unassigned.payable);
+        for (partner, balance) in by_partner {
+            let ar = translate(balance.receivable);
+            let ap = translate(balance.payable);
+            receivable += ar;
+            payable += ap;
+            if partner != bs.company && members.contains(&partner) {
+                pairs.entry((bs.company.clone(), partner.clone())).or_default().0 += ar;
+                pairs.entry((partner, bs.company.clone())).or_default().1 += ap;
+            }
+        }
+        *assets.entry(ic_rec_code.clone()).or_default() += receivable;
+        *liabilities.entry(ic_pay_code.clone()).or_default() += payable;
+        ent_assets += receivable;
+        ent_liabs += payable;
         for (code, val) in &bs.equity_accounts {
             let t = translate_amount(*val, rate, reporting_currency);
             *equity_accounts.entry(code.clone()).or_insert(Decimal::ZERO) += t;
@@ -196,19 +276,10 @@ pub fn combine_balance_sheets(
         }
     }
 
-    // Eliminate matched intra-group Intercompany Receivable (1250) vs Intercompany Payable (2300).
-    let ic_rec_code = AccountCode::from(accounts::INTERCOMPANY_RECEIVABLE);
-    let ic_pay_code = AccountCode::from(accounts::INTERCOMPANY_PAYABLE);
-    let ic_rec = assets.get(&ic_rec_code).copied().unwrap_or(Decimal::ZERO);
-    let ic_pay = liabilities.get(&ic_pay_code).copied().unwrap_or(Decimal::ZERO);
-    let intercompany_arap_eliminated = if ic_rec > Decimal::ZERO && ic_pay > Decimal::ZERO {
-        let elim = ic_rec.min(ic_pay);
-        *assets.entry(ic_rec_code).or_insert(Decimal::ZERO) -= elim;
-        *liabilities.entry(ic_pay_code).or_insert(Decimal::ZERO) -= elim;
-        elim
-    } else {
-        Decimal::ZERO
-    };
+    let intercompany_arap_eliminated: Decimal =
+        pairs.values().map(|&(ar, ap)| common_amount(ar, ap)).sum();
+    *assets.entry(ic_rec_code).or_default() -= intercompany_arap_eliminated;
+    *liabilities.entry(ic_pay_code).or_default() -= intercompany_arap_eliminated;
 
     assets.retain(|_, v| !v.is_zero());
     liabilities.retain(|_, v| !v.is_zero());
@@ -337,6 +408,8 @@ impl ConsolidationReport {
         as_of: NaiveDate,
         coa: &ChartOfAccounts,
     ) -> ErpResult<Vec<UnrealizedIcProfitElimination>> {
+        let mut assets = self.balance_sheet.assets.clone();
+        let mut eliminations = self.unrealized_ic_profit_eliminations.clone();
         let mut applied = Vec::new();
         let mut added_pnl_delta = Decimal::ZERO;
         let mut cons_pnl = self.income_statement.statement.account_balances.clone();
@@ -361,8 +434,7 @@ impl ConsolidationReport {
 
             // If FIFO STO tracking already eliminated unrealized profit for this exact
             // (seller, buyer, part_id), enrich its unit/qty metadata without double-eliminating.
-            if let Some(existing) = self
-                .unrealized_ic_profit_eliminations
+            if let Some(existing) = eliminations
                 .iter_mut()
                 .find(|e| {
                     e.seller == pos.seller
@@ -379,9 +451,7 @@ impl ConsolidationReport {
                 continue;
             }
 
-            *self
-                .balance_sheet
-                .assets
+            *assets
                 .entry(AccountCode::from(
                     accounts::INTERCOMPANY_INVENTORY_PROFIT_ELIM,
                 ))
@@ -403,12 +473,12 @@ impl ConsolidationReport {
                 eliminated_amount: elim_rep,
                 reporting_currency: self.reporting_currency,
             };
-            self.unrealized_ic_profit_eliminations.push(record.clone());
+            eliminations.push(record.clone());
             applied.push(record);
         }
 
         if !added_pnl_delta.is_zero() {
-            self.balance_sheet.assets.retain(|_, v| !v.is_zero());
+            assets.retain(|_, v| !v.is_zero());
             cons_pnl.retain(|_, v| !v.is_zero());
             let rebuilt_is = build_income_statement_from_accounts(
                 CompanyCode::new("CONSOLIDATED"),
@@ -418,7 +488,7 @@ impl ConsolidationReport {
                 coa,
                 cons_pnl,
             );
-            let total_assets: Decimal = self.balance_sheet.assets.values().copied().sum();
+            let total_assets: Decimal = assets.values().copied().sum();
             let total_liabilities: Decimal =
                 self.balance_sheet.liabilities.values().copied().sum();
             let posted_equity: Decimal =
@@ -441,7 +511,8 @@ impl ConsolidationReport {
             self.balance_sheet.balance_difference = balance_difference;
             self.balance_sheet.is_balanced = true;
         }
-
+        self.balance_sheet.assets = assets;
+        self.unrealized_ic_profit_eliminations = eliminations;
         Ok(applied)
     }
 }
@@ -453,39 +524,8 @@ fn normalize_sap_entry_for_consolidation(
     entry: &mut bomcad_erp_core::JournalEntry,
     group_set: &BTreeSet<CompanyCode>,
 ) {
-    let resolve_partner = |raw: &str| -> CompanyCode {
-        let trimmed = raw.trim();
-        let exact = CompanyCode::new(trimmed);
-        if group_set.contains(&exact) {
-            return exact;
-        }
-        let stripped = sap_alpha_strip(trimmed);
-        for member in group_set {
-            if sap_alpha_strip(member.as_str()) == stripped {
-                return member.clone();
-            }
-        }
-        exact
-    };
-
     for line in &mut entry.lines {
-        if line.partner_company.is_none()
-            && let Some(rassc) = line.dimensions.as_ref().and_then(|d| {
-                d.custom
-                    .get("RASSC")
-                    .or_else(|| d.custom.get("rassc"))
-                    .or_else(|| d.custom.get("VBUND"))
-                    .or_else(|| d.custom.get("vbund"))
-            })
-            && !rassc.trim().is_empty()
-        {
-            line.partner_company = Some(resolve_partner(rassc));
-        } else if let Some(existing) = &line.partner_company {
-            let resolved = resolve_partner(existing.as_str());
-            if &resolved != existing {
-                line.partner_company = Some(resolved);
-            }
-        }
+        line.partner_company = trading_partner(line).map(|code| resolve_partner(code, group_set));
 
         let stripped = sap_alpha_strip(line.account.as_str());
         if stripped != line.account.as_str()
@@ -3808,13 +3848,7 @@ impl FinanceEngine {
                 .get(&(debtor.clone(), Some(creditor.clone())))
                 .copied()
                 .unwrap_or(Decimal::ZERO);
-            let matched = if rec > Decimal::ZERO && pay > Decimal::ZERO {
-                rec.min(pay)
-            } else if rec < Decimal::ZERO && pay < Decimal::ZERO {
-                rec.max(pay)
-            } else {
-                Decimal::ZERO
-            };
+            let matched = common_amount(rec, pay);
             if !matched.is_zero() {
                 *cons_assets
                     .entry(AccountCode::from(accounts::INTERCOMPANY_RECEIVABLE))
@@ -3907,13 +3941,7 @@ impl FinanceEngine {
                 .get(&(buyer.clone(), Some(seller.clone())))
                 .copied()
                 .unwrap_or(Decimal::ZERO);
-            let matched = if rev > Decimal::ZERO && cogs > Decimal::ZERO {
-                rev.min(cogs)
-            } else if rev < Decimal::ZERO && cogs < Decimal::ZERO {
-                rev.max(cogs)
-            } else {
-                Decimal::ZERO
-            };
+            let matched = common_amount(rev, cogs);
             if !matched.is_zero() {
                 *cons_pnl
                     .entry(AccountCode::from(accounts::INTERCOMPANY_REVENUE))

@@ -21,7 +21,34 @@ import { getProfileConfig } from "../../../lib/profiles";
 import { useAppState } from "../../../state/AppStateContext";
 import { ContactPickerField, contactIdForName, useMasterContacts } from "./ContactsBookPanel";
 import { returnShelf, useReturnStock } from "./returnShelf";
-import { SearchSelect, pickDefaultAccount, type SearchSelectOption } from "./SearchSelect";
+import { SearchSelect, pickDefaultAccount } from "./SearchSelect";
+
+interface CustomerDeposit {
+  deposit_id: string;
+  customer_id: string;
+  customer_name: string;
+  reference_order_id?: string;
+  deferred_revenue_account: string;
+  date: string;
+  description: string;
+  remaining_amount: string;
+}
+
+function depositDetail(d: CustomerDeposit) {
+  return [formatShortDate(d.date, true), d.reference_order_id, d.description].filter(Boolean).join(" · ");
+}
+
+function useOpenDeposits(enabled: boolean) {
+  const { activeTenant, liveAuthenticated } = useAppState();
+  const query = useQuery({
+    queryKey: ["books-deposits", activeTenant],
+    queryFn: () => bomcadApi.booksOp<CustomerDeposit[]>(activeTenant, "books.deposits.list", {}),
+    enabled: liveAuthenticated && enabled,
+    retry: false,
+  });
+  const deposits = Array.isArray(query.data) ? query.data.filter(d => parseDecimal(d.remaining_amount) > 0) : [];
+  return { deposits, loading: query.isLoading, failed: query.isError };
+}
 
 /** Chooses an open invoice by customer, invoice number, due date and balance. */
 function OpenInvoiceSelect({
@@ -225,7 +252,15 @@ export function CreateInvoiceModal({
   const [localPresetId, setLocalPresetId] = useState("");
   const [taxAmount, setTaxAmount] = useState("0.00");
   const [taxNote, setTaxNote] = useState("");
-  const [depositCreditApplied, setDepositCreditApplied] = useState("0.00");
+  const [application, setApplication] = useState<{ id: string; amount: string } | null>();
+  const billedCustomer = customerId.trim() || (customerName.trim() && contactIdForName("customers", customerName));
+  const { deposits, loading, failed } = useOpenDeposits(open && !!billedCustomer);
+  const available = deposits.filter(d => d.customer_id === billedCustomer && d.date <= date &&
+    (!order || !d.reference_order_id || d.reference_order_id === order.id));
+  const linked = order ? available.filter(d => d.reference_order_id === order.id) : [];
+  const selected = application === undefined && linked.length === 1
+    ? linked[0]
+    : available.find(d => d.deposit_id === application?.id);
   const [lines, setLines] = useState<DraftInvoiceLine[]>([
     {
       id: "line-1",
@@ -244,6 +279,7 @@ export function CreateInvoiceModal({
   useEffect(() => {
     if (!open) return;
     const nowIso = todayIsoDate();
+    setApplication(undefined);
     setInvoiceId(order?.invoiceId ?? `INV-${nowIso.replace(/-/g, "")}-${Math.floor(10 + Math.random() * 89)}`);
     setDate(nowIso);
     setDueOverride(undefined);
@@ -302,8 +338,14 @@ export function CreateInvoiceModal({
     [lines],
   );
   const grandTotal = subtotal + parseDecimal(taxAmount);
-  const depositAppliedNum = Math.max(0, parseDecimal(depositCreditApplied));
-  const netBalanceDue = Math.max(0, grandTotal - depositAppliedNum);
+  const limit = (d: CustomerDeposit) => Math.max(0, Math.min(parseDecimal(d.remaining_amount), Number(grandTotal.toFixed(decimals))));
+  const applied = application?.amount ?? (selected ? limit(selected).toFixed(decimals) : "");
+  const depositAppliedNum = selected ? parseDecimal(applied) : 0;
+  const netBalanceDue = grandTotal - depositAppliedNum;
+  const depositError = application && !selected ? "This deposit is no longer available for this invoice."
+    : selected && (depositAppliedNum <= 0 || depositAppliedNum > limit(selected) || Number(depositAppliedNum.toFixed(decimals)) !== depositAppliedNum)
+      ? `Enter a deposit amount up to ${money(limit(selected))} or remove it.`
+      : "";
 
   const stateInfo = getUsStateInfo(shipToState) ?? US_STATES_TAX_TABLE[0];
   const statePresets = useMemo(
@@ -360,6 +402,7 @@ export function CreateInvoiceModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (depositError || (order && loading)) return;
     const cleanedLines = lines
       .filter((l) => l.description.trim().length > 0 && parseDecimal(l.quantity) !== 0)
       .map((l) => {
@@ -396,7 +439,7 @@ export function CreateInvoiceModal({
       invoice_id: invoiceId.trim() || `INV-${Date.now().toString().slice(-6)}`,
       date,
       due_date: dueDate || undefined,
-      customer_id: customerId.trim() || contactIdForName("customers", customerName),
+      customer_id: billedCustomer,
       customer_name: customerName.trim() || "Customer",
       revenue_account: revenueAccount.trim() || resolvedDefaultRevenueAccount,
       lines: cleanedLines,
@@ -412,10 +455,11 @@ export function CreateInvoiceModal({
           }
         : {}),
       ...(customerPo.trim() ? { customer_po: customerPo.trim() } : {}),
-      ...(depositAppliedNum > 0
+      ...(selected
         ? {
+            deposit_id: selected.deposit_id,
             deposit_credit_applied: depositAppliedNum.toFixed(decimals),
-            deferred_revenue_account: "2400",
+            deferred_revenue_account: selected.deferred_revenue_account,
           }
         : {}),
       ...(enterpriseTag.trim()
@@ -514,10 +558,10 @@ export function CreateInvoiceModal({
             type="submit"
             form="create-invoice-form"
             className="btn btn-primary"
-            disabled={submitting}
+            disabled={submitting || !!depositError || Boolean(order && loading)}
             data-testid="submit-create-invoice-btn"
           >
-            {submitting ? "Posting Invoice…" : `Post Invoice (${money(grandTotal)})`}
+            {submitting ? "Posting Invoice…" : selected ? `Post invoice · ${money(netBalanceDue)} due` : `Post Invoice (${money(grandTotal)})`}
           </button>
         </>
       }
@@ -570,6 +614,7 @@ export function CreateInvoiceModal({
           testId="invoice-customer-picker"
           onSelect={(cust) => {
             setDueOverride(undefined);
+            setApplication(undefined);
             setCustomerId(cust.id);
             setCustomerName(cust.name);
           }}
@@ -584,6 +629,7 @@ export function CreateInvoiceModal({
               value={customerName}
               readOnly={Boolean(order && prefill?.customerName)}
               onChange={(e) => {
+                setApplication(undefined);
                 setCustomerId("");
                 setCustomerName(e.target.value);
               }}
@@ -813,15 +859,6 @@ export function CreateInvoiceModal({
             </div>
           )}
           <div className="field">
-            <label htmlFor="inv-deposit-apply">Apply deposit credit</label>
-            <input
-              id="inv-deposit-apply"
-              className="input mono num"
-              value={depositCreditApplied}
-              onChange={(e) => setDepositCreditApplied(e.target.value)}
-            />
-          </div>
-          <div className="field">
             <label htmlFor="inv-tax-note">
               {isAgFarm ? "Settlement Note (Optional)" : "Tax Note / Exemption"}
             </label>
@@ -857,6 +894,42 @@ export function CreateInvoiceModal({
           </details>
         )}
 
+        {failed && billedCustomer && <div role="alert">Couldn’t check for customer deposits.</div>}
+        {available.map(d => {
+          const active = selected?.deposit_id === d.deposit_id;
+          return (
+            <div className="form-grid" key={d.deposit_id} style={{ alignItems: "center" }}>
+              <div style={{ overflowWrap: "anywhere" }}>
+                <strong>
+                  {active && !depositError
+                    ? `${money(d.remaining_amount)} deposit · ${money(parseDecimal(d.remaining_amount) - depositAppliedNum)} left after posting`
+                    : `Deposit · ${money(d.remaining_amount)} available`}
+                </strong>
+                <div className="muted">{depositDetail(d)}</div>
+              </div>
+              {active ? (
+                <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                  <div className="field" style={{ flex: 1 }}>
+                    <label htmlFor="inv-deposit-apply">Amount applied</label>
+                    <input id="inv-deposit-apply" className="input mono num" inputMode="decimal"
+                      value={applied} aria-invalid={!!depositError}
+                      onChange={e => setApplication({ id: d.deposit_id, amount: e.target.value })} />
+                  </div>
+                  <button type="button" className="btn" onClick={() => setApplication(null)}>Remove</button>
+                </div>
+              ) : (
+                <button type="button" className="btn" style={{ justifySelf: "end" }} disabled={!limit(d)}
+                  onClick={() => setApplication({ id: d.deposit_id, amount: limit(d).toFixed(decimals) })}>
+                  {selected ? "Switch to" : "Apply"} {money(limit(d))}
+                </button>
+              )}
+            </div>
+          );
+        })}
+        {depositError && <div role="alert">
+          {depositError} {!selected && <button type="button" className="btn" onClick={() => setApplication(null)}>Remove</button>}
+        </div>}
+
         <div className="banner banner-info" style={{ justifyContent: "space-between" }}>
           <span>
             Subtotal <strong>{money(subtotal)}</strong> + Tax{" "}
@@ -888,7 +961,6 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
     activeTenant,
     activeTenantProfile,
     isLiveServerConnected,
-    liveAuthenticated,
     pushToast,
     reportApiError,
   } = useAppState();
@@ -907,39 +979,16 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
   const [memo, setMemo] = useState("Customer progress retainer / seasonal prepay");
   const [submitting, setSubmitting] = useState(false);
 
-  const depositsQuery = useQuery({
-    queryKey: ["books-deposits", activeTenant],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.deposits.list", {}),
-    enabled: liveAuthenticated && open && mode === "recognize",
-    retry: false,
-  });
-  const openDeposits = useMemo(() => {
-    const raw: unknown = depositsQuery.data;
-    const list = Array.isArray(raw)
-      ? raw
-      : raw && typeof raw === "object" && Array.isArray((raw as { deposits?: unknown }).deposits)
-        ? (raw as { deposits: unknown[] }).deposits
-        : [];
-    return (list as Array<Record<string, unknown>>)
-      .filter((d) => parseDecimal(String(d.remaining_amount ?? "0")) > 0.004)
-      .map((d) => ({
-        id: String(d.deposit_id ?? ""),
-        customerName: String(d.customer_name ?? "Customer"),
-        remaining: String(d.remaining_amount ?? "0"),
-        option: {
-          value: String(d.deposit_id ?? ""),
-          label: String(d.customer_name ?? "Customer"),
-          detail: `Deposit of ${formatShortDate(String(d.date ?? ""), true)}`,
-          aside: `${formatMoney(String(d.remaining_amount ?? "0"))} left`,
-        } satisfies SearchSelectOption,
-      }));
-  }, [depositsQuery.data]);
-  const chosenDeposit = openDeposits.find((d) => d.id === depositId);
+  const { deposits } = useOpenDeposits(open && mode === "recognize");
+  const chosenDeposit = deposits.find(d => d.deposit_id === depositId);
   const depositCustomer =
-    mode === "record" ? customerName.trim() || "customer" : chosenDeposit?.customerName ?? "customer";
+    mode === "record" ? customerName.trim() || "customer" : chosenDeposit?.customer_name ?? "customer";
 
   const switchMode = (next: "record" | "recognize") => {
+    if (mode === next) return;
     setMode(next);
+    setAmount("");
+    setInvoiceId("");
     setDepositId(next === "record" ? newDepositId() : "");
   };
 
@@ -951,8 +1000,8 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
       return;
     }
 
-    if (mode === "recognize" && !depositId.trim()) {
-      pushToast({ tone: "warn", title: "Choose the deposit to recognize" });
+    if (mode === "recognize" && (!chosenDeposit || chosenDeposit.date > date || amtNum > parseDecimal(chosenDeposit.remaining_amount))) {
+      pushToast({ tone: "warn", title: "Check the deposit date and the amount left." });
       return;
     }
 
@@ -982,8 +1031,9 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
           deposit_id: depositId.trim(),
           date,
           amount: amtNum.toFixed(2),
-          ...(invoiceId.trim() ? { apply_to_invoice_id: invoiceId.trim() } : {}),
-          revenue_account: revenueAccount.trim() || booksDefaults.revenueAccounts[0],
+          ...(invoiceId
+            ? { apply_to_invoice_id: invoiceId }
+            : { revenue_account: revenueAccount.trim() || booksDefaults.revenueAccounts[0] }),
           memo: memo.trim(),
         };
         await bomcadApi.booksOp(activeTenant, "books.deposits.recognize", recognizePayload);
@@ -999,10 +1049,12 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
         title:
           mode === "record"
             ? `Recorded a ${formatMoney(amtNum)} deposit from ${depositCustomer}`
+            : invoiceId ? `Applied ${formatMoney(amtNum)} to ${invoiceId}`
             : `Recognized ${formatMoney(amtNum)} of the ${depositCustomer} deposit`,
         detail:
           mode === "record"
             ? "Held as a customer deposit until it's earned."
+            : invoiceId ? `${formatMoney(parseDecimal(chosenDeposit?.remaining_amount) - amtNum)} left on the deposit.`
             : `Counted as income in ${revenueAccount}.`,
       });
       onClose();
@@ -1030,13 +1082,13 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
             type="submit"
             form="customer-deposit-form"
             className="btn btn-primary"
-            disabled={submitting}
+            disabled={submitting || (mode === "recognize" && !chosenDeposit)}
           >
             {submitting
               ? "Posting…"
               : mode === "record"
                 ? "Record deposit"
-                : "Count it as earned"}
+                : invoiceId ? `Apply to ${invoiceId}` : "Count it as earned"}
           </button>
         </>
       }
@@ -1070,10 +1122,16 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
               value={depositId}
               onChange={(next) => {
                 setDepositId(next);
-                const picked = openDeposits.find((d) => d.id === next);
-                if (picked) setAmount(parseDecimal(picked.remaining).toFixed(2));
+                setInvoiceId("");
+                const picked = deposits.find(d => d.deposit_id === next);
+                setAmount(picked?.remaining_amount ?? "");
               }}
-              options={openDeposits.map((d) => d.option)}
+              options={deposits.filter(d => d.date <= date).map(d => ({
+                value: d.deposit_id,
+                label: d.customer_name,
+                detail: depositDetail(d),
+                aside: `${formatMoney(d.remaining_amount)} left`,
+              }))}
               placeholder="Search by customer, date or amount…"
               emptyText="No deposits are waiting to be recognized"
               required
@@ -1089,7 +1147,14 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
               type="date"
               className="input mono"
               value={date}
-              onChange={(e) => setDate(e.target.value)}
+              onChange={e => {
+                setDate(e.target.value);
+                setInvoiceId("");
+                if (chosenDeposit && chosenDeposit.date > e.target.value) {
+                  setDepositId("");
+                  setAmount("");
+                }
+              }}
               required
             />
           </div>
@@ -1109,7 +1174,7 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
               <PostingAccountSelect id="dep-bank" accounts={accounts} roles={depositRoles}
                 value={depositAccount} onChange={(e) => setDepositAccount(e.target.value)} />
             </div>
-          ) : (
+          ) : !invoiceId && (
             <div className="field">
               <label htmlFor="dep-rev">Recognize To Revenue GL</label>
               <input
@@ -1141,18 +1206,26 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
                 id="dep-cust-name"
                 className="input"
                 value={customerName}
-                onChange={(e) => setCustomerName(e.target.value)}
+                onChange={e => {
+                  setCustomerId("");
+                  setCustomerName(e.target.value);
+                }}
                 required
               />
             </div>
           </>
-        ) : (
+        ) : chosenDeposit && (
           <div className="field">
             <label htmlFor="dep-inv-id">Apply to invoice (optional)</label>
             <OpenInvoiceSelect
               id="dep-inv-id"
+              customerId={chosenDeposit?.customer_id}
+              date={date}
               value={invoiceId}
-              onChange={setInvoiceId}
+              onChange={(id, invoice) => {
+                setInvoiceId(id);
+                if (invoice && parseDecimal(invoice.balanceDue) < parseDecimal(amount)) setAmount(invoice.balanceDue);
+              }}
               testId="deposit-apply-invoice"
             />
           </div>

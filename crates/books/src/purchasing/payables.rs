@@ -333,19 +333,8 @@ impl Observation {
 #[test]
 #[ignore = "runs the Lean payables model on demand"]
 fn agrees_with_lean() {
-    let run = std::process::Command::new("lean")
-        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
-        .args(["-DwarningAsError=true", "--run", "proofs/Payables.lean"])
-        .output()
-        .unwrap();
-    assert!(
-        run.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&run.stdout),
-        String::from_utf8_lossy(&run.stderr)
-    );
     let mut steps = 0;
-    for line in std::str::from_utf8(&run.stdout).unwrap().lines() {
+    for line in crate::model::run("Payables").lines() {
         let history: Vec<Observation> = serde_json::from_str(line).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let ws = testing::books(dir.path(), testing::company("US01", "Studio")).unwrap();

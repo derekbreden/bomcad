@@ -205,8 +205,9 @@ pub fn invoice_quote(
     .map_err(|e| SalesOrdersError::Validation(format!("Check the invoice details: {e}")))?;
     let ws = open_books_workspace(db, tenant_dir, &company)
         .map_err(|e| SalesOrdersError::Internal(e.to_string()))?;
-    let (invoice, mut batch) = prepare_customer_invoice(&ws, caller.actor, request)?;
-    if batch.is_empty() {
+    let mut prepared = prepare_customer_invoice(&ws, caller.actor, request, None)?;
+    let invoice = &prepared.invoice;
+    if prepared.events.is_empty() {
         if quote.converted_invoice_ids.first() == Some(&invoice.invoice_id) {
             return Ok(SalesOrdersOutcome::ok(json!({ "quote": quote, "invoice": invoice })));
         }
@@ -221,18 +222,10 @@ pub fn invoice_quote(
     invoiced.converted_invoice_ids = vec![invoice.invoice_id.clone()];
     let mut step = lifecycle::Transition::new(&quote.id, &status, "converted", &caller.actor.id, Utc::now());
     step.invoice_id = Some(invoice.invoice_id.clone());
-    batch.push(step.event(&company)?);
+    prepared.events.push(step.event(&company)?);
     db.with_writer_tx(|tx| {
         MasterStore::update(tx, &invoiced, stored.version)?;
-        TenantDb::append_expected_in_tx(
-            tx,
-            &[
-                ("books_invoice", &invoice.invoice_id, 0),
-                ("ar", &invoice.invoice_id, 0),
-                ("journal", &invoice.journal_entry_id, 0),
-            ],
-            &batch,
-        )?;
+        TenantDb::append_expected_in_tx(tx, &prepared.claims(), &prepared.events)?;
         Ok(())
     })
     .map_err(|e| match e {

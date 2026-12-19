@@ -539,6 +539,21 @@ fn global_stockout_computes_finite_capacity_ctp_make_to_order_with_outage_and_bo
 
 #[test]
 fn full_sd_quote_to_order_serialized_shipment_cogs_and_tax_invoice_flow() {
+    shipped_order();
+}
+
+#[path = "../../../proofs/model.rs"]
+mod model;
+
+#[test]
+#[ignore = "runs Lean on demand"]
+fn sale_agrees_with_lean() {
+    let mut cases: serde_json::Value = serde_json::from_str(&model::run("Operations")).unwrap();
+    let expected: Vec<[Decimal; 8]> = serde_json::from_value(cases["sale"].take()).unwrap();
+    assert_eq!(shipped_order(), expected);
+}
+
+fn shipped_order() -> Vec<[Decimal; 8]> {
     let tmp = TempDir::new().unwrap();
     let store = JsonlSqliteStore::open(tmp.path()).unwrap();
     let admin = Actor::system_admin("sales-mx");
@@ -807,6 +822,7 @@ fn full_sd_quote_to_order_serialized_shipment_cogs_and_tax_invoice_flow() {
     drop(store);
     let company = CompanyCode::from("MX01");
     let cutoff = d(2026, 4, 30);
+    let mut rows = Vec::new();
     for (day, amount, expected) in [
         (8, "0", "195993.60"),
         (11, "100000", "95993.60"),
@@ -835,7 +851,16 @@ fn full_sd_quote_to_order_serialized_shipment_cogs_and_tax_invoice_flow() {
         assert_eq!(tb.account_debit_minus_credit(accounts::ACCOUNTS_RECEIVABLE), dec(expected));
         assert_eq!(open.iter().map(|i| i.open_amount).sum::<Decimal>(), dec(expected));
         assert_eq!(pnl.gross_margin, dec("58960.00"));
+        let l = &replayed_so.lines[0];
+        let cents = |amount: Decimal| amount * Decimal::from(100);
+        rows.push([
+            l.ordered_qty, l.shipped_qty, l.invoiced_qty,
+            cents(pnl.product_revenue), cents(inv_out.invoice.grand_total),
+            cents(pnl.cogs), cents(pnl.gross_margin),
+            cents(tb.account_debit_minus_credit(accounts::ACCOUNTS_RECEIVABLE)),
+        ]);
     }
+    rows
 }
 
 #[test]

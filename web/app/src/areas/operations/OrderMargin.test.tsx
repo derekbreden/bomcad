@@ -42,6 +42,13 @@ it("bills only the four remaining delivered valves and uses the order’s exact 
     const path = new URL(String(input), "http://localhost").pathname;
     const body = JSON.parse(String(init?.body ?? "{}"));
     if (init?.method === "POST" && (path.includes("/orders/") || path.endsWith("/op/books.invoices.create"))) writes.push(body);
+    if (path.endsWith("/op/books.deposits.list")) {
+      const repair = {
+        deposit_id: "repair", customer_id: "C1", reference_order_id: "SO-17", date: "2026-04-02",
+        remaining_amount: "60.00", description: "Valve repair", deferred_revenue_account: "2400",
+      };
+      return ok([repair, { ...repair, deposit_id: "build", reference_order_id: "SO-18", description: "Build" }]);
+    }
     if (path.endsWith("/orders/SO-17/margin")) return ok(view);
     if (path.endsWith("/orders/SO-17/invoice")) {
       return ok({...view, version: 2, can_invoice: false, invoiced: "300", contribution: "148",
@@ -57,10 +64,17 @@ it("bills only the four remaining delivered valves and uses the order’s exact 
   expect(drawer.getByText("4 × $50.00")).toBeInTheDocument();
   expect(drawer.queryByText(/27\.50|135\.00|152\.00|Q1/)).toBeNull();
   expect(drawer.getByLabelText("Due Date")).toHaveValue(todayIsoDate());
+  expect(await drawer.findByLabelText("Amount applied")).toHaveValue("60.00");
+  expect(drawer.getByText(/Net Due/)).toHaveTextContent("$140.00");
+  expect(drawer.queryByText(/SO-18/)).toBeNull();
+  fireEvent.click(drawer.getByRole("button", {name: "Remove"}));
+  expect(drawer.getByText(/Net Due/)).toHaveTextContent("$200.00");
+  fireEvent.click(drawer.getByRole("button", {name: "Apply $60.00"}));
   fireEvent.click(drawer.getByTestId("submit-create-invoice-btn"));
   await waitFor(() => expect(writes).toHaveLength(1));
   expect(writes[0]).toMatchObject({
     company: "US01", customer_po: "D-84", invoice_id: "INV-SO-17-2", customer_id: "C1", ship_to_state: "WI", ship_to_city: "Waukesha",
+    deposit_id: "repair", deposit_credit_applied: "60.00",
     expected_version: 1, currency: "USD", lines: [{line_no: 1, part_id: "V1", quantity: "4", unit_price: "50.00"}],
   });
   expect(JSON.stringify(writes[0])).not.toMatch(/configuration|estimated_unit_cost|Q1/);
@@ -91,6 +105,7 @@ it("bills completed labor as a service alongside delivered goods and keeps the c
   fireEvent.click(screen.getByRole("button", { name: "Invoice delivery" }));
   const drawer = within(await screen.findByTestId("create-invoice-drawer"));
   expect(drawer.getByText("Installation (hr)")).toBeVisible();
+  await waitFor(() => expect(drawer.getByTestId("submit-create-invoice-btn")).toBeEnabled());
   fireEvent.click(drawer.getByTestId("submit-create-invoice-btn"));
   await waitFor(() => expect(writes[0]).toMatchObject({ lines: [
     {part_id: "V1", quantity: "4", is_service: false},
@@ -122,6 +137,7 @@ it("keeps two visits on the same service code distinct when the second one was i
   const drawer = within(await screen.findByTestId("create-invoice-drawer"));
   expect(drawer.getByText("Job 101 · Order line 10")).toBeVisible();
   expect(drawer.queryByText(/Job 102/)).toBeNull();
+  await waitFor(() => expect(drawer.getByTestId("submit-create-invoice-btn")).toBeEnabled());
   fireEvent.click(drawer.getByTestId("submit-create-invoice-btn"));
   await waitFor(() => expect(invoices).toHaveLength(1));
   expect(invoices[0]).toMatchObject({
@@ -151,6 +167,7 @@ it("retries the same replacement invoice if Books accepted it before the connect
   const bill = within(await screen.findByTestId("create-invoice-drawer"));
   expect(bill.getByLabelText("Invoice #")).toHaveValue("INV-SO-17-2");
   const pay = bill.getByTestId("submit-create-invoice-btn");
+  await waitFor(() => expect(pay).toBeEnabled());
   fireEvent.click(pay);
   await screen.findByRole("button", { name: "INV-SO-17-2" });
   await waitFor(() => expect(pay).toBeEnabled());

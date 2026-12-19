@@ -6063,6 +6063,7 @@ export type components = {
             /** Format: date */
             date: string;
             deposit_credit_applied?: string;
+            deposit_id?: string;
             /** Format: date */
             due_date?: string;
             /** Format: uint64 */

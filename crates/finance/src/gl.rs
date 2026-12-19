@@ -1015,24 +1015,16 @@ impl FinanceEngine {
 
         let mut status = PeriodStatus::Open;
         for ev in events {
-            match ev.event_type.as_str() {
-                "period.reopened" => {
-                    status = serde_json::from_value::<PeriodTransitionPayload>(ev.payload)
-                        .map(|p| p.status)
-                        .unwrap_or(PeriodStatus::Open);
-                }
-                "period.opened" if status != PeriodStatus::Closed => status = PeriodStatus::Open,
-                "period.soft_closed" if status != PeriodStatus::Closed => {
-                    status = PeriodStatus::SoftClosed;
-                }
-                "period.closed" => status = PeriodStatus::Closed,
-                _ if status != PeriodStatus::Closed => {
-                    if let Ok(p) = serde_json::from_value::<PeriodTransitionPayload>(ev.payload) {
-                        status = p.status;
-                    }
-                }
-                _ => {}
-            }
+            let requested = match ev.event_type.as_str() {
+                "period.reopened" | "period.opened" => PeriodStatus::Open,
+                "period.soft_closed" => PeriodStatus::SoftClosed,
+                "period.closed" => PeriodStatus::Closed,
+                _ => match serde_json::from_value::<PeriodTransitionPayload>(ev.payload) {
+                    Ok(p) => p.status,
+                    Err(_) => continue,
+                },
+            };
+            status = status.transition(requested, ev.event_type == "period.reopened");
         }
         Ok(status)
     }
@@ -1122,7 +1114,24 @@ impl FinanceEngine {
         company: &CompanyCode,
         period: FiscalPeriod,
     ) -> ErpResult<Checkpoint> {
+        let (event, checkpoint) = self.prepare_close(store, actor, company, period)?;
+        store.commit_close(event, &checkpoint)?;
+        Ok(checkpoint)
+    }
+
+    /// Prepare both records from the same books as the caller's reconciliation and statements.
+    pub fn prepare_close(
+        &self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        company: &CompanyCode,
+        period: FiscalPeriod,
+    ) -> ErpResult<(EventEnvelope, Checkpoint)> {
         Authorizer::check(actor, Permission::ClosePeriod, company, None)?;
+        let event_count = store.query(&EventFilter {
+            company: Some(company.clone()),
+            ..Default::default()
+        })?.len() as u64;
         let current = self.period_status(store, company, period)?;
         if current == PeriodStatus::Closed {
             return Err(ErpError::ClosedPeriod {
@@ -1160,16 +1169,6 @@ impl FinanceEngine {
         )
         .with_occurred_at(self.fiscal_year_variant.period_end_utc(period)?);
 
-        let appended = store.append(&[close_ev])?;
-        let persisted_close = appended.into_iter().next().ok_or_else(|| {
-            ErpError::Storage("failed to persist period.closed event".to_string())
-        })?;
-
-        let all_company_events = store.query(&EventFilter {
-            company: Some(company.clone()),
-            ..Default::default()
-        })?;
-
         let account_balances = tb
             .lines
             .iter()
@@ -1190,13 +1189,12 @@ impl FinanceEngine {
         let checkpoint = Checkpoint::new(
             company.clone(),
             period,
-            persisted_close.id,
-            persisted_close.occurred_at,
-            all_company_events.len() as u64,
+            close_ev.id,
+            close_ev.occurred_at,
+            event_count + 1,
             state_json,
         );
-        store.save_checkpoint(&checkpoint)?;
-        Ok(checkpoint)
+        Ok((close_ev, checkpoint))
     }
 
     /// Audited reopen of a previously closed or soft-closed fiscal period for CPA/year-end
@@ -1469,9 +1467,15 @@ impl FinanceEngine {
         date: NaiveDate,
         reason: Option<&str>,
     ) -> ErpResult<PostedJournal> {
+        let id = format!("REV-{entry_id}");
+        let version = store.query(&EventFilter {
+            aggregate_type: Some("journal".into()),
+            aggregate_id: Some(id.clone()),
+            ..Default::default()
+        })?.len() as u64;
         let (posted, event) =
             self.prepare_journal_reversal(store, actor, company, entry_id, date, reason)?;
-        store.append(&[event])?;
+        store.append_expected("journal", &id, version, &[event])?;
         Ok(posted)
     }
 
@@ -1672,22 +1676,14 @@ impl FinanceEngine {
         company: &CompanyCode,
         period: FiscalPeriod,
     ) -> ErpResult<()> {
-        match self.period_status(store, company, period)? {
-            PeriodStatus::Open => Ok(()),
-            PeriodStatus::SoftClosed => {
-                if actor.has_permission(Permission::ClosePeriod) {
-                    Ok(())
-                } else {
-                    Err(ErpError::ClosedPeriod {
-                        company: company.to_string(),
-                        period: period.key(),
-                    })
-                }
-            }
-            PeriodStatus::Closed => Err(ErpError::ClosedPeriod {
+        let status = self.period_status(store, company, period)?;
+        if status.writable(actor.has_permission(Permission::ClosePeriod)) {
+            Ok(())
+        } else {
+            Err(ErpError::ClosedPeriod {
                 company: company.to_string(),
                 period: period.key(),
-            }),
+            })
         }
     }
 

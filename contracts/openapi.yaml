@@ -1996,6 +1996,8 @@ components:
           type: string
         deposit_credit_applied:
           type: string
+        deposit_id:
+          type: string
         due_date:
           format: date
           type: string

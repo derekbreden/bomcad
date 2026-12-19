@@ -118,6 +118,21 @@ fn setup_engine_with_currency(currency: Currency) -> OpsEngine {
 
 #[test]
 fn full_work_order_lifecycle_accounting_and_event_replay() {
+    closed_job();
+}
+
+#[path = "../../../proofs/model.rs"]
+mod model;
+
+#[test]
+#[ignore = "runs Lean on demand"]
+fn production_agrees_with_lean() {
+    let mut cases: serde_json::Value = serde_json::from_str(&model::run("Operations")).unwrap();
+    let expected: Vec<[Decimal; 9]> = serde_json::from_value(cases["production"].take()).unwrap();
+    assert_eq!(closed_job(), expected);
+}
+
+fn closed_job() -> Vec<[Decimal; 9]> {
     let mut engine = setup_engine();
     let store = InMemoryEventStore::new();
     let admin = Actor::system_admin("shop-lead");
@@ -321,6 +336,18 @@ fn full_work_order_lifecycle_accounting_and_event_replay() {
     assert_eq!(summary.planned_setup_minutes, Decimal::from(45));
     assert_eq!(summary.actual_setup_minutes, Decimal::from(40));
     assert_eq!(summary.setup_variance_minutes, Decimal::from(-5));
+    let order = replayed.work_order(&wo_id).unwrap();
+    vec![[
+        order.completed_qty,
+        order.scrapped_qty,
+        order.wip_material_cost,
+        order.wip_labor_cost,
+        order.wip_machine_cost,
+        order.wip_scrapped_cost,
+        order.wip_completed_fg_cost,
+        order.variance_posted,
+        order.current_wip_balance(),
+    ]]
 }
 
 #[test]

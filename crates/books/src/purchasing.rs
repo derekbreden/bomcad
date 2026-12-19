@@ -1246,6 +1246,7 @@ fn prepare_vendor_credit(
 /// Returns all vendor bills with live open/overdue balances from `bomcad-finance` verified against GL `2100`.
 pub fn list_vendor_bills(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<VendorBillsReport> {
     let engine = build_finance_engine(ws)?;
+    let reversed = engine.reversed_entry_ids_as_of(ws.store(), ws.company(), as_of)?;
     let open_items = engine.open_ap_items(ws.store(), ws.company(), as_of)?;
     let open_map: BTreeMap<String, _> = open_items
         .into_iter()
@@ -1280,6 +1281,9 @@ pub fn list_vendor_bills(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<Ven
                     "open"
                 };
                 (it.open_amount, it.days_past_due, it.bucket, st.to_string())
+            }
+            None if reversed.contains(&m.journal_entry_id) => {
+                (Decimal::ZERO, 0, AgingBucket::Current, "voided".to_string())
             }
             None => (Decimal::ZERO, 0, AgingBucket::Current, "paid".to_string()),
         };

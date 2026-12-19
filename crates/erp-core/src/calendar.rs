@@ -60,13 +60,8 @@ impl fmt::Display for FiscalPeriod {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PeriodStatus {
-    Open,
-    SoftClosed,
-    Closed,
-}
+mod period;
+pub use period::PeriodStatus;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BusinessCalendar {

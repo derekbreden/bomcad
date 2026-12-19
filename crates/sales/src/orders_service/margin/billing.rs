@@ -40,6 +40,8 @@ pub struct DeliveryInvoice {
     pub ship_to_state: Option<String>,
     pub ship_to_postal_code: Option<String>,
     pub ship_to_country: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deposit_id: Option<String>,
     pub deposit_credit_applied: Option<String>,
 }
 
@@ -152,16 +154,16 @@ pub fn post_delivery_invoice(
         .map_err(|e| Error::Internal(e.to_string()))?;
     let draft: CreateInvoiceV4Request = serde_json::from_slice(&bytes)
         .map_err(|e| Error::Validation(format!("Check the invoice details: {e}")))?;
-    let (invoice, mut batch) = prepare_customer_invoice(&ws, caller.actor, draft)?;
-    if batch.is_empty() {
+    let mut prepared = prepare_customer_invoice(&ws, caller.actor, draft, Some(id))?;
+    if prepared.events.is_empty() {
         return Err(stale());
     }
     let delivery = Evidence::Delivery {
-        document_id: invoice.invoice_id.clone(),
+        document_id: prepared.invoice.invoice_id.clone(),
         line_numbers: req.lines.iter().map(|line| line.line_no).collect(),
         fingerprint: digest,
     };
-    batch.push(EventEnvelope::new(
+    prepared.events.push(EventEnvelope::new(
         company.clone(),
         Some(file.order.plant_id.clone()),
         &caller.actor.id,
@@ -179,16 +181,9 @@ pub fn post_delivery_invoice(
                 "Delivery changed. Review the order before invoicing.".into(),
             ));
         }
-        TenantDb::append_expected_in_tx(
-            tx,
-            &[
-                (STREAM, company.as_str(), file.version),
-                ("books_invoice", &invoice.invoice_id, 0),
-                ("ar", &invoice.invoice_id, 0),
-                ("journal", &invoice.journal_entry_id, 0),
-            ],
-            &batch,
-        )?;
+        let mut claims = prepared.claims();
+        claims.push((STREAM, company.as_str(), file.version));
+        TenantDb::append_expected_in_tx(tx, &claims, &prepared.events)?;
         Ok(())
     })?;
     order_margin(

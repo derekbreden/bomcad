@@ -872,9 +872,47 @@ fn intercompany_sto_in_transit_multi_currency_and_reversal() {
 
 #[test]
 fn reservations_negative_stock_guard_and_reversals() {
+    stock_history();
+}
+
+#[path = "../../../proofs/model.rs"]
+mod model;
+
+#[test]
+#[ignore = "runs Lean on demand"]
+fn stock_agrees_with_lean() {
+    let mut cases: serde_json::Value = serde_json::from_str(&model::run("Operations")).unwrap();
+    let expected: Vec<[Decimal; 6]> = serde_json::from_value(cases["stock"].take()).unwrap();
+    assert_eq!(stock_history(), expected);
+}
+
+fn stock_history() -> Vec<[Decimal; 6]> {
     let store = InMemoryEventStore::new();
     let admin = Actor::system_admin("wh-mgr");
     let policy = LedgerPolicy::new(Currency::USD);
+
+    let key = StockKey::new(
+        "US01",
+        "US-01",
+        "RAW",
+        "BOLT-M8",
+        StockBucket::Unrestricted,
+        None,
+        None,
+    );
+    let mut rows = Vec::new();
+    let mut observe = || {
+        let ledger = StockLedger::project(&store, &key.company).unwrap();
+        assert_fully_reconciled(&ledger);
+        rows.push([
+            ledger.on_hand(&key),
+            ledger.reserved(&key),
+            ledger.available(&key),
+            ledger.total_fifo_layer_value(),
+            ledger.total_wip_value(),
+            ledger.gl_balance(accounts::COGS),
+        ]);
+    };
 
     // Receipt 1: 10 @ $10
     let gr1 = LedgerService::post_movement(
@@ -893,6 +931,7 @@ fn reservations_negative_stock_guard_and_reversals() {
         ),
     )
     .unwrap();
+    observe();
     // Receipt 2: 10 @ $20
     LedgerService::post_movement(
         &store,
@@ -911,6 +950,7 @@ fn reservations_negative_stock_guard_and_reversals() {
     )
     .unwrap();
 
+    observe();
     // Reserve 12 units for WO-50
     let res = LedgerService::post_movement(
         &store,
@@ -929,6 +969,7 @@ fn reservations_negative_stock_guard_and_reversals() {
     .unwrap();
     assert!(res.journal_entry.is_none());
 
+    observe();
     // Cannot reserve 9 more (only 8 available)
     assert!(matches!(
         LedgerService::post_movement(
@@ -940,6 +981,7 @@ fn reservations_negative_stock_guard_and_reversals() {
         Err(ErpError::Validation(_))
     ));
 
+    observe();
     // Cannot deliver 9 unreserved units when only 8 are available!
     assert!(matches!(
         LedgerService::post_movement(
@@ -951,6 +993,7 @@ fn reservations_negative_stock_guard_and_reversals() {
         Err(ErpError::Validation(_))
     ));
 
+    observe();
     // Unreserve 2 -> reserved=10, available=10
     LedgerService::post_movement(
         &store,
@@ -968,6 +1011,7 @@ fn reservations_negative_stock_guard_and_reversals() {
     )
     .unwrap();
 
+    observe();
     // Issue 10 consuming the reservation (depletes all of Layer 1 @ $10 = $100)
     let iss = LedgerService::post_movement(
         &store,
@@ -987,6 +1031,7 @@ fn reservations_negative_stock_guard_and_reversals() {
     .unwrap();
     assert_eq!(iss.total_value.amount, dec(10000, 2));
 
+    observe();
     // Cannot reverse gr1 because Layer 1 was already consumed!
     assert!(matches!(
         LedgerService::reverse_movement(&store, &admin, gr1.stock_event_id, "too late", d(2026, 8, 6)),
@@ -1004,6 +1049,7 @@ fn reservations_negative_stock_guard_and_reversals() {
     .unwrap();
     assert!(rev.journal_entry.is_some());
 
+    observe();
     // Double-reversal MUST fail!
     assert!(matches!(
         LedgerService::reverse_movement(&store, &admin, iss.stock_event_id, "duplicate", d(2026, 8, 6)),
@@ -1017,15 +1063,6 @@ fn reservations_negative_stock_guard_and_reversals() {
 
     let ledger = StockLedger::project(&store, &CompanyCode::from("US01")).unwrap();
     assert_fully_reconciled(&ledger);
-    let key = StockKey::new(
-        "US01",
-        "US-01",
-        "RAW",
-        "BOLT-M8",
-        StockBucket::Unrestricted,
-        None,
-        None,
-    );
     assert_eq!(ledger.on_hand(&key), Decimal::from(20));
     assert_eq!(ledger.reserved(&key), Decimal::from(10));
     assert_eq!(ledger.available(&key), Decimal::from(10));
@@ -1036,6 +1073,29 @@ fn reservations_negative_stock_guard_and_reversals() {
     assert_eq!(layers[0].remaining_qty, Decimal::from(10));
     assert_eq!(layers[1].unit_cost, dec(2000, 2));
     assert_eq!(layers[1].remaining_qty, Decimal::from(10));
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::unreserve(
+            "US01", "US-01", "RAW", "BOLT-M8", Qty::each(10), d(2026, 8, 7), "WO-50",
+        ),
+    ).unwrap();
+    observe();
+    let shipment = LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::sales_delivery(
+            "US01", "US-01", "RAW", "BOLT-M8", Qty::each(14), d(2026, 8, 8), "SO-9",
+        ),
+    ).unwrap();
+    observe();
+    LedgerService::reverse_movement(
+        &store, &admin, shipment.stock_event_id, "shipment returned", d(2026, 8, 9),
+    ).unwrap();
+    observe();
+    rows
 }
 
 #[test]

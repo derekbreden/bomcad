@@ -1642,6 +1642,7 @@ pub fn compute_cash_basis_balance_sheet(
     }
 
     Ok(BalanceSheet {
+        intercompany: BTreeMap::new(),
         company: ws.company().clone(),
         as_of,
         functional_currency: ccy,
@@ -3682,6 +3683,8 @@ pub fn reverse_journal(
                 "cannot reverse journal entry '{entry_id}' because it is matched to bank statement line '{cleared_ref}'; unmatch that statement line first"
             )));
         }
+        crate::banking::require_receipt_reversible(ws, entry_id, req.date)?;
+        crate::builds_sales::require_deposit_reversible(ws, entry_id, req.date)?;
         let (posted, event) = build_finance_engine(ws)?.prepare_journal_reversal(
             ws.store(), &actor, ws.company(), entry_id, req.date, Some(&req.reason),
         )?;
@@ -4310,6 +4313,19 @@ pub fn reopen_month(
 
 /// Closes an accounting month after verifying balanced Trial Balance and zero bank reconciliation differences.
 pub fn close_month(ws: &BooksWorkspace, req: CloseMonthRequest) -> ErpResult<MonthCloseReport> {
+    ws.store().commit_from_snapshot(
+        || prepare_month_close(ws, &req),
+        |tx, (report, event)| {
+            bomcad_platform_db::TenantDb::commit_close_in_tx(tx, event, &report.checkpoint)?;
+            Ok(report)
+        },
+    )
+}
+
+fn prepare_month_close(
+    ws: &BooksWorkspace,
+    req: &CloseMonthRequest,
+) -> ErpResult<(MonthCloseReport, bomcad_erp_core::EventEnvelope)> {
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.period.close")?;
@@ -4375,17 +4391,18 @@ pub fn close_month(ws: &BooksWorkspace, req: CloseMonthRequest) -> ErpResult<Mon
     }
 
     let engine = build_finance_engine(ws)?;
-    let checkpoint = engine.close_period(ws.store(), &actor, ws.company(), period)?;
+    let (event, checkpoint) = engine.prepare_close(ws.store(), &actor, ws.company(), period)?;
     let stmts = financial_statements(ws, from, to, AccountingBasis::Accrual)?;
 
-    Ok(MonthCloseReport {
+    let report = MonthCloseReport {
         period: period.key(),
         status: PeriodStatus::Closed,
         checkpoint,
         ledger_balanced: stmts.ledger_imbalance.is_zero(),
         bank_reconciliations_verified: verified_recs,
         statements: stmts,
-    })
+    };
+    Ok((report, event))
 }
 
 /// Lists all currently closed fiscal period keys (e.g. `["2025-01", ..., "2025-12"]`) for the

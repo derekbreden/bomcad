@@ -17,6 +17,7 @@
 
 pub mod consolidation;
 pub mod costing;
+mod elimination;
 pub mod fx;
 pub mod gl;
 pub mod payroll;

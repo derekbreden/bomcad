@@ -17,7 +17,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use bomcad_erp_core::{
-    CompanyCode, Currency, ErpResult, EventEnvelope, EventId, JournalEntry, PlantId,
+    CompanyCode, Currency, ErpError, ErpResult, EventEnvelope, EventId, JournalEntry, PlantId,
     UpcasterRegistry,
 };
 
@@ -724,6 +724,7 @@ pub(crate) enum DocumentProjection {
         replace_payload: bool,
     },
     ApplyPayment {
+        doc_kind: &'static str,
         doc_id: String,
         amount: Decimal,
         settled_status: String,
@@ -1126,6 +1127,42 @@ pub(crate) fn extract_stock_deltas(ev: &EventEnvelope) -> Vec<StockPositionDelta
     out
 }
 
+fn subledger_document(event: &str) -> &'static str {
+    if event.starts_with("ap.") { "vendor_bill" } else { "invoice" }
+}
+
+fn settlement_updates(
+    kind: &str,
+    payload: &Value,
+    aggregate_id: &str,
+    reverse: bool,
+) -> Vec<DocumentProjection> {
+    let credit = matches!(kind, "ar.credit_note_applied" | "ap.credit_note_applied");
+    let refund = kind == "ar.credit_note_refunded";
+    let id = get_str(payload, &["target_invoice_id", "invoice_id", "bill_id"])
+        .unwrap_or(aggregate_id);
+    let amount = get_decimal(payload, &["amount", "applied_amount", "credit_amount"])
+        .unwrap_or_default();
+    let amount = if reverse { -amount } else { amount };
+    let status = if refund { "refunded" } else if credit { "credited" } else { "paid" };
+    let doc_kind = subledger_document(kind);
+    let mut changes = vec![DocumentProjection::ApplyPayment {
+        doc_kind,
+        doc_id: id.into(),
+        amount: if refund { -amount } else { amount },
+        settled_status: status.into(),
+    }];
+    if credit && let Some(memo) = get_str(payload, &["credit_note_id"]) {
+        changes.push(DocumentProjection::ApplyPayment {
+            doc_kind,
+            doc_id: memo.into(),
+            amount: -amount,
+            settled_status: "applied".into(),
+        });
+    }
+    changes
+}
+
 pub(crate) fn extract_document_projections(ev: &EventEnvelope) -> Vec<DocumentProjection> {
     let et = ev.event_type.as_str();
     let p = &ev.payload;
@@ -1285,7 +1322,10 @@ pub(crate) fn extract_document_projections(ev: &EventEnvelope) -> Vec<DocumentPr
             let doc_id = get_str(p, &["invoice_id", "id"])
                 .unwrap_or(&ev.aggregate_id)
                 .to_string();
-            let total = get_decimal(p, &["grand_total", "total", "amount", "functional_grand_total"]);
+            let credit = et == "ar.invoice_posted" && get_str(p, &["kind"]) == Some("credit_note");
+            let total = get_decimal(p, &["grand_total", "total", "amount", "functional_grand_total"])
+                .map(|n| if credit { -n } else { n });
+            let status = if credit { "credit_open" } else { "open" };
             let doc_date = get_str(p, &["date", "issue_date", "posting_date"])
                 .map(ToOwned::to_owned)
                 .or_else(|| Some(ev.occurred_at.date_naive().to_string()));
@@ -1295,7 +1335,7 @@ pub(crate) fn extract_document_projections(ev: &EventEnvelope) -> Vec<DocumentPr
                 company,
                 party_id: get_str(p, &["customer_id", "counterparty_id", "party_id"])
                     .map(ToOwned::to_owned),
-                status: Some(get_str(p, &["status"]).unwrap_or("open").to_string()),
+                status: Some(get_str(p, &["status"]).unwrap_or(status).to_string()),
                 doc_date,
                 due_date: get_str(p, &["due_date"]).map(ToOwned::to_owned),
                 total,
@@ -1305,23 +1345,9 @@ pub(crate) fn extract_document_projections(ev: &EventEnvelope) -> Vec<DocumentPr
                 replace_payload: true,
             }]
         }
-        "ar.receipt_posted" | "ar.credit_note_applied" => {
-            let doc_id = get_str(p, &["invoice_id"])
-                .unwrap_or(&ev.aggregate_id)
-                .to_string();
-            let amount = get_decimal(p, &["amount", "applied_amount", "credit_amount"])
-                .unwrap_or(Decimal::ZERO);
-            let settled_status = if et == "ar.credit_note_applied" {
-                "credited".to_string()
-            } else {
-                "paid".to_string()
-            };
-            vec![DocumentProjection::ApplyPayment {
-                doc_id,
-                amount,
-                settled_status,
-            }]
-        }
+        "ar.receipt_posted" | "ar.credit_note_applied" | "ar.credit_note_refunded"
+        | "ap.payment_posted" | "ap.credit_note_applied" =>
+            settlement_updates(et, p, &ev.aggregate_id, false),
         "invoice.paid" | "invoice.voided" => {
             let status = if et == "invoice.paid" { "paid" } else { "voided" };
             let doc_id = get_str(p, &["invoice_id", "id"])
@@ -1389,27 +1415,6 @@ pub(crate) fn extract_document_projections(ev: &EventEnvelope) -> Vec<DocumentPr
                 payload: p.clone(),
                 replace_payload: false,
             }]
-        }
-        "ap.payment_posted" | "ap.credit_note_applied" => {
-            let doc_id = get_str(p, &["target_invoice_id", "invoice_id", "bill_id"])
-                .unwrap_or(&ev.aggregate_id)
-                .to_string();
-            let amount = get_decimal(p, &["amount", "applied_amount", "credit_amount"])
-                .unwrap_or(Decimal::ZERO);
-            let credit = et == "ap.credit_note_applied";
-            let mut updates = vec![DocumentProjection::ApplyPayment {
-                doc_id,
-                amount,
-                settled_status: if credit { "credited" } else { "paid" }.into(),
-            }];
-            if credit && let Some(id) = get_str(p, &["credit_note_id"]) {
-                updates.push(DocumentProjection::ApplyPayment {
-                    doc_id: id.into(),
-                    amount: -amount,
-                    settled_status: "applied".into(),
-                });
-            }
-            updates
         }
         "bill.paid" => {
             let doc_id = get_str(p, &["bill_id", "id"])
@@ -1996,9 +2001,15 @@ pub(crate) fn project_event_in_tx(
         apply_stock_delta_in_tx(tx, &delta, seq)?;
     }
 
-    // 4. Unified Documents
+    // A journal can cover several payments. Its reversal restores each share once,
+    // including when a check also records its own void.
+    if ev.event_type == "journal.reversed"
+        && let Some(entry) = get_str(&ev.payload, &["reverses_entry_id"])
+    {
+        restore_documents(tx, ev.company.as_str(), entry, seq)?;
+    }
     for doc_proj in extract_document_projections(ev) {
-        apply_document_in_tx(tx, doc_proj, seq)?;
+        apply_document_in_tx(tx, doc_proj, ev.company.as_str(), seq)?;
     }
 
     // 5. MRP Planned Orders
@@ -2207,9 +2218,38 @@ fn apply_stock_delta_in_tx(
     Ok(())
 }
 
+fn restore_documents(tx: &Connection, company: &str, entry: &str, seq: u64) -> ErpResult<()> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT event_type, aggregate_id, payload_json FROM events
+         WHERE company = ?1 AND seq < ?2 AND aggregate_type IN ('ap','ar')
+           AND event_type IN ('ap.invoice_posted','ar.invoice_posted','ap.payment_posted',
+             'ar.receipt_posted','ar.credit_note_refunded','ar.credit_note_applied','ap.credit_note_applied')
+           AND json_extract(payload_json, '$.journal_entry_id') = ?3 ORDER BY seq"
+    )?;
+    let mut rows = stmt.query(params![company, seq, entry])?;
+    while let Some(row) = rows.next()? {
+        let kind: String = row.get(0)?;
+        let id: String = row.get(1)?;
+        let payload: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
+        if matches!(kind.as_str(), "ap.invoice_posted" | "ar.invoice_posted") {
+            tx.execute(
+                "UPDATE proj_documents SET balance_str = '0', status = 'voided', updated_seq = ?1
+                 WHERE doc_id = ?2 AND company = ?3 AND doc_kind = ?4",
+                params![seq, get_str(&payload, &["invoice_id"]).unwrap_or(&id), company, subledger_document(&kind)],
+            )?;
+        } else {
+            for update in settlement_updates(&kind, &payload, &id, true) {
+                apply_document_in_tx(tx, update, company, seq)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn apply_document_in_tx(
     tx: &Connection,
     proj: DocumentProjection,
+    company: &str,
     seq: u64,
 ) -> ErpResult<()> {
     match proj {
@@ -2239,8 +2279,8 @@ fn apply_document_in_tx(
             )> = tx
                 .query_row(
                     "SELECT party_id, status, doc_date, due_date, total_str, balance_str, currency, payload_json \
-                     FROM proj_documents WHERE doc_id = ?1",
-                    params![doc_id],
+                     FROM proj_documents WHERE doc_id = ?1 AND company = ?2 AND doc_kind = ?3",
+                    params![doc_id, company, doc_kind],
                     |r| {
                         Ok((
                             r.get(0)?,
@@ -2299,13 +2339,11 @@ fn apply_document_in_tx(
                 }
             };
 
-            tx.execute(
+            let saved = tx.execute(
                 "INSERT INTO proj_documents \
                  (doc_id, doc_kind, company, party_id, status, doc_date, due_date, total_str, balance_str, currency, payload_json, updated_seq) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
-                 ON CONFLICT(doc_id) DO UPDATE SET \
-                    doc_kind = excluded.doc_kind, \
-                    company = excluded.company, \
+                 ON CONFLICT DO UPDATE SET \
                     party_id = excluded.party_id, \
                     status = excluded.status, \
                     doc_date = excluded.doc_date, \
@@ -2314,7 +2352,8 @@ fn apply_document_in_tx(
                     balance_str = excluded.balance_str, \
                     currency = excluded.currency, \
                     payload_json = excluded.payload_json, \
-                    updated_seq = excluded.updated_seq",
+                    updated_seq = excluded.updated_seq \
+                 WHERE company = excluded.company AND doc_kind = excluded.doc_kind",
                 params![
                     doc_id,
                     doc_kind,
@@ -2330,31 +2369,39 @@ fn apply_document_in_tx(
                     seq as i64,
                 ],
             )?;
+            if saved != 1 {
+                return Err(ErpError::Storage(format!("Could not save {doc_kind} {doc_id} for {company}.")));
+            }
         }
         DocumentProjection::ApplyPayment {
+            doc_kind,
             doc_id,
             amount,
             settled_status,
         } => {
-            let existing: Option<String> = tx
+            let existing: Option<(String, String)> = tx
                 .query_row(
-                    "SELECT balance_str FROM proj_documents WHERE doc_id = ?1",
-                    params![doc_id],
-                    |r| r.get(0),
+                    "SELECT balance_str, total_str FROM proj_documents
+                     WHERE doc_id = ?1 AND company = ?2 AND doc_kind = ?3",
+                    params![doc_id, company, doc_kind],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            if let Some(ebal) = existing {
+            if let Some((ebal, total)) = existing {
                 let (new_bal_str, remaining) = sub_decimal_str(&ebal, amount);
-                let next_status = if amount < Decimal::ZERO && remaining < Decimal::ZERO {
-                    "credit_open".to_string()
-                } else if remaining > Decimal::ZERO {
-                    "partially_paid".to_string()
-                } else {
+                let next_status = if remaining.is_zero() {
                     settled_status
+                } else if remaining < Decimal::ZERO {
+                    "credit_open".to_string()
+                } else if total.parse::<Decimal>().ok() == Some(remaining) {
+                    "open".to_string()
+                } else {
+                    "partially_paid".to_string()
                 };
                 tx.execute(
-                    "UPDATE proj_documents SET balance_str = ?1, status = ?2, updated_seq = ?3 WHERE doc_id = ?4",
-                    params![new_bal_str, next_status, seq as i64, doc_id],
+                    "UPDATE proj_documents SET balance_str = ?1, status = ?2, updated_seq = ?3
+                     WHERE doc_id = ?4 AND company = ?5 AND doc_kind = ?6",
+                    params![new_bal_str, next_status, seq as i64, doc_id, company, doc_kind],
                 )?;
             }
         }

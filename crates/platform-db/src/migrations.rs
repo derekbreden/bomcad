@@ -153,7 +153,7 @@ CREATE INDEX IF NOT EXISTS idx_proj_stock_company_part
     ON proj_stock_positions(company, part_id);
 
 CREATE TABLE IF NOT EXISTS proj_documents (
-    doc_id       TEXT    PRIMARY KEY,
+    doc_id       TEXT    NOT NULL,
     doc_kind     TEXT    NOT NULL,
     company      TEXT    NOT NULL,
     party_id     TEXT,
@@ -164,7 +164,8 @@ CREATE TABLE IF NOT EXISTS proj_documents (
     balance_str  TEXT    NOT NULL,
     currency     TEXT    NOT NULL,
     payload_json TEXT    NOT NULL,
-    updated_seq  INTEGER NOT NULL
+    updated_seq  INTEGER NOT NULL,
+    PRIMARY KEY(company, doc_kind, doc_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_proj_documents_company_kind_status

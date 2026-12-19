@@ -17,6 +17,8 @@ use bomcad_finance::{
     RoutingStep, StandardCostRevaluationRequest, SubledgerKind,
 };
 
+mod group;
+
 mod rust_decimal_macros_helper {
     use rust_decimal::Decimal;
     use std::str::FromStr;

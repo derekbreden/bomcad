@@ -181,6 +181,20 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
+    pub fn validate_close(&self, event: &EventEnvelope, previous: u64) -> ErpResult<()> {
+        if event.id != self.cutoff_event_id
+            || event.company != self.company
+            || event.event_type != "period.closed"
+            || event.aggregate_id != self.period.key()
+            || previous.checked_add(1) != Some(self.event_count)
+        {
+            return Err(crate::error::ErpError::Validation(
+                "The books changed before the month closed.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn new(
         company: CompanyCode,
         period: FiscalPeriod,

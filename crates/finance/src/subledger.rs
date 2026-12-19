@@ -1930,6 +1930,17 @@ impl FinanceEngine {
         } else {
             round_ccy(req.amount * cn.booking_fx_rate, fn_ccy).min(-cn.open_functional_amount)
         };
+        self.ensure_subledger_timeline_non_negative(
+            store,
+            &req.company,
+            SubledgerKind::Ar,
+            &cn.invoice_id,
+            true,
+            req.refund_date,
+            req.amount,
+            booked_fn,
+            "refund credit note",
+        )?;
         let cash_account = req
             .cash_account
             .clone()
@@ -2023,6 +2034,21 @@ impl FinanceEngine {
         actor: &Actor,
         receipt: &ArReceiptRequest,
     ) -> ErpResult<SubledgerSettlementPosting> {
+        let je_id = format!("AR-REC-{}", receipt.receipt_id);
+        let versions =
+            SettlementVersions::read(store, ("ar", &receipt.invoice_id), ("journal", &je_id))?;
+        let (posted, events) = self.prepare_ar_receipt(store, actor, receipt)?;
+        versions.append(store, &events)?;
+        Ok(posted)
+    }
+
+    /// The caller commits the receipt and its funding source against the same snapshot.
+    pub fn prepare_ar_receipt(
+        &self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        receipt: &ArReceiptRequest,
+    ) -> ErpResult<(SubledgerSettlementPosting, Vec<EventEnvelope>)> {
         Authorizer::check(actor, Permission::PostJournal, &receipt.company, None)?;
         if receipt.receipt_id.trim().is_empty() {
             return Err(ErpError::Validation("receipt_id must not be empty".into()));
@@ -2037,8 +2063,6 @@ impl FinanceEngine {
         }
 
         let je_id = format!("AR-REC-{}", receipt.receipt_id);
-        let versions =
-            SettlementVersions::read(store, ("ar", &receipt.invoice_id), ("journal", &je_id))?;
 
         // Validate remaining open balance across ALL unreversed settlements regardless of date
         // so backdated receipts cannot double-settle an already settled invoice.
@@ -2378,8 +2402,8 @@ impl FinanceEngine {
                     receipt.receipt_id
                 ))
             })?;
-        let journal = versions.commit(self, store, actor, entry, sub_ev)?;
-        Ok(SubledgerSettlementPosting {
+        let (journal, events) = self.prepare_journal_checked(store, actor, entry, vec![sub_ev])?;
+        let posted = SubledgerSettlementPosting {
             settlement_id: receipt.receipt_id.clone(),
             invoice_id: receipt.invoice_id.clone(),
             subledger: SubledgerKind::Ar,
@@ -2391,7 +2415,8 @@ impl FinanceEngine {
             realized_fx_gain_loss,
             remaining_open_amount,
             remaining_open_functional_amount,
-        })
+        };
+        Ok((posted, events))
     }
 
     /// Lists all open (unpaid / partially paid) AP vendor invoices as of `as_of`.
@@ -2905,7 +2930,7 @@ impl FinanceEngine {
                     if p.journal_entry_id == journal_entry_id {
                         matched_invoice = Some(p);
                     }
-                } else if ev.event_type == settle_ev {
+                } else if ev.event_type == settle_ev || ev.event_type == "ar.credit_note_refunded" {
                     let s: SubledgerSettlementPayload = serde_json::from_value(ev.payload)?;
                     if s.journal_entry_id == journal_entry_id {
                         matched_settlement = Some(s.clone());
@@ -3085,7 +3110,9 @@ impl FinanceEngine {
                         add_delta(&mut timeline, rdate, -p.grand_total, -p.functional_grand_total)?;
                     }
                 }
-            } else if !is_credit_note && ev.event_type == settle_event {
+            } else if (!is_credit_note && ev.event_type == settle_event)
+                || (is_credit_note && ev.event_type == "ar.credit_note_refunded")
+            {
                 let p: SubledgerSettlementPayload = serde_json::from_value(ev.payload)?;
                 if p.invoice_id == invoice_id {
                     add_delta(&mut timeline, p.settlement_date, -p.amount, -p.booked_functional_amount)?;

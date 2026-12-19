@@ -1435,6 +1435,13 @@ pub fn unmatch_statement_line(
     ws: &BooksWorkspace,
     req: UnmatchLineRequest,
 ) -> ErpResult<UnmatchLineResult> {
+    ws.post_events(|| prepare_unmatch(ws, &req))
+}
+
+fn prepare_unmatch(
+    ws: &BooksWorkspace,
+    req: &UnmatchLineRequest,
+) -> ErpResult<(UnmatchLineResult, Vec<EventEnvelope>)> {
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.statements.unmatch")?;
@@ -1468,6 +1475,7 @@ pub fn unmatch_statement_line(
         req.reason.trim().to_string()
     };
 
+    let mut events = Vec::new();
     let mut reversed_journal_id = None;
     if req.reverse_created_journal {
         if !prev_match.created_new_journal {
@@ -1486,7 +1494,7 @@ pub fn unmatch_statement_line(
             })?;
             let rev_date = req.reversal_date.unwrap_or(orig.entry.posting_date);
             let engine = build_finance_engine(ws)?;
-            let rev = engine.reverse_journal_for_company_with_reason(
+            let (rev, event) = engine.prepare_journal_reversal(
                 ws.store(),
                 &actor,
                 ws.company(),
@@ -1494,13 +1502,13 @@ pub fn unmatch_statement_line(
                 rev_date,
                 Some(&reason),
             )?;
+            events.push(event);
             reversed_journal_id = Some(rev.entry.id);
         } else {
             reversed_journal_id = Some(format!("REV-{}", prev_match.journal_entry_id));
         }
     }
 
-    let expected_ver = current_aggregate_version(ws, "books_statement_match", &line.line_id)?;
     let unmatch_payload = StatementUnmatchPayload {
         line_id: line.line_id.clone(),
         account_code: line.account_code.clone(),
@@ -1508,7 +1516,7 @@ pub fn unmatch_statement_line(
         reversed_journal_id: reversed_journal_id.clone(),
         reason: reason.clone(),
     };
-    let mut events = vec![EventEnvelope::new(
+    events.push(EventEnvelope::new(
         ws.company().clone(),
         None,
         &actor.id,
@@ -1517,12 +1525,11 @@ pub fn unmatch_statement_line(
         &line.line_id,
         "books.statement_line_unmatched",
         serde_json::to_value(&unmatch_payload)?,
-    )];
+    ));
 
-    // If this statement line was matched via an Undeposited Funds batch, also release those receipts.
-    if let Some(batch) = load_active_undeposited_batches(ws)?
-        .into_values()
-        .find(|b| b.line_id == line.line_id)
+    if let Some(batch) = deposits_in_use(ws, NaiveDate::MAX)?
+        .into_iter()
+        .find(|b| b.deposit_journal_id == prev_match.journal_entry_id)
     {
         events.push(EventEnvelope::new(
             ws.company().clone(),
@@ -1540,20 +1547,14 @@ pub fn unmatch_statement_line(
         ));
     }
 
-    ws.store().append_expected(
-        "books_statement_match",
-        &line.line_id,
-        expected_ver,
-        &events,
-    )?;
-
-    Ok(UnmatchLineResult {
+    let result = UnmatchLineResult {
         line_id: line.line_id,
         account_code: line.account_code,
         unmatched_journal_id: prev_match.journal_entry_id.clone(),
         reversed_journal_id,
         status: "unmatched".to_string(),
-    })
+    };
+    Ok((result, events))
 }
 
 /// Posts a new GL entry from an unmatched bank/card/LOC line (e.g., `$5.00` Bank Service Fee ->
@@ -1563,6 +1564,13 @@ pub fn create_and_match_from_statement(
     ws: &BooksWorkspace,
     req: CreateFromLineRequest,
 ) -> ErpResult<BankMatchRecord> {
+    ws.post_events(|| prepare_statement_entry(ws, &req))
+}
+
+fn prepare_statement_entry(
+    ws: &BooksWorkspace,
+    req: &CreateFromLineRequest,
+) -> ErpResult<(BankMatchRecord, Vec<EventEnvelope>)> {
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.statements.create_and_match")?;
@@ -1575,14 +1583,14 @@ pub fn create_and_match_from_statement(
     }
     let state = load_statement_state(ws, &line.account_code)?;
     if let Some(prev) = state.matches.get(&line.line_id) {
-        return Ok(BankMatchRecord {
+        return Ok((BankMatchRecord {
             line_id: line.line_id,
             account_code: line.account_code,
             journal_entry_id: prev.journal_entry_id.clone(),
             created_new_journal: prev.created_new_journal,
             duplicate_posting_prevented: true,
             matched_at: chrono::Utc::now(),
-        });
+        }, Vec::new()));
     }
 
     let catalog = load_accounts_catalog(ws)?;
@@ -1664,23 +1672,15 @@ pub fn create_and_match_from_statement(
         serde_json::to_value(&match_payload)?,
     );
     let now = match_ev.recorded_at;
-    let match_ver = current_aggregate_version(ws, "books_statement_match", &line.line_id)?;
-    ws.store().append_expected_all(
-        &[
-            ("journal", &je_id, 0),
-            ("books_statement_match", &line.line_id, match_ver),
-        ],
-        &[je_ev, match_ev],
-    )?;
-
-    Ok(BankMatchRecord {
+    let result = BankMatchRecord {
         line_id: line.line_id,
         account_code: line.account_code,
         journal_entry_id: posted.entry.id,
         created_new_journal: true,
         duplicate_posting_prevented: false,
         matched_at: now,
-    })
+    };
+    Ok((result, vec![je_ev, match_ev]))
 }
 
 /// Posts a multi-line split GL entry across ANY account types (Assets `1500`, Liabilities `2310`/`2500`,
@@ -1690,6 +1690,13 @@ pub fn create_split_and_match_from_statement(
     ws: &BooksWorkspace,
     req: CreateSplitFromLineRequest,
 ) -> ErpResult<BankMatchRecord> {
+    ws.post_events(|| prepare_statement_split(ws, &req))
+}
+
+fn prepare_statement_split(
+    ws: &BooksWorkspace,
+    req: &CreateSplitFromLineRequest,
+) -> ErpResult<(BankMatchRecord, Vec<EventEnvelope>)> {
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.statements.create_split_and_match")?;
@@ -1707,14 +1714,14 @@ pub fn create_split_and_match_from_statement(
     }
     let state = load_statement_state(ws, &line.account_code)?;
     if let Some(prev) = state.matches.get(&line.line_id) {
-        return Ok(BankMatchRecord {
+        return Ok((BankMatchRecord {
             line_id: line.line_id,
             account_code: line.account_code,
             journal_entry_id: prev.journal_entry_id.clone(),
             created_new_journal: prev.created_new_journal,
             duplicate_posting_prevented: true,
             matched_at: chrono::Utc::now(),
-        });
+        }, Vec::new()));
     }
 
     let catalog = load_accounts_catalog(ws)?;
@@ -1841,23 +1848,15 @@ pub fn create_split_and_match_from_statement(
         serde_json::to_value(&match_payload)?,
     );
     let now = match_ev.recorded_at;
-    let match_ver = current_aggregate_version(ws, "books_statement_match", &line.line_id)?;
-    ws.store().append_expected_all(
-        &[
-            ("journal", &je_id, 0),
-            ("books_statement_match", &line.line_id, match_ver),
-        ],
-        &[je_ev, match_ev],
-    )?;
-
-    Ok(BankMatchRecord {
+    let result = BankMatchRecord {
         line_id: line.line_id,
         account_code: line.account_code,
         journal_entry_id: posted.entry.id,
         created_new_journal: true,
         duplicate_posting_prevented: false,
         matched_at: now,
-    })
+    };
+    Ok((result, vec![je_ev, match_ev]))
 }
 
 /// Lists all open (undeposited, unreversed) receipts currently sitting in `1120 Undeposited Funds`
@@ -1874,9 +1873,9 @@ pub fn list_undeposited_receipts(
     );
     let gl_entries = load_account_gl_entries(ws, &uf_code, AccountType::Asset)?;
     let reversed = find_reversed_journal_ids(ws, NaiveDate::MAX)?;
-    let active_batches = load_active_undeposited_batches(ws)?;
+    let active_batches = deposits_in_use(ws, NaiveDate::MAX)?;
     let cleared_receipt_ids: BTreeSet<String> = active_batches
-        .values()
+        .iter()
         .flat_map(|b| b.receipt_journal_ids.iter().cloned())
         .collect();
 
@@ -1915,6 +1914,13 @@ pub fn match_undeposited_batch(
     ws: &BooksWorkspace,
     req: MatchUndepositedBatchRequest,
 ) -> ErpResult<UndepositedBatchMatchResult> {
+    ws.post_events(|| prepare_deposit(ws, &req))
+}
+
+fn prepare_deposit(
+    ws: &BooksWorkspace,
+    req: &MatchUndepositedBatchRequest,
+) -> ErpResult<(UndepositedBatchMatchResult, Vec<EventEnvelope>)> {
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.statements.match_undeposited_batch")?;
@@ -1932,9 +1938,13 @@ pub fn match_undeposited_batch(
         )));
     }
 
-    let active_batches = load_active_undeposited_batches(ws)?;
-    if let Some(prev_batch) = active_batches.values().find(|b| b.line_id == line.line_id) {
-        return Ok(UndepositedBatchMatchResult {
+    let state = load_statement_state(ws, &line.account_code)?;
+    let active_batches = deposits_in_use(ws, line.date)?;
+    if let Some(existing) = state.matches.get(&line.line_id)
+        && let Some(prev_batch) = active_batches.iter()
+            .find(|b| b.deposit_journal_id == existing.journal_entry_id)
+    {
+        return Ok((UndepositedBatchMatchResult {
             batch_id: prev_batch.batch_id.clone(),
             line_id: prev_batch.line_id.clone(),
             bank_account_code: prev_batch.bank_account_code.clone(),
@@ -1943,10 +1953,9 @@ pub fn match_undeposited_batch(
             matched_receipt_journal_ids: prev_batch.receipt_journal_ids.clone(),
             total_amount: prev_batch.total_amount,
             duplicate_posting_prevented: true,
-        });
+        }, Vec::new()));
     }
 
-    let state = load_statement_state(ws, &line.account_code)?;
     if let Some(prev) = state.matches.get(&line.line_id) {
         return Err(ErpError::Validation(format!(
             "statement line '{}' is already matched to journal '{}'",
@@ -2005,6 +2014,13 @@ pub fn match_undeposited_batch(
                     uf_acct.code.as_str()
                 ))
             })?;
+        if found.posting_date > line.date || active_batches.iter().any(|b| {
+            b.receipt_journal_ids.contains(&found.journal_entry_id)
+        }) {
+            return Err(ErpError::Validation(format!(
+                "Receipt '{}' was unavailable on {}.", found.journal_entry_id, line.date
+            )));
+        }
         if !seen_resolved.insert(found.journal_entry_id.clone()) {
             return Err(ErpError::Validation(format!(
                 "duplicate receipt '{}' in undeposited batch match",
@@ -2103,18 +2119,7 @@ pub fn match_undeposited_batch(
     )
     .with_occurred_at(date_to_utc(line.date));
 
-    let match_ver = current_aggregate_version(ws, "books_statement_match", &line.line_id)?;
-    let batch_ver = current_aggregate_version(ws, "books_undeposited_batch", &batch_id)?;
-    ws.store().append_expected_all(
-        &[
-            ("journal", &je_id, 0),
-            ("books_statement_match", &line.line_id, match_ver),
-            ("books_undeposited_batch", &batch_id, batch_ver),
-        ],
-        &[je_ev, match_ev, batch_ev],
-    )?;
-
-    Ok(UndepositedBatchMatchResult {
+    let result = UndepositedBatchMatchResult {
         batch_id,
         line_id: line.line_id,
         bank_account_code: bank_acct.code,
@@ -2123,7 +2128,8 @@ pub fn match_undeposited_batch(
         matched_receipt_journal_ids: resolved_ids,
         total_amount: expected_deposit,
         duplicate_posting_prevented: false,
-    })
+    };
+    Ok((result, vec![je_ev, match_ev, batch_ev]))
 }
 
 /// Creates or updates a deterministic payee auto-categorization rule (substring or regex) mapping
@@ -3805,19 +3811,6 @@ fn find_reversed_and_reversal_journal_ids(
     Ok((reversed, reversals))
 }
 
-fn current_aggregate_version(
-    ws: &BooksWorkspace,
-    aggregate_type: &str,
-    aggregate_id: &str,
-) -> ErpResult<u64> {
-    let events = ws.store().query(&EventFilter {
-        aggregate_type: Some(aggregate_type.to_string()),
-        aggregate_id: Some(aggregate_id.to_string()),
-        ..Default::default()
-    })?;
-    Ok(events.len() as u64)
-}
-
 fn next_available_statement_je_id(ws: &BooksWorkspace, base: &str) -> ErpResult<String> {
     if find_existing_journal(ws, base)?.is_none() {
         return Ok(base.to_string());
@@ -3831,32 +3824,39 @@ fn next_available_statement_je_id(ws: &BooksWorkspace, base: &str) -> ErpResult<
     Ok(format!("{base}-{}", &uuid::Uuid::now_v7().to_string()[..8]))
 }
 
-fn load_active_undeposited_batches(
-    ws: &BooksWorkspace,
-) -> ErpResult<BTreeMap<String, UndepositedBatchPayload>> {
-    let mut events = ws.store().query(&EventFilter {
+/// Removing statement evidence leaves the transfer in the books. A receipt becomes
+/// available again on the date the deposit journal is reversed.
+fn deposits_in_use(ws: &BooksWorkspace, day: NaiveDate) -> ErpResult<Vec<UndepositedBatchPayload>> {
+    let reversed = find_reversed_journal_ids(ws, day)?;
+    let mut active = Vec::new();
+    for event in ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
-        aggregate_type: Some("books_undeposited_batch".to_string()),
+        aggregate_type: Some("books_undeposited_batch".into()),
+        event_type: Some("books.undeposited_batch_matched".into()),
         ..Default::default()
-    })?;
-    events.sort_by_key(|ev| ev.seq);
-    let mut active = BTreeMap::new();
-    for ev in events {
-        match ev.event_type.as_str() {
-            "books.undeposited_batch_matched" => {
-                if let Ok(b) = serde_json::from_value::<UndepositedBatchPayload>(ev.payload) {
-                    active.insert(b.batch_id.clone(), b);
-                }
-            }
-            "books.undeposited_batch_unmatched" => {
-                if let Some(bid) = ev.payload.get("batch_id").and_then(|v| v.as_str()) {
-                    active.remove(bid);
-                }
-            }
-            _ => {}
+    })? {
+        let batch: UndepositedBatchPayload = serde_json::from_value(event.payload)?;
+        if !reversed.contains(&batch.deposit_journal_id) {
+            active.push(batch);
         }
     }
     Ok(active)
+}
+
+pub(crate) fn require_receipt_reversible(
+    ws: &BooksWorkspace,
+    entry: &str,
+    day: NaiveDate,
+) -> ErpResult<()> {
+    if let Some(batch) = deposits_in_use(ws, day)?.iter()
+        .find(|b| b.receipt_journal_ids.iter().any(|id| id == entry))
+    {
+        return Err(ErpError::Validation(format!(
+            "Reverse deposit '{}' on or before {day} before reversing this receipt.",
+            batch.deposit_journal_id
+        )));
+    }
+    Ok(())
 }
 
 struct StatementState {

@@ -122,6 +122,13 @@ pub trait EventStore: Send + Sync {
     fn get(&self, id: EventId) -> ErpResult<Option<EventEnvelope>>;
     fn latest_seq(&self) -> ErpResult<u64>;
     fn save_checkpoint(&self, cp: &Checkpoint) -> ErpResult<()>;
+
+    /// Stores with transactional checkpoints save the period boundary and balances together.
+    fn commit_close(&self, event: EventEnvelope, cp: &Checkpoint) -> ErpResult<()> {
+        self.append(&[event])?;
+        self.save_checkpoint(cp)
+    }
+
     fn latest_checkpoint(&self, company: &CompanyCode) -> ErpResult<Option<Checkpoint>>;
 
     /// Full ordered read-only snapshot, from which what-if simulations branch.
@@ -144,6 +151,24 @@ struct MemInner {
     events: Vec<EventEnvelope>,
     seen: BTreeSet<EventId>,
     checkpoints: Vec<Checkpoint>,
+}
+
+impl MemInner {
+    fn append(&mut self, events: &[EventEnvelope]) -> Vec<EventEnvelope> {
+        let mut appended = Vec::with_capacity(events.len());
+        for ev in events {
+            if self.seen.contains(&ev.id) {
+                continue;
+            }
+            let mut e = ev.clone();
+            let seq = (self.events.len() as u64) + 1;
+            e.seq = Some(seq);
+            self.seen.insert(e.id);
+            self.events.push(e.clone());
+            appended.push(e);
+        }
+        appended
+    }
 }
 
 impl InMemoryEventStore {
@@ -213,19 +238,7 @@ impl EventStore for InMemoryEventStore {
                 .count() as u64;
             check_version(kind, id, version, actual)?;
         }
-        let mut appended = Vec::with_capacity(events.len());
-        for ev in events {
-            if g.seen.contains(&ev.id) {
-                continue;
-            }
-            let mut e = ev.clone();
-            let seq = (g.events.len() as u64) + 1;
-            e.seq = Some(seq);
-            g.seen.insert(e.id);
-            g.events.push(e.clone());
-            appended.push(e);
-        }
-        Ok(appended)
+        Ok(g.append(events))
     }
 
     fn query(&self, filter: &EventFilter) -> ErpResult<Vec<EventEnvelope>> {
@@ -259,6 +272,17 @@ impl EventStore for InMemoryEventStore {
             .read()
             .map_err(|e| ErpError::Storage(e.to_string()))?;
         Ok(g.events.len() as u64)
+    }
+
+    fn commit_close(&self, event: EventEnvelope, cp: &Checkpoint) -> ErpResult<()> {
+        let mut g = self.inner.write().map_err(|e| ErpError::Storage(e.to_string()))?;
+        let previous = g.events.iter().filter(|e| e.company == event.company).count();
+        cp.validate_close(&event, previous as u64)?;
+        if g.append(&[event]).is_empty() {
+            return Err(ErpError::Storage("Could not save the period close.".into()));
+        }
+        g.checkpoints.push(cp.clone());
+        Ok(())
     }
 
     fn save_checkpoint(&self, cp: &Checkpoint) -> ErpResult<()> {

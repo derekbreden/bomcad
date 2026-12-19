@@ -425,6 +425,45 @@ impl TenantDb {
         self.with_writer_tx(|tx| rebuild_all_projections_in_tx(tx, &self.upcasters))
     }
 
+    pub fn commit_close_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        event: EventEnvelope,
+        cp: &Checkpoint,
+    ) -> ErpResult<()> {
+        let count: u64 = tx.query_row(
+            "SELECT COUNT(*) FROM events WHERE company = ?1",
+            [event.company.as_str()],
+            |r| r.get(0),
+        )?;
+        cp.validate_close(&event, count)?;
+        if Self::append_events_in_tx(tx, &[event])?.len() != 1 {
+            return Err(ErpError::Storage("Could not save the period close.".into()));
+        }
+        Self::save_checkpoint_in_tx(tx, cp)
+    }
+
+    fn save_checkpoint_in_tx(tx: &rusqlite::Transaction<'_>, cp: &Checkpoint) -> ErpResult<()> {
+        let state_json = serde_json::to_string(&cp.state_json)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO checkpoints( \
+                company, period_year, period_num, cutoff_event_id, cutoff_occurred_at, \
+                event_count, state_hash, state_json, created_at \
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                cp.company.as_str(),
+                cp.period.year,
+                cp.period.period,
+                cp.cutoff_event_id.to_string(),
+                cp.cutoff_occurred_at.to_rfc3339(),
+                cp.event_count as i64,
+                cp.state_hash,
+                state_json,
+                cp.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Checks all stream versions before writing the events alongside other changes in this transaction.
     pub fn append_expected_in_tx(
         tx: &rusqlite::Transaction<'_>,
@@ -461,6 +500,12 @@ impl TenantDb {
             let Some(seq) = insert_event_row(tx, ev)? else {
                 continue;
             };
+            if matches!(ev.event_type.as_str(), "journal.posted" | "journal.reversed")
+                && let Some(period) = ev.payload.get("period")
+                && let Ok(period) = serde_json::from_value::<FiscalPeriod>(period.clone())
+            {
+                check_open_period(tx, &ev.company, period)?;
+            }
             project_event_in_tx(tx, ev, seq)?;
             let mut ret = ev.clone();
             ret.seq = Some(seq);
@@ -1198,27 +1243,11 @@ impl EventStore for TenantDb {
     }
 
     fn save_checkpoint(&self, cp: &Checkpoint) -> ErpResult<()> {
-        let state_json = serde_json::to_string(&cp.state_json)?;
-        self.with_writer_tx(|tx| {
-            tx.execute(
-                "INSERT OR REPLACE INTO checkpoints( \
-                    company, period_year, period_num, cutoff_event_id, cutoff_occurred_at, \
-                    event_count, state_hash, state_json, created_at \
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    cp.company.as_str(),
-                    cp.period.year,
-                    cp.period.period,
-                    cp.cutoff_event_id.to_string(),
-                    cp.cutoff_occurred_at.to_rfc3339(),
-                    cp.event_count as i64,
-                    cp.state_hash,
-                    state_json,
-                    cp.created_at.to_rfc3339(),
-                ],
-            )?;
-            Ok(())
-        })
+        self.with_writer_tx(|tx| Self::save_checkpoint_in_tx(tx, cp))
+    }
+
+    fn commit_close(&self, event: EventEnvelope, cp: &Checkpoint) -> ErpResult<()> {
+        self.with_writer_tx(|tx| Self::commit_close_in_tx(tx, event, cp))
     }
 
     fn latest_checkpoint(&self, company: &CompanyCode) -> ErpResult<Option<Checkpoint>> {
@@ -1293,6 +1322,32 @@ fn configure_reader_pragmas(conn: &Connection) -> ErpResult<()> {
          PRAGMA temp_store = MEMORY;
          PRAGMA cache_size = -8000;",
     )?;
+    Ok(())
+}
+
+/// A journal prepared by another connection can arrive after month close.
+/// A deliberate reopening supersedes the lock. Historical imports replay separately.
+fn check_open_period(tx: &Connection, company: &CompanyCode, period: FiscalPeriod) -> ErpResult<()> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT aggregate_id FROM events
+         WHERE company = ?1 AND aggregate_type = 'period' AND aggregate_id BETWEEN ?2 AND ?3
+           AND event_type IN ('period.closed', 'period.reopened')
+         GROUP BY aggregate_id
+         HAVING MAX(CASE WHEN event_type = 'period.closed' THEN seq ELSE 0 END)
+              > MAX(CASE WHEN event_type = 'period.reopened' THEN seq ELSE 0 END)
+         LIMIT 1",
+    )?;
+    let last = if period.period == 12 {
+        FiscalPeriod { period: 16, ..period }
+    } else {
+        period
+    };
+    let closed = stmt
+        .query_row(params![company.as_str(), period.key(), last.key()], |r| r.get::<_, String>(0))
+        .optional()?;
+    if let Some(period) = closed {
+        return Err(ErpError::ClosedPeriod { company: company.to_string(), period });
+    }
     Ok(())
 }
 

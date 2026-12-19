@@ -141,12 +141,23 @@ pub struct IncomeStatement {
     pub account_sections: BTreeMap<AccountCode, String>,
 }
 
+/// Signed functional balances owed by and to one trading partner.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntercompanyBalance {
+    #[serde(with = "rust_decimal::serde::str")]
+    pub receivable: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub payable: Decimal,
+}
+
 /// Entity Balance Sheet as of a cutoff date asserting `total_assets == total_liabilities + total_equity`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BalanceSheet {
     pub company: CompanyCode,
     pub as_of: NaiveDate,
     pub functional_currency: Currency,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub intercompany: BTreeMap<CompanyCode, IntercompanyBalance>,
     /// Asset & ContraAsset accounts signed as `Dr - Cr`.
     pub assets: BTreeMap<AccountCode, Decimal>,
     #[serde(with = "rust_decimal::serde::str")]
@@ -207,6 +218,7 @@ impl BalanceSheet {
             company,
             as_of,
             functional_currency,
+            intercompany: BTreeMap::new(),
             assets: BTreeMap::new(),
             total_assets: Decimal::ZERO,
             liabilities: BTreeMap::new(),
@@ -709,6 +721,19 @@ impl FinanceEngine {
         ledger: &str,
         fiscal_year_start_month: u32,
     ) -> ErpResult<TrialBalance> {
+        self.trial_balance_with_partners(store, company, as_of, ledger, fiscal_year_start_month)
+            .map(|(tb, _)| tb)
+    }
+
+    fn trial_balance_with_partners(
+        &self,
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        as_of: NaiveDate,
+        ledger: &str,
+        fiscal_year_start_month: u32,
+    ) -> ErpResult<(TrialBalance, BTreeMap<CompanyCode, IntercompanyBalance>)> {
+        let mut partners = BTreeMap::<CompanyCode, IntercompanyBalance>::new();
         let entries = self.load_journal_entries_for_ledger(store, company, ledger)?;
         let filtered: Vec<_> = entries
             .into_iter()
@@ -727,6 +752,17 @@ impl FinanceEngine {
         for entry in &filtered {
             let is_prior_fy = entry.posting_date < fy_start;
             for line in &entry.lines {
+                let code = sap_alpha_strip(line.account.as_str());
+                if matches!(code, accounts::INTERCOMPANY_RECEIVABLE | accounts::INTERCOMPANY_PAYABLE)
+                    && let Some(partner) = crate::consolidation::trading_partner(line)
+                {
+                    let balance = partners.entry(CompanyCode::new(partner)).or_default();
+                    if code == accounts::INTERCOMPANY_RECEIVABLE {
+                        balance.receivable += line.functional_debit - line.functional_credit;
+                    } else {
+                        balance.payable += line.functional_credit - line.functional_debit;
+                    }
+                }
                 if is_prior_fy
                     && matches!(
                         self.coa.classify(&line.account),
@@ -814,7 +850,7 @@ impl FinanceEngine {
             });
         }
 
-        Ok(TrialBalance {
+        let trial = TrialBalance {
             company: company.clone(),
             as_of,
             functional_currency,
@@ -824,7 +860,8 @@ impl FinanceEngine {
             total_net_debits,
             total_net_credits,
             is_balanced: true,
-        })
+        };
+        Ok((trial, partners))
     }
 
     /// Generates the period Income Statement (P&L) for `[from, to]` on leading ledger `"0L"`.
@@ -950,7 +987,7 @@ impl FinanceEngine {
         ledger: &str,
         fiscal_year_start_month: u32,
     ) -> ErpResult<BalanceSheet> {
-        let tb = self.trial_balance_for_ledger_with_fy_start(
+        let (tb, intercompany) = self.trial_balance_with_partners(
             store,
             company,
             as_of,
@@ -1012,6 +1049,7 @@ impl FinanceEngine {
             company: company.clone(),
             as_of,
             functional_currency: tb.functional_currency,
+            intercompany,
             assets,
             total_assets,
             liabilities,

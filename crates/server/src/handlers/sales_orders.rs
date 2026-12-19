@@ -358,6 +358,7 @@ impl_object_schema!(DeliveryInvoice, "DeliveryInvoice", {
     "ship_to_postal_code": String => opt,
     "ship_to_country": String => opt,
     "deposit_credit_applied": String => opt,
+    "deposit_id": String => opt,
 });
 
 impl_object_schema!(LineBilling, "OrderLineBilling", {

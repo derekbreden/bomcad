@@ -1,5 +1,56 @@
 # Verifying business rules
 
+## Guarantees
+
+One $60 deposit on a $200 repair leaves **$140 due and $0 available**.
+Checking only the invoice misses half the rule. The clerk taking the next
+payment must see the same result from the deposit record.
+
+**Lean** proves rules about independent models. **Verus** checks selected
+functions compiled into Bomcad. **Tests** compare observable results for
+specific histories. A blank proof entry (—) means there is no direct proof
+of that kind for the rule.
+
+| Decision | Lean model | Production Rust verified by Verus | Evidence and limits |
+| --- | --- | --- | --- |
+| Which line gets the last penny or unit? | — | Integer allocation and reconciliation | [Planning and costs](#planning-and-cost-allocations) depend on weights, ranking and decimal conversion supplied by callers. |
+| Can this check be voided? | [Check histories](Checks.lean) preserve bank and bill balances. | Void decision and order of entries in the posting | [Check tests](#check-lifecycle) exercise competing writers and interrupted postings. |
+| How much of a vendor bill or credit remains? | [Payables](Payables.lean) bound spending and preserve net debt. | — | [74 steps](#vendor-bills-credits-and-partial-payments) compare saved balances and rebuilt documents. |
+| What was owed before the correction? | [Accounting](Accounting.lean) cancels a posting only on and after its reversal date. | — | [37 daily reports](../crates/books/src/accounting.rs) cross a month close and reopen the database before comparing. |
+| Can the customer use this payment again? | Applying a credit preserves net debt. Spending a full advance exhausts it. | — | [Books](../crates/books/src/accounting.rs) tests ownership, partial use, refunds, retries, reversals and stale invoice drafts. Identities and dates come from stored records. |
+| Which receipts are still waiting for the bank? | A deposit moves pending cash into the bank. One-to-one matches preserve distinct lines and entries. | — | [Bank tests](../crates/books/src/accounting.rs) race two deposits and interrupt unmatching. Splits and batches lie outside the one-to-one theorem. |
+| Can a late entry change a closed month? | Rejecting entries through the cutoff preserves earlier statements. | [Period transitions and permission to post](../crates/erp-core/src/calendar/period.rs) | [SQLite](../crates/platform-db/src/sqlite_pool.rs) checks the close at write time. Tests interrupt saving the closing balances and try a stale reversal. |
+| What can the warehouse promise? | [Operations](Operations.lean) bounds whole units held, sold and issued. Two FIFO layers conserve cost. | — | [11 stock moves](../crates/ledger/tests/ledger_tests.rs) include a rejected reservation, return and reversal. Arbitrary layers and fractional quantities remain outside this model. |
+| How much can we bill or collect? | Ordered, filled and billed quantities obey strict matching or an explicit advance limit. Payment cannot exceed the amount due. | — | [Purchasing](../crates/procure/tests/procurement_engine.rs) tries to bill beyond receipts. [Sales](../crates/sales/tests/multi_plant_atp_and_sd.rs) follows shipment, tax, cost and two receipts. Price and tax rules are inputs. |
+| Where did the work order cost go? | Material, labor and machine cost equal finished goods, scrap and variance. | — | [One completed job](../crates/ops/tests/ops_lifecycle.rs) checks nine good units, one scrapped and zero work in progress. Rates and quantities are inputs. |
+| What exchange gain remains after collection? | [Group](Group.lean) reconciles cash, carrying value and exchange gains through revaluation and settlement. | — | [Four positions](../crates/finance/tests/group/mod.rs) compare a euro invoice in dollars. The model takes rounded amounts and rates as given. |
+| Which intercompany balances cancel? | Only reciprocal partners offset. The smaller magnitude bounds the adjustment, including credit notes. | [Choosing the signed amount](../crates/finance/src/elimination.rs) given the three comparisons | [50 three-company examples](../crates/finance/tests/group/mod.rs) compare the balance sheet and income statement. Partner identification, decimal comparisons and translation are tested separately. |
+
+The accounting, stock and group examples illustrate the limits of a balanced total.
+
+- Applying $40 of the repair deposit leaves $20 on that payment and $160 due.
+  A separate $100 build deposit stays intact. Reversing the application restores
+  $40 on the repair deposit from the reversal date.
+- Two companies can both issue invoice 108. One can also receive vendor bill
+  108. The [document list](../crates/platform-db/src/lib.rs) keeps the three
+  balances separate through a payment, a receipt and a rebuild.
+- A job costs $980. Its nine finished units carry $900, scrap carries $100
+  and a $20 favorable variance accounts for the difference.
+- A €100 invoice opens at $110 and is revalued at $114. Collecting €40 at
+  $1.15 and €60 at $1.08 brings in $110.80. The final realized gain is $0.80
+  and the unrealized gain is zero.
+- If A bills B $100 and C owes A $100, the two entries stay open.
+  A combined balance sheet with exactly two companies infers the other
+  company for a sheet with no partner detail. With three or more companies,
+  unassigned amounts stay open.
+
+The transaction models assume that each accepted transaction has one durable outcome.
+Tests inject write failures, race separate connections, reopen temporary
+databases and rebuild projections for selected paths. Crash recovery, network
+delivery and equivalence of every Rust path to the models remain unproved.
+SQLite and the in-memory store save the period boundary and checkpoint
+together. The file event store writes them separately.
+
 ## Run the proofs
 
 Use [Verus](https://github.com/verus-lang/verus/releases) `0.2026.12.13.c2ee748`
@@ -7,13 +58,22 @@ with Rust `1.100.1` installed through rustup and [Lean](https://github.com/leanp
 Run the proofs from the repository root.
 
 ```sh
-lean -DwarningAsError=true proofs/Payables.lean
-lean -DwarningAsError=true proofs/Checks.lean
+for model in proofs/*.lean; do lean -DwarningAsError=true "$model" || exit 1; done
 verus --no-cheating --edition=2024 --crate-type=lib proofs/lib.rs
+cargo test --locked -p bomcad-books -p bomcad-finance -p bomcad-ledger \
+  -p bomcad-procure -p bomcad-sales -p bomcad-ops agrees_with_lean -- --ignored --nocapture
 ```
 
 Verification runs on demand. Cargo omits the proof annotations and uses the
-usual Rust toolchain.
+usual Rust toolchain. The seven comparison tests run Lean to generate the
+expected results. Run the database and workflow tests separately.
+
+```sh
+cargo test --locked -p bomcad-books -p bomcad-finance -p bomcad-platform-db \
+  -p bomcad-ledger -p bomcad-procure -p bomcad-sales -p bomcad-mes \
+  -p bomcad-erp-core -p bomcad-ops -p bomcad-mrp -p bomcad-sap-bridge
+cargo test --locked -p bomcad-server --test finance_routes_tests
+```
 
 ## Vendor bills, credits and partial payments
 

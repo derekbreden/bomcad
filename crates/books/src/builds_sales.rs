@@ -426,6 +426,8 @@ pub struct CreateInvoiceV4Request {
     pub nexus_states: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payment_link_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deposit_id: Option<String>,
     /// Optional customer deposit credit applied on creation (`Dr 2400 Deferred Revenue / Cr 1200 AR`).
     #[serde(default, deserialize_with = "de_opt_decimal_flex")]
     pub deposit_credit_applied: Option<Decimal>,
@@ -463,6 +465,7 @@ impl From<CreateInvoiceV3Request> for CreateInvoiceV4Request {
             exemption_certificate_id: r.exemption_certificate_id,
             nexus_states: r.nexus_states,
             payment_link_url: r.payment_link_url,
+            deposit_id: None,
             deposit_credit_applied: None,
             deferred_revenue_account: None,
             sign_off: r.sign_off,
@@ -967,59 +970,117 @@ pub fn create_customer_invoice_v4(
     {
         return Err(ErpError::Validation(format!("Make the invoice from estimate {id}.")));
     }
-    let (invoice, events) = prepare_customer_invoice(ws, &actor, req)?;
-    if events.is_empty() {
-        return Ok(invoice);
+    let prepared = prepare_customer_invoice(ws, &actor, req, None)?;
+    if !prepared.events.is_empty() {
+        ws.store().append_expected_all(&prepared.claims(), &prepared.events)?;
     }
-    let expected = [
-        ("books_invoice", invoice.invoice_id.as_str(), 0),
-        ("ar", invoice.invoice_id.as_str(), 0),
-        ("journal", invoice.journal_entry_id.as_str(), 0),
-    ];
-    ws.store().append_expected_all(&expected, &events)?;
-    Ok(invoice)
+    Ok(prepared.invoice)
 }
 
-/// Prepare the invoice and any deposit application for one commit with the originating delivery.
+pub struct PreparedInvoice {
+    pub invoice: BooksInvoice,
+    pub events: Vec<EventEnvelope>,
+    deposit_claims: Vec<(&'static str, String, u64)>,
+}
+
+impl PreparedInvoice {
+    pub fn claims(&self) -> Vec<(&str, &str, u64)> {
+        let mut claims = vec![
+            ("books_invoice", self.invoice.invoice_id.as_str(), 0),
+            ("ar", self.invoice.invoice_id.as_str(), 0),
+            ("journal", self.invoice.journal_entry_id.as_str(), 0),
+        ];
+        claims.extend(self.deposit_claims.iter().map(|(kind, id, version)| (*kind, id.as_str(), *version)));
+        claims
+    }
+}
+
+/// The invoice, its funding and the originating delivery share one commit.
 pub fn prepare_customer_invoice(
     ws: &BooksWorkspace,
-    actor: &bomcad_erp_core::Actor,
+    actor: &Actor,
     req: CreateInvoiceV4Request,
-) -> ErpResult<(BooksInvoice, Vec<EventEnvelope>)> {
+    order: Option<&str>,
+) -> ErpResult<PreparedInvoice> {
     let prior = list_customer_invoices(ws, NaiveDate::MAX)?.invoices;
-    let PreparedInvoice { invoice, mut events, deferred_acct } =
-        prepare_invoice(ws, actor, req, None, &prior)?;
-    if let Some(account) = deferred_acct {
-        let staged = bomcad_erp_core::InMemoryEventStore::fork_from(ws.store())?;
-        let start = staged.latest_seq()?;
-        staged.append(&events)?;
-        build_finance_engine(ws)?.post_ar_receipt(
-            &staged,
-            actor,
-            &ArReceiptRequest {
-                receipt_id: format!("INVDEP-{}", invoice.invoice_id),
-                company: ws.company().clone(),
-                invoice_id: invoice.invoice_id.clone(),
-                receipt_date: invoice.date,
-                amount: invoice.deposit_credit_applied,
-                currency: ws.currency(),
-                fx_rate_to_functional: Decimal::ONE,
-                cash_account: Some(account),
-                reference: format!("Customer deposit credit applied to invoice {}", invoice.invoice_id),
-            },
-        )?;
-        events = staged.query(&EventFilter {
-            since_seq: Some(start),
-            ..Default::default()
-        })?;
+    let deposit = req.deposit_id.clone();
+    let account = req.deferred_revenue_account.clone();
+    let mut prepared = prepare_invoice(ws, actor, req, None, &prior)?;
+    let invoice = &prepared.invoice;
+    if invoice.deposit_credit_applied.is_zero() {
+        return Ok(prepared);
     }
-    Ok((invoice, events))
-}
-
-struct PreparedInvoice {
-    invoice: BooksInvoice,
-    events: Vec<EventEnvelope>,
-    deferred_acct: Option<AccountCode>,
+    let requested = deposit.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let receipt_id = format!("INVDEP-{}", invoice.invoice_id);
+    if prepared.events.is_empty() {
+        if let Some(id) = requested
+            && !list_customer_deposits(ws)?.iter().any(|d| d.deposit_id == id &&
+                d.recognitions.iter().any(|r| r.journal_entry_id == format!("AR-REC-{receipt_id}")))
+        {
+            return Err(ErpError::Validation("This invoice used a different deposit.".into()));
+        }
+        return Ok(prepared);
+    }
+    let eligible = |d: &CustomerDepositRecord| {
+        d.customer_id == invoice.customer_id && d.date <= invoice.date
+            && d.remaining_amount > Decimal::ZERO
+            && requested.is_none_or(|id| d.deposit_id == id)
+            && account.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                .is_none_or(|a| d.deferred_revenue_account.as_str() == a)
+            && d.reference_order_id.as_deref().is_none_or(|id|
+                order.map_or(requested.is_some(), |origin| id == origin))
+    };
+    let mut candidates = list_customer_deposits(ws)?.into_iter().filter(eligible);
+    let Some(dep) = candidates.next() else {
+        return Err(ErpError::Validation("Choose an available deposit for this customer and date.".into()));
+    };
+    if candidates.next().is_some() {
+        return Err(ErpError::Validation("Choose which deposit to apply to this invoice.".into()));
+    }
+    let stream = "books_customer_deposit";
+    let version = ws.store().query(&EventFilter {
+        aggregate_type: Some(stream.into()),
+        aggregate_id: Some(dep.deposit_id.clone()),
+        ..Default::default()
+    })?.len() as u64;
+    if invoice.deposit_credit_applied > available_deposit(ws, &dep, invoice.date)? {
+        return Err(ErpError::Validation("Check the amount left on this deposit.".into()));
+    }
+    prepared.deposit_claims = vec![
+        (stream, dep.deposit_id.clone(), version),
+        ("journal", format!("REV-{}", dep.journal_entry_id), 0),
+        ("journal", format!("AR-REC-{receipt_id}"), 0),
+    ];
+    let staged = bomcad_erp_core::InMemoryEventStore::fork_from(ws.store())?;
+    staged.append(&prepared.events)?;
+    let memo = format!("Deposit {} applied to invoice {}", dep.deposit_id, invoice.invoice_id);
+    let (payment, events) = build_finance_engine(ws)?.prepare_ar_receipt(
+        &staged,
+        actor,
+        &ArReceiptRequest {
+            receipt_id: receipt_id.clone(),
+            company: ws.company().clone(),
+            invoice_id: invoice.invoice_id.clone(),
+            receipt_date: invoice.date,
+            amount: invoice.deposit_credit_applied,
+            currency: ws.currency(),
+            fx_rate_to_functional: Decimal::ONE,
+            cash_account: Some(dep.deferred_revenue_account),
+            reference: memo.clone(),
+        },
+    )?;
+    prepared.events.extend(events);
+    prepared.events.push(recognition_event(ws, actor, &CustomerDepositRecognitionRecord {
+        recognition_id: receipt_id,
+        deposit_id: dep.deposit_id,
+        date: invoice.date,
+        amount: invoice.deposit_credit_applied,
+        offset_account: AccountCode::from(accounts::ACCOUNTS_RECEIVABLE),
+        applied_invoice_id: Some(invoice.invoice_id.clone()),
+        memo,
+        journal_entry_id: payment.journal.entry.id,
+    })?);
+    Ok(prepared)
 }
 
 fn prepare_invoice(
@@ -1312,50 +1373,6 @@ fn prepare_invoice(
             "deposit_credit_applied ({deposit_credit}) cannot exceed invoice grand_total ({grand_total})"
         )));
     }
-    let deferred_acct = if deposit_credit > Decimal::ZERO {
-        let acct_code = match req
-            .deferred_revenue_account
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(c) => {
-                let ac = AccountCode::from(c);
-                if catalog.contains_key(&ac) {
-                    require_active_account(&catalog, c)?.code
-                } else if c == small_biz_accounts::DEFERRED_REVENUE {
-                    ac
-                } else {
-                    require_active_account(&catalog, c)?.code
-                }
-            }
-            None => resolve_account_by_role(
-                ws,
-                AccountRole::DeferredRevenue,
-                small_biz_accounts::DEFERRED_REVENUE,
-            )?,
-        };
-        if !catalog.contains_key(&acct_code) {
-            create_account(
-                ws,
-                CreateAccountV2Request {
-                    code: acct_code.as_str().to_string(),
-                    name: "Customer Deposits / Deferred Revenue".to_string(),
-                    account_type: AccountType::Liability,
-                    role: AccountRole::DeferredRevenue,
-                    parent_code: None,
-                    tax_line_hint: Some(
-                        "Balance Sheet Current Liability — Unearned Revenue".to_string(),
-                    ),
-                    sign_off: req.sign_off.clone(),
-                },
-            )?;
-        }
-        Some(acct_code)
-    } else {
-        None
-    };
-
     let due_date = req
         .due_date
         .unwrap_or_else(|| req.date + chrono::Duration::days(30));
@@ -1389,7 +1406,7 @@ fn prepare_invoice(
             && existing.customer_po == req.customer_po
             && existing.deposit_credit_applied == deposit_credit
         {
-            return Ok(PreparedInvoice { invoice: existing.clone(), events: Vec::new(), deferred_acct: None });
+            return Ok(PreparedInvoice { invoice: existing.clone(), events: Vec::new(), deposit_claims: Vec::new() });
         }
         return Err(ErpError::Validation(format!(
             "invoice '{inv_id}' already exists with different billing details"
@@ -1591,7 +1608,7 @@ fn prepare_invoice(
         activity: Vec::new(),
         deposit_credit_applied: deposit_credit,
     };
-    Ok(PreparedInvoice { invoice, events: batch, deferred_acct })
+    Ok(PreparedInvoice { invoice, events: batch, deposit_claims: Vec::new() })
 }
 
 /// Attaches a verified live payment processor checkout URL to an open customer invoice.
@@ -1671,6 +1688,13 @@ pub fn record_customer_payment(
     req: impl Into<RecordCustomerPaymentV2Request>,
 ) -> ErpResult<SubledgerSettlementPosting> {
     let req = req.into();
+    ws.post_events(|| prepare_customer_payment(ws, &req))
+}
+
+fn prepare_customer_payment(
+    ws: &BooksWorkspace,
+    req: &RecordCustomerPaymentV2Request,
+) -> ErpResult<(SubledgerSettlementPosting, Vec<EventEnvelope>)> {
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.payments.collect")?;
@@ -1700,8 +1724,7 @@ pub fn record_customer_payment(
     };
     let inv_id_trim = req.invoice_id.trim();
 
-    // Strict idempotency check: verify EVERY parameter matches original `ar.receipt_posted` event
-    // and return the real original `subledger_event_id` & booked values; reject reuse on a different invoice/amount/date/account!
+    let tip_je_id = format!("AR-TIP-{pay_id}");
     if let Some(existing_je) = find_existing_journal(ws, &je_id)? {
         let ar_events = ws.store().query(&EventFilter {
             company: Some(ws.company().clone()),
@@ -1763,7 +1786,12 @@ pub fn record_customer_payment(
             .map(|l| l.account.as_str())
             .unwrap_or("");
 
+        let existing_tip = find_existing_journal(ws, &tip_je_id)?;
+        let original_tip = existing_tip.as_ref().and_then(|j| {
+            j.entry.lines.iter().find(|l| l.credit > Decimal::ZERO)
+        });
         if orig_invoice_id != inv_id_trim
+            || original_tip.map(|l| (&l.account, l.credit)) != tip_acct.as_ref().map(|a| (a, tip_amt))
             || orig_date != Some(req.date)
             || orig_amount != req_amt
             || orig_debit_acct != dest_acct.code.as_str()
@@ -1784,7 +1812,7 @@ pub fn record_customer_payment(
         let (rem_amt, rem_fn) = open_item
             .map(|i| (i.open_amount, i.open_functional_amount))
             .unwrap_or((Decimal::ZERO, Decimal::ZERO));
-        return Ok(SubledgerSettlementPosting {
+        return Ok((SubledgerSettlementPosting {
             settlement_id: pay_id.to_string(),
             invoice_id: inv_id_trim.to_string(),
             subledger: SubledgerKind::Ar,
@@ -1796,7 +1824,7 @@ pub fn record_customer_payment(
             realized_fx_gain_loss: orig_fx_gl,
             remaining_open_amount: rem_amt,
             remaining_open_functional_amount: rem_fn,
-        });
+        }, Vec::new()));
     }
 
     let engine = build_finance_engine(ws)?;
@@ -1815,43 +1843,39 @@ pub fn record_customer_payment(
             req.reference.trim().to_string()
         },
     };
-    let settled = engine.post_ar_receipt(ws.store(), &actor, &ar_req)?;
+    let (settled, mut events) = engine.prepare_ar_receipt(ws.store(), &actor, &ar_req)?;
 
-    if let Some(t_acct) = tip_acct
-        && tip_amt > Decimal::ZERO
-    {
-        let tip_je_id = format!("AR-TIP-{pay_id}");
-        if find_existing_journal(ws, &tip_je_id)?.is_none() {
-            let tip_je = JournalEntry {
-                id: tip_je_id,
-                company: ws.company().clone(),
-                posting_date: req.date,
-                document_date: req.date,
-                period: FiscalPeriod::from_date(req.date),
-                reference: format!("TIP:{pay_id}"),
-                source_event_id: None,
-                reverses_entry_id: None,
-                lines: vec![
-                    JournalLine::debit(
-                        dest_acct.code,
-                        tip_amt,
-                        ccy,
-                        format!("Customer tip collected on payment {pay_id}"),
-                    ),
-                    JournalLine::credit(
-                        t_acct,
-                        tip_amt,
-                        ccy,
-                        format!("Customer tip allocation for invoice {inv_id_trim}"),
-                    ),
-                ],
-                posted_by: actor.id.clone(),
-            };
-            engine.post_journal(ws.store(), &actor, tip_je)?;
-        }
+    if let Some(t_acct) = tip_acct {
+        let tip_je = JournalEntry {
+            id: tip_je_id,
+            company: ws.company().clone(),
+            posting_date: req.date,
+            document_date: req.date,
+            period: FiscalPeriod::from_date(req.date),
+            reference: format!("TIP:{pay_id}"),
+            source_event_id: None,
+            reverses_entry_id: None,
+            lines: vec![
+                JournalLine::debit(
+                    dest_acct.code,
+                    tip_amt,
+                    ccy,
+                    format!("Customer tip collected on payment {pay_id}"),
+                ),
+                JournalLine::credit(
+                    t_acct,
+                    tip_amt,
+                    ccy,
+                    format!("Customer tip allocation for invoice {inv_id_trim}"),
+                ),
+            ],
+            posted_by: actor.id.clone(),
+        };
+        let (_, event) = engine.prepare_journal(ws.store(), &actor, tip_je)?;
+        events.push(event);
     }
 
-    Ok(settled)
+    Ok((settled, events))
 }
 
 mod credits;
@@ -2117,6 +2141,13 @@ pub fn recognize_customer_deposit(
     ws: &BooksWorkspace,
     req: RecognizeCustomerDepositRequest,
 ) -> ErpResult<CustomerDepositRecord> {
+    ws.post_events(|| prepare_recognition(ws, &req))
+}
+
+fn prepare_recognition(
+    ws: &BooksWorkspace,
+    req: &RecognizeCustomerDepositRequest,
+) -> ErpResult<(CustomerDepositRecord, Vec<EventEnvelope>)> {
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.deposits.recognize")?;
@@ -2149,22 +2180,29 @@ pub fn recognize_customer_deposit(
         .find(|d| d.deposit_id == dep_id)
         .ok_or_else(|| ErpError::NotFound(format!("customer deposit '{dep_id}' not found")))?;
 
+    if req.date < dep.date {
+        return Err(ErpError::Validation(format!("Deposit {dep_id} arrived on {}.", dep.date)));
+    }
+    let target = req.apply_to_invoice_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
     if let Some(prev) = dep
         .recognitions
         .iter()
         .find(|r| r.recognition_id == rec_id)
     {
-        if prev.amount == amt && prev.date == req.date {
-            return Ok(dep);
+        if prev.amount == amt && prev.date == req.date && prev.applied_invoice_id.as_deref() == target
+            && (target.is_some() || req.revenue_account.as_deref().map(str::trim)
+                .filter(|s| !s.is_empty()).is_none_or(|c| c == prev.offset_account.as_str()))
+        {
+            return Ok((dep, Vec::new()));
         }
         return Err(ErpError::Validation(format!(
             "recognition_id '{rec_id}' already exists on deposit '{dep_id}' with different amount/date"
         )));
     }
-    if amt > dep.remaining_amount {
+    let available = available_deposit(ws, &dep, req.date)?;
+    if amt > available {
         return Err(ErpError::Validation(format!(
-            "cannot recognize {amt} from deposit '{dep_id}': only {} remains unearned",
-            dep.remaining_amount
+            "cannot recognize {amt} from deposit '{dep_id}': only {available} remains unearned"
         )));
     }
 
@@ -2176,19 +2214,20 @@ pub fn recognize_customer_deposit(
         req.memo.trim().to_string()
     };
 
-    let (offset_account, applied_invoice_id, je_id) = if let Some(ref inv_id_raw) = req
-        .apply_to_invoice_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let settled = engine.post_ar_receipt(
+    let (offset_account, applied_invoice_id, je_id, mut events) = if let Some(invoice) = target {
+        let invoices = list_customer_invoices(ws, req.date)?;
+        if !invoices.invoices.iter().any(|i| i.invoice_id == invoice && i.customer_id == dep.customer_id) {
+            return Err(ErpError::Validation(format!(
+                "Choose an invoice for {} dated on or before {}.", dep.customer_name, req.date
+            )));
+        }
+        let (settled, events) = engine.prepare_ar_receipt(
             ws.store(),
             &actor,
             &ArReceiptRequest {
                 receipt_id: format!("DEPAPL-{rec_id}"),
                 company: ws.company().clone(),
-                invoice_id: (*inv_id_raw).to_string(),
+                invoice_id: invoice.to_string(),
                 receipt_date: req.date,
                 amount: amt,
                 currency: ccy,
@@ -2199,8 +2238,9 @@ pub fn recognize_customer_deposit(
         )?;
         (
             AccountCode::from(accounts::ACCOUNTS_RECEIVABLE),
-            Some((*inv_id_raw).to_string()),
+            Some(invoice.to_string()),
             settled.journal.entry.id,
+            events,
         )
     } else {
         let rev_acct = match req
@@ -2239,8 +2279,8 @@ pub fn recognize_customer_deposit(
             lines: vec![dr, cr],
             posted_by: actor.id.clone(),
         };
-        let posted = engine.post_journal(ws.store(), &actor, entry)?;
-        (rev_acct, None, posted.entry.id)
+        let (posted, event) = engine.prepare_journal(ws.store(), &actor, entry)?;
+        (rev_acct, None, posted.entry.id, vec![event])
     };
 
     let rec = CustomerDepositRecognitionRecord {
@@ -2253,18 +2293,7 @@ pub fn recognize_customer_deposit(
         memo,
         journal_entry_id: je_id,
     };
-    let ev = EventEnvelope::new(
-        ws.company().clone(),
-        None,
-        &actor.id,
-        BOOKS_WRITER_ID,
-        "books_customer_deposit",
-        dep_id,
-        "books.customer_deposit_recognized",
-        serde_json::to_value(&rec)?,
-    )
-    .with_occurred_at(date_to_utc(req.date));
-    ws.store().append(&[ev])?;
+    events.push(recognition_event(ws, &actor, &rec)?);
 
     dep.recognized_amount += amt;
     dep.remaining_amount -= amt;
@@ -2274,11 +2303,54 @@ pub fn recognize_customer_deposit(
         "partially_recognized".to_string()
     };
     dep.recognitions.push(rec);
-    Ok(dep)
+    Ok((dep, events))
 }
 
 /// Lists all customer deposits / prepaid seasonal retainers with remaining unearned balances.
+fn recognition_event(
+    ws: &BooksWorkspace,
+    actor: &Actor,
+    rec: &CustomerDepositRecognitionRecord,
+) -> ErpResult<EventEnvelope> {
+    Ok(EventEnvelope::new(
+        ws.company().clone(),
+        None,
+        &actor.id,
+        BOOKS_WRITER_ID,
+        "books_customer_deposit",
+        &rec.deposit_id,
+        "books.customer_deposit_recognized",
+        serde_json::to_value(rec)?,
+    ).with_occurred_at(date_to_utc(rec.date)))
+}
+
 pub fn list_customer_deposits(ws: &BooksWorkspace) -> ErpResult<Vec<CustomerDepositRecord>> {
+    deposits_after_reversals(ws, NaiveDate::MAX)
+}
+
+/// A future reversal releases an advance only from its posting date onward.
+fn available_deposit(ws: &BooksWorkspace, dep: &CustomerDepositRecord, day: NaiveDate) -> ErpResult<Decimal> {
+    if dep.date > day {
+        return Ok(Decimal::ZERO);
+    }
+    Ok(deposits_after_reversals(ws, day)?.into_iter()
+        .find(|d| d.deposit_id == dep.deposit_id)
+        .map_or(Decimal::ZERO, |d| d.remaining_amount.min(dep.remaining_amount)))
+}
+
+pub(crate) fn require_deposit_reversible(ws: &BooksWorkspace, id: &str, day: NaiveDate) -> ErpResult<()> {
+    if id.starts_with("DEP-") && deposits_after_reversals(ws, day)?.iter()
+        .any(|d| d.journal_entry_id == id && !d.recognitions.is_empty())
+    {
+        return Err(ErpError::Validation(
+            "Reverse the uses of this deposit before reversing the deposit.".into()
+        ));
+    }
+    Ok(())
+}
+
+fn deposits_after_reversals(ws: &BooksWorkspace, through: NaiveDate) -> ErpResult<Vec<CustomerDepositRecord>> {
+    let reversed = build_finance_engine(ws)?.reversed_entry_ids_as_of(ws.store(), ws.company(), through)?;
     let mut events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
         aggregate_type: Some("books_customer_deposit".to_string()),
@@ -2290,7 +2362,9 @@ pub fn list_customer_deposits(ws: &BooksWorkspace) -> ErpResult<Vec<CustomerDepo
     for ev in events {
         match ev.event_type.as_str() {
             "books.customer_deposit_recorded" => {
-                if let Ok(m) = serde_json::from_value::<CustomerDepositMetaPayload>(ev.payload) {
+                if let Ok(m) = serde_json::from_value::<CustomerDepositMetaPayload>(ev.payload)
+                    && !reversed.contains(&m.journal_entry_id)
+                {
                     by_id.insert(
                         m.deposit_id.clone(),
                         CustomerDepositRecord {
@@ -2315,6 +2389,7 @@ pub fn list_customer_deposits(ws: &BooksWorkspace) -> ErpResult<Vec<CustomerDepo
             }
             "books.customer_deposit_recognized" => {
                 if let Ok(rec) = serde_json::from_value::<CustomerDepositRecognitionRecord>(ev.payload)
+                    && !reversed.contains(&rec.journal_entry_id)
                     && let Some(dep) = by_id.get_mut(&rec.deposit_id)
                 {
                     dep.recognized_amount += rec.amount;
@@ -2790,6 +2865,14 @@ pub fn list_customer_invoices(
         if days_past > 0 && open_amt > Decimal::ZERO {
             total_overdue += open_amt;
         }
+        let deposit_credit_applied = if m.deposit_credit_applied > Decimal::ZERO
+            && activity.iter().any(|a| a.kind == ReceivableAction::Payment
+                && a.reference == format!("INVDEP-{}", m.invoice_id))
+        {
+            m.deposit_credit_applied
+        } else {
+            Decimal::ZERO
+        };
         invoices.push(BooksInvoice {
             counter_sale: m.counter_sale,
             returned_unit: None,
@@ -2840,7 +2923,7 @@ pub fn list_customer_invoices(
             amount_paid: activity_sum(&activity, ReceivableAction::Payment),
             amount_credited: activity_sum(&activity, ReceivableAction::Credit),
             activity,
-            deposit_credit_applied: m.deposit_credit_applied,
+            deposit_credit_applied,
         });
     }
 

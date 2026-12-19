@@ -39,3 +39,10 @@ pub use reports::*;
 pub use tax_payroll::*;
 pub use types::*;
 pub use workspace::*;
+
+#[cfg(test)]
+mod accounting;
+
+#[cfg(test)]
+#[path = "../../../proofs/model.rs"]
+mod model;

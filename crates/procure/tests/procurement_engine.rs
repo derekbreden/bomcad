@@ -275,6 +275,21 @@ fn sourcing_respects_validity_dates_inactive_vendors_and_tiebreakers() {
 
 #[test]
 fn po_cancel_and_cumulative_multi_invoice_overbilling_block_and_gr_landed_cost() {
+    matched_purchases();
+}
+
+#[path = "../../../proofs/model.rs"]
+mod model;
+
+#[test]
+#[ignore = "runs Lean on demand"]
+fn purchase_agrees_with_lean() {
+    let mut cases: serde_json::Value = serde_json::from_str(&model::run("Operations")).unwrap();
+    let expected: Vec<[Decimal; 4]> = serde_json::from_value(cases["purchase"].take()).unwrap();
+    assert_eq!(matched_purchases(), expected);
+}
+
+fn matched_purchases() -> Vec<[Decimal; 4]> {
     let store = InMemoryEventStore::new();
     let company = CompanyCode::new("US01");
     let plant = PlantId::new("US-01");
@@ -392,6 +407,14 @@ fn po_cancel_and_cumulative_multi_invoice_overbilling_block_and_gr_landed_cost()
         )
         .unwrap();
 
+    let snapshot = |order: &PurchaseOrder| {
+        let replayed = PurchaseOrder::replay_from_store(&store, &order.id).unwrap();
+        let l = &replayed.lines[0];
+        assert_eq!(l.invoiced_qty, order.lines[0].invoiced_qty);
+        [l.ordered_qty, l.received_qty, l.invoiced_qty, l.uninvoiced_received_qty()]
+    };
+    let receipt = snapshot(&po);
+
     // Allocate freight from GR directly using helper.
     let targets = LandedCostTargetLine::from_goods_receipt(&po, &gr);
     assert_eq!(targets[0].total_weight_kg, d("18")); // 6 * 3.0 kg
@@ -447,6 +470,7 @@ fn po_cancel_and_cumulative_multi_invoice_overbilling_block_and_gr_landed_cost()
     assert_eq!(po.lines[0].uninvoiced_received_qty(), d("2"));
 
     // Invoice #2 tries to bill 3 more on line 1 (4 + 3 = 7 > 6 received) -> Blocked!
+    let first = snapshot(&po);
     let inv2 = VendorInvoice {
         invoice_id: "INV-PART-2".into(),
         company,
@@ -470,6 +494,7 @@ fn po_cancel_and_cumulative_multi_invoice_overbilling_block_and_gr_landed_cost()
     assert!(matches!(m2, ThreeWayMatchResult::Blocked { .. }));
     // Blocked invoice did not mutate PO invoiced_qty.
     assert_eq!(po.lines[0].invoiced_qty, d("4"));
+    vec![receipt, first, snapshot(&po)]
 }
 
 // ============================================================================
