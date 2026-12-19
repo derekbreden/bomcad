@@ -940,6 +940,13 @@ pub fn pay_vendor_bill_v2(
     ws: &BooksWorkspace,
     req: PayBillV2Request,
 ) -> ErpResult<SubledgerSettlementPosting> {
+    ws.post_events(|| prepare_bill_payment(ws, &req))
+}
+
+fn prepare_bill_payment(
+    ws: &BooksWorkspace,
+    req: &PayBillV2Request,
+) -> ErpResult<(SubledgerSettlementPosting, Vec<EventEnvelope>)> {
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.bills.pay")?;
@@ -954,9 +961,8 @@ pub fn pay_vendor_bill_v2(
     let je_id = format!("AP-PAY-{pay_id}");
     let req_amt = round_ccy(req.amount, ws.currency());
 
-    // Strict idempotency check: if `payment_id` already exists, verify EVERY key parameter
-    // (bill, date, amount, paying account) matches the original event and return the original
-    // subledger_event_id and booked amounts; reject reuse of the same payment_id on a different bill/payment!
+    let issue_check = req.issue_check || req.payment_method.as_deref()
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("check"));
     if let Some(existing_je) = crate::accounts::find_existing_journal(ws, &je_id)? {
         let ap_events = ws.store().query(&EventFilter {
             company: Some(ws.company().clone()),
@@ -1031,6 +1037,14 @@ pub fn pay_vendor_bill_v2(
             )));
         }
 
+        let checks = crate::checks::list_checks(ws)?;
+        let check = checks.iter().find(|c| c.journal_entry_id == je_id);
+        if issue_check != check.is_some() || check.is_some_and(|c| {
+            req.check_number.as_deref().map(str::trim).filter(|n| !n.is_empty())
+                .is_some_and(|n| c.check_number != n)
+        }) {
+            return Err(ErpError::Validation("The original payment used different check details.".into()));
+        }
         let engine = build_finance_engine(ws)?;
         let open_item = engine
             .open_ap_items(ws.store(), ws.company(), NaiveDate::MAX)?
@@ -1039,7 +1053,7 @@ pub fn pay_vendor_bill_v2(
         let (rem_amt, rem_fn) = open_item
             .map(|i| (i.open_amount, i.open_functional_amount))
             .unwrap_or((Decimal::ZERO, Decimal::ZERO));
-        return Ok(SubledgerSettlementPosting {
+        let posted = SubledgerSettlementPosting {
             settlement_id: pay_id.to_string(),
             invoice_id: internal_id,
             subledger: SubledgerKind::Ap,
@@ -1051,7 +1065,8 @@ pub fn pay_vendor_bill_v2(
             realized_fx_gain_loss: orig_fx_gl,
             remaining_open_amount: rem_amt,
             remaining_open_functional_amount: rem_fn,
-        });
+        };
+        return Ok((posted, Vec::new()));
     }
 
     let engine = build_finance_engine(ws)?;
@@ -1071,47 +1086,11 @@ pub fn pay_vendor_bill_v2(
             req.reference.trim().to_string()
         },
     };
-    let posted = engine.post_ap_payment(ws.store(), &actor, &ap_req)?;
-
-    let should_issue_check = req.issue_check
-        || req
-            .payment_method
-            .as_deref()
-            .is_some_and(|m| m.trim().eq_ignore_ascii_case("check"));
-    if should_issue_check {
-        let bill_meta = list_vendor_bills(ws, NaiveDate::MAX)?
-            .bills
-            .into_iter()
-            .find(|b| b.internal_bill_id == internal_id);
-        let payee_vendor_id = bill_meta
-            .as_ref()
-            .map(|b| b.vendor_id.clone())
-            .or_else(|| req.vendor_id.clone());
-        let payee_name = bill_meta
-            .as_ref()
-            .map(|b| b.vendor_name.clone())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| payee_vendor_id.clone().unwrap_or_else(|| "Vendor".to_string()));
-        let bill_label = bill_meta
-            .as_ref()
-            .map(|b| b.printed_reference.clone())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| req.bill_id.clone());
-        crate::checks::record_linked_bill_payment_check(
-            ws,
-            &actor.id,
-            pay_acct_code,
-            req.date,
-            req.check_number.as_deref(),
-            payee_vendor_id,
-            payee_name,
-            bill_label,
-            internal_id,
-            posted.settled_amount,
-            posted.journal.entry.id.clone(),
-        )?;
+    let (posted, mut events) = engine.prepare_ap_payment(ws.store(), &actor, &ap_req)?;
+    if issue_check {
+        events.push(crate::checks::bill_payment_check(ws, &actor.id, req, &posted, pay_acct_code)?);
     }
-    Ok(posted)
+    Ok((posted, events))
 }
 
 /// Records a vendor credit note and optionally applies it to an open bill.

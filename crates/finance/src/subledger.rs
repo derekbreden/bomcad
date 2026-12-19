@@ -499,6 +499,8 @@ fn make_line(
 /// Capture both identities before reading the open balance. Another writer may collect
 /// the same invoice with a different payment ID, or apply the same ID to a different bill.
 struct SettlementVersions {
+    subledger: String,
+    invoice_id: String,
     invoice: u64,
     journal: u64,
 }
@@ -519,6 +521,8 @@ impl SettlementVersions {
             Ok(events.len() as u64)
         };
         Ok(Self {
+            subledger: subledger.into(),
+            invoice_id: invoice_id.into(),
             invoice: version(subledger, invoice_id)?,
             journal: version("journal", journal_id)?,
         })
@@ -532,18 +536,26 @@ impl SettlementVersions {
         entry: JournalEntry,
         settlement: EventEnvelope,
     ) -> ErpResult<PostedJournal> {
-        let kind = settlement.aggregate_type.clone();
-        let invoice_id = settlement.aggregate_id.clone();
         let (journal, events) =
             engine.prepare_journal_checked(store, actor, entry, vec![settlement])?;
+        self.append(store, &journal, &events)?;
+        Ok(journal)
+    }
+
+    fn append(
+        self,
+        store: &dyn EventStore,
+        journal: &PostedJournal,
+        events: &[EventEnvelope],
+    ) -> ErpResult<()> {
         store.append_expected_all(
             &[
-                (&kind, &invoice_id, self.invoice),
+                (&self.subledger, &self.invoice_id, self.invoice),
                 ("journal", &journal.entry.id, self.journal),
             ],
-            &events,
+            events,
         )?;
-        Ok(journal)
+        Ok(())
     }
 }
 
@@ -1095,6 +1107,85 @@ impl FinanceEngine {
         Ok((posting, batch))
     }
 
+    /// Check the whole payment timeline and return the active revaluation at settlement.
+    pub fn validate_ap_payment_date(
+        &self,
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        item: &OpenItem,
+        date: NaiveDate,
+        amount: Decimal,
+        booked_fn: Decimal,
+    ) -> ErpResult<Decimal> {
+        if date < item.issue_date {
+            return Err(ErpError::Validation(format!(
+                "payment date {} precedes AP invoice '{}' posting date {}",
+                date, item.invoice_id, item.issue_date
+            )));
+        }
+
+        // Verify the invoice's open balance never drops below zero on payment_date or any
+        // subsequent event date (preventing temporal reversal paradoxes where a backdated
+        // payment settles an invoice before a prior payment's later-dated reversal takes effect).
+        self.ensure_subledger_timeline_non_negative(
+            store,
+            company,
+            SubledgerKind::Ap,
+            &item.invoice_id,
+            false,
+            date,
+            amount,
+            booked_fn,
+            "post AP payment",
+        )?;
+
+        // Reject payments on or before any FX revaluation that has not already been reversed
+        // on or before payment_date (including auto-reversed revaluations reversed later).
+        self.ensure_no_blocking_fx_revaluation(
+            store,
+            company,
+            SubledgerKind::Ap,
+            &item.invoice_id,
+            date,
+            "post AP payment",
+        )?;
+
+        // Query active revaluation deltas at NaiveDate::MAX (matching open_ap_items(NaiveDate::MAX))
+        // and forbid backdating before an existing unreversed settlement whenever an active
+        // revaluation delta exists so partial settlements can never double-clear 6110/2100.
+        let active_reval = self
+            .active_revaluation_deltas(store, company, NaiveDate::MAX)?
+            .get(&(SubledgerKind::Ap, item.invoice_id.clone()))
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        let (latest_settle_date, any_reval_cleared, latest_reversal_date) = self
+            .latest_unreversed_settlement_info(
+                store,
+                company,
+                SubledgerKind::Ap,
+                &item.invoice_id,
+            )?;
+        if let Some(latest_rev) = latest_reversal_date
+            && date < latest_rev
+        {
+            return Err(ErpError::Validation(format!(
+                "cannot backdate AP payment for '{}' to {} before reversal date {} of a prior reversed settlement or credit-note application",
+                item.invoice_id, date, latest_rev
+            )));
+        }
+        if (!active_reval.is_zero() || any_reval_cleared)
+            && let Some(latest) = latest_settle_date
+            && date < latest
+        {
+            return Err(ErpError::Validation(format!(
+                "cannot backdate AP payment for '{}' to {} before existing unreversed settlement on {} while FX revaluation clearing is active",
+                item.invoice_id, date, latest
+            )));
+        }
+
+        Ok(active_reval)
+    }
+
     /// Posts a Vendor Payment against an open AP invoice, automatically booking Realized FX
     /// Gain/Loss (`6100`) whenever the settlement FX rate differs from the invoice booking rate.
     pub fn post_ap_payment(
@@ -1103,6 +1194,20 @@ impl FinanceEngine {
         actor: &Actor,
         payment: &ApPaymentRequest,
     ) -> ErpResult<SubledgerSettlementPosting> {
+        let je_id = format!("AP-PAY-{}", payment.payment_id);
+        let versions = SettlementVersions::read(store, "ap", &payment.invoice_id, &je_id)?;
+        let (posted, events) = self.prepare_ap_payment(store, actor, payment)?;
+        versions.append(store, &posted.journal, &events)?;
+        Ok(posted)
+    }
+
+    /// The caller commits the payment and any check against the same snapshot.
+    pub fn prepare_ap_payment(
+        &self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        payment: &ApPaymentRequest,
+    ) -> ErpResult<(SubledgerSettlementPosting, Vec<EventEnvelope>)> {
         Authorizer::check(actor, Permission::PostJournal, &payment.company, None)?;
         if payment.payment_id.trim().is_empty() {
             return Err(ErpError::Validation("payment_id must not be empty".into()));
@@ -1117,7 +1222,6 @@ impl FinanceEngine {
         }
 
         let je_id = format!("AP-PAY-{}", payment.payment_id);
-        let versions = SettlementVersions::read(store, "ap", &payment.invoice_id, &je_id)?;
 
         // Validate remaining open balance across ALL unreversed settlements regardless of date
         // so backdated payments cannot double-settle an already paid invoice.
@@ -1138,13 +1242,6 @@ impl FinanceEngine {
                 item.invoice_id, item.open_amount
             )));
         }
-        if payment.payment_date < item.issue_date {
-            return Err(ErpError::Validation(format!(
-                "payment date {} precedes AP invoice '{}' posting date {}",
-                payment.payment_date, item.invoice_id, item.issue_date
-            )));
-        }
-
         if payment.currency != item.currency {
             return Err(ErpError::CurrencyMismatch {
                 expected: item.currency,
@@ -1196,65 +1293,9 @@ impl FinanceEngine {
             round_ccy(scaled, fn_ccy)
         };
 
-        // Verify the invoice's open balance never drops below zero on payment_date or any
-        // subsequent event date (preventing temporal reversal paradoxes where a backdated
-        // payment settles an invoice before a prior payment's later-dated reversal takes effect).
-        self.ensure_subledger_timeline_non_negative(
-            store,
-            &payment.company,
-            SubledgerKind::Ap,
-            &item.invoice_id,
-            false,
-            payment.payment_date,
-            payment.amount,
-            booked_fn,
-            "post AP payment",
+        let active_reval = self.validate_ap_payment_date(
+            store, &payment.company, &item, payment.payment_date, payment.amount, booked_fn,
         )?;
-
-        // Reject payments on or before any FX revaluation that has not already been reversed
-        // on or before payment_date (including auto-reversed revaluations reversed later).
-        self.ensure_no_blocking_fx_revaluation(
-            store,
-            &payment.company,
-            SubledgerKind::Ap,
-            &item.invoice_id,
-            payment.payment_date,
-            "post AP payment",
-        )?;
-
-        // Query active revaluation deltas at NaiveDate::MAX (matching open_ap_items(NaiveDate::MAX))
-        // and forbid backdating before an existing unreversed settlement whenever an active
-        // revaluation delta exists so partial settlements can never double-clear 6110/2100.
-        let active_reval = self
-            .active_revaluation_deltas(store, &payment.company, NaiveDate::MAX)?
-            .get(&(SubledgerKind::Ap, item.invoice_id.clone()))
-            .copied()
-            .unwrap_or(Decimal::ZERO);
-        let (latest_settle_date, any_reval_cleared, latest_reversal_date) = self
-            .latest_unreversed_settlement_info(
-                store,
-                &payment.company,
-                SubledgerKind::Ap,
-                &item.invoice_id,
-            )?;
-        if let Some(latest_rev) = latest_reversal_date
-            && payment.payment_date < latest_rev
-        {
-            return Err(ErpError::Validation(format!(
-                "cannot backdate AP payment for '{}' to {} before reversal date {} of a prior reversed settlement or credit-note application",
-                item.invoice_id, payment.payment_date, latest_rev
-            )));
-        }
-        if (!active_reval.is_zero() || any_reval_cleared)
-            && let Some(latest) = latest_settle_date
-            && payment.payment_date < latest
-        {
-            return Err(ErpError::Validation(format!(
-                "cannot backdate AP payment for '{}' to {} before existing unreversed settlement on {} while FX revaluation clearing is active",
-                item.invoice_id, payment.payment_date, latest
-            )));
-        }
-
         let reval_cleared = if active_reval.is_zero() {
             Decimal::ZERO
         } else if payment.amount == item.open_amount {
@@ -1453,8 +1494,8 @@ impl FinanceEngine {
                     payment.payment_id
                 ))
             })?;
-        let journal = versions.commit(self, store, actor, entry, sub_ev)?;
-        Ok(SubledgerSettlementPosting {
+        let (journal, events) = self.prepare_journal_checked(store, actor, entry, vec![sub_ev])?;
+        let posting = SubledgerSettlementPosting {
             settlement_id: payment.payment_id.clone(),
             invoice_id: payment.invoice_id.clone(),
             subledger: SubledgerKind::Ap,
@@ -1466,7 +1507,8 @@ impl FinanceEngine {
             realized_fx_gain_loss,
             remaining_open_amount,
             remaining_open_functional_amount,
-        })
+        };
+        Ok((posting, events))
     }
 
     /// Validates and stages a Customer Invoice (`TaxInvoice`) for the AR subledger and Universal

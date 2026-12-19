@@ -303,8 +303,9 @@ fn write_auto_sequenced_split_checks_clear_via_qbo_checknum_and_void_reverses_cl
     assert_eq!(rec.reconciliation_difference, dec("0.00"));
 }
 
-#[test]
-fn write_check_v2_settles_multiple_ap_bills_renders_pdf_and_traces_cash_basis_pnl() {
+mod void;
+
+fn two_bills() -> (TempDir, BooksWorkspace, WriteCheckV2Request) {
     let dir = tempfile::tempdir().unwrap();
     let ws = testing::books(
         dir.path().join("ap-check-v2"),
@@ -411,6 +412,12 @@ fn write_check_v2_settles_multiple_ap_bills_renders_pdf_and_traces_cash_basis_pn
         apply_to_bill_ids: vec![],
         sign_off: owner(),
     };
+    (dir, ws, payment)
+}
+
+#[test]
+fn write_check_v2_settles_multiple_ap_bills_renders_pdf_and_traces_cash_basis_pnl() {
+    let (_dir, ws, payment) = two_bills();
     let wrong_vendor = WriteCheckV2Request {
         payee_vendor_id: Some("V-FUEL".into()),
         ..payment.clone()

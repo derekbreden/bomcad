@@ -1293,18 +1293,10 @@ pub fn match_statement_line(
     ws: &BooksWorkspace,
     req: MatchLineRequest,
 ) -> ErpResult<BankMatchRecord> {
-    let line_id = req.line_id.trim().to_string();
-    let expected_ver = current_aggregate_version(ws, "books_statement_match", &line_id)?;
-    let (record, event) = prepare_statement_match(ws, req, None)?;
-    if let Some(event) = event {
-        ws.store().append_expected(
-            "books_statement_match",
-            &record.line_id,
-            expected_ver,
-            &[event],
-        )?;
-    }
-    Ok(record)
+    ws.post_events(|| {
+        let (record, event) = prepare_statement_match(ws, req.clone(), None)?;
+        Ok((record, event.into_iter().collect()))
+    })
 }
 
 pub(crate) fn prepare_statement_match(
@@ -3350,6 +3342,22 @@ pub fn paper_reconcile_complete(
     ws: &BooksWorkspace,
     req: PaperReconcileCompleteRequest,
 ) -> ErpResult<PaperReconcileStatusReport> {
+    let opening = ws.post_events(|| prepare_paper_completion(ws, &req))?;
+    paper_reconcile_status(
+        ws,
+        PaperReconcileStatusRequest {
+            account_code: req.account_code,
+            statement_date: req.statement_date,
+            ending_balance: Some(round_ccy(req.ending_balance, ws.currency())),
+            opening_balance: Some(opening),
+        },
+    )
+}
+
+fn prepare_paper_completion(
+    ws: &BooksWorkspace,
+    req: &PaperReconcileCompleteRequest,
+) -> ErpResult<(Decimal, Vec<EventEnvelope>)> {
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.reconcile.paper_complete")?;
@@ -3366,7 +3374,7 @@ pub fn paper_reconcile_complete(
     )?;
     if report.is_completed {
         if report.ending_balance == Some(ending_balance) {
-            return Ok(report);
+            return Ok((report.opening_cleared_balance, vec![]));
         }
         return Err(ErpError::Validation(
             "Reopen this statement before changing its balance.".into(),
@@ -3381,6 +3389,7 @@ pub fn paper_reconcile_complete(
         .unwrap_or_else(|| format!("PAPER-RECON-{}-{}", code.as_str(), req.statement_date));
     let cleared_set: BTreeSet<String> = req
         .cleared_entry_ids
+        .clone()
         .unwrap_or(report.cleared_entry_ids)
         .into_iter()
         .map(|id| id.trim().to_owned())
@@ -3399,7 +3408,8 @@ pub fn paper_reconcile_complete(
             ));
         }
     }
-    if count != cleared_set.len() {
+    let reversed = find_reversed_journal_ids(ws, NaiveDate::MAX)?;
+    if count != cleared_set.len() || cleared_set.iter().any(|id| reversed.contains(id)) {
         return Err(ErpError::Validation(
             "A checked entry is no longer available. Review this statement before finishing."
                 .into(),
@@ -3437,17 +3447,7 @@ pub fn paper_reconcile_complete(
         serde_json::to_value(&payload)?,
     )
     .with_occurred_at(date_to_utc(req.statement_date));
-    ws.store().append(&[ev])?;
-
-    paper_reconcile_status(
-        ws,
-        PaperReconcileStatusRequest {
-            account_code: req.account_code,
-            statement_date: req.statement_date,
-            ending_balance: Some(ending_balance),
-            opening_balance: Some(opening_cleared_balance),
-        },
-    )
+    Ok((opening_cleared_balance, vec![ev]))
 }
 
 /// Statement history for the checkbook, newest first.

@@ -36,3 +36,6 @@ tempfile.workspace = true
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }

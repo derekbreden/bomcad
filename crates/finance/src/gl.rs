@@ -1469,6 +1469,22 @@ impl FinanceEngine {
         date: NaiveDate,
         reason: Option<&str>,
     ) -> ErpResult<PostedJournal> {
+        let (posted, event) =
+            self.prepare_journal_reversal(store, actor, company, entry_id, date, reason)?;
+        store.append(&[event])?;
+        Ok(posted)
+    }
+
+    /// Validate a reversal for a caller that commits the journal with its source records.
+    pub fn prepare_journal_reversal(
+        &self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        company: &CompanyCode,
+        entry_id: &str,
+        date: NaiveDate,
+        reason: Option<&str>,
+    ) -> ErpResult<(PostedJournal, EventEnvelope)> {
         let existing = store.query(&EventFilter {
             company: Some(company.clone()),
             aggregate_type: Some("journal".to_string()),
@@ -1481,7 +1497,7 @@ impl FinanceEngine {
                 "journal entry '{entry_id}' not found for company '{company}'"
             ))
         })?;
-        self.reverse_journal_event(store, actor, orig_ev, entry_id, date, reason)
+        self.prepare_reversal_event(store, actor, orig_ev, entry_id, date, reason)
     }
 
     /// Posts an exact balanced reversal of a previously posted journal entry on `date`.
@@ -1509,7 +1525,7 @@ impl FinanceEngine {
         }
         if existing.len() == 1 {
             let orig_ev = existing.into_iter().next().unwrap();
-            return self.reverse_journal_event(store, actor, orig_ev, entry_id, date, None);
+            return self.reverse_journal_for_company(store, actor, &orig_ev.company, entry_id, date);
         }
 
         // Multiple companies hold `entry_id`: narrow to companies this actor is authorized to post in.
@@ -1531,7 +1547,7 @@ impl FinanceEngine {
             })),
             1 => {
                 let orig_ev = authorized.into_iter().next().unwrap();
-                self.reverse_journal_event(store, actor, orig_ev, entry_id, date, None)
+                self.reverse_journal_for_company(store, actor, &orig_ev.company, entry_id, date)
             }
             _ => {
                 let companies: Vec<String> = authorized
@@ -1548,7 +1564,7 @@ impl FinanceEngine {
         }
     }
 
-    fn reverse_journal_event(
+    fn prepare_reversal_event(
         &self,
         store: &dyn EventStore,
         actor: &Actor,
@@ -1556,8 +1572,8 @@ impl FinanceEngine {
         entry_id: &str,
         date: NaiveDate,
         reason: Option<&str>,
-    ) -> ErpResult<PostedJournal> {
-        let orig_entry: JournalEntry = serde_json::from_value(orig_ev.payload.clone())?;
+    ) -> ErpResult<(PostedJournal, EventEnvelope)> {
+        let orig_entry: JournalEntry = serde_json::from_value(orig_ev.payload)?;
 
         Authorizer::check(actor, Permission::PostJournal, &orig_entry.company, None)?;
 
@@ -1642,12 +1658,11 @@ impl FinanceEngine {
         .with_reverses(orig_ev.id)
         .with_occurred_at(date_to_utc(reversal.posting_date));
 
-        let rev_event_id = rev_ev.id;
-        store.append(&[rev_ev])?;
-        Ok(PostedJournal {
-            event_id: rev_event_id,
+        let posted = PostedJournal {
+            event_id: rev_ev.id,
             entry: reversal,
-        })
+        };
+        Ok((posted, rev_ev))
     }
 
     pub(crate) fn validate_period_writable(

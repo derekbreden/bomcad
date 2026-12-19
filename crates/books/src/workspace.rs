@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use bomcad_erp_core::{CompanyCode, Currency, ErpError, ErpResult};
+use bomcad_erp_core::{CompanyCode, Currency, ErpError, ErpResult, EventEnvelope};
 use bomcad_master::{BusinessProfile, CompanyRecord, MasterStore};
 use bomcad_platform_db::TenantDb;
 
@@ -142,6 +142,21 @@ impl BooksWorkspace {
     /// The workspace's database, which holds every Books event.
     pub fn store(&self) -> &TenantDb {
         &self.db
+    }
+
+    /// Prepare from a consistent view of the register, payments and bank matches.
+    /// A concurrent write makes the database repeat the entire decision.
+    pub(crate) fn post_events<T>(
+        &self,
+        prepare: impl Fn() -> ErpResult<(T, Vec<EventEnvelope>)>,
+    ) -> ErpResult<T> {
+        self.db.commit_from_snapshot(prepare, |tx, (result, events)| {
+            let saved = TenantDb::append_events_in_tx(tx, &events)?;
+            if saved.len() != events.len() {
+                return Err(ErpError::Storage("A posting could not be saved in full.".into()));
+            }
+            Ok(result)
+        })
     }
 
     pub fn company(&self) -> &CompanyCode {

@@ -33,7 +33,9 @@ use crate::banking::{
 use crate::builds_sales::{
     BooksStockReport, CustomerInvoicesReport, list_customer_invoices, list_stock,
 };
-use crate::checks::{CheckStatus, VoidCheckRequest, list_checks, void_check};
+use crate::checks::{list_checks, prepare_void};
+#[cfg(test)]
+use crate::checks::CheckStatus;
 use crate::crm_service::list_service_customers;
 use crate::purchasing::{VendorBillsReport, list_vendor_bills};
 use crate::receipts::{ReceiptRecord, list_receipts};
@@ -3660,56 +3662,31 @@ pub fn reverse_journal(
     if entry_id.is_empty() {
         return Err(ErpError::Validation("entry_id must not be empty".into()));
     }
-    let matched_journals = crate::banking::active_matched_journals_map(ws)?;
-    if let Some(cleared_ref) = matched_journals.get(entry_id) {
-        if let Some(recon_id) = cleared_ref.strip_prefix("paper_reconciliation:") {
+    let reversed = ws.post_events(|| {
+        if let Some(check) = list_checks(ws)?.into_iter().find(|c| c.journal_entry_id == entry_id) {
+            let reason = match req.reason.trim() {
+                "" => "Reversed via journal register",
+                text => text,
+            };
+            let (_, journal, events) = prepare_void(ws, &actor, check, req.date, reason)?;
+            return Ok((journal, events));
+        }
+        let matched_journals = crate::banking::active_matched_journals_map(ws)?;
+        if let Some(cleared_ref) = matched_journals.get(entry_id) {
+            if let Some(recon_id) = cleared_ref.strip_prefix("paper_reconciliation:") {
+                return Err(ErpError::Validation(format!(
+                    "cannot reverse journal entry '{entry_id}' because it is locked in completed paper reconciliation '{recon_id}'; reopen that reconciliation first"
+                )));
+            }
             return Err(ErpError::Validation(format!(
-                "cannot reverse journal entry '{entry_id}' because it is locked in completed paper reconciliation '{recon_id}'; reopen that reconciliation first"
+                "cannot reverse journal entry '{entry_id}' because it is matched to bank statement line '{cleared_ref}'; unmatch that statement line first"
             )));
         }
-        return Err(ErpError::Validation(format!(
-            "cannot reverse journal entry '{entry_id}' because it is matched to bank statement line '{cleared_ref}'; unmatch that statement line first"
-        )));
-    }
-    let linked_check = list_checks(ws)?
-        .into_iter()
-        .find(|c| c.journal_entry_id == entry_id && c.status != CheckStatus::Voided);
-    if let Some(ref chk) = linked_check
-        && req.date < chk.date
-    {
-        return Err(ErpError::Validation(format!(
-            "cannot reverse check '{}' (#{}) on {} before issue date {}",
-            chk.check_id, chk.check_number, req.date, chk.date
-        )));
-    }
-    let reason = if req.reason.trim().is_empty() {
-        None
-    } else {
-        Some(req.reason.trim())
-    };
-    let engine = build_finance_engine(ws)?;
-    let reversed = engine.reverse_journal_for_company_with_reason(
-        ws.store(),
-        &actor,
-        ws.company(),
-        entry_id,
-        req.date,
-        reason,
-    )?;
-    if let Some(chk) = linked_check {
-        let void_reason = reason
-            .unwrap_or("Reversed via journal register")
-            .to_string();
-        void_check(
-            ws,
-            VoidCheckRequest {
-                check_id: chk.check_id,
-                void_date: req.date,
-                reason: void_reason,
-                sign_off: req.sign_off,
-            },
+        let (posted, event) = build_finance_engine(ws)?.prepare_journal_reversal(
+            ws.store(), &actor, ws.company(), entry_id, req.date, Some(&req.reason),
         )?;
-    }
+        Ok((posted, vec![event]))
+    })?;
     let _ = crate::assets_loans::resync_loan_by_journal_entry(ws, entry_id);
     Ok(reversed)
 }

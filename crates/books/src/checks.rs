@@ -18,7 +18,7 @@ use bomcad_erp_core::{
 use bomcad_master::{ListQuery, MasterStore, PostalAddress, VendorRecord};
 
 use crate::accounts::{
-    AccountRole, build_finance_engine, find_existing_journal, load_accounts_catalog,
+    AccountRole, build_finance_engine, load_accounts_catalog,
     require_active_account, small_biz_accounts,
 };
 use crate::assets_loans::list_vendor_tax_profiles;
@@ -49,14 +49,12 @@ pub fn check_number_from_reference(reference: &str) -> Option<String> {
     None
 }
 
-/// Lifecycle status of a written check in the Check Register.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CheckStatus {
-    Issued,
-    Cleared,
-    Voided,
-}
+mod lifecycle;
+mod void;
+
+pub use lifecycle::CheckStatus;
+pub use void::void_check;
+pub(crate) use void::prepare_void;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -334,6 +332,13 @@ pub fn write_check(
 
 /// Concrete-typed v2 entry point supporting unified AP bill payment + Check Register + Voucher PDF.
 pub fn write_check_v2(ws: &BooksWorkspace, req: WriteCheckV2Request) -> ErpResult<CheckRecord> {
+    ws.post_events(|| prepare_check(ws, &req))
+}
+
+fn prepare_check(
+    ws: &BooksWorkspace,
+    req: &WriteCheckV2Request,
+) -> ErpResult<(CheckRecord, Vec<EventEnvelope>)> {
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.checks.write")?;
@@ -417,7 +422,6 @@ pub fn write_check_v2(ws: &BooksWorkspace, req: WriteCheckV2Request) -> ErpResul
     struct PendingApSettlement {
         internal_bill_id: String,
         amount: Decimal,
-        ap_stream_ver: u64,
     }
     let mut pending_ap: Vec<PendingApSettlement> = Vec::new();
 
@@ -468,14 +472,9 @@ pub fn write_check_v2(ws: &BooksWorkspace, req: WriteCheckV2Request) -> ErpResul
                     open_item.open_amount, app.bill_id
                 )));
             }
-            let ap_events = ws.store().query(&EventFilter {
-                company: Some(ws.company().clone()),
-                aggregate_type: Some("ap".to_string()),
-                aggregate_id: Some(internal_id.clone()),
-                ..Default::default()
-            })?;
-            let ap_stream_ver = ap_events.len() as u64;
-
+            engine.validate_ap_payment_date(
+                ws.store(), ws.company(), open_item, req.date, pay_amt, pay_amt,
+            )?;
             let bill = bills_meta.get(&internal_id).ok_or_else(|| {
                 ErpError::Validation("Refresh the open bills before writing this check.".into())
             })?;
@@ -514,7 +513,6 @@ pub fn write_check_v2(ws: &BooksWorkspace, req: WriteCheckV2Request) -> ErpResul
             pending_ap.push(PendingApSettlement {
                 internal_bill_id: internal_id,
                 amount: pay_amt,
-                ap_stream_ver,
             });
         }
     }
@@ -584,7 +582,7 @@ pub fn write_check_v2(ws: &BooksWorkspace, req: WriteCheckV2Request) -> ErpResul
             && prev.total_amount == total_amount
             && prev.lines == normalized_lines
         {
-            return Ok(prev.clone());
+            return Ok((prev.clone(), Vec::new()));
         }
         return Err(ErpError::Validation(format!(
             "check '{}' (#{} on account '{}') already exists with different details",
@@ -688,16 +686,6 @@ pub fn write_check_v2(ws: &BooksWorkspace, req: WriteCheckV2Request) -> ErpResul
     .with_occurred_at(date_to_utc(req.date));
     events_to_commit.push(check_ev);
 
-    let mut expected_streams: Vec<(&str, &str, u64)> =
-        Vec::with_capacity(2 + pending_ap.len());
-    expected_streams.push(("journal", &je_id, 0));
-    expected_streams.push(("books_check", &check_id, 0));
-    for ap in &pending_ap {
-        expected_streams.push(("ap", &ap.internal_bill_id, ap.ap_stream_ver));
-    }
-    ws.store()
-        .append_expected_all(&expected_streams, &events_to_commit)?;
-
     let mut rec = CheckRecord {
         check_id,
         check_number,
@@ -714,9 +702,9 @@ pub fn write_check_v2(ws: &BooksWorkspace, req: WriteCheckV2Request) -> ErpResul
         printed_at: None,
         journal_entry_id: posted.entry.id,
         applied_bill_ids,
-        payee_address_lines: req.payee_address_lines,
-        bank_name: req.bank_name,
-        micr: req.micr,
+        payee_address_lines: payload.payee_address_lines,
+        bank_name: payload.bank_name,
+        micr: payload.micr,
         voucher_doc: None,
         cleared_statement_line_id: None,
         void_date: None,
@@ -724,40 +712,37 @@ pub fn write_check_v2(ws: &BooksWorkspace, req: WriteCheckV2Request) -> ErpResul
         void_journal_entry_id: None,
     };
     rec.voucher_doc = Some(voucher_doc_from_record(ws, &rec, &bank_acct.name));
-    Ok(rec)
+    Ok((rec, events_to_commit))
 }
 
-/// Records a linked `books.check_written` entry for an AP bill payment already posted by
-/// `pay_vendor_bill_v2` (without double-posting the GL journal).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn record_linked_bill_payment_check(
+pub(crate) fn bill_payment_check(
     ws: &BooksWorkspace,
     actor_id: &str,
+    req: &crate::purchasing::PayBillV2Request,
+    posted: &bomcad_finance::SubledgerSettlementPosting,
     bank_account_code: AccountCode,
-    date: NaiveDate,
-    explicit_check_number: Option<&str>,
-    payee_vendor_id: Option<String>,
-    payee_name: String,
-    invoice_number: String,
-    internal_bill_id: String,
-    amount: Decimal,
-    journal_entry_id: String,
-) -> ErpResult<CheckRecord> {
-    let existing = list_checks(ws)?;
-    if let Some(prev) = existing
-        .iter()
-        .find(|c| c.journal_entry_id == journal_entry_id)
-    {
-        return Ok(prev.clone());
-    }
-    let check_number = match explicit_check_number
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+) -> ErpResult<EventEnvelope> {
+    let bill = list_vendor_bills(ws, NaiveDate::MAX)?
+        .bills.into_iter()
+        .find(|bill| bill.internal_bill_id == posted.invoice_id)
+        .ok_or_else(|| ErpError::Validation("Refresh the bill before issuing a check.".into()))?;
+    let check_number = match req.check_number.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
         Some(n) => n.to_string(),
         None => next_check_number(ws, bank_account_code.as_str())?,
     };
     let check_id = format!("CHK-{}-{}", bank_account_code.as_str(), check_number);
+    if list_checks(ws)?.iter().any(|c| c.check_id == check_id ||
+        (c.bank_account_code == bank_account_code && c.check_number.eq_ignore_ascii_case(&check_number))) {
+        return Err(ErpError::Validation(format!("Check #{check_number} is already in the register.")));
+    }
+    let invoice_number = if bill.printed_reference.trim().is_empty() {
+        &bill.bill_id
+    } else {
+        &bill.printed_reference
+    };
+    let internal_bill_id = posted.invoice_id.clone();
+    let date = req.date;
+    let amount = posted.settled_amount;
     let memo = format!("Bill payment {invoice_number}");
     let lines = vec![CheckSplitLine {
         account_code: accounts::ACCOUNTS_PAYABLE.to_string(),
@@ -772,16 +757,16 @@ pub(crate) fn record_linked_bill_payment_check(
     let payload = CheckWrittenPayload {
         issue_method: None,
         check_id: check_id.clone(),
-        check_number: check_number.clone(),
-        bank_account_code: bank_account_code.clone(),
+        check_number,
+        bank_account_code,
         date,
-        payee_vendor_id: payee_vendor_id.clone(),
-        payee_name: payee_name.clone(),
-        memo: memo.clone(),
-        lines: lines.clone(),
+        payee_vendor_id: Some(bill.vendor_id),
+        payee_name: bill.vendor_name,
+        memo,
+        lines,
         total_amount: amount,
-        journal_entry_id: journal_entry_id.clone(),
-        applied_bill_ids: vec![internal_bill_id.clone()],
+        journal_entry_id: posted.journal.entry.id.clone(),
+        applied_bill_ids: vec![internal_bill_id],
         payee_address_lines: Vec::new(),
         bank_name: None,
         micr: None,
@@ -797,35 +782,7 @@ pub(crate) fn record_linked_bill_payment_check(
         serde_json::to_value(&payload)?,
     )
     .with_occurred_at(date_to_utc(date));
-    ws.store().append(&[check_ev])?;
-
-    let mut rec = CheckRecord {
-        check_id,
-        check_number,
-        bank_account_code,
-        date,
-        payee_vendor_id,
-        payee_name,
-        memo,
-        lines,
-        total_amount: amount,
-        amount_in_words: format_check_amount_words(amount).ok(),
-        status: CheckStatus::Issued,
-        issue_method: None,
-        printed_at: None,
-        journal_entry_id,
-        applied_bill_ids: vec![internal_bill_id],
-        payee_address_lines: Vec::new(),
-        bank_name: None,
-        micr: None,
-        voucher_doc: None,
-        cleared_statement_line_id: None,
-        void_date: None,
-        void_reason: None,
-        void_journal_entry_id: None,
-    };
-    rec.voucher_doc = Some(voucher_doc_from_record(ws, &rec, "Checking"));
-    Ok(rec)
+    Ok(check_ev)
 }
 
 fn postal_address_to_lines(addr: &PostalAddress) -> Vec<String> {
@@ -1224,181 +1181,6 @@ pub fn checks_batch(
         mime_type: "application/pdf".to_string(),
         pdf_base64,
     })
-}
-
-/// Voids an issued (uncleared) check by posting an append-only balanced journal reversal and
-/// recording a `books.check_voided` event. Refuses to void a check that has already cleared a
-/// bank statement or completed paper reconciliation until unmatched or reopened.
-pub fn void_check(ws: &BooksWorkspace, req: VoidCheckRequest) -> ErpResult<CheckRecord> {
-    let actor = req
-        .sign_off
-        .require_confirmed(ws.company(), "books.checks.void")?;
-    let check_id = req.check_id.trim();
-    let reason = req.reason.trim();
-    if check_id.is_empty() || reason.is_empty() {
-        return Err(ErpError::Validation(
-            "check_id and void reason are required".into(),
-        ));
-    }
-
-    let mut rec = list_checks(ws)?
-        .into_iter()
-        .find(|c| c.check_id == check_id)
-        .ok_or_else(|| ErpError::NotFound(format!("check '{check_id}' not found")))?;
-
-    if rec.status == CheckStatus::Voided {
-        if rec.void_date == Some(req.void_date) && rec.void_reason.as_deref() == Some(reason) {
-            return Ok(rec);
-        }
-        return Err(ErpError::Validation(format!(
-            "check '{}' (#{}) is already voided",
-            rec.check_id, rec.check_number
-        )));
-    }
-    if rec.status == CheckStatus::Cleared {
-        let cleared_ref = rec.cleared_statement_line_id.as_deref().unwrap_or("");
-        if let Some(recon_id) = cleared_ref.strip_prefix("paper_reconciliation:") {
-            return Err(ErpError::Validation(format!(
-                "cannot void check '{}' (#{}) because it is locked in completed paper reconciliation '{}'; reopen that reconciliation first",
-                rec.check_id, rec.check_number, recon_id
-            )));
-        }
-        return Err(ErpError::Validation(format!(
-            "cannot void check '{}' (#{}) because it cleared statement line '{}'; unmatch statement line first",
-            rec.check_id, rec.check_number, cleared_ref
-        )));
-    }
-    if req.void_date < rec.date {
-        return Err(ErpError::Validation(format!(
-            "void_date {} cannot precede check issue date {}",
-            req.void_date, rec.date
-        )));
-    }
-
-    let engine = build_finance_engine(ws)?;
-    let rev_reason = format!("VOID CHECK #{}: {reason}", rec.check_number);
-    let rev_je_id = format!("REV-{}", rec.journal_entry_id);
-    let existing_rev_ev = ws
-        .store()
-        .query(&EventFilter {
-            company: Some(ws.company().clone()),
-            aggregate_type: Some("journal".to_string()),
-            aggregate_id: Some(rev_je_id.clone()),
-            event_type: Some("journal.reversed".to_string()),
-            ..Default::default()
-        })?
-        .into_iter()
-        .next();
-    let (void_je_id, void_je_event_id) = if let Some(ev) = existing_rev_ev {
-        (rev_je_id, Some(ev.id))
-    } else if let Some(existing) = find_existing_journal(ws, &rev_je_id)? {
-        (rev_je_id, Some(existing.event_id))
-    } else {
-        let rev = engine.reverse_journal_for_company_with_reason(
-            ws.store(),
-            &actor,
-            ws.company(),
-            &rec.journal_entry_id,
-            req.void_date,
-            Some(&rev_reason),
-        )?;
-        (rev.entry.id, Some(rev.event_id))
-    };
-
-    // Reopen every AP bill paid by this check on its `ap` stream atomically with `books.check_voided`.
-    let mut bills_to_reopen: Vec<String> = Vec::new();
-    let mut seen_bills: BTreeSet<String> = BTreeSet::new();
-    let line_bill_ids = rec.lines.iter().filter_map(|l| {
-        l.dimensions.as_ref().and_then(|d| d.custom.get("applied_bill_id")).map(String::as_str)
-    });
-    for bid in rec.applied_bill_ids.iter().map(String::as_str).chain(line_bill_ids) {
-        let trimmed = bid.trim();
-        if !trimmed.is_empty() && seen_bills.insert(trimmed.to_string()) {
-            bills_to_reopen.push(trimmed.to_string());
-        }
-    }
-
-    let ccy = ws.currency();
-    let mut ap_stream_meta: Vec<(String, u64)> = Vec::with_capacity(bills_to_reopen.len());
-    let mut ap_events_out: Vec<EventEnvelope> = Vec::with_capacity(bills_to_reopen.len());
-    for bill_id in bills_to_reopen {
-        let ap_events = ws.store().query(&EventFilter {
-            company: Some(ws.company().clone()),
-            aggregate_type: Some("ap".to_string()),
-            aggregate_id: Some(bill_id.clone()),
-            ..Default::default()
-        })?;
-        let ap_stream_ver = ap_events.len() as u64;
-        let already_reversed = ap_events.iter().any(|e| {
-            e.event_type == "ap.payment_reversed"
-                && (e.payload.get("void_journal_entry_id").and_then(|v| v.as_str()) == Some(void_je_id.as_str())
-                    || e.payload.get("reversed_journal_entry_id").and_then(|v| v.as_str()) == Some(rec.journal_entry_id.as_str()))
-        });
-        if already_reversed {
-            continue;
-        }
-        let matched_pay = ap_events.iter().find(|e| {
-            e.event_type == "ap.payment_posted"
-                && e.payload.get("journal_entry_id").and_then(|v| v.as_str()) == Some(rec.journal_entry_id.as_str())
-        });
-        let settlement_id = matched_pay
-            .and_then(|e| e.payload.get("settlement_id").and_then(|v| v.as_str()))
-            .unwrap_or(rec.check_id.as_str());
-        let amount_str = matched_pay
-            .and_then(|e| e.payload.get("amount").and_then(|v| v.as_str()))
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| rec.total_amount.to_string());
-        let mut ap_ev = EventEnvelope::new(
-            ws.company().clone(), None, &actor.id, BOOKS_WRITER_ID, "ap", &bill_id,
-            "ap.payment_reversed",
-            serde_json::json!({
-                "settlement_id": settlement_id, "invoice_id": bill_id,
-                "reversed_journal_entry_id": rec.journal_entry_id, "void_journal_entry_id": void_je_id,
-                "void_check_id": rec.check_id, "void_check_number": rec.check_number,
-                "reversal_date": req.void_date, "reason": reason, "currency": ccy, "amount": amount_str,
-            }),
-        )
-        .with_occurred_at(date_to_utc(req.void_date));
-        ap_ev.reverses = matched_pay.map(|e| e.id);
-        ap_ev.causation_id = void_je_event_id;
-        ap_stream_meta.push((bill_id, ap_stream_ver));
-        ap_events_out.push(ap_ev);
-    }
-
-    let payload = CheckVoidedPayload {
-        check_id: rec.check_id.clone(),
-        void_date: req.void_date,
-        reason: reason.to_string(),
-        void_journal_entry_id: void_je_id.clone(),
-    };
-    let mut ev = EventEnvelope::new(
-        ws.company().clone(), None, &actor.id, BOOKS_WRITER_ID, "books_check", &rec.check_id,
-        "books.check_voided", serde_json::to_value(&payload)?,
-    )
-    .with_occurred_at(date_to_utc(req.void_date));
-    ev.causation_id = void_je_event_id;
-
-    let check_version = if rec.printed_at.is_some() { 2 } else { 1 };
-    if ap_events_out.is_empty() {
-        ws.store().append_expected("books_check", &rec.check_id, check_version, &[ev])?;
-    } else {
-        let mut expected_streams: Vec<(&str, &str, u64)> = Vec::with_capacity(1 + ap_stream_meta.len());
-        expected_streams.push(("books_check", &rec.check_id, check_version));
-        for (bill_id, ver) in &ap_stream_meta {
-            expected_streams.push(("ap", bill_id.as_str(), *ver));
-        }
-        let mut events_to_commit: Vec<EventEnvelope> = Vec::with_capacity(1 + ap_events_out.len());
-        events_to_commit.push(ev);
-        events_to_commit.extend(ap_events_out);
-        ws.store().append_expected_all(&expected_streams, &events_to_commit)?;
-    }
-
-    rec.status = CheckStatus::Voided;
-    rec.void_date = Some(req.void_date);
-    rec.void_reason = Some(reason.to_string());
-    rec.void_journal_entry_id = Some(void_je_id);
-    let _ = crate::assets_loans::resync_loan_by_journal_entry(ws, &rec.journal_entry_id);
-    Ok(rec)
 }
 
 /// Returns the full Check Register for the company with live `Issued | Cleared | Voided` status
