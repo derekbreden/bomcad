@@ -1,16 +1,24 @@
 //! Pure integer-unit choke point for operation confirmation, partial downstream transfer,
 //! and scrap-remake conservation across a routing's operation sequence.
 
+#[cfg(not(verus_only))]
 use std::fmt;
 
+#[cfg(not(verus_only))]
 use bomcad_erp_core::ErpError;
+#[cfg(not(verus_only))]
 use rust_decimal::Decimal;
+#[cfg(verus_only)]
+use super::{spec_chain_valid, spec_input_avail, spec_is_final_flush, spec_slot_valid};
+#[cfg(verus_only)]
+use vstd::prelude::*;
 
 /// Fixed-point quantity scale (4 decimal places, matching Bomcad quantity precision).
 pub const OP_FLOW_SCALE: u64 = 10_000;
 
 /// Validation failures returned by pure operation-flow transitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(verus_only, verus_verify)]
 pub enum OpFlowError {
     ZeroQuantity,
     NegativeQuantity,
@@ -39,6 +47,7 @@ pub enum OpFlowError {
     },
 }
 
+#[cfg(not(verus_only))]
 impl fmt::Display for OpFlowError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
@@ -88,8 +97,10 @@ impl fmt::Display for OpFlowError {
     }
 }
 
+#[cfg(not(verus_only))]
 impl std::error::Error for OpFlowError {}
 
+#[cfg(not(verus_only))]
 impl From<OpFlowError> for ErpError {
     fn from(err: OpFlowError) -> Self {
         match err {
@@ -101,6 +112,7 @@ impl From<OpFlowError> for ErpError {
 
 /// Scaled-integer flow accounting state for a single routing operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(verus_only, verus_verify)]
 pub struct OpFlowSlot {
     pub seq: u32,
     pub min_send_ahead: u64,
@@ -111,10 +123,21 @@ pub struct OpFlowSlot {
 }
 
 impl OpFlowSlot {
+    #[cfg_attr(verus_only, verus_spec(result =>
+        ensures
+            result.is_some() == (self.confirmed_good + self.confirmed_scrap <= u64::MAX),
+            result.is_some() ==> result.unwrap() == self.confirmed_good + self.confirmed_scrap,
+    ))]
     pub fn confirmed_total(&self) -> Option<u64> {
         self.confirmed_good.checked_add(self.confirmed_scrap)
     }
 
+    #[cfg_attr(verus_only, verus_spec(result =>
+        ensures
+            self.released_to_next <= self.confirmed_good
+                ==> result == self.confirmed_good - self.released_to_next,
+            self.released_to_next > self.confirmed_good ==> result == 0,
+    ))]
     pub fn unreleased_good(&self) -> u64 {
         self.confirmed_good.saturating_sub(self.released_to_next)
     }
@@ -122,6 +145,11 @@ impl OpFlowSlot {
 
 /// Input supply available to operation `index`: `lot_supply` for op 0, and
 /// `slots[index - 1].released_to_next` for every downstream op `index > 0`.
+#[cfg_attr(verus_only, verus_spec(result =>
+    ensures
+        result.is_some() == (index < slots@.len()),
+        index < slots@.len() ==> result.unwrap() == spec_input_avail(lot_supply, slots@, index as int),
+))]
 pub fn input_available(lot_supply: u64, slots: &[OpFlowSlot], index: usize) -> Option<u64> {
     if index >= slots.len() {
         return None;
@@ -134,6 +162,10 @@ pub fn input_available(lot_supply: u64, slots: &[OpFlowSlot], index: usize) -> O
 }
 
 /// Checks single-slot conservation invariants against `input_avail`.
+#[cfg_attr(verus_only, verus_spec(result =>
+    ensures
+        result == spec_slot_valid(slot, input_avail),
+))]
 pub fn slot_invariants_hold(slot: OpFlowSlot, input_avail: u64) -> bool {
     match slot.confirmed_good.checked_add(slot.confirmed_scrap) {
         Some(total) => total <= input_avail && slot.released_to_next <= slot.confirmed_good,
@@ -142,8 +174,19 @@ pub fn slot_invariants_hold(slot: OpFlowSlot, input_avail: u64) -> bool {
 }
 
 /// Checks conservation invariants across the entire routing chain.
+#[cfg_attr(verus_only, verus_spec(result =>
+    ensures
+        result == spec_chain_valid(lot_supply, slots@),
+))]
 pub fn flow_invariants_hold(lot_supply: u64, slots: &[OpFlowSlot]) -> bool {
     let mut i = 0usize;
+    #[cfg_attr(verus_only, verus_spec(
+        invariant
+            i <= slots.len(),
+            forall|k: int| 0 <= k < i ==>
+                spec_slot_valid(#[trigger] slots@[k], spec_input_avail(lot_supply, slots@, k)),
+        decreases slots.len() - i,
+    ))]
     while i < slots.len() {
         let avail = if i == 0 {
             lot_supply
@@ -162,6 +205,35 @@ pub fn flow_invariants_hold(lot_supply: u64, slots: &[OpFlowSlot]) -> bool {
 /// `confirmed_good + confirmed_scrap <= input_avail` and `released_to_next <= confirmed_good`.
 /// When `auto_release` is true and `slot.gate_open` is true, confirmed `good` units are
 /// released immediately to the downstream operation.
+#[cfg_attr(verus_only, verus_spec(result =>
+    ensures
+        match result {
+            Ok(next) => {
+                next.seq == slot.seq
+                && next.min_send_ahead == slot.min_send_ahead
+                && next.gate_open == slot.gate_open
+                && next.confirmed_good == slot.confirmed_good + good
+                && next.confirmed_scrap == slot.confirmed_scrap + scrap
+                && next.confirmed_good + next.confirmed_scrap <= input_avail
+                && next.released_to_next <= next.confirmed_good
+                && ((auto_release && slot.gate_open)
+                    ==> next.released_to_next == slot.released_to_next + good)
+                && (!(auto_release && slot.gate_open)
+                    ==> next.released_to_next == slot.released_to_next)
+                && spec_slot_valid(next, input_avail)
+            }
+            Err(OpFlowError::ExceedsInputAvailable { .. }) =>
+                slot.confirmed_good + slot.confirmed_scrap + good + scrap > input_avail,
+            Err(OpFlowError::ExceedsConfirmedGood { .. }) =>
+                slot.released_to_next > slot.confirmed_good,
+            Err(OpFlowError::ArithmeticOverflow) =>
+                slot.confirmed_good + slot.confirmed_scrap > u64::MAX
+                || good + scrap > u64::MAX
+                || slot.confirmed_good + slot.confirmed_scrap + good + scrap > u64::MAX
+                || (auto_release && slot.gate_open && slot.released_to_next + good > u64::MAX),
+            Err(_) => false,
+        }
+))]
 pub fn apply_confirm(
     slot: OpFlowSlot,
     input_avail: u64,
@@ -232,6 +304,44 @@ pub fn apply_confirm(
 /// Requires `slot.gate_open`, `transfer_qty <= confirmed_good - released_to_next`, and
 /// `transfer_qty >= min_send_ahead` unless flushing the final good remainder of a finished
 /// or short lot that cannot accumulate another full send-ahead batch.
+#[cfg_attr(verus_only, verus_spec(result =>
+    ensures
+        match result {
+            Ok(next) => {
+                transfer_qty > 0
+                && slot.gate_open
+                && next.seq == slot.seq
+                && next.min_send_ahead == slot.min_send_ahead
+                && next.gate_open == slot.gate_open
+                && next.confirmed_good == slot.confirmed_good
+                && next.confirmed_scrap == slot.confirmed_scrap
+                && next.released_to_next == slot.released_to_next + transfer_qty
+                && next.released_to_next <= next.confirmed_good
+                && (slot.min_send_ahead == 0
+                    || transfer_qty >= slot.min_send_ahead
+                    || spec_is_final_flush(slot, input_avail, transfer_qty))
+                && (spec_slot_valid(slot, input_avail) ==> spec_slot_valid(next, input_avail))
+            }
+            Err(OpFlowError::ZeroQuantity) => transfer_qty == 0,
+            Err(OpFlowError::GateClosed { .. }) => transfer_qty > 0 && !slot.gate_open,
+            Err(OpFlowError::ExceedsConfirmedGood { .. }) =>
+                transfer_qty > 0
+                && slot.gate_open
+                && (slot.released_to_next > slot.confirmed_good
+                    || transfer_qty > slot.confirmed_good - slot.released_to_next),
+            Err(OpFlowError::BelowMinSendAhead { .. }) =>
+                transfer_qty > 0
+                && slot.gate_open
+                && slot.released_to_next <= slot.confirmed_good
+                && transfer_qty <= slot.confirmed_good - slot.released_to_next
+                && slot.min_send_ahead > 0
+                && transfer_qty < slot.min_send_ahead
+                && !spec_is_final_flush(slot, input_avail, transfer_qty),
+            Err(OpFlowError::ArithmeticOverflow) =>
+                slot.confirmed_good + slot.confirmed_scrap > u64::MAX,
+            Err(_) => false,
+        }
+))]
 pub fn apply_transfer(
     slot: OpFlowSlot,
     input_avail: u64,
@@ -290,6 +400,16 @@ pub fn apply_transfer(
 
 /// Expands gross lot supply at operation 0 when scrap is scheduled for remake so replacement
 /// units flow cleanly through every operation without violating conservation.
+#[cfg_attr(verus_only, verus_spec(result =>
+    ensures
+        match result {
+            Ok(next) => remake_qty > 0 && next == lot_supply + remake_qty,
+            Err(OpFlowError::ZeroQuantity) => remake_qty == 0,
+            Err(OpFlowError::ArithmeticOverflow) =>
+                remake_qty > 0 && lot_supply + remake_qty > u64::MAX,
+            Err(_) => false,
+        }
+))]
 pub fn apply_remake(lot_supply: u64, remake_qty: u64) -> Result<u64, OpFlowError> {
     if remake_qty == 0 {
         return Err(OpFlowError::ZeroQuantity);
@@ -300,6 +420,7 @@ pub fn apply_remake(lot_supply: u64, remake_qty: u64) -> Result<u64, OpFlowError
 }
 
 /// Converts a non-negative `Decimal` quantity into `OP_FLOW_SCALE` (4dp) integer units.
+#[cfg(not(verus_only))]
 pub fn scale_qty(qty: Decimal) -> Result<u64, OpFlowError> {
     if qty < Decimal::ZERO {
         return Err(OpFlowError::NegativeQuantity);
@@ -316,11 +437,12 @@ pub fn scale_qty(qty: Decimal) -> Result<u64, OpFlowError> {
 }
 
 /// Converts `OP_FLOW_SCALE` (4dp) integer units back to a normalized `Decimal`.
+#[cfg(not(verus_only))]
 pub fn unscale_qty(units: u64) -> Decimal {
     Decimal::from_i128_with_scale(units as i128, 4).normalize()
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(verus_only)))]
 mod tests {
     use super::*;
 

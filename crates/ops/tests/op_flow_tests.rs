@@ -591,3 +591,368 @@ fn external_erp_suppress_local_gl_skips_journals_while_preserving_wip_and_snapsh
     assert_eq!(op_snaps[1]["seq"], 20);
     assert_eq!(op_snaps[1]["input_available_qty"], "5");
 }
+
+#[path = "../../../proofs/model.rs"]
+mod model;
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LeanOpSlot {
+    seq: u32,
+    min_send_ahead: u64,
+    good: u64,
+    scrap: u64,
+    released: u64,
+    gate_open: bool,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum LeanShopAction {
+    #[serde(rename_all = "camelCase")]
+    Confirm {
+        idx: usize,
+        good: u64,
+        scrap: u64,
+        auto_release: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    SetHold { idx: usize, open_flag: bool },
+    Transfer { idx: usize, qty: u64 },
+    Remake { qty: u64 },
+    ScrapAndRemake { idx: usize, qty: u64 },
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LeanShopObservation {
+    action: LeanShopAction,
+    outcome: String,
+    lot_supply: u64,
+    ops: Vec<LeanOpSlot>,
+    finished: u64,
+    total_scrap: u64,
+    in_process: u64,
+    awaiting_transfer: u64,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct LeanShopScenario {
+    name: String,
+    planned: i64,
+    specs: Vec<(u32, u64)>,
+    steps: Vec<LeanShopObservation>,
+}
+
+fn setup_chain_engine(specs: &[(u32, u64)]) -> OpsEngine {
+    let mut engine = OpsEngine::new("shop-floor-lean");
+    let cal = BusinessCalendar::standard_mon_fri("STD");
+    let mut operations = Vec::with_capacity(specs.len());
+    for &(seq, min_send_ahead) in specs {
+        let wc_id = format!("WC-{seq}");
+        engine
+            .register_work_center(WorkCenter::new(
+                wc_id.as_str(),
+                "P100",
+                format!("Step {seq}"),
+                WorkCenterKind::Cnc,
+                480,
+                Decimal::from(60),
+                Decimal::from(40),
+                cal.clone(),
+            ))
+            .unwrap();
+        operations.push(RoutingOperation {
+            seq,
+            work_center_id: WorkCenterId::new(wc_id),
+            description: format!("Operation {seq}"),
+            setup_minutes: Decimal::from(10),
+            run_minutes_per_unit: Decimal::from(5),
+            queue_minutes: Decimal::ZERO,
+            linked_plate_or_guide: None,
+            min_send_ahead: if min_send_ahead > 0 {
+                Some(Decimal::from(min_send_ahead))
+            } else {
+                None
+            },
+            auto_release_on_confirm: false,
+        });
+    }
+    engine
+        .register_routing(Routing {
+            id: RoutingId::new("RTG-FLOW"),
+            part_id: PartId::new("HUB-100"),
+            revision: Revision::new("A"),
+            plant: PlantId::new("P100"),
+            operations,
+        })
+        .unwrap();
+    engine
+}
+
+fn verify_shop_observation(
+    engine: &OpsEngine,
+    wo_id: &WorkOrderId,
+    gate_overrides: &BTreeMap<u32, bool>,
+    pure_supply: u64,
+    pure_slots: &[bomcad_ops::OpFlowSlot],
+    obs: &LeanShopObservation,
+    label: &str,
+) {
+    use bomcad_ops::op_flow::{OP_FLOW_SCALE, flow_invariants_hold};
+
+    let order = engine.work_order(wo_id).unwrap();
+    let (lot_supply, slots) = engine.build_op_flow_slots(order, gate_overrides).unwrap();
+    assert_eq!(lot_supply, pure_supply, "{label}: engine vs pure supply");
+    assert_eq!(slots, pure_slots, "{label}: engine vs pure slots");
+    assert!(flow_invariants_hold(lot_supply, &slots), "{label}: invariants");
+    assert_eq!(lot_supply, obs.lot_supply * OP_FLOW_SCALE, "{label}: lot_supply");
+    assert_eq!(slots.len(), obs.ops.len(), "{label}: op count");
+
+    let mut total_scrap = 0u64;
+    let mut in_process = 0u64;
+    let mut awaiting = 0u64;
+    let mut avail = lot_supply;
+    for (slot, expected) in slots.iter().zip(&obs.ops) {
+        assert_eq!(slot.seq, expected.seq, "{label}: seq");
+        assert_eq!(
+            slot.min_send_ahead,
+            expected.min_send_ahead * OP_FLOW_SCALE,
+            "{label}: min_send_ahead op {}",
+            slot.seq
+        );
+        assert_eq!(
+            slot.confirmed_good,
+            expected.good * OP_FLOW_SCALE,
+            "{label}: good op {}",
+            slot.seq
+        );
+        assert_eq!(
+            slot.confirmed_scrap,
+            expected.scrap * OP_FLOW_SCALE,
+            "{label}: scrap op {}",
+            slot.seq
+        );
+        assert_eq!(
+            slot.released_to_next,
+            expected.released * OP_FLOW_SCALE,
+            "{label}: released op {}",
+            slot.seq
+        );
+        assert_eq!(slot.gate_open, expected.gate_open, "{label}: gate op {}", slot.seq);
+        total_scrap += slot.confirmed_scrap;
+        in_process += avail - (slot.confirmed_good + slot.confirmed_scrap);
+        awaiting += slot.confirmed_good - slot.released_to_next;
+        avail = slot.released_to_next;
+    }
+    let finished = avail;
+    assert_eq!(finished, obs.finished * OP_FLOW_SCALE, "{label}: finished");
+    assert_eq!(total_scrap, obs.total_scrap * OP_FLOW_SCALE, "{label}: total_scrap");
+    assert_eq!(in_process, obs.in_process * OP_FLOW_SCALE, "{label}: in_process");
+    assert_eq!(
+        awaiting,
+        obs.awaiting_transfer * OP_FLOW_SCALE,
+        "{label}: awaiting_transfer"
+    );
+    assert_eq!(finished + total_scrap + in_process + awaiting, lot_supply, "{label}: partition");
+}
+
+#[test]
+#[ignore = "runs the Lean shop-floor model on demand"]
+fn shop_floor_agrees_with_lean() {
+    use bomcad_ops::op_flow::{
+        OP_FLOW_SCALE, OpFlowSlot, apply_confirm, apply_remake, apply_transfer, input_available,
+    };
+
+    let mut total_steps = 0usize;
+    for line in model::run("ShopFloor").lines() {
+        let scenario: LeanShopScenario = serde_json::from_str(line).unwrap();
+        let mut engine = setup_chain_engine(&scenario.specs);
+        let store = InMemoryEventStore::new();
+        let admin = Actor::system_admin("lead");
+        let wo_id = create_released_wo(
+            &mut engine,
+            &store,
+            &admin,
+            &format!("WO-LEAN-{}", scenario.name),
+            scenario.planned,
+            ExecutionOwnership::Native,
+        );
+
+        let mut gate_overrides: BTreeMap<u32, bool> = BTreeMap::new();
+        let mut pure_supply: u64 = (scenario.planned as u64) * OP_FLOW_SCALE;
+        let mut pure_slots: Vec<OpFlowSlot> = scenario
+            .specs
+            .iter()
+            .map(|&(seq, min_b)| OpFlowSlot {
+                seq,
+                min_send_ahead: min_b * OP_FLOW_SCALE,
+                confirmed_good: 0,
+                confirmed_scrap: 0,
+                released_to_next: 0,
+                gate_open: true,
+            })
+            .collect();
+
+        for (step_idx, obs) in scenario.steps.iter().enumerate() {
+            let label = format!("{} step {}", scenario.name, step_idx);
+            let before = store.latest_seq().unwrap();
+
+            let (engine_ok, pure_ok) = match &obs.action {
+                LeanShopAction::Confirm {
+                    idx,
+                    good,
+                    scrap,
+                    auto_release,
+                } => {
+                    let seq = scenario.specs[*idx].0;
+                    let engine_res = engine.confirm_operation(
+                        &store,
+                        &admin,
+                        &wo_id,
+                        OperationConfirmationInput {
+                            seq,
+                            actual_setup_minutes: Decimal::ZERO,
+                            actual_run_minutes: Decimal::from((good + scrap) * 5),
+                            actual_labor_minutes: Decimal::from((good + scrap) * 5),
+                            actual_machine_minutes: Decimal::from((good + scrap) * 5),
+                            good_qty: Decimal::from(*good),
+                            scrap_qty: Decimal::from(*scrap),
+                            scrap_reason: if *scrap > 0 { Some("Scrap".into()) } else { None },
+                            scrap_category: if *scrap > 0 {
+                                Some(ScrapCategory::DimensionalOot)
+                            } else {
+                                None
+                            },
+                            scrap_reason_code: None,
+                            confirmed_at: d(2026, 6, 2),
+                        },
+                    );
+                    let avail = input_available(pure_supply, &pure_slots, *idx).unwrap();
+                    let pure_res = apply_confirm(
+                        pure_slots[*idx],
+                        avail,
+                        good * OP_FLOW_SCALE,
+                        scrap * OP_FLOW_SCALE,
+                        *auto_release,
+                    );
+                    if let Ok(next) = pure_res {
+                        pure_slots[*idx] = next;
+                    }
+                    (engine_res.is_ok(), pure_res.is_ok())
+                }
+                LeanShopAction::SetHold { idx, open_flag } => {
+                    let seq = scenario.specs[*idx].0;
+                    gate_overrides.insert(seq, *open_flag);
+                    pure_slots[*idx].gate_open = *open_flag;
+                    (true, true)
+                }
+                LeanShopAction::Transfer { idx, qty } => {
+                    let from_seq = scenario.specs[*idx].0;
+                    let to_seq = scenario.specs.get(idx + 1).map(|s| s.0);
+                    let gate_open = gate_overrides.get(&from_seq).copied().unwrap_or(true);
+                    let engine_res = engine.transfer_operation_qty(
+                        &store,
+                        &admin,
+                        &wo_id,
+                        OperationTransferInput {
+                            from_seq,
+                            to_seq,
+                            qty: Decimal::from(*qty),
+                            transferred_at: d(2026, 6, 2),
+                            gate_open,
+                            lot_id: None,
+                            note: None,
+                        },
+                    );
+                    let avail = input_available(pure_supply, &pure_slots, *idx).unwrap();
+                    let pure_res = apply_transfer(pure_slots[*idx], avail, qty * OP_FLOW_SCALE);
+                    if let Ok(next) = pure_res {
+                        pure_slots[*idx] = next;
+                    }
+                    (engine_res.is_ok(), pure_res.is_ok())
+                }
+                LeanShopAction::Remake { qty } => {
+                    let pure_res = apply_remake(pure_supply, qty * OP_FLOW_SCALE);
+                    if let Ok(next) = pure_res {
+                        pure_supply = next;
+                    }
+                    (pure_res.is_ok(), pure_res.is_ok())
+                }
+                LeanShopAction::ScrapAndRemake { idx, qty } => {
+                    let seq = scenario.specs[*idx].0;
+                    let engine_res = engine.record_scrap_and_remake(
+                        &store,
+                        &admin,
+                        &wo_id,
+                        &BTreeMap::new(),
+                        ScrapAndRemakeInput {
+                            seq,
+                            scrap_qty: Decimal::from(*qty),
+                            reason: "Scrap and remake".into(),
+                            scrap_category: Some(ScrapCategory::ToolBreakageChatter),
+                            scrap_reason_code: None,
+                            scrap_date: d(2026, 6, 3),
+                            replacement_materials: Vec::new(),
+                            accrued_unit_wip_cost_override: None,
+                        },
+                    );
+                    let avail = input_available(pure_supply, &pure_slots, *idx).unwrap();
+                    let pure_res = apply_confirm(
+                        pure_slots[*idx],
+                        avail,
+                        0,
+                        qty * OP_FLOW_SCALE,
+                        false,
+                    )
+                    .and_then(|slot| {
+                        apply_remake(pure_supply, qty * OP_FLOW_SCALE).map(|sup| (slot, sup))
+                    });
+                    if let Ok((next_slot, next_sup)) = pure_res {
+                        pure_slots[*idx] = next_slot;
+                        pure_supply = next_sup;
+                    }
+                    (engine_res.is_ok(), pure_res.is_ok())
+                }
+            };
+
+            let after = store.latest_seq().unwrap();
+            match obs.outcome.as_str() {
+                "accepted" => {
+                    assert!(engine_ok && pure_ok, "{label}: expected accepted ({obs:?})");
+                }
+                "rejected" => {
+                    assert!(!engine_ok && !pure_ok, "{label}: expected rejected ({obs:?})");
+                    assert_eq!(after, before, "{label}: rejected action wrote events");
+                }
+                other => panic!("{label}: unknown outcome '{other}'"),
+            }
+
+            verify_shop_observation(
+                &engine,
+                &wo_id,
+                &gate_overrides,
+                pure_supply,
+                &pure_slots,
+                obs,
+                &label,
+            );
+            total_steps += 1;
+        }
+
+        // Replay the entire event log into a fresh OpsEngine and verify state matches Lean.
+        let mut replayed = setup_chain_engine(&scenario.specs);
+        replayed.replay_orders_from_store(&store, None).unwrap();
+        verify_shop_observation(
+            &replayed,
+            &wo_id,
+            &gate_overrides,
+            pure_supply,
+            &pure_slots,
+            scenario.steps.last().unwrap(),
+            &format!("{} replay", scenario.name),
+        );
+    }
+    assert!(total_steps > 0);
+    println!("Compared {total_steps} shop-floor operation steps with Lean");
+}

@@ -23,6 +23,7 @@ of that kind for the rule.
 | What can the warehouse promise? | [Operations](Operations.lean) bounds whole units held, sold and issued. Arbitrary-length FIFO layer lists conserve quantity and cost. | — | [11 stock moves and 8 multi-layer FIFO moves](../crates/ledger/tests/ledger_tests.rs) cover four cost layers, rejected over-issues, returns and reversals. Fractional quantities and decimal rounding remain outside this model. |
 | How much can we bill or collect? | Ordered, filled and billed quantities obey strict matching or an explicit advance limit. Payment cannot exceed the amount due. | — | [Purchasing](../crates/procure/tests/procurement_engine.rs) tries to bill beyond receipts. [Sales](../crates/sales/tests/multi_plant_atp_and_sd.rs) follows shipment, tax, cost and two receipts. Price and tax rules are inputs. |
 | Where did the work order cost go? | Material, labor and machine cost equal finished goods, scrap and variance. | — | [One completed job](../crates/ops/tests/ops_lifecycle.rs) checks nine good units, one scrapped and zero work in progress. Rates and quantities are inputs. |
+| Can the next shop step start or pull units? | [ShopFloor](ShopFloor.lean) bounds yield and transfers per step, conserves planned plus remake units across arbitrary chains, enforces inspection holds and send-ahead batches with short-lot flush, and bounds overlapped APS start and completion times. | [Operation flow confirm, transfer, hold, remake and chain invariants](../crates/ops/src/op_flow.rs) | [43 shop-floor steps](../crates/ops/tests/op_flow_tests.rs) compare `OpsEngine` and `op_flow` against Lean across two- and three-step chains, holds, short lots, remakes and event replay. Decimal scaling, finite calendar loading and storage lie outside the proofs. |
 | What exchange gain remains after collection? | [Group](Group.lean) reconciles cash, carrying value and exchange gains through revaluation and settlement. | — | [Four positions](../crates/finance/tests/group/mod.rs) compare a euro invoice in dollars. The model takes rounded amounts and rates as given. |
 | Which intercompany balances cancel? | Only reciprocal partners offset. The smaller magnitude bounds the adjustment, including credit notes. | [Choosing the signed amount](../crates/finance/src/elimination.rs) given the three comparisons | [50 three-company examples](../crates/finance/tests/group/mod.rs) compare the balance sheet and income statement. Partner identification, decimal comparisons and translation are tested separately. |
 | Do two CAD parts clear, fit or cut into each other? | — | [Clearance verdict, travel cutoff and interval/box separation](../crates/fit/src/clearance.rs) | [Fit tests](../crates/fit/src/tests.rs) check 3D meshes, pulls and integer bounds. Verus proves verdict soundness, monotonicity, non-negativity and symmetry on orderings and integer intervals; triangle distance, boolean volumes and floating-point comparisons remain outside the proof. |
@@ -67,8 +68,8 @@ cargo test --locked -p bomcad-books -p bomcad-finance -p bomcad-ledger \
 ```
 
 Verification runs on demand. Cargo omits the proof annotations and uses the
-usual Rust toolchain. The five Lean models prove 63 theorems, Verus checks
-75 verification conditions across seven production Rust modules, and nine
+usual Rust toolchain. The six Lean models prove 87 theorems, Verus checks
+98 verification conditions across eight production Rust modules, and ten
 comparison tests run Lean to generate expected results. Run the database,
 geometry and workflow tests separately.
 

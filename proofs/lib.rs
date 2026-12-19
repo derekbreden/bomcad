@@ -3,6 +3,7 @@
 pub mod allocation;
 pub mod deposit;
 pub mod fit;
+pub mod op_flow;
 pub mod settlement;
 
 #[path = "../crates/books/src/checks/lifecycle.rs"]
