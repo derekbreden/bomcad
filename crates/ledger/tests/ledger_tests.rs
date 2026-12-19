@@ -886,6 +886,128 @@ fn stock_agrees_with_lean() {
     assert_eq!(stock_history(), expected);
 }
 
+#[test]
+#[ignore = "runs Lean on demand"]
+fn fifo_agrees_with_lean() {
+    let mut cases: serde_json::Value = serde_json::from_str(&model::run("Operations")).unwrap();
+    let expected: Vec<[Decimal; 4]> = serde_json::from_value(cases["fifo"].take()).unwrap();
+
+    let store = InMemoryEventStore::new();
+    let admin = Actor::system_admin("wh-mgr");
+    let policy = LedgerPolicy::new(Currency::USD);
+    let key = StockKey::new(
+        "US01",
+        "US-01",
+        "RAW",
+        "FIFO-MULTI",
+        StockBucket::Unrestricted,
+        None,
+        None,
+    );
+    let mut rows = Vec::new();
+    let mut observe = || {
+        let ledger = StockLedger::project(&store, &key.company).unwrap();
+        assert_fully_reconciled(&ledger);
+        let active_layers = ledger
+            .fifo_layers(&key)
+            .iter()
+            .filter(|l| !l.remaining_qty.is_zero())
+            .count();
+        rows.push([
+            ledger.on_hand(&key),
+            ledger.total_fifo_layer_value(),
+            ledger.gl_balance(accounts::COGS),
+            Decimal::from(active_layers),
+        ]);
+    };
+
+    for (idx, (qty, unit_cost, day)) in [(5, 10, 1), (7, 15, 2), (4, 25, 3)].into_iter().enumerate() {
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                "US01",
+                "US-01",
+                "RAW",
+                "FIFO-MULTI",
+                Qty::each(qty),
+                Decimal::from(unit_cost),
+                d(2026, 9, day),
+                &format!("PO-{}", idx + 1),
+            ),
+        )
+        .unwrap();
+        observe();
+    }
+
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::sales_delivery(
+            "US01", "US-01", "RAW", "FIFO-MULTI", Qty::each(8), d(2026, 9, 4), "SO-1",
+        ),
+    )
+    .unwrap();
+    observe();
+
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "US01",
+            "US-01",
+            "RAW",
+            "FIFO-MULTI",
+            Qty::each(6),
+            Decimal::from(30),
+            d(2026, 9, 5),
+            "PO-4",
+        ),
+    )
+    .unwrap();
+    observe();
+
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::sales_delivery(
+            "US01", "US-01", "RAW", "FIFO-MULTI", Qty::each(9), d(2026, 9, 6), "SO-2",
+        ),
+    )
+    .unwrap();
+    observe();
+
+    assert!(matches!(
+        LedgerService::post_movement(
+            &store,
+            &admin,
+            &policy,
+            MovementRequest::sales_delivery(
+                "US01", "US-01", "RAW", "FIFO-MULTI", Qty::each(6), d(2026, 9, 7), "SO-3",
+            ),
+        ),
+        Err(ErpError::Validation(_))
+    ));
+    observe();
+
+    LedgerService::post_movement(
+        &store,
+        &admin,
+        &policy,
+        MovementRequest::sales_delivery(
+            "US01", "US-01", "RAW", "FIFO-MULTI", Qty::each(5), d(2026, 9, 8), "SO-4",
+        ),
+    )
+    .unwrap();
+    observe();
+
+    assert_eq!(rows, expected);
+}
+
 fn stock_history() -> Vec<[Decimal; 6]> {
     let store = InMemoryEventStore::new();
     let admin = Actor::system_admin("wh-mgr");

@@ -545,8 +545,18 @@ pub struct JsonlSqliteStore {
     canon_root: PathBuf,
     events_dir: PathBuf,
     checkpoints_dir: PathBuf,
+    index_dir: PathBuf,
     conn: Mutex<Connection>,
     upcasters: UpcasterRegistry,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingCloseUndo {
+    seg_rel: String,
+    seg_prev_len: u64,
+    seg_existed: bool,
+    cp_filename: String,
+    cp_prev_contents: Option<String>,
 }
 
 impl JsonlSqliteStore {
@@ -570,6 +580,7 @@ impl JsonlSqliteStore {
             "ledger.sqlite-wal",
             "ledger.sqlite-shm",
             "ledger.sqlite-journal",
+            "pending_close.json",
         ] {
             ensure_file_no_symlink_confined(&index_dir.join(sidecar), &index_dir, true)?;
         }
@@ -584,6 +595,7 @@ impl JsonlSqliteStore {
             canon_root,
             events_dir,
             checkpoints_dir,
+            index_dir,
             conn: Mutex::new(conn),
             upcasters,
         };
@@ -597,7 +609,12 @@ impl JsonlSqliteStore {
 
     fn verify_store_dirs(&self) -> ErpResult<()> {
         let ledger_dir = self.canon_root.join("ledger");
-        for dir in [&ledger_dir, &self.events_dir, &self.checkpoints_dir] {
+        for dir in [
+            &ledger_dir,
+            &self.events_dir,
+            &self.checkpoints_dir,
+            &self.index_dir,
+        ] {
             let meta = fs::symlink_metadata(dir)?;
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(ErpError::Validation(format!(
@@ -612,6 +629,146 @@ impl JsonlSqliteStore {
                     dir.display()
                 )));
             }
+        }
+        Ok(())
+    }
+
+    fn pending_close_path(&self) -> PathBuf {
+        self.index_dir.join("pending_close.json")
+    }
+
+    fn apply_pending_close_undo(&self, undo: &PendingCloseUndo) -> ErpResult<()> {
+        let seg_path = self.events_dir.join(&undo.seg_rel);
+        ensure_file_no_symlink_confined(&seg_path, &self.events_dir, true)?;
+        if undo.seg_existed {
+            if fs::symlink_metadata(&seg_path)
+                .map(|m| !m.file_type().is_symlink() && m.is_file())
+                .unwrap_or(false)
+            {
+                let file = OpenOptions::new().write(true).open(&seg_path)?;
+                file.set_len(undo.seg_prev_len)?;
+                file.sync_data()?;
+            }
+        } else {
+            match fs::symlink_metadata(&seg_path) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                    fs::remove_file(&seg_path)?;
+                }
+                Ok(_) => {
+                    return Err(ErpError::Validation(format!(
+                        "invalid event segment path in pending close undo: '{}'",
+                        seg_path.display()
+                    )));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(ErpError::Io(e)),
+            }
+        }
+
+        if undo.cp_filename.is_empty()
+            || undo.cp_filename.contains('/')
+            || undo.cp_filename.contains('\\')
+            || undo.cp_filename.contains('\0')
+            || undo.cp_filename.contains("..")
+        {
+            return Err(ErpError::Validation(format!(
+                "invalid checkpoint filename in pending close undo: '{}'",
+                undo.cp_filename
+            )));
+        }
+        let cp_path = self.checkpoints_dir.join(&undo.cp_filename);
+        ensure_file_no_symlink_confined(&cp_path, &self.checkpoints_dir, true)?;
+        if let Some(prev) = &undo.cp_prev_contents {
+            let tmp = self.checkpoints_dir.join(format!(
+                ".{}.{}.undo.tmp",
+                undo.cp_filename,
+                uuid::Uuid::new_v4()
+            ));
+            let res: ErpResult<()> = (|| {
+                let mut f = fs::File::create(&tmp)?;
+                f.write_all(prev.as_bytes())?;
+                f.sync_data()?;
+                drop(f);
+                fs::rename(&tmp, &cp_path)?;
+                Ok(())
+            })();
+            if let Err(err) = res {
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+        } else {
+            match fs::symlink_metadata(&cp_path) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                    fs::remove_file(&cp_path)?;
+                }
+                Ok(_) => {
+                    return Err(ErpError::Validation(format!(
+                        "invalid checkpoint path in pending close undo: '{}'",
+                        cp_path.display()
+                    )));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(ErpError::Io(e)),
+            }
+        }
+        Ok(())
+    }
+
+    fn recover_pending_close(&self) -> ErpResult<bool> {
+        let pending_path = self.pending_close_path();
+        match fs::symlink_metadata(&pending_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(ErpError::Io(e)),
+            Ok(_) => {}
+        }
+        ensure_file_no_symlink_confined(&pending_path, &self.index_dir, false)?;
+        let raw = fs::read_to_string(&pending_path)?;
+        let undo: PendingCloseUndo = serde_json::from_str(&raw)?;
+        self.apply_pending_close_undo(&undo)?;
+        fs::remove_file(&pending_path)?;
+        Ok(true)
+    }
+
+    fn sync_checkpoints_in_tx(&self, tx: &rusqlite::Transaction<'_>) -> ErpResult<()> {
+        let mut disk_checkpoints = Vec::new();
+        if self.checkpoints_dir.exists() {
+            for entry in fs::read_dir(&self.checkpoints_dir)? {
+                let path = entry?.path();
+                let meta = fs::symlink_metadata(&path)?;
+                if meta.file_type().is_symlink() {
+                    return Err(ErpError::Validation(format!(
+                        "symlink rejected inside ledger/checkpoints: '{}'",
+                        path.display()
+                    )));
+                }
+                let canon = fs::canonicalize(&path)?;
+                if !canon.starts_with(&self.checkpoints_dir) {
+                    return Err(ErpError::Validation(format!(
+                        "checkpoint path escapes ledger/checkpoints: '{}'",
+                        path.display()
+                    )));
+                }
+                if meta.is_file() && canon.extension().and_then(|e| e.to_str()) == Some("json") {
+                    match fs::read_to_string(&canon)
+                        .map_err(ErpError::Io)
+                        .and_then(|raw| {
+                            serde_json::from_str::<Checkpoint>(&raw)
+                                .map_err(ErpError::Serialization)
+                        }) {
+                        Ok(cp) => disk_checkpoints.push(cp),
+                        Err(err) => {
+                            eprintln!(
+                                "[bomcad-erp-core] WARN: ignoring corrupt checkpoint file '{}': {err}",
+                                canon.display()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        tx.execute("DELETE FROM checkpoints", [])?;
+        for cp in &disk_checkpoints {
+            upsert_checkpoint(tx, cp)?;
         }
         Ok(())
     }
@@ -881,51 +1038,11 @@ impl JsonlSqliteStore {
         // Acquire the cross-process SQLite IMMEDIATE write lock before scanning, reading,
         // or repairing any JSONL segment so concurrent writers in append_locked cannot race.
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        self.verify_store_dirs()?;
+        self.recover_pending_close()?;
 
         let loaded = self.sync_events_in_tx(&tx)?;
-
-        // Sync checkpoints from disk as well, rejecting symlinks/escapes and clearing deleted
-        // checkpoints from SQLite while ignoring corrupt regular JSON files with a logged warning.
-        let mut disk_checkpoints = Vec::new();
-        if self.checkpoints_dir.exists() {
-            for entry in fs::read_dir(&self.checkpoints_dir)? {
-                let path = entry?.path();
-                let meta = fs::symlink_metadata(&path)?;
-                if meta.file_type().is_symlink() {
-                    return Err(ErpError::Validation(format!(
-                        "symlink rejected inside ledger/checkpoints: '{}'",
-                        path.display()
-                    )));
-                }
-                let canon = fs::canonicalize(&path)?;
-                if !canon.starts_with(&self.checkpoints_dir) {
-                    return Err(ErpError::Validation(format!(
-                        "checkpoint path escapes ledger/checkpoints: '{}'",
-                        path.display()
-                    )));
-                }
-                if meta.is_file() && canon.extension().and_then(|e| e.to_str()) == Some("json") {
-                    match fs::read_to_string(&canon)
-                        .map_err(ErpError::Io)
-                        .and_then(|raw| {
-                            serde_json::from_str::<Checkpoint>(&raw)
-                                .map_err(ErpError::Serialization)
-                        }) {
-                        Ok(cp) => disk_checkpoints.push(cp),
-                        Err(err) => {
-                            eprintln!(
-                                "[bomcad-erp-core] WARN: ignoring corrupt checkpoint file '{}': {err}",
-                                canon.display()
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        tx.execute("DELETE FROM checkpoints", [])?;
-        for cp in &disk_checkpoints {
-            upsert_checkpoint(&tx, cp)?;
-        }
+        self.sync_checkpoints_in_tx(&tx)?;
 
         tx.commit()?;
         Ok(loaded)
@@ -941,14 +1058,17 @@ impl JsonlSqliteStore {
             .lock()
             .map_err(|e| ErpError::Storage(e.to_string()))?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        self.verify_store_dirs()?;
+        let recovered = self.recover_pending_close()?;
 
-        // Sync unsynced on-disk JSONL segments BEFORE checking OCC expected_version and BEFORE
-        // deduplicating/inserting incoming events into SQLite or buffering lines for disk write.
-        if expected.is_empty() {
-            self.sync_target_segments_in_tx(&tx, events)?;
-        } else {
+        if recovered || !expected.is_empty() {
             self.sync_events_in_tx(&tx)?;
+            if recovered {
+                self.sync_checkpoints_in_tx(&tx)?;
+            }
             check_sqlite_versions(&tx, expected)?;
+        } else {
+            self.sync_target_segments_in_tx(&tx, events)?;
         }
 
         if events.is_empty() {
@@ -1018,6 +1138,149 @@ impl JsonlSqliteStore {
             return Err(ErpError::Storage(err.to_string()));
         }
         Ok(appended)
+    }
+
+    fn write_close(
+        &self,
+        event: EventEnvelope,
+        cp: &Checkpoint,
+        after_event_append: impl FnOnce() -> ErpResult<()>,
+    ) -> ErpResult<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| ErpError::Storage(e.to_string()))?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        self.verify_store_dirs()?;
+        if self.recover_pending_close()? {
+            self.sync_checkpoints_in_tx(&tx)?;
+        }
+        self.sync_events_in_tx(&tx)?;
+
+        let previous: u64 = tx.query_row(
+            "SELECT COUNT(*) FROM events WHERE company = ?1",
+            params![event.company.as_str()],
+            |r| r.get(0),
+        )?;
+        cp.validate_close(&event, previous)?;
+
+        let safe_company = Self::sanitize_checkpoint_company(cp.company.as_str())?;
+        let cp_filename = format!("{}-{}.checkpoint.json", safe_company, cp.period.key());
+        let cp_path = self.checkpoints_dir.join(&cp_filename);
+        ensure_file_no_symlink_confined(&cp_path, &self.checkpoints_dir, true)?;
+        let cp_tmp_path = self
+            .checkpoints_dir
+            .join(format!(".{cp_filename}.{}.tmp", uuid::Uuid::new_v4()));
+        if cp_path.parent() != Some(self.checkpoints_dir.as_path())
+            || cp_tmp_path.parent() != Some(self.checkpoints_dir.as_path())
+        {
+            return Err(ErpError::Validation(format!(
+                "checkpoint path escapes checkpoints directory for company '{}'",
+                cp.company
+            )));
+        }
+
+        let bucket = event.period_bucket();
+        let writer = Self::sanitize_writer(&event.writer_id);
+        let seg_dir = ensure_no_symlink_dir(&self.events_dir, &[&bucket])?;
+        let seg_path = seg_dir.join(format!("{writer}.jsonl"));
+        ensure_file_no_symlink_confined(&seg_path, &self.events_dir, true)?;
+        let seg_rel = format!("{bucket}/{writer}.jsonl");
+
+        if insert_event_row(&tx, &event)?.is_none() {
+            return Err(ErpError::Storage("Could not save the period close.".into()));
+        }
+        upsert_checkpoint(&tx, cp)?;
+
+        let cp_pretty = serde_json::to_string_pretty(cp)?;
+        let mut stored = event.clone();
+        stored.seq = None;
+        let mut ev_buf = Vec::new();
+        serde_json::to_writer(&mut ev_buf, &stored)?;
+        ev_buf.push(b'\n');
+
+        let (seg_existed, seg_prev_len) = match fs::metadata(&seg_path) {
+            Ok(meta) => (true, meta.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, 0),
+            Err(e) => return Err(ErpError::Io(e)),
+        };
+        let cp_prev_contents = match fs::symlink_metadata(&cp_path) {
+            Ok(_) => Some(fs::read_to_string(&cp_path)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(ErpError::Io(e)),
+        };
+
+        let undo = PendingCloseUndo {
+            seg_rel: seg_rel.clone(),
+            seg_prev_len,
+            seg_existed,
+            cp_filename,
+            cp_prev_contents,
+        };
+
+        let pending_path = self.pending_close_path();
+        ensure_file_no_symlink_confined(&pending_path, &self.index_dir, true)?;
+        let pending_tmp = self
+            .index_dir
+            .join(format!(".pending_close.{}.tmp", uuid::Uuid::new_v4()));
+
+        let stage_result: ErpResult<()> = (|| {
+            let mut cf = fs::File::create(&cp_tmp_path)?;
+            cf.write_all(cp_pretty.as_bytes())?;
+            cf.sync_data()?;
+            drop(cf);
+
+            let undo_json = serde_json::to_string(&undo)?;
+            let mut pf = fs::File::create(&pending_tmp)?;
+            pf.write_all(undo_json.as_bytes())?;
+            pf.sync_data()?;
+            drop(pf);
+            fs::rename(&pending_tmp, &pending_path)?;
+            Ok(())
+        })();
+        if let Err(err) = stage_result {
+            let _ = fs::remove_file(&cp_tmp_path);
+            let _ = fs::remove_file(&pending_tmp);
+            return Err(err);
+        }
+
+        let commit_disk_result: ErpResult<()> = (|| {
+            let mut ef = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&seg_path)?;
+            ef.write_all(&ev_buf)?;
+            ef.sync_data()?;
+            drop(ef);
+
+            let bytes = fs::read(&seg_path)?;
+            let hash = format!("{:x}", Sha256::digest(&bytes));
+            tx.execute(
+                "INSERT OR REPLACE INTO segment_sync(rel_path, byte_len, sha256, synced_at) VALUES (?1, ?2, ?3, ?4)",
+                params![seg_rel, bytes.len() as i64, hash, Utc::now().to_rfc3339()],
+            )?;
+
+            after_event_append()?;
+
+            fs::rename(&cp_tmp_path, &cp_path)?;
+            Ok(())
+        })();
+
+        if let Err(err) = commit_disk_result {
+            let _ = fs::remove_file(&cp_tmp_path);
+            let _ = self.apply_pending_close_undo(&undo);
+            let _ = fs::remove_file(&pending_path);
+            return Err(err);
+        }
+
+        if let Err(err) = tx.commit() {
+            let _ = self.apply_pending_close_undo(&undo);
+            let _ = fs::remove_file(&pending_path);
+            return Err(ErpError::Storage(err.to_string()));
+        }
+
+        fs::remove_file(&pending_path)?;
+        Ok(())
     }
 
     fn sanitize_writer(writer_id: &str) -> String {
@@ -1423,6 +1686,10 @@ impl EventStore for JsonlSqliteStore {
         Ok(max.unwrap_or(0) as u64)
     }
 
+    fn commit_close(&self, event: EventEnvelope, cp: &Checkpoint) -> ErpResult<()> {
+        self.write_close(event, cp, || Ok(()))
+    }
+
     fn save_checkpoint(&self, cp: &Checkpoint) -> ErpResult<()> {
         self.verify_store_dirs()?;
         let safe_company = Self::sanitize_checkpoint_company(cp.company.as_str())?;
@@ -1446,6 +1713,10 @@ impl EventStore for JsonlSqliteStore {
             .lock()
             .map_err(|e| ErpError::Storage(e.to_string()))?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if self.recover_pending_close()? {
+            self.sync_events_in_tx(&tx)?;
+            self.sync_checkpoints_in_tx(&tx)?;
+        }
         let write_result: ErpResult<()> = (|| {
             let mut f = fs::File::create(&tmp_path)?;
             f.write_all(pretty.as_bytes())?;
@@ -1520,4 +1791,107 @@ fn load_latest_checkpoint(
         return Ok(None);
     };
     Ok(Some(row_to_checkpoint(row?)?))
+}
+
+#[cfg(test)]
+mod close_atomicity_tests {
+    use super::*;
+    use crate::calendar::FiscalPeriod;
+    use serde_json::json;
+
+    fn close_pair(company: &str, period: FiscalPeriod, event_count: u64) -> (EventEnvelope, Checkpoint) {
+        let ev = EventEnvelope::new(
+            company,
+            None,
+            "controller",
+            "local",
+            "fiscal_period",
+            period.key(),
+            "period.closed",
+            json!({ "year": period.year, "period": period.period }),
+        );
+        let cp = Checkpoint::new(
+            CompanyCode::from(company),
+            period,
+            ev.id,
+            ev.occurred_at,
+            event_count,
+            json!({ "closed": period.key() }),
+        );
+        (ev, cp)
+    }
+
+    #[test]
+    fn interrupted_close_after_event_append_leaves_neither_half() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonlSqliteStore::open(dir.path()).unwrap();
+        let seed = EventEnvelope::new("US01", None, "clerk", "local", "journal", "JE-1", "journal.posted", json!({}));
+        store.append(&[seed]).unwrap();
+
+        let (ev, cp) = close_pair("US01", FiscalPeriod::new(2026, 3).unwrap(), 2);
+        let err = store
+            .write_close(ev.clone(), &cp, || {
+                Err(ErpError::Storage("simulated crash before checkpoint rename".into()))
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated crash"), "{err}");
+
+        drop(store);
+        let reopened = JsonlSqliteStore::open(dir.path()).unwrap();
+        assert_eq!(reopened.export_snapshot().unwrap().len(), 1);
+        assert!(reopened.get(ev.id).unwrap().is_none());
+        assert!(reopened.latest_checkpoint(&CompanyCode::from("US01")).unwrap().is_none());
+
+        reopened.commit_close(ev.clone(), &cp).unwrap();
+        drop(reopened);
+        let after = JsonlSqliteStore::open(dir.path()).unwrap();
+        assert_eq!(after.export_snapshot().unwrap().len(), 2);
+        assert!(after.get(ev.id).unwrap().is_some());
+        assert_eq!(after.latest_checkpoint(&CompanyCode::from("US01")).unwrap(), Some(cp));
+    }
+
+    #[test]
+    fn reopen_rolls_back_pending_close_left_by_hard_crash() {
+        for include_checkpoint in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = JsonlSqliteStore::open(dir.path()).unwrap();
+            let seed = EventEnvelope::new("US01", None, "clerk", "local", "journal", "JE-1", "journal.posted", json!({}));
+            store.append(&[seed]).unwrap();
+            let seg_rel = format!("{}/local.jsonl", Utc::now().format("%Y-%m"));
+            let seg_path = store.events_dir.join(&seg_rel);
+            let prev_len = fs::metadata(&seg_path).unwrap().len();
+
+            let (ev, cp) = close_pair("US01", FiscalPeriod::new(2026, 4).unwrap(), 2);
+            let cp_filename = format!("US01-{}.checkpoint.json", cp.period.key());
+            let undo = PendingCloseUndo {
+                seg_rel: seg_rel.clone(),
+                seg_prev_len: prev_len,
+                seg_existed: true,
+                cp_filename: cp_filename.clone(),
+                cp_prev_contents: None,
+            };
+            fs::write(store.pending_close_path(), serde_json::to_string(&undo).unwrap()).unwrap();
+
+            let mut stored = ev.clone();
+            stored.seq = None;
+            let mut f = OpenOptions::new().append(true).open(&seg_path).unwrap();
+            serde_json::to_writer(&mut f, &stored).unwrap();
+            f.write_all(b"\n").unwrap();
+            if include_checkpoint {
+                fs::write(
+                    store.checkpoints_dir.join(&cp_filename),
+                    serde_json::to_string_pretty(&cp).unwrap(),
+                )
+                .unwrap();
+            }
+            drop(store);
+
+            let reopened = JsonlSqliteStore::open(dir.path()).unwrap();
+            assert!(!reopened.pending_close_path().exists());
+            assert_eq!(reopened.export_snapshot().unwrap().len(), 1);
+            assert!(reopened.get(ev.id).unwrap().is_none());
+            assert!(reopened.latest_checkpoint(&CompanyCode::from("US01")).unwrap().is_none());
+            assert!(!reopened.checkpoints_dir.join(&cp_filename).exists());
+        }
+    }
 }

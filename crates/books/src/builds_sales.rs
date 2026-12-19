@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 mod counter;
+pub mod deposit;
 pub use counter::{
     CounterCheckout, CounterCredit, CounterItem, CounterLine, CounterPayment, CounterPickup,
     CounterSale, CounterSaleRequest,
@@ -1043,7 +1044,28 @@ pub fn prepare_customer_invoice(
         aggregate_id: Some(dep.deposit_id.clone()),
         ..Default::default()
     })?.len() as u64;
-    if invoice.deposit_credit_applied > available_deposit(ws, &dep, invoice.date)? {
+    let available = available_deposit(ws, &dep, invoice.date)?;
+    let scale = dep
+        .original_amount
+        .scale()
+        .max(dep.recognized_amount.scale())
+        .max(available.scale())
+        .max(invoice.deposit_credit_applied.scale())
+        .max(invoice.grand_total.scale());
+    let to_u = |d: Decimal| -> ErpResult<u128> {
+        deposit_decimal_to_u128(d, scale)
+            .ok_or_else(|| ErpError::Validation("Check the amount left on this deposit.".into()))
+    };
+    let decision = deposit::allocate_deposit(
+        to_u(dep.original_amount)?,
+        to_u(dep.recognized_amount)?,
+        to_u(available)?,
+        Some(to_u(invoice.grand_total)?),
+        to_u(invoice.deposit_credit_applied)?,
+        false,
+        false,
+    );
+    if !matches!(decision, deposit::DepositDecision::Apply(_)) {
         return Err(ErpError::Validation("Check the amount left on this deposit.".into()));
     }
     prepared.deposit_claims = vec![
@@ -2184,27 +2206,80 @@ fn prepare_recognition(
         return Err(ErpError::Validation(format!("Deposit {dep_id} arrived on {}.", dep.date)));
     }
     let target = req.apply_to_invoice_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    if let Some(prev) = dep
+    let existing = dep
         .recognitions
         .iter()
-        .find(|r| r.recognition_id == rec_id)
-    {
-        if prev.amount == amt && prev.date == req.date && prev.applied_invoice_id.as_deref() == target
-            && (target.is_some() || req.revenue_account.as_deref().map(str::trim)
-                .filter(|s| !s.is_empty()).is_none_or(|c| c == prev.offset_account.as_str()))
-        {
-            return Ok((dep, Vec::new()));
-        }
-        return Err(ErpError::Validation(format!(
-            "recognition_id '{rec_id}' already exists on deposit '{dep_id}' with different amount/date"
-        )));
-    }
+        .find(|r| r.recognition_id == rec_id);
+    let already_recorded = existing.is_some();
+    let same_request = existing.is_some_and(|prev| {
+        prev.amount == amt
+            && prev.date == req.date
+            && prev.applied_invoice_id.as_deref() == target
+            && (target.is_some()
+                || req
+                    .revenue_account
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none_or(|c| c == prev.offset_account.as_str()))
+    });
     let available = available_deposit(ws, &dep, req.date)?;
-    if amt > available {
-        return Err(ErpError::Validation(format!(
-            "cannot recognize {amt} from deposit '{dep_id}': only {available} remains unearned"
-        )));
-    }
+    let target_invoice_due = if let Some(invoice) = target
+        && !already_recorded
+    {
+        list_customer_invoices(ws, req.date)?
+            .invoices
+            .into_iter()
+            .find(|i| i.invoice_id == invoice && i.customer_id == dep.customer_id)
+            .map(|i| i.open_amount.max(Decimal::ZERO))
+    } else {
+        None
+    };
+    let scale = dep
+        .original_amount
+        .scale()
+        .max(dep.recognized_amount.scale())
+        .max(available.scale())
+        .max(amt.scale())
+        .max(target_invoice_due.map_or(0, |d| d.scale()));
+    let to_u = |d: Decimal| -> ErpResult<u128> {
+        deposit_decimal_to_u128(d, scale)
+            .ok_or_else(|| ErpError::Validation("deposit amount overflow".into()))
+    };
+    let alloc = match deposit::allocate_deposit(
+        to_u(dep.original_amount)?,
+        to_u(dep.recognized_amount)?,
+        to_u(available)?,
+        target_invoice_due.map(&to_u).transpose()?,
+        to_u(amt)?,
+        already_recorded,
+        same_request,
+    ) {
+        deposit::DepositDecision::Apply(alloc) => alloc,
+        deposit::DepositDecision::Repeat => return Ok((dep, Vec::new())),
+        deposit::DepositDecision::DuplicateId => {
+            return Err(ErpError::Validation(format!(
+                "recognition_id '{rec_id}' already exists on deposit '{dep_id}' with different amount/date"
+            )));
+        }
+        deposit::DepositDecision::NonPositive => {
+            return Err(ErpError::Validation(
+                "recognition amount must be positive".into(),
+            ));
+        }
+        deposit::DepositDecision::ExceedsDeposit => {
+            return Err(ErpError::Validation(format!(
+                "cannot recognize {amt} from deposit '{dep_id}': only {available} remains unearned"
+            )));
+        }
+        deposit::DepositDecision::ExceedsInvoice => {
+            return Err(ErpError::Validation(format!(
+                "cannot apply {amt} from deposit '{dep_id}': exceeds open balance ({}) on invoice '{}'",
+                target_invoice_due.unwrap_or(Decimal::ZERO),
+                target.unwrap_or_default()
+            )));
+        }
+    };
 
     let catalog = load_accounts_catalog(ws)?;
     let engine = build_finance_engine(ws)?;
@@ -2295,15 +2370,26 @@ fn prepare_recognition(
     };
     events.push(recognition_event(ws, &actor, &rec)?);
 
-    dep.recognized_amount += amt;
-    dep.remaining_amount -= amt;
-    dep.status = if dep.remaining_amount.is_zero() {
-        "recognized".to_string()
-    } else {
-        "partially_recognized".to_string()
-    };
+    dep.recognized_amount = deposit_u128_to_decimal(alloc.recognized_total, scale)?;
+    dep.remaining_amount = deposit_u128_to_decimal(alloc.deposit_remaining, scale)?;
+    dep.status = alloc.status.as_str().to_string();
     dep.recognitions.push(rec);
     Ok((dep, events))
+}
+
+fn deposit_decimal_to_u128(d: Decimal, scale: u32) -> Option<u128> {
+    if d.is_sign_negative() {
+        return None;
+    }
+    let factor = 10u128.checked_pow(scale.checked_sub(d.scale())?)?;
+    d.mantissa().unsigned_abs().checked_mul(factor)
+}
+
+fn deposit_u128_to_decimal(units: u128, scale: u32) -> ErpResult<Decimal> {
+    let mantissa = i128::try_from(units)
+        .map_err(|_| ErpError::Validation("deposit amount overflow".into()))?;
+    Decimal::try_from_i128_with_scale(mantissa, scale)
+        .map_err(|e| ErpError::Validation(format!("deposit amount overflow: {e}")))
 }
 
 /// Lists all customer deposits / prepaid seasonal retainers with remaining unearned balances.
@@ -2333,9 +2419,16 @@ fn available_deposit(ws: &BooksWorkspace, dep: &CustomerDepositRecord, day: Naiv
     if dep.date > day {
         return Ok(Decimal::ZERO);
     }
-    Ok(deposits_after_reversals(ws, day)?.into_iter()
+    let Some(as_of_dep) = deposits_after_reversals(ws, day)?
+        .into_iter()
         .find(|d| d.deposit_id == dep.deposit_id)
-        .map_or(Decimal::ZERO, |d| d.remaining_amount.min(dep.remaining_amount)))
+    else {
+        return Ok(Decimal::ZERO);
+    };
+    let scale = as_of_dep.remaining_amount.scale().max(dep.remaining_amount.scale());
+    let as_of_u = deposit_decimal_to_u128(as_of_dep.remaining_amount, scale).unwrap_or(0);
+    let latest_u = deposit_decimal_to_u128(dep.remaining_amount, scale).unwrap_or(0);
+    deposit_u128_to_decimal(deposit::available_balance(as_of_u, latest_u), scale)
 }
 
 pub(crate) fn require_deposit_reversible(ws: &BooksWorkspace, id: &str, day: NaiveDate) -> ErpResult<()> {
@@ -2392,14 +2485,39 @@ fn deposits_after_reversals(ws: &BooksWorkspace, through: NaiveDate) -> ErpResul
                     && !reversed.contains(&rec.journal_entry_id)
                     && let Some(dep) = by_id.get_mut(&rec.deposit_id)
                 {
-                    dep.recognized_amount += rec.amount;
-                    dep.remaining_amount = (dep.original_amount - dep.recognized_amount).max(Decimal::ZERO);
-                    dep.status = if dep.remaining_amount.is_zero() {
-                        "recognized".to_string()
-                    } else {
-                        "partially_recognized".to_string()
-                    };
                     dep.recognitions.push(rec);
+                    let scale = dep
+                        .recognitions
+                        .iter()
+                        .map(|r| r.amount.scale())
+                        .fold(dep.original_amount.scale(), u32::max);
+                    let amounts: Option<Vec<u128>> = dep
+                        .recognitions
+                        .iter()
+                        .map(|r| deposit_decimal_to_u128(r.amount, scale))
+                        .collect();
+                    if let (Some(orig_u), Some(amts)) =
+                        (deposit_decimal_to_u128(dep.original_amount, scale), amounts)
+                        && let Some((rec_u, rem_u, status)) =
+                            deposit::replay_recognitions(orig_u, &amts)
+                        && let (Ok(rec_d), Ok(rem_d)) = (
+                            deposit_u128_to_decimal(rec_u, scale),
+                            deposit_u128_to_decimal(rem_u, scale),
+                        )
+                    {
+                        dep.recognized_amount = rec_d;
+                        dep.remaining_amount = rem_d;
+                        dep.status = status.as_str().to_string();
+                    } else {
+                        let sum: Decimal = dep.recognitions.iter().map(|r| r.amount).sum();
+                        dep.recognized_amount = sum;
+                        dep.remaining_amount = (dep.original_amount - sum).max(Decimal::ZERO);
+                        dep.status = if dep.remaining_amount.is_zero() {
+                            deposit::DepositStatus::Recognized.as_str().to_string()
+                        } else {
+                            deposit::DepositStatus::PartiallyRecognized.as_str().to_string()
+                        };
+                    }
                 }
             }
             _ => {}

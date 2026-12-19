@@ -19,3 +19,6 @@ parry3d-f64.workspace = true
 [dev-dependencies]
 serde_json.workspace = true
 bomcad-io.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }

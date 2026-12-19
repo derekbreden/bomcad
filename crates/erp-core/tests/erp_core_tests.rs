@@ -1024,3 +1024,69 @@ fn competing_orders_cannot_claim_the_same_bill() {
         assert_eq!(store.export_snapshot().unwrap().len(), 4);
     }
 }
+
+#[test]
+fn file_store_period_close_and_checkpoint_commit_atomically() {
+    let tmp = TempDir::new().unwrap();
+    let store = JsonlSqliteStore::open(tmp.path()).unwrap();
+    let co = CompanyCode::from("US01");
+    let seed = EventEnvelope::new("US01", None, "clerk", "local", "journal", "JE-1", "journal.posted", json!({}));
+    store.append(&[seed]).unwrap();
+
+    let period = FiscalPeriod::new(2026, 3).unwrap();
+    let make_close = |count: u64| {
+        let ev = EventEnvelope::new(
+            "US01",
+            None,
+            "controller",
+            "local",
+            "fiscal_period",
+            period.key(),
+            "period.closed",
+            json!({ "year": 2026, "period": 3 }),
+        );
+        let cp = Checkpoint::new(
+            co.clone(),
+            period,
+            ev.id,
+            ev.occurred_at,
+            count,
+            json!({ "cash": "100.00" }),
+        );
+        (ev, cp)
+    };
+
+    // Stale event count rejects without saving either half.
+    let (stale_ev, stale_cp) = make_close(1);
+    assert!(matches!(store.commit_close(stale_ev.clone(), &stale_cp), Err(ErpError::Validation(_))));
+    assert!(store.get(stale_ev.id).unwrap().is_none());
+    assert!(store.latest_checkpoint(&co).unwrap().is_none());
+
+    // Interrupting checkpoint insert inside SQLite rolls back the period close too.
+    let db_path = tmp.path().join(".bomcad/ledger.sqlite");
+    let sql = rusqlite::Connection::open(&db_path).unwrap();
+    sql.execute_batch(
+        "CREATE TRIGGER block_cp BEFORE INSERT ON checkpoints
+         BEGIN SELECT RAISE(ABORT, 'interrupted checkpoint'); END;",
+    )
+    .unwrap();
+    let (ev, cp) = make_close(2);
+    let err = store.commit_close(ev.clone(), &cp).unwrap_err();
+    assert!(err.to_string().contains("interrupted checkpoint"), "{err}");
+    sql.execute_batch("DROP TRIGGER block_cp;").unwrap();
+    drop(sql);
+
+    drop(store);
+    let reopened = JsonlSqliteStore::open(tmp.path()).unwrap();
+    assert_eq!(reopened.export_snapshot().unwrap().len(), 1);
+    assert!(reopened.get(ev.id).unwrap().is_none());
+    assert!(reopened.latest_checkpoint(&co).unwrap().is_none());
+
+    // Retrying cleanly persists both the close boundary and checkpoint across reopen.
+    reopened.commit_close(ev.clone(), &cp).unwrap();
+    drop(reopened);
+    let final_store = JsonlSqliteStore::open(tmp.path()).unwrap();
+    assert_eq!(final_store.export_snapshot().unwrap().len(), 2);
+    assert!(final_store.get(ev.id).unwrap().is_some());
+    assert_eq!(final_store.latest_checkpoint(&co).unwrap(), Some(cp));
+}

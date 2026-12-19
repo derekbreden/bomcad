@@ -7,11 +7,13 @@
 //! histogram of clearance over the meeting area; the seated and apart poses; and a verdict
 //! against what is meant. Everything is measured from the triangles every time. `FIT.md` beside
 //! this crate says what each number is and how it is found.
+pub mod clearance;
 mod pull;
 mod region;
 mod side;
 mod sweep;
 
+pub use clearance::State;
 pub use pull::Source;
 pub use region::{Histogram, Patch};
 
@@ -124,35 +126,6 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Options {
         Options { band_mm: None, max_edge_mm: 1.0, budget: 200_000, travel_limit_mm: None }
-    }
-}
-
-/// The verdict.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum State {
-    /// The least clearance lies in the range meant, and the travel meant is free.
-    Fits,
-    /// Less clearance (or more interference) than meant.
-    Tight,
-    /// More clearance (or less interference) than meant.
-    Loose,
-    /// The parts cut into each other where the range meant does not allow it, or `a` cuts into
-    /// something within the travel meant.
-    Cuts,
-    /// Could not be measured; `reasons` says why.
-    Unmeasured,
-}
-
-impl State {
-    pub fn name(self) -> &'static str {
-        match self {
-            State::Fits => "fits",
-            State::Tight => "tight",
-            State::Loose => "loose",
-            State::Cuts => "cuts",
-            State::Unmeasured => "unmeasured",
-        }
     }
 }
 
@@ -640,7 +613,12 @@ pub fn measure(prepared: &Prepared, a: &[usize], b: &[usize], around: &[usize], 
         let mut nearby = Vec::new();
         for &i in around.iter().filter(|i| !a.contains(i) && !b.contains(i)) {
             let Some([lo, hi]) = prepared.bounds(i) else { continue };
-            if (0..3).any(|k| lo[k] > swept[1][k] || hi[k] < swept[0][k]) {
+            if (0..3).any(|k| {
+                clearance::intervals_disjoint(
+                    lo[k].total_cmp(&swept[1][k]),
+                    swept[0][k].total_cmp(&hi[k]),
+                )
+            }) {
                 continue;
             }
             nearby.push(Side::surroundings(prepared, i)?);
@@ -688,37 +666,57 @@ pub fn measure(prepared: &Prepared, a: &[usize], b: &[usize], around: &[usize], 
     // The verdict.
     let [lo, hi] = range;
     let l = least.mm;
-    report.state = if !signed {
-        reasons.push(format!(
+    report.state = clearance::decide_state(
+        signed,
+        l.total_cmp(&0.0),
+        lo.total_cmp(&0.0),
+        l.total_cmp(&lo),
+        l.total_cmp(&hi),
+    );
+    match report.state {
+        State::Unmeasured => reasons.push(format!(
             "{} The surfaces are {} mm apart, but whether the parts cut into each other cannot be told.",
             volume_error.clone().unwrap_or_default(),
             fixed(l, 3)
-        ));
-        State::Unmeasured
-    } else if l < 0.0 && lo >= 0.0 {
-        reasons.push(format!("The parts cut into each other {:.3} mm deep, and the range meant allows no interference.", -l));
-        State::Cuts
-    } else if l < lo {
-        reasons.push(format!("{} mm is below the least meant, {} mm.", fixed(l, 3), fixed(lo, 3)));
-        State::Tight
-    } else if l > hi {
-        reasons.push(format!("{} mm is above the most meant, {} mm.", fixed(l, 3), fixed(hi, 3)));
-        State::Loose
-    } else {
-        State::Fits
-    };
-    if let (Some(want), true) = (meant.travel, matches!(report.state, State::Fits | State::Tight | State::Loose)) {
-        match &report.travel {
+        )),
+        State::Cuts => reasons.push(format!(
+            "The parts cut into each other {:.3} mm deep, and the range meant allows no interference.",
+            -l
+        )),
+        State::Tight => reasons.push(format!(
+            "{} mm is below the least meant, {} mm.",
+            fixed(l, 3),
+            fixed(lo, 3)
+        )),
+        State::Loose => reasons.push(format!(
+            "{} mm is above the most meant, {} mm.",
+            fixed(l, 3),
+            fixed(hi, 3)
+        )),
+        State::Fits => {}
+    }
+    if let Some(want) = meant.travel {
+        let travel_blocked = match &report.travel {
             Some(t) if t.free_mm + 1e-9 < want => {
-                reasons.push(format!("a cuts into another solid after {:.3} mm of the {want:.3} mm travel meant.", t.free_mm));
-                report.state = State::Cuts;
+                if matches!(report.state, State::Fits | State::Tight | State::Loose) {
+                    reasons.push(format!(
+                        "a cuts into another solid after {:.3} mm of the {want:.3} mm travel meant.",
+                        t.free_mm
+                    ));
+                }
+                true
             }
             None => {
-                reasons.push(format!("No direction frees a, so the {want:.3} mm travel meant is not free."));
-                report.state = State::Cuts;
+                if matches!(report.state, State::Fits | State::Tight | State::Loose) {
+                    reasons.push(format!(
+                        "No direction frees a, so the {want:.3} mm travel meant is not free."
+                    ));
+                }
+                true
             }
-            _ => (),
-        }
+            _ => false,
+        };
+        report.state = clearance::apply_travel(report.state, travel_blocked);
     }
     if let Some(e) = &report.volume_error
         && signed

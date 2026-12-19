@@ -22,6 +22,7 @@ pub mod fx;
 pub mod gl;
 pub mod payroll;
 pub mod sap_hana;
+pub mod settlement;
 pub mod statements;
 pub mod subledger;
 

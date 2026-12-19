@@ -123,7 +123,14 @@ fn crop(points: &[Point<f64>], triangles: &[[u32; 3]], near: Bounds, flags: TriM
     let mut kept = Vec::new();
     for t in triangles {
         let corners = t.map(|i| points[i as usize]);
-        let outside = (0..3).any(|k| corners.iter().all(|c| c[k] < near[0][k]) || corners.iter().all(|c| c[k] > near[1][k]));
+        let outside = (0..3).any(|k| {
+            let tri_lo = corners[0][k].min(corners[1][k]).min(corners[2][k]);
+            let tri_hi = corners[0][k].max(corners[1][k]).max(corners[2][k]);
+            crate::clearance::intervals_disjoint(
+                tri_lo.total_cmp(&near[1][k]),
+                near[0][k].total_cmp(&tri_hi),
+            )
+        });
         if outside {
             continue;
         }

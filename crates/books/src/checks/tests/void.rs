@@ -297,3 +297,228 @@ fn clearing_and_voiding_compete_for_the_same_check() {
         balances(&ws, "50000", "2000");
     }
 }
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LeanCheckAction {
+    Issue { day: u32, bill0: i64, bill1: i64 },
+    Clear,
+    Unmatch,
+    Cancel { day: u32, reason: String },
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct LeanCheckObservation {
+    slot: usize,
+    action: LeanCheckAction,
+    outcome: String,
+    statuses: Vec<String>,
+    bank: i64,
+    bills: Vec<i64>,
+}
+
+fn verify_check_observation(ws: &BooksWorkspace, obs: &LeanCheckObservation) {
+    let day = d(2026, 5, 31);
+    let checks = list_checks(ws).unwrap();
+    let actual_statuses: Vec<&str> = (0..obs.statuses.len())
+        .map(|k| {
+            let id = format!("lean-slot-{k}");
+            match checks.iter().find(|c| c.check_id == id).map(|c| c.status) {
+                None => "unused",
+                Some(CheckStatus::Issued) => "issued",
+                Some(CheckStatus::Cleared) => "cleared",
+                Some(CheckStatus::Voided) => "voided",
+            }
+        })
+        .collect();
+    assert_eq!(actual_statuses, obs.statuses, "statuses after {obs:?}");
+
+    let trial = build_finance_engine(ws)
+        .unwrap()
+        .trial_balance(ws.store(), ws.company(), day)
+        .unwrap();
+    assert_eq!(
+        trial.account_debit_minus_credit("1100"),
+        Decimal::new(obs.bank, 2),
+        "bank after {obs:?}"
+    );
+
+    let report = list_vendor_bills(ws, day).unwrap();
+    assert!(report.reconciles_to_gl, "GL reconciliation after {obs:?}");
+    let expected_b0 = Decimal::new(obs.bills[0], 2);
+    let expected_b1 = Decimal::new(obs.bills[1], 2);
+    assert_eq!(
+        report.total_open_bills,
+        expected_b0 + expected_b1,
+        "total AP after {obs:?}"
+    );
+    for (bill_id, expected) in [("COOP-101", expected_b0), ("COOP-102", expected_b1)] {
+        let actual = report
+            .bills
+            .iter()
+            .find(|b| b.bill_id == bill_id)
+            .map_or(Decimal::ZERO, |b| b.open_amount);
+        assert_eq!(actual, expected, "{bill_id} after {obs:?}");
+    }
+    let expected_docs: std::collections::BTreeMap<_, _> = [
+        ("V-COOP::COOP-101", expected_b0),
+        ("V-COOP::COOP-102", expected_b1),
+    ]
+    .into_iter()
+    .filter(|(_, amt)| !amt.is_zero())
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    let projected_docs: std::collections::BTreeMap<_, _> = ws
+        .store()
+        .query_documents(ws.company(), Some("vendor_bill"), None)
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.doc_id, row.balance_str.parse::<Decimal>().unwrap()))
+        .filter(|(_, amt)| !amt.is_zero())
+        .collect();
+    assert_eq!(projected_docs, expected_docs, "documents after {obs:?}");
+}
+
+#[test]
+#[ignore = "runs the Lean checks model on demand"]
+fn checks_agrees_with_lean() {
+    use crate::banking::{
+        ImportStatementRequest, MatchLineRequest, UnmatchLineRequest, import_statement,
+        list_statement_lines, match_statement_line, unmatch_statement_line,
+    };
+
+    let mut total_steps = 0usize;
+    for (scenario_idx, line) in crate::model::run("Checks").lines().enumerate() {
+        let history: Vec<LeanCheckObservation> = serde_json::from_str(line).unwrap();
+        let (dir, ws, template) = two_bills();
+        let mut matched_line: std::collections::BTreeMap<usize, String> =
+            std::collections::BTreeMap::new();
+
+        for (step_idx, obs) in history.iter().enumerate() {
+            let slot_id = format!("lean-slot-{}", obs.slot);
+            let (before, result): (u64, ErpResult<()>) = match &obs.action {
+                LeanCheckAction::Issue { day, bill0, bill1 } => {
+                    let mut req = template.clone();
+                    req.check_id = Some(slot_id.clone());
+                    req.date = d(2026, 5, *day);
+                    req.apply_to_bills = [
+                        ("COOP-101", *bill0),
+                        ("COOP-102", *bill1),
+                    ]
+                    .into_iter()
+                    .filter(|(_, cents)| *cents > 0)
+                    .map(|(bill_id, cents)| CheckBillApplication {
+                        bill_id: bill_id.into(),
+                        vendor_id: Some("V-COOP".into()),
+                        amount: Some(Decimal::new(cents, 2)),
+                    })
+                    .collect();
+                    let before = ws.store().latest_seq().unwrap();
+                    (before, write_check_v2(&ws, req).map(|_| ()))
+                }
+                LeanCheckAction::Clear => {
+                    let check = list_checks(&ws)
+                        .unwrap()
+                        .into_iter()
+                        .find(|c| c.check_id == slot_id)
+                        .unwrap_or_else(|| panic!("clear on missing check {obs:?}"));
+                    let ext = format!("CLR-{scenario_idx}-{step_idx}");
+                    let import_req: ImportStatementRequest = serde_json::from_value(serde_json::json!({
+                        "account_code": "1100",
+                        "format": "json_lines",
+                        "source_label": "lean-checks.json",
+                        "lines": [{
+                            "date": "2026-05-25",
+                            "description": format!("Check {}", check.check_number),
+                            "external_id": ext,
+                            "amount": (-check.total_amount).to_string()
+                        }],
+                        "sign_off": owner(),
+                    }))
+                    .unwrap();
+                    import_statement(&ws, import_req).unwrap();
+                    let line_id = list_statement_lines(&ws, "1100")
+                        .unwrap()
+                        .into_iter()
+                        .find(|l| l.external_id.as_deref() == Some(ext.as_str()))
+                        .unwrap()
+                        .line_id;
+                    let before = ws.store().latest_seq().unwrap();
+                    let res = match_statement_line(
+                        &ws,
+                        MatchLineRequest {
+                            line_id: line_id.clone(),
+                            journal_entry_id: check.journal_entry_id,
+                            sign_off: owner(),
+                        },
+                    )
+                    .map(|_| {
+                        matched_line.insert(obs.slot, line_id);
+                    });
+                    (before, res)
+                }
+                LeanCheckAction::Unmatch => {
+                    let line_id = matched_line
+                        .get(&obs.slot)
+                        .cloned()
+                        .unwrap_or_else(|| "missing-line".into());
+                    let before = ws.store().latest_seq().unwrap();
+                    let res = unmatch_statement_line(
+                        &ws,
+                        UnmatchLineRequest {
+                            line_id,
+                            reason: "Reopen for void".into(),
+                            reverse_created_journal: false,
+                            reversal_date: None,
+                            sign_off: owner(),
+                        },
+                    )
+                    .map(|_| {
+                        matched_line.remove(&obs.slot);
+                    });
+                    (before, res)
+                }
+                LeanCheckAction::Cancel { day, reason } => {
+                    let before = ws.store().latest_seq().unwrap();
+                    let res = void_check(
+                        &ws,
+                        VoidCheckRequest {
+                            check_id: slot_id.clone(),
+                            void_date: d(2026, 5, *day),
+                            reason: reason.clone(),
+                            sign_off: owner(),
+                        },
+                    )
+                    .map(|_| ());
+                    (before, res)
+                }
+            };
+
+            let after = ws.store().latest_seq().unwrap();
+            match obs.outcome.as_str() {
+                "accepted" => {
+                    result.unwrap_or_else(|err| panic!("scenario {scenario_idx} step {step_idx} {obs:?} failed: {err}"));
+                    assert!(after > before, "expected events for {obs:?}");
+                }
+                "repeat" => {
+                    result.unwrap_or_else(|err| panic!("scenario {scenario_idx} step {step_idx} repeat {obs:?} failed: {err}"));
+                    assert_eq!(after, before, "repeat must not write events for {obs:?}");
+                }
+                "rejected" => {
+                    assert!(result.is_err(), "expected rejection for scenario {scenario_idx} step {step_idx} {obs:?}");
+                    assert_eq!(after, before, "rejected action must not write events for {obs:?}");
+                }
+                other => panic!("unknown outcome '{other}'"),
+            }
+            verify_check_observation(&ws, obs);
+            total_steps += 1;
+        }
+
+        drop(ws);
+        let ws = reopen(&dir);
+        ws.store().rebuild_projections().unwrap();
+        verify_check_observation(&ws, history.last().unwrap());
+    }
+    assert!(total_steps > 0);
+    println!("Compared {total_steps} check lifecycle steps with Lean");
+}

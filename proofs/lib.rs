@@ -1,6 +1,9 @@
 #![feature(proc_macro_hygiene)]
 
 pub mod allocation;
+pub mod deposit;
+pub mod fit;
+pub mod settlement;
 
 #[path = "../crates/books/src/checks/lifecycle.rs"]
 pub mod checks;

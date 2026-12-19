@@ -14,17 +14,18 @@ of that kind for the rule.
 | Decision | Lean model | Production Rust verified by Verus | Evidence and limits |
 | --- | --- | --- | --- |
 | Which line gets the last penny or unit? | — | Integer allocation and reconciliation | [Planning and costs](#planning-and-cost-allocations) depend on weights, ranking and decimal conversion supplied by callers. |
-| Can this check be voided? | [Check histories](Checks.lean) preserve bank and bill balances. | Void decision and order of entries in the posting | [Check tests](#check-lifecycle) exercise competing writers and interrupted postings. |
-| How much of a vendor bill or credit remains? | [Payables](Payables.lean) bound spending and preserve net debt. | — | [74 steps](#vendor-bills-credits-and-partial-payments) compare saved balances and rebuilt documents. |
+| Can this check be voided? | [Check histories](Checks.lean) preserve bank and bill balances and reject backdated overlap. | Void decision and order of entries in the posting | [35 check steps](#check-lifecycle) compare Books against Lean across issue, clear, unmatch, void, repeat and backdated overlap, alongside competing-writer and interrupted-posting tests. |
+| How much of a vendor bill or credit remains? | [Payables](Payables.lean) bound spending and preserve net debt. | [Credit and payment settlement bounds](../crates/finance/src/settlement.rs) | [74 steps](#vendor-bills-credits-and-partial-payments) compare saved balances and rebuilt documents. Decimal scaling, FX rates and storage lie outside the Verus proof. |
 | What was owed before the correction? | [Accounting](Accounting.lean) cancels a posting only on and after its reversal date. | — | [37 daily reports](../crates/books/src/accounting.rs) cross a month close and reopen the database before comparing. |
-| Can the customer use this payment again? | Applying a credit preserves net debt. Spending a full advance exhausts it. | — | [Books](../crates/books/src/accounting.rs) tests ownership, partial use, refunds, retries, reversals and stale invoice drafts. Identities and dates come from stored records. |
-| Which receipts are still waiting for the bank? | A deposit moves pending cash into the bank. One-to-one matches preserve distinct lines and entries. | — | [Bank tests](../crates/books/src/accounting.rs) race two deposits and interrupt unmatching. Splits and batches lie outside the one-to-one theorem. |
-| Can a late entry change a closed month? | Rejecting entries through the cutoff preserves earlier statements. | [Period transitions and permission to post](../crates/erp-core/src/calendar/period.rs) | [SQLite](../crates/platform-db/src/sqlite_pool.rs) checks the close at write time. Tests interrupt saving the closing balances and try a stale reversal. |
-| What can the warehouse promise? | [Operations](Operations.lean) bounds whole units held, sold and issued. Two FIFO layers conserve cost. | — | [11 stock moves](../crates/ledger/tests/ledger_tests.rs) include a rejected reservation, return and reversal. Arbitrary layers and fractional quantities remain outside this model. |
+| Can the customer use this payment again? | Applying a credit preserves net debt. Spending a full advance exhausts it. | [Deposit allocation, availability and replay](../crates/books/src/builds_sales/deposit.rs) | [Books](../crates/books/src/accounting.rs) tests ownership, partial use, refunds, retries, reversals and stale invoice drafts. Identities, dates and decimal conversion come from stored records. |
+| Which receipts are still waiting for the bank? | A deposit moves pending cash into the bank. One-to-one, split and batch matches conserve totals without reusing a line or part. | — | [Bank tests](../crates/books/src/accounting.rs) race two deposits and interrupt unmatching. Account checks, dates and storage lie outside the proof. |
+| Can a late entry change a closed month? | Rejecting entries through the cutoff preserves earlier statements. | [Period transitions and permission to post](../crates/erp-core/src/calendar/period.rs) | [SQLite](../crates/platform-db/src/sqlite_pool.rs) and the [file event store](../crates/erp-core/src/store.rs) save the close boundary and checkpoint together. Tests interrupt saving closing balances, simulate mid-close crashes and try stale reversals. |
+| What can the warehouse promise? | [Operations](Operations.lean) bounds whole units held, sold and issued. Arbitrary-length FIFO layer lists conserve quantity and cost. | — | [11 stock moves and 8 multi-layer FIFO moves](../crates/ledger/tests/ledger_tests.rs) cover four cost layers, rejected over-issues, returns and reversals. Fractional quantities and decimal rounding remain outside this model. |
 | How much can we bill or collect? | Ordered, filled and billed quantities obey strict matching or an explicit advance limit. Payment cannot exceed the amount due. | — | [Purchasing](../crates/procure/tests/procurement_engine.rs) tries to bill beyond receipts. [Sales](../crates/sales/tests/multi_plant_atp_and_sd.rs) follows shipment, tax, cost and two receipts. Price and tax rules are inputs. |
 | Where did the work order cost go? | Material, labor and machine cost equal finished goods, scrap and variance. | — | [One completed job](../crates/ops/tests/ops_lifecycle.rs) checks nine good units, one scrapped and zero work in progress. Rates and quantities are inputs. |
 | What exchange gain remains after collection? | [Group](Group.lean) reconciles cash, carrying value and exchange gains through revaluation and settlement. | — | [Four positions](../crates/finance/tests/group/mod.rs) compare a euro invoice in dollars. The model takes rounded amounts and rates as given. |
 | Which intercompany balances cancel? | Only reciprocal partners offset. The smaller magnitude bounds the adjustment, including credit notes. | [Choosing the signed amount](../crates/finance/src/elimination.rs) given the three comparisons | [50 three-company examples](../crates/finance/tests/group/mod.rs) compare the balance sheet and income statement. Partner identification, decimal comparisons and translation are tested separately. |
+| Do two CAD parts clear, fit or cut into each other? | — | [Clearance verdict, travel cutoff and interval/box separation](../crates/fit/src/clearance.rs) | [Fit tests](../crates/fit/src/tests.rs) check 3D meshes, pulls and integer bounds. Verus proves verdict soundness, monotonicity, non-negativity and symmetry on orderings and integer intervals; triangle distance, boolean volumes and floating-point comparisons remain outside the proof. |
 
 The accounting, stock and group examples illustrate the limits of a balanced total.
 
@@ -46,10 +47,11 @@ The accounting, stock and group examples illustrate the limits of a balanced tot
 
 The transaction models assume that each accepted transaction has one durable outcome.
 Tests inject write failures, race separate connections, reopen temporary
-databases and rebuild projections for selected paths. Crash recovery, network
-delivery and equivalence of every Rust path to the models remain unproved.
-SQLite and the in-memory store save the period boundary and checkpoint
-together. The file event store writes them separately.
+databases and rebuild projections for selected paths. Hardware power-loss
+recovery, network delivery and equivalence of every Rust path to the models
+remain unproved. SQLite, the in-memory store and the file event store save the
+period boundary and checkpoint together; the file event store guards the
+two-file commit with a durable undo record replayed on reopen.
 
 ## Run the proofs
 
@@ -65,13 +67,16 @@ cargo test --locked -p bomcad-books -p bomcad-finance -p bomcad-ledger \
 ```
 
 Verification runs on demand. Cargo omits the proof annotations and uses the
-usual Rust toolchain. The seven comparison tests run Lean to generate the
-expected results. Run the database and workflow tests separately.
+usual Rust toolchain. The five Lean models prove 63 theorems, Verus checks
+75 verification conditions across seven production Rust modules, and nine
+comparison tests run Lean to generate expected results. Run the database,
+geometry and workflow tests separately.
 
 ```sh
 cargo test --locked -p bomcad-books -p bomcad-finance -p bomcad-platform-db \
   -p bomcad-ledger -p bomcad-procure -p bomcad-sales -p bomcad-mes \
-  -p bomcad-erp-core -p bomcad-ops -p bomcad-mrp -p bomcad-sap-bridge
+  -p bomcad-erp-core -p bomcad-ops -p bomcad-mrp -p bomcad-sap-bridge \
+  -p bomcad-fit
 cargo test --locked -p bomcad-server --test finance_routes_tests
 ```
 
@@ -145,14 +150,16 @@ void with the same date and reason returns the recorded result. A posting
 includes its journal reversal, each supplied payment reversal in order and
 the register entry.
 
-**Database tests** exercise the [Books operations](../crates/books/src/checks/tests/void.rs)
-that connect these rules. They interrupt writes, reopen SQLite, compare the
-register with balances and pit two writers against each other. Mapping records
-to proof inputs, the SQLite transaction and the correspondence between Lean
-and Rust are tested outside the proofs.
+**Database and comparison tests** exercise the [Books operations](../crates/books/src/checks/tests/void.rs)
+that connect these rules. They compare 35 check lifecycle steps from Lean
+against temporary SQLite workspaces (reopening and rebuilding projections after
+each scenario), interrupt writes, compare the register with balances and pit
+two writers against each other. Mapping records to proof inputs, the SQLite
+transaction and full equivalence between Lean and Rust remain outside the proofs.
 
 ```sh
 cargo test -p bomcad-books --lib checks::tests::void::
+cargo test -p bomcad-books --lib checks::tests::void::checks_agrees_with_lean -- --ignored --nocapture
 ```
 
 ## Planning and cost allocations

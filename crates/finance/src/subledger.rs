@@ -2595,20 +2595,35 @@ impl FinanceEngine {
 
         let cn_avail = -cn.open_amount;
         let cn_avail_fn = -cn.open_functional_amount;
-        if amount > cn_avail {
-            return Err(ErpError::Validation(format!(
-                "application amount ({amount}) exceeds unapplied credit note balance ({cn_avail}) on '{credit_note_id}'"
-            )));
-        }
-        if amount > target.open_amount {
-            return Err(ErpError::Validation(format!(
-                "application amount ({amount}) exceeds open balance ({}) on target invoice '{target_invoice_id}'",
-                target.open_amount
-            )));
-        }
+        let scale = cn_avail.scale().max(target.open_amount.scale()).max(amount.scale());
+        let to_units = |d: Decimal| -> ErpResult<u128> {
+            let factor = 10u128
+                .checked_pow(scale - d.scale())
+                .ok_or_else(|| ErpError::Validation("credit note application scale overflow".into()))?;
+            d.mantissa()
+                .unsigned_abs()
+                .checked_mul(factor)
+                .ok_or_else(|| ErpError::Validation("credit note application amount overflow".into()))
+        };
+        let cn_avail_u = to_units(cn_avail)?;
+        let target_open_u = to_units(target.open_amount)?;
+        let amount_u = to_units(amount)?;
+        let settled_units = crate::settlement::apply_credit(cn_avail_u, target_open_u, amount_u)
+            .map_err(|err| match err {
+                crate::settlement::CreditError::NonPositive => {
+                    ErpError::Validation("credit note application amount must be positive".into())
+                }
+                crate::settlement::CreditError::ExceedsCredit => ErpError::Validation(format!(
+                    "application amount ({amount}) exceeds unapplied credit note balance ({cn_avail}) on '{credit_note_id}'"
+                )),
+                crate::settlement::CreditError::ExceedsTarget => ErpError::Validation(format!(
+                    "application amount ({amount}) exceeds open balance ({}) on target invoice '{target_invoice_id}'",
+                    target.open_amount
+                )),
+            })?;
 
         let fn_ccy = target.functional_currency;
-        let target_fn = if amount == target.open_amount {
+        let target_fn = if settled_units.target_remaining == 0 {
             target.open_functional_amount
         } else {
             let scaled = amount.checked_mul(target.booking_fx_rate).ok_or_else(|| {
@@ -2618,7 +2633,7 @@ impl FinanceEngine {
             })?;
             round_ccy(scaled, fn_ccy).min(target.open_functional_amount)
         };
-        let cn_fn = if amount == cn_avail {
+        let cn_fn = if settled_units.credit_remaining == 0 {
             cn_avail_fn
         } else {
             let scaled = amount.checked_mul(cn.booking_fx_rate).ok_or_else(|| {

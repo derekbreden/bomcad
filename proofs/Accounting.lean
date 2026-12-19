@@ -157,6 +157,133 @@ theorem one_to_one (items : List Match) :
     rw [List.foldl_cons]
     apply ih <;> unfold matchLine <;> split <;> simp_all [separate]
 
+/- Split and batch matching: one statement line matched to one or more distinct
+   parts (receipt entries in a batch deposit, or split category legs). -/
+structure SplitPart where
+  id : Nat
+  amount : Int
+  deriving DecidableEq
+
+structure BatchMatch where
+  line : Nat
+  statement : Int
+  parts : List SplitPart
+  deriving DecidableEq
+
+def sumParts : List SplitPart → Int
+  | [] => 0
+  | p :: rest => p.amount + sumParts rest
+
+def partIds (b : BatchMatch) : List Nat :=
+  b.parts.map (·.id)
+
+def batchDisjoint (x y : BatchMatch) : Prop :=
+  x.line ≠ y.line ∧ ∀ id ∈ partIds x, id ∉ partIds y
+
+instance (x y : BatchMatch) : Decidable (batchDisjoint x y) := by
+  unfold batchDisjoint
+  infer_instance
+
+def validBatch (b : BatchMatch) : Prop :=
+  b.parts ≠ [] ∧ (partIds b).Nodup ∧ sumParts b.parts = b.statement
+
+instance (b : BatchMatch) : Decidable (validBatch b) := by
+  unfold validBatch
+  infer_instance
+
+def matchBatch (bs : List BatchMatch) (x : BatchMatch) : List BatchMatch :=
+  if validBatch x ∧ (∀ y ∈ bs, batchDisjoint x y) then x :: bs else bs
+
+def totalStatements : List BatchMatch → Int
+  | [] => 0
+  | b :: rest => b.statement + totalStatements rest
+
+def totalMatchedParts : List BatchMatch → Int
+  | [] => 0
+  | b :: rest => sumParts b.parts + totalMatchedParts rest
+
+theorem batch_nodup_parts (bs : List BatchMatch)
+    (hpair : bs.Pairwise batchDisjoint) (hvalid : ∀ b ∈ bs, validBatch b) :
+    (bs.flatMap partIds).Nodup := by
+  induction bs with
+  | nil => simp
+  | cons x rest ih =>
+    rw [List.flatMap_cons, List.nodup_append]
+    have hx := hvalid x (by simp)
+    have hrestValid : ∀ b ∈ rest, validBatch b := fun b hb => hvalid b (by simp [hb])
+    obtain ⟨hdisj, hrestPair⟩ := List.pairwise_cons.mp hpair
+    refine ⟨hx.2.1, ih hrestPair hrestValid, ?_⟩
+    intro a ha b hb hab
+    subst hab
+    rw [List.mem_flatMap] at hb
+    obtain ⟨y, hy, hay⟩ := hb
+    exact (hdisj y hy).2 a ha hay
+
+theorem batch_nodup_lines (bs : List BatchMatch) (hpair : bs.Pairwise batchDisjoint) :
+    (bs.map (·.line)).Nodup := by
+  induction bs with
+  | nil => simp
+  | cons x rest ih =>
+    obtain ⟨hdisj, hrestPair⟩ := List.pairwise_cons.mp hpair
+    rw [List.map_cons, List.nodup_cons]
+    refine ⟨?_, ih hrestPair⟩
+    intro hmem
+    rw [List.mem_map] at hmem
+    obtain ⟨y, hy, hline⟩ := hmem
+    exact (hdisj y hy).1 hline.symm
+
+theorem batch_totals_equal (bs : List BatchMatch) (hvalid : ∀ b ∈ bs, validBatch b) :
+    totalStatements bs = totalMatchedParts bs := by
+  induction bs with
+  | nil => rfl
+  | cons x rest ih =>
+    have hx := (hvalid x (by simp)).2.2
+    have hrest := ih (fun b hb => hvalid b (by simp [hb]))
+    simp only [totalStatements, totalMatchedParts]
+    omega
+
+theorem batch_match_conserves (items : List BatchMatch) :
+    let bs := items.foldl matchBatch []
+    bs.Pairwise batchDisjoint ∧
+    (∀ b ∈ bs, validBatch b) ∧
+    (bs.flatMap partIds).Nodup ∧
+    (bs.map (·.line)).Nodup ∧
+    totalStatements bs = totalMatchedParts bs := by
+  have core : ∀ start, start.Pairwise batchDisjoint → (∀ b ∈ start, validBatch b) →
+      (items.foldl matchBatch start).Pairwise batchDisjoint ∧
+      (∀ b ∈ items.foldl matchBatch start, validBatch b) := by
+    induction items with
+    | nil => exact fun _ hp hv => ⟨hp, hv⟩
+    | cons x rest ih =>
+      intro start hp hv
+      rw [List.foldl_cons]
+      apply ih <;> unfold matchBatch <;> split <;> simp_all
+  obtain ⟨hp, hv⟩ := core [] (by simp) (by simp)
+  exact ⟨hp, hv, batch_nodup_parts _ hp hv, batch_nodup_lines _ hp, batch_totals_equal _ hv⟩
+
+theorem duplicate_part_rejected (bs : List BatchMatch) (b x : BatchMatch) (id : Nat)
+    (hb : b ∈ bs) (hin1 : id ∈ partIds b) (hin2 : id ∈ partIds x) :
+    matchBatch bs x = bs := by
+  unfold matchBatch
+  split
+  · rename_i h
+    exfalso
+    exact (h.2 b hb).2 id hin2 hin1
+  · rfl
+
+theorem unbalanced_split_rejected (bs : List BatchMatch) (x : BatchMatch)
+    (h : sumParts x.parts ≠ x.statement) :
+    matchBatch bs x = bs := by
+  unfold matchBatch
+  split
+  · rename_i hok
+    exact absurd hok.1.2.2 h
+  · rfl
+
+theorem single_match_embeds (x : Match) (h : x.statement = x.posted) :
+    validBatch ⟨x.line, x.statement, [⟨x.journal, x.posted⟩]⟩ := by
+  simp [validBatch, partIds, sumParts, h]
+
 def exampleJournal : List Posting :=
   let payment : Posting := ⟨30, .pay, 6000⟩
   let receipt : Posting := ⟨31, .receipt, 5000⟩
