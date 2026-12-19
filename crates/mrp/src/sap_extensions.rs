@@ -7,9 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_erp_core::{ErpError, ErpResult, PartId, PlantId};
 use chrono::NaiveDate;
-use rust_decimal::{Decimal, RoundingStrategy};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+use crate::allocation::{Weights, split_qty_by_weights};
 use crate::bom::PlantBomEdge;
 use crate::engine::run_mrp_v2;
 use crate::model::{
@@ -442,85 +443,6 @@ impl DateEffectiveBomExplosion {
             .filter(|r| &r.child == part_id)
             .fold(Decimal::ZERO, |acc, r| acc + r.required_qty)
     }
-}
-
-/// Splits `total_qty` across positive `weights` using exact arithmetic and Hamilton
-/// largest-remainder rounding when `total_qty` is an integer, guaranteeing
-/// `sum(result) == total_qty` with zero rounding drift.
-pub(crate) fn split_qty_by_weights(total_qty: Decimal, weights: &[Decimal]) -> ErpResult<Vec<Decimal>> {
-    if weights.is_empty() {
-        return Ok(Vec::new());
-    }
-    if total_qty <= Decimal::ZERO {
-        return Ok(vec![Decimal::ZERO; weights.len()]);
-    }
-    for w in weights {
-        if *w < Decimal::ZERO {
-            return Err(ErpError::Validation(format!(
-                "allocation weight/probability cannot be negative, got {w}"
-            )));
-        }
-    }
-
-    let sum_w: Decimal = weights.iter().copied().sum();
-    if sum_w <= Decimal::ZERO {
-        let mut out = vec![Decimal::ZERO; weights.len()];
-        out[0] = total_qty.normalize();
-        return Ok(out);
-    }
-
-    let raw: Vec<Decimal> = weights
-        .iter()
-        .map(|w| {
-            total_qty
-                .checked_mul(*w)
-                .and_then(|num| num.checked_div(sum_w))
-                .ok_or_else(|| {
-                    ErpError::Validation("numeric overflow computing weighted split".into())
-                })
-        })
-        .collect::<ErpResult<Vec<_>>>()?;
-
-    if total_qty.fract().is_zero() {
-        if raw.iter().all(|v| v.fract().is_zero()) {
-            return Ok(raw.into_iter().map(|v| v.normalize()).collect());
-        }
-        let mut floors: Vec<Decimal> = raw.iter().map(|v| v.floor()).collect();
-        let floor_sum: Decimal = floors.iter().copied().sum();
-        let rem_dec = total_qty - floor_sum;
-        let rem_units = rem_dec
-            .to_string()
-            .parse::<usize>()
-            .unwrap_or(0)
-            .min(weights.len());
-
-        let mut order: Vec<(usize, Decimal)> = raw
-            .iter()
-            .enumerate()
-            .map(|(i, v)| (i, *v - floors[i]))
-            .collect();
-        // Descending fractional remainder, tie-breaking by lowest index (highest priority).
-        order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-        for (idx, _) in order.into_iter().take(rem_units) {
-            floors[idx] += Decimal::ONE;
-        }
-        return Ok(floors.into_iter().map(|v| v.normalize()).collect());
-    }
-
-    // Fractional total quantity: round to 6 dp and reconcile exact residual onto first positive weight.
-    let mut shares: Vec<Decimal> = raw
-        .into_iter()
-        .map(|v| v.round_dp_with_strategy(6, RoundingStrategy::MidpointNearestEven))
-        .collect();
-    let allocated: Decimal = shares.iter().copied().sum();
-    let residual = total_qty - allocated;
-    if !residual.is_zero() {
-        if let Some(pos) = weights.iter().position(|w| *w > Decimal::ZERO) {
-            shares[pos] += residual;
-        }
-    }
-    Ok(shares.into_iter().map(|v| v.normalize()).collect())
 }
 
 /// Explodes a date-effective BOM (`STPO.DATUV`/`DATUB`) on `demand_date` for `parent_qty`:
@@ -1141,27 +1063,22 @@ pub fn allocate_by_quota_and_source_list_on(
         });
 
         if !eligible.is_empty() {
-            let weights: Vec<Decimal> = eligible.iter().map(|i| i.quota_pct).collect();
-            let weight_sum: Decimal = weights.iter().copied().sum();
-            let split_qtys = split_qty_by_weights(net_req, &weights)?;
-            let allocations = eligible
-                .into_iter()
-                .zip(split_qtys)
-                .filter(|(_, qty)| *qty > Decimal::ZERO)
-                .map(|(item, qty)| {
-                    let eff_pct = (item.quota_pct * Decimal::from(100))
-                        .checked_div(weight_sum)
-                        .unwrap_or(Decimal::ZERO)
-                        .round_dp_with_strategy(2, RoundingStrategy::MidpointNearestEven);
-                    VendorQuotaAllocation {
-                        vendor_id: item.vendor_id.clone(),
-                        allocated_qty: qty,
-                        effective_share_pct: eff_pct,
-                        quota_number: Some(quota.quota_number.clone()),
-                        reason: SourcingDecisionReason::QuotaSplit,
-                    }
-                })
-                .collect();
+            let quotas: Vec<_> = eligible.iter().map(|i| i.quota_pct).collect();
+            let weights = Weights::new(&quotas)?;
+            let shares = weights.split(net_req)?;
+            let mut allocations = Vec::with_capacity(eligible.len());
+            for (index, (item, qty)) in eligible.into_iter().zip(shares).enumerate() {
+                if qty.is_zero() {
+                    continue;
+                }
+                allocations.push(VendorQuotaAllocation {
+                    vendor_id: item.vendor_id.clone(),
+                    allocated_qty: qty,
+                    effective_share_pct: weights.percentage(index)?,
+                    quota_number: Some(quota.quota_number.clone()),
+                    reason: SourcingDecisionReason::QuotaSplit,
+                });
+            }
 
             return Ok(QuotaAllocationResult {
                 total_requested_qty: net_req.normalize(),

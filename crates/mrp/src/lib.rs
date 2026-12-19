@@ -3,6 +3,7 @@
 //! multi-level pegging, closed-loop finite-capacity APS scheduling, live-store What-If
 //! simulation, and a `rayon`-parallel batch & multi-plant engine.
 
+mod allocation;
 pub mod aps;
 pub mod bom;
 pub mod engine;

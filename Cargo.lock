@@ -1005,6 +1005,8 @@ dependencies = [
  "bomcad-master",
  "bomcad-ops",
  "chrono",
+ "num-bigint",
+ "num-integer",
  "proptest",
  "rayon",
  "rust_decimal",

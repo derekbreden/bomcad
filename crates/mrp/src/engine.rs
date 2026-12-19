@@ -5,6 +5,7 @@ use chrono::{Datelike, Duration, NaiveDate};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
+use crate::allocation::split_qty_by_weights;
 use crate::bom::{MultiPlantBom, MultiPlantDagEdge, MultiPlantEdgeKind};
 use crate::model::{
     BatchExpiryExclusion, ByProductPlannedReceipt, DemandSource, DiscontinuationTransfer,
@@ -17,7 +18,6 @@ use crate::model::{
 use crate::sap_extensions::{
     AltItemGroupAllocation, AltItemMemberAllocation, BatchExpiryRecord, DateEffectiveBomEdge,
     QuotaAllocationResult, QuotaArrangement, SourceListEntry, allocate_by_quota_and_source_list_on,
-    split_qty_by_weights,
 };
 
 const MAX_DISCRETE_LOTS_PER_BUCKET: usize = 10_000;

@@ -9,6 +9,8 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+num-bigint = "0.4"
+num-integer = "0.1"
 serde.workspace = true
 serde_json.workspace = true
 rust_decimal.workspace = true
@@ -20,3 +22,6 @@ bomcad-ops.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }
