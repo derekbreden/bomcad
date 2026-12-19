@@ -1,5 +1,10 @@
+use std::cmp::Ordering;
+
 #[cfg(verus_only)]
-use super::{adjusted, balanced, extend, fits, prefix, sum};
+use super::{
+    adjusted, balanced, cumulative_shares, extend, fits, in_order, prefix, rounded, running, sum,
+    valid_totals,
+};
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
@@ -74,4 +79,70 @@ pub fn reconcile(total: u128, lines: &[u128], whole: bool) -> Option<Vec<u128>> 
         j += 1;
     }
     Some(result)
+}
+
+#[cfg_attr(verus_only, verus_spec(result =>
+    ensures
+        result.is_none() == (rounded(base, half) > u128::MAX),
+        result.is_some() ==> result.unwrap() == rounded(base, half),
+        result.is_some() && half == Ordering::Equal ==> result.unwrap() % 2 == 0,
+))]
+pub fn nearest_even(base: u128, half: Ordering) -> Option<u128> {
+    match (half, base % 2) {
+        (Ordering::Less, _) | (Ordering::Equal, 0) => Some(base),
+        _ => base.checked_add(1),
+    }
+}
+
+/// Each input describes the exact amount through that layer as a floor
+/// and a comparison of the fractional part with half a minor unit.
+#[cfg_attr(verus_only, verus_spec(result =>
+    ensures
+        result.is_some() == valid_totals(total, lines@),
+        result.is_some() ==> cumulative_shares(total, lines@, result.unwrap()@),
+))]
+pub fn cumulative(total: u128, lines: &[(u128, Ordering)]) -> Option<Vec<u128>> {
+    let mut shares = Vec::with_capacity(lines.len());
+    let mut previous = 0u128;
+    let mut i = 0usize;
+    #[cfg_attr(verus_only, verus_spec(
+        invariant
+            i <= lines.len(),
+            shares@.len() == i,
+            previous == running(lines@, i as int),
+            forall|k: int| 0 < k <= i ==>
+                #[trigger] in_order(total, lines@, k),
+            forall|k: int| 0 <= k <= i ==>
+                #[trigger] sum(shares@, k) == running(lines@, k),
+        decreases lines.len() - i,
+    ))]
+    while i < lines.len() {
+        let (base, half) = lines[i];
+        #[cfg(verus_only)]
+        proof! {
+            assert(running(lines@, i + 1) == rounded(base, half));
+            assert(in_order(total, lines@, i + 1) == (previous <= rounded(base, half) <= total));
+        }
+        let next = nearest_even(base, half)?;
+        if next < previous || next > total {
+            return None;
+        }
+        let share = next - previous;
+        #[cfg(verus_only)]
+        proof! {
+            assert forall|k: int| 0 <= k <= i implies
+                #[trigger] sum(shares@.push(share), k) == running(lines@, k)
+                by { extend(shares@, k, share); }
+            extend(shares@, i as int, share);
+            assert(sum(shares@.push(share), i + 1) == next);
+        }
+        shares.push(share);
+        previous = next;
+        i += 1;
+    }
+    if previous == total {
+        Some(shares)
+    } else {
+        None
+    }
 }

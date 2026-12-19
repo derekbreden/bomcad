@@ -149,6 +149,7 @@ Generates a complete, reconciled 12-month multi-entity workspace across `US01` (
 | `crates/ecm` `configurator` `eto` `sales` `field` `sap-bridge` | 3D ECO blast radius, `bomcad-fit` 3D Variant CPQ & qty-break matrices, ETO WBS/Q-stock/EVM, multi-plant ATP/CTP, serialized field twins, and read-only SAP HANA SQL sandbox + S/4HANA & B1 shadow audits. |
 | `crates/wms` `mes` `maintenance` `wire` `copilots` | Warehouse Management, 3D Shop-Floor MES, Plant Maintenance bridged to APS, EDI X12 / SAP IDoc / S/4 OData v4 wire adapters, deterministic `ProposalBus` approval inbox, and isolated read-only analyzers. |
 | `crates/volttrack-sim` `crates/server` | 3-plant US/DE/MX FY2026 digital twin generator and `bomcad serve` Axum `/api/*` HTTP + SSE + OData v4 server. |
+| [`proofs/`](proofs/README.md) | Verus proofs for planning quantities, receipt charges and inventory cost layers. |
 | `contracts/` | Generated OpenAPI 3.1.0 specification (`openapi.yaml`) and canonical event catalog (`events_v2.json`). |
 | `web/app` `web/viewer` `web/remote` `web/mcp-app` | Unified offline-first web workbench (`web/app/`), embeddable `<bomcad-viewer>`, E2EE paired remote PWA, and embedded MCP App 3D viewer. |
 | `app/` | Native macOS app (`Bomcad.app`) uniting Engineering (Metal 3D), Operations, and Books. |

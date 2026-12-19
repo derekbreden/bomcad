@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use rust_decimal::{Decimal, RoundingStrategy};
 
+use bomcad_erp_core::allocation::Weights;
 use bomcad_erp_core::{
     AccountCode, Actor, Authorizer, CompanyCode, CostCenter, Currency, Dimension, ErpError, ErpResult,
     EventEnvelope, EventFilter, EventId, EventStore, FiscalPeriod, JournalEntry, JournalLine,
@@ -4600,7 +4601,8 @@ impl LedgerService {
             ValuationMethod::Fifo => {
                 let weights: Vec<Decimal> =
                     dep.consumed_slices.iter().map(|(_, q, _)| *q).collect();
-                let fee_shares = allocate_proportional_money(fee_func, &weights, dp)?;
+                let fee_shares = Weights::new(&weights)?
+                    .by_running_total(Money::new(fee_func, func_ccy))?;
                 for (idx, ((src_layer, take_qty, taken_val), slice_fee)) in dep
                     .consumed_slices
                     .into_iter()
@@ -4958,11 +4960,12 @@ impl LedgerService {
         };
 
         let weights: Vec<Decimal> = target_layers.iter().map(|l| l.remaining_qty).collect();
-        let fn_shares = allocate_proportional_money(amount_func, &weights, func_ccy.minor_units())?;
+        let weights = Weights::new(&weights)?;
+        let fn_shares = weights.by_running_total(Money::new(amount_func, func_ccy))?;
         let tx_shares = if tx_ccy == func_ccy {
             fn_shares.clone()
         } else {
-            allocate_proportional_money(amount_tx, &weights, tx_ccy.minor_units())?
+            weights.by_running_total(Money::new(amount_tx, tx_ccy))?
         };
 
         let mut layer_deltas = Vec::with_capacity(target_layers.len());
@@ -5073,46 +5076,6 @@ impl LedgerService {
 // ============================================================================
 // Pure valuation, validation & journal helpers
 // ============================================================================
-
-/// Allocates `total` across `weights` rounded to `dp` decimal places via cumulative
-/// telescoping rounding so every share is `>= 0` and `shares.iter().sum() == total` exactly.
-fn allocate_proportional_money(
-    total: Decimal,
-    weights: &[Decimal],
-    dp: u32,
-) -> ErpResult<Vec<Decimal>> {
-    if weights.is_empty() {
-        return Ok(Vec::new());
-    }
-    if total.is_zero() {
-        return Ok(vec![Decimal::ZERO; weights.len()]);
-    }
-    let mut weight_sum = Decimal::ZERO;
-    for &w in weights {
-        weight_sum = checked_add_dec(weight_sum, w, "proportional allocation weight sum")?;
-    }
-    if weight_sum <= Decimal::ZERO {
-        return Ok(vec![Decimal::ZERO; weights.len()]);
-    }
-
-    let mut out = Vec::with_capacity(weights.len());
-    let mut cum_weight = Decimal::ZERO;
-    let mut prev_cum_val = Decimal::ZERO;
-    for (idx, &w) in weights.iter().enumerate() {
-        cum_weight = checked_add_dec(cum_weight, w, "proportional cumulative weight")?;
-        let next_cum_val = if idx + 1 == weights.len() || cum_weight >= weight_sum {
-            total
-        } else {
-            let numer = checked_mul_dec(total, cum_weight, "proportional numerator")?;
-            let exact = checked_div_dec(numer, weight_sum, "proportional ratio")?;
-            round_money(exact, dp).min(total)
-        };
-        let share = checked_sub_dec(next_cum_val, prev_cum_val, "proportional slice share")?;
-        out.push(share.max(Decimal::ZERO));
-        prev_cum_val = next_cum_val;
-    }
-    Ok(out)
-}
 
 fn round_money(val: Decimal, dp: u32) -> Decimal {
     val.round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven)

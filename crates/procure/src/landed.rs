@@ -4,10 +4,10 @@
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 
+use bomcad_erp_core::allocation::Weights;
 use bomcad_erp_core::{
     accounts, AccountCode, CompanyCode, Currency, ErpError, ErpResult, FiscalPeriod, JournalEntry,
     JournalLine, LotId, Money, PartId, VendorId, WbsId,
@@ -162,8 +162,8 @@ pub struct LandedCostPostingContext {
     pub posted_by: String,
 }
 
-/// Allocates a single landed cost charge across `targets` by `charge.basis` with exact penny conservation
-/// (assigning any rounding remainder to the largest eligible line) and builds a balanced [`JournalEntry`].
+/// Splits a landed cost by largest remainder and builds a balanced [`JournalEntry`].
+/// Ties favor the larger basis metric, then the higher line value, then the lower PO line number.
 pub fn allocate_landed_cost(
     charge: &LandedCostCharge,
     targets: &[LandedCostTargetLine],
@@ -192,11 +192,9 @@ pub fn allocate_landed_cost(
     }
 
     let ccy = charge.amount.currency;
-    let dp = ccy.minor_units();
     let total = charge.amount.rounded().amount;
 
     let mut metrics = Vec::with_capacity(targets.len());
-    let mut metric_sum = Decimal::ZERO;
     for t in targets {
         if t.quantity <= Decimal::ZERO {
             return Err(ErpError::Validation(format!(
@@ -212,29 +210,25 @@ pub fn allocate_landed_cost(
             )));
         }
         metrics.push(m);
-        metric_sum = metric_sum.checked_add(m).ok_or_else(|| {
-            ErpError::Validation(format!(
-                "landed cost charge '{}': numeric overflow summing {:?} basis metrics",
-                charge.id, charge.basis
-            ))
-        })?;
     }
-
-    if metric_sum <= Decimal::ZERO {
+    if metrics.iter().all(Decimal::is_zero) {
         return Err(ErpError::Validation(format!(
             "landed cost charge '{}' cannot allocate {:?}: total basis metric is zero",
             charge.id, charge.basis
         )));
     }
 
-    // Step 1 & 2: Hamilton's largest-remainder allocation in currency minor units so every line
-    // share is strictly >= 0 and sums to exact `total` even when rounding remainder would exceed
-    // the largest line's share (e.g., $0.03 across 5 equal lines or JPY/FX splits).
-    let shares = allocate_largest_remainder(total, &metrics, dp, targets)?;
+    let split = |amount: Money, weights: &[Decimal]| {
+        Weights::new(weights)?.by_remainder(amount, |i, j| {
+            weights[j].cmp(&weights[i])
+                .then_with(|| targets[j].line_value.cmp(&targets[i].line_value))
+                .then_with(|| targets[i].po_line_no.cmp(&targets[j].po_line_no))
+        })
+    };
+    let shares = split(Money::new(total, ccy), &metrics)?;
     debug_assert_eq!(shares.iter().copied().sum::<Decimal>(), total);
     debug_assert!(shares.iter().all(|s| *s >= Decimal::ZERO));
 
-    // Build AllocatedLineCost entries.
     let mut allocations: Vec<AllocatedLineCost> = Vec::with_capacity(targets.len());
     for (i, t) in targets.iter().enumerate() {
         let amt = Money::new(shares[i], ccy);
@@ -261,7 +255,6 @@ pub fn allocate_landed_cost(
         });
     }
 
-    // Step 3: balanced journal entry in both transaction currency and functional currency.
     let fn_ccy = ctx.functional_currency;
     let fn_dp = fn_ccy.minor_units();
     let fx = if ccy == fn_ccy {
@@ -284,7 +277,7 @@ pub fn allocate_landed_cost(
     } else if total.is_zero() {
         vec![Decimal::ZERO; targets.len()]
     } else {
-        allocate_largest_remainder(fn_total, &shares, fn_dp, targets)?
+        split(Money::new(fn_total, fn_ccy), &shares)?
     };
     debug_assert_eq!(fn_shares.iter().copied().sum::<Decimal>(), fn_total);
     debug_assert!(fn_shares.iter().all(|s| *s >= Decimal::ZERO));
@@ -372,172 +365,6 @@ pub fn allocate_landed_cost(
         allocations,
         journal_entry,
     })
-}
-
-/// Hamilton's largest-remainder allocation in currency minor units: floors each line's exact
-/// share and distributes the guaranteed non-negative minor-unit remainder (+1 minor unit per
-/// line in descending fractional-remainder order). Every output share is strictly `>= 0` and
-/// sums to exact `total`.
-fn allocate_largest_remainder(
-    total: Decimal,
-    weights: &[Decimal],
-    dp: u32,
-    targets: &[LandedCostTargetLine],
-) -> ErpResult<Vec<Decimal>> {
-    if total.is_zero() || weights.is_empty() {
-        return Ok(vec![Decimal::ZERO; weights.len()]);
-    }
-    let mut weight_sum = Decimal::ZERO;
-    for &w in weights {
-        weight_sum = weight_sum.checked_add(w).ok_or_else(|| {
-            ErpError::Validation("numeric overflow summing landed cost allocation weights".into())
-        })?;
-    }
-    if weight_sum <= Decimal::ZERO {
-        return Ok(vec![Decimal::ZERO; weights.len()]);
-    }
-
-    let scale_pow = 10i128.checked_pow(dp).ok_or_else(|| {
-        ErpError::Validation(format!("unsupported currency decimal places {dp}"))
-    })?;
-    let scale_factor = Decimal::from_i128_with_scale(scale_pow, 0);
-    let total_minor_dec = total
-        .checked_mul(scale_factor)
-        .ok_or_else(|| {
-            ErpError::Validation(format!(
-                "numeric overflow scaling landed cost total {total} to {dp} minor units"
-            ))
-        })?
-        .round();
-    let total_minor = total_minor_dec
-        .to_i128()
-        .ok_or_else(|| {
-            ErpError::Validation(format!(
-                "numeric overflow converting landed cost total {total} to minor units"
-            ))
-        })?
-        .max(0);
-
-    let mut floors: Vec<i128> = Vec::with_capacity(weights.len());
-    let mut remainders: Vec<(usize, Decimal)> = Vec::with_capacity(weights.len());
-    let mut floor_sum: i128 = 0;
-
-    for (i, &w) in weights.iter().enumerate() {
-        if w <= Decimal::ZERO {
-            floors.push(0);
-            remainders.push((i, Decimal::ZERO));
-            continue;
-        }
-        // Compute exact share in minor units without overflowing `total_minor * w`:
-        // prefer exact `(total_minor * w) / weight_sum`, falling back to `total_minor * (w / weight_sum)`
-        // when the intermediate product exceeds `Decimal::MAX`.
-        let exact_minor = if let Some(num) = total_minor_dec.checked_mul(w) {
-            num.checked_div(weight_sum).ok_or_else(|| {
-                ErpError::Validation("numeric overflow dividing landed cost share".into())
-            })?
-        } else {
-            let ratio = w.checked_div(weight_sum).ok_or_else(|| {
-                ErpError::Validation("numeric overflow computing landed cost weight ratio".into())
-            })?;
-            total_minor_dec.checked_mul(ratio).ok_or_else(|| {
-                ErpError::Validation("numeric overflow multiplying landed cost share".into())
-            })?
-        };
-        let fl_dec = exact_minor.floor();
-        let fl = fl_dec
-            .to_i128()
-            .ok_or_else(|| {
-                ErpError::Validation("numeric overflow flooring landed cost share".into())
-            })?
-            .max(0);
-        let frac = exact_minor
-            .checked_sub(fl_dec)
-            .unwrap_or(Decimal::ZERO)
-            .max(Decimal::ZERO);
-        floors.push(fl);
-        remainders.push((i, frac));
-        floor_sum = floor_sum.checked_add(fl).ok_or_else(|| {
-            ErpError::Validation("numeric overflow summing landed cost minor shares".into())
-        })?;
-    }
-
-    if floor_sum > total_minor {
-        // Guard against any 28-digit ratio upward rounding pushing floor_sum above total_minor.
-        let mut excess = floor_sum - total_minor;
-        let mut asc_idx: Vec<(usize, Decimal)> = remainders.clone();
-        asc_idx.sort_by(|&(ia, fa), &(ib, fb)| {
-            fa.cmp(&fb)
-                .then_with(|| weights[ia].cmp(&weights[ib]))
-                .then_with(|| targets[ib].po_line_no.cmp(&targets[ia].po_line_no))
-        });
-        while excess > 0 {
-            let mut progressed = false;
-            for &(idx, _) in &asc_idx {
-                if excess == 0 {
-                    break;
-                }
-                if floors[idx] > 0 {
-                    floors[idx] -= 1;
-                    excess -= 1;
-                    progressed = true;
-                }
-            }
-            if !progressed {
-                break;
-            }
-        }
-    } else if total_minor > floor_sum {
-        let mut leftover = total_minor - floor_sum;
-        remainders.sort_by(|&(ia, fa), &(ib, fb)| {
-            fb.cmp(&fa)
-                .then_with(|| weights[ib].cmp(&weights[ia]))
-                .then_with(|| targets[ib].line_value.cmp(&targets[ia].line_value))
-                .then_with(|| targets[ia].po_line_no.cmp(&targets[ib].po_line_no))
-        });
-        let eligible_count = remainders
-            .iter()
-            .filter(|&&(idx, _)| weights[idx] > Decimal::ZERO)
-            .count() as i128;
-        if eligible_count > 0 {
-            let full_rounds = leftover / eligible_count;
-            if full_rounds > 0 {
-                for &(idx, _) in &remainders {
-                    if weights[idx] > Decimal::ZERO {
-                        floors[idx] = floors[idx].checked_add(full_rounds).ok_or_else(|| {
-                            ErpError::Validation(
-                                "numeric overflow distributing landed cost remainder".into(),
-                            )
-                        })?;
-                    }
-                }
-                leftover -= full_rounds * eligible_count;
-            }
-            for &(idx, _) in &remainders {
-                if leftover == 0 {
-                    break;
-                }
-                if weights[idx] > Decimal::ZERO {
-                    floors[idx] = floors[idx].checked_add(1).ok_or_else(|| {
-                        ErpError::Validation(
-                            "numeric overflow distributing landed cost remainder".into(),
-                        )
-                    })?;
-                    leftover -= 1;
-                }
-            }
-        }
-    }
-
-    let mut out = Vec::with_capacity(floors.len());
-    for minor in floors {
-        let dec = Decimal::try_from_i128_with_scale(minor, dp).map_err(|_| {
-            ErpError::Validation(format!(
-                "numeric overflow representing landed cost share ({minor} minor units)"
-            ))
-        })?;
-        out.push(dec);
-    }
-    Ok(out)
 }
 
 mod line_key_map {

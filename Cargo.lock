@@ -704,6 +704,8 @@ version = "2.4.40"
 dependencies = [
  "bomcad-platform-db",
  "chrono",
+ "num-bigint",
+ "num-integer",
  "proptest",
  "rusqlite",
  "rust_decimal",
@@ -1005,8 +1007,6 @@ dependencies = [
  "bomcad-master",
  "bomcad-ops",
  "chrono",
- "num-bigint",
- "num-integer",
  "proptest",
  "rayon",
  "rust_decimal",

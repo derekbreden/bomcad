@@ -17,6 +17,7 @@
 //!   [`DocumentRenderer`], [`ProposalRecord`], [`DeepLink`]).
 
 pub mod accounting;
+pub mod allocation;
 pub mod calendar;
 pub mod contracts;
 pub mod error;

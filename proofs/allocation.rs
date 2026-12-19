@@ -1,15 +1,9 @@
-//! Run from this directory with Verus 0.2026.12.13.c2ee748.
-//! `verus --crate-type=lib --edition=2024 --no-cheating contract.rs`
-//!
-//! The planner supplies exact floors ranked by remainder for whole units, or
-//! nearest-even quantities in priority order for fractional demand. Decimal
-//! conversion, division, sorting and vendor eligibility are tested through the
-//! planning API. Verus checks the same reconciliation function Cargo builds.
-#![feature(proc_macro_hygiene)]
+//! Proofs for indivisible units, fractional shares and cumulative cost layers.
 
-mod reconcile;
-pub use reconcile::reconcile;
+#[path = "../crates/erp-core/src/allocation/reconcile.rs"]
+pub mod reconcile;
 
+use std::cmp::Ordering;
 use vstd::prelude::*;
 
 verus! {
@@ -98,5 +92,80 @@ verus! {
             #[trigger] result[i] == lines[i] + if i < extra { 1int } else { 0int }
         &&& !whole ==> forall|i: int| 0 <= i < lines.len() ==>
             #[trigger] result[i] == adjusted(lines, extra, i + 1) - adjusted(lines, extra, i)
+    }
+
+    pub open spec fn line_error(base: u128, share: u128, remainder: int, d: int) -> int {
+        (share - base) * d - remainder
+    }
+
+    // For any pair of ranked lines, their rounding errors differ by at
+    // most one unit. The full unit is possible only on a tie.
+    pub proof fn receipt_error_spread(
+        total: u128, lines: Seq<u128>, shares: Seq<u128>, i: int, j: int, ri: int, rj: int, d: int,
+    )
+        requires
+            balanced(total, lines, true, shares),
+            0 <= i <= j < lines.len(), 0 <= rj <= ri < d,
+        ensures
+            ({
+                let gap = line_error(lines[i], shares[i], ri, d) - line_error(lines[j], shares[j], rj, d);
+                -d < gap <= d && (gap == d ==> ri == rj)
+            }),
+    {
+        let extra = total - sum(lines, lines.len() as int);
+        assert(shares[i] - lines[i] == if i < extra { 1int } else { 0int });
+        assert(shares[j] - lines[j] == if j < extra { 1int } else { 0int });
+    }
+
+    // The comparison is between twice the exact remainder and the divisor.
+    pub open spec fn rounded(base: u128, half: Ordering) -> int {
+        match half {
+            Ordering::Less => base as int,
+            Ordering::Greater => base + 1,
+            Ordering::Equal => base + (base % 2) as int,
+        }
+    }
+
+    pub open spec fn running(lines: Seq<(u128, Ordering)>, n: int) -> int {
+        if n == 0 { 0 } else { rounded(lines[n - 1].0, lines[n - 1].1) }
+    }
+
+    pub open spec fn in_order(total: u128, lines: Seq<(u128, Ordering)>, n: int) -> bool {
+        running(lines, n - 1) <= running(lines, n) <= total
+    }
+
+    pub open spec fn valid_totals(total: u128, lines: Seq<(u128, Ordering)>) -> bool {
+        &&& running(lines, lines.len() as int) == total
+        &&& forall|i: int| 0 < i <= lines.len() ==>
+            #[trigger] in_order(total, lines, i)
+    }
+
+    pub open spec fn cumulative_shares(total: u128, lines: Seq<(u128, Ordering)>, shares: Seq<u128>) -> bool {
+        &&& shares.len() == lines.len()
+        &&& sum(shares, shares.len() as int) == total
+        &&& forall|i: int| 0 <= i <= lines.len() ==> #[trigger] sum(shares, i) == running(lines, i)
+    }
+
+    // For an exact cost n/d through layer k, the accumulated charge is
+    // within half a minor unit. Only even totals can hit either boundary.
+    pub proof fn layer_error_bound(
+        total: u128, lines: Seq<(u128, Ordering)>, shares: Seq<u128>, k: int, n: int, d: int,
+    )
+        requires
+            cumulative_shares(total, lines, shares),
+            0 < k <= lines.len(), d > 0,
+            0 <= n - lines[k - 1].0 * d < d,
+            match lines[k - 1].1 {
+                Ordering::Less => 2 * (n - lines[k - 1].0 * d) < d,
+                Ordering::Equal => 2 * (n - lines[k - 1].0 * d) == d,
+                Ordering::Greater => 2 * (n - lines[k - 1].0 * d) > d,
+            },
+        ensures
+            -d <= 2 * (sum(shares, k) * d - n) <= d,
+            sum(shares, k) % 2 != 0 ==> -d < 2 * (sum(shares, k) * d - n) < d,
+    {
+        let (base, half) = lines[k - 1];
+        assert(sum(shares, k) == rounded(base, half));
+        vstd::arithmetic::mul::lemma_mul_is_distributive_add_other_way(d, base as int, 1);
     }
 }

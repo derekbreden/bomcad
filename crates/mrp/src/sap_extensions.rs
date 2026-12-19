@@ -5,12 +5,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use bomcad_erp_core::allocation::Weights;
 use bomcad_erp_core::{ErpError, ErpResult, PartId, PlantId};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::allocation::{Weights, split_qty_by_weights};
+use crate::allocation::split_qty_by_weights;
 use crate::bom::PlantBomEdge;
 use crate::engine::run_mrp_v2;
 use crate::model::{
@@ -1065,7 +1066,7 @@ pub fn allocate_by_quota_and_source_list_on(
         if !eligible.is_empty() {
             let quotas: Vec<_> = eligible.iter().map(|i| i.quota_pct).collect();
             let weights = Weights::new(&quotas)?;
-            let shares = weights.split(net_req)?;
+            let shares = weights.split_quantity(net_req)?;
             let mut allocations = Vec::with_capacity(eligible.len());
             for (index, (item, qty)) in eligible.into_iter().zip(shares).enumerate() {
                 if qty.is_zero() {
