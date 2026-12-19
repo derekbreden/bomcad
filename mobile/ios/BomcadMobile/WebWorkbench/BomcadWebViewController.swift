@@ -290,7 +290,7 @@ final class BomcadWebViewController: NSObject {
 
         switch request {
         case .getPlatformInfo(let requestID):
-            let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.4.43"
+            let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.4.44"
             let device = UIDevice.current
             let cameraReady = AVCaptureDevice.default(for: .video) != nil
             let info = PlatformInfoResponse(

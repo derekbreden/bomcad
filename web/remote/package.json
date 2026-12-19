@@ -1,6 +1,6 @@
 {
   "name": "bomcad-remote-pwa",
-  "version": "2.4.43",
+  "version": "2.4.44",
   "private": true,
   "description": "Slim E2EE relay paired PWA hosting the unified Bomcad Engineering, Operations, and Books core.",
   "license": "MIT",
