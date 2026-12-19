@@ -888,6 +888,7 @@ mod tests {
                     actual_scrap_cost: Decimal::ZERO,
                     priority: "normal".into(),
                     is_rush: false,
+                    ownership: bomcad_master::ExecutionOwnership::Native,
                     components: Vec::new(),
                 },
             )?;

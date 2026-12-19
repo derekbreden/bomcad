@@ -929,6 +929,8 @@ pub fn hydrate_live_tenant_mrp(
             git_commit: wo.cad_commit.clone(),
             reservations: Vec::new(),
             confirmations: Vec::new(),
+            transfers: Vec::new(),
+            ownership: wo.ownership.clone(),
             wip_material_cost: wo.actual_material_cost,
             wip_labor_cost: wo.actual_labor_cost,
             wip_machine_cost: wo.actual_overhead_cost,

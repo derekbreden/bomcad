@@ -90,6 +90,8 @@ fn setup_engine_with_currency(currency: Currency) -> OpsEngine {
                     run_minutes_per_unit: Decimal::from(45),
                     queue_minutes: Decimal::from(10),
                     linked_plate_or_guide: Some("plates/stator_housing_p1.gcode.3mf".into()),
+                    min_send_ahead: None,
+                    auto_release_on_confirm: true,
                 },
                 RoutingOperation {
                     seq: 20,
@@ -99,6 +101,8 @@ fn setup_engine_with_currency(currency: Currency) -> OpsEngine {
                     run_minutes_per_unit: Decimal::from(30),
                     queue_minutes: Decimal::from(5),
                     linked_plate_or_guide: Some("guides/winding_rev_a.md".into()),
+                    min_send_ahead: None,
+                    auto_release_on_confirm: true,
                 },
                 RoutingOperation {
                     seq: 30,
@@ -108,6 +112,8 @@ fn setup_engine_with_currency(currency: Currency) -> OpsEngine {
                     run_minutes_per_unit: Decimal::from(15),
                     queue_minutes: Decimal::ZERO,
                     linked_plate_or_guide: Some("guides/fat_motor_100.md".into()),
+                    min_send_ahead: None,
+                    auto_release_on_confirm: false,
                 },
             ],
         })
@@ -204,6 +210,28 @@ fn closed_job() -> Vec<[Decimal; 9]> {
     assert_eq!(kit.journal_entries[0].lines[1].account.as_str(), accounts::INVENTORY_RAW);
     assert_eq!(kit.journal_entries[0].lines[1].credit, Decimal::from(300));
 
+    // Confirm op 10 (0 min conversion cost) to advance all 10 units to op 20.
+    engine
+        .confirm_operation(
+            &store,
+            &admin,
+            &wo_id,
+            OperationConfirmationInput {
+                seq: 10,
+                actual_setup_minutes: Decimal::ZERO,
+                actual_run_minutes: Decimal::ZERO,
+                actual_labor_minutes: Decimal::ZERO,
+                actual_machine_minutes: Decimal::ZERO,
+                good_qty: Decimal::from(10),
+                scrap_qty: Decimal::ZERO,
+                scrap_reason: None,
+                scrap_category: None,
+                scrap_reason_code: None,
+                confirmed_at: d(2026, 3, 3),
+            },
+        )
+        .unwrap();
+
     // Confirm op 20 (Winding: $60/hr labor, $30/hr machine).
     // 180 min labor = $180, 120 min machine = $60, 1 unit scrapped = $100 scrap variance!
     let op20 = engine
@@ -220,6 +248,8 @@ fn closed_job() -> Vec<[Decimal; 9]> {
                 good_qty: Decimal::from(9),
                 scrap_qty: Decimal::from(1),
                 scrap_reason: Some("Insulation nick during coil insertion".into()),
+                scrap_category: None,
+                scrap_reason_code: None,
                 confirmed_at: d(2026, 3, 4),
             },
         )
@@ -249,6 +279,8 @@ fn closed_job() -> Vec<[Decimal; 9]> {
                 good_qty: Decimal::from(9),
                 scrap_qty: Decimal::ZERO,
                 scrap_reason: None,
+                scrap_category: None,
+                scrap_reason_code: None,
                 confirmed_at: d(2026, 3, 5),
             },
         )
@@ -316,6 +348,7 @@ fn closed_job() -> Vec<[Decimal; 9]> {
             "wo.created",
             "wo.released",
             "wo.kitted",
+            "wo.operation_confirmed",
             "wo.operation_confirmed",
             "wo.scrapped",
             "wo.operation_confirmed",
@@ -418,6 +451,27 @@ fn eto_wbs_multicurrency_unfavorable_variance_balances_exactly() {
         .any(|l| l.account.as_str() == accounts::INVENTORY_Q_STOCK && l.wbs.as_ref() == Some(&wbs)));
     kit.journal_entries[0].validate_balanced().unwrap();
 
+    engine
+        .confirm_operation(
+            &store,
+            &admin,
+            &wo_id,
+            OperationConfirmationInput {
+                seq: 10,
+                actual_setup_minutes: Decimal::ZERO,
+                actual_run_minutes: Decimal::ZERO,
+                actual_labor_minutes: Decimal::ZERO,
+                actual_machine_minutes: Decimal::ZERO,
+                good_qty: Decimal::from(3),
+                scrap_qty: Decimal::ZERO,
+                scrap_reason: None,
+                scrap_category: None,
+                scrap_reason_code: None,
+                confirmed_at: d(2026, 4, 2),
+            },
+        )
+        .unwrap();
+
     // Heavy labor/machine overrun -> unfavorable variance!
     let conf = engine
         .confirm_operation(
@@ -433,6 +487,8 @@ fn eto_wbs_multicurrency_unfavorable_variance_balances_exactly() {
                 good_qty: Decimal::from(3),
                 scrap_qty: Decimal::ZERO,
                 scrap_reason: None,
+                scrap_category: None,
+                scrap_reason_code: None,
                 confirmed_at: d(2026, 4, 3),
             },
         )
@@ -554,6 +610,8 @@ fn routing_and_work_center_validation() {
                 run_minutes_per_unit: Decimal::from(10),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
             RoutingOperation {
                 seq: 10,
@@ -563,6 +621,8 @@ fn routing_and_work_center_validation() {
                 run_minutes_per_unit: Decimal::from(10),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
         ],
     };
@@ -634,6 +694,19 @@ proptest::proptest! {
         for je in &kit.journal_entries {
             je.validate_balanced().unwrap();
         }
+        engine.confirm_operation(&store, &admin, &wo_id, OperationConfirmationInput {
+            seq: 10,
+            actual_setup_minutes: Decimal::ZERO,
+            actual_run_minutes: Decimal::ZERO,
+            actual_labor_minutes: Decimal::ZERO,
+            actual_machine_minutes: Decimal::ZERO,
+            good_qty: Decimal::from(qty),
+            scrap_qty: Decimal::ZERO,
+            scrap_reason: None,
+            scrap_category: None,
+            scrap_reason_code: None,
+            confirmed_at: d(2026, 5, 2),
+        }).unwrap();
         let conf = engine.confirm_operation(&store, &admin, &wo_id, OperationConfirmationInput {
             seq: 20,
             actual_setup_minutes: Decimal::from(15),
@@ -643,6 +716,8 @@ proptest::proptest! {
             good_qty: Decimal::from(good),
             scrap_qty: Decimal::from(scrap),
             scrap_reason: None,
+            scrap_category: None,
+            scrap_reason_code: None,
             confirmed_at: d(2026, 5, 3),
         }).unwrap();
         for je in &conf.journal_entries {
@@ -970,6 +1045,8 @@ fn rt5_p5_p0_02_unchecked_decimal_overflow_rejected_across_ops_lifecycle() {
                 good_qty: Decimal::ZERO,
                 scrap_qty: Decimal::ZERO,
                 scrap_reason: None,
+                scrap_category: None,
+                scrap_reason_code: None,
                 confirmed_at: d(2026, 6, 2),
             },
         )
@@ -992,6 +1069,8 @@ fn rt5_p5_p0_02_unchecked_decimal_overflow_rejected_across_ops_lifecycle() {
                 good_qty: Decimal::ZERO,
                 scrap_qty: Decimal::ZERO,
                 scrap_reason: None,
+                scrap_category: None,
+                scrap_reason_code: None,
                 confirmed_at: d(2026, 6, 2),
             },
         )
@@ -1014,6 +1093,8 @@ fn rt5_p5_p0_02_unchecked_decimal_overflow_rejected_across_ops_lifecycle() {
                 good_qty: Decimal::ZERO,
                 scrap_qty: Decimal::from(20),
                 scrap_reason: Some("overflow scrap".into()),
+                scrap_category: None,
+                scrap_reason_code: None,
                 confirmed_at: d(2026, 6, 2),
             },
         )
@@ -1112,6 +1193,27 @@ fn rt5_p5_p1_01_replay_restores_journal_seq_preventing_id_collisions() {
         .unwrap();
     assert!(seen_ids.insert(kit1.journal_entries[0].id.clone()));
 
+    engine
+        .confirm_operation(
+            &store,
+            &admin,
+            &wo_id,
+            OperationConfirmationInput {
+                seq: 10,
+                actual_setup_minutes: Decimal::ZERO,
+                actual_run_minutes: Decimal::ZERO,
+                actual_labor_minutes: Decimal::ZERO,
+                actual_machine_minutes: Decimal::ZERO,
+                good_qty: Decimal::from(10),
+                scrap_qty: Decimal::ZERO,
+                scrap_reason: None,
+                scrap_category: None,
+                scrap_reason_code: None,
+                confirmed_at: d(2026, 6, 1),
+            },
+        )
+        .unwrap();
+
     let conf1 = engine
         .confirm_operation(
             &store,
@@ -1126,6 +1228,8 @@ fn rt5_p5_p1_01_replay_restores_journal_seq_preventing_id_collisions() {
                 good_qty: Decimal::from(5),
                 scrap_qty: Decimal::ZERO,
                 scrap_reason: None,
+                scrap_category: None,
+                scrap_reason_code: None,
                 confirmed_at: d(2026, 6, 2),
             },
         )
@@ -1167,6 +1271,8 @@ fn rt5_p5_p1_01_replay_restores_journal_seq_preventing_id_collisions() {
                 good_qty: Decimal::from(5),
                 scrap_qty: Decimal::ZERO,
                 scrap_reason: None,
+                scrap_category: None,
+                scrap_reason_code: None,
                 confirmed_at: d(2026, 6, 3),
             },
         )
@@ -1455,6 +1561,8 @@ fn rt3_p9_p0_01_and_rt4_p9_p1_16_ops_replay_guards_and_routing_currency_mismatch
             run_minutes_per_unit: Decimal::from(30),
             queue_minutes: Decimal::ZERO,
             linked_plate_or_guide: None,
+            min_send_ahead: None,
+            auto_release_on_confirm: false,
         }],
     };
     let err = rtg
@@ -1504,6 +1612,8 @@ fn rt5_p10_p1_01_ops_rejects_mismatched_work_center_currency_on_create_and_confi
                 run_minutes_per_unit: Decimal::from(30),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             }],
         })
         .unwrap();
@@ -1606,6 +1716,8 @@ fn rt5_p10_p1_01_ops_rejects_mismatched_work_center_currency_on_create_and_confi
                 good_qty: Decimal::ONE,
                 scrap_qty: Decimal::ZERO,
                 scrap_reason: None,
+                scrap_category: None,
+                scrap_reason_code: None,
                 confirmed_at: d(2026, 6, 2),
             },
         )
@@ -1672,6 +1784,8 @@ fn subcontract_operation_min_lot_charge_and_standard_cost_rollup() {
                 run_minutes_per_unit: Decimal::from(12),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
             RoutingOperation {
                 seq: 20,
@@ -1681,6 +1795,8 @@ fn subcontract_operation_min_lot_charge_and_standard_cost_rollup() {
                 run_minutes_per_unit: Decimal::ZERO,
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
         ],
     };
@@ -1816,6 +1932,8 @@ fn cnc_scrap_at_op2_remake_bar_stock_outside_process_remnant_and_job_costing_she
                 run_minutes_per_unit: Decimal::from(6),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: true,
             },
             RoutingOperation {
                 seq: 20,
@@ -1825,6 +1943,8 @@ fn cnc_scrap_at_op2_remake_bar_stock_outside_process_remnant_and_job_costing_she
                 run_minutes_per_unit: Decimal::from(9),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: true,
             },
             RoutingOperation {
                 seq: 30,
@@ -1834,6 +1954,8 @@ fn cnc_scrap_at_op2_remake_bar_stock_outside_process_remnant_and_job_costing_she
                 run_minutes_per_unit: Decimal::ZERO,
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
         ],
     };
@@ -1945,6 +2067,8 @@ fn cnc_scrap_at_op2_remake_bar_stock_outside_process_remnant_and_job_costing_she
                 good_qty: Decimal::from(10),
                 scrap_qty: Decimal::ZERO,
                 scrap_reason: None,
+                scrap_category: None,
+                scrap_reason_code: None,
                 confirmed_at: d(2026, 7, 2),
             },
         )
@@ -1965,6 +2089,8 @@ fn cnc_scrap_at_op2_remake_bar_stock_outside_process_remnant_and_job_costing_she
                 good_qty: Decimal::from(9),
                 scrap_qty: Decimal::ZERO,
                 scrap_reason: None,
+                scrap_category: None,
+                scrap_reason_code: None,
                 confirmed_at: d(2026, 7, 3),
             },
         )
@@ -1983,6 +2109,8 @@ fn cnc_scrap_at_op2_remake_bar_stock_outside_process_remnant_and_job_costing_she
                 seq: 20,
                 scrap_qty: Decimal::ONE,
                 reason: "Tap broke in M6 blind hole at Op 2".into(),
+                scrap_category: None,
+                scrap_reason_code: None,
                 scrap_date: d(2026, 7, 3),
                 replacement_materials: vec![ReplacementMaterialInput {
                     part_id: bar_part.clone(),
@@ -2034,6 +2162,27 @@ fn cnc_scrap_at_op2_remake_bar_stock_outside_process_remnant_and_job_costing_she
             }]),
         )
         .unwrap();
+    // Advance the replacement blank through Op 1 (0 extra conversion time) before Op 2 remake.
+    engine
+        .confirm_operation(
+            &store,
+            &admin,
+            &wo_id,
+            OperationConfirmationInput {
+                seq: 10,
+                actual_setup_minutes: Decimal::ZERO,
+                actual_run_minutes: Decimal::ZERO,
+                actual_labor_minutes: Decimal::ZERO,
+                actual_machine_minutes: Decimal::ZERO,
+                good_qty: Decimal::ONE,
+                scrap_qty: Decimal::ZERO,
+                scrap_reason: None,
+                scrap_category: None,
+                scrap_reason_code: None,
+                confirmed_at: d(2026, 7, 4),
+            },
+        )
+        .unwrap();
     engine
         .confirm_operation(
             &store,
@@ -2048,6 +2197,8 @@ fn cnc_scrap_at_op2_remake_bar_stock_outside_process_remnant_and_job_costing_she
                 good_qty: Decimal::ONE,
                 scrap_qty: Decimal::ZERO,
                 scrap_reason: None,
+                scrap_category: None,
+                scrap_reason_code: None,
                 confirmed_at: d(2026, 7, 4),
             },
         )

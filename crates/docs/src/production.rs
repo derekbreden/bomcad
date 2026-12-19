@@ -125,6 +125,8 @@ pub fn render_traveler(
                     git_commit: rec.cad_commit.clone(),
                     reservations: Vec::new(),
                     confirmations: Vec::new(),
+                    transfers: Vec::new(),
+                    ownership: rec.ownership.clone(),
                     wip_material_cost: rec.actual_material_cost,
                     wip_labor_cost: Decimal::ZERO,
                     wip_machine_cost: Decimal::ZERO,
@@ -193,6 +195,8 @@ pub fn render_traveler(
                             setup_minutes: op.setup_minutes,
                             run_minutes_per_unit: op.run_minutes_per_unit,
                             queue_minutes: Decimal::ZERO,
+                            min_send_ahead: op.min_send_ahead,
+                            auto_release_on_confirm: op.auto_release_on_confirm,
                             linked_plate_or_guide: None,
                         })
                         .collect(),
@@ -1497,6 +1501,7 @@ mod tests {
                     actual_scrap_cost: Decimal::ZERO,
                     priority: "normal".into(),
                     is_rush: false,
+                    ownership: bomcad_master::ExecutionOwnership::Native,
                     components: Vec::new(),
                 },
             )?;

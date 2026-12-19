@@ -1865,6 +1865,8 @@ mod tests {
                     outside_min_lot_charge: None,
                     outside_per_unit_charge: None,
                     inspection_plan_id: Some("INSP-FIRST-ART".into()),
+                    min_send_ahead: None,
+                    auto_release_on_confirm: false,
                 },
                 RoutingOpRecord {
                     op_seq: 20,
@@ -1877,6 +1879,8 @@ mod tests {
                     outside_min_lot_charge: Some(d("175.00")),
                     outside_per_unit_charge: Some(d("4.25")),
                     inspection_plan_id: None,
+                    min_send_ahead: None,
+                    auto_release_on_confirm: false,
                 },
             ],
         };
@@ -2022,6 +2026,7 @@ mod tests {
             priority: "normal".to_string(),
             is_rush: false,
             components: Vec::new(),
+            ownership: ExecutionOwnership::Native,
         };
         let mut wo2 = wo1.clone();
         wo2.status = WorkOrderStatus::Completed;

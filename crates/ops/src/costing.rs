@@ -989,6 +989,8 @@ mod tests {
                     run_minutes_per_unit: dec("18"),
                     queue_minutes: Decimal::ZERO,
                     linked_plate_or_guide: None,
+                    min_send_ahead: None,
+                    auto_release_on_confirm: false,
                 }],
             })
             .unwrap();
@@ -1062,6 +1064,8 @@ mod tests {
                         good_qty: dec("4"),
                         scrap_qty: Decimal::ZERO,
                         scrap_reason: None,
+                        scrap_category: None,
+                        scrap_reason_code: None,
                         confirmed_at: d(2026, 4, 3),
                     },
                 )
@@ -1088,6 +1092,8 @@ mod tests {
                     good_qty: dec("4"),
                     scrap_qty: Decimal::ZERO,
                     scrap_reason: None,
+                    scrap_category: None,
+                    scrap_reason_code: None,
                     confirmed_at: d(2026, 4, 4),
                 },
             )
@@ -1110,6 +1116,8 @@ mod tests {
                     good_qty: dec("6"),
                     scrap_qty: Decimal::ZERO,
                     scrap_reason: None,
+                    scrap_category: None,
+                    scrap_reason_code: None,
                     confirmed_at: d(2026, 4, 5),
                 },
             )
@@ -1304,6 +1312,8 @@ mod tests {
                     run_minutes_per_unit: dec("6"),
                     queue_minutes: Decimal::ZERO,
                     linked_plate_or_guide: None,
+                    min_send_ahead: None,
+                    auto_release_on_confirm: false,
                 }],
             })
             .unwrap();
@@ -1360,6 +1370,8 @@ mod tests {
                     good_qty: dec("10"),
                     scrap_qty: Decimal::ZERO,
                     scrap_reason: None,
+                    scrap_category: None,
+                    scrap_reason_code: None,
                     confirmed_at: d(2026, 4, 3),
                 },
             )

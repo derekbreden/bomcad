@@ -1278,6 +1278,8 @@ fn what_if_hydrates_live_stock_excluding_q_stock_open_pos_and_pm_breakdowns() {
             run_minutes_per_unit: dec("10"),
             queue_minutes: dec("0"),
             linked_plate_or_guide: None,
+            min_send_ahead: None,
+            auto_release_on_confirm: false,
         }],
     };
     let aps_cfg = ApsConfig::new(
@@ -1403,6 +1405,8 @@ fn aps_enforces_buy_and_transfer_arrival_constraints_and_closed_loop_mrp_feedbac
             run_minutes_per_unit: dec("120"),
             queue_minutes: dec("0"),
             linked_plate_or_guide: None,
+            min_send_ahead: None,
+            auto_release_on_confirm: false,
         }],
     };
 
@@ -1521,6 +1525,8 @@ fn aps_enforces_buy_and_transfer_arrival_constraints_and_closed_loop_mrp_feedbac
             run_minutes_per_unit: dec("120"),
             queue_minutes: dec("0"),
             linked_plate_or_guide: None,
+            min_send_ahead: None,
+            auto_release_on_confirm: false,
         }],
     };
     let sto_aps_cfg = ApsConfig::new(

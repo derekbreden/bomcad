@@ -4,6 +4,7 @@ use bomcad_erp_core::{
     CompanyCode, Currency, ErpError, ErpResult, PartId, PlantId, Qty, Revision, StorageLocation,
     WbsId,
 };
+pub use bomcad_master::ExecutionOwnership;
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -146,6 +147,90 @@ pub struct KitIssueLine {
     pub actual_unit_cost: Option<Decimal>,
 }
 
+/// Structured discrete-manufacturing scrap reason category for Pareto & OEE quality losses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrapCategory {
+    DimensionalOot,
+    SurfaceFinish,
+    ToolBreakageChatter,
+    MaterialDefect,
+    SetupPiece,
+    AssemblyError,
+    HandlingDamage,
+    OutsideProcessDefect,
+    Other,
+}
+
+impl ScrapCategory {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::DimensionalOot => "SCR-DIM",
+            Self::SurfaceFinish => "SCR-SURF",
+            Self::ToolBreakageChatter => "SCR-TOOL",
+            Self::MaterialDefect => "SCR-MAT",
+            Self::SetupPiece => "SCR-SETUP",
+            Self::AssemblyError => "SCR-ASSY",
+            Self::HandlingDamage => "SCR-HAND",
+            Self::OutsideProcessDefect => "SCR-OSP",
+            Self::Other => "SCR-OTHER",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DimensionalOot => "Dimensional out of tolerance",
+            Self::SurfaceFinish => "Surface finish defect",
+            Self::ToolBreakageChatter => "Tool breakage or chatter",
+            Self::MaterialDefect => "Raw material defect",
+            Self::SetupPiece => "Setup / first-piece scrap",
+            Self::AssemblyError => "Assembly error",
+            Self::HandlingDamage => "Handling or transit damage",
+            Self::OutsideProcessDefect => "Outside-process defect",
+            Self::Other => "Other scrap",
+        }
+    }
+}
+
+fn default_gate_open() -> bool {
+    true
+}
+
+/// Recorded transfer of confirmed good units from one routing operation to the next.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationTransfer {
+    pub from_seq: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_seq: Option<u32>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty: Decimal,
+    pub transferred_at: NaiveDate,
+    pub operator_id: String,
+    #[serde(default)]
+    pub auto_released: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Input payload for [`crate::OpsEngine::transfer_operation_qty`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationTransferInput {
+    pub from_seq: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_seq: Option<u32>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty: Decimal,
+    pub transferred_at: NaiveDate,
+    #[serde(default = "default_gate_open")]
+    pub gate_open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 /// Shop-floor operator input for confirming an operation on a [`WorkOrder`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationConfirmationInput {
@@ -164,6 +249,10 @@ pub struct OperationConfirmationInput {
     pub scrap_qty: Decimal,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scrap_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrap_category: Option<ScrapCategory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrap_reason_code: Option<String>,
     pub confirmed_at: NaiveDate,
 }
 
@@ -186,6 +275,10 @@ pub struct OperationConfirmation {
     pub scrap_qty: Decimal,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scrap_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrap_category: Option<ScrapCategory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrap_reason_code: Option<String>,
     #[serde(with = "rust_decimal::serde::str")]
     pub labor_cost: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
@@ -277,6 +370,10 @@ pub struct WorkOrder {
     pub git_commit: Option<String>,
     pub reservations: Vec<ComponentReservation>,
     pub confirmations: Vec<OperationConfirmation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transfers: Vec<OperationTransfer>,
+    #[serde(default)]
+    pub ownership: ExecutionOwnership,
     #[serde(with = "rust_decimal::serde::str")]
     pub wip_material_cost: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
@@ -395,6 +492,22 @@ impl WorkOrder {
             .fold(Decimal::ZERO, |acc, c| acc.saturating_add(c.good_qty))
     }
 
+    /// Cumulative confirmed scrap quantity recorded directly on confirmations for operation `seq`.
+    pub fn confirmed_scrap_qty_for_op(&self, seq: u32) -> Decimal {
+        self.confirmations
+            .iter()
+            .filter(|c| c.seq == seq)
+            .fold(Decimal::ZERO, |acc, c| acc.saturating_add(c.scrap_qty))
+    }
+
+    /// Cumulative good quantity released downstream from operation `seq`.
+    pub fn released_to_next_qty_for_op(&self, seq: u32) -> Decimal {
+        self.transfers
+            .iter()
+            .filter(|t| t.from_seq == seq)
+            .fold(Decimal::ZERO, |acc, t| acc.saturating_add(t.qty))
+    }
+
     /// Cumulative confirmed good quantity at the highest confirmed routing operation without
     /// double-counting across sequential operations.
     pub fn cumulative_confirmed_good_qty(&self) -> Decimal {
@@ -473,6 +586,10 @@ pub struct ScrapAndRemakeInput {
     #[serde(with = "rust_decimal::serde::str")]
     pub scrap_qty: Decimal,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrap_category: Option<ScrapCategory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrap_reason_code: Option<String>,
     pub scrap_date: NaiveDate,
     /// Explicit replacement material requirements (e.g. `+2.375 in` bar stock). If empty,
     /// proportional per-unit requirements are auto-derived from the work order's reservations.
@@ -506,6 +623,10 @@ pub struct ScrapRemakeRecord {
     #[serde(with = "rust_decimal::serde::str")]
     pub accrued_wip_written_off: Decimal,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrap_category: Option<ScrapCategory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrap_reason_code: Option<String>,
     pub date: NaiveDate,
     pub replacement_requirements: Vec<ReplacementMaterialRequirement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -3,6 +3,7 @@
 pub mod execution;
 pub mod hydration;
 mod materials;
+pub mod op_snapshots;
 pub mod split_mto;
 pub mod transfers;
 pub mod work_orders;

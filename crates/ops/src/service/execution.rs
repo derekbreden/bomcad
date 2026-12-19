@@ -143,6 +143,10 @@ pub struct ConfirmWorkOrderBody {
     #[serde(default)]
     pub scrap_reason: Option<String>,
     #[serde(default)]
+    pub scrap_category: Option<crate::ScrapCategory>,
+    #[serde(default)]
+    pub scrap_reason_code: Option<String>,
+    #[serde(default)]
     pub confirmed_at: Option<String>,
 }
 
@@ -1274,6 +1278,8 @@ pub fn confirm_work_order(
             good_qty,
             scrap_qty,
             scrap_reason: req.scrap_reason,
+            scrap_category: req.scrap_category,
+            scrap_reason_code: req.scrap_reason_code,
             confirmed_at,
         },
     )?;
@@ -1627,6 +1633,7 @@ mod tests {
                     priority: "normal".into(),
                     is_rush: false,
                     components,
+                    ownership: bomcad_master::ExecutionOwnership::Native,
                 },
             )?;
             Ok(())

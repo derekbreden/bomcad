@@ -979,6 +979,8 @@ fn to_master_routing(r: &LtmcRoutingRecord) -> RoutingRecord {
                 subcontract_vendor_id: o.subcontract_vendor_id.clone(),
                 outside_min_lot_charge: o.outside_min_lot_charge,
                 outside_per_unit_charge: o.outside_per_unit_charge,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
                 inspection_plan_id: None,
             })
             .collect(),

@@ -595,6 +595,8 @@ fn build_ops_engine() -> Result<OpsEngine> {
         setup_minutes: setup,
         run_minutes_per_unit: run,
         queue_minutes: Decimal::ZERO,
+        min_send_ahead: None,
+        auto_release_on_confirm: true,
         linked_plate_or_guide: None,
     };
 
@@ -3614,6 +3616,8 @@ pub fn run_simulation(config: &SimulationConfig) -> Result<SimulationReport> {
             good_qty: Decimal::ONE,
             scrap_qty: Decimal::ZERO,
             scrap_reason: None,
+            scrap_category: None,
+            scrap_reason_code: None,
             confirmed_at: d(fy, 6, 10),
         },
     )?;
@@ -3631,6 +3635,8 @@ pub fn run_simulation(config: &SimulationConfig) -> Result<SimulationReport> {
                 good_qty: Decimal::ONE,
                 scrap_qty: Decimal::ZERO,
                 scrap_reason: None,
+                scrap_category: None,
+                scrap_reason_code: None,
                 confirmed_at: d(fy, 6, 15),
             },
         )?
@@ -4673,6 +4679,8 @@ fn run_full_work_order(
                     good_qty,
                     scrap_qty: sc,
                     scrap_reason: if sc > Decimal::ZERO { Some("Setup trim".into()) } else { None },
+                    scrap_category: None,
+                    scrap_reason_code: None,
                     confirmed_at: finish_date,
                 },
             )?

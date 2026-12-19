@@ -785,6 +785,8 @@ pub fn hydrate_volttrack_mrp(
                 setup_minutes: op.setup_minutes,
                 run_minutes_per_unit: op.run_minutes_per_unit,
                 queue_minutes: Decimal::ZERO,
+                min_send_ahead: op.min_send_ahead,
+                auto_release_on_confirm: op.auto_release_on_confirm,
                 linked_plate_or_guide: None,
             })
             .collect();
@@ -1054,6 +1056,8 @@ fn routing_op(seq: u32, wc: &str, name: &str, setup: &str, run: &str) -> Routing
         subcontract_vendor_id: None,
         outside_min_lot_charge: None,
         outside_per_unit_charge: None,
+        min_send_ahead: None,
+        auto_release_on_confirm: false,
         inspection_plan_id: None,
     }
 }
@@ -3437,6 +3441,8 @@ fn seed_open_work_orders(
                 setup_minutes: op.setup_minutes,
                 run_minutes_per_unit: op.run_minutes_per_unit,
                 queue_minutes: Decimal::ZERO,
+                min_send_ahead: op.min_send_ahead,
+                auto_release_on_confirm: op.auto_release_on_confirm,
                 linked_plate_or_guide: None,
             })
             .collect();
@@ -3564,6 +3570,7 @@ fn seed_open_work_orders(
             actual_scrap_cost: Decimal::ZERO,
             priority: "normal".to_string(),
             is_rush: false,
+            ownership: bomcad_master::ExecutionOwnership::Native,
             components: Vec::new(),
         };
 

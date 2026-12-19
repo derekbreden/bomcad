@@ -477,6 +477,8 @@ pub fn evaluate_sales_atp_on(
                         setup_minutes: op.setup_minutes,
                         run_minutes_per_unit: op.run_minutes_per_unit,
                         queue_minutes: Decimal::ZERO,
+                        min_send_ahead: op.min_send_ahead,
+                        auto_release_on_confirm: op.auto_release_on_confirm,
                         linked_plate_or_guide: None,
                     })
                     .collect();
@@ -537,6 +539,8 @@ pub fn evaluate_sales_atp_on(
                         git_commit: wo.cad_commit.clone(),
                         reservations: Vec::new(),
                         confirmations: Vec::new(),
+                        transfers: Vec::new(),
+                        ownership: wo.ownership.clone(),
                         wip_material_cost: wo.actual_material_cost,
                         wip_labor_cost: Decimal::ZERO,
                         wip_machine_cost: Decimal::ZERO,

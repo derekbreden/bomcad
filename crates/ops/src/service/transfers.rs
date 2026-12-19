@@ -1814,6 +1814,7 @@ mod tests {
                     priority: "normal".into(),
                     is_rush: false,
                     components: Vec::new(),
+                    ownership: bomcad_master::ExecutionOwnership::Native,
                 },
             )?;
             MasterStore::create(
@@ -1845,6 +1846,7 @@ mod tests {
                     priority: "normal".into(),
                     is_rush: false,
                     components: Vec::new(),
+                    ownership: bomcad_master::ExecutionOwnership::Native,
                 },
             )?;
             MasterStore::create(

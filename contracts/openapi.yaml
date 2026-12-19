@@ -11,6 +11,15 @@ components:
         - contra_asset
         - clearing
       type: string
+    AckOutboxRequest:
+      properties:
+        ack:
+          type: boolean
+        company:
+          type: string
+        error:
+          type: string
+      type: object
     AddAttachmentRequest:
       properties:
         content_base64:
@@ -309,6 +318,52 @@ components:
           type: boolean
       required:
         - check_ids
+      type: object
+    BindGenealogyRequest:
+      properties:
+        bound_at:
+          type: string
+        calibration_cert:
+          type: string
+        child_lot_or_serial: {}
+        company:
+          type: string
+        component_part:
+          type: string
+        description:
+          type: string
+        firmware_version:
+          type: string
+        is_wear_part:
+          type: boolean
+        parent_serial:
+          type: string
+        qty: {}
+        recommended_service_hours:
+          format: uint32
+          minimum: 0
+          type: integer
+        revision:
+          type: string
+        routing_step_seq:
+          format: uint32
+          minimum: 0
+          type: integer
+        solid_name:
+          type: string
+        station_id:
+          type: string
+        unit:
+          type: string
+        work_order_id:
+          type: string
+      required:
+        - work_order_id
+        - parent_serial
+        - component_part
+        - child_lot_or_serial
+        - qty
+        - solid_name
       type: object
     BlanketLineInput:
       properties:
@@ -835,8 +890,12 @@ components:
         confirmed_at:
           type: string
         good_qty: {}
+        scrap_category:
+          type: string
         scrap_qty: {}
         scrap_reason:
+          type: string
+        scrap_reason_code:
           type: string
         seq:
           format: uint32
@@ -1793,6 +1852,25 @@ components:
       required:
         - name
       type: object
+    CreateStationRequest:
+      properties:
+        company:
+          type: string
+        display_name:
+          type: string
+        plant:
+          type: string
+        station_id:
+          type: string
+        touch_kiosk_mode:
+          type: boolean
+        work_center_id:
+          type: string
+      required:
+        - station_id
+        - work_center_id
+        - display_name
+      type: object
     CreateTenantRequest:
       properties:
         accounting_basis:
@@ -2127,6 +2205,31 @@ components:
           type: string
       required:
         - work_center_id
+      type: object
+    DispatchStationRequest:
+      properties:
+        company:
+          type: string
+        fit_overlay_targets:
+          items: {}
+          type: array
+        highlight_solids:
+          items:
+            type: string
+          type: array
+        priority:
+          type: string
+        routing_step_seq:
+          format: uint32
+          minimum: 0
+          type: integer
+        scene_mesh_filename:
+          type: string
+        work_order_id:
+          type: string
+      required:
+        - work_order_id
+        - routing_step_seq
       type: object
     DispositionNcrBody:
       properties:
@@ -2816,6 +2919,30 @@ components:
       required:
         - baseline
         - candidate
+      type: object
+    FreezeGenealogyRequest:
+      properties:
+        assembly_description:
+          type: string
+        company:
+          type: string
+        completed_at:
+          type: string
+        parent_lot_id:
+          type: string
+        parent_serial:
+          type: string
+        root_node_id:
+          type: string
+        root_solid_names:
+          items:
+            type: string
+          type: array
+        work_order_id:
+          type: string
+      required:
+        - work_order_id
+        - parent_serial
       type: object
     GrantMemberRequest:
       properties:
@@ -3833,15 +3960,25 @@ components:
       properties:
         action:
           type: string
+        category:
+          type: string
         company:
           type: string
         plant:
           type: string
+        reason_code:
+          type: string
+        report_breakdown:
+          type: boolean
         routing_step_seq:
           format: uint32
           minimum: 0
           type: integer
+        scrap_category:
+          type: string
         scrap_reason:
+          type: string
+        scrap_reason_code:
           type: string
         station_name:
           type: string
@@ -3851,6 +3988,34 @@ components:
         - action
         - work_order_id
         - routing_step_seq
+      type: object
+    MesTransferRequest:
+      properties:
+        company:
+          type: string
+        from_seq:
+          format: uint32
+          minimum: 0
+          type: integer
+        lot_id:
+          type: string
+        note:
+          type: string
+        parent_serial:
+          type: string
+        qty: {}
+        to_seq:
+          format: uint32
+          minimum: 0
+          type: integer
+        transferred_at:
+          type: string
+        work_order_id:
+          type: string
+      required:
+        - work_order_id
+        - from_seq
+        - qty
       type: object
     MintTokenRequest:
       properties:
@@ -5042,6 +5207,93 @@ components:
         - evidence
         - reports
       type: object
+    RecordMachineEventRequest:
+      properties:
+        alarm_code:
+          type: string
+        alarm_message:
+          type: string
+        company:
+          type: string
+        cycle_count:
+          format: uint64
+          minimum: 0
+          type: integer
+        duration_seconds:
+          format: uint64
+          minimum: 0
+          type: integer
+        event_key:
+          type: string
+        plant:
+          type: string
+        recorded_at:
+          type: string
+        routing_step_seq:
+          format: uint32
+          minimum: 0
+          type: integer
+        state:
+          type: string
+        station_id:
+          type: string
+        work_center_id:
+          type: string
+        work_order_id:
+          type: string
+      required:
+        - event_key
+        - work_center_id
+        - state
+        - duration_seconds
+      type: object
+    RecordQaMeasureRequest:
+      properties:
+        affected_qty: {}
+        company:
+          type: string
+        digital_checks:
+          items: {}
+          type: array
+        fail_severity:
+          type: string
+        git_commit:
+          type: string
+        inspection_id:
+          type: string
+        lot_id:
+          type: string
+        measured_at:
+          type: string
+        measurements:
+          items: {}
+          type: array
+        ncr_id_override:
+          type: string
+        next_step_seq:
+          format: uint32
+          minimum: 0
+          type: integer
+        parent_serial:
+          type: string
+        plan_id:
+          type: string
+        routing_step_seq:
+          format: uint32
+          minimum: 0
+          type: integer
+        station_id:
+          type: string
+        storage_location:
+          type: string
+        work_order_id:
+          type: string
+      required:
+        - station_id
+        - work_order_id
+        - routing_step_seq
+        - plan_id
+      type: object
     RecordReplyRequest:
       properties:
         channel:
@@ -5753,9 +6005,13 @@ components:
         replacement_materials:
           items: {}
           type: array
+        scrap_category:
+          type: string
         scrap_date:
           type: string
         scrap_qty:
+          type: string
+        scrap_reason_code:
           type: string
         seq:
           format: uint32
@@ -6131,6 +6387,17 @@ components:
         - part_id
         - qty
       type: object
+    StationSessionRequest:
+      properties:
+        action:
+          type: string
+        company:
+          type: string
+        timestamp:
+          type: string
+      required:
+        - action
+      type: object
     StatusCategory:
       enum:
         - todo
@@ -6313,6 +6580,27 @@ components:
           type: string
       required:
         - work_order_id
+      type: object
+    UnlockQaGateRequest:
+      properties:
+        company:
+          type: string
+        ncr_id:
+          type: string
+        parent_serial:
+          type: string
+        routing_step_seq:
+          format: uint32
+          minimum: 0
+          type: integer
+        unlocked_at:
+          type: string
+        work_order_id:
+          type: string
+      required:
+        - work_order_id
+        - routing_step_seq
+        - ncr_id
       type: object
     UpdateCapa8dBody:
       properties:
@@ -6861,6 +7149,45 @@ components:
           type: string
       required:
         - name
+      type: object
+    UpsertExternalOrderRequest:
+      properties:
+        auto_release:
+          type: boolean
+        company:
+          type: string
+        components:
+          items: {}
+          type: array
+        due_date:
+          type: string
+        external_order_id:
+          type: string
+        item_id:
+          type: string
+        operations:
+          items: {}
+          type: array
+        plant:
+          type: string
+        qty_ordered: {}
+        revision:
+          type: string
+        routing_id:
+          type: string
+        start_date:
+          type: string
+        suppress_local_gl:
+          type: boolean
+        system:
+          type: string
+        work_order_id:
+          type: string
+      required:
+        - system
+        - external_order_id
+        - item_id
+        - qty_ordered
       type: object
     UpsertFitRuleRequest:
       properties:
@@ -18398,6 +18725,810 @@ paths:
         kind: tenant
         permissions:
           - read_all
+  /api/tenants/{tenant}/mes/external/orders:
+    post:
+      operationId: upsert_mes_external_order
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/UpsertExternalOrderRequest"
+        required: true
+      responses:
+        "201":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Created
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Idempotently upsert an externally owned production order for beside-ERP execution
+      tags:
+        - mes
+      x-bomcad-access:
+        allow_agent: false
+        kind: tenant
+        permissions:
+          - release_production
+  /api/tenants/{tenant}/mes/external/outbox:
+    get:
+      operationId: list_mes_external_outbox
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: company
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: system
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: status
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: limit
+          required: false
+          schema:
+            minimum: 0
+            type: integer
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: List deterministic transactional outbox events for external ERP consumers
+      tags:
+        - mes
+      x-bomcad-access:
+        allow_agent: true
+        kind: tenant
+        permissions:
+          - read_all
+  /api/tenants/{tenant}/mes/external/outbox/{event_id}/ack:
+    post:
+      operationId: ack_mes_external_outbox
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: event_id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/AckOutboxRequest"
+        required: false
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Acknowledge or negatively acknowledge delivery of an external ERP outbox event
+      tags:
+        - mes
+      x-bomcad-access:
+        allow_agent: false
+        kind: tenant
+        permissions:
+          - release_production
+  /api/tenants/{tenant}/mes/gates:
+    get:
+      operationId: list_mes_gates
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: company
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: work_order_id
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: blocked_only
+          required: false
+          schema:
+            type: boolean
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: List in-process operation QA gates and active NCR blocks
+      tags:
+        - mes
+      x-bomcad-access:
+        allow_agent: true
+        kind: tenant
+        permissions:
+          - read_all
+  /api/tenants/{tenant}/mes/genealogy:
+    get:
+      operationId: list_mes_genealogy
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: company
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: work_order_id
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: parent_serial
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: List serial and lot component genealogy bindings and frozen As-Built trees
+      tags:
+        - mes
+      x-bomcad-access:
+        allow_agent: true
+        kind: tenant
+        permissions:
+          - read_all
+  /api/tenants/{tenant}/mes/genealogy/bind:
+    post:
+      operationId: bind_mes_genealogy
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/BindGenealogyRequest"
+        required: true
+      responses:
+        "201":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Created
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Bind a scanned child component lot or serial to a parent unit
+      tags:
+        - mes
+      x-bomcad-access:
+        allow_agent: false
+        kind: tenant
+        permissions:
+          - release_production
+  /api/tenants/{tenant}/mes/genealogy/freeze:
+    post:
+      operationId: freeze_mes_genealogy
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/FreezeGenealogyRequest"
+        required: true
+      responses:
+        "201":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Created
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Freeze an immutable As-Built genealogy snapshot for a completed serial
+      tags:
+        - mes
+      x-bomcad-access:
+        allow_agent: false
+        kind: tenant
+        permissions:
+          - release_production
+  /api/tenants/{tenant}/mes/machine-events:
+    post:
+      operationId: record_mes_machine_event
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/RecordMachineEventRequest"
+        required: true
+      responses:
+        "201":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Created
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Ingest idempotent edge machine-state telemetry feeding OEE analytics
+      tags:
+        - mes
+      x-bomcad-access:
+        allow_agent: false
+        kind: tenant
+        permissions:
+          - release_production
+  /api/tenants/{tenant}/mes/oee:
+    get:
+      operationId: get_mes_oee
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: company
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: work_center_id
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: from
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: to
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: "Compute live Availability, Performance, Quality, OEE, and Six Big Losses Pareto"
+      tags:
+        - mes
+      x-bomcad-access:
+        allow_agent: true
+        kind: tenant
+        permissions:
+          - read_all
+  /api/tenants/{tenant}/mes/qa/measure:
+    post:
+      operationId: record_mes_qa_measure
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/RecordQaMeasureRequest"
+        required: true
+      responses:
+        "201":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Created
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Record station dimensional or attribute QA measurements and lock NCR gates on failure
+      tags:
+        - mes
+      x-bomcad-access:
+        allow_agent: false
+        kind: tenant
+        permissions:
+          - manage_quality
+          - release_production
+          - post_stock
+  /api/tenants/{tenant}/mes/qa/unlock:
+    post:
+      operationId: unlock_mes_qa_gate
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/UnlockQaGateRequest"
+        required: true
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Unlock an operation QA gate after an approved MRB disposition
+      tags:
+        - mes
+      x-bomcad-access:
+        allow_agent: false
+        kind: tenant
+        permissions:
+          - manage_quality
+          - approve_eco
+          - admin
+  /api/tenants/{tenant}/mes/reasons:
+    get:
+      operationId: list_mes_reasons
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: company
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: "List structured planned downtime, unplanned downtime, and scrap reason taxonomy"
+      tags:
+        - mes
+      x-bomcad-access:
+        allow_agent: true
+        kind: tenant
+        permissions:
+          - read_all
+  /api/tenants/{tenant}/mes/stations:
+    get:
+      operationId: list_mes_stations
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: company
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: plant
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: work_center_id
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: "List shop-floor kiosk stations, active sessions, and dispatch queues"
+      tags:
+        - mes
+      x-bomcad-access:
+        allow_agent: true
+        kind: tenant
+        permissions:
+          - read_all
+    post:
+      operationId: create_mes_station
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/CreateStationRequest"
+        required: true
+      responses:
+        "201":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Created
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Register a shop-floor MES kiosk station linked to a work center
+      tags:
+        - mes
+      x-bomcad-access:
+        allow_agent: false
+        kind: tenant
+        permissions:
+          - release_production
+  /api/tenants/{tenant}/mes/stations/{station_id}/dispatch:
+    post:
+      operationId: dispatch_mes_station_work
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: station_id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/DispatchStationRequest"
+        required: true
+      responses:
+        "201":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Created
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Dispatch a work-order routing step into a station priority queue
+      tags:
+        - mes
+      x-bomcad-access:
+        allow_agent: false
+        kind: tenant
+        permissions:
+          - release_production
+  /api/tenants/{tenant}/mes/stations/{station_id}/session:
+    post:
+      operationId: record_mes_station_session
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: station_id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/StationSessionRequest"
+        required: true
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Log an operator in or out of a shop-floor kiosk station
+      tags:
+        - mes
+      x-bomcad-access:
+        allow_agent: false
+        kind: tenant
+        permissions:
+          - release_production
+  /api/tenants/{tenant}/mes/transfers:
+    post:
+      operationId: record_mes_transfer
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/MesTransferRequest"
+        required: true
+      responses:
+        "201":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Created
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Release confirmed good units from one operation to the next after QA gate validation
+      tags:
+        - mes
+      x-bomcad-access:
+        allow_agent: false
+        kind: tenant
+        permissions:
+          - release_production
   /api/tenants/{tenant}/migrations/pcmars:
     post:
       operationId: migrate_pcmars

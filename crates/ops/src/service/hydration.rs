@@ -446,6 +446,8 @@ pub fn hydrate_ops_engine(
                 run_minutes_per_unit: op.run_minutes_per_unit,
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: op.min_send_ahead,
+                auto_release_on_confirm: op.auto_release_on_confirm,
             })
             .collect();
         let _ = ops.register_routing(Routing {
@@ -1142,6 +1144,8 @@ pub fn resolve_real_routing_for_wo(
             run_minutes_per_unit: Decimal::from(10),
             queue_minutes: Decimal::ZERO,
             linked_plate_or_guide: None,
+            min_send_ahead: None,
+            auto_release_on_confirm: false,
         }],
     });
     Ok(fallback_rid)
@@ -1282,7 +1286,7 @@ pub fn ensure_wo_in_ops_with_release(
     })?;
 
     let sync_actor = Actor::system_admin(&actor.id);
-    let created = ops.create_work_order(
+    let created = ops.create_work_order_with_ownership(
         db,
         &sync_actor,
         CreateWorkOrderInput {
@@ -1303,6 +1307,7 @@ pub fn ensure_wo_in_ops_with_release(
             git_commit: rec.cad_commit.clone(),
             reservations,
         },
+        rec.ownership.clone(),
     )?;
     if auto_release {
         let released = ops.release_work_order(db, &sync_actor, &created.order.id, rec.start_date)?;

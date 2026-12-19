@@ -56,6 +56,16 @@ pub struct RoutingOperation {
     /// Optional link to a BOMCAD print plate (`.gcode.3mf`), CNC program, or assembly guide.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_plate_or_guide: Option<String>,
+    /// Minimum send-ahead batch transferred to the next operation when overlapping runs.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub min_send_ahead: Option<Decimal>,
+    /// When true, confirming good output automatically releases that quantity to the next step.
+    #[serde(default)]
+    pub auto_release_on_confirm: bool,
 }
 
 impl RoutingOperation {
@@ -294,6 +304,14 @@ impl Routing {
             {
                 return Err(ErpError::Validation(format!(
                     "routing '{}' op {} has negative duration",
+                    self.id, op.seq
+                )));
+            }
+            if let Some(batch) = op.min_send_ahead
+                && batch <= Decimal::ZERO
+            {
+                return Err(ErpError::Validation(format!(
+                    "routing '{}' op {} min_send_ahead must be positive",
                     self.id, op.seq
                 )));
             }

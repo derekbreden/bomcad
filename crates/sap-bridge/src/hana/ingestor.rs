@@ -5412,6 +5412,7 @@ pub fn ingest_hana_sandbox_with_config<S: HanaSqlSource + ?Sized>(
                 actual_scrap_cost: Decimal::ZERO,
                 priority: "normal".to_string(),
                 is_rush: false,
+                ownership: bomcad_master::ExecutionOwnership::Native,
                 components: Vec::new(),
             });
             let wo_id = WorkOrderId::new(&aufnr);
@@ -6835,6 +6836,8 @@ pub fn ingest_hana_sandbox_with_config<S: HanaSqlSource + ?Sized>(
             subcontract_vendor_id: None,
             outside_min_lot_charge: None,
             outside_per_unit_charge: None,
+            min_send_ahead: None,
+            auto_release_on_confirm: false,
             inspection_plan_id: None,
         });
     }

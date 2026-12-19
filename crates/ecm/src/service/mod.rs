@@ -946,6 +946,8 @@ pub(crate) fn apply_eco_routing_changes_to_ops(
                         subcontract_vendor_id: None,
                         outside_min_lot_charge: None,
                         outside_per_unit_charge: None,
+                        min_send_ahead: None,
+                        auto_release_on_confirm: false,
                         inspection_plan_id: None,
                     });
                 }

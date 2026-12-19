@@ -226,6 +226,7 @@ pub fn release_mto_work_order(
         priority: wo_priority,
         is_rush: wo_is_rush,
         components: wo_components,
+        ownership: bomcad_master::ExecutionOwnership::Native,
     };
 
     db.with_writer_tx(|tx| MasterStore::create(tx, &wo_rec))?;
@@ -551,6 +552,7 @@ pub fn split_work_order(
         priority: child_priority,
         is_rush: child_is_rush,
         components: child_components,
+        ownership: parent_rec.ownership.clone(),
     };
 
     db.with_writer_tx(|tx| {
@@ -765,6 +767,7 @@ mod tests {
                         qty_issued: Decimal::ZERO,
                         unit: Unit::Ea,
                     }],
+                    ownership: bomcad_master::ExecutionOwnership::Native,
                 },
             )?;
             Ok(())

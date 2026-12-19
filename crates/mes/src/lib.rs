@@ -14,8 +14,10 @@
 
 pub mod engine;
 pub mod execution;
+pub mod external_erp;
 pub mod genealogy;
 pub mod in_process_qa;
+pub mod oee;
 pub mod service;
 pub mod station;
 
@@ -32,6 +34,10 @@ pub use execution::{
     compute_step_3d_clearance_overlay, compute_step_3d_clearance_overlay_prepared,
     require_mes_permission,
 };
+pub use external_erp::{
+    ExternalOutboxEntry, MachineEventRecordedPayload, OutboxAckPayload, OutboxDeliveryStatus,
+    OutboxEventKind, load_machine_events, project_external_outbox,
+};
 pub use genealogy::{
     ChildLotOrSerial, ComponentScanMetadata, GenealogyBindOutcome, GenealogyLink,
     GenealogyRegistry, SerialBindingOwner,
@@ -39,6 +45,11 @@ pub use genealogy::{
 pub use in_process_qa::{
     MrbUnlockOutcome, OperationGate, QuarantineMovementIntent, StationMeasurementInput,
     StationQaOutcome, caliper_measurement_mm, hipot_measurement_volts, torque_measurement_nm,
+};
+pub use oee::{
+    CategoryParetoRow, DowntimeCategory, MachineEventRecord, MachineEventState, OeeQueryFilter,
+    OeeReport, ReasonCatalog, ReasonCatalogEntry, ScrapCategory, SixBigLoss, SixBigLossRow,
+    WorkCenterOeeRow, compute_oee_report,
 };
 pub use station::{
     DispatchPriority, DispatchQueue, MesStation, QueueItemStatus, QueueKey, StationId,

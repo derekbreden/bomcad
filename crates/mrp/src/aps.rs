@@ -8,6 +8,9 @@ use rust_decimal::Decimal;
 use rust_decimal::RoundingStrategy;
 use serde::{Deserialize, Serialize};
 
+use crate::aps_overlap::{
+    OverlapHandoff, last_batch_qty, load_operation_finite, send_ahead_threshold_point,
+};
 use crate::engine::run_mrp_v2;
 use crate::model::{MrpOutput, MrpV2Input, PeggingLink, PlannedOrder, PlannedOrderKind};
 
@@ -291,6 +294,12 @@ pub struct ScheduledOperation {
     #[serde(with = "rust_decimal::serde::str")]
     pub active_minutes: Decimal,
     pub daily_allocations: Vec<DailyOpAllocation>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub overlap_transfer_qty: Option<Decimal>,
 }
 
 /// Finite-feasible Capable-To-Promise (CTP) completion summary for a single order.
@@ -690,11 +699,18 @@ pub fn schedule_finite_capacity(
         // Tuple: ((incremental_queue_delay_days, active_load_days, active_minutes), wc_id)
         let mut worst_delay_wc: Option<((i64, Decimal, Decimal), WorkCenterId)> = None;
         let mut outage_hit_wc: Option<(WorkCenterId, NaiveDate)> = None;
+        let mut pending_overlap: Option<OverlapHandoff> = None;
 
-        for op in &routing.operations {
+        for (op_idx, op) in routing.operations.iter().enumerate() {
             if job.confirmed_seqs.contains(&op.seq) {
                 continue;
             }
+            let has_next_unconfirmed = routing.operations[op_idx + 1..]
+                .iter()
+                .any(|next_op| !job.confirmed_seqs.contains(&next_op.seq));
+            let active_overlap_batch = op
+                .min_send_ahead
+                .filter(|b| has_next_unconfirmed && *b > Decimal::ZERO && *b < job.qty);
             let primary_wc = wc_map.get(&op.work_center_id).copied().ok_or_else(|| {
                 ErpError::NotFound(format!(
                     "work center '{}' referenced by routing '{}' op {} not found in APS config",
@@ -800,112 +816,32 @@ pub fn schedule_finite_capacity(
             }
             let unconstrained_op_end = u_date;
 
-            // 2. Finite-capacity forward loading into available daily buckets.
-            let mut f_date = cur_finite_date;
-            let mut f_rem = active_min;
-            let mut op_start: Option<NaiveDate> = None;
-            let mut op_end: Option<NaiveDate> = None;
-            let mut op_end_elapsed = cur_finite_elapsed;
-            let mut allocations: Vec<DailyOpAllocation> = Vec::new();
-            let mut search_days = 0u32;
-
-            if f_rem.is_zero() {
-                let d = next_working_or_override_day(wc, f_date, &effective_overrides)?;
-                op_start = Some(d);
-                op_end = Some(d);
-                op_end_elapsed = if d == cur_finite_date {
-                    cur_finite_elapsed
-                } else {
-                    Decimal::ZERO
-                };
+            // 2. Finite-capacity forward loading into available daily buckets, honoring any
+            //    upstream send-ahead non-overtake tail bound.
+            let loaded = load_operation_finite(
+                wc,
+                &job.order_id,
+                active_min,
+                op.run_minutes_per_unit,
+                cur_finite_date,
+                cur_finite_elapsed,
+                max_physical_order_day_min,
+                pending_overlap,
+                &effective_overrides,
+                &config.wc_extensions,
+                &mut finite_loaded,
+                &mut active_dates_by_wc,
+                effective_capacity_minutes,
+                next_working_or_override_day,
+            )?;
+            if outage_hit_wc.is_none() {
+                outage_hit_wc = loaded.outage_hit;
             }
-
-            while f_rem > Decimal::ZERO {
-                search_days += 1;
-                if search_days > 3650 {
-                    return Err(ErpError::Validation(format!(
-                        "work center '{}' has no available finite capacity within 10 years for order '{}'",
-                        wc.id, job.order_id
-                    )));
-                }
-                let day_cap_u32 = effective_capacity_minutes(
-                    wc,
-                    f_date,
-                    &effective_overrides,
-                    &config.wc_extensions,
-                );
-                if day_cap_u32 == 0 {
-                    // Check if this was a working day zeroed out by an outage override!
-                    if wc.calendar.is_working_day(f_date)
-                        && effective_overrides
-                            .get(&(wc.id.clone(), f_date))
-                            .copied()
-                            == Some(0)
-                    {
-                        if outage_hit_wc.is_none() {
-                            outage_hit_wc = Some((wc.id.clone(), f_date));
-                        }
-                    }
-                    f_date = checked_next_day(
-                        f_date,
-                        &format!("finite load for order '{}' on '{}'", job.order_id, wc.id),
-                    )?;
-                    continue;
-                }
-
-                let day_cap = Decimal::from(day_cap_u32);
-                let already = finite_loaded
-                    .get(&(wc.id.clone(), f_date))
-                    .copied()
-                    .unwrap_or(Decimal::ZERO);
-                let avail = (day_cap - already).max(Decimal::ZERO);
-                let order_day_cap = day_cap.min(max_physical_order_day_min);
-                let elapsed_today = if f_date == cur_finite_date {
-                    cur_finite_elapsed
-                } else {
-                    Decimal::ZERO
-                };
-                let rem_order_shift = (order_day_cap - elapsed_today).max(Decimal::ZERO);
-                let usable = avail.min(rem_order_shift);
-
-                if usable > Decimal::ZERO {
-                    let take = f_rem.min(usable);
-                    let fin_slot = finite_loaded.entry((wc.id.clone(), f_date)).or_default();
-                    *fin_slot = fin_slot.checked_add(take).ok_or_else(|| {
-                        ErpError::Validation(format!(
-                            "finite load numeric overflow on work center '{}' date {}",
-                            wc.id, f_date
-                        ))
-                    })?;
-                    active_dates_by_wc.entry(wc.id.clone()).or_default().insert(f_date);
-                    allocations.push(DailyOpAllocation {
-                        date: f_date,
-                        minutes: take,
-                    });
-                    if op_start.is_none() {
-                        op_start = Some(f_date);
-                    }
-                    op_end = Some(f_date);
-                    // On a single-station WC (day_cap <= order_day_cap), finish timestamp reflects
-                    // any queued work ahead of this job on the same shift as well as elapsed_today.
-                    let start_in_day = if day_cap <= order_day_cap {
-                        elapsed_today.max(already)
-                    } else {
-                        elapsed_today
-                    };
-                    op_end_elapsed = (start_in_day + take).min(order_day_cap);
-                    f_rem -= take;
-                }
-                if f_rem > Decimal::ZERO {
-                    f_date = checked_next_day(
-                        f_date,
-                        &format!("finite load for order '{}' on '{}'", job.order_id, wc.id),
-                    )?;
-                }
-            }
-
-            let op_start = op_start.unwrap_or(cur_finite_date);
-            let op_end = op_end.unwrap_or(cur_finite_date);
+            let op_start = loaded.op_start;
+            let op_end = loaded.op_end;
+            let op_end_elapsed = loaded.op_end_elapsed;
+            let allocations = loaded.allocations;
+            let slices = loaded.slices;
             if first_op_start.is_none() {
                 first_op_start = Some(op_start);
             }
@@ -1003,7 +939,7 @@ pub fn schedule_finite_capacity(
             ))
             .min(max_physical_order_day_min);
 
-            if queue_days > 0 {
+            let (handoff_end_date, handoff_end_elapsed) = if queue_days > 0 {
                 if queue_days > 3650 {
                     return Err(ErpError::Validation(format!(
                         "order '{}' op {} queue duration ({queue_days} days) exceeds 3650-day APS horizon",
@@ -1014,8 +950,10 @@ pub fn schedule_finite_capacity(
                     .calendar
                     .add_working_days(unconstrained_op_end, queue_days);
                 cur_unconstrained_elapsed = Decimal::ZERO;
-                cur_finite_date = wc.calendar.add_working_days(op_end, queue_days);
-                cur_finite_elapsed = Decimal::ZERO;
+                (
+                    wc.calendar.add_working_days(op_end, queue_days),
+                    Decimal::ZERO,
+                )
             } else {
                 if !nominal_order_cap.is_zero() && u_end_elapsed >= nominal_order_cap {
                     cur_unconstrained_date = checked_next_day(
@@ -1029,15 +967,52 @@ pub fn schedule_finite_capacity(
                 }
 
                 if !end_day_cap.is_zero() && op_end_elapsed >= end_day_cap {
+                    (
+                        checked_next_day(
+                            op_end,
+                            &format!("finite op handoff for order '{}' on '{}'", job.order_id, wc.id),
+                        )?,
+                        Decimal::ZERO,
+                    )
+                } else {
+                    (op_end, op_end_elapsed)
+                }
+            };
+
+            if let Some(batch) = active_overlap_batch {
+                let send_ahead_min = op.checked_active_minutes(batch)?;
+                let (trig_d, trig_e) =
+                    send_ahead_threshold_point(&slices, send_ahead_min, (op_start, cur_finite_elapsed));
+                let trig_cap = Decimal::from(effective_capacity_minutes(
+                    wc,
+                    trig_d,
+                    &effective_overrides,
+                    &config.wc_extensions,
+                ))
+                .min(max_physical_order_day_min);
+                if queue_days > 0 {
+                    cur_finite_date = wc.calendar.add_working_days(trig_d, queue_days);
+                    cur_finite_elapsed = Decimal::ZERO;
+                } else if !trig_cap.is_zero() && trig_e >= trig_cap {
                     cur_finite_date = checked_next_day(
-                        op_end,
-                        &format!("finite op handoff for order '{}' on '{}'", job.order_id, wc.id),
+                        trig_d,
+                        &format!("overlap handoff for order '{}' on '{}'", job.order_id, wc.id),
                     )?;
                     cur_finite_elapsed = Decimal::ZERO;
                 } else {
-                    cur_finite_date = op_end;
-                    cur_finite_elapsed = op_end_elapsed;
+                    cur_finite_date = trig_d;
+                    cur_finite_elapsed = trig_e;
                 }
+                pending_overlap = Some(OverlapHandoff {
+                    transfer_batch_qty: batch,
+                    last_batch_qty: last_batch_qty(job.qty, batch),
+                    upstream_end_date: handoff_end_date,
+                    upstream_end_elapsed: handoff_end_elapsed,
+                });
+            } else {
+                cur_finite_date = handoff_end_date;
+                cur_finite_elapsed = handoff_end_elapsed;
+                pending_overlap = None;
             }
 
             scheduled_ops.push(ScheduledOperation {
@@ -1050,6 +1025,7 @@ pub fn schedule_finite_capacity(
                 end_date: op_end,
                 active_minutes: active_min,
                 daily_allocations: allocations,
+                overlap_transfer_qty: active_overlap_batch,
             });
         }
 
@@ -1832,6 +1808,8 @@ mod tests {
             git_commit: None,
             reservations: Vec::new(),
             confirmations: Vec::new(),
+            transfers: Vec::new(),
+            ownership: bomcad_ops::ExecutionOwnership::Native,
             wip_material_cost: Decimal::ZERO,
             wip_labor_cost: Decimal::ZERO,
             wip_machine_cost: Decimal::ZERO,
@@ -1870,6 +1848,8 @@ mod tests {
                 run_minutes_per_unit: Decimal::from(60),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             }],
         };
 

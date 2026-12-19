@@ -596,6 +596,8 @@ pub(crate) fn master_routing_to_ops(rt: &RoutingRecord) -> Routing {
             setup_minutes: op.setup_minutes,
             run_minutes_per_unit: op.run_minutes_per_unit,
             queue_minutes: Decimal::ZERO,
+            min_send_ahead: op.min_send_ahead,
+            auto_release_on_confirm: op.auto_release_on_confirm,
             linked_plate_or_guide: None,
         })
         .collect();

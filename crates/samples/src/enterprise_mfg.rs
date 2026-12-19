@@ -1155,8 +1155,8 @@ pub(crate) fn seed_enterprise_mfg_workspace(
                 run_minutes_per_unit: dec("18"),
                 is_outside_process: false,
                 subcontract_vendor_id: None,
-                outside_min_lot_charge: None,
-                outside_per_unit_charge: None,
+                outside_min_lot_charge: None, outside_per_unit_charge: None,
+                min_send_ahead: None, auto_release_on_confirm: false,
                 inspection_plan_id: None,
             }],
         },
@@ -1174,8 +1174,8 @@ pub(crate) fn seed_enterprise_mfg_workspace(
                 run_minutes_per_unit: dec("22"),
                 is_outside_process: false,
                 subcontract_vendor_id: None,
-                outside_min_lot_charge: None,
-                outside_per_unit_charge: None,
+                outside_min_lot_charge: None, outside_per_unit_charge: None,
+                min_send_ahead: None, auto_release_on_confirm: false,
                 inspection_plan_id: None,
             }],
         },
@@ -1361,9 +1361,8 @@ pub(crate) fn seed_enterprise_mfg_workspace(
         actual_overhead_cost: Decimal::ZERO,
         actual_outside_cost: Decimal::ZERO,
         actual_scrap_cost: Decimal::ZERO,
-        priority: "normal".to_string(),
-        is_rush: false,
-        components: wo_components,
+        priority: "normal".to_string(), is_rush: false,
+        ownership: bomcad_master::ExecutionOwnership::Native, components: wo_components,
     };
 
     let valve_family = build_valve_configurator_family(company, &p100, &wcs, &cad_file.file_id)?;
@@ -1552,8 +1551,8 @@ pub(crate) fn seed_enterprise_mfg_workspace(
                     description: op.name.clone(),
                     setup_minutes: op.setup_minutes,
                     run_minutes_per_unit: op.run_minutes_per_unit,
-                    queue_minutes: Decimal::ZERO,
-                    linked_plate_or_guide: None,
+                    queue_minutes: Decimal::ZERO, min_send_ahead: op.min_send_ahead,
+                    auto_release_on_confirm: op.auto_release_on_confirm, linked_plate_or_guide: None,
                 })
                 .collect(),
         })?;

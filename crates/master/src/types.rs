@@ -1249,6 +1249,14 @@ pub struct RoutingOpRecord {
     pub outside_per_unit_charge: Option<Decimal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inspection_plan_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub min_send_ahead: Option<Decimal>,
+    #[serde(default)]
+    pub auto_release_on_confirm: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1763,6 +1771,37 @@ fn default_wo_priority() -> String {
     "normal".to_string()
 }
 
+/// Identifies whether Bomcad owns financial settlement for a work order (`Native`)
+/// or executes shop-floor operations beside an external system of record (`ExternalErp`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ExecutionOwnership {
+    #[default]
+    Native,
+    ExternalErp {
+        system: String,
+        external_order_id: String,
+        #[serde(default)]
+        suppress_local_gl: bool,
+    },
+}
+
+impl ExecutionOwnership {
+    pub fn suppress_local_gl(&self) -> bool {
+        matches!(
+            self,
+            Self::ExternalErp {
+                suppress_local_gl: true,
+                ..
+            }
+        )
+    }
+
+    pub fn is_external(&self) -> bool {
+        matches!(self, Self::ExternalErp { .. })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkOrderRecord {
     pub id: String,
@@ -1814,6 +1853,8 @@ pub struct WorkOrderRecord {
     pub is_rush: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<WorkOrderComponentRecord>,
+    #[serde(default)]
+    pub ownership: ExecutionOwnership,
 }
 
 impl MasterEntity for WorkOrderRecord {

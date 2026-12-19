@@ -19,6 +19,7 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 
 use crate::in_process_qa::OperationGate;
+use crate::oee::{DowntimeCategory, ScrapCategory};
 use crate::station::{StationId, StepFitSpec};
 
 /// Upper bound on `OperationExecution::machine_ratio` (machine-minutes per labor-minute)
@@ -150,6 +151,10 @@ pub struct PauseSegment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumed_at: Option<DateTime<Utc>>,
     pub reason: String,
+    #[serde(default)]
+    pub category: DowntimeCategory,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
 }
 
 /// Complete shop-floor execution record for a routing operation with live timer intervals,
@@ -219,6 +224,10 @@ pub struct OperationExecution {
     pub good_qty: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub scrap_qty: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrap_category: Option<ScrapCategory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrap_reason_code: Option<String>,
     pub gate: OperationGate,
 }
 
@@ -417,6 +426,8 @@ impl OperationExecution {
             good_qty: self.good_qty,
             scrap_qty: self.scrap_qty,
             scrap_reason,
+            scrap_category: self.scrap_category,
+            scrap_reason_code: self.scrap_reason_code.clone(),
             confirmed_at,
         }
     }
@@ -465,6 +476,12 @@ pub struct PauseOperationInput {
     pub parent_serial: Option<SerialNo>,
     pub paused_at: DateTime<Utc>,
     pub reason: String,
+    #[serde(default)]
+    pub category: DowntimeCategory,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    #[serde(default)]
+    pub report_breakdown: bool,
 }
 
 /// Input parameters for resuming a paused operation's labor timer.
@@ -501,6 +518,10 @@ pub struct CompleteOperationInput {
         with = "rust_decimal::serde::str_option"
     )]
     pub actual_machine_minutes_override: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrap_category: Option<ScrapCategory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrap_reason_code: Option<String>,
 }
 
 /// Input parameters for starting explicit Setup clocking ([`TimerPhase::Setup`]).

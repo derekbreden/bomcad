@@ -405,6 +405,8 @@ fn aps_finite_capacity_and_branchable_what_if_simulation() {
             setup_minutes: Decimal::from(60),
             run_minutes_per_unit: Decimal::from(90), // 5 units = 510 min (> 1 day!)
             queue_minutes: Decimal::ZERO,
+            min_send_ahead: None,
+            auto_release_on_confirm: false,
             linked_plate_or_guide: Some("cnc/housing_rev_a.nc".into()),
         }],
     };
@@ -420,6 +422,8 @@ fn aps_finite_capacity_and_branchable_what_if_simulation() {
             setup_minutes: Decimal::from(30),
             run_minutes_per_unit: Decimal::from(60),
             queue_minutes: Decimal::ZERO,
+            min_send_ahead: None,
+            auto_release_on_confirm: false,
             linked_plate_or_guide: Some("guides/pump_assembly.md".into()),
         }],
     };
@@ -793,6 +797,8 @@ fn rt5_p1_05_aps_bottleneck_attribution_and_sub_day_queue_minutes() {
                     run_minutes_per_unit: Decimal::from(55),
                     queue_minutes: Decimal::from(240), // 0.5 day queue -> must NOT truncate to 0 days!
                     linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
                 },
                 RoutingOperation {
                     seq: 20,
@@ -802,6 +808,8 @@ fn rt5_p1_05_aps_bottleneck_attribution_and_sub_day_queue_minutes() {
                     run_minutes_per_unit: Decimal::from(11574),
                     queue_minutes: Decimal::ZERO,
                     linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
                 },
             ],
         },
@@ -1044,6 +1052,8 @@ fn rt5_p2_p1_02_aps_sequential_days_physical_cap_subday_no_overlap_and_partial_c
             run_minutes_per_unit: Decimal::from(480),
             queue_minutes: Decimal::ZERO,
             linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
         })
         .collect();
     let part5 = PartId::new("FIVE-DAY-ASSY");
@@ -1124,6 +1134,8 @@ fn rt5_p2_p1_02_aps_sequential_days_physical_cap_subday_no_overlap_and_partial_c
                 run_minutes_per_unit: Decimal::from(2_220),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
             RoutingOperation {
                 seq: 20,
@@ -1133,6 +1145,8 @@ fn rt5_p2_p1_02_aps_sequential_days_physical_cap_subday_no_overlap_and_partial_c
                 run_minutes_per_unit: Decimal::from(156),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
             RoutingOperation {
                 seq: 30,
@@ -1142,6 +1156,8 @@ fn rt5_p2_p1_02_aps_sequential_days_physical_cap_subday_no_overlap_and_partial_c
                 run_minutes_per_unit: Decimal::from(480),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
         ],
     };
@@ -1221,6 +1237,8 @@ fn rt5_p2_p1_02_aps_sequential_days_physical_cap_subday_no_overlap_and_partial_c
                 good_qty: Decimal::from(6),
                 scrap_qty: Decimal::ZERO,
                 scrap_reason: None,
+                scrap_category: None,
+                scrap_reason_code: None,
                 labor_cost: Decimal::from(50),
                 machine_cost: Decimal::from(20),
                 scrap_cost: Decimal::ZERO,
@@ -1237,6 +1255,8 @@ fn rt5_p2_p1_02_aps_sequential_days_physical_cap_subday_no_overlap_and_partial_c
                 good_qty: Decimal::from(3),
                 scrap_qty: Decimal::from(1),
                 scrap_reason: Some("rework".into()),
+                scrap_category: None,
+                scrap_reason_code: None,
                 labor_cost: Decimal::from(33),
                 machine_cost: Decimal::from(13),
                 scrap_cost: Decimal::from(500),
@@ -1244,6 +1264,8 @@ fn rt5_p2_p1_02_aps_sequential_days_physical_cap_subday_no_overlap_and_partial_c
                 operator_id: "op2".into(),
             },
         ],
+        transfers: Vec::new(),
+        ownership: bomcad_ops::ExecutionOwnership::Native,
         wip_material_cost: Decimal::ZERO,
         wip_labor_cost: Decimal::ZERO,
         wip_machine_cost: Decimal::ZERO,
@@ -1266,6 +1288,8 @@ fn rt5_p2_p1_02_aps_sequential_days_physical_cap_subday_no_overlap_and_partial_c
                 run_minutes_per_unit: Decimal::from(10),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
             RoutingOperation {
                 seq: 20,
@@ -1275,6 +1299,8 @@ fn rt5_p2_p1_02_aps_sequential_days_physical_cap_subday_no_overlap_and_partial_c
                 run_minutes_per_unit: Decimal::from(10),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
         ],
     };
@@ -1381,6 +1407,8 @@ fn rt5_p3_p1_01_unrouted_intermediate_make_propagates_child_ctp_to_parent() {
             run_minutes_per_unit: Decimal::from(480),
             queue_minutes: Decimal::ZERO,
             linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
         }],
     };
     let rtg_c = Routing {
@@ -1396,6 +1424,8 @@ fn rt5_p3_p1_01_unrouted_intermediate_make_propagates_child_ctp_to_parent() {
             run_minutes_per_unit: Decimal::from(20 * 1_440),
             queue_minutes: Decimal::ZERO,
             linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
         }],
     };
 
@@ -1555,6 +1585,8 @@ fn rt5_p3_p1_02_cross_shift_bottleneck_and_weekend_7d_handoff() {
                 run_minutes_per_unit: Decimal::from(11_574),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
             RoutingOperation {
                 seq: 20,
@@ -1564,6 +1596,8 @@ fn rt5_p3_p1_02_cross_shift_bottleneck_and_weekend_7d_handoff() {
                 run_minutes_per_unit: Decimal::from(2_220),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
             RoutingOperation {
                 seq: 30,
@@ -1573,6 +1607,8 @@ fn rt5_p3_p1_02_cross_shift_bottleneck_and_weekend_7d_handoff() {
                 run_minutes_per_unit: Decimal::from(156),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
         ],
     };
@@ -1637,6 +1673,8 @@ fn rt5_p3_p1_02_cross_shift_bottleneck_and_weekend_7d_handoff() {
                 run_minutes_per_unit: Decimal::from(480),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
             RoutingOperation {
                 seq: 20,
@@ -1646,6 +1684,8 @@ fn rt5_p3_p1_02_cross_shift_bottleneck_and_weekend_7d_handoff() {
                 run_minutes_per_unit: Decimal::from(1_440),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
         ],
     };
@@ -1829,6 +1869,8 @@ fn rt5_p4_p0_03_schedule_finite_capacity_rejects_hostile_qty_overflow() {
         run_minutes_per_unit: Decimal::from(10),
         queue_minutes: Decimal::ZERO,
         linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
     };
     assert!(matches!(
         op.checked_active_minutes(Decimal::MAX),
@@ -1905,6 +1947,8 @@ fn rt5_p4_p1_02_aps_bottleneck_ignores_midday_handoff_calendar_spillover() {
                 run_minutes_per_unit: Decimal::from(12_500),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
             RoutingOperation {
                 seq: 20,
@@ -1914,6 +1958,8 @@ fn rt5_p4_p1_02_aps_bottleneck_ignores_midday_handoff_calendar_spillover() {
                 run_minutes_per_unit: Decimal::from(2_220),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
         ],
     };
@@ -2290,6 +2336,8 @@ fn rt5_p7_p1_02_aps_unconstrained_loop_horizon_cap_and_naivedate_overflow_guard(
                 run_minutes_per_unit: run_min,
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             }],
         };
         ApsConfig::new(vec![wc], BTreeMap::from([(part.clone(), rtg)]), vec![])
@@ -2925,6 +2973,8 @@ fn w1c_multiplant_aps_overflow_leveling_and_pure_v2_what_if_diff() {
             run_minutes_per_unit: Decimal::from(60),
             queue_minutes: Decimal::ZERO,
             linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
         }],
     };
     let rtg_de = Routing {
@@ -2940,6 +2990,8 @@ fn w1c_multiplant_aps_overflow_leveling_and_pure_v2_what_if_diff() {
             run_minutes_per_unit: Decimal::from(60),
             queue_minutes: Decimal::ZERO,
             linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
         }],
     };
 

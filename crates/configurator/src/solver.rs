@@ -605,6 +605,8 @@ impl ConfigurationSolver {
                 setup_minutes,
                 run_minutes_per_unit: run_minutes,
                 queue_minutes: op.queue_minutes,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
                 linked_plate_or_guide: op.linked_plate_or_guide.clone(),
             });
         }

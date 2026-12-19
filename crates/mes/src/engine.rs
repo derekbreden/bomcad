@@ -36,6 +36,7 @@ use crate::in_process_qa::{
     MrbUnlockOutcome, OperationGate, QuarantineMovementIntent, StationMeasurementInput,
     StationQaOutcome, evaluate_mrb_disposition_gate, evaluate_station_measurement,
 };
+use crate::oee::DowntimeCategory;
 use crate::station::{
     DispatchQueue, MesStation, QueueItemStatus, StationId, StationQueueItem,
 };
@@ -165,6 +166,10 @@ struct OperationPausedPayload {
     station_id: StationId,
     paused_at: DateTime<Utc>,
     reason: String,
+    #[serde(default)]
+    category: DowntimeCategory,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason_code: Option<String>,
     #[serde(with = "rust_decimal::serde::str")]
     actual_labor_minutes: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
@@ -515,6 +520,18 @@ impl MesEngine {
 
     pub fn gates(&self) -> &BTreeMap<ExecutionKey, OperationGate> {
         &self.gates
+    }
+
+    /// Returns true when no open NCR lock or permanent MRB rejection blocks `(wo_id, parent_serial)`
+    /// at or upstream of `step_seq`.
+    pub fn is_step_gate_open(
+        &self,
+        wo_id: &WorkOrderId,
+        step_seq: u32,
+        parent_serial: Option<&SerialNo>,
+    ) -> bool {
+        self.ensure_not_blocked_by_ncr(wo_id, parent_serial, Some(step_seq))
+            .is_ok()
     }
 
     pub fn quarantine_intents(&self) -> &[QuarantineMovementIntent] {
@@ -1120,6 +1137,8 @@ impl MesEngine {
             machine_efficiency_pct: None,
             good_qty: Decimal::ZERO,
             scrap_qty: Decimal::ZERO,
+            scrap_category: None,
+            scrap_reason_code: None,
             gate: existing_gate,
         };
 
@@ -1208,6 +1227,8 @@ impl MesEngine {
             paused_at: input.completed_at,
             resumed_at: None,
             reason: "Setup completed; awaiting Run start".into(),
+            category: DowntimeCategory::ChangeoverSetup,
+            reason_code: Some(DowntimeCategory::ChangeoverSetup.code().into()),
         });
         updated.sync_phase_counters(None)?;
 
@@ -1535,10 +1556,16 @@ impl MesEngine {
         }
         active.ended_at = Some(input.paused_at);
         active.pause_reason = Some(input.reason.clone());
+        let pause_reason_code = input
+            .reason_code
+            .clone()
+            .or_else(|| Some(input.category.code().to_string()));
         updated.pauses.push(PauseSegment {
             paused_at: input.paused_at,
             resumed_at: None,
             reason: input.reason.clone(),
+            category: input.category,
+            reason_code: pause_reason_code.clone(),
         });
         updated.status = OperationExecutionStatus::Paused;
         updated.sync_phase_counters(None)?;
@@ -1560,6 +1587,8 @@ impl MesEngine {
                 station_id: updated.station_id.clone(),
                 paused_at: input.paused_at,
                 reason: input.reason,
+                category: input.category,
+                reason_code: pause_reason_code,
                 actual_labor_minutes: updated.actual_labor_minutes,
                 actual_machine_minutes: updated.actual_machine_minutes,
             })?,
@@ -1831,6 +1860,10 @@ impl MesEngine {
         updated.machine_efficiency_pct = compute_efficiency_pct(target_total, actual_machine);
         updated.good_qty = input.good_qty;
         updated.scrap_qty = input.scrap_qty;
+        updated.scrap_category = input.scrap_category;
+        updated.scrap_reason_code = input
+            .scrap_reason_code
+            .or_else(|| input.scrap_category.map(|c| c.code().to_string()));
         updated.completed_at = Some(input.completed_at);
         updated.status = OperationExecutionStatus::Completed;
 
@@ -2261,6 +2294,8 @@ impl MesEngine {
                                 paused_at: pause_at,
                                 resumed_at: None,
                                 reason: format!("Auto-locked by {ncr_id}"),
+                                category: DowntimeCategory::QualityHold,
+                                reason_code: Some(DowntimeCategory::QualityHold.code().into()),
                             });
                         }
                         ex.sync_phase_counters(None)?;
@@ -2867,6 +2902,8 @@ impl MesEngine {
                             paused_at: p.completed_at,
                             resumed_at: None,
                             reason: "Setup completed; awaiting Run start".into(),
+                            category: DowntimeCategory::ChangeoverSetup,
+                            reason_code: Some(DowntimeCategory::ChangeoverSetup.code().into()),
                         });
                         let _ = ex.sync_phase_counters(None);
                         ex.setup_elapsed_secs = p.setup_elapsed_secs;
@@ -2995,6 +3032,8 @@ impl MesEngine {
                             paused_at: p.paused_at,
                             resumed_at: None,
                             reason: p.reason,
+                            category: p.category,
+                            reason_code: p.reason_code,
                         });
                         ex.status = OperationExecutionStatus::Paused;
                         let _ = ex.sync_phase_counters(None);
@@ -3464,6 +3503,8 @@ mod tests {
                 backflush: false,
             }],
             confirmations: Vec::new(),
+            transfers: Vec::new(),
+            ownership: bomcad_ops::ExecutionOwnership::Native,
             currency: Currency::USD,
             functional_currency: Currency::USD,
             fx_rate: Decimal::ONE,
@@ -3570,6 +3611,9 @@ mod tests {
                     parent_serial: None,
                     paused_at: t0 + Duration::minutes(6),
                     reason: "tooling check".into(),
+                    category: DowntimeCategory::ToolingChange,
+                    reason_code: None,
+                    report_breakdown: false,
                 },
             )
             .unwrap();
@@ -3598,6 +3642,8 @@ mod tests {
                     scrap_qty: Decimal::ZERO,
                     actual_setup_minutes_override: None,
                     actual_machine_minutes_override: None,
+                    scrap_category: None,
+                    scrap_reason_code: None,
                 },
             )
             .unwrap();
@@ -3710,6 +3756,8 @@ mod tests {
                     scrap_qty: Decimal::ZERO,
                     actual_setup_minutes_override: None,
                     actual_machine_minutes_override: None,
+                    scrap_category: None,
+                    scrap_reason_code: None,
                 },
             )
             .unwrap();
@@ -3833,6 +3881,8 @@ mod tests {
                     scrap_qty: Decimal::ZERO,
                     actual_setup_minutes_override: None,
                     actual_machine_minutes_override: None,
+                    scrap_category: None,
+                    scrap_reason_code: None,
                 },
             )
             .unwrap();
@@ -3931,6 +3981,8 @@ mod tests {
                     scrap_qty: Decimal::ZERO,
                     actual_setup_minutes_override: None,
                     actual_machine_minutes_override: None,
+                    scrap_category: None,
+                    scrap_reason_code: None,
                 },
             )
             .unwrap();
@@ -3977,6 +4029,8 @@ mod tests {
                 station_id: st_us.clone(),
                 paused_at: t0 + Duration::minutes(26),
                 reason: "poison revert".into(),
+                category: DowntimeCategory::OtherUnplanned,
+                reason_code: None,
                 actual_labor_minutes: Decimal::ONE,
                 actual_machine_minutes: Decimal::ONE,
             })

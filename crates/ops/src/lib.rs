@@ -3,8 +3,10 @@
 
 pub mod costing;
 pub mod engine;
+pub mod op_flow;
 pub mod routing;
 pub mod service;
+mod transfer_ops;
 pub mod work_center;
 pub mod work_order;
 
@@ -16,15 +18,21 @@ pub use costing::{
 pub use engine::{
     CompleteOrderInput, CreateWorkOrderInput, OpsEngine, ScrapRemakeOutcome, WorkOrderOutcome,
 };
+pub use op_flow::{
+    OP_FLOW_SCALE, OpFlowError, OpFlowSlot, apply_confirm, apply_remake, apply_transfer,
+    flow_invariants_hold, input_available, scale_qty, slot_invariants_hold, unscale_qty,
+};
 pub use routing::{
     Routing, RoutingId, RoutingOperation, SubcontractOperation, SubcontractRoutingOperation,
 };
+pub use service::op_snapshots::WorkOrderOperationSnapshot;
 pub use work_center::{WorkCenter, WorkCenterExtensions, WorkCenterId, WorkCenterKind};
 pub use work_order::{
-    ComponentReservation, KitIssueLine, OperationConfirmation, OperationConfirmationInput,
-    OrderTimeSummary, OutsideProcessReceiptInput, OutsideProcessRecord, OutsideProcessSendInput,
-    RemnantReturnInput, RemnantReturnRecord, ReplacementMaterialInput,
-    ReplacementMaterialRequirement, ScrapAndRemakeInput, ScrapRemakeRecord, WorkOrder,
-    WorkOrderCancellation, WorkOrderEcoHold, WorkOrderId, WorkOrderRemakeSummary,
-    WorkOrderRescheduleRecord, WorkOrderStatus,
+    ComponentReservation, ExecutionOwnership, KitIssueLine, OperationConfirmation,
+    OperationConfirmationInput, OperationTransfer, OperationTransferInput, OrderTimeSummary,
+    OutsideProcessReceiptInput, OutsideProcessRecord, OutsideProcessSendInput, RemnantReturnInput,
+    RemnantReturnRecord, ReplacementMaterialInput, ReplacementMaterialRequirement,
+    ScrapAndRemakeInput, ScrapCategory, ScrapRemakeRecord, WorkOrder, WorkOrderCancellation,
+    WorkOrderEcoHold, WorkOrderId, WorkOrderRemakeSummary, WorkOrderRescheduleRecord,
+    WorkOrderStatus,
 };

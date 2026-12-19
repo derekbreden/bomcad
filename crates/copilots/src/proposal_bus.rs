@@ -9100,6 +9100,8 @@ mod tests {
                         subcontract_vendor_id: None,
                         outside_min_lot_charge: None,
                         outside_per_unit_charge: None,
+                        min_send_ahead: None,
+                        auto_release_on_confirm: false,
                         inspection_plan_id: None,
                     }],
                 },
@@ -9717,6 +9719,8 @@ mod tests {
                 setup_minutes: Decimal::new(10, 0),
                 run_minutes_per_unit: Decimal::new(5, 0),
                 queue_minutes: Decimal::ZERO,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
                 linked_plate_or_guide: None,
             }],
         })

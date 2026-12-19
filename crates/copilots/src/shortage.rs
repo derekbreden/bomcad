@@ -2594,6 +2594,8 @@ mod deterministic_analyzer_tests {
                 setup_minutes: dec("30"),
                 run_minutes_per_unit: dec("60"),
                 queue_minutes: Decimal::ZERO,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
                 linked_plate_or_guide: None,
             }],
         };

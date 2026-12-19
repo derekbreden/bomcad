@@ -711,6 +711,8 @@ pub fn implement_eco(
                 git_commit: mwo.cad_commit.clone(),
                 reservations: Vec::new(),
                 confirmations: Vec::new(),
+                transfers: Vec::new(),
+                ownership: mwo.ownership.clone(),
                 wip_material_cost: mwo.actual_material_cost,
                 wip_labor_cost: mwo.actual_labor_cost,
                 wip_machine_cost: mwo.actual_overhead_cost,

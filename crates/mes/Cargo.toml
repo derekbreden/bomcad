@@ -23,6 +23,7 @@ bomcad-scene.workspace = true
 bomcad-query.workspace = true
 bomcad-fit.workspace = true
 bomcad-ops.workspace = true
+bomcad-maintenance.workspace = true
 bomcad-quality.workspace = true
 bomcad-field.workspace = true
 

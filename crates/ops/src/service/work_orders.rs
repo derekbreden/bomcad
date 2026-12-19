@@ -12,9 +12,9 @@ use bomcad_ledger::inventory_service::{
     enforce_write_any, list_all_master, parse_date_opt, parse_decimal_opt, resolve_company_code,
 };
 use bomcad_master::{
-    ItemKind, ItemRecord, LiveWorkOrderWipSnapshot, MasterStore, PurchaseOrderRecord,
-    PurchaseOrderStatus, WorkOrderComponentRecord, WorkOrderRecord,
-    WorkOrderStatus as MasterWorkOrderStatus,
+    ExecutionOwnership, ItemKind, ItemRecord, LiveWorkOrderWipSnapshot, MasterStore,
+    PurchaseOrderRecord, PurchaseOrderStatus, RoutingRecord, WorkOrderComponentRecord,
+    WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
 };
 use bomcad_platform_db::TenantDb;
 use chrono::{NaiveDate, Utc};
@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 
 use crate::costing::compute_job_costing_sheet_with_quote;
 use crate::service::materials::MaterialPlan;
+use crate::service::op_snapshots::build_work_order_operation_snapshots;
 use bomcad_ledger::inventory_service::build_tenant_ledger_policy;
 use crate::engine::{CreateWorkOrderInput, OpsEngine};
 use crate::routing::RoutingId;
@@ -208,6 +209,11 @@ pub fn list_work_orders(
     let ledger = StockLedger::project(db, &company)?;
     let materials = MaterialPlan::new(Some(&ops), &ledger, &policy);
     let master_wos = list_all_master::<WorkOrderRecord>(db, &company)?;
+    let master_routings_vec = list_all_master::<RoutingRecord>(db, &company)?;
+    let master_routings: BTreeMap<String, &RoutingRecord> = master_routings_vec
+        .iter()
+        .map(|r| (r.id.clone(), r))
+        .collect();
     let mut merged: Vec<Value> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
 
@@ -243,7 +249,18 @@ pub fn list_work_orders(
             obj.insert("components".to_string(), materials.components(
                 &policy, &company, &rec.id, &rec.plant_id, rec.wbs_id.as_ref(), &rec.components,
             ));
+            let op_snaps = build_work_order_operation_snapshots(
+                &ops,
+                ops_opt,
+                &rec.id,
+                rec.routing_id.as_deref(),
+                rec.qty_ordered,
+                &master_routings,
+            );
+            obj.insert("operations".to_string(), json!(op_snaps));
             if let Some(o) = ops_opt {
+                obj.insert("ownership".to_string(), json!(o.ownership));
+                obj.insert("transfers".to_string(), json!(o.transfers));
                 obj.insert(
                     "qty_completed".to_string(),
                     json!(ops.received_qty(&o.id).to_string()),
@@ -328,6 +345,16 @@ pub fn list_work_orders(
             "components": materials.components(
                 &policy, &company, wo.id.as_str(), &wo.plant, wo.wbs_id.as_ref(), &ops_components,
             ),
+            "operations": build_work_order_operation_snapshots(
+                &ops,
+                Some(wo),
+                wo.id.as_str(),
+                Some(wo.routing_id.as_str()),
+                wo.planned_qty.value,
+                &master_routings,
+            ),
+            "ownership": wo.ownership,
+            "transfers": wo.transfers,
             "actual_material_cost": wo.wip_material_cost.to_string(),
             "actual_labor_cost": wo.wip_labor_cost.to_string(),
             "actual_overhead_cost": wo.wip_machine_cost.to_string(),
@@ -476,6 +503,7 @@ pub fn create_work_order(
             priority: wo_priority.clone(),
             is_rush: wo_is_rush,
             components: wo_components.clone(),
+            ownership: ExecutionOwnership::Native,
         };
         let availability = evaluate_work_order_availability(db, &company, &candidate, Some(&ops))?;
         if availability.missing_count > 0 {
@@ -588,6 +616,7 @@ pub fn create_work_order(
         priority: wo_priority,
         is_rush: wo_is_rush,
         components: wo_components,
+        ownership: ExecutionOwnership::Native,
     };
     db.with_writer_tx(|tx| {
         if let Some(existing) = MasterStore::get::<WorkOrderRecord>(tx, &master_rec.id)? {
@@ -1253,6 +1282,7 @@ fn load_wo_record_or_ops_snapshot(
             priority: "normal".to_string(),
             is_rush: false,
             components: Vec::new(),
+            ownership: order.ownership.clone(),
         };
         return Ok((rec, None));
     }
@@ -1438,6 +1468,8 @@ pub fn get_work_order_costing(
             git_commit: rec.cad_commit.clone(),
             reservations: Vec::new(),
             confirmations: Vec::new(),
+            transfers: Vec::new(),
+            ownership: rec.ownership.clone(),
             wip_material_cost: rec.actual_material_cost,
             wip_labor_cost: rec.actual_labor_cost,
             wip_machine_cost: rec.actual_overhead_cost,

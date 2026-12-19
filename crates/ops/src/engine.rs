@@ -12,12 +12,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::costing::{compute_job_costing_sheet, compute_job_costing_sheet_with_quote, JobCostingSheet};
 use crate::routing::{Routing, RoutingId, SubcontractOperation};
+use crate::transfer_ops::WoOperationTransferredPayload;
 use crate::work_center::{WorkCenter, WorkCenterExtensions, WorkCenterId};
 use crate::work_order::{
-    ComponentReservation, KitIssueLine, OperationConfirmation, OperationConfirmationInput,
-    OutsideProcessReceiptInput, OutsideProcessRecord, OutsideProcessSendInput, RemnantReturnInput,
-    RemnantReturnRecord, ReplacementMaterialRequirement, ScrapAndRemakeInput, ScrapRemakeRecord,
-    WorkOrder, WorkOrderCancellation, WorkOrderEcoHold, WorkOrderId, WorkOrderRemakeSummary,
+    ComponentReservation, ExecutionOwnership, KitIssueLine, OperationConfirmation,
+    OperationConfirmationInput, OperationTransfer, OutsideProcessReceiptInput,
+    OutsideProcessRecord, OutsideProcessSendInput, RemnantReturnInput, RemnantReturnRecord,
+    ReplacementMaterialRequirement, ScrapAndRemakeInput, ScrapRemakeRecord, WorkOrder,
+    WorkOrderCancellation, WorkOrderEcoHold, WorkOrderId, WorkOrderRemakeSummary,
     WorkOrderRescheduleRecord, WorkOrderStatus,
 };
 
@@ -116,6 +118,8 @@ struct WoOperationConfirmedPayload {
     journal_entry_id: Option<String>,
     #[serde(default)]
     is_final_op: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_transfer: Option<OperationTransfer>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -274,17 +278,17 @@ pub struct OpsEngine {
     /// R9 side-map of per-work-center extensions (alternate overflow WC, machine count,
     /// shifts/day, dedicated setup rate) keyed by `WorkCenterId::as_str()`.
     pub wc_extensions: BTreeMap<String, WorkCenterExtensions>,
-    routings: BTreeMap<RoutingId, Routing>,
+    pub(crate) routings: BTreeMap<RoutingId, Routing>,
     subcontract_ops: BTreeMap<(RoutingId, u32), SubcontractOperation>,
-    orders: BTreeMap<WorkOrderId, WorkOrder>,
+    pub(crate) orders: BTreeMap<WorkOrderId, WorkOrder>,
     release_order: Vec<WorkOrderId>,
     cancelled_orders: BTreeMap<WorkOrderId, WorkOrderCancellation>,
     reschedule_history: BTreeMap<WorkOrderId, Vec<WorkOrderRescheduleRecord>>,
-    eco_holds: BTreeMap<WorkOrderId, WorkOrderEcoHold>,
+    pub(crate) eco_holds: BTreeMap<WorkOrderId, WorkOrderEcoHold>,
     quality_holds: BTreeSet<WorkOrderId>,
-    qty_remake: BTreeMap<WorkOrderId, Decimal>,
+    pub(crate) qty_remake: BTreeMap<WorkOrderId, Decimal>,
     received: BTreeMap<WorkOrderId, Decimal>,
-    scrap_remake_records: BTreeMap<WorkOrderId, Vec<ScrapRemakeRecord>>,
+    pub(crate) scrap_remake_records: BTreeMap<WorkOrderId, Vec<ScrapRemakeRecord>>,
     remnant_returns: BTreeMap<WorkOrderId, Vec<RemnantReturnRecord>>,
     outside_process_records: BTreeMap<WorkOrderId, Vec<OutsideProcessRecord>>,
     non_stock_wip_cost: BTreeMap<WorkOrderId, Decimal>,
@@ -821,6 +825,18 @@ impl OpsEngine {
         actor: &Actor,
         input: CreateWorkOrderInput,
     ) -> ErpResult<WorkOrderOutcome> {
+        self.create_work_order_with_ownership(store, actor, input, ExecutionOwnership::Native)
+    }
+
+    /// Creates a new planned [`WorkOrder`] with explicit [`ExecutionOwnership`] (`Native` or
+    /// `ExternalErp { system, external_order_id, suppress_local_gl }`).
+    pub fn create_work_order_with_ownership(
+        &mut self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        input: CreateWorkOrderInput,
+        ownership: ExecutionOwnership,
+    ) -> ErpResult<WorkOrderOutcome> {
         Authorizer::check(actor, Permission::WriteDraft, &input.company, Some(&input.plant))?;
         if self.orders.contains_key(&input.id) {
             return Err(ErpError::Validation(format!(
@@ -970,6 +986,8 @@ impl OpsEngine {
             git_commit: input.git_commit.clone(),
             reservations: input.reservations,
             confirmations: Vec::new(),
+            transfers: Vec::new(),
+            ownership,
             wip_material_cost: Decimal::ZERO,
             wip_labor_cost: Decimal::ZERO,
             wip_machine_cost: Decimal::ZERO,
@@ -1102,7 +1120,7 @@ impl OpsEngine {
         let staged = Self::stage_kit_issue(&mut updated, issue_plan)?;
         let mut next_seq = self.journal_seq;
         let mut journal_entries = Vec::new();
-        let je_id = if !staged.je_lines.is_empty() {
+        let je_id = if !staged.je_lines.is_empty() && !updated.ownership.suppress_local_gl() {
             let je_id = Self::allocate_journal_id(&mut next_seq, &updated.id, "KIT")?;
             let je = JournalEntry {
                 id: je_id.clone(),
@@ -1212,6 +1230,8 @@ impl OpsEngine {
                 actual: wc.currency,
             });
         }
+        let (auto_release_on_confirm, next_seq_opt) =
+            self.validate_confirm_op_flow(order, input.seq, input.good_qty, input.scrap_qty)?;
 
         let labor_cost = if let Some(setup_rate) = self
             .wc_extensions
@@ -1312,6 +1332,8 @@ impl OpsEngine {
             good_qty: input.good_qty,
             scrap_qty: input.scrap_qty,
             scrap_reason: input.scrap_reason.clone(),
+            scrap_category: input.scrap_category,
+            scrap_reason_code: input.scrap_reason_code.clone(),
             labor_cost,
             machine_cost,
             scrap_cost,
@@ -1319,6 +1341,22 @@ impl OpsEngine {
             operator_id: actor.id.clone(),
         };
         updated.confirmations.push(confirmation.clone());
+        let auto_transfer = if auto_release_on_confirm && input.good_qty > Decimal::ZERO {
+            let tr = OperationTransfer {
+                from_seq: input.seq,
+                to_seq: next_seq_opt,
+                qty: input.good_qty,
+                transferred_at: input.confirmed_at,
+                operator_id: actor.id.clone(),
+                auto_released: true,
+                lot_id: None,
+                note: None,
+            };
+            updated.transfers.push(tr.clone());
+            Some(tr)
+        } else {
+            None
+        };
         if is_final_op {
             updated.completed_qty = updated.confirmed_good_qty_for_op(input.seq);
         }
@@ -1439,7 +1477,7 @@ impl OpsEngine {
 
         let mut next_seq = self.journal_seq;
         let mut journal_entries = Vec::new();
-        let je_id = if !je_lines.is_empty() {
+        let je_id = if !je_lines.is_empty() && !updated.ownership.suppress_local_gl() {
             let id = Self::allocate_journal_id(&mut next_seq, &updated.id, &format!("OP{}", input.seq))?;
             let je = JournalEntry {
                 id: id.clone(),
@@ -1475,6 +1513,7 @@ impl OpsEngine {
                 functional_wip_delta: fn_wip_delta,
                 journal_entry_id: je_id,
                 is_final_op,
+                auto_transfer,
             })?,
         );
         if let Some(je) = journal_entries.first_mut() {
@@ -1605,7 +1644,8 @@ impl OpsEngine {
             }
             if !bf_lines.is_empty() {
                 let staged_bf = Self::stage_kit_issue(&mut updated, bf_lines)?;
-                let mut bf_je = if !staged_bf.je_lines.is_empty() {
+                let mut bf_je =
+                    if !staged_bf.je_lines.is_empty() && !updated.ownership.suppress_local_gl() {
                     let je_id = Self::allocate_journal_id(&mut next_seq, &updated.id, "KIT")?;
                     let je = JournalEntry {
                         id: je_id,
@@ -1709,21 +1749,25 @@ impl OpsEngine {
                 .with_wbs(updated.wbs_id.clone())
                 .with_part(Some(updated.part_id.clone()), None);
                 let fn_amt = cr.functional_credit;
-                let je_id = Self::allocate_journal_id(&mut next_seq, &updated.id, "SCRAP")?;
-                let je = JournalEntry {
-                    id: je_id,
-                    company: updated.company.clone(),
-                    posting_date: input.completion_date,
-                    document_date: input.completion_date,
-                    period: FiscalPeriod::from_date(input.completion_date),
-                    reference: updated.id.0.clone(),
-                    source_event_id: None,
-                    reverses_entry_id: None,
-                    lines: vec![dr, cr],
-                    posted_by: actor.id.clone(),
-                };
-                je.validate_balanced()?;
-                (Some(je), fn_amt)
+                if updated.ownership.suppress_local_gl() {
+                    (None, fn_amt)
+                } else {
+                    let je_id = Self::allocate_journal_id(&mut next_seq, &updated.id, "SCRAP")?;
+                    let je = JournalEntry {
+                        id: je_id,
+                        company: updated.company.clone(),
+                        posting_date: input.completion_date,
+                        document_date: input.completion_date,
+                        period: FiscalPeriod::from_date(input.completion_date),
+                        reference: updated.id.0.clone(),
+                        source_event_id: None,
+                        reverses_entry_id: None,
+                        lines: vec![dr, cr],
+                        posted_by: actor.id.clone(),
+                    };
+                    je.validate_balanced()?;
+                    (Some(je), fn_amt)
+                }
             } else {
                 (None, Decimal::ZERO)
             };
@@ -1893,7 +1937,7 @@ impl OpsEngine {
         updated.wip_functional_balance -= wip_fn;
         self.checked_order_wip_tx(&updated)?;
 
-        let mut cmp_je = if !lines.is_empty() {
+        let mut cmp_je = if !lines.is_empty() && !updated.ownership.suppress_local_gl() {
             let id = Self::allocate_journal_id(&mut next_seq, &updated.id, "CMP")?;
             let je = JournalEntry {
                 id,
@@ -2439,7 +2483,7 @@ impl OpsEngine {
 
         let mut next_seq = self.journal_seq;
         let mut journal_entries = Vec::new();
-        let je_id = if !je_lines.is_empty() {
+        let je_id = if !je_lines.is_empty() && !updated.ownership.suppress_local_gl() {
             let id =
                 Self::allocate_journal_id(&mut next_seq, &updated.id, &format!("OSR{}", input.seq))?;
             let je = JournalEntry {
@@ -2774,26 +2818,30 @@ impl OpsEngine {
             .with_part(Some(updated.part_id.clone()), None);
             fn_scrap_credit = cr.functional_credit;
 
-            let id = Self::allocate_journal_id(
-                &mut next_seq,
-                &updated.id,
-                &format!("SCR{}", input.seq),
-            )?;
-            let je = JournalEntry {
-                id: id.clone(),
-                company: updated.company.clone(),
-                posting_date: input.scrap_date,
-                document_date: input.scrap_date,
-                period: FiscalPeriod::from_date(input.scrap_date),
-                reference: updated.id.0.clone(),
-                source_event_id: None,
-                reverses_entry_id: None,
-                lines: vec![dr, cr],
-                posted_by: actor.id.clone(),
-            };
-            je.validate_balanced()?;
-            journal_entries.push(je);
-            Some(id)
+            if updated.ownership.suppress_local_gl() {
+                None
+            } else {
+                let id = Self::allocate_journal_id(
+                    &mut next_seq,
+                    &updated.id,
+                    &format!("SCR{}", input.seq),
+                )?;
+                let je = JournalEntry {
+                    id: id.clone(),
+                    company: updated.company.clone(),
+                    posting_date: input.scrap_date,
+                    document_date: input.scrap_date,
+                    period: FiscalPeriod::from_date(input.scrap_date),
+                    reference: updated.id.0.clone(),
+                    source_event_id: None,
+                    reverses_entry_id: None,
+                    lines: vec![dr, cr],
+                    posted_by: actor.id.clone(),
+                };
+                je.validate_balanced()?;
+                journal_entries.push(je);
+                Some(id)
+            }
         } else {
             None
         };
@@ -2823,6 +2871,8 @@ impl OpsEngine {
             conversion_wip_written_off,
             accrued_wip_written_off: total_scrap_tx,
             reason: input.reason,
+            scrap_category: input.scrap_category,
+            scrap_reason_code: input.scrap_reason_code,
             date: input.scrap_date,
             replacement_requirements,
             journal_entry_id: je_id,
@@ -3386,9 +3436,28 @@ impl OpsEngine {
                             })?;
                         let conf_seq = p.confirmation.seq;
                         o.confirmations.push(p.confirmation);
+                        if let Some(tr) = p.auto_transfer {
+                            o.transfers.push(tr);
+                        }
                         if p.is_final_op {
                             o.completed_qty = o.confirmed_good_qty_for_op(conf_seq);
                         }
+                    }
+                }
+                "wo.operation_transferred" => {
+                    let Ok(p) =
+                        serde_json::from_value::<WoOperationTransferredPayload>(ev.payload.clone())
+                    else {
+                        continue;
+                    };
+                    if p.work_order_id.as_str() != ev.aggregate_id {
+                        continue;
+                    }
+                    if let Some(o) = replayed_orders.get_mut(&p.work_order_id) {
+                        if ev.company != o.company || ev.plant.as_ref() != Some(&o.plant) {
+                            continue;
+                        }
+                        o.transfers.push(p.transfer);
                     }
                 }
                 "wo.scrapped" => {
@@ -4085,6 +4154,8 @@ mod tests {
                     run_minutes_per_unit: Decimal::from(30),
                     queue_minutes: Decimal::ZERO,
                     linked_plate_or_guide: None,
+                    min_send_ahead: None,
+                    auto_release_on_confirm: false,
                 }],
             })
             .unwrap();
@@ -4510,6 +4581,7 @@ mod tests {
                     priority: "normal".into(),
                     is_rush: false,
                     components,
+                    ownership: bomcad_master::ExecutionOwnership::Native,
                 },
             )?;
             Ok(())

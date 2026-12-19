@@ -907,6 +907,8 @@ fn populate_mes(
             scrap_qty: Decimal::ZERO,
             actual_setup_minutes_override: Some(dec("28.0")),
             actual_machine_minutes_override: None,
+            scrap_category: None,
+            scrap_reason_code: None,
         },
     )?;
 

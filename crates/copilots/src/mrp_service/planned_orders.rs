@@ -864,6 +864,8 @@ pub(crate) fn convert_single_planned_order(
                             setup_minutes: Decimal::from(15),
                             run_minutes_per_unit: Decimal::from(10),
                             queue_minutes: Decimal::ZERO,
+                            min_send_ahead: None,
+                            auto_release_on_confirm: false,
                             linked_plate_or_guide: None,
                         }],
                     });
@@ -911,6 +913,7 @@ pub(crate) fn convert_single_planned_order(
                     actual_scrap_cost: Decimal::ZERO,
                     priority: "normal".to_string(),
                     is_rush: false,
+                    ownership: bomcad_master::ExecutionOwnership::Native,
                     components: wo_components,
                 };
 

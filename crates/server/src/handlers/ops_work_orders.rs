@@ -193,6 +193,8 @@ impl ApiSchema for ConfirmWorkOrderBody {
                 ("good_qty", JsonValue::schema(r), false),
                 ("scrap_qty", JsonValue::schema(r), false),
                 ("scrap_reason", String::schema(r), false),
+                ("scrap_category", String::schema(r), false),
+                ("scrap_reason_code", String::schema(r), false),
                 ("confirmed_at", String::schema(r), false),
             ])
         })
@@ -250,6 +252,8 @@ impl ApiSchema for ScrapRemakeBody {
                 ("seq", u32::schema(r), true),
                 ("scrap_qty", String::schema(r), true),
                 ("reason", String::schema(r), true),
+                ("scrap_category", String::schema(r), false),
+                ("scrap_reason_code", String::schema(r), false),
                 ("scrap_date", String::schema(r), true),
                 ("replacement_materials", Vec::<JsonValue>::schema(r), false),
                 ("accrued_unit_wip_cost_override", String::schema(r), false),

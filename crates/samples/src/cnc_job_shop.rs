@@ -300,6 +300,8 @@ pub(crate) fn seed_cnc_job_shop_workspace(
                 subcontract_vendor_id: None,
                 outside_min_lot_charge: None,
                 outside_per_unit_charge: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
                 inspection_plan_id: Some("IP-RP-MANIFOLD-A".to_string()),
             },
             RoutingOpRecord {
@@ -312,6 +314,8 @@ pub(crate) fn seed_cnc_job_shop_workspace(
                 subcontract_vendor_id: None,
                 outside_min_lot_charge: None,
                 outside_per_unit_charge: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
                 inspection_plan_id: Some("IP-RP-MANIFOLD-A".to_string()),
             },
         ],
@@ -345,6 +349,7 @@ pub(crate) fn seed_cnc_job_shop_workspace(
         actual_scrap_cost: Decimal::ZERO,
         priority: "normal".to_string(),
         is_rush: false,
+        ownership: bomcad_master::ExecutionOwnership::Native,
         components: Vec::new(),
     };
 
@@ -391,6 +396,8 @@ pub(crate) fn seed_cnc_job_shop_workspace(
                 setup_minutes: op.setup_minutes,
                 run_minutes_per_unit: op.run_minutes_per_unit,
                 queue_minutes: Decimal::ZERO,
+                min_send_ahead: op.min_send_ahead,
+                auto_release_on_confirm: op.auto_release_on_confirm,
                 linked_plate_or_guide: None,
             })
             .collect(),

@@ -983,6 +983,7 @@ dependencies = [
  "bomcad-field",
  "bomcad-fit",
  "bomcad-ledger",
+ "bomcad-maintenance",
  "bomcad-manifold",
  "bomcad-master",
  "bomcad-ops",

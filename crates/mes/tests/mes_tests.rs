@@ -193,6 +193,8 @@ fn setup_ops_and_quality() -> (OpsEngine, QualityEngine, Routing, Routing) {
             run_minutes_per_unit: Decimal::from(15),
             queue_minutes: Decimal::ZERO,
             linked_plate_or_guide: Some("guides/slip_ring_assy_rev_b.md".into()),
+            min_send_ahead: None,
+            auto_release_on_confirm: false,
         }],
     };
     ops.register_routing(sub_routing.clone()).unwrap();
@@ -211,6 +213,8 @@ fn setup_ops_and_quality() -> (OpsEngine, QualityEngine, Routing, Routing) {
                 run_minutes_per_unit: Decimal::from(45),
                 queue_minutes: Decimal::from(5),
                 linked_plate_or_guide: Some("guides/reel_step10_bearing.md".into()),
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
             RoutingOperation {
                 seq: 20,
@@ -220,6 +224,8 @@ fn setup_ops_and_quality() -> (OpsEngine, QualityEngine, Routing, Routing) {
                 run_minutes_per_unit: Decimal::from(20),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: Some("guides/reel_step20_hipot.md".into()),
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
             RoutingOperation {
                 seq: 30,
@@ -229,6 +235,8 @@ fn setup_ops_and_quality() -> (OpsEngine, QualityEngine, Routing, Routing) {
                 run_minutes_per_unit: Decimal::from(10),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: Some("guides/reel_step30_packout.md".into()),
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
         ],
     };
@@ -583,6 +591,9 @@ fn full_shop_floor_mes_workflow_with_3d_fit_genealogy_qa_ncr_mrb_and_jsonl_repla
                 parent_serial: Some(parent_sn.clone()),
                 paused_at: ts(2026, 4, 2, 8, 25, 0),
                 reason: "Torque wrench calibration swap".into(),
+                category: bomcad_mes::DowntimeCategory::ToolingChange,
+                reason_code: None,
+                report_breakdown: false,
             },
         )
         .unwrap();
@@ -806,6 +817,8 @@ fn full_shop_floor_mes_workflow_with_3d_fit_genealogy_qa_ncr_mrb_and_jsonl_repla
                 scrap_qty: Decimal::ZERO,
                 actual_setup_minutes_override: None,
                 actual_machine_minutes_override: None,
+                scrap_category: None,
+                scrap_reason_code: None,
             },
         )
         .unwrap();
@@ -956,6 +969,8 @@ fn full_shop_floor_mes_workflow_with_3d_fit_genealogy_qa_ncr_mrb_and_jsonl_repla
                 scrap_qty: Decimal::ZERO,
                 actual_setup_minutes_override: None,
                 actual_machine_minutes_override: None,
+                scrap_category: None,
+                scrap_reason_code: None,
             },
         )
         .is_err()
@@ -1099,6 +1114,8 @@ fn full_shop_floor_mes_workflow_with_3d_fit_genealogy_qa_ncr_mrb_and_jsonl_repla
                 scrap_qty: Decimal::ZERO,
                 actual_setup_minutes_override: None,
                 actual_machine_minutes_override: None,
+                scrap_category: None,
+                scrap_reason_code: None,
             },
         )
         .unwrap();
@@ -1132,6 +1149,8 @@ fn full_shop_floor_mes_workflow_with_3d_fit_genealogy_qa_ncr_mrb_and_jsonl_repla
                 scrap_qty: Decimal::ZERO,
                 actual_setup_minutes_override: None,
                 actual_machine_minutes_override: None,
+                scrap_category: None,
+                scrap_reason_code: None,
             },
         )
         .unwrap();
@@ -1538,6 +1557,9 @@ fn rbac_enforces_release_production_or_post_stock_and_plant_scope() {
                 parent_serial: Some(SerialNo::new("SN-RBAC-1")),
                 paused_at: ts(2026, 4, 2, 8, 10, 0),
                 reason: "Audit check".into(),
+                category: bomcad_mes::DowntimeCategory::QualityHold,
+                reason_code: None,
+                report_breakdown: false,
             }
         ),
         Err(ErpError::Unauthorized { .. })
@@ -1853,6 +1875,9 @@ fn timer_monotonicity_station_login_and_logout_guards_are_enforced() {
                 parent_serial: None,
                 paused_at: ts(2026, 4, 2, 7, 59, 0),
                 reason: "Invalid backdated pause".into(),
+                category: bomcad_mes::DowntimeCategory::OtherUnplanned,
+                reason_code: None,
+                report_breakdown: false,
             },
         )
         .is_err()
@@ -1868,6 +1893,9 @@ fn timer_monotonicity_station_login_and_logout_guards_are_enforced() {
             parent_serial: None,
             paused_at: ts(2026, 4, 2, 8, 20, 0),
             reason: "Shift handoff".into(),
+            category: bomcad_mes::DowntimeCategory::ShiftChange,
+            reason_code: None,
+            report_breakdown: false,
         },
     )
     .unwrap();
@@ -1935,6 +1963,8 @@ fn timer_monotonicity_station_login_and_logout_guards_are_enforced() {
                 scrap_qty: Decimal::ZERO,
                 actual_setup_minutes_override: Some(Decimal::from(12)),
                 actual_machine_minutes_override: Some(Decimal::from(50)),
+                scrap_category: None,
+                scrap_reason_code: None,
             },
         )
         .unwrap();
@@ -2180,6 +2210,8 @@ fn quarantine_322_intent_posts_to_ledger_and_use_as_is_mrb_unlocks_unit() {
                 scrap_qty: Decimal::ZERO,
                 actual_setup_minutes_override: None,
                 actual_machine_minutes_override: None,
+                scrap_category: None,
+                scrap_reason_code: None,
             },
         )
         .unwrap();
@@ -2591,6 +2623,8 @@ fn rt3_p2_008_concurrent_qa_fail_vs_complete_and_replay_guards() {
                 scrap_qty: Decimal::ZERO,
                 actual_setup_minutes_override: None,
                 actual_machine_minutes_override: None,
+                scrap_category: None,
+                scrap_reason_code: None,
             },
         )
     });
@@ -2728,6 +2762,8 @@ fn rt3_p2_008_concurrent_qa_fail_vs_complete_and_replay_guards() {
                 scrap_qty: Decimal::ZERO,
                 actual_setup_minutes_override: None,
                 actual_machine_minutes_override: None,
+                scrap_category: None,
+                scrap_reason_code: None,
             },
         )
         .expect_err("stale complete_operation after QA fail must fail with ConcurrencyConflict");
@@ -3178,6 +3214,8 @@ fn regression_rt3_p3_p0_07_post_completion_qa_fail_mrb_unlock_blocks_double_comp
                 scrap_qty: Decimal::ZERO,
                 actual_setup_minutes_override: None,
                 actual_machine_minutes_override: None,
+                scrap_category: None,
+                scrap_reason_code: None,
             },
         )
         .unwrap();
@@ -3272,6 +3310,8 @@ fn regression_rt3_p3_p0_07_post_completion_qa_fail_mrb_unlock_blocks_double_comp
                 scrap_qty: Decimal::ZERO,
                 actual_setup_minutes_override: None,
                 actual_machine_minutes_override: None,
+                scrap_category: None,
+                scrap_reason_code: None,
             },
         )
         .expect_err("double completion after post-completion QA fail + MRB unlock must be rejected");
@@ -3298,6 +3338,8 @@ fn regression_rt3_p3_p0_07_post_completion_qa_fail_mrb_unlock_blocks_double_comp
                     scrap_qty: Decimal::ZERO,
                     actual_setup_minutes_override: None,
                     actual_machine_minutes_override: None,
+                scrap_category: None,
+                scrap_reason_code: None,
                 },
             )
             .is_err()
@@ -3424,6 +3466,9 @@ fn regression_rt3_p3_p0_07_concurrent_start_and_resume_station_occ_prevents_dual
                 parent_serial: None,
                 paused_at: ts(2026, 4, 2, 8, 10, 0),
                 reason: "Tool check".into(),
+                category: bomcad_mes::DowntimeCategory::ToolingChange,
+                reason_code: None,
+                report_breakdown: false,
             },
         )
         .unwrap();
@@ -3544,6 +3589,8 @@ fn regression_rt3_p3_p0_01_and_p0_06_mes_decimal_overflow_and_qa_ncr_plan_guards
                 run_minutes_per_unit: dec("10"),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
             RoutingOperation {
                 seq: 20,
@@ -3553,6 +3600,8 @@ fn regression_rt3_p3_p0_01_and_p0_06_mes_decimal_overflow_and_qa_ncr_plan_guards
                 run_minutes_per_unit: dec("10"),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
         ],
     };
@@ -3579,6 +3628,8 @@ fn regression_rt3_p3_p0_01_and_p0_06_mes_decimal_overflow_and_qa_ncr_plan_guards
         git_commit: None,
         reservations: vec![],
         confirmations: vec![],
+        transfers: Vec::new(),
+        ownership: bomcad_ops::ExecutionOwnership::Native,
         wip_material_cost: Decimal::ZERO,
         wip_labor_cost: Decimal::ZERO,
         wip_machine_cost: Decimal::ZERO,
@@ -3633,6 +3684,8 @@ fn regression_rt3_p3_p0_01_and_p0_06_mes_decimal_overflow_and_qa_ncr_plan_guards
                 scrap_qty: Decimal::ONE,
                 actual_setup_minutes_override: None,
                 actual_machine_minutes_override: None,
+                scrap_category: None,
+                scrap_reason_code: None,
             },
         )
         .expect_err("good_qty=Decimal::MAX + scrap_qty=1 must return Validation error, never panic");
@@ -4101,6 +4154,9 @@ fn regression_rt3_p4_p0_04_cross_station_occ_and_atomic_qa_failure_commit() {
                 parent_serial: Some(sn.clone()),
                 paused_at: ts(2026, 4, 2, 8, 8, 0),
                 reason: "Concurrent operator pause".into(),
+                category: bomcad_mes::DowntimeCategory::OtherUnplanned,
+                reason_code: None,
+                report_breakdown: false,
             },
         )
         .unwrap();
@@ -4390,6 +4446,8 @@ fn rt4_p3_p0_05_cross_tenant_genealogy_as_built_and_routing_isolation() {
             run_minutes_per_unit: Decimal::from(10),
             queue_minutes: Decimal::ZERO,
             linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
         }],
     };
     let rtg_de = Routing {
@@ -4405,6 +4463,8 @@ fn rt4_p3_p0_05_cross_tenant_genealogy_as_built_and_routing_isolation() {
             run_minutes_per_unit: Decimal::from(15),
             queue_minutes: Decimal::ZERO,
             linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
         }],
     };
 
@@ -4442,6 +4502,8 @@ fn rt4_p3_p0_05_cross_tenant_genealogy_as_built_and_routing_isolation() {
                 })
                 .collect(),
             confirmations: Vec::new(),
+            transfers: Vec::new(),
+            ownership: bomcad_ops::ExecutionOwnership::Native,
             wip_material_cost: Decimal::ZERO,
             wip_labor_cost: Decimal::ZERO,
             wip_machine_cost: Decimal::ZERO,
@@ -4519,6 +4581,8 @@ fn rt4_p3_p0_05_cross_tenant_genealogy_as_built_and_routing_isolation() {
             scrap_qty: Decimal::ZERO,
             actual_setup_minutes_override: None,
             actual_machine_minutes_override: None,
+                scrap_category: None,
+                scrap_reason_code: None,
         },
     )
     .unwrap();
@@ -4597,6 +4661,8 @@ fn rt4_p3_p0_05_cross_tenant_genealogy_as_built_and_routing_isolation() {
             scrap_qty: Decimal::ZERO,
             actual_setup_minutes_override: None,
             actual_machine_minutes_override: None,
+                scrap_category: None,
+                scrap_reason_code: None,
         },
     )
     .unwrap();
@@ -4701,6 +4767,8 @@ fn rt4_p3_p1_01_replay_guard_parity_and_checked_handoff_totals() {
                 run_minutes_per_unit: Decimal::from(10),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
             RoutingOperation {
                 seq: 20,
@@ -4710,6 +4778,8 @@ fn rt4_p3_p1_01_replay_guard_parity_and_checked_handoff_totals() {
                 run_minutes_per_unit: Decimal::from(10),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
         ],
     };
@@ -4736,6 +4806,8 @@ fn rt4_p3_p1_01_replay_guard_parity_and_checked_handoff_totals() {
         git_commit: None,
         reservations: vec![],
         confirmations: vec![],
+        transfers: Vec::new(),
+        ownership: bomcad_ops::ExecutionOwnership::Native,
         wip_material_cost: Decimal::ZERO,
         wip_labor_cost: Decimal::ZERO,
         wip_machine_cost: Decimal::ZERO,
@@ -4977,6 +5049,8 @@ fn rt4_p3_p1_01_replay_guard_parity_and_checked_handoff_totals() {
                 run_minutes_per_unit: Decimal::from(1),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
             RoutingOperation {
                 seq: 20,
@@ -4986,6 +5060,8 @@ fn rt4_p3_p1_01_replay_guard_parity_and_checked_handoff_totals() {
                 run_minutes_per_unit: Decimal::from(1),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
         ],
     };
@@ -5012,6 +5088,8 @@ fn rt4_p3_p1_01_replay_guard_parity_and_checked_handoff_totals() {
         git_commit: None,
         reservations: vec![],
         confirmations: vec![],
+        transfers: Vec::new(),
+        ownership: bomcad_ops::ExecutionOwnership::Native,
         wip_material_cost: Decimal::ZERO,
         wip_labor_cost: Decimal::ZERO,
         wip_machine_cost: Decimal::ZERO,
@@ -5052,6 +5130,8 @@ fn rt4_p3_p1_01_replay_guard_parity_and_checked_handoff_totals() {
                     scrap_qty: Decimal::ZERO,
                     actual_setup_minutes_override: None,
                     actual_machine_minutes_override: Some(Decimal::MAX),
+                    scrap_category: None,
+                    scrap_reason_code: None,
                 },
             )
             .unwrap();
@@ -5175,6 +5255,9 @@ fn real_setup_run_unattended_spindle_clocking_and_wip_posting_bridge() {
             parent_serial: None,
             paused_at: ts(2026, 7, 1, 8, 20, 0),
             reason: "Waiting for fixture clamp".into(),
+            category: bomcad_mes::DowntimeCategory::OperatorWait,
+            reason_code: None,
+            report_breakdown: false,
         }),
     )
     .unwrap();
@@ -5271,6 +5354,8 @@ fn real_setup_run_unattended_spindle_clocking_and_wip_posting_bridge() {
         scrap_qty: Decimal::ZERO,
         actual_setup_minutes_override: None,
         actual_machine_minutes_override: None,
+                scrap_category: None,
+                scrap_reason_code: None,
     };
     let record_hold = |event| {
         store

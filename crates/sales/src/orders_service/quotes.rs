@@ -955,6 +955,7 @@ pub fn award_quote(
             actual_scrap_cost: Decimal::ZERO,
             priority: "normal".to_string(),
             is_rush: false,
+            ownership: bomcad_master::ExecutionOwnership::Native,
             components: plan.components.clone(),
         };
         prepared_wo_bundle.push((plan, wo_rec));
