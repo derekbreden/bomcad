@@ -1,10 +1,10 @@
 // Geometry read off triangles: what a CAD face is (plane, cylinder, curved) and what an edge
 // chain is (straight, circle, arc, curve). Points are plain {x, y, z} objects in millimetres.
 
-export const ROUND_FIT_RESIDUAL_MAX_MM = 0.5;
+// A diameter reads to 0.01 mm. Allow less than half a display step across both sides.
+export const ROUND_FIT_RESIDUAL_MAX_MM = 0.002;
 export const ROUND_FIT_MIN_SWEEP_DEG = 2.0;
 export const ARC_FIT_LENGTH_REL = 0.02;
-export const ARC_FIT_LENGTH_MIN_MM = 0.05;
 export const STRAIGHT_TOL_MM = 1e-3;
 
 // --- small vector helpers ---
@@ -19,16 +19,14 @@ export const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
 export const normalize = (a) => { const l = length(a) || 1; return vec(a.x / l, a.y / l, a.z / l); };
 export const at = (array, i) => vec(array[i * 3], array[i * 3 + 1], array[i * 3 + 2]);
 
-// A round fit is taken only when its residual stays under a hard cap and the sampled patch
-// subtends enough of the circle for its curvature to have been measured at all: a near-flat
-// patch fits a giant circle with no residual.
+// A shallow arc's radius is sensitive to small errors in its rise above the chord.
+// Scale the radial tolerance by the fraction of the radius visible in that rise.
 export function roundFitMeasured(radius, span, residual) {
   if (![radius, span, residual].every(Number.isFinite)) return false;
   if (radius <= 1e-3 || span <= 0 || residual < 0) return false;
-  const limit = Math.min(ROUND_FIT_RESIDUAL_MAX_MM, Math.max(0.05, 0.02 * radius));
-  if (residual > limit) return false;
-  const sweep = 2 * Math.asin(Math.min(1, span / (2 * radius))) * (180 / Math.PI);
-  return sweep >= ROUND_FIT_MIN_SWEEP_DEG;
+  const halfSweep = Math.asin(Math.min(1, span / (2 * radius)));
+  return halfSweep >= ROUND_FIT_MIN_SWEEP_DEG * Math.PI / 360
+    && residual <= ROUND_FIT_RESIDUAL_MAX_MM * (1 - Math.cos(halfSweep));
 }
 
 // An arc of radius r on chord c runs r·θ (minor) or r·(2π − θ) (major), θ = 2 asin(c / 2r).
@@ -38,7 +36,7 @@ export function arcFitMeasured(radius, chord, pathLength) {
   if (radius <= 1e-3 || pathLength <= 0 || chord < 0) return false;
   if (chord > 2 * radius + ROUND_FIT_RESIDUAL_MAX_MM) return false;
   const theta = 2 * Math.asin(Math.min(1, chord / (2 * radius)));
-  const tol = Math.max(ARC_FIT_LENGTH_MIN_MM, ARC_FIT_LENGTH_REL * pathLength);
+  const tol = Math.max(ROUND_FIT_RESIDUAL_MAX_MM, ARC_FIT_LENGTH_REL * pathLength);
   return Math.abs(pathLength - radius * theta) <= tol || Math.abs(pathLength - radius * (2 * Math.PI - theta)) <= tol;
 }
 
@@ -53,45 +51,42 @@ export function circleThrough(p1, p2, p3) {
   return { center, radius: distance(center, p1), axis: normalize(n) };
 }
 
-// The circle through a polyline's ends and middle, kept only if every point sits on it.
+// A fourth point is needed to check a fit. A closed chain repeats its first point.
 export function fitCircle(points) {
-  const fit = circleThrough(points[0], points[Math.floor(points.length / 2)], points[points.length - 1]);
+  const last = points.length - 1;
+  if (points.length < 4) return null;
+  const closed = distance(points[0], points[last]) < STRAIGHT_TOL_MM;
+  if (closed && last < 4) return null;
+  const fit = closed
+    ? circleThrough(points[0], points[Math.floor(last / 3)], points[Math.floor(2 * last / 3)])
+    : circleThrough(points[0], points[Math.floor(last / 2)], points[last]);
   if (!fit) return null;
   let residual = 0;
   const lo = { ...points[0] }, hi = { ...points[0] };
   for (const p of points) {
-    residual = Math.max(residual, Math.abs(distance(p, fit.center) - fit.radius));
+    const offset = sub(p, fit.center);
+    const height = dot(offset, fit.axis);
+    const radial = length(cross(offset, fit.axis));
+    residual = Math.max(residual, Math.hypot(radial - fit.radius, height));
     lo.x = Math.min(lo.x, p.x); lo.y = Math.min(lo.y, p.y); lo.z = Math.min(lo.z, p.z);
     hi.x = Math.max(hi.x, p.x); hi.y = Math.max(hi.y, p.y); hi.z = Math.max(hi.z, p.z);
   }
   if (!roundFitMeasured(fit.radius, distance(hi, lo), residual)) return null;
-  return { ...fit, residual };
+  return { kind: closed ? "circle" : "arc", ...fit, residual };
 }
 
-// One edge chain as a record: {kind: "straight"|"circle"|"arc"|"curve", a, b, length,
-// segments, ...}. A closed chain is a circle; an open one is straight when every point lies
-// within STRAIGHT_TOL_MM of its chord.
+// An edge chain carries its endpoints, path length and the geometry supported by its samples.
 export function classifyEdge(points) {
   const a = points[0], b = points[points.length - 1];
   let len = 0;
   for (let i = 1; i < points.length; i++) len += distance(points[i], points[i - 1]);
   const segments = points.length - 1;
-  if (points.length > 2 && distance(a, b) < 1e-3) {
-    let center = vec(0, 0, 0);
-    for (let i = 0; i < segments; i++) center = add(center, points[i]);
-    center = scale(center, 1 / segments);
-    let r = 0;
-    for (let i = 0; i < segments; i++) r += distance(points[i], center);
-    const k = Math.max(1, Math.floor(segments / 4));
-    const axis = normalize(cross(sub(points[0], center), sub(points[k], center)));
-    return { kind: "circle", points, a, b, length: len, segments, center, radius: r / segments, axis };
-  }
   if (isStraight(points)) {
     return { kind: "straight", points, a, b, length: len, segments, dir: normalize(sub(b, a)) };
   }
   const fit = fitCircle(points);
   if (fit && arcFitMeasured(fit.radius, distance(a, b), len)) {
-    return { kind: "arc", points, a, b, length: len, segments, center: fit.center, radius: fit.radius, axis: fit.axis, residual: fit.residual };
+    return { points, a, b, length: len, segments, ...fit };
   }
   return { kind: "curve", points, a, b, length: len, segments };
 }

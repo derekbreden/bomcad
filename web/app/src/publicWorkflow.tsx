@@ -49,6 +49,10 @@ async function workflow(target: HTMLElement) {
       const { AssemblyCosting } = await import("./areas/engineering/AssemblyCosting");
       return <AssemblyCosting/>;
     }
+    case "oee-calculator": {
+      const { OeeCalculator } = await import("./areas/operations/guest/OeeCalculator");
+      return <OeeCalculator/>;
+    }
     case "delivery-check": {
       const { PackingSlipCheck } = await import("./areas/operations/PackingSlipCheck");
       return <PackingSlipCheck/>;

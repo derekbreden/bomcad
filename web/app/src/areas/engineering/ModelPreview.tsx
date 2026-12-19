@@ -1,13 +1,16 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { Download } from "lucide-react";
 import {
   BomcadViewer3D,
   type BomcadViewerLoadDetail, type BomcadViewerSelectDetail,
 } from "../../components/BomcadViewer3D";
 import { DrawerModal } from "../../components/DrawerModal";
+import { saveFile } from "../../kept/save";
 import { countOf } from "../../lib/format";
 import type { ThemeMode } from "../../types/domain";
 import { boundsDimensionsMm, dimensionLabels, dimensionText, formatStudioDims, modelSizeText, type ModelSize } from "./dimensions";
+import { exportMeshToStl, stlFileName, stlSummary, type StlUnit } from "./meshToStl";
 import { ModelSpacing } from "./ModelSpacing";
 import { readModel, type OpenedModel } from "./modelFile";
 import type { ModelUnit } from "./geometryEngine";
@@ -20,6 +23,7 @@ interface ModelProps {
   theme?: ThemeMode;
   onCompare?: (unit?: ModelUnit) => void;
   choosePart?: boolean;
+  allowStlExport?: boolean;
   clearanceActionHost?: HTMLElement | null;
   openClearance?: boolean;
   /** The move checked earlier in this model, to show again. */
@@ -51,7 +55,7 @@ export function LocalModel({ file, ...props }: ModelProps) {
 }
 
 function MeasuredModel({
-  file, model, theme, onCompare, choosePart, clearanceActionHost, openClearance, savedFit, savedSize, onSizeChange, fitActions, onFitChange,
+  file, model, theme, onCompare, choosePart, allowStlExport, clearanceActionHost, openClearance, savedFit, savedSize, onSizeChange, fitActions, onFitChange,
 }: ModelProps & { model: OpenedModel }) {
   const [info, setInfo] = useState<BomcadViewerLoadDetail>();
   const [selection, setSelection] = useState<BomcadViewerSelectDetail | undefined>(
@@ -62,6 +66,11 @@ function MeasuredModel({
   const [dimension, setDimension] = useState(savedSize?.dimension);
   const [hint, setHint] = useState<string>();
   const [confirmedUnit, setConfirmedUnit] = useState(false);
+  const [stlOpen, setStlOpen] = useState(false);
+  const [stlUnit, setStlUnit] = useState<StlUnit>(savedSize?.unit ?? "mm");
+  const [stlScopeAll, setStlScopeAll] = useState(false);
+  const [stlNotice, setStlNotice] = useState("");
+  const [stlError, setStlError] = useState("");
   const [inputUnit, setInputUnit] = useState<"m" | "mm" | "in" | undefined>(
     /\.glb$/i.test(file.name) ? "m" : /\.stl$/i.test(file.name) ? "mm" : undefined,
   );
@@ -70,9 +79,38 @@ function MeasuredModel({
   const solids = info?.solids ?? [];
   const isolated = hideOtherParts ? selection?.solid ?? null : null;
   const measurement = info && size ? { solid: selection?.solid ?? null, mm: size, unit, isolated: !!isolated, dimension } : undefined;
+  const stlTargetSolid = !stlScopeAll ? selection?.solid ?? null : null;
+  const stlInfo = useMemo(() => {
+    if (!allowStlExport || !info) return undefined;
+    try {
+      return stlSummary(model.bytes, { name: model.name, inputUnit, solidName: stlTargetSolid });
+    } catch {
+      return undefined;
+    }
+  }, [allowStlExport, info, model, inputUnit, stlTargetSolid]);
   useEffect(() => {
     if (measurement) onSizeChange?.(measurement);
   }, [measurement, onSizeChange]);
+
+  async function downloadStl() {
+    setStlError("");
+    setStlNotice("");
+    try {
+      const exported = exportMeshToStl(model.bytes, {
+        name: model.name,
+        inputUnit,
+        unit: stlUnit,
+        solidName: stlTargetSolid,
+      });
+      const name = stlFileName(file.name, stlUnit, solids.length > 1 ? stlTargetSolid : null);
+      const saved = await saveFile(new Blob([exported.bytes], { type: "model/stl" }), name);
+      if (saved) {
+        setStlNotice(`Saved ${name} · ${exported.triangleCount.toLocaleString("en-US")} triangles`);
+      }
+    } catch (err) {
+      setStlError(err instanceof Error ? err.message : "Couldn’t export STL.");
+    }
+  }
 
   return <>
     <div className="model-viewport">
@@ -127,7 +165,61 @@ function MeasuredModel({
         onChange={event => setUnit(event.target.value === "mm" ? "mm" : "in")}>
         <option value="mm">mm</option><option value="in">in</option>
       </select></label>
+      {allowStlExport && stlInfo && stlInfo.triangleCount > 0 && (
+        <button type="button" className="btn" aria-expanded={stlOpen} onClick={() => {
+          if (!stlOpen) {
+            setStlUnit(unit);
+            setStlScopeAll(false);
+            setStlNotice("");
+            setStlError("");
+          }
+          setStlOpen(open => !open);
+        }}>
+          <Download size={14} /> Export STL
+        </button>
+      )}
     </div>}
+    {allowStlExport && stlOpen && stlInfo && stlInfo.triangleCount > 0 && (
+      <div className="local-model-stl" role="region" aria-label="Export STL">
+        <div className="local-model-stl-facts">
+          <strong className="local-model-stl-scope">
+            {stlTargetSolid || (solids.length > 1
+              ? `Whole model (${countOf(solids.length, "solid")})`
+              : file.name.replace(/\.(?:step|stp)$/i, ""))}
+          </strong>
+          <span className="local-model-stl-meta">
+            {stlInfo.boundsMm ? `${formatStudioDims(stlInfo.boundsMm, stlUnit)} ${stlUnit}` : "—"}
+            {" · "}
+            {stlInfo.triangleCount.toLocaleString("en-US")} {stlInfo.triangleCount === 1 ? "triangle" : "triangles"}
+          </span>
+        </div>
+        <div className="local-model-stl-controls">
+          {solids.length > 1 && selection?.solid && (
+            <div className="local-model-stl-toggle" role="group" aria-label="STL export scope">
+              <button type="button" className={!stlScopeAll ? "is-active" : undefined} onClick={() => { setStlScopeAll(false); setStlNotice(""); }}>
+                Selected part
+              </button>
+              <button type="button" className={stlScopeAll ? "is-active" : undefined} onClick={() => { setStlScopeAll(true); setStlNotice(""); }}>
+                Whole model
+              </button>
+            </div>
+          )}
+          <div className="local-model-stl-toggle" role="group" aria-label="STL unit">
+            <button type="button" className={stlUnit === "mm" ? "is-active" : undefined} onClick={() => { setStlUnit("mm"); setStlNotice(""); }}>
+              mm
+            </button>
+            <button type="button" className={stlUnit === "in" ? "is-active" : undefined} onClick={() => { setStlUnit("in"); setStlNotice(""); }}>
+              in
+            </button>
+          </div>
+          <button type="button" className="btn btn-primary" onClick={() => void downloadStl()}>
+            <Download size={14} /> Download STL ({stlUnit})
+          </button>
+        </div>
+        {stlNotice && <p className="local-model-stl-status" role="status">{stlNotice}</p>}
+        {stlError && <p className="local-model-stl-error" role="alert">{stlError}</p>}
+      </div>
+    )}
     {/\.mesh$/i.test(model.name) && solids.length > 1 ?
       <ModelSpacing name={file.name} load={loadCopy} actionHost={clearanceActionHost} saved={savedFit}
         initialMovingSolid={fitActions ? selection?.solid ?? undefined : undefined}

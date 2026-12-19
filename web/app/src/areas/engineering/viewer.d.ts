@@ -8,6 +8,13 @@ declare module "*viewer/scene-file.js" {
     positions: Float32Array;
     indices: Uint32Array;
   }
-  export function decodeSceneFile(bytes: ArrayBuffer): { solids: Solid[] };
+  export interface DecodeSceneOptions {
+    name?: string;
+    inputUnit?: "m" | "mm" | "in";
+  }
+  export function decodeSceneFile(bytes: ArrayBuffer | Uint8Array, options?: DecodeSceneOptions | string): {
+    solids: Solid[];
+    format?: string;
+  };
   export function sceneBounds(solids: Solid[]): { min: number[]; max: number[] };
 }

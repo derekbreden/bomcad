@@ -24,7 +24,7 @@
 <p class="crumbs"><a href="../">Reference</a></p>
 <h1 id="bomcad-viewer">bomcad viewer</h1>
 </header>
-<nav class="contents" aria-label="On this page"><details open><summary>On this page</summary><ol><li><a href="#embed">Embed</a></li><li><a href="#files-to-copy">Files to copy</a></li><li><a href="#size-on-the-wire">Size on the wire</a></li><li><a href="#attributes">Attributes</a></li><li><a href="#coordinates">Coordinates</a></li><li><a href="#looking">Looking</a></li><li><a href="#pointing">Pointing</a></li><li><a href="#events">Events</a></li><li><a href="#methods">Methods</a></li><li><a href="#files-it-refuses">Files it refuses</a></li><li><a href="#browser-support">Browser support</a></li><li><a href="#tests">Tests</a></li></ol></details></nav>
+<nav class="contents" aria-label="On this page"><details open><summary>On this page</summary><ol><li><a href="#embed">Embed</a></li><li><a href="#files-to-copy">Files to copy</a></li><li><a href="#size-on-the-wire">Size on the wire</a></li><li><a href="#attributes">Attributes</a></li><li><a href="#coordinates">Coordinates</a></li><li><a href="#looking">Looking</a></li><li><a href="#measuring">Measuring</a></li><li><a href="#pointing">Pointing</a></li><li><a href="#events">Events</a></li><li><a href="#methods">Methods</a></li><li><a href="#files-it-refuses">Files it refuses</a></li><li><a href="#browser-support">Browser support</a></li><li><a href="#tests">Tests</a></li></ol></details></nav>
 <script>
 {
   const contents = document.currentScript.previousElementSibling.querySelector("details");
@@ -69,7 +69,8 @@ headers.</p>
 <thead><tr><th scope="col">attribute</th><th scope="col">values</th><th scope="col"></th></tr></thead>
 <tbody>
 <tr><td><code>src</code></td><td data-label="values">URL</td><td>A flat scene file (versions 2 and 3), a GLB, or a binary/ASCII STL. Changing it loads the new file.</td></tr>
-<tr><td><code>mode</code></td><td data-label="values"><code>select</code> (default), <code>pick</code></td><td>What a click does. The component also draws a toggle for it.</td></tr>
+<tr><td><code>measure</code></td><td data-label="values">boolean</td><td>Offers the Measure button alongside Select and Pick.</td></tr>
+<tr><td><code>mode</code></td><td data-label="values"><code>select</code> (default), <code>pick</code>, <code>measure</code></td><td>What a click does. The component also draws a toggle for it.</td></tr>
 <tr><td><code>theme</code></td><td data-label="values"><code>auto</code> (default), <code>light</code>, <code>dark</code></td><td><code>auto</code> follows the page's <code>prefers-color-scheme</code>.</td></tr>
 <tr><td><code>transparent</code></td><td data-label="values">boolean</td><td>No background: the page shows through.</td></tr>
 <tr><td><code>find</code></td><td data-label="values">text</td><td>A body name, <code>body::feature</code>, or pick text. Lights and frames that spot.</td></tr>
@@ -87,6 +88,14 @@ metres and +Y up and carried back into that frame through its node transforms; a
 point under the cursor. <code>F</code> frames everything, <code>Esc</code> clears, <code>P</code> toggles pick mode. Edges are
 drawn where two CAD faces meet; a solid that states no faces gets its creases (over 30°) and
 open boundaries instead.</p>
+<h2 id="measuring"><a class="anchor" href="#measuring">Measuring</a></h2>
+<p>In measure mode, a click reports an edge length, arc radius, diameter or local gap.
+For a gap, the ray leaves a flat face along its outward normal at the clicked point.
+The first visible surface it meets must be a parallel face looking back at it.
+A measurement describes that section of the model. Part-to-part clearance uses the fit check.</p>
+<p>The <code>measure</code> event carries <code>detail.dimension</code> with the kind, solid name, length in
+millimetres (<code>mm</code>) and two XYZ points. Draw the line with <code>showMeasurement(points)</code>.
+An empty reading clears it and may include <code>detail.hint</code> for the next click.</p>
 <h2 id="pointing"><a class="anchor" href="#pointing">Pointing</a></h2>
 <p>In select mode, hovering names the body under the cursor; a click selects it and turns the rest
 to x-ray. In pick mode, hovering lights the CAD face or the edge under the cursor, and a click

@@ -91,6 +91,7 @@ def home():
         <a class="text-link" data-kept="customer-list" href="service-calls/">Customer call list</a>
         <a class="text-link" data-kept="bank-check" href="bank-file-check/">Bank checks</a>
         <a class="text-link" data-kept="stock-count" href="parts-inventory/">Stock counts</a>
+        <a class="text-link" data-kept="oee-shift" href="oee-calculator/">OEE shifts</a>
         <a class="text-link" data-kept="machining-quote" href="machining-quote/">Machining quotes</a>
         <a class="text-link" data-kept="fit-check" href="step-viewer/">Fit checks</a>
         <a class="text-link" data-kept="plate" href="mounting-plate/">Mounting plates</a>

@@ -48,6 +48,8 @@ canvas { display: block; width: 100%; height: 100%; touch-action: none; outline:
 .move-guide text { fill: currentColor; font-size: 13px; font-weight: 700; paint-order: stroke;
   stroke: var(--cv-bg); stroke-width: 4; stroke-linejoin: round; }
 .bar { position: absolute; top: 10px; right: 10px; display: flex; gap: 8px; }
+:host(:not([measure])) [data-mode="measure"] { display: none; }
+:host([measure]) button { padding-inline: 9px; }
 .seg, .btn { display: flex; padding: 2px; background: var(--cv-panel); border: 1px solid var(--cv-line);
   border-radius: 18px; box-shadow: 0 2px 7px #15343a14;
   backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); overflow: hidden; }
@@ -85,6 +87,7 @@ class BomcadViewer extends HTMLElement {
       <div class="bar" part="toolbar">
         <div class="seg" role="group" aria-label="Click mode">
           <button data-mode="select" title="Click a body to select it">Select</button>
+          <button data-mode="measure" title="Measure an edge, diameter or gap">Measure</button>
           <button data-mode="pick" title="Click a face or edge to copy its geometry">Pick</button>
         </div>
         <div class="btn"><button data-act="fit" title="Frame everything (F)">Frame</button></div>
@@ -126,12 +129,18 @@ class BomcadViewer extends HTMLElement {
   attributeChangedCallback(name, before, after) {
     if (!this.renderer || before === after) return;
     if (name === "src" && after) this.#load(after);
-    if (name === "mode") this.#syncMode();
+    if (name === "mode") {
+      this.#syncMode();
+      if (this.scene && (after === "measure" || before === "measure")) this.#measure(null);
+    }
     if (name === "theme" || name === "transparent") this.#applyTheme();
     if ((name === "find" || name === "view") && this.solids.length) this.#applyFindAndView();
   }
 
-  get mode() { return this.getAttribute("mode") === "pick" ? "pick" : "select"; }
+  get mode() {
+    const mode = this.getAttribute("mode");
+    return mode === "pick" || mode === "measure" ? mode : "select";
+  }
   set mode(value) { this.setAttribute("mode", value); }
   get digest() { return this.scene?.digest ?? null; }
   get pick() { return this.lastPick; }
@@ -234,7 +243,7 @@ class BomcadViewer extends HTMLElement {
   #syncMode() {
     this.shadowRoot.querySelectorAll("[data-mode]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.mode === this.mode)));
     this.#clearHover();
-    if (this.canvas) this.canvas.style.cursor = this.mode === "pick" ? "crosshair" : "";
+    if (this.canvas) this.canvas.style.cursor = this.mode === "select" ? "" : "crosshair";
   }
 
   // --- loading ---
@@ -759,6 +768,10 @@ class BomcadViewer extends HTMLElement {
       return;
     }
     const target = this.#pickTarget(x, y);
+    if (this.mode === "measure") {
+      this.#measure(target);
+      return;
+    }
     if (!target) {
       this.#clearGroup(this.marks);
       this.#dirty();
@@ -780,6 +793,42 @@ class BomcadViewer extends HTMLElement {
   }
 
   // --- picking faces and edges ---
+
+  #measure(target) {
+    this.#clearGroup(this.marks);
+    this.#dirty();
+    const send = (dimension, hint) => this.dispatchEvent(new CustomEvent("measure", { detail: { dimension, hint } }));
+    if (this.mode !== "measure") return send();
+    if (!target) return send(undefined, "Tap an edge, bore or inside face");
+    const { solid, point, edge, face } = target;
+    const value = (kind, mm, a, b) => send({ kind, mm, solid: solid.name, points: [arr(a), arr(b)] });
+    if (edge?.kind === "straight") return value("edge", edge.length, edge.a, edge.b);
+    if (edge?.kind === "arc") return value("radius", edge.radius, edge.center, edge.a);
+    const shape = edge || (face >= 0 ? this.#faceKind(solid, face) : target.region?.kind);
+    if (shape?.kind === "cylinder" || shape?.kind === "circle") {
+      const center = shape.kind === "circle" ? v3(arr(shape.center)) : v3(arr(shape.axis));
+      if (shape.kind === "cylinder") {
+        const axis = v3(arr(shape.dir)).normalize();
+        center.addScaledVector(axis, point.clone().sub(center).dot(axis));
+      }
+      const radius = shape.r ?? shape.radius;
+      const radial = point.clone().sub(center).setLength(radius);
+      return value("diameter", 2 * radius, center.clone().sub(radial), center.add(radial));
+    }
+    if (shape?.kind !== "plane") return send(undefined, "Try a straight edge or a flat inside face");
+    // Start on the visible side of the face. Only the first surface along the normal can bound this gap.
+    const normal = v3(arr(shape.n)).normalize();
+    const facing = normal.dot(this.camera.position.clone().sub(point)) > 0;
+    const hit = facing && this.#cast(point, normal, () => true);
+    if (hit && hit.distance > 1e-6) {
+      const index = faceAtTriangle(hit.solid.data.faces, hit.triangle);
+      const opposite = index >= 0 && this.#faceKind(hit.solid, index);
+      if (opposite?.kind === "plane" && normal.dot(v3(arr(opposite.n)).normalize()) < -1 + 1e-9) {
+        return value("gap", hit.distance, point, hit.point);
+      }
+    }
+    send(undefined, "No parallel face opposite. Try an edge.");
+  }
 
   // What lies under the screen point in pick mode: the nearest edge chain within EDGE_PICK_PX
   // that no surface hides, else the CAD face under the cursor, else, on a solid that states no
@@ -1249,9 +1298,7 @@ class BomcadViewer extends HTMLElement {
     this.#view(az, el, indices.size ? this.#boxOf(indices) : list.length ? new THREE.Box3() : this.#allBox());
   }
 
-  // A layer switch preserves the shared camera, even when a revision moves the whole model.
-  showLayers(layers, points) {
-    this.layers = layers ? new Map(layers.map(layer => [layer.name, layer])) : null;
+  showMeasurement(points) {
     this.#clearGroup(this.marks);
     if (points?.length === 2) {
       const ends = points.map(p => v3(p));
@@ -1261,6 +1308,13 @@ class BomcadViewer extends HTMLElement {
       }
       this.marks.add(this.#dots(ends, ink));
     }
+    this.#dirty();
+  }
+
+  // A layer switch preserves the shared camera, even when a revision moves the whole model.
+  showLayers(layers, points) {
+    this.layers = layers ? new Map(layers.map(layer => [layer.name, layer])) : null;
+    this.showMeasurement(points);
     this.state.hidden.clear();
     this.state.xray.clear();
     this.selected = -1;
@@ -1312,6 +1366,7 @@ class BomcadViewer extends HTMLElement {
   }
 
   clear() {
+    if (this.mode === "measure") this.#measure(null);
     this.#clearFound();
     this.#clearHover();
     this.lastPick = null;

@@ -248,7 +248,7 @@ function StepViewer() {
         void open(model);
       }} />
       {error && <p className="public-step-error" role="alert">{error}</p>}
-      {model && <LocalModel key={work.id} file={model} choosePart clearanceActionHost={clearanceActions}
+      {model && <LocalModel key={work.id} file={model} choosePart allowStlExport clearanceActionHost={clearanceActions}
         openClearance={openingForMove} savedFit={check.layout}
         savedSize={check.size} onSizeChange={size => update({ size })}
         fitActions={reportActions}

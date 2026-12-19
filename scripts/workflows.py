@@ -166,15 +166,21 @@ WORKFLOWS = {
         "builds",
     ),
     "assembly-costing": Workflow(
-        "bom", "Assembly costing", "How much for one? How much for 50?",
-        "Open your Excel or CSV parts list, price a batch and save a list of what you need to buy.",
-        "multi-level cost rollup bom costing parts list kit where used CS12 CS15",
+        "bom", "Bill of materials & shortage calculator", "Check what to buy for any batch",
+        "Adjust batch size and reserved stock below, or open your own Excel or CSV parts list — with or without unit prices.",
+        "multi-level cost rollup bom costing shortage calculator bill of materials parts list kit reserved stock csv excel quantities where used CS12 CS15",
         (
             ("assembly", "Start with the finished unit", "Choose the Ranch Water Monitor, SP-UNIT-01, and enter 1 under Build. The $46.50 sealed core and the $9.75 clamp come to $56.25. The board and enclosure are already part of the core."),
             ("assembly-run", "Change the build to 50", "The materials total is $2,812.50. Look at the mainboard line. Sunpulse has 18, keeps 15 as safety stock and can use three. That leaves 47 to buy."),
             ("assembly-uses", "Trace a replacement", "Choose Where used on the mainboard. A replacement affects the sealed core and the finished monitor. Check the revision and open orders before proposing the change."),
         ),
         tool="assembly-costing",
+    ),
+    "oee-calculator": Workflow(
+        "bom", "OEE calculator", "OEE & shift loss calculator",
+        "Enter planned shift time, downtime, ideal cycle time, output and scrap to see Availability, Performance, Quality and the Six Big Losses.",
+        "oee calculator overall equipment effectiveness availability performance quality six big losses downtime scrap shift production",
+        (), start="planning", tool="oee-calculator", image="ops-planning",
     ),
     "engineering-change-orders": Workflow(
         "bom", "Engineering change order tracker for review", "Check open ECOs before review",
@@ -190,8 +196,8 @@ WORKFLOWS = {
     ),
     "step-viewer": Workflow(
         "cad", "Online STEP viewer", "STEP viewer",
-        "Turn parts and assemblies in 3D and measure them in inches or millimeters.",
-        "3d cad viewer stp solidworks 3mf gltf obj stl dimensions measurement files AP214 AP242",
+        "Turn parts and assemblies in 3D, measure them in inches or millimeters, or export an STL.",
+        "3d cad viewer stp step to stl converter export solidworks 3mf gltf obj stl dimensions measurement files AP214 AP242",
         (), tool="step-viewer", image="cad-step",
     ),
     "mounting-plate": Workflow(
