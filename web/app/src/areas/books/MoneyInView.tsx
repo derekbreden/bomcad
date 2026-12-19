@@ -34,6 +34,7 @@ import type { ColumnDef } from "@tanstack/react-table";
 import {
   CheckCheck,
   FileText,
+  FileUp,
   Plus,
   Sprout,
   Truck,
@@ -150,6 +151,7 @@ interface EstimateRow {
   job: string;
   total: number;
   status: string;
+  approvedAt?: string;
   revision: number;
   orderId?: string;
   invoiceId?: string;
@@ -192,6 +194,7 @@ function estimateRows(quotes: Array<Record<string, unknown>>, kinds: ReadonlyMap
       job: bill.title,
       total: subtotal + parseDecimal(String(quote.tax_amount ?? "0")),
       status: lifecycle !== "converted" && validUntil && validUntil < today ? "expired" : lifecycle,
+      approvedAt: text(quote.approved_at),
       revision: Number(quote.revision ?? 1),
       orderId: text(quote.converted_so_id),
       invoiceId: invoiceIds[0],
@@ -296,6 +299,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
   const canIssueCreditNote =
     caps.can_post_journal || caps.can_manage_finance_master || caps.is_admin;
   const canWriteEstimates = caps.can_write_sales || canPostAr;
+  const canRecordAcceptance = caps.can_write_sales || caps.can_manage_finance_master || caps.is_admin;
   const queryClient = useQueryClient();
   const shop = inBrowserSample && activeTenant === sampleCompanies.smb_general.slug;
 
@@ -329,6 +333,10 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [createEstimateOpen, setCreateEstimateOpen] = useState(false);
   const [focusedEstimateId, setFocusedEstimateId] = useState<string>();
+  const [acceptingEstimate, setAcceptingEstimate] = useState<EstimateRow | null>(null);
+  const [acceptDate, setAcceptDate] = useState(todayIsoDate);
+  const [acceptNote, setAcceptNote] = useState("");
+  const [acceptBusy, setAcceptBusy] = useState(false);
 
   useNavHintListener(() => {
     const search = consumeNavHint(`bomcad.books.receipts.${activeTenant}`);
@@ -715,6 +723,49 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
     }
   };
 
+  const openAcceptEstimate = (estimate: EstimateRow) => {
+    setAcceptingEstimate(estimate);
+    setAcceptDate(todayIsoDate());
+    setAcceptNote("");
+    setAcceptBusy(false);
+  };
+
+  const recordEstimateSent = async (estimate: EstimateRow) => {
+    try {
+      await bomcadApi.sendQuote(activeTenant, estimate.id, { company: resolvedCompanyMeta.code });
+      await Promise.all(["sales-quotes", "sales-customer-360", "quote-revisions"].map(key =>
+        queryClient.invalidateQueries({ queryKey: [key, activeTenant] })));
+      pushToast({ tone: "ok", title: `Marked estimate ${estimate.id} as sent` });
+    } catch (err) {
+      reportApiError(`Mark estimate ${estimate.id} sent`, err);
+    }
+  };
+
+  const recordEstimateAccepted = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!acceptingEstimate || acceptBusy) return;
+    setAcceptBusy(true);
+    try {
+      if (acceptingEstimate.status === "draft") {
+        await bomcadApi.sendQuote(activeTenant, acceptingEstimate.id, { company: resolvedCompanyMeta.code });
+      }
+      await bomcadApi.acceptQuote(activeTenant, acceptingEstimate.id, {
+        company: resolvedCompanyMeta.code,
+        accepted_on: acceptDate && acceptDate !== todayIsoDate() ? acceptDate : undefined,
+        notes: acceptNote.trim() || undefined,
+      });
+      await Promise.all(["sales-quotes", "sales-customer-360", "quote-revisions"].map(key =>
+        queryClient.invalidateQueries({ queryKey: [key, activeTenant] })));
+      pushToast({ tone: "ok", title: `Estimate ${acceptingEstimate.id} marked accepted` });
+      setFocusedEstimateId(acceptingEstimate.id);
+      setAcceptingEstimate(null);
+    } catch (err) {
+      reportApiError(`Accept estimate ${acceptingEstimate.id}`, err);
+    } finally {
+      setAcceptBusy(false);
+    }
+  };
+
   /** Bills the estimate's work: reviewed as the customer's invoice where it can be, else posted from the quote. */
   const makeInvoice = async (estimate: EstimateRow) => {
     if (resolvedCompanyMeta.currency === "USD") {
@@ -1029,6 +1080,17 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
                     <span>New invoice</span>
                   </button>
                 )}
+                {liveAuthenticated && canWriteEstimates && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={openReceiver}
+                    data-testid="bring-in-sales-btn"
+                  >
+                    <FileUp size={13} />
+                    <span>Bring in an estimate or invoice</span>
+                  </button>
+                )}
                 <RowActionMenu
                   menuLabel="More ways to bring money in"
                   overflow={[
@@ -1038,9 +1100,6 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
                     }] : []),
                     ...(canWriteEstimates
                       ? [{ label: "New estimate", onClick: () => setCreateEstimateOpen(true), testId: "new-estimate-btn" }]
-                      : []),
-                    ...(liveAuthenticated && canWriteEstimates
-                      ? [{ label: "Bring in an estimate or invoice", onClick: openReceiver }]
                       : []),
                     ...(canPostCashReceipt
                       ? [{ label: "Customer deposit", onClick: () => setDepositDrawerOpen(true), testId: "record-deposit-btn" }]
@@ -1096,6 +1155,13 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
                       const { label, tone } = estimateState(est);
                       const open = !est.orderId && !est.invoiceId && est.status !== "declined";
                       const view = { label: "View estimate", onClick: () => openRecord("quote", est.id) };
+                      const canAccept = liveAuthenticated && canRecordAcceptance && open && est.status !== "accepted"
+                        && est.status !== "expired" && (est.bill.qtyOptions?.length ?? 0) === 0;
+                      const acceptAction = canAccept ? {
+                        label: "Mark accepted",
+                        testId: `estimate-accept-${est.id}`,
+                        onClick: () => openAcceptEstimate(est),
+                      } : undefined;
                       const primary = est.invoiceId ? {
                         label: "View invoice", onClick: () => showPosting(todayIsoDate(), est.invoiceId!),
                       } : est.orderId ? {
@@ -1104,6 +1170,7 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
                         label: "Make invoice", disabled: !canPostAr, onClick: () => void makeInvoice(est),
                         testId: `estimate-invoice-${est.id}`,
                       } : view;
+                      const secondary = acceptAction ?? (primary === view ? undefined : view);
                       return (
                         <tr key={est.id} className={est.id === focusedEstimateId ? "selected" : undefined}
                           ref={est.id === focusedEstimateId ? row => row?.scrollIntoView?.({ block: "nearest" }) : undefined}>
@@ -1120,13 +1187,19 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
                               <span className="dot" />
                               <span>{label}</span>
                             </span>
+                            {est.status === "accepted" && est.approvedAt && (
+                              <div className="cell-muted">{formatShortDate(est.approvedAt.slice(0, 10), true)}</div>
+                            )}
                           </td>
                           <td className="align-right">
                             <RowActionMenu
                               menuLabel={`Actions for estimate ${est.id}`}
                               primary={primary}
-                              secondary={primary === view ? undefined : view}
+                              secondary={secondary}
                               overflow={[
+                                ...(acceptAction && primary !== view ? [view] : []),
+                                ...(liveAuthenticated && canRecordAcceptance && open && est.status === "draft"
+                                  ? [{ label: "Mark sent", onClick: () => void recordEstimateSent(est) }] : []),
                                 {
                                   label: "Download PDF",
                                   testId: `estimate-pdf-${est.id}`,
@@ -1243,6 +1316,54 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
         defaultInvoice={creditInvoice}
         onPosted={showPosting}
       />
+
+      {acceptingEstimate && (
+        <DrawerModal
+          open
+          variant="modal"
+          width="sm"
+          title="Mark estimate accepted"
+          subtitle={`${acceptingEstimate.id} · ${acceptingEstimate.customerName}`}
+          testId="accept-estimate-modal"
+          onClose={() => { if (!acceptBusy) setAcceptingEstimate(null); }}
+          footer={
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button type="button" className="btn" disabled={acceptBusy} onClick={() => setAcceptingEstimate(null)}>
+                Cancel
+              </button>
+              <button type="submit" form="accept-estimate-form" className="btn btn-primary" disabled={acceptBusy || !acceptDate}>
+                {acceptBusy ? "Saving…" : "Mark accepted"}
+              </button>
+            </div>
+          }
+        >
+          <form id="accept-estimate-form" onSubmit={event => void recordEstimateAccepted(event)} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div className="field">
+              <label htmlFor="accept-estimate-date">Accepted on</label>
+              <input
+                id="accept-estimate-date"
+                type="date"
+                className="input mono"
+                required
+                min={acceptingEstimate.date || undefined}
+                max={todayIsoDate()}
+                value={acceptDate}
+                onChange={event => setAcceptDate(event.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="accept-estimate-note">Note or customer PO (optional)</label>
+              <input
+                id="accept-estimate-note"
+                className="input"
+                placeholder="e.g. Confirmed by phone, PO-104"
+                value={acceptNote}
+                onChange={event => setAcceptNote(event.target.value)}
+              />
+            </div>
+          </form>
+        </DrawerModal>
+      )}
     </>
   );
 }

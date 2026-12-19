@@ -1,0 +1,413 @@
+{
+  "step-viewer": {
+    "capture": {
+      "query": "open step file locally",
+      "capturedAt": "2026-12-17T17:44:29.402Z",
+      "device": "desktop",
+      "list": [
+        {
+          "title": "Check a supplier’s drawing in inches",
+          "description": "Open a STEP file on this device, measure parts and check gaps without uploading it.",
+          "url": "https://bomcad.com/step-viewer/",
+          "sponsored": true
+        },
+        {
+          "title": "STEP Viewer: View .STEP 3D Files Online [Free]",
+          "description": "Easily open and view .STEP 3D model online for free. No installation needed — instantly open and inspect any 3D file. The viewer parses your file locally in ...",
+          "url": "https://www.meshy.ai/3d-tools/online-viewer/step"
+        },
+        {
+          "title": "Autodesk Viewer | Free Online File Viewer",
+          "description": "Autodesk Viewer is a free online viewer for 2D and 3D designs including AutoCAD DWG, DXF, Revit RVT and Inventor IPT, as well as STEP, SolidWorks, CATIA and",
+          "url": "https://viewer.autodesk.com/"
+        },
+        {
+          "title": "what are the best free downloadable stp viewer software ...",
+          "description": "I have a mechanical engineer create stp cad models for me. I need the ability to view those files to see the changes. In the past I was using online third ...",
+          "url": "https://www.reddit.com/r/MechanicalEngineering/comments/11th581/what_are_the_best_free_downloadable_stp_viewer/"
+        },
+        {
+          "title": "STEP Viewer Online: Open STEP & STP Files Free",
+          "description": "Nov 12, 2026 — View STEP and STP CAD files in your browser with OpenCascade: assemblies, part colors, real dimensions, measuring and section view.",
+          "url": "https://printpal.io/tools/step-viewer"
+        },
+        {
+          "title": "STEP File Viewer Online: Open STP, Measure & Volume",
+          "description": "Open STEP and STP files in your browser with no install or account. Inspect assemblies, measure holes and edges, and read exact B-Rep volume.",
+          "url": "https://www.cadprops.com/tools/step-viewer/"
+        },
+        {
+          "title": "Th Best STEP File Viewers (Online & Offline): Our 10 Picks",
+          "description": "May 22, 2024 — A terrific (and free) online option for viewing STEP files is eMachineShop. Unlike many of the other options on this list, eMachineShop isn't a ...Read more",
+          "url": "https://all3dp.com/2/best-step-file-viewer-online-offline/"
+        },
+        {
+          "title": "Free STEP Viewer & STL Converter — Online, No Upload",
+          "description": "Free online STEP viewer and STEP-to-STL converter. Open .step / .stp CAD files right in your browser — 100% local, nothing uploaded — inspect the geometry, ...",
+          "url": "https://cnckitchen.github.io/meshStep/"
+        },
+        {
+          "title": "Open STEP Viewer",
+          "description": "Open STEP Viewer includes a built-in MCP server. Connect your AI agent to the open model and let it explore the building, read property sets, analyze geometry ...Read more",
+          "url": "https://openstepviewer.com/"
+        },
+        {
+          "title": "How to Open a STEP File (.step / .stp)",
+          "description": "Can I open a STEP file on my phone? Yes, in a browser viewer. Upload the file from your phone and it renders as a 3D model you can rotate and zoom with your ...Read more",
+          "url": "https://www.partwork.ai/blog/how-to-open-a-step-file/"
+        }
+      ],
+      "proposedPosition": 1,
+      "source": "Bomcad visit capture (Max-0yIeKd)",
+      "capturedQuery": "open step file locally",
+      "note": "Competing organic results captured on sibling query at phone width; run desktop capture on exact 'step viewer online' (92% desktop demand) before live spend."
+    },
+    "visits": [
+      {
+        "sourceVisit": "Max-0yIeKd",
+        "person": "Max",
+        "device": "phone",
+        "query": "open step file locally",
+        "today": "This is the job you set aside time to look for today.",
+        "enough": "Open my supplier’s STEP file without uploading it and check its outside dimensions.",
+        "fallback": "Keep using the way you handle this job today if you find nothing worth trying.",
+        "outcome": "done",
+        "exit": "",
+        "verdict": "solid",
+        "result": "My supplier's file opened in the phone browser. The whole model read 109.00 × 52.13 × 33.50 mm. I'll compare that with the space I have using my calipers.",
+        "draw": "Screen 1 said ‘measure parts and check gaps without uploading it.’ Screen 2 repeated ‘Your file stays on this device.’",
+        "doubt": "On screen 3 I saw ‘Download for Mac’ and ‘Download for Windows’. Neither helps on my phone, so I went back to the viewer.",
+        "delight": "All three dimensions were right under the part. I didn't have to pick the ends of those mounting tabs with my thumb.",
+        "selected": {
+          "search": 1,
+          "position": 1,
+          "title": "Check a supplier’s drawing in inches",
+          "url": "https://bomcad.com/step-viewer/",
+          "host": "bomcad.com",
+          "sponsored": true
+        },
+        "selectedRival": null,
+        "reformulations": [],
+        "framesCount": 7,
+        "evidenceFrame": 7,
+        "usefulFrame": 2,
+        "hesitationFrame": 3,
+        "earliestStop": {
+          "stage": "none",
+          "summary": "Completed target job"
+        }
+      },
+      {
+        "sourceVisit": "Max-vUMwYJ",
+        "person": "Max",
+        "device": "phone",
+        "query": "measure STEP file online phone distance between faces",
+        "today": "Our deli’s menu rail broke this morning. The supplier can put these replacement clips on the 3 p.m. truck. The clips slip over the top edge of our 18 mm divider. We need at least half a millimetre of play in total so staff can lift them off for cleaning. Can I say yes to this part?",
+        "enough": "Read the actual inside gap on MC-17.step in mm and compare with 18.5 mm.",
+        "fallback": "Five minutes on my phone, then ask the supplier to check with calipers before the truck leaves.",
+        "outcome": "left",
+        "exit": "",
+        "verdict": "frustrating",
+        "result": "I saw MC-17 and its outside dimensions but couldn't verify the inside gap. I'd hold off and ask the supplier to check for 18.5 mm minimum clear width before the 3 p.m. truck.",
+        "draw": "Screen 1 promised 'check gaps without uploading it.'",
+        "doubt": "Select highlighted the whole clip on 7. On 11 'Pick copied' gave me no visible length. The PDF on 15 only had 'Overall size'. Screen 17 offered 'Download for Mac' and 'Download for Windows'. 'Try in the browser' led back to 'Select', 'Pick', 'Frame' on 21.",
+        "delight": "The two endpoints lit up exactly where I'd put the calipers on screen 11.",
+        "selected": {
+          "search": 1,
+          "position": 1,
+          "title": "Measure a STEP part in your browser",
+          "url": "https://bomcad.com/step-viewer/",
+          "host": "bomcad.com",
+          "sponsored": true
+        },
+        "selectedRival": null,
+        "reformulations": [],
+        "framesCount": 21,
+        "evidenceFrame": 21,
+        "usefulFrame": 3,
+        "hesitationFrame": 7,
+        "earliestStop": {
+          "stage": "landing",
+          "summary": "Left after entering"
+        }
+      }
+    ]
+  },
+  "electrician-estimate": {
+    "capture": {
+      "query": "free electrician estimate template printable",
+      "capturedAt": "2026-12-16T23:09:06.372Z",
+      "device": "phone",
+      "list": [
+        {
+          "title": "Free printable electrical estimate",
+          "description": "Fill in labor and materials on your phone and download a customer PDF. No sign-up.",
+          "url": "https://bomcad.com/quoting-software/",
+          "sponsored": true
+        },
+        {
+          "title": "Free Electrical Estimate Template",
+          "description": "Customize our free electrical estimate template with details like your name, company logo, client information, line items, total amount, terms and conditions, ...Read more",
+          "url": "https://www.getjobber.com/free-tools/estimate-template/electrical/"
+        },
+        {
+          "title": "Electrician Estimate Template Free Printable",
+          "description": "electrician estimate template free printable. Electrical Invoice Template for Electricians | Electrician price list, Electrical work order, Printable",
+          "url": "https://www.pinterest.com/ideas/electrician-estimate-template-free-printable/952600789018/"
+        },
+        {
+          "title": "Electrician Estimate Template (Free PDF)",
+          "description": "A free electrician estimate template: service call, labour, a new circuit, cable, outlets and switches, with a sign-to-accept box. Download the PDF or make ...",
+          "url": "https://www.wowinvoice.io/estimate/electrician"
+        },
+        {
+          "title": "Electrical Estimate Template: Free Excel and PDF, Priced",
+          "description": "A free electrical estimate template in Excel and PDF, with every section explained and a 200-amp upgrade priced line by line from BLS wages",
+          "url": "https://skillmammoth.com/blog/electrical-estimate-template"
+        },
+        {
+          "title": "Free Electrical Estimate Template | Free Tool - EstimationPro AI",
+          "description": "Free electrical estimate template. Create professional electrical bids with circuits, fixtures, labor hours, and pricing. Print or save as PDF.",
+          "url": "https://estimationpro.ai/tools/electrical-estimate-template"
+        },
+        {
+          "title": "Free Printable Contractor Estimate Template (Word, PDF)",
+          "description": "Customize a free printable contractor estimate template with your logo and layout. Download as Word, save as PDF, or print to fill out by hand. No signup.",
+          "url": "https://cinderblock.com/document-templates/contractor-estimate-template/"
+        },
+        {
+          "title": "Free Electrical Estimate Template — Excel, Word & PDF",
+          "description": "Free electrical estimate template: service, circuits, devices and lighting by phase, with a device takeoff for labor hours and wire footage.",
+          "url": "https://buildworkpro.com/templates/electrical-estimate/"
+        },
+        {
+          "title": "Free Electrical Estimate Template",
+          "description": "Get your free electrical estimate template from FreshBooks today. Simplify your quoting process and win more projects with our customizable template.",
+          "url": "https://www.freshbooks.com/estimate-templates/electrical?srsltid=AY6E961EfPVbLCmHljVxsRcIBqxFLsnrYv7UXnPnUU1ZmBuLAiLzaQyb"
+        }
+      ],
+      "proposedPosition": 1,
+      "source": "Bomcad visit capture (Ray-2R9TDO)",
+      "capturedQuery": "free electrician estimate template printable",
+      "note": "Competing organic results captured on sibling printable query; recapture on exact 'electrician estimate template' before live spend."
+    },
+    "visits": [
+      {
+        "sourceVisit": "Ray-2R9TDO",
+        "person": "Ray",
+        "device": "phone",
+        "query": "free electrician estimate template printable",
+        "today": "A week later Casey calls back: keep everything on the garage estimate and add a hot tub disconnect, about two hours and $140 in parts. He wants the updated estimate today. You're on your other phone; the page you used last week isn't open anywhere.",
+        "enough": "Search free electrician estimate template printable. Let me pick up Casey's garage PDF and add the disconnect without redoing the job.",
+        "fallback": "Five minutes, then write the extra on a carbon copy with the old total.",
+        "outcome": "done",
+        "exit": "",
+        "verdict": "solid",
+        "result": "Reopened Casey's downloaded Rev 2 in the study viewer. Both garage lines plus $190 labor and $140 parts came to $1,185 before tax on one page. I'll keep that copy. Nothing sent.",
+        "draw": "'Fill in labor and materials on your phone and download a customer PDF. No sign-up.' Then 'Open PDF' was right there.",
+        "doubt": "'Sponsored' made me hesitate for a second.",
+        "delight": "Open PDF brought back my hourly rate and both garage lines on the other phone. Rev 2 is right in the filename.",
+        "selected": {
+          "search": 1,
+          "position": 1,
+          "title": "Free printable electrical estimate",
+          "url": "https://bomcad.com/quoting-software/",
+          "host": "bomcad.com",
+          "sponsored": true
+        },
+        "selectedRival": null,
+        "reformulations": [],
+        "framesCount": 14,
+        "evidenceFrame": 14,
+        "usefulFrame": 2,
+        "hesitationFrame": 1,
+        "earliestStop": {
+          "stage": "none",
+          "summary": "Completed target job"
+        }
+      },
+      {
+        "sourceVisit": "Ray-WMRPWI",
+        "person": "Ray",
+        "device": "phone",
+        "query": "free estimate maker on phone no signup",
+        "today": "A customer texts, “Can you send me that $380 estimate for the two hall lights at 18 Linden? I picked up both lights on my way home, so you won’t need to bring any.” Your pad reads Labor $250 · 2 lights at $65 each · $380 total.",
+        "enough": "Save and find a $250 labor estimate for 18 Linden showing the customer supplies both hall lights.",
+        "fallback": "A couple minutes, no account or payment, then a fresh carbon slip and a photo.",
+        "outcome": "rival",
+        "exit": "Chose a different result",
+        "verdict": "not ready",
+        "result": "No PDF. I'd write a clean carbon copy for 18 Linden, $250 labor to install two customer-supplied hall lights, keep the duplicate and take a photo. Nothing sent.",
+        "draw": "Screen 1 said “Make a free job estimate online and download a PDF” and “No signup required.”",
+        "doubt": "Screen 2 said “You chose a different result. Your visit ends here.” I didn't get to try the form or download.",
+        "delight": "",
+        "selected": {
+          "search": 1,
+          "position": 2,
+          "title": "Free Estimate Generator",
+          "url": "https://invoice-generator.com/estimate-generator",
+          "host": "invoice-generator.com",
+          "sponsored": false
+        },
+        "selectedRival": {
+          "search": 1,
+          "position": 2,
+          "title": "Free Estimate Generator",
+          "url": "https://invoice-generator.com/estimate-generator",
+          "host": "invoice-generator.com",
+          "sponsored": false
+        },
+        "reformulations": [],
+        "framesCount": 2,
+        "evidenceFrame": 2,
+        "usefulFrame": 0,
+        "hesitationFrame": 0,
+        "earliestStop": {
+          "stage": "search",
+          "summary": "Chose another result (invoice-generator.com)"
+        }
+      }
+    ]
+  },
+  "bom-calculator": {
+    "capture": {
+      "query": "bill of materials cost calculator",
+      "capturedAt": "2026-12-17T17:44:30.557Z",
+      "device": "desktop",
+      "list": [
+        {
+          "title": "What would fifty units cost?",
+          "description": "Open your Excel or CSV parts list. Price a batch and save what to buy. Files stay local.",
+          "url": "https://bomcad.com/assembly-costing/",
+          "sponsored": true
+        },
+        {
+          "title": "BOM Cost Calculator — Cost Per Unit, Worked Example",
+          "description": "This free BOM cost calculator works out the bill of materials cost per finished unit in seconds — enter raw material, labour, overhead, scrap and margin,",
+          "url": "https://www.oemup.app/bom-cost-calculator"
+        },
+        {
+          "title": "BOM Cost Calculator: Material Cost per Unit (Free) - StockFlow",
+          "description": "Calculate the material cost to build one unit of a finished good from your BOM: component costs, quantities, and a scrap allowance. Free, no signup.",
+          "url": "https://www.stockflowsystems.com/tools/bom-cost-calculator"
+        },
+        {
+          "title": "BOM Cost Calculator - Bill of Materials & Manufacturing Cost",
+          "description": "Free BOM cost calculator. Calculate bill of materials cost, scrap-adjusted material cost, labour, machine, overhead, tooling and selling price per unit.",
+          "url": "https://mfgcal.com/bom-cost-calculator/"
+        },
+        {
+          "title": "BOM Calculator: Free Bill of Materials Tool | InventoryQuick",
+          "description": "Paste a bill of materials and the number of units to make. See what the run needs with scrap, what to buy against stock on hand, and the material cost.",
+          "url": "https://inventoryquick.com/tools/bom-calculator"
+        },
+        {
+          "title": "BOM cost calculator: price a product from its bill of materials.",
+          "description": "Free BOM cost calculator for small manufacturers: list each component with its quantity, cost and scrap allowance, add labour and overhead per unit, ...",
+          "url": "https://nonari.io/tools/bom-cost-calculator"
+        },
+        {
+          "title": "Free Bill of Materials Cost Calculator - Hercules app",
+          "description": "Bill of Materials Cost Calculator. Enter a fabrication bill of materials (BOM) to calculate cost per unit and a wholesale price after scrap and overhead.Read more",
+          "url": "https://hercules.app/tools/manufacturing/custom-fabrication-bom-calculator"
+        },
+        {
+          "title": "Bill Of Materials Cost Calculator",
+          "description": "Aug 19, 2026 — Calculate your Bill of Materials cost with this free BOM Cost Calculator. Get material, labor and overhead costs per unit plus total ...",
+          "url": "https://finecalculators.com/bill-of-materials-cost-calculator/"
+        },
+        {
+          "title": "Material Cost Calculator",
+          "description": "The Material Cost Calculator is a free, browser-based tool designed for construction professionals. Multiply each material quantity by your local unit price ...",
+          "url": "https://www.calcstructcost.com/calculator/material-cost-calculator"
+        },
+        {
+          "title": "BOM Cost for Ops Teams - Infuro ERP - Infurotech",
+          "description": "BOM Cost. Roll up material, labour, and overhead for a bill of materials. Free BOM cost calculator. Calculator. BOM Cost. Cost = material + labour + overhead.Read more",
+          "url": "https://erp.infurotech.com/resources/bom-cost-calculator"
+        }
+      ],
+      "proposedPosition": 1,
+      "source": "Bomcad visit capture (Austin-7astjg)",
+      "capturedQuery": "bill of materials cost calculator",
+      "note": "Competing organic results captured on sibling cost-calculator query; recapture on exact 'bill of materials calculator' at desktop width before live spend."
+    },
+    "visits": [
+      {
+        "sourceVisit": "Austin-7astjg",
+        "person": "Austin",
+        "device": "phone",
+        "query": "bill of materials cost calculator",
+        "today": "This is the job you set aside time to look for today.",
+        "enough": "Use my parts list to price fifty units and keep a list of what I need to buy.",
+        "fallback": "Keep using the way you handle this job today if you find nothing worth trying.",
+        "outcome": "done",
+        "exit": "",
+        "verdict": "solid",
+        "result": "My workbook priced 50 at $60 each, $3,000 materials and $1,936.40 to buy. I found the saved CSV again in Study Files under Downloads. I'd check live stock and outstanding orders in SAP before acting.",
+        "draw": "'Open your Excel or CSV parts list. Price a batch and save what to buy. Files stay local.'",
+        "doubt": "'Sponsored' made me cautious at first. On screen 7 'Opening Lark-Creek-bom - buy list for 50.csv is outside the study.' That's a study limit on checking the contents.",
+        "delight": "The CSV name includes both Lark Creek and the batch size. I could pick it out under Downloads immediately.",
+        "selected": {
+          "search": 1,
+          "position": 1,
+          "title": "What would fifty units cost?",
+          "url": "https://bomcad.com/assembly-costing/",
+          "host": "bomcad.com",
+          "sponsored": true
+        },
+        "selectedRival": null,
+        "reformulations": [],
+        "framesCount": 8,
+        "evidenceFrame": 8,
+        "usefulFrame": 2,
+        "hesitationFrame": 1,
+        "earliestStop": {
+          "stage": "none",
+          "summary": "Completed target job"
+        }
+      },
+      {
+        "sourceVisit": "Austin-ZmcGnM",
+        "person": "Austin",
+        "device": "phone",
+        "query": "BOM shortage checker Excel inventory",
+        "today": "Between expedites I check changes against SAP stock and open orders with an Excel lookup. A rush build and a revised Lark Creek BOM have me trying this on my phone before chasing buyers.",
+        "enough": "See which Lark Creek parts are short against stock from my sheet.",
+        "fallback": "Five minutes, one promising tool, no rekeying. Back to Excel and SAP at my desk.",
+        "outcome": "rival",
+        "exit": "Chose a different result",
+        "verdict": "not ready",
+        "result": "Only a search lead. No download or shortage check. I'll use my Excel lookup and verify open orders in SAP at my desk.",
+        "draw": "“Run a material shortage calculation using a multi-level BOM and warehouse stock.”",
+        "doubt": "Screen 1 said “export your inventory shortage list to Excel.” I couldn't tell if it could read my workbook. Screen 2 said “You chose a different result. Your visit ends here.” That's a study limit.",
+        "delight": "",
+        "selected": {
+          "search": 1,
+          "position": 1,
+          "title": "Material Shortage Calculator & BOM Kit Readiness - SpecRivet",
+          "url": "https://specrivet.com/tools/bom-shortage-calculator",
+          "host": "specrivet.com",
+          "sponsored": false
+        },
+        "selectedRival": {
+          "search": 1,
+          "position": 1,
+          "title": "Material Shortage Calculator & BOM Kit Readiness - SpecRivet",
+          "url": "https://specrivet.com/tools/bom-shortage-calculator",
+          "host": "specrivet.com",
+          "sponsored": false
+        },
+        "reformulations": [],
+        "framesCount": 2,
+        "evidenceFrame": 2,
+        "usefulFrame": 0,
+        "hesitationFrame": 1,
+        "earliestStop": {
+          "stage": "search",
+          "summary": "Chose another result (specrivet.com)"
+        }
+      }
+    ]
+  }
+}

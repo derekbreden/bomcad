@@ -149,11 +149,12 @@ export function usePlaceOrder() {
     const known = draft.supplierId
       ? suppliers.find((s) => s.id === draft.supplierId)
       : findSupplier(suppliers.filter((s) => !s.company || s.company === activeCompany), draft.supplier);
-    const currency = known?.currency?.trim().toUpperCase() || currencyOf(companies.data, activeCompany);
+    const functionalCurrency = currencyOf(companies.data, activeCompany);
+    const currency = known?.currency?.trim().toUpperCase() || functionalCurrency;
     const name = draft.supplier.trim();
     let vendorId = draft.supplierId || known?.id;
     if (!isLiveServerConnected) {
-      const request = orderRequest(draft, vendorId ?? name, activeCompany, currency);
+      const request = orderRequest(draft, vendorId ?? name, activeCompany, currency, functionalCurrency);
       const record: PurchaseOrderRecord = {
         ...request,
         id: request.id ?? `PO-${new Date().getFullYear()}-${String(Date.now()).slice(-4)}`,
@@ -170,7 +171,7 @@ export function usePlaceOrder() {
       await client.invalidateQueries({ queryKey: ["master", activeTenant, "vendors"] });
     }
     const { record } = await bomcadApi.createProcurePurchaseOrder(
-      activeTenant, orderRequest(draft, vendorId, activeCompany, currency));
+      activeTenant, orderRequest(draft, vendorId, activeCompany, currency, functionalCurrency));
     await refreshSupply(client, activeTenant);
     return record;
   };

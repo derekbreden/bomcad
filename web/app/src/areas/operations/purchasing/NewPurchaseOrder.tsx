@@ -23,6 +23,7 @@ import {
   shownPrice,
   startingDraft,
   supplierLabel,
+  validFxRate,
   validPrice,
   validQuantity,
   type DraftLine,
@@ -138,6 +139,7 @@ export function NewPurchaseOrder({
   const [matching, setMatching] = useState(start.lines.length > 0);
   const [asked, setAsked] = useState(false);
   const [typed, setTyped] = useState(false);
+  const [subcontractEdited, setSubcontractEdited] = useState(Boolean(start.isSubcontract));
   const [submitting, setSubmitting] = useState(false);
   const supplierField = useRef<HTMLInputElement>(null);
   if (opened !== start) {
@@ -146,6 +148,7 @@ export function NewPurchaseOrder({
     setMatching(start.lines.length > 0);
     setAsked(false);
     setTyped(false);
+    setSubcontractEdited(Boolean(start.isSubcontract));
   }
 
   useEffect(() => {
@@ -175,11 +178,14 @@ export function NewPurchaseOrder({
   const known = draft.supplierId
     ? everySupplier.find((supplier) => supplier.id === draft.supplierId)
     : findSupplier(suppliers, draft.supplier);
-  const currency = known?.currency?.trim().toUpperCase() || currencyOf(companiesQuery.data, activeCompany);
+  const functionalCurrency = currencyOf(companiesQuery.data, activeCompany);
+  const currency = known?.currency?.trim().toUpperCase() || functionalCurrency;
+  const isForeignCurrency = currency !== functionalCurrency;
   const total = draft.lines.reduce(
     (sum, line) => sum + Math.max(0, parseDecimal(line.qty_ordered)) * Math.max(0, parseDecimal(line.unit_cost)),
     0,
   );
+  const convertedTotal = isForeignCurrency && validFxRate(draft.fxRate) ? total * parseDecimal(draft.fxRate) : null;
   const jobs = useMemo(() => activeRecords(workOrdersQuery.data), [workOrdersQuery.data]);
   const forOrders = [...new Set(draft.lines.map((line) => line.work_order_id.trim()).filter(Boolean))]
     .map((id) => ({ id, sale: jobs.find((job) => job.id === id)?.sales_order_id }));
@@ -206,6 +212,10 @@ export function NewPurchaseOrder({
     );
     if (unclear >= 0) {
       pushToast({ tone: "error", title: `Check the quantity and unit cost on line ${(unclear + 1) * 10}` });
+      return;
+    }
+    if (isForeignCurrency && draft.fxRate.trim() && !validFxRate(draft.fxRate)) {
+      pushToast({ tone: "error", title: `Enter a positive exchange rate from ${currency} to ${functionalCurrency}` });
       return;
     }
     setSubmitting(true);
@@ -240,7 +250,7 @@ export function NewPurchaseOrder({
             Order Total:{" "}
             <span className="money">{formatMoney(total, currency)}</span>
             <span className="mono" style={{ marginLeft: 6, fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-              ({currency})
+              ({currency}{convertedTotal !== null ? ` · ≈ ${formatMoney(convertedTotal, functionalCurrency)} ${functionalCurrency}` : ""})
             </span>
           </div>
           <div style={{ display: "flex", gap: 8 }}>
@@ -291,7 +301,12 @@ export function NewPurchaseOrder({
               value={draft.supplier}
               onChange={(e) => {
                 setTyped(true);
-                change({ supplier: e.target.value, supplierId: findSupplier(suppliers, e.target.value)?.id ?? "" });
+                const matched = findSupplier(suppliers, e.target.value);
+                change({
+                  supplier: e.target.value,
+                  supplierId: matched?.id ?? "",
+                  ...(!subcontractEdited && matched ? { isSubcontract: Boolean(matched.is_subcontractor) } : {}),
+                });
               }}
             />
           </div>
@@ -366,6 +381,40 @@ export function NewPurchaseOrder({
                 readOnly
               />
             )}
+          </div>
+          {isForeignCurrency && (
+            <div className="field">
+              <label htmlFor="po-fx-rate">
+                Exchange Rate (1 {currency} in {functionalCurrency})
+              </label>
+              <input
+                id="po-fx-rate"
+                className="input mono num"
+                data-testid="po-fx-rate-input"
+                inputMode="decimal"
+                placeholder="1.0000"
+                value={draft.fxRate}
+                onChange={(e) => change({ fxRate: e.target.value })}
+              />
+            </div>
+          )}
+          <div className="field" style={{ gridColumn: "1 / -1" }}>
+            <label
+              htmlFor="po-subcontract-toggle"
+              style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer", fontWeight: 500 }}
+            >
+              <input
+                id="po-subcontract-toggle"
+                type="checkbox"
+                data-testid="po-subcontract-toggle"
+                checked={draft.isSubcontract}
+                onChange={(e) => {
+                  setSubcontractEdited(true);
+                  change({ isSubcontract: e.target.checked });
+                }}
+              />
+              <span>Subcontract{sapTerms ? " (Item Category L)" : ""}</span>
+            </label>
           </div>
         </div>
 

@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode, type Ref } from "react";
-import { ArrowRight } from "lucide-react";
+import { ArrowRight, Check, KeyRound } from "lucide-react";
 import { salesCopyBody, salesCopyHeading, type SalesCustomerCopy } from "../SalesCustomerCopy";
 import { CustomerPdfActions } from "./CustomerPdfActions";
 import { ShareWork } from "../../../kept/ShareWork";
@@ -10,11 +10,13 @@ import { formatSalesAmount, guestSaleTotals, recordView, salesKind, type GuestSa
 interface Paper {
   revision: GuestSalesRevision;
   copy: SalesCustomerCopy;
+  customerLink?: string;
+  recoveryLink?: string;
   file?: File;
   failed?: boolean;
 }
 
-/** The revision's customer copy with the link its code carries, then its PDF. */
+/** The revision's customer copy with its customer and seller recovery links, then its PDF. */
 function usePaper(record: GuestSalesRecord, revision: GuestSalesRevision) {
   const [paper, setPaper] = useState<Paper>();
   useEffect(() => {
@@ -25,9 +27,14 @@ function usePaper(record: GuestSalesRecord, revision: GuestSalesRevision) {
         const made = await salesPaper(record, revision);
         if (!live) return;
         copy = made.copy;
-        setPaper({ revision, copy });
+        setPaper({ revision, copy, customerLink: made.customerLink, recoveryLink: made.recoveryLink });
         const pdf = await paperPdf(made);
-        if (live) setPaper({ revision, copy, file: new File([pdf], made.filename, { type: "application/pdf" }) });
+        if (live) {
+          setPaper({
+            revision, copy, customerLink: made.customerLink, recoveryLink: made.recoveryLink,
+            file: new File([pdf], made.filename, { type: "application/pdf" }),
+          });
+        }
       } catch {
         if (live) setPaper({ revision, copy, failed: true });
       }
@@ -35,6 +42,33 @@ function usePaper(record: GuestSalesRecord, revision: GuestSalesRevision) {
     return () => { live = false; };
   }, [record, revision]);
   return paper?.revision === revision ? paper : { revision, copy: guestCustomerCopy(record, revision) };
+}
+
+function RecoveryLinkAction({ link }: { link?: string }) {
+  const [copied, setCopied] = useState(false);
+  const [manual, setManual] = useState(false);
+  useEffect(() => {
+    setCopied(false);
+    setManual(false);
+  }, [link]);
+  if (!link) return null;
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(link);
+      setCopied(true);
+      setManual(false);
+    } catch {
+      setManual(true);
+    }
+  };
+  return <div className="gs-recovery-link">
+    <button type="button" className="btn btn-ghost" onClick={() => void copy()}>
+      {copied ? <><Check size={14} /> Recovery link copied</> : <><KeyRound size={14} /> Copy recovery link</>}
+    </button>
+    {manual && <label className="sq-field">Your editable recovery link
+      <input className="input" readOnly autoFocus value={link} onFocus={event => event.currentTarget.select()} />
+    </label>}
+  </div>;
 }
 
 export function GuestSalesReview({ record, revision, actionsRef, aside, onRevise, onConvert, invoice, onSelectRevision }: {
@@ -83,9 +117,12 @@ export function GuestSalesReview({ record, revision, actionsRef, aside, onRevise
         dangerouslySetInnerHTML={{ __html: salesCopyBody(copy) }} />
       <aside className="sq-summary gs-review-actions">
         <div className="gs-link-actions">
-          <ShareWork link={copy.link} title={copy.job || salesCopyHeading(copy)} subtitle={salesCopyHeading(copy)}
-            noun={salesKind(record.kind).noun} codeOpen={codeOpen} onCodeOpen={setCodeOpen} />
+          <ShareWork link={paper.customerLink} title={copy.job || salesCopyHeading(copy)} subtitle={salesCopyHeading(copy)}
+            noun={salesKind(record.kind).noun}
+            labels={{ share: "Share with customer", copy: "Copy customer link", copied: "Customer link copied" }}
+            codeOpen={codeOpen} onCodeOpen={setCodeOpen} />
         </div>
+        <RecoveryLinkAction link={paper.recoveryLink} />
         {currentRevision && aside}
       </aside>
     </div>

@@ -1,0 +1,73 @@
+{
+  "title": "One file or shift number, then a running shop",
+  "scope": "Nineteen phrases checked on 17 Dec 2026 across Google Ads Keyword Planner (US, English) and the browser-tools keyword archive. Five high-demand front doors replace earlier 0–10/mo scenario phrases while keeping desktop-first CAD and manufacturing demand distinct from phone-first field estimates.",
+  "shared": "Each person arrives with one real job in hand — a supplier STEP file, a parts sheet, a shift count, or a customer quote — and needs an answer they can verify, save and bring back when the facts change, without creating an account first. If they adopt Bomcad later, the same part numbers, files and customer totals carry into their workspace.",
+  "split": "Separate CAD inspection and mesh conversion (desktop-heavy file work) from BOM batch costing (spreadsheet or quick interactive counts), shift OEE diagnostics (time and scrap breakdown), and electrical estimates (phone-first customer PDF). Do not force one landing screen to answer different first decisions.",
+  "rival": "FreeCAD, Autodesk Viewer, Meshy, Excel spreadsheets, Jobber estimate templates, and carbon estimate pads already cover pieces of these jobs. Beat them on zero-upload privacy, clear reversible edits, and clean customer or supplier handoffs.",
+  "groups": {
+    "Inspect and convert CAD": "Desktop-first engineers and makers opening a supplier STEP solid to verify clearances or export a print-ready STL locally.",
+    "Price and check a build": "Buyers and planners checking batch cost and net shortages after reserved stock from a parts list or quick inputs.",
+    "Measure shift efficiency": "Supervisors and small-shop owners separating availability, performance and quality losses on real production runs.",
+    "Quote a trade job": "Electricians on site preparing a clean itemized customer PDF and revising it cleanly when scope changes."
+  },
+  "outside": {
+    "bill of materials cost calculator": [
+      "Redirect",
+      "0–10/mo wording from an earlier scenario; test the broader 10–100/mo 'bill of materials calculator' front door first."
+    ],
+    "bill of materials software": [
+      "Hold",
+      "1K–10K/mo software-comparison query; requires workspace comparison proof once standalone BOM costing clears blind visits."
+    ],
+    "bom costing": [
+      "Hold",
+      "100–1K/mo query that mixes accounting rollup with quick batch estimates; test after the interactive BOM calculator clears desktop readers."
+    ],
+    "calculate oee online": [
+      "Hold",
+      "10–100/mo variant of 'oee calculator'; evaluate merging only after a standalone OEE instrument clears blind desktop visits."
+    ],
+    "convert step to stl": [
+      "Hold",
+      "100–1K/mo neighbor of 'step to stl'; keep separate until local STL export and mesh-tolerance controls ship on step-viewer."
+    ],
+    "convert step to stl online": [
+      "Hold",
+      "10–100/mo online-converter phrasing; test alongside 'step to stl' once direct browser export exists."
+    ],
+    "electrician quote template": [
+      "Hold",
+      "100–1K/mo close neighbor of 'electrician estimate template'; verify whether buyers expect firm pricing terms before sharing the same opening."
+    ],
+    "excel oee formula": [
+      "Pass",
+      "The searcher explicitly asks for spreadsheet cell formulas to paste into an existing workbook."
+    ],
+    "free electrician estimate template printable": [
+      "Redirect",
+      "0–10/mo long-tail phrase from an earlier phone visit; focus the front door on 'electrician estimate template' (100–1K/mo)."
+    ],
+    "free oee calculator": [
+      "Hold",
+      "10–100/mo price-sensitive variant; fold into testing once the standalone OEE tool exists."
+    ],
+    "oee calculator online": [
+      "Hold",
+      "10–100/mo variant of 'oee calculator'; verify whether visitors expect shift presets or live CSV upload first."
+    ],
+    "open step file locally": [
+      "Redirect",
+      "0–10/mo wording; 'step viewer online' (1K–10K/mo, 92% desktop) reaches far more buyers who still care about keeping CAD files off third-party servers."
+    ],
+    "step file viewer mac": [
+      "Hold",
+      "100–1K/mo Mac desktop installer query; keep separate for Bomcad for Mac once desktop signing and first-launch checks are paired."
+    ],
+    "step to stl freecad": [
+      "Pass",
+      "Explicit FreeCAD how-to query; belongs to FreeCAD documentation, not a browser converter."
+    ]
+  },
+  "sources": "sources.json",
+  "terms": "terms.json"
+}

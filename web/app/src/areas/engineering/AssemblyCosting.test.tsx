@@ -62,7 +62,7 @@ it("reads Excel item codes and prices and keeps unknown stock distinct from zero
   fireEvent.click(screen.getByRole("button", { name: "Edit parts" }));
   const rows = screen.getByLabelText<HTMLTextAreaElement>("Parts with column headings");
   fireEvent.change(rows, { target: { value: rows.value.replace("0012", "0044").replace("13.5", "12.5") } });
-  fireEvent.click(screen.getByRole("button", { name: "Price batch" }));
+  fireEvent.click(screen.getByRole("button", { name: "Check batch" }));
   expect(screen.getByText("0044")).toBeVisible();
   expect(screen.getByRole("status")).toHaveTextContent("Materials$58.50");
 });
@@ -123,8 +123,61 @@ it("shows which stock is free and prices the missing parts first, including afte
   fireEvent.click(screen.getByRole("button", { name: "Edit parts" }));
   const rows = screen.getByLabelText<HTMLTextAreaElement>("Parts with column headings");
   fireEvent.change(rows, { target: { value: rows.value.replace("\t28\t6", "\t28\t4") } });
-  fireEvent.click(screen.getByRole("button", { name: "Price batch" }));
+  fireEvent.click(screen.getByRole("button", { name: "Check batch" }));
   expect(screen.getByRole("status")).toHaveTextContent("Cost to buy$7.05");
+});
+
+it("opens with an interactive starter kit whose batch, per-unit quantities and reserved-stock toggle recalculate live", () => {
+  render(<AssemblyCosting/>);
+  expect(screen.getByLabelText("Batch size")).toHaveValue("24");
+  expect(screen.getByRole("status")).toHaveTextContent("Materials$366.24Per unit$15.26Cost to buy$21.82Parts short3 of 6");
+
+  const protect = screen.getByLabelText("Protect reserved stock");
+  expect(protect).toBeChecked();
+  fireEvent.click(protect);
+  expect(screen.getByRole("status")).toHaveTextContent("Cost to buy$5.36Parts short2 of 6");
+  fireEvent.click(protect);
+  expect(screen.getByRole("status")).toHaveTextContent("Cost to buy$21.82Parts short3 of 6");
+
+  fireEvent.click(screen.getByRole("button", { name: "50" }));
+  expect(screen.getByLabelText("Batch size")).toHaveValue("50");
+  expect(screen.getByRole("status")).toHaveTextContent("Materials$763.00");
+
+  const wheelQty = screen.getByLabelText("Qty per unit for W-1420");
+  fireEvent.change(wheelQty, { target: { value: "2" } });
+  expect(screen.getByRole("status")).toHaveTextContent("Materials$1,155.50");
+});
+
+it("checks shortages on a quantities-only stock CSV without requiring unit prices, then saves and reopens the buy list", async () => {
+  const first = render(<AssemblyCosting/>);
+  select(new File([[
+    "Part number,Description,Qty per unit,On hand,Reserved",
+    "W-1420,Guide wheel,1,28,6",
+    "SP-1412,Spacer,1,19,0",
+    "BR-608,Bearing,2,54,6",
+  ].join("\n")], "Shop stock.csv"));
+  const size = await screen.findByLabelText("Batch size");
+  fireEvent.change(size, { target: { value: "24" } });
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByRole("status")).toHaveTextContent("Parts short2 of 3Can build now19Units to buy7");
+  expect(screen.getByRole("status")).not.toHaveTextContent("$");
+
+  fireEvent.click(screen.getByLabelText("Protect reserved stock"));
+  expect(screen.getByRole("status")).toHaveTextContent("Parts short1 of 3Can build now19Units to buy5");
+  fireEvent.click(screen.getByLabelText("Protect reserved stock"));
+
+  fireEvent.click(screen.getByRole("button", { name: "Save buy list" }));
+  const [blob, name] = vi.mocked(saveFile).mock.calls.at(-1)!;
+  expect(name).toBe("Shop stock - buy list for 24.csv");
+  const saved = new File([blob], name);
+  const { rows } = await readTableFile(saved);
+  expect(rows[0]).not.toContain("Unit cost (USD)");
+  first.unmount();
+
+  render(<AssemblyCosting/>);
+  select(saved);
+  expect(await screen.findByLabelText("Batch size")).toHaveValue("24");
+  expect(screen.getByRole("status")).toHaveTextContent("Parts short2 of 3Can build now19Units to buy7");
 });
 
 it("requires a choice between competing prices or reservation counts", () => {

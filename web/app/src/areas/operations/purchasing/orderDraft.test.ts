@@ -55,3 +55,14 @@ it("gives parts a supplier only when every part is usually bought from it", () =
   expect(ordersBySupplier({ ...start, supplier: "V-C" }, items)).toHaveLength(1);
   expect(shortageStart(JSON.stringify([{ part_id: "ENCL", shortfall: "2", plant_id: "P1" }]))?.plant).toBe("P1");
 });
+
+it("carries subcontract and foreign-currency exchange rate only where applicable", () => {
+  const draft = startingDraft({ plant: "P1", isSubcontract: true, fxRate: "1.085", lines: [
+    { item_id: "CAST", qty: 10, unit_cost: "45" },
+  ] }, true);
+  const foreign = orderRequest(draft, "V-DE", "US01", "EUR", "USD");
+  expect(foreign).toMatchObject({ is_subcontract: true, currency: "EUR", fx_rate_to_functional: "1.085" });
+  const domestic = orderRequest(draft, "V-US", "US01", "USD", "USD");
+  expect(domestic).toMatchObject({ is_subcontract: true, currency: "USD" });
+  expect(domestic).not.toHaveProperty("fx_rate_to_functional");
+});

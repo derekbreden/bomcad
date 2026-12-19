@@ -133,6 +133,63 @@
 .gs-made .gs-output-actions { margin-bottom: 0; }
 .gs-made .gs-saved-list { margin-top: 0; }
 .gs-row-problem { color: var(--err-ink); text-align: left; white-space: normal; font-size: inherit; }
+.gs-recovery-link {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+}
+.gs-customer-panel {
+  display: grid;
+  gap: 16px;
+  align-content: start;
+}
+.gs-customer-total {
+  display: grid;
+  gap: 4px;
+}
+.gs-customer-total .sq-total { margin: 0; }
+.gs-customer-label, .gs-customer-meta {
+  font-size: 13px;
+  color: var(--ink-secondary);
+}
+.gs-customer-actions, .gs-customer-docs, .gs-customer-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.gs-customer-actions .btn, .gs-customer-docs .btn { min-height: 40px; }
+.gs-customer-form {
+  display: grid;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line-default);
+}
+.gs-customer-accepted {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--line-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+}
+.gs-customer-accepted p { margin: 0; font-size: 13px; color: var(--ink-secondary); }
+.gs-customer-accepted-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--ok-ink, #067647);
+}
+.gs-customer-note { color: var(--ink-primary); }
+.gs-customer-footer {
+  padding-top: 12px;
+  border-top: 1px solid var(--line-default);
+}
+.gs-seller-switch {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  text-align: left;
+  white-space: normal;
+}
 
 @media (min-width: 641px) {
   .gs-sheet-rows td:first-child { width: 28px; }

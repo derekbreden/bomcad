@@ -90,6 +90,7 @@ export function PurchaseOrderTable({
           title: "Delivery",
           items: [
             { label: "Supplier", value: vendorName },
+            ...(po.is_subcontract ? [{ label: "Type", value: "Subcontract" }] : []),
             { label: "Ordered", value: po.order_date, mono: true },
             { label: "Needed by", value: requiredDate || "—", mono: true },
             ...(!confirmedDate && po.expected_date && po.expected_date !== requiredDate

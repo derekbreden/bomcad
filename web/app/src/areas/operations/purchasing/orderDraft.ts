@@ -24,6 +24,8 @@ export interface PurchaseOrderStart {
   supplier?: string;
   plant?: string;
   status?: "draft" | "issued";
+  isSubcontract?: boolean;
+  fxRate?: string;
   lines: StartingLine[];
 }
 
@@ -51,6 +53,8 @@ export interface OrderDraft {
   plantId: string;
   status: "draft" | "issued";
   neededBy: string;
+  isSubcontract: boolean;
+  fxRate: string;
   lines: DraftLine[];
 }
 
@@ -80,6 +84,7 @@ export function shownPrice(cost: string | number | undefined) {
 const decimalText = /^(\d+\.?\d{0,6}|\.\d{1,6})$/;
 export const validPrice = (text: string) => decimalText.test(text.trim());
 export const validQuantity = (text: string) => decimalText.test(text.trim()) && Number(text) > 0;
+export const validFxRate = validQuantity;
 
 /** The written form of a start: its parts, supplier and plant, needed by the earliest date any part is. */
 export function startingDraft(start: PurchaseOrderStart, canApprovePo: boolean): OrderDraft {
@@ -90,6 +95,8 @@ export function startingDraft(start: PurchaseOrderStart, canApprovePo: boolean):
     plantId: start.plant ?? "",
     status: canApprovePo ? (start.status ?? "issued") : "draft",
     neededBy: start.lines.map((line) => line.needed_by).filter(validDate).sort()[0] ?? todayIsoDate(7),
+    isSubcontract: Boolean(start.isSubcontract),
+    fxRate: start.fxRate ?? "",
     lines: start.lines.length
       ? start.lines.map((line) => ({
           ...blankLine(),
@@ -175,7 +182,13 @@ export function findSupplier(suppliers: VendorRecord[], typed: string) {
 
 /** What procurement is asked to record when a draft is placed with this supplier. Lines with no
  * part and no description are left off; a supplier's latest promised date is the expected delivery. */
-export function orderRequest(draft: OrderDraft, vendorId: string, company: string, currency: string) {
+export function orderRequest(
+  draft: OrderDraft,
+  vendorId: string,
+  company: string,
+  currency: string,
+  functionalCurrency?: string,
+) {
   const lines = draft.lines
     .filter((line) => line.item_id.trim() || line.description.trim())
     .map((line, index) => {
@@ -199,6 +212,8 @@ export function orderRequest(draft: OrderDraft, vendorId: string, company: strin
     });
   const promised = lines.map((line) => line.vendor_promise_date).filter(validDate).sort().pop();
   const expected = promised ?? (validDate(draft.neededBy) ? draft.neededBy : undefined);
+  const foreign = Boolean(functionalCurrency && currency.trim().toUpperCase() !== functionalCurrency.trim().toUpperCase());
+  const fxRate = foreign && draft.fxRate.trim() ? draft.fxRate.trim() : undefined;
   return {
     ...(draft.id.trim() ? { id: draft.id.trim() } : {}),
     company,
@@ -208,7 +223,8 @@ export function orderRequest(draft: OrderDraft, vendorId: string, company: strin
     ...(expected ? { expected_date: expected } : {}),
     ...(validDate(draft.neededBy) ? { required_date: draft.neededBy } : {}),
     currency,
-    is_subcontract: false,
+    ...(fxRate ? { fx_rate_to_functional: fxRate } : {}),
+    is_subcontract: draft.isSubcontract,
     status: draft.status,
     lines,
   };

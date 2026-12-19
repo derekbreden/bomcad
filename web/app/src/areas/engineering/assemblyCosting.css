@@ -19,6 +19,70 @@
   font-weight: 400;
 }
 .assembly-costing details [role=alert] { margin-bottom: 10px; }
+.assembly-kit-label {
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+.assembly-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px 24px;
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--line-default);
+}
+.assembly-batch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px 14px;
+}
+.assembly-batch .field { width: 6.5rem; }
+.assembly-presets {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+}
+.assembly-preset {
+  appearance: none;
+  border: 1px solid var(--line-default);
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: 999px;
+  min-width: 38px;
+  min-height: 36px;
+  padding: 0 11px;
+  font: inherit;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.assembly-preset:hover {
+  border-color: var(--text-primary);
+  color: var(--text-primary);
+}
+.assembly-preset.is-active {
+  background: var(--text-primary);
+  border-color: var(--text-primary);
+  color: var(--bg-canvas, #fff);
+  font-weight: 600;
+}
+.assembly-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  font-size: 13px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.assembly-toggle input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent, var(--text-primary));
+  cursor: pointer;
+}
 .assembly-totals, .assembly-totals [role=status] {
   display: flex;
   flex-wrap: wrap;
@@ -32,9 +96,32 @@
   padding-block: 1rem;
   border-block: 1px solid var(--line-default);
 }
-.assembly-totals .field { width: 6.5rem; }
 .assembly-totals [role=status] { flex: 1; }
-.assembly-totals strong { display: block; font-size: 1.2rem; }
+.assembly-totals strong { display: block; font-size: 1.35rem; letter-spacing: -0.01em; }
+.assembly-part-rate {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.assembly-qty-input {
+  width: 3.8rem;
+  padding: 2px 6px;
+  border: 1px solid var(--line-default);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.assembly-qty-input:focus {
+  outline: 2px solid var(--accent, currentColor);
+  outline-offset: 1px;
+}
+.assembly-row-short td:last-child strong {
+  color: var(--err-ink, #b42318);
+}
 .assembly-costing table :is(th, td):not(:first-child) { text-align: right; }
 .assembly-costing td:last-child span {
   width: max-content;
@@ -47,6 +134,7 @@
   .assembly-totals { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   .assembly-totals [role=status] { display: contents; }
   .assembly-totals .btn { grid-column: 1 / -1; }
+  .assembly-preset { min-height: 40px; }
   .opening-sheet.assembly-costing table { display: table; }
   .assembly-costing table thead { display: table-header-group; }
   .assembly-costing table tbody { display: table-row-group; }

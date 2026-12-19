@@ -1,7 +1,7 @@
 import { salesCopyStem, type SalesCustomerCopy } from "../SalesCustomerCopy";
 import { formatMoney } from "../../../lib/format";
 import { postalLines } from "../../../lib/postalAddress";
-import { workLink } from "../../../kept/link";
+import { customerWorkLink, workLink } from "../../../kept/link";
 import { workAt } from "../../../kept/work";
 import { formatSalesAmount, guestSaleTotals, salesKind, type GuestSalesRecord, type GuestSalesRevision } from "./guestSalesRecord";
 
@@ -31,11 +31,13 @@ export function guestCustomerCopy(record: GuestSalesRecord, revision: GuestSales
   };
 }
 
-/** The paper of one revision: the record as it stood then, its customer copy with the link its code carries, and its file name. */
+/** The paper of one revision: the record as it stood then, its customer copy with its customer link, the seller's recovery link, and its file name. */
 export async function salesPaper(record: GuestSalesRecord, revision: GuestSalesRevision) {
   const work = workAt(record, revision.revision);
-  const copy = guestCustomerCopy(record, revision, await workLink(salesKind(record.kind), work));
-  return { work, copy, filename: salesCopyStem(copy.customer, copy.job, copy.number, copy.revision) + ".pdf" };
+  const kind = salesKind(record.kind);
+  const [customerLink, recoveryLink] = await Promise.all([customerWorkLink(kind, work), workLink(kind, work)]);
+  const copy = guestCustomerCopy(record, revision, customerLink);
+  return { work, copy, customerLink, recoveryLink, filename: salesCopyStem(copy.customer, copy.job, copy.number, copy.revision) + ".pdf" };
 }
 
 /** The paper as a PDF that carries its record. */

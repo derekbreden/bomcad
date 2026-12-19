@@ -355,6 +355,105 @@ test("A file chooser offers each held file its input accepts and keeps same-name
   assert.match((await chooser.browse()).body, /<span aria-disabled="true">Garage &amp; workshop\.pdf<small>Saved 1 of 2/);
 });
 
+test("A desktop preview file chooser offers saved and brought files and returns to the app", async t => {
+  const room = studyRoom(t, { inApp: true, build: { mode: "Preview" } });
+  const site = new URL(origin).origin;
+  const previewOrigin = "http://127.0.0.1:41121";
+  const frame = {};
+  const previewPage = Object.assign(new EventEmitter(), {
+    url: () => previewOrigin + "/#books/money-in", isClosed: () => false, mainFrame: () => frame,
+  });
+  const supplied = [];
+  let respond;
+  let destination;
+  let closed = false;
+  const browserPage = { url: () => origin + "quoting-software/" };
+  room.page = browserPage;
+  room.desktop = {
+    page: previewPage,
+    context: {
+      newPage: async () => ({
+        route: (_, handler) => { respond = handler; },
+        goto: url => { destination = url; },
+        close: async () => { closed = true; },
+        mainFrame: () => frame,
+      }),
+    },
+  };
+  await room.keepDownload(downloaded("Nell estimate.pdf", "blob:" + site + "/estimate", "%PDF-1.7 Nell"), site);
+  room.watchFileChooser(previewPage, previewOrigin, true);
+
+  previewPage.emit("filechooser", {
+    element: () => ({ ownerFrame: async () => frame, evaluate: async read =>
+      read({ isConnected: true, type: "file", accept: "application/pdf,.pdf,.bomcad.json", webkitdirectory: false, hasAttribute: () => false }) }),
+    setFiles: async file => { supplied.push(file); },
+  });
+  await room.showFilePicker();
+  assert.equal(room.documentLimit, undefined);
+  assert.equal(room.inPicker, true);
+  assert.equal(room.page, browserPage);
+
+  const page = (await respond({ request: () => ({ method: () => "GET", url: () => destination,
+    isNavigationRequest: () => true, frame: () => frame }), fulfill: response => response })).body;
+  assert.match(page, /<a href="[^"]+">Nell estimate\.pdf<\/a>/);
+
+  await room.act("switch");
+  assert.equal(room.notice, "Cancel the file chooser to return to the app.");
+  assert.equal(room.inApp, true);
+
+  await room.act("choose Nell estimate.pdf");
+  await room.finishFilePicker();
+  assert.equal(closed, true);
+  assert.equal(room.inPicker, false);
+  assert.equal(room.inApp, true);
+  assert.equal(room.page, browserPage);
+  assert.equal(room.desktop.page, previewPage);
+  assert.equal(room.notice, "Selected Nell estimate.pdf");
+  assert.deepEqual(supplied, [{ name: "Nell estimate.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.7 Nell") }]);
+});
+
+test("Desktop preview carries a saved file through Study Files in Chrome", { skip: process.platform !== "darwin" }, async t => {
+  const { createServer } = await import("node:http");
+  const { once } = await import("node:events");
+  const server = createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(`<!doctype html><input id="f" type="file" accept=".pdf,.bomcad.json" style="width:240px;height:60px"><p id="out"></p>
+      <script>f.onchange = async () => { const file = f.files[0]; out.textContent = file.name + ":" + await file.text(); };</script>`);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  const previewOrigin = "http://127.0.0.1:" + server.address().port;
+
+  const room = newRoom(t, { searchCaptures: [{ query: "estimate", list: [] }] });
+  mkdirSync(room.site);
+  writeFileSync(join(room.site, "index.html"), "<p>Site</p>");
+  try {
+    await room.start({ query: "estimate" });
+    room.phone = false;
+    room.build = { mode: "Preview" };
+    await room.keepDownload(downloaded("Saved estimate.bomcad.json", "blob:" + new URL(origin).origin + "/est", '{"ok":true}'), new URL(origin).origin);
+    const context = await room.context.browser().newContext({ viewport: { width: 1440, height: 920 } });
+    await context.route("**/*", route => new URL(route.request().url()).origin === previewOrigin ? route.continue() : route.abort());
+    const page = await context.newPage();
+    room.desktop = { context, page, close: async () => { await page.close(); } };
+    room.watchFileChooser(page, previewOrigin, true);
+    await page.goto(previewOrigin + "/", { waitUntil: "domcontentloaded" });
+    room.inApp = true;
+
+    const opened = await room.turn(["click 40 30"], "Pick file");
+    assert.equal(opened.frame.filePicker, true);
+    assert.equal(opened.frame.documentLimit, undefined);
+    const picked = await room.turn(["choose Saved estimate.bomcad.json"], "Select saved file");
+    assert.equal(picked.frame.filePicker, undefined);
+    assert.equal(picked.frame.surface, "Preview");
+    assert.equal(picked.frame.notice, "Selected Saved estimate.bomcad.json");
+    assert.equal(await page.locator("#out").textContent(), 'Saved estimate.bomcad.json:{"ok":true}');
+  } finally {
+    await room.close();
+  }
+});
+
 test("An accept list admits a file by its extension or type, as the browser reads it", () => {
   for (const [accept, name, admitted] of [
     ["", "Garage estimate.pdf", true],
@@ -529,6 +628,23 @@ test("First customers ads share the same search and preserve competitors and pos
   assert.notEqual(b.list[1].title, a.list[0].title);
   assert.deepEqual(b.list, [other, { ...a.list[0], title: b.list[1].title }]);
   assert.throws(() => study([...args, "C"]), /--ad/);
+});
+
+test("High-demand scenarios load with desktop defaults for STEP and BOM work", () => {
+  const step = study(["Max", "--scenario", "step-viewer-online", "--live-search", "Chrome"]);
+  assert.equal(step.phone, false);
+  assert.equal(step.intent.query, "step viewer online");
+  assert.deepEqual(step.brought.files.map(f => f.name), ["MC-17.step"]);
+  for (const [person, key, query] of [
+    ["Max", "step-to-stl", "step to stl"],
+    ["Shari", "oee-calculator", "oee calculator"],
+    ["Ray", "electrician-estimate", "electrician estimate template"],
+    ["Austin", "bom-calculator", "bill of materials calculator"],
+  ]) {
+    const plan = study([person, "--scenario", key, "--live-search", "Chrome"]);
+    assert.equal(plan.intent.query, query);
+    assert(plan.intent.enough.length > 20);
+  }
 });
 
 test("Returning from a paid visit carries the work and the stop while a repeat keeps the search", async t => {

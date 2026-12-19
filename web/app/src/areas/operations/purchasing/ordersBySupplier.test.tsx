@@ -21,6 +21,7 @@ const parts = [part("ENCL", "Enclosure", "V-ALPHA"), part("BOARD", "Main board",
 const suppliers = [
   { id: "V-ALPHA", company: "US01", code: "V-ALPHA", name: "Alpha Enclosures", currency: "USD" },
   { id: "V-BETA", company: "US01", code: "V-BETA", name: "Beta Boards", currency: "USD" },
+  { id: "V-EURO", company: "US01", code: "V-EURO", name: "Stuttgart Anodize GmbH", currency: "EUR", is_subcontractor: true },
 ];
 
 /** A workspace that knows the three parts and two suppliers, and records what is written. */
@@ -96,4 +97,33 @@ it("leaves the supplier to the person when the parts' usual suppliers differ", a
   await waitFor(() => expect(drawer.getByDisplayValue("Main board")).toBeInTheDocument());
   expect(drawer.getByLabelText("Supplier")).toHaveValue("");
   await waitFor(() => expect(drawer.getByLabelText("Supplier")).toHaveFocus());
+});
+
+it("shows the Subcontract toggle and foreign-currency exchange rate only when applicable", async () => {
+  const writes = workspace();
+  renderLive("valves", "enterprise_mfg", <NewPurchaseOrder onClose={() => undefined} start={{ plant: "P100", lines: [
+    { item_id: "ENCL", qty: 5, unit_cost: "20" },
+  ] }} />, { capabilities: buyer });
+  const drawer = within(await screen.findByTestId("new-po-modal"));
+  await waitFor(() => expect(drawer.getByLabelText("Supplier")).toHaveValue("Alpha Enclosures"));
+  expect(drawer.queryByTestId("po-fx-rate-input")).toBeNull();
+  expect(drawer.queryByText(/landed cost/i)).toBeNull();
+  const subToggle = drawer.getByTestId("po-subcontract-toggle");
+  expect(subToggle).not.toBeChecked();
+
+  fireEvent.change(drawer.getByLabelText("Supplier"), { target: { value: "Stuttgart Anodize GmbH" } });
+  expect(subToggle).toBeChecked();
+  const fxInput = await drawer.findByTestId("po-fx-rate-input");
+  fireEvent.change(fxInput, { target: { value: "1.12" } });
+  expect(drawer.getByText(/\$112\.00 USD/)).toBeVisible();
+
+  fireEvent.click(drawer.getByTestId("submit-new-po-btn"));
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0].body).toMatchObject({
+    vendor_id: "V-EURO",
+    currency: "EUR",
+    fx_rate_to_functional: "1.12",
+    is_subcontract: true,
+  });
+  expect(writes[0].body).not.toHaveProperty("landed_cost_charges");
 });

@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
-import { workLink } from "../../../kept/link";
+import { customerWorkLink, isCustomerWorkLink, workLink } from "../../../kept/link";
 import * as pdf from "../../../kept/pdf";
 import { keptWorkOf } from "../../../kept/store";
 import { newWork, workFile } from "../../../kept/work";
@@ -127,6 +127,64 @@ it("shows a shared link the way its recipient reads it and keeps it to revise", 
   expect((await keptWorkOf(estimates))[0]).toEqual(record);
   fireEvent.click(screen.getByRole("button", { name: "Revise estimate" }));
   expect(screen.getByLabelText("Customer")).toHaveValue("Dana Whitfield");
+});
+
+it("opens a customer share link in a calm customer view without seller edit tools, while keeping the seller recovery link", async () => {
+  const blank = newGuestSale("estimate");
+  const record = reviewGuestSale({ ...blank, draft: { ...blank.draft, seller: "Ray's Electric", customer: "Dana Whitfield",
+    job: "Garage subpanel", lines: [{ description: "Install 60 A subpanel", quantity: "1", unit: "ea", unitPrice: "1190" }] } });
+  const link = await customerWorkLink(estimates, record);
+  expect(isCustomerWorkLink(link)).toBe(true);
+  const writeText = vi.fn<(text: string) => Promise<void>>(async () => undefined);
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+
+  const onCustomerView = vi.fn();
+  window.history.replaceState(null, "", "/quoting-software/" + new URL(link).hash);
+  render(<GuestSales kind="estimate" onCustomerView={onCustomerView} />);
+  const copy = await screen.findByRole("article", { name: "Customer estimate" });
+  expect(copy).toHaveTextContent("Ray's Electric");
+  expect(copy).toHaveTextContent("Garage subpanel");
+  expect(copy).toHaveTextContent("$1,190.00");
+  await waitFor(() => expect(screen.getByRole("button", { name: "Download PDF" })).toBeEnabled());
+  expect(onCustomerView).toHaveBeenCalledWith(true, "Estimate from Ray's Electric");
+  expect(screen.queryByRole("button", { name: /Revise estimate/i })).toBeNull();
+  expect(screen.queryByRole("button", { name: /Make invoice/i })).toBeNull();
+  expect(screen.queryByRole("button", { name: /Saved estimates/i })).toBeNull();
+  expect(screen.queryByText("Open in your workspace")).toBeNull();
+  expect(await keptWorkOf(estimates)).toHaveLength(0);
+
+  fireEvent.click(screen.getByRole("button", { name: /Ask a question/i }));
+  fireEvent.change(screen.getByLabelText(/Question for Ray's Electric/), { target: { value: "Does this include the permit?" } });
+  fireEvent.click(screen.getByRole("button", { name: /Copy question/i }));
+  await waitFor(() => expect(writeText).toHaveBeenCalledWith(expect.stringContaining("Does this include the permit?")));
+  fireEvent.click(screen.getByRole("button", { name: "Close" }));
+
+  fireEvent.click(screen.getByRole("button", { name: /Accept estimate/i }));
+  fireEvent.change(screen.getByLabelText(/Note for Ray's Electric/), { target: { value: "Thursday morning works" } });
+  fireEvent.click(screen.getByRole("button", { name: "Confirm acceptance" }));
+  expect(screen.getByRole("status")).toHaveTextContent("Estimate accepted");
+  expect(screen.getByRole("status")).toHaveTextContent("Dana Whitfield");
+  expect(screen.getByRole("status")).toHaveTextContent("Thursday morning works");
+  fireEvent.click(screen.getByRole("button", { name: /Copy reply for Ray's Electric/i }));
+  await waitFor(() => expect(writeText).toHaveBeenLastCalledWith(expect.stringContaining("I accept Estimate")));
+
+  fireEvent.click(screen.getByRole("button", { name: /Open seller copy/i }));
+  expect(await screen.findByRole("button", { name: "Revise estimate" })).toBeVisible();
+  expect(screen.getByRole("button", { name: /Make invoice/i })).toBeVisible();
+  expect(onCustomerView).toHaveBeenLastCalledWith(false);
+
+  const customerCopyBtn = await screen.findByRole("button", { name: /Copy customer link/i });
+  await waitFor(() => expect(customerCopyBtn).toBeEnabled());
+  fireEvent.click(customerCopyBtn);
+  await waitFor(() => expect(isCustomerWorkLink(String(writeText.mock.calls.at(-1)?.[0] ?? ""))).toBe(true));
+
+  const recoveryBtn = await screen.findByRole("button", { name: /Copy recovery link/i });
+  fireEvent.click(recoveryBtn);
+  await waitFor(() => {
+    const copied = String(writeText.mock.calls.at(-1)?.[0] ?? "");
+    expect(copied).toContain("#work=");
+    expect(isCustomerWorkLink(copied)).toBe(false);
+  });
 });
 
 it("opens an estimate from a chosen file and says so when a file holds none", async () => {

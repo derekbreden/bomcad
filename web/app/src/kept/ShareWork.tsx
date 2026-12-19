@@ -12,13 +12,14 @@ const sharesBySheet = () => typeof navigator.share === "function" && window.matc
  * computer, and the code shown large for someone in the room. Work nobody in the room could open
  * on a phone, such as a fit check whose model stays on a computer, shares its link alone.
  */
-export function ShareWork({ link, title, subtitle, noun, code: offersCode = true, codeOpen, onCodeOpen }: {
+export function ShareWork({ link, title, subtitle, noun, code: offersCode = true, labels, codeOpen, onCodeOpen }: {
   link?: string;
   /** What the person calls this work, such as the job. */
   title: string;
   subtitle?: string;
   noun: string;
   code?: boolean;
+  labels?: { share: string; copy: string; copied: string };
   codeOpen: boolean;
   onCodeOpen: (open: boolean) => void;
 }) {
@@ -26,6 +27,7 @@ export function ShareWork({ link, title, subtitle, noun, code: offersCode = true
   const [manual, setManual] = useState(false);
   const sheet = sharesBySheet();
   const code = link && offersCode ? qrCode(link) : undefined;
+  const text = labels ?? { share: "Share link", copy: "Copy link", copied: "Link copied" };
   useEffect(() => {
     setCopied(false);
     setManual(false);
@@ -50,7 +52,7 @@ export function ShareWork({ link, title, subtitle, noun, code: offersCode = true
     }
   };
   const action = <button type="button" className="btn" disabled={!link} onClick={() => void share()}>
-    {sheet ? <><Share2 size={15} /> Share link</> : copied ? <><Check size={15} /> Link copied</> : <><Link2 size={15} /> Copy link</>}
+    {sheet ? <><Share2 size={15} /> {text.share}</> : copied ? <><Check size={15} /> {text.copied}</> : <><Link2 size={15} /> {text.copy}</>}
   </button>;
 
   return <>

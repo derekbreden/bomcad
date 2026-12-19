@@ -3,21 +3,23 @@ import { saveFile } from "../../../kept/save";
 import { printDocument } from "../../../lib/printDocument";
 import { salesCopyHtml, salesCopyStem, type SalesCustomerCopy } from "../SalesCustomerCopy";
 
-export function CustomerPdfActions({ file, failed, copies, onIssue }: {
+export function CustomerPdfActions({ file, failed, copies, primary = true, onIssue }: {
   file?: File;
   failed?: boolean;
   copies?: SalesCustomerCopy[];
+  primary?: boolean;
   onIssue: (message: string) => void;
 }) {
   const count = copies?.length ?? 0;
   const share = file && typeof navigator.share === "function" && navigator.canShare?.({ files: [file] });
+  const downloadClass = primary ? "btn btn-primary" : "btn";
   return <>
-    {file ? <button type="button" className="btn btn-primary" onClick={() => {
+    {file ? <button type="button" className={downloadClass} onClick={() => {
       onIssue("");
       void saveFile(file, file.name);
     }}>
       <Download size={15} /> {count > 1 ? `Download all ${count} as PDF` : "Download PDF"}
-    </button> : !failed && <button type="button" className="btn btn-primary" disabled>Preparing PDF…</button>}
+    </button> : !failed && <button type="button" className={downloadClass} disabled>Preparing PDF…</button>}
     {share && <button type="button" className="btn" onClick={async () => {
       onIssue("");
       try {

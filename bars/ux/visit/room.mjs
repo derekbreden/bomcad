@@ -152,16 +152,25 @@ export class Room {
   watch(page) {
     this.page = page;
     this.watchDownloads(page, siteOrigin);
-    page.on("filechooser", chooser => {
-      const url = page.url();
-      if (page === this.page && !this.inApp && new URL(url).origin === siteOrigin) {
-        this.fileRequest = { chooser, source: page, url };
-      }
-    });
+    this.watchFileChooser(page, siteOrigin, false);
     page.on("dialog", async dialog => {
       this.notice = "Dialog dismissed · " + dialog.message();
       await dialog.dismiss();
     });
+  }
+
+  watchFileChooser(page, sourceOrigin, inApp = false) {
+    page.on("filechooser", chooser => {
+      const url = page.url();
+      const active = inApp ? this.inApp && this.desktop?.page === page : !this.inApp && page === this.page;
+      if (active && new URL(url).origin === sourceOrigin) {
+        this.fileRequest = { chooser, source: page, url, inApp };
+      }
+    });
+  }
+
+  get inPicker() {
+    return Boolean(this.filePicker && (this.filePicker.inApp ? this.inApp : this.filePicker.view === this.page));
   }
 
   watchDownloads(page, sourceOrigin) {
@@ -195,7 +204,8 @@ export class Room {
     const request = this.fileRequest;
     this.fileRequest = undefined;
     const input = await fileInput(request);
-    if (!input || request.source !== this.page || this.inApp) {
+    const active = request.inApp ? this.inApp && request.source === this.desktop?.page : !this.inApp && request.source === this.page;
+    if (!input || !active) {
       this.notice = this.documentLimit = "This file chooser is outside the study.";
       return;
     }
@@ -204,7 +214,7 @@ export class Room {
       return;
     }
     const choices = fileChoices(this.files, input.accept);
-    const view = await this.context.newPage();
+    const view = await (request.inApp ? this.desktop.context : this.context).newPage();
     this.filePicker = { ...request, view, choices };
     await showFiles(this.filePicker);
     if (![...choices.values()].some(file => file.accepted)) {
@@ -233,7 +243,9 @@ export class Room {
     }
     this.filePicker = undefined;
     await picker.view.close();
-    this.page = picker.source.isClosed() ? this.context.pages().at(-1) ?? await this.context.newPage() : picker.source;
+    if (!picker.inApp) {
+      this.page = picker.source.isClosed() ? this.context.pages().at(-1) ?? await this.context.newPage() : picker.source;
+    }
   }
 
   get localDownload() {
@@ -318,7 +330,7 @@ export class Room {
     const [op, ...rest] = action.split(" ");
     const value = rest.join(" ");
     const picker = this.filePicker;
-    if (picker && picker.view === this.page) {
+    if (this.inPicker) {
       if (op === "choose") {
         const file = picker.choices.get(value);
         if (file?.accepted) picker.choice = value;
@@ -331,7 +343,8 @@ export class Room {
         return;
       }
       if (["open", "search", "switch", "relaunch"].includes(op)) {
-        this.notice = "Cancel the file chooser to return to the browser.";
+        this.notice = picker.inApp ? "Cancel the file chooser to return to the app."
+          : "Cancel the file chooser to return to the browser.";
         return;
       }
     }
@@ -372,11 +385,7 @@ export class Room {
         try {
           await this.desktop.launch(this.context.browser(), (page, source) => {
             this.watchDownloads(page, source);
-            page.on("filechooser", () => {
-              if (this.inApp && this.desktop.page === page) {
-                this.notice = this.documentLimit = "File selection in the desktop preview is outside the study.";
-              }
-            });
+            this.watchFileChooser(page, source, true);
           });
         } catch (error) {
           await this.desktop.close();
@@ -420,12 +429,12 @@ export class Room {
     else if (op === "key" && /^([a-zA-Z0-9]|Enter|Tab|Escape|SelectAll|Backspace|Space|Arrow(Up|Down|Left|Right))$/.test(value))
       step = { key: value };
     else throw Error("Unknown input. Use coordinates on this screen.");
-    if (this.inApp && !this.desktop.page) {
+    if (!this.inPicker && this.inApp && !this.desktop.page) {
       const message = await this.desktop.send(step);
       if (message !== "ok") this.notice = message;
       return;
     }
-    const p = this.inApp ? this.desktop.page : this.page;
+    const p = this.inPicker ? this.filePicker.view : this.inApp ? this.desktop.page : this.page;
     if (step.click) {
       if (this.phone) await p.touchscreen.tap(a, b);
       else await p.mouse.click(a, b);
@@ -445,17 +454,19 @@ export class Room {
 
   async inputs(actions) {
     const used = [];
-    const page = this.page;
-    const initial = page.url();
-    const turn = !this.inApp && actions.length > 1 && initial.startsWith(origin)
+    const active = () => this.inPicker ? this.filePicker.view : this.inApp ? this.desktop?.page : this.page;
+    const page = active();
+    const initial = page?.url();
+    const turn = !this.inApp && !this.inPicker && actions.length > 1 && initial?.startsWith(origin)
       ? await page.evaluateHandle(watchForm) : undefined;
     try {
       for (const action of actions) {
         if (turn && !await turn.evaluate(input => input.active()).catch(() => false)) break;
         await this.act(action);
         used.push(action.startsWith("type ") ? "type" : action);
+        const current = active();
         if (this.left || this.pending || this.pendingStatic || this.documentLimit || this.fileRequest || this.filePicker?.choice !== undefined ||
-          this.page !== page || (!turn && page.url() !== initial) || /^(open |switch|relaunch|back|search )/.test(action)) break;
+          current !== page || (!turn && current?.url() !== initial) || /^(open |switch|relaunch|back|search )/.test(action)) break;
       }
     } finally {
       if (turn) {
@@ -488,13 +499,13 @@ export class Room {
       await this.pending;
       this.pending = null;
     }
-    if (this.filePicker?.choice !== undefined && this.filePicker.view === this.page) {
+    if (this.filePicker?.choice !== undefined && this.inPicker) {
       await this.finishFilePicker();
-      await wait(170);
+      await wait(this.inApp ? 300 : 170);
     }
     if (this.fileRequest) await this.showFilePicker();
+    const inPicker = this.inPicker;
     const url = this.inApp ? "" : this.page.url();
-    const inPicker = this.filePicker?.view === this.page;
     const source = inPicker ? this.filePicker.url : url;
     const pdf = !this.inApp && isPdfViewer(this.page);
     if (pdf && !await pdfReady(this.page)) {
@@ -502,8 +513,9 @@ export class Room {
     }
     const surface = this.inApp ? this.build.mode : url.startsWith(search) ? "Search" :
       source.startsWith(origin + "try/") ? "Trial" : pdf || source.startsWith(fileHost) ? "Document" : "Site";
-    const data = this.inApp && !this.desktop.page ? Buffer.from(await this.desktop.send({ look: true }), "base64")
-      : await (this.inApp ? this.desktop.page : this.page).screenshot({ type: "png", timeout: 5000 });
+    const screen = inPicker ? this.filePicker.view : this.inApp ? this.desktop.page : this.page;
+    const data = !inPicker && this.inApp && !this.desktop.page ? Buffer.from(await this.desktop.send({ look: true }), "base64")
+      : await screen.screenshot({ type: "png", timeout: 5000 });
     if (data.toString("ascii", 1, 4) !== "PNG") throw Error("No screenshot returned.");
     const id = this.state.frames.length + 1;
     const frame = { id, surface, url, file: id + ".png", notice: this.notice, documentLimit: this.documentLimit,

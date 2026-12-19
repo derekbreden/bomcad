@@ -76,7 +76,7 @@ side by side and link to the earlier pictures, so keep the evidence directories 
   `open NAME` displays one of the reader's HTML, PDF, CSV, TSV or plain-text files in a separate study
   tab, with HTML scripts blocked. `open link` follows a link someone sent them in a new tab.
   The study PDF viewer displays pages for reading with no live document controls. When a
-  page on the site opens a file chooser, Study Files lists every file the reader holds under
+  page on the site or in the desktop preview opens a file chooser, Study Files lists every file the reader holds under
   the place they keep it. Those the input accepts, by extension or type, can be chosen. The
   rest are greyed out, as on the device. When names repeat, tap the copy you want using the
   save order and time. A phone's camera input and folder choosers are outside the study.

@@ -1,0 +1,117 @@
+[
+  {
+    "id": "step-viewer",
+    "words": "step viewer online",
+    "group": "Inspect and convert CAD",
+    "need": "Open a supplier STEP assembly on my desktop right now, check outside dimensions and inside clearance, and share the measurement without uploading proprietary CAD files.",
+    "alternative": "I may need a permanent desktop CAD editor or a quick screenshot for a non-technical buyer.",
+    "promise": "Drop or open a local STEP file on desktop, turn it in 3D, measure faces or edges in mm or inches, and keep a revision-tied measurement note.",
+    "scan": [
+      "Desktop header shows Bomcad home, All workflows and Feedback above 'STEP viewer' and the single-line summary.",
+      "Public workflow container mounts the local 3D viewport and file chooser once built assets load.",
+      "Footer links directly to Bomcad CAD, Download Bomcad and Privacy."
+    ],
+    "change": "Open a supplier clip (MC-17.step), switch from millimeters to inches and measure the inner opening between parallel faces instead of only the outer bounding box.",
+    "leave": "Export or share the measurement report tied to the file digest. Reopen with a revised clip saved under the same filename and verify the report flags the changed revision.",
+    "swap": "Try the 'step to stl' ad here. Viewing and measuring works, but the current checkpoint does not export an STL mesh yet.",
+    "next": "Run desktop-width competing-SERP blind visits on the exact 'step viewer online' query (92% desktop demand) and add explicit face-to-face clearance verification tied to file revision.",
+    "observations": [
+      [
+        "Phone visit on sibling query · Max-0yIeKd",
+        "Opened supplier STEP locally and read 109.00 × 52.13 × 33.50 mm, but hit Mac/Windows download links on a phone screen. Confirmed why this front door must be designed and tested desktop-first."
+      ],
+      [
+        "Inside-gap failure · Max-vUMwYJ",
+        "Selected the whole clip on phone instead of inner walls; PDF export showed only 'Overall size' without the measured 18.25 mm gap, causing Max to leave and email the supplier."
+      ]
+    ]
+  },
+  {
+    "id": "oee",
+    "words": "oee calculator",
+    "group": "Measure shift efficiency",
+    "need": "Enter shift length, planned stops, downtime, ideal cycle time, total pieces and scrap to see Availability × Performance × Quality and where the shift actually lost output.",
+    "alternative": "I might want an Excel template to track daily OEE across multiple shifts over a month.",
+    "promise": "Calculate Availability, Performance and Quality cleanly without conflating planned stops with breakdowns, and show which loss cost the most good parts.",
+    "scan": [
+      "Current checkpoint opens Production planning ('What will hold up the next build?') rather than a standalone OEE calculator.",
+      "Page walks through Midwest Hydraulic Controls MRP supply and demand screenshots.",
+      "No interactive shift OEE inputs exist on the current page — this marks the exact checkpoint gap before the standalone OEE instrument is built."
+    ],
+    "change": "Move 30 minutes from planned lunch into unplanned machine breakdown on an 8-hour shift. Planned production time must rise while Availability falls, leaving ideal cycle time intact.",
+    "leave": "Save the shift summary and carry the downtime and scrap breakdown into a Bomcad work center or shop traveler without re-typing the numbers.",
+    "swap": "Try the 'bill of materials calculator' ad here. Supply planning mentions shortages, not shift OEE math.",
+    "next": "Build a dedicated standalone OEE instrument with explicit planned-vs-unplanned stops and capture live desktop Google results for 'oee calculator' before running blind visits."
+  },
+  {
+    "id": "electrician-estimate",
+    "words": "electrician estimate template",
+    "group": "Quote a trade job",
+    "need": "Price labor hours and materials on my phone on site, hand the homeowner a clean itemized PDF, and revise the estimate cleanly if they add an outlet next week.",
+    "alternative": "I only want a blank printable sheet to fill in with a pen in the van, or a full dispatch app like Jobber.",
+    "promise": "Enter customer, labor and materials in the browser with no sign-up, download a named customer PDF, and reopen the editable estimate later.",
+    "scan": [
+      "Top bar shows Bomcad mark, All workflows and Feedback above 'Electrical estimate' and its two-sentence summary.",
+      "Workflow container opens the phone-friendly labor and materials editor with customer PDF download.",
+      "Evidence guide ('docs/electrical-estimate-and-invoice/') shows the $665.20 garage lighting example side by side as estimate and invoice."
+    ],
+    "change": "Start with 4 hours at $95 and $165 of materials ($545). Reopen the saved estimate a week later and add 2 hours ($190) plus $140 of parts while keeping the original lines intact.",
+    "leave": "Download the named customer PDF and verify the homeowner sees only the clean customer copy — never the seller's editor or private notes — and can be converted to an invoice after completion.",
+    "swap": "Try a generic invoice-maker ad here. A blank invoice commits too early when the homeowner only asked for an estimate.",
+    "next": "Recapture competing Google results on exact 'electrician estimate template', test customer-facing share links ('Through the customer's hands'), and verify finding and printing the PDF on a physical phone.",
+    "observations": [
+      [
+        "Phone visit on sibling query · Ray-2R9TDO",
+        "Ray hesitated briefly at the Sponsored label, then completed and reopened Casey's Rev 2 PDF ($1,185 before tax on one page). Physical phone Files app check remains open."
+      ],
+      [
+        "Rival chosen · Ray-WMRPWI",
+        "When no Bomcad offer matched 'free estimate maker on phone no signup', Ray clicked #2 (invoice-generator.com) and exited the visit."
+      ]
+    ]
+  },
+  {
+    "id": "bom-calculator",
+    "words": "bill of materials calculator",
+    "group": "Price and check a build",
+    "need": "Turn a parts list (Excel, CSV, or quick typed rows) into batch material cost and a buy list that respects stock already reserved for other orders.",
+    "alternative": "I only want to play with quantities and unit prices for a prototype before I even have a clean spreadsheet.",
+    "promise": "Open an Excel or CSV BOM locally — or try batch quantities right on the page — to price a build and export shortages without uploading company sheets.",
+    "scan": [
+      "Header opens with Bomcad BOM breadcrumb and 'How much for one? How much for 50?' over the Ranch Water Monitor interactive 3D model.",
+      "Public workflow container sits above the 3-step Sunpulse Telemetry walkthrough (1 unit at $56.25, 50 units at $2,812.50, where-used impact).",
+      "Related BOM workflows sit below the fold."
+    ],
+    "change": "Change the build quantity from 1 to 50 on a parts list where 6 guide wheels are held for service orders and one part has no unit price yet. Shortage counts must still compute cleanly.",
+    "leave": "Export the buy list CSV and reopen it after changing one component quantity. Verify reserved service stock stays protected and unpriced parts are clearly marked instead of summed as $0.",
+    "swap": "Try the 'oee calculator' ad here. Assembly costing answers material spend and shortages, not machine shift efficiency.",
+    "next": "Allow immediate interactive number play without demanding a spreadsheet upload first, support stock sheets with missing unit prices, and recapture desktop SERPs for 'bill of materials calculator'.",
+    "observations": [
+      [
+        "Sibling query visit · Austin-7astjg",
+        "Priced 50 units from Lark-Creek-bom.xlsx at $3,000 materials and $1,936.40 to buy, then found the saved buy-list CSV. Would still check open POs in SAP before ordering."
+      ],
+      [
+        "Rival chosen · Austin-ZmcGnM",
+        "On 'BOM shortage checker Excel inventory', Austin clicked #1 (specrivet.com) before seeing Bomcad and noted the word 'costing' missed his shortage intent."
+      ]
+    ]
+  },
+  {
+    "id": "step-to-stl",
+    "words": "step to stl",
+    "group": "Inspect and convert CAD",
+    "need": "Convert a STEP CAD solid into a watertight STL mesh for 3D printing without installing FreeCAD or uploading proprietary models to a cloud converter.",
+    "alternative": "I only need to view dimensions on the STEP file and do not need an STL export.",
+    "promise": "Open a local STEP file on desktop, confirm its dimensions and units, and export a print-ready STL mesh directly in the browser.",
+    "scan": [
+      "Current checkpoint lands on 'STEP viewer' (docs/step-viewer/index.html), which inspects and measures STEP files locally.",
+      "Page title and copy promise viewing and measuring, not STL mesh export — marking the exact product gap to close before running paid tests on 'step to stl'.",
+      "Footer links to Bomcad CAD and desktop download."
+    ],
+    "change": "Import a millimeter STEP bracket, adjust mesh tessellation quality from draft to fine, and check triangle count and bounding dimensions before saving the STL.",
+    "leave": "Load the exported STL into a slicer (such as Bambu Studio or PrusaSlicer) and verify the outer dimensions match the original STEP part within tolerance.",
+    "swap": "Try the 'step viewer online' ad here. A viewer answers inspection questions, while 'step to stl' visitors leave immediately if there is no STL export button.",
+    "next": "Add client-side STL export with visible unit and chord-tolerance confirmation to step-viewer, then capture desktop Google SERPs for 'step to stl' and run blind desktop visits."
+  }
+]

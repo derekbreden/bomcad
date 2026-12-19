@@ -1,0 +1,180 @@
+{
+  "bill of materials calculator": [
+    {
+      "source": "Google Ads Keyword Planner",
+      "date": "2026-12-17",
+      "market": "US · English · Google only",
+      "band": "10–100",
+      "collection": "bomcad-92-google-searches"
+    }
+  ],
+  "bill of materials cost calculator": [
+    {
+      "source": "Google Ads Keyword Planner",
+      "date": "2026-12-17",
+      "market": "US · English · Google only",
+      "band": "0–10",
+      "collection": "bomcad-92-google-searches"
+    }
+  ],
+  "bill of materials software": [
+    {
+      "source": "Google Ads Keyword Planner",
+      "date": "2026-12-17",
+      "market": "US · English · Google only",
+      "band": "1K–10K",
+      "collection": "bomcad-92-google-searches"
+    }
+  ],
+  "bom costing": [
+    {
+      "source": "Google Ads Keyword Planner",
+      "date": "2026-12-17",
+      "market": "US · English · Google only",
+      "band": "100–1K",
+      "collection": "bomcad-92-google-searches"
+    }
+  ],
+  "calculate oee online": [
+    {
+      "source": "Earlier keyword export",
+      "date": "2026-12-17",
+      "market": "US · English · Google only",
+      "band": "10–100",
+      "collection": "2026-12-17-archive"
+    }
+  ],
+  "convert step to stl": [
+    {
+      "source": "Earlier keyword export",
+      "date": "2026-12-17",
+      "market": "US · English · Google only",
+      "band": "100–1K",
+      "collection": "2026-12-17-archive"
+    }
+  ],
+  "convert step to stl online": [
+    {
+      "source": "Earlier keyword export",
+      "date": "2026-12-17",
+      "market": "US · English · Google only",
+      "band": "10–100",
+      "collection": "2026-12-17-archive"
+    }
+  ],
+  "electrician estimate template": [
+    {
+      "source": "Google Ads Keyword Planner",
+      "date": "2026-12-17",
+      "market": "US · English · Google only",
+      "band": "100–1K",
+      "collection": "bomcad-92-google-searches"
+    },
+    {
+      "source": "Earlier keyword export",
+      "date": "2026-12-17",
+      "market": "US · English · Google only",
+      "band": "100–1K",
+      "collection": "2026-12-17-archive"
+    }
+  ],
+  "electrician quote template": [
+    {
+      "source": "Google Ads Keyword Planner",
+      "date": "2026-12-17",
+      "market": "US · English · Google only",
+      "band": "100–1K",
+      "collection": "bomcad-92-google-searches"
+    }
+  ],
+  "excel oee formula": [
+    {
+      "source": "Earlier keyword export",
+      "date": "2026-12-17",
+      "market": "US · English · Google only",
+      "band": "10–100",
+      "collection": "2026-12-17-archive"
+    }
+  ],
+  "free electrician estimate template printable": [
+    {
+      "source": "Google Ads Keyword Planner",
+      "date": "2026-12-17",
+      "market": "US · English · Google only",
+      "band": "0–10",
+      "collection": "bomcad-92-google-searches"
+    }
+  ],
+  "free oee calculator": [
+    {
+      "source": "Earlier keyword export",
+      "date": "2026-12-17",
+      "market": "US · English · Google only",
+      "band": "10–100",
+      "collection": "2026-12-17-archive"
+    }
+  ],
+  "oee calculator": [
+    {
+      "source": "Earlier keyword export",
+      "date": "2026-12-17",
+      "market": "US · English · Google only",
+      "band": "1K–10K",
+      "collection": "2026-12-17-archive"
+    }
+  ],
+  "oee calculator online": [
+    {
+      "source": "Earlier keyword export",
+      "date": "2026-12-17",
+      "market": "US · English · Google only",
+      "band": "10–100",
+      "collection": "2026-12-17-archive"
+    }
+  ],
+  "open step file locally": [
+    {
+      "source": "Google Ads Keyword Planner",
+      "date": "2026-12-17",
+      "market": "US · English · Google only",
+      "band": "0–10",
+      "collection": "bomcad-92-google-searches"
+    }
+  ],
+  "step file viewer mac": [
+    {
+      "source": "Google Ads Keyword Planner",
+      "date": "2026-12-17",
+      "market": "US · English · Google only",
+      "band": "100–1K",
+      "collection": "bomcad-92-google-searches"
+    }
+  ],
+  "step to stl": [
+    {
+      "source": "Earlier keyword export",
+      "date": "2026-12-17",
+      "market": "US · English · Google only",
+      "band": "1K–10K",
+      "collection": "2026-12-17-archive"
+    }
+  ],
+  "step to stl freecad": [
+    {
+      "source": "Earlier keyword export",
+      "date": "2026-12-17",
+      "market": "US · English · Google only",
+      "band": "10–100",
+      "collection": "2026-12-17-archive"
+    }
+  ],
+  "step viewer online": [
+    {
+      "source": "Google Ads Keyword Planner",
+      "date": "2026-12-17",
+      "market": "US · English · Google only",
+      "band": "1K–10K",
+      "collection": "bomcad-92-google-searches"
+    }
+  ]
+}

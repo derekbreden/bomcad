@@ -6,6 +6,8 @@ import { readWork, workFile, workLimit, type KeptWork, type WorkKind } from "./w
  */
 
 const parameter = "work";
+const audienceParameter = "for";
+const customerAudience = "customer";
 
 /** Where the tool pages live: beside this page on the site, or bomcad.com from anywhere else. */
 function siteRoot() {
@@ -55,6 +57,23 @@ export async function workLink<Fields>(kind: WorkKind<Fields>, work: KeptWork<Fi
   const url = new URL(kind.page, siteRoot());
   url.hash = parameter + "=" + toBase64Url(packed);
   return url.href;
+}
+
+/** The link for a customer to read and respond to an estimate or invoice without seller editing controls. */
+export async function customerWorkLink<Fields>(kind: WorkKind<Fields>, work: KeptWork<Fields>) {
+  const url = new URL(await workLink(kind, work));
+  url.hash += `&${audienceParameter}=${customerAudience}`;
+  return url.href;
+}
+
+/** Whether an address carries a customer-facing view link. */
+export function isCustomerWorkLink(href: string) {
+  try {
+    const params = new URLSearchParams(new URL(href).hash.slice(1));
+    return params.has(parameter) && params.get(audienceParameter) === customerAudience;
+  } catch {
+    return false;
+  }
 }
 
 /** Whether an address carries a record, before reading it. */

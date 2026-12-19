@@ -31,7 +31,13 @@ async function workflow(target: HTMLElement) {
     case "estimate":
     case "invoice": {
       const { GuestSales } = await import("./areas/operations/guest/GuestSales");
+      const intro = target.previousElementSibling;
+      const defaultTitle = document.title;
       return <GuestSales kind={tool} invitation={readInvitation()}
+        onCustomerView={(active, title) => {
+          if (intro instanceof HTMLElement) intro.hidden = active;
+          document.title = active && title ? `${title} · Bomcad` : defaultTitle;
+        }}
         onOpenKind={(record, persisted) => openSalesKind(target, record, persisted)}/>;
     }
     case "step-viewer":

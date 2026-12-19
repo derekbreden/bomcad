@@ -1,5 +1,98 @@
 [
   {
+    "key": "step-viewer-online",
+    "query": "step viewer online",
+    "device": "desktop",
+    "expectation": "At desktop width, open my supplier’s STEP file locally without uploading it, inspect the assembly and verify its outside dimensions or an inside clearance.",
+    "files": [
+      "MC-17.step"
+    ],
+    "hosting": {
+      "start": "cad",
+      "page": "step-viewer",
+      "ads": [
+        "Open a STEP file in your browser",
+        "Measure parts and clearances without uploading"
+      ],
+      "follow": "Isolate one solid, measure a gap between two walls and save a PDF dimension sheet.",
+      "description": "View and measure STEP parts and assemblies locally in inches or millimeters. Files never leave your computer."
+    },
+    "question": "At desktop width, can a mechanical engineer verify both overall envelope and a tight internal clearance on a supplier’s STEP file without installing CAD?"
+  },
+  {
+    "key": "step-to-stl",
+    "query": "step to stl",
+    "device": "desktop",
+    "expectation": "At desktop width, open my STEP part locally without uploading it and export a clean millimeter-scale STL ready for slicing.",
+    "files": [
+      "MC-17.step"
+    ],
+    "hosting": {
+      "start": "cad",
+      "page": "step-viewer",
+      "ads": [
+        "Convert STEP to STL locally",
+        "Export a STEP part to STL without uploading"
+      ],
+      "follow": "Verify the exported STL’s outside dimensions and manifold mesh in a slicer before printing.",
+      "description": "Open a STEP file on your computer, check its dimensions and download a clean STL for 3D printing. No sign-up."
+    },
+    "question": "Does the exported STL preserve exact millimeter scale and clean manifold geometry in a desktop slicer?"
+  },
+  {
+    "key": "oee-calculator",
+    "query": "oee calculator",
+    "device": "desktop",
+    "expectation": "Enter a shift’s planned run time, downtime, ideal cycle time, total pieces and rejects to see Availability, Performance, Quality and OEE immediately and save a shift summary.",
+    "hosting": {
+      "start": "planning",
+      "page": "oee-calculator",
+      "ads": [
+        "Free OEE calculator for production shifts",
+        "Check Availability, Performance and Quality"
+      ],
+      "follow": "Compare two shifts on the same press and keep a printable summary for the morning stand-up.",
+      "description": "Enter planned time, downtime, output and scrap in your browser. See OEE and the largest loss immediately. No sign-up."
+    },
+    "question": "Can a production supervisor spot which loss (downtime, slow cycle or scrap) costs the most good parts without entering ERP master data?"
+  },
+  {
+    "key": "electrician-estimate",
+    "query": "electrician estimate template",
+    "expectation": "Enter labor and materials, download a named customer PDF and share a clean customer-facing link the homeowner can review without seeing seller edit controls.",
+    "hosting": {
+      "start": "estimate-billing",
+      "page": "quoting-software",
+      "ads": [
+        "Free electrician estimate template",
+        "Fill in labor & materials, send a customer link or PDF"
+      ],
+      "follow": "After the homeowner accepts, mark the estimate accepted and turn it into an invoice with an extra outlet.",
+      "description": "Fill in labor and materials on your phone or computer. Download a named PDF or share a calm customer view. No sign-up."
+    },
+    "question": "When the homeowner opens the shared link, do they see a clear customer view to review and accept rather than the electrician’s editor?"
+  },
+  {
+    "key": "bom-calculator",
+    "query": "bill of materials calculator",
+    "device": "desktop",
+    "expectation": "Explore the interactive starter kit right away or open my own Excel/CSV parts list — with or without unit prices — toggle reserved stock and save a clean buy list.",
+    "files": [
+      "Lark-Creek-bom.xlsx"
+    ],
+    "hosting": {
+      "start": "bom",
+      "page": "assembly-costing",
+      "ads": [
+        "Bill of materials & shortage calculator",
+        "Check what to buy for any batch size"
+      ],
+      "follow": "Open a quantity-only stock export with on-hand and reserved counts and confirm every shortage before buying.",
+      "description": "Adjust batch quantities and reserved stock right away, or open your Excel/CSV parts list with or without unit prices. Files stay local."
+    },
+    "question": "Can a planner check shortages on a stock CSV with quantities only (no unit prices) without being blocked for costs?"
+  },
+  {
     "key": "estimate-billing",
     "query": "free electrician estimate template printable",
     "expectation": "On the phone, fill in the job and find the named customer PDF in Files.",

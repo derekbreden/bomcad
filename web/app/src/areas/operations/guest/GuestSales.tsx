@@ -5,6 +5,7 @@ import "../SalesCustomerCopy.css";
 import "./guestSales.css";
 import { ServiceSaleEditor } from "../ServiceSaleEditor";
 import type { Invitation } from "../../../kept/workspace";
+import { isCustomerWorkLink } from "../../../kept/link";
 import { OpenInWorkspace } from "../../../kept/OpenInWorkspace";
 import { readWorkChoices, readWorkInput, workFileTypes } from "../../../kept/open";
 import { keepOpened, keptWork, keptWorkOf } from "../../../kept/store";
@@ -12,6 +13,7 @@ import { useKeptWork, useWorkDrop } from "../../../kept/useKeptWork";
 import { findRevision, latestRevision } from "../../../kept/work";
 import { spreadsheetFiles } from "../../../lib/table/table";
 import { GuestCustomers } from "./GuestCustomers";
+import { GuestSalesCustomerView } from "./GuestSalesCustomerView";
 import { GuestSalesList } from "./GuestSalesList";
 import { postalLines } from "../../../lib/postalAddress";
 import { GuestSheet } from "./GuestSheet";
@@ -27,12 +29,52 @@ type View = "edit" | "saved" | "packet" | "customers" | "sheet" | number;
 const invoiceFor = async (estimateId: string) =>
   (await keptWorkOf(invoices)).find(invoice => invoice.from === estimateId);
 
-export function GuestSales({ kind, invitation, onOpenKind }: {
+export function GuestSales({ kind, invitation, onOpenKind, onCustomerView }: {
   kind: GuestSalesKind;
   invitation?: Invitation;
   onOpenKind?: (record: GuestSalesRecord, kept: boolean) => void;
+  onCustomerView?: (active: boolean, title?: string) => void;
+}) {
+  const [customerHref, setCustomerHref] = useState<string | null>(() =>
+    !invitation && isCustomerWorkLink(window.location.href) ? window.location.href : null,
+  );
+  const [handedRecord, setHandedRecord] = useState<GuestSalesRecord>();
+
+  if (customerHref) {
+    return <GuestSalesCustomerView
+      href={customerHref}
+      fallbackKind={kind}
+      onLoaded={record => {
+        const fields = record ? (latestRevision(record)?.fields ?? record.draft) : undefined;
+        const label = record?.kind === "invoice" ? "Invoice" : "Estimate";
+        const title = fields?.seller ? `${label} from ${fields.seller}` : undefined;
+        onCustomerView?.(Boolean(record), title);
+      }}
+      onOpenBlank={() => {
+        window.history.replaceState(window.history.state, "", window.location.pathname);
+        setCustomerHref(null);
+        onCustomerView?.(false);
+      }}
+      onOpenSeller={record => {
+        window.history.replaceState(window.history.state, "", window.location.pathname);
+        setHandedRecord(record);
+        setCustomerHref(null);
+        onCustomerView?.(false);
+      }}
+    />;
+  }
+
+  return <GuestSalesSeller kind={kind} invitation={invitation} onOpenKind={onOpenKind} initialRecord={handedRecord} />;
+}
+
+function GuestSalesSeller({ kind, invitation, onOpenKind, initialRecord }: {
+  kind: GuestSalesKind;
+  invitation?: Invitation;
+  onOpenKind?: (record: GuestSalesRecord, kept: boolean) => void;
+  initialRecord?: GuestSalesRecord;
 }) {
   const kept = useKeptWork(salesKinds, salesKind(kind), () => newGuestSale(kind));
+  const acceptedInitial = useRef<string>(undefined);
   const [chosenView, setView] = useState<View>();
   const [issue, setIssue] = useState("");
   const [search, setSearch] = useState("");
@@ -50,6 +92,17 @@ export function GuestSales({ kind, invitation, onOpenKind }: {
   const billingId = record?.kind === "estimate" && typeof view === "number" ? record.id : undefined;
   const originating = related?.id === record?.from ? related : undefined;
   const invoice = related?.from === record?.id ? related : undefined;
+
+  useEffect(() => {
+    if (!initialRecord || !opened || acceptedInitial.current === initialRecord.id) return;
+    acceptedInitial.current = initialRecord.id;
+    void kept.accept(initialRecord).then(result => {
+      const shown = result.shown ?? recordView(result.work);
+      askedForReview.current = typeof shown === "number";
+      setView(shown);
+      if (result.work.kind !== kind) onOpenKind?.(result.work, result.stored);
+    });
+  }, [initialRecord, opened, kept, kind, onOpenKind]);
 
   useLayoutEffect(() => {
     if (typeof view !== "number" || !askedForReview.current) return;
