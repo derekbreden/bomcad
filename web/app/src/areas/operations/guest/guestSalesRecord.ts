@@ -1,4 +1,4 @@
-import { formatMoney, todayIsoDate } from "../../../lib/format";
+import { formatMoney, todayIsoDate, validDate } from "../../../lib/format";
 import { blankAddress, type PostalAddress } from "../../../lib/postalAddress";
 import { stockUnit } from "../../../lib/stockUnits";
 import { declareKind, latestRevision, newWork, readWork, reviseWork, sameFields, type KeptWork, type WorkRevision } from "../../../kept/work";
@@ -56,12 +56,6 @@ export function formatSalesAmount(amount: bigint): string {
   return formatMoney(moneyString(amount, 2));
 }
 
-function isDate(value: string) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-  const date = new Date(value + "T00:00:00Z");
-  return Number.isFinite(date.valueOf()) && date.toISOString().slice(0, 10) === value;
-}
-
 export function salesReviewProblem(fields: GuestSalesFields) {
   if (!fields.customer.trim()) return "Enter the customer’s name.";
   if (!fields.job.trim()) return "Enter a job name.";
@@ -72,7 +66,7 @@ export function salesReviewProblem(fields: GuestSalesFields) {
 /** The seller, terms and any charges common to one or more jobs. */
 export function salesTermsProblem(fields: GuestSalesFields) {
   if (!fields.seller.trim()) return "Enter your business name for the customer copy.";
-  if (!isDate(fields.date) || (fields.dueDate && (!isDate(fields.dueDate) || fields.dueDate < fields.date))) {
+  if (!validDate(fields.date) || (fields.dueDate && (!validDate(fields.dueDate) || fields.dueDate < fields.date))) {
     return "Check the issue and end dates under Dates, tax and notes.";
   }
   const { complete, tax, total } = guestSaleTotals(fields);
@@ -150,14 +144,19 @@ export const salesKind = (kind: string) => kind === "invoice" ? invoices : estim
 /** An estimate or invoice from a stored or carried value, or undefined when it isn't one. */
 export const readSalesWork = (value: unknown) => readWork(value, salesKinds);
 
-export function newGuestSale(kind: GuestSalesKind, estimate?: GuestSalesRecord): GuestSalesRecord {
+export function newSaleFields(kind: GuestSalesKind, estimate?: GuestSalesRecord): GuestSalesFields {
   const fields = estimate?.revisions.at(-1)?.fields;
-  return newWork(salesKind(kind), {
+  return {
     seller: fields?.seller ?? "", customer: fields?.customer ?? "",
     address: fields ? { ...fields.address } : blankAddress(), job: fields?.job ?? "",
-    date: todayIsoDate(), dueDate: todayIsoDate(30), notes: fields?.notes ?? "", tax: fields?.tax ?? "",
+    date: todayIsoDate(), dueDate: kind === "invoice" ? todayIsoDate(30) : "",
+    notes: fields?.notes ?? "", tax: fields?.tax ?? "",
     lines: fields?.lines.map(line => ({ ...line })) ?? [emptySalesLine()],
-  }, estimate);
+  };
+}
+
+export function newGuestSale(kind: GuestSalesKind, estimate?: GuestSalesRecord): GuestSalesRecord {
+  return newWork(salesKind(kind), newSaleFields(kind, estimate), estimate);
 }
 
 export const reviewGuestSale = (record: GuestSalesRecord) => reviseWork(salesKind(record.kind), record);

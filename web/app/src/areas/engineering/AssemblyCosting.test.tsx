@@ -101,6 +101,45 @@ it("uses uncommitted stock and never deducts reservations from an explicit avail
   expect(fifty("SKU,Qty,Price,On Hand,Reserved\nA,1,20,50,").result?.purchase).toBeNull();
 });
 
+it("shows which stock is free and prices the missing parts first, including after a service allocation changes", async () => {
+  render(<AssemblyCosting/>);
+  select(new File([[
+    "Part No.,Qty per Kit,UOM,On Hand,Allocated to Service,Last Cost (USD/EA)",
+    "Cap,1,EA,30,2,0.25", "Wheel,1,EA,28,6,7.85", "Bearing,2,EA,50,5,2.35",
+  ].join("\n")], "Cart.csv"));
+  fireEvent.change(await screen.findByLabelText("Batch size"), { target: { value: "24" } });
+  expect(screen.getByText("On Hand − Allocated to Service")).toBeVisible();
+  expect(screen.getByRole("status")).toHaveTextContent("Materials$307.20Per unit$12.80Cost to buy$22.75");
+  const [, wheel, bearing, cap] = screen.getAllByRole("row");
+  expect(wheel).toHaveTextContent("28 on hand − 6 reserved");
+  expect(wheel.lastElementChild).toHaveTextContent("2$15.70");
+  expect(bearing.lastElementChild).toHaveTextContent("3$7.05");
+  expect(cap.lastElementChild).toHaveTextContent("0");
+  fireEvent.click(screen.getByRole("button", { name: "Save buy list" }));
+  const [blob, name] = vi.mocked(saveFile).mock.calls.at(-1)!;
+  select(new File([blob], name));
+  expect(await screen.findByLabelText("Batch size")).toHaveValue("24");
+  expect(screen.getByText("28 on hand − 6 reserved")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Edit parts" }));
+  const rows = screen.getByLabelText<HTMLTextAreaElement>("Parts with column headings");
+  fireEvent.change(rows, { target: { value: rows.value.replace("\t28\t6", "\t28\t4") } });
+  fireEvent.click(screen.getByRole("button", { name: "Price batch" }));
+  expect(screen.getByRole("status")).toHaveTextContent("Cost to buy$7.05");
+});
+
+it("requires a choice between competing prices or reservation counts", () => {
+  const sheet = assemblySheet(readTable([
+    "Part,Quantity per set,Last cost (USD/EA),Unit price,On hand,Reserved for repairs,Allocated to jobs",
+    "A,2,3,4,8,7,6",
+  ].join("\n")));
+  expect(assemblyPlan(sheet).error).toMatch(/Unit cost.*Reserved/);
+  sheet.mapping.price = 2;
+  expect(assemblyPlan(sheet).result).toBeUndefined();
+  sheet.mapping.reserved = 5;
+  expect(assemblyPlan(sheet).result?.purchase).toBe(3);
+  expect(plan("Part,Qty,Last cost (EUR/EA)\nA,1,3").result).toBeUndefined();
+});
+
 it("orders a supplier minimum in whole packs and retains both constraints on the next batch", () => {
   const result = fifty("SKU,Qty,Price,Available,MOQ,Order Multiple\nA,1,20,47,20,10").result!;
   expect(result.lines[0]).toMatchObject({ shortageQty: 3, moqRoundedOrderQty: 20 });

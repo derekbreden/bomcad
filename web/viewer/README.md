@@ -47,7 +47,8 @@ The scene file is extra: the two example scenes are 58 KB and 207 KB.
 | attribute | values | |
 |---|---|---|
 | `src` | URL | A flat scene file (versions 2 and 3), a GLB, or a binary/ASCII STL. Changing it loads the new file. |
-| `mode` | `select` (default), `pick` | What a click does. The component also draws a toggle for it. |
+| `measure` | boolean | Offers the Measure button alongside Select and Pick. |
+| `mode` | `select` (default), `pick`, `measure` | What a click does. The component also draws a toggle for it. |
 | `theme` | `auto` (default), `light`, `dark` | `auto` follows the page's `prefers-color-scheme`. |
 | `transparent` | boolean | No background: the page shows through. |
 | `find` | text | A body name, `body::feature`, or pick text. Lights and frames that spot. |
@@ -68,6 +69,17 @@ Drag to rotate freely, right-drag (or two fingers) to pan, wheel or pinch to zoo
 point under the cursor. `F` frames everything, `Esc` clears, `P` toggles pick mode. Edges are
 drawn where two CAD faces meet; a solid that states no faces gets its creases (over 30°) and
 open boundaries instead.
+
+## Measuring
+
+In measure mode, a click reports an edge length, arc radius, diameter or local gap.
+For a gap, the ray leaves a flat face along its outward normal at the clicked point.
+The first visible surface it meets must be a parallel face looking back at it.
+A measurement describes that section of the model. Part-to-part clearance uses the fit check.
+
+The `measure` event carries `detail.dimension` with the kind, solid name, length in
+millimetres (`mm`) and two XYZ points. Draw the line with `showMeasurement(points)`.
+An empty reading clears it and may include `detail.hint` for the next click.
 
 ## Pointing
 

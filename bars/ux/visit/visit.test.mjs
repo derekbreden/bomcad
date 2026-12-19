@@ -85,6 +85,49 @@ test("A staged site keeps the exact browser files in a private copy", async t =>
   assert.deepEqual(JSON.parse(readFileSync(join(room, "build.json"))), build);
 });
 
+test("Typing continues only across the first autosave in the same form", { skip: process.platform !== "darwin" }, async t => {
+  const room = newRoom(t, { searchCaptures: [{ query: "estimate", list: [] }] });
+  mkdirSync(room.site);
+  writeFileSync(join(room.site, "index.html"), '<form><input autofocus><input></form>');
+  try {
+    await room.start({ query: "estimate" });
+    const saved = "#open=EST-20261219-A0BCDE12";
+    const run = async (change, hash = "") => {
+      await room.page.goto(origin + "?visit=" + room.state.frames.length + hash);
+      await room.page.locator("input").first().focus();
+      await room.page.evaluate(({ change, saved }) => {
+        document.addEventListener("input", event => {
+          const form = event.target.form;
+          if (change === "push") return history.pushState(null, "", saved);
+          if (change === "replace form") {
+            form.replaceWith(form.cloneNode(true));
+            document.querySelector("input").focus();
+          }
+          history.replaceState(null, "", change === "query" ? "?other" + saved : change.startsWith("#") ? change : saved);
+        }, { once: true });
+      }, { change, saved });
+      return (await room.turn(["type Pat", "key Tab", "type Garage"], "")).frame;
+    };
+    const continued = await run("save");
+    assert.deepEqual(continued.actions, ["type", "key Tab", "type"]);
+    assert(continued.url.endsWith(saved));
+    assert.equal(await room.page.locator("input").last().inputValue(), "Garage");
+    for (const change of ["#details", "#open=bad", "push", "query", "replace form"]) {
+      assert.deepEqual((await run(change)).actions, ["type"], change);
+    }
+    assert.deepEqual((await run("save", "#open=EST-20261219-A0BCDE11")).actions, ["type"]);
+    const act = room.act.bind(room);
+    room.act = async action => {
+      await act(action);
+      await room.page.reload();
+    };
+    const reloaded = await room.turn(["type Pat", "key Tab", "type Garage"], "");
+    assert.deepEqual(reloaded.frame.actions, ["type"]);
+  } finally {
+    await room.close();
+  }
+});
+
 test("Search uses the current site, lets a reader miss it and keeps alternatives on a repeat", t => {
   const dir = folder(t);
   const write = (path, title) => {

@@ -1,10 +1,17 @@
-import type { BomcadViewerBounds } from "../../components/BomcadViewer3D";
+import type { BomcadViewerBounds, ModelDimension } from "../../components/BomcadViewer3D";
 
 export interface ModelSize {
   solid: string | null;
   isolated: boolean;
   mm: [number, number, number];
   unit: "in" | "mm";
+  dimension?: ModelDimension;
+}
+
+export const dimensionLabels = { edge: "Edge length", gap: "Gap at this point", radius: "Arc radius", diameter: "Diameter" };
+
+export function dimensionText(value: ModelDimension, unit: ModelSize["unit"]) {
+  return unit === "mm" ? value.mm.toFixed(2) + " mm" : (value.mm / 25.4).toFixed(3) + " in";
 }
 
 /** Extents along the file's axes, measured on the rendered mesh. */

@@ -9,18 +9,29 @@ import "./assemblyCosting.css";
 
 const unitPrice = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 6 });
 
+function stockBasis({ mapping, headers }: AssemblySheet) {
+  const { stock, onHand, reserved } = mapping;
+  if (stock !== undefined) return "Stock from " + headers[stock];
+  if (onHand === undefined) return "No stock count";
+  return reserved === undefined
+    ? headers[onHand] + " · No reservations deducted"
+    : headers[onHand] + " − " + headers[reserved];
+}
+
 export function AssemblyCosting() {
   const input = useRef<HTMLInputElement>(null);
   const [source, setSource] = useState<{ file: File; table: Table }>();
   const [sheet, setSheet] = useState<AssemblySheet>();
   const [text, setText] = useState<string>();
   const [busy, setBusy] = useState(false);
+  const [matching, setMatching] = useState(false);
   const [error, setError] = useState("");
   const plan = sheet && text === undefined ? assemblyPlan(sheet) : undefined;
   const result = plan?.result;
 
   async function open(file: File, tab?: string) {
     setBusy(true);
+    setMatching(false);
     if (!tab) setSource(undefined);
     setSheet(undefined);
     setText(undefined);
@@ -44,6 +55,7 @@ export function AssemblyCosting() {
         if (sheet.headers.length === next.headers.length && sheet.headers.every((h, i) => h === next.headers[i])) next.mapping = sheet.mapping;
       }
       setSheet(next);
+      setMatching(false);
       setText(undefined);
       setError("");
     } catch (issue) {
@@ -78,7 +90,7 @@ export function AssemblyCosting() {
         setText(sheet ? tableText({ rows: [sheet.headers, ...sheet.rows], numbers: [1, ...sheet.numbers] }) : "");
       }}>{sheet ? "Edit parts" : "Paste rows"}</button>}
     </div>
-    {!sheet && <p>Use part numbers, quantities per assembly and unit costs in USD. Include available stock to see what to buy.</p>}
+    {!sheet && <p>Use part numbers, quantities per assembly and unit costs in USD. For shortages, include available stock or separate on-hand and reserved counts.</p>}
     {text !== undefined && <>
       <label className="field">Parts with column headings
         <textarea className="input" rows={6} value={text} spellCheck={false} autoFocus
@@ -92,15 +104,16 @@ export function AssemblyCosting() {
     </>}
     {error && <p role="alert">{error}</p>}
     {sheet && plan && <>
-      {sheet.rows.length > 0 && <details open={plan.match || undefined}>
-        <summary>Match columns</summary>
+      {sheet.rows.length > 0 && <details open={matching || plan.match} onToggle={event => setMatching(event.currentTarget.open)}>
+        <summary>Match columns <span>{stockBasis(sheet)}</span></summary>
+        {plan.match && <p role="alert">{plan.error}</p>}
         <div className="opening-controls">
           {columns.map(column => <label className="field" key={column}>{fields[column]}
             <select className="select" value={sheet.mapping[column] ?? ""} onChange={event => {
               const value = event.target.value;
               setSheet({ ...sheet, confirmed: false, mapping: { ...sheet.mapping, [column]: value === "" ? undefined : Number(value) } });
             }}>
-              <option value="">{column === "stock" ? "Use on hand less reserved" : column === "unit" ? "Each" : column === "name" ? "Part only" : ["part", "qty", "price"].includes(column) ? "Choose a column" : "Not supplied"}</option>
+              <option value="">{column === "stock" ? "Use counts below" : column === "unit" ? "Each" : column === "name" ? "Part only" : ["part", "qty", "price"].includes(column) || sheet.ambiguous.includes(column) ? "Choose a column" : "Not supplied"}</option>
               {sheet.headers.map((title, i) => <option key={i} value={i}>{i + 1} · {title} · {sheet.rows[0][i]}</option>)}
             </select>
           </label>)}
@@ -124,7 +137,7 @@ export function AssemblyCosting() {
           <button type="button" className="btn btn-primary" disabled={busy} onClick={save}><Download size={16}/>Save buy list</button>
         </>}
       </div>
-      {plan.error && <p role="alert">{plan.error}</p>}
+      {plan.error && !plan.match && <p role="alert">{plan.error}</p>}
       {result && <table aria-label="Parts for this batch">
         <thead><tr><th>Part</th><th>Required</th><th>Available</th><th>Buy</th></tr></thead>
         <tbody>{result.lines.map(line => <tr key={line.key}>
@@ -132,9 +145,11 @@ export function AssemblyCosting() {
             <span>{line.qtyPerAssembly} {line.unit} × {unitPrice.format(line.unitCost!)}</span>
             {Number(line.minimum) > 0 && <span>Minimum order {line.minimum}</span>}
             {Number(line.multiple) > 0 && <span>Order in multiples of {line.multiple}</span>}
-            {line.stock?.onHand != null && line.stock.onHand > line.usableQty && <span>{line.stock.onHand} on hand before reservations</span>}</td>
+            {line.available === undefined && line.onHand !== undefined && line.reserved !== undefined &&
+              <span>{line.onHand} on hand − {line.reserved} reserved</span>}</td>
           <td>{line.requiredQty}</td><td>{line.stock ? line.usableQty : "Unknown"}</td>
-          <td><strong>{line.stock ? line.moqRoundedOrderQty : "Check stock"}</strong></td>
+          <td><strong>{line.stock ? line.moqRoundedOrderQty : "Check stock"}</strong>
+            {line.stock && line.moqRoundedOrderQty > 0 && <span>{formatMoney(line.buyCost)}</span>}</td>
         </tr>)}</tbody>
       </table>}
     </>}

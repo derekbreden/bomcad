@@ -66,6 +66,144 @@
     ]
   },
   {
+    "key": "garage-estimate",
+    "query": "free electrician estimate template fill out on phone PDF",
+    "expectation": "Enter hours and materials and reopen the itemized customer estimate on my phone.",
+    "hosting": {
+      "start": "estimate-billing",
+      "page": "quoting-software",
+      "ads": [
+        "Free printable electrical estimate",
+        "Fill in labor and materials and save a PDF"
+      ],
+      "follow": "The customer accepts the garage job. What can Ray prepare for the second garage without copying the first customer’s details?",
+      "description": "Fill in labor and materials on your phone and download a customer PDF. No sign-up."
+    },
+    "question": "Can Ray find the downloaded copy in Files and get it to a customer from a real phone?",
+    "study": {
+      "image": "garage-estimate.png",
+      "source": "Simulated phone visit · Reader chose the job and search",
+      "result": "Ray priced four hours at $95 and $165 of parts. He reopened the $545 PDF by name in the study viewer. He would keep his pad in the van."
+    }
+  },
+  {
+    "key": "clip-opening",
+    "query": "measure STEP file online phone",
+    "expectation": "Decide whether the supplier’s clip leaves at least 0.5 mm of play on an 18 mm divider.",
+    "hosting": {
+      "start": "cad",
+      "page": "step-viewer",
+      "ads": [
+        "Measure a STEP part in your browser",
+        "Check a supplier’s drawing in inches"
+      ],
+      "follow": "The supplier asks for the measurement location. Show it without sending their model.",
+      "description": "Open a STEP file on this device, measure parts and check gaps without uploading it."
+    },
+    "question": "If the supplier sends a different clip under the same filename, can Max tell which part each reading describes?",
+    "files": [
+      "MC-17.step"
+    ],
+    "study": {
+      "image": "clip-gap.png",
+      "source": "Simulated phone visit · Reader chose the search for a supplied job",
+      "result": "Max measured 18.25 mm between the walls. The clip would leave just 0.25 mm of play, so he declined it before the truck left."
+    }
+  },
+  {
+    "key": "kit-shortages",
+    "query": "BOM cost and shortage calculator CSV reserved stock",
+    "expectation": "Price 24 kits from the CSV and keep a buy list that protects the service orders.",
+    "hosting": {
+      "start": "bom",
+      "page": "assembly-costing",
+      "ads": [
+        "What would fifty units cost?",
+        "Which parts are you short?"
+      ],
+      "follow": "The buyer has receipts due on Friday. Which of the shortages still need attention?",
+      "description": "Open your Excel or CSV parts list. Price a batch and save what to buy. Files stay local."
+    },
+    "question": "Can the planner tell whether a new export already subtracts the parts held for service?",
+    "files": [
+      "K-14_guide_wheel_kit.csv"
+    ],
+    "study": {
+      "image": "wheel-shortages.png",
+      "source": "Simulated phone visit · Reader chose the search for a supplied job",
+      "result": "Austin verified 28 wheels less 6 held for service. He reopened the buy list for 24 kits. Materials cost $372. The three shortages cost $21.82 to cover."
+    }
+  },
+  {
+    "key": "phone-estimate",
+    "query": "free estimate maker on phone no signup",
+    "expectation": "Keep a customer PDF from the phone showing just the labor when the customer supplies the lights.",
+    "hosting": {
+      "start": "estimate-billing",
+      "page": "quoting-software",
+      "ads": [
+        "Make an estimate on your phone",
+        "Your estimate as a PDF"
+      ],
+      "description": "Enter the job and price. Save a named PDF and open it again. No account or install.",
+      "follow": "The customer adds a third light. Keep the original price and revise the labor."
+    },
+    "question": "Would an electrician choose the browser for a small job they could put on a carbon slip?",
+    "study": {
+      "image": "hall-lights.png",
+      "source": "Simulated phone visit · Replayed search with ad A",
+      "result": "The first search missed our electrical ad. With the phone estimate offer Ray reopened a $250 labor estimate. The customer supplied both lights."
+    }
+  },
+  {
+    "key": "parts-short",
+    "query": "BOM shortage checker Excel inventory",
+    "expectation": "Check my workbook against stock and take away shortages for the next build.",
+    "files": [
+      "Lark-Creek-bom.xlsx"
+    ],
+    "hosting": {
+      "start": "bom",
+      "page": "assembly-costing",
+      "ads": [
+        "Check an Excel BOM for shortages",
+        "What’s short for this build?"
+      ],
+      "description": "Open an Excel or CSV parts list here. See what to buy after reserved stock. Files stay local.",
+      "follow": "Six wheels are held for service. Recheck the shortages without releasing those holds."
+    },
+    "question": "Can a buyer check the source counts before deciding which shortages to chase?",
+    "study": {
+      "image": "rail-clamp.png",
+      "source": "Simulated phone visit · Replayed search with ad A",
+      "result": "The original offer missed this search. The word “costing” gave Austin pause. He opened the workbook, found one clamp short and would check SAP before calling the buyer."
+    }
+  },
+  {
+    "key": "step-measure",
+    "query": "measure STEP file online phone distance between faces",
+    "expectation": "Check the opening inside the supplier’s clip against an 18 mm divider with 0.5 mm of play.",
+    "files": [
+      "MC-17.step"
+    ],
+    "hosting": {
+      "start": "cad",
+      "page": "step-viewer",
+      "ads": [
+        "Measure a gap in a STEP file",
+        "Check the inside width on your phone"
+      ],
+      "description": "Check parallel faces or an edge on the model. Save the dimensions without uploading your file.",
+      "follow": "Compare the measurement with the revised part the supplier sends."
+    },
+    "question": "Would a second person know where the measurement was taken?",
+    "study": {
+      "image": "inside-width.png",
+      "source": "Simulated phone visit · Supplied search with ad A",
+      "result": "Max checked the desktop installers first. Back in the browser he measured the 18.25 mm opening and declined the clip."
+    }
+  },
+  {
     "key": "sheet",
     "query": "generate quotes from excel spreadsheet",
     "expectation": "Make separate estimates for the customers on my sheet and keep their copies.",

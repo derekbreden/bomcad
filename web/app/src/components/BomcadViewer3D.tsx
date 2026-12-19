@@ -21,6 +21,13 @@ export interface BomcadViewerBounds {
   max: [number, number, number];
 }
 
+export interface ModelDimension {
+  kind: "edge" | "gap" | "radius" | "diameter";
+  solid: string;
+  mm: number;
+  points: [[number, number, number], [number, number, number]];
+}
+
 export interface BomcadViewerFeatureRef {
   id?: string;
   label?: string;
@@ -83,8 +90,9 @@ export interface ModelLayer {
 }
 
 export interface BomcadViewerElement extends HTMLElement {
+  showMeasurement?: (points?: number[][]) => void;
   showLayers?: (layers: ModelLayer[] | null, points?: number[][]) => void;
-  mode: "select" | "pick";
+  mode: "select" | "pick" | "measure";
   readonly digest?: string;
   readonly pick?: BomcadViewerPickDetail | null;
   loadBytes?: (
@@ -116,7 +124,7 @@ export interface BomcadViewer3DProps {
   fileName?: string;
   inputUnit?: "mm" | "m" | "in";
   /** Interaction mode (`"select"` or `"pick"`). Default `"select"`. */
-  mode?: "select" | "pick";
+  mode?: BomcadViewerElement["mode"];
   /** Color theme forwarded to `<bomcad-viewer theme="...">`. */
   theme?: ThemeMode | "auto";
   /** Optional solid name to highlight/select programmatically. */
@@ -135,6 +143,7 @@ export interface BomcadViewer3DProps {
   frameSignal?: number;
   layers?: ModelLayer[];
   measuredPoints?: number[][];
+  onMeasure?: (reading: { dimension?: ModelDimension; hint?: string }) => void;
   frameParts?: string[];
   /** Optional viewport height (default `"420px"`). */
   height?: number | string;
@@ -357,6 +366,7 @@ export function BomcadViewer3D({
   frameSignal,
   layers,
   measuredPoints,
+  onMeasure,
   frameParts,
   height = 420,
   className,
@@ -394,8 +404,8 @@ export function BomcadViewer3D({
   const moveAxis = moveDirection?.axis;
 
   // Store latest callbacks in refs so DOM event listeners never churn on re-renders.
-  const callbacksRef = useRef({ onLoad, onSelectSolid, onPick, onPickFaceEdge, onError });
-  callbacksRef.current = { onLoad, onSelectSolid, onPick, onPickFaceEdge, onError };
+  const callbacksRef = useRef({ onLoad, onSelectSolid, onPick, onPickFaceEdge, onMeasure, onError });
+  callbacksRef.current = { onLoad, onSelectSolid, onPick, onPickFaceEdge, onMeasure, onError };
 
   useEffect(() => {
     if (!webglReady) return;
@@ -497,12 +507,15 @@ export function BomcadViewer3D({
       callbacksRef.current.onError?.(message, detail);
     };
 
+    const handleMeasure = (ev: Event) => callbacksRef.current.onMeasure?.((ev as CustomEvent).detail);
+    el.addEventListener("measure", handleMeasure);
     el.addEventListener("load", handleLoad);
     el.addEventListener("select", handleSelect);
     el.addEventListener("pick", handlePick);
     el.addEventListener("error", handleError);
 
     return () => {
+      el.removeEventListener("measure", handleMeasure);
       el.removeEventListener("load", handleLoad);
       el.removeEventListener("select", handleSelect);
       el.removeEventListener("pick", handlePick);
@@ -630,8 +643,9 @@ export function BomcadViewer3D({
 
   useEffect(() => {
     const el = viewerRef.current;
-    if (!el || !webglReady || !scriptReady || !loadedSolids.length || !layers) return;
-    el.showLayers?.(layers, measuredPoints);
+    if (!el || !webglReady || !scriptReady || !loadedSolids.length) return;
+    if (layers) el.showLayers?.(layers, measuredPoints);
+    else if (measuredPoints) el.showMeasurement?.(measuredPoints);
   }, [layers, measuredPoints, loadedSolids, webglReady, scriptReady]);
 
   useEffect(() => {
@@ -691,6 +705,7 @@ export function BomcadViewer3D({
         className,
         src: !useLocalBytes && !useAuthenticatedFetch ? resolvedSrc : undefined,
         file: fileName,
+        measure: onMeasure ? "" : undefined,
         mode,
         theme,
         transparent: transparent ? "" : undefined,

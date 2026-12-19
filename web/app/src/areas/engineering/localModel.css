@@ -1,3 +1,23 @@
+.model-viewport { position: relative; }
+.model-reading {
+  position: absolute;
+  inset: auto 10px 10px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  color: var(--text-primary);
+  background: var(--bg-panel);
+  box-shadow: 0 2px 8px #122d3526;
+  font-size: 14px;
+  text-align: center;
+  pointer-events: none;
+}
+.model-reading strong {
+  margin-inline-start: 6px;
+  color: var(--accent);
+  font-size: 17px;
+  font-variant-numeric: tabular-nums;
+}
+
 .local-model-controls {
   display: flex;
   align-items: center;

@@ -13,6 +13,12 @@
 .assembly-costing .btn { min-height: 42px; }
 .assembly-costing .btn-link { min-height: 40px; }
 .assembly-costing .field, .assembly-costing details { text-align: left; }
+.assembly-costing summary span {
+  margin-inline-start: 12px;
+  color: var(--text-secondary);
+  font-weight: 400;
+}
+.assembly-costing details [role=alert] { margin-bottom: 10px; }
 .assembly-totals, .assembly-totals [role=status] {
   display: flex;
   flex-wrap: wrap;
@@ -30,8 +36,14 @@
 .assembly-totals [role=status] { flex: 1; }
 .assembly-totals strong { display: block; font-size: 1.2rem; }
 .assembly-costing table :is(th, td):not(:first-child) { text-align: right; }
+.assembly-costing td:last-child span {
+  width: max-content;
+  max-width: 23vw;
+  margin-inline-start: auto;
+}
 @media (max-width: 720px) {
   .assembly-actions { justify-content: flex-start; }
+  .assembly-costing summary span { display: block; margin: 3px 0 0; }
   .assembly-totals { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   .assembly-totals [role=status] { display: contents; }
   .assembly-totals .btn { grid-column: 1 / -1; }
@@ -39,6 +51,6 @@
   .assembly-costing table thead { display: table-header-group; }
   .assembly-costing table tbody { display: table-row-group; }
   .assembly-costing table tr { display: table-row; }
-  .assembly-costing th:not(:first-child) { white-space: nowrap; }
+  .assembly-costing table th:not(:first-child) { white-space: nowrap; }
   .assembly-costing table :is(td, th) { font-size: 13px; padding: 8px 3px; }
 }

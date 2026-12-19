@@ -31,13 +31,28 @@ test("a quarter arc fits its circle and is classified as an arc", () => {
   near(edge.length, (3 * Math.PI) / 2, 0.01);
 });
 
-test("a closed chain is a circle with its diameter and axis", () => {
-  const points = arcPoints(2, 0, 2 * Math.PI, 64, vec(0, 0, 2));
+test("uneven spacing around a rim preserves its center, radius and axis", () => {
+  const center = vec(0, 0, 2);
+  const points = [...arcPoints(2, 0, Math.PI, 48, center), ...arcPoints(2, Math.PI, 2 * Math.PI, 16, center).slice(1)];
   const edge = classifyEdge(points);
   assert.equal(edge.kind, "circle");
   near(edge.radius, 2, 1e-9);
-  nearPoint(edge.center, vec(0, 0, 2), 1e-9);
+  nearPoint(edge.center, center, 1e-9);
   near(Math.abs(edge.axis.z), 1, 1e-9);
+});
+
+test("an oval and a square rim have no circular diameter", () => {
+  const oval = arcPoints(10, 0, 2 * Math.PI, 64).map(p => vec(p.x, p.y / 2, 0));
+  assert.equal(classifyEdge(oval).kind, "curve");
+  assert.equal(classifyEdge(arcPoints(10, 0, 2 * Math.PI, 4)).kind, "curve");
+});
+
+test("an arc must stay both in plane and on radius", () => {
+  const arc = arcPoints(10, 0, Math.PI, 32);
+  const lifted = arc.map((p, i) => i === 4 ? vec(p.x, p.y, 0.1) : p);
+  const oval = arc.map(p => vec(p.x, p.y * 0.995, 0));
+  assert.equal(classifyEdge(lifted).kind, "curve");
+  assert.equal(classifyEdge(oval).kind, "curve");
 });
 
 test("straight edges are detected and bent ones are not", () => {
@@ -55,9 +70,13 @@ test("two straight runs meeting at a corner are a curve, not an invented arc", (
   assert.equal(edge.kind, "curve");
 });
 
-test("a near-flat patch is not accepted as a giant circle", () => {
+test("a shallow arc needs a closer fit than a semicircle to support its radius", () => {
   assert.ok(!roundFitMeasured(10000, 1, 0));
-  assert.ok(roundFitMeasured(5, 5, 0.001));
+  assert.ok(!roundFitMeasured(5, 5, 0.001));
+  assert.ok(roundFitMeasured(5, 10, 0.001));
+  const arc = arcPoints(10, 0, Math.PI / 6, 12);
+  assert.equal(classifyEdge(arc).kind, "arc");
+  assert.equal(classifyEdge(arc.map(p => vec(p.x, p.y * 0.95, 0))).kind, "curve");
   assert.ok(!arcFitMeasured(3, 3, 10));
   assert.ok(arcFitMeasured(3, 3 * Math.SQRT2, (3 * Math.PI) / 2));
 });
@@ -99,6 +118,12 @@ test("a cylinder through a face, with its radius, axis line and direction", () =
   near(out.r, r, 1e-3);
   near(Math.abs(out.dir.z), 1, 1e-6);
   near(Math.hypot(out.axis.x - c.x, out.axis.y - c.y), 0, 1e-3, "axis line");
+});
+
+test("a bore measuring 20.00 by 19.96 mm has no single diameter", () => {
+  const face = grid(2, 48, (u, v) => vec(10 * Math.cos(2 * Math.PI * v), 9.98 * Math.sin(2 * Math.PI * v), 5 * u),
+    (u, v) => vec(Math.cos(2 * Math.PI * v) / 10, Math.sin(2 * Math.PI * v) / 9.98, 0));
+  assert.equal(classifyFace(face.pos, face.nrm, face.idx, 0, face.last).kind, "curved");
 });
 
 test("a doubly curved face is reported as curved with a point near it", () => {

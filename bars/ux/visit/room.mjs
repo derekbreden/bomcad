@@ -29,6 +29,27 @@ function asset(base, url) {
   if (existsSync(file) && realpathSync(file).startsWith(realpathSync(base) + sep)) return file;
 }
 
+// A handle in the current document expires on reload. First save replaces the address of the
+// same history entry while the reader is still filling out the same form.
+function watchForm() {
+  const key = navigation.currentEntry.key;
+  let url = location.href;
+  let form;
+  const edit = event => { if (event.isTrusted) form = event.target.form; };
+  document.addEventListener("input", edit, true);
+  return {
+    active() {
+      if (navigation.currentEntry.key !== key) return false;
+      if (location.href === url) return true;
+      if (!form || form !== document.activeElement?.form || url.includes("#") ||
+        location.href !== url + location.hash || !/^#open=[A-Z]{2,5}-\d{8}-[A-F0-9]{8}$/.test(location.hash)) return false;
+      url = location.href;
+      return true;
+    },
+    close() { document.removeEventListener("input", edit, true); },
+  };
+}
+
 export class Room {
   constructor(dir, home, { entry = "match", searchCaptures = [], liveSearch, sponsoredOffers = [], brought = { files: [] } } = {}) {
     this.dir = dir;
@@ -422,6 +443,29 @@ export class Room {
     else await p.keyboard.insertText(value);
   }
 
+  async inputs(actions) {
+    const used = [];
+    const page = this.page;
+    const initial = page.url();
+    const turn = !this.inApp && actions.length > 1 && initial.startsWith(origin)
+      ? await page.evaluateHandle(watchForm) : undefined;
+    try {
+      for (const action of actions) {
+        if (turn && !await turn.evaluate(input => input.active()).catch(() => false)) break;
+        await this.act(action);
+        used.push(action.startsWith("type ") ? "type" : action);
+        if (this.left || this.pending || this.pendingStatic || this.documentLimit || this.fileRequest || this.filePicker?.choice !== undefined ||
+          this.page !== page || (!turn && page.url() !== initial) || /^(open |switch|relaunch|back|search )/.test(action)) break;
+      }
+    } finally {
+      if (turn) {
+        await turn.evaluate(input => input.close()).catch(() => {});
+        await turn.dispose();
+      }
+    }
+    return used;
+  }
+
   async turn(actions, note) {
     if (!this.state.intent || this.left || this.state.report) throw Error("No active visit.");
     const start = performance.now();
@@ -433,14 +477,7 @@ export class Room {
     this.notice = "";
     this.documentLimit = undefined;
     this.installer = undefined;
-    const used = [];
-    const initial = this.page.url();
-    for (const action of actions) {
-      await this.act(action);
-      used.push(action.startsWith("type ") ? "type" : action);
-      if (this.left || this.pending || this.pendingStatic || this.documentLimit || this.fileRequest || this.filePicker?.choice !== undefined ||
-        this.page.url() !== initial || /^(open |switch|relaunch|back|search )/.test(action)) break;
-    }
+    const used = await this.inputs(actions);
     const changedPage = this.page.url() !== previous?.url;
     await wait(this.inApp ? 300 : changedPage && this.page.url().startsWith(origin + "try/") ? 540 : 170);
     if (this.pendingStatic) {

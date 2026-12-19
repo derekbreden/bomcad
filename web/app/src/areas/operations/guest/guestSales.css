@@ -59,6 +59,10 @@
 .gs-choices li span { font-weight: 400; color: var(--ink-secondary); font-size: 12px; overflow-wrap: anywhere; }
 .gs-choices li[aria-selected=true] { background: var(--bg-subtle); }
 .gs-details[open] { display: grid; gap: 13px; }
+.gs-details .gs-parties { margin-bottom: 13px; }
+@media (max-width: 370px) {
+  .gs-details .gs-parties { grid-template-columns: minmax(0, 1fr); }
+}
 .gs-editor-summary { align-self: start; }
 .gs-revision-select { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .gs-issue { color: var(--err-ink); }

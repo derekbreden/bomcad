@@ -15,11 +15,11 @@ export const columns = Object.keys(fields) as Column[];
 const aliases: Record<Column, string[]> = {
   part: ["part", "partno", "partid", "sku", "itemno", "itemnumber", "itemcode", "component", "pn", "mpn", "code"],
   name: ["name", "partname", "description", "item", "partdescription", "itemdescription"],
-  qty: ["qty", "quantity", "qtyper", "perunit", "quantityperunit", "qtyperassembly", "quantityperassembly", "qtyeach", "qtyperassy", "perassembly"],
-  price: ["cost", "price", "unitprice", "unitpriceusd", "unitcost", "costperunit", "priceeach", "costeach"],
+  qty: ["qty", "quantity", "qtyper", "qtyeach"],
+  price: ["priceeach", "costeach", "costperunit", "priceperunit"],
   stock: ["availablestock", "qtyavailable", "availableqty", "availablequantity", "usable"],
   onHand: ["qtyonhand", "quantityonhand", "stock", "instock", "onhandqty", "stockonhand"],
-  reserved: ["allocated", "committed", "reservations", "reservedqty", "qtyreserved", "reservedstock", "reservedquantity"],
+  reserved: ["reservations", "reservedstock"],
   minimum: ["minimumorder", "minimumorderqty", "minimumorderquantity", "minorder", "minorderqty", "minlotsize"],
   multiple: ["multiple", "ordermultipleqty", "packsize", "ordermultiplequantity", "roundingvalue"],
   unit: ["uom", "unitofmeasure", "units"],
@@ -27,6 +27,10 @@ const aliases: Record<Column, string[]> = {
 const key = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, "");
 function field(heading: string) {
   const title = key(heading);
+  if (/^(qty|quantity)?per(unit|assembly|assy|kit|set|piece|item|product)$/.test(title)) return "qty";
+  if (/^(last|lastpurchase|standard|std|average|avg)?(unit)?(cost|price)(usd)?(ea|each)?$/.test(title)) return "price";
+  if (/^(qty|quantity)?(allocated|committed|reserved)(qty|quantity)?$/.test(title) ||
+      /^(?:(?:qty|quantity)\s+)?(?:allocated|committed|reserved)\s+(?:to|for)\s+\S/i.test(heading)) return "reserved";
   return columns.find(c => title === key(fields[c]) || aliases[c].includes(title));
 }
 
@@ -80,6 +84,7 @@ export function assemblyPlan(sheet: AssemblySheet) {
   const bom: BomRecord = { id: "", company: "", plant_id: "", parent_item_id: "", base_qty: "1", revision: "", lines: [] };
   const itemById = new Map<string, ItemRecord>();
   const stockByPart = new Map<string, PartStock>();
+  const balances = new Map<string, { available?: number; onHand?: number; reserved?: number }>();
   for (const [i, row] of rows.entries()) {
     const cell = (c: Column) => row[mapping[c] ?? -1]?.trim() ?? "";
     const id = cell("part"), name = cell("name"), unit = cell("unit") || "ea";
@@ -94,7 +99,7 @@ export function assemblyPlan(sheet: AssemblySheet) {
     if (price === undefined) return { error: where + "Enter a unit cost in USD with up to six decimals." };
     const available = numeric(cell("stock"), 4);
     const onHand = numeric(cell("onHand"), 4);
-    const reserved = mapping.reserved === undefined ? 0 : numeric(cell("reserved"), 4);
+    const reserved = numeric(cell("reserved"), 4);
     const minimum = numeric(cell("minimum"), 4);
     const multiple = numeric(cell("multiple"), 4);
     for (const c of ["stock", "onHand", "reserved", "minimum", "multiple"] as const) {
@@ -104,7 +109,9 @@ export function assemblyPlan(sheet: AssemblySheet) {
     if (prior && (prior.base_unit !== unit || Number(prior.standard_unit_cost_6dp) !== price)) {
       return { error: where + "Use the same unit and cost wherever this part appears." };
     }
-    const usable = available ?? (onHand !== undefined && reserved !== undefined ? Math.max(0, materialQty(onHand - reserved)) : undefined);
+    const usable = available ?? (onHand !== undefined && (reserved !== undefined || mapping.reserved === undefined)
+      ? Math.max(0, materialQty(onHand - (reserved ?? 0))) : undefined);
+    if (!balances.has(id) || usable !== undefined) balances.set(id, { available, onHand, reserved });
     if (usable !== undefined) {
       const stock = stockByPart.get(id);
       if (stock && stock.byPlant.get("")?.projected !== usable) {
@@ -132,28 +139,36 @@ export function assemblyPlan(sheet: AssemblySheet) {
     const settings = itemById.get(line.id)?.plant_mrp?.[""];
     const buyCost = dollars.format(line.moqRoundedOrderQty * line.unitCost!);
     if (line.stock) cents += Number(buyCost.replace(".", ""));
-    return { ...line, buyCost, minimum: settings?.min_lot_size, multiple: settings?.rounding_value };
+    return { ...line, ...balances.get(line.id), buyCost, minimum: settings?.min_lot_size, multiple: settings?.rounding_value };
   });
   if (materials === null || materials * 100 > Number.MAX_SAFE_INTEGER || !Number.isSafeInteger(cents)) {
     return { error: "Check the batch size and unit costs." };
   }
   const purchase = lines.every(line => line.stock) ? cents / 100 : null;
-  return { result: { size, lines, materials, purchase } };
+  const priority = (line: typeof lines[number]) => !line.stock ? 1 : line.shortageQty > 0 ? 0 : 2;
+  lines.sort((a, b) => priority(a) - priority(b));
+  return { result: { size, lines, materials, purchase, mapping } };
 }
 
 type Plan = NonNullable<ReturnType<typeof assemblyPlan>["result"]>;
 
-export function buyList({ size, lines, materials, purchase }: Plan) {
+export function buyList({ size, lines, materials, purchase, mapping }: Plan) {
   const check = "Check stock";
   const limits = lines.some(line => line.minimum || line.multiple);
+  const inputs = (["onHand", "reserved"] as const).filter(c => mapping[c] !== undefined);
+  const calculated = mapping.stock === undefined && mapping.onHand !== undefined;
   return tableCsv([
-    [...Object.values(parts), "Required", "Buy", "Buy cost (USD)", "Build quantity", "Total materials (USD)", "Total to buy (USD)",
+    [...Object.values({ ...parts, stock: calculated ? "Available (calculated)" : parts.stock }),
+      "Required", "Buy", "Buy cost (USD)", "Build quantity", "Total materials (USD)", "Total to buy (USD)",
+      ...inputs.map(c => fields[c]),
       ...(limits ? Object.values(ordering) : [])],
     ...lines.map((line, i) => [
-      line.id, line.name, String(line.qtyPerAssembly), String(line.unitCost), line.stock ? String(line.usableQty) : "",
+      line.id, line.name, String(line.qtyPerAssembly), String(line.unitCost),
+      String((calculated ? line.stock?.projected : line.available) ?? ""),
       line.unit, String(line.requiredQty), line.stock ? String(line.moqRoundedOrderQty) : check,
       line.stock ? line.buyCost : check, String(size),
       i ? "" : dollars.format(materials), i ? "" : purchase === null ? check : dollars.format(purchase),
+      ...inputs.map(c => String(line[c] ?? "")),
       ...(limits ? [line.minimum ?? "", line.multiple ?? ""] : []),
     ]),
   ]);

@@ -7,7 +7,7 @@ import {
 import { DrawerModal } from "../../components/DrawerModal";
 import { countOf } from "../../lib/format";
 import type { ThemeMode } from "../../types/domain";
-import { boundsDimensionsMm, formatStudioDims, modelSizeText, type ModelSize } from "./dimensions";
+import { boundsDimensionsMm, dimensionLabels, dimensionText, formatStudioDims, modelSizeText, type ModelSize } from "./dimensions";
 import { ModelSpacing } from "./ModelSpacing";
 import { readModel, type OpenedModel } from "./modelFile";
 import type { ModelUnit } from "./geometryEngine";
@@ -58,6 +58,9 @@ function MeasuredModel({
     savedSize?.solid ? { solid: savedSize.solid } : undefined);
   const [hideOtherParts, setHideOtherParts] = useState(savedSize?.isolated ?? false);
   const [unit, setUnit] = useState<"in" | "mm">(savedSize?.unit ?? "mm");
+  const [openingMode] = useState<"measure" | "select">(savedSize?.dimension ? "measure" : "select");
+  const [dimension, setDimension] = useState(savedSize?.dimension);
+  const [hint, setHint] = useState<string>();
   const [confirmedUnit, setConfirmedUnit] = useState(false);
   const [inputUnit, setInputUnit] = useState<"m" | "mm" | "in" | undefined>(
     /\.glb$/i.test(file.name) ? "m" : /\.stl$/i.test(file.name) ? "mm" : undefined,
@@ -66,31 +69,42 @@ function MeasuredModel({
   const loadCopy = useCallback(async () => model.bytes.slice().buffer, [model]);
   const solids = info?.solids ?? [];
   const isolated = hideOtherParts ? selection?.solid ?? null : null;
-  const measurement = info && size ? { solid: selection?.solid ?? null, mm: size, unit, isolated: !!isolated } : undefined;
+  const measurement = info && size ? { solid: selection?.solid ?? null, mm: size, unit, isolated: !!isolated, dimension } : undefined;
   useEffect(() => {
     if (measurement) onSizeChange?.(measurement);
   }, [measurement, onSizeChange]);
 
   return <>
-    <BomcadViewer3D bytes={model.bytes} fileName={model.name} height="clamp(230px, 55dvh, 640px)"
-      className="local-preview" inputUnit={inputUnit}
-      theme={theme} onLoad={setInfo} selectedSolid={selection?.solid} isolatedSolid={choosePart ? isolated : undefined}
-      onSelectSolid={detail => {
-        if (!isolated || detail.solid) setSelection(detail);
-      }} />
+    <div className="model-viewport">
+      <BomcadViewer3D bytes={model.bytes} fileName={model.name} height="clamp(230px, 55dvh, 640px)"
+        className="local-preview" inputUnit={inputUnit} mode={openingMode}
+        theme={theme} onLoad={setInfo} selectedSolid={selection?.solid} isolatedSolid={choosePart ? isolated : undefined}
+        measuredPoints={dimension?.points} onMeasure={onSizeChange && (reading => {
+          setDimension(reading.dimension);
+          setHint(reading.hint);
+        })}
+        onSelectSolid={detail => {
+          if (detail.solid !== (selection?.solid ?? null)) setDimension(undefined);
+          if (!isolated || detail.solid) setSelection(detail);
+        }} />
+      {(dimension || hint) && <output className="model-reading">
+        {dimension ? <>{dimensionLabels[dimension.kind]} <strong>{dimensionText(dimension, unit)}</strong></> : hint}
+      </output>}
+    </div>
     {info && <div className="local-model-controls">
       <div className="local-model-size" aria-live="polite">
         <strong>{selection?.solid || (info.format === "glb" ? countOf(solids.length, "mesh", "meshes") : countOf(solids.length, "solid"))}</strong>
         {measurement && <div>{onSizeChange ? modelSizeText(measurement) : formatStudioDims(size, unit) + " " + unit}</div>}
       </div>
       {choosePart && solids.length > 1 && selection?.solid && <button type="button" className="btn"
-        onClick={() => setHideOtherParts(!hideOtherParts)}>
+        onClick={() => { setDimension(undefined); setHideOtherParts(!hideOtherParts); }}>
         {isolated ? "Show other parts" : "Hide other parts"}
       </button>}
       {onCompare && <button className="btn" onClick={() => onCompare(confirmedUnit ? inputUnit : undefined)}>Compare revisions</button>}
       {choosePart && solids.length > 1 ? <label>Part
         <select className="select" value={selection?.solid ?? ""} onChange={event => {
           const solid = event.currentTarget.value;
+          setDimension(undefined);
           if (!solid) setHideOtherParts(false);
           setSelection(solid ? { solid } : undefined);
         }}>
@@ -102,6 +116,7 @@ function MeasuredModel({
         <select className="select" value={inputUnit}
           onChange={event => {
             setSelection(undefined);
+            setDimension(undefined);
             setConfirmedUnit(true);
             setInputUnit(event.target.value as ModelUnit);
           }}>

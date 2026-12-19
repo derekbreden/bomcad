@@ -132,14 +132,14 @@ export function ServiceSaleLines({ draft, estimate, update, heading = "Work and 
     <div><button type="button" className="btn" onClick={() => update({ lines: [...draft.lines, emptySalesLine()] })}>
       <Plus size={14} /> Add a line
     </button></div>
-    <details className="sq-inquiry gs-details">
+    <details className="sq-inquiry gs-details" onInvalid={event => { event.currentTarget.open = true; }}>
       <summary>Dates, tax and notes</summary>
       <div className="gs-parties">
         <label className="sq-field">Issue date
           <input className="input" type="date" value={draft.date} onChange={e => update({ date: e.target.value })} />
         </label>
-        <label className="sq-field">{estimate ? "Valid until" : "Payment due"}
-          <input className="input" type="date" value={draft.dueDate}
+        <label className="sq-field">{estimate ? "Valid through (optional)" : "Payment due"}
+          <input className="input" type="date" value={draft.dueDate} min={estimate ? draft.date : undefined}
             onChange={e => update({ dueDate: e.target.value })} />
         </label>
         <label className="sq-field">Sales tax amount ($)

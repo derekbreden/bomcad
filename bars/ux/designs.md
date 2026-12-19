@@ -1,5 +1,42 @@
 # Design experiments
 
+## Which jobs bring them here?
+
+**What does someone with a real job in hand choose to search for?** On December 19
+the simulated electrician independently wanted a customer estimate. The planner
+wanted to chase overdue parts from an SAP export. The model builder wanted to keep
+photographs with measurements between prints. The last two searches led elsewhere.
+A study with the right file and a deadline can test a decision. Demand for that job
+remains open.
+
+These were separate readers in phone-width Chrome. When their query matched, a
+draft offer sat above captured results. They could choose a competing result or
+stop. The search study has its own file picker and document viewer. No ad ran.
+
+### How did they decide?
+
+| What the reader had | What happened | Next decision |
+| --- | --- | --- |
+| Ray chose a garage circuit estimate and searched for “free electrician estimate template fill out on phone PDF”. | He entered four hours and parts, then reopened the [named $545 estimate](evidence/search-jobs/garage-estimate.png). An earlier $855 estimate had surprised its author with a validity date. The seller chooses whether to put one on the customer copy. | Can he find it in Files on his own phone, share it and read the printout? Keep the request for an installed phone app separate. |
+| Max brought a supplier model and chose what to check. | For “open STEP file on phone measure dimensions” he used the [52.13 mm outside width](evidence/search-jobs/open-supplier.png) and stopped. | Does the report identify the exact model if the supplier reuses its filename? |
+| Max had [a replacement clip](files/MC-17.step) and a truck to catch. The 18 mm divider needs half a millimetre of total play. | The first reader reached the inside edge and got [Pick copied](evidence/search-jobs/clip-edge.png). The PDF only showed outside dimensions. Fresh readers chose “measure STEP file online phone” and tapped the inside wall. They declined the clip on the [18.25 mm gap](evidence/search-jobs/clip-gap.png). | Can a colleague locate the two measured points on the right revision? |
+| Austin had [a parts export](files/K-14_guide_wheel_kit.csv) and needed 24 kits without touching service stock. | The first reader had to discover that the 28 wheels included 6 on hold and match the column by hand. A fresh reader searched “BOM cost and shortage calculator CSV reserved stock”, checked 22 available, then reopened his [buy list for three shortages](evidence/search-jobs/wheel-shortages.png). Two wheels, five spacers and eight locknuts cost $21.82 to cover. Materials total $372. | Does he notice when an export already nets out reservations? He would still check open receipts in SAP. |
+
+### Which searches missed the offer?
+
+The first readers chose another result for “free estimate maker on phone no signup”
+and “BOM shortage checker Excel inventory”. Neither search triggered the original draft.
+With the captured alternatives held steady and a matching offer, fresh readers
+reopened the [$250 labor estimate](evidence/search-jobs/hall-lights.png) for customer-supplied
+lights and located [one missing clamp](evidence/search-jobs/rail-clamp.png) in the
+[workbook](files/Lark-Creek-bom.xlsx). The costing headline gave the planner pause.
+Try a stock sheet without prices before promising a general shortage check.
+
+For “measure STEP file online phone distance between faces”, a supplied search
+with the gap offer led to a detour through the desktop downloads. The reader
+returned to the browser and [checked the opening](evidence/search-jobs/inside-width.png).
+Keep these matched replays separate from readers who chose the search themselves.
+
 ## What happens after a paid search?
 
 **Ray still took out his carbon pad.** His own search was “electrician estimate

@@ -75,10 +75,24 @@ it("shows the selected part in inches and the unmodified clearance to a recipien
   expect(await keptFile(draft.model.digest)).toBeUndefined();
 });
 
-it("opens a fit check again from its PDF, which carries the check and no code", async () => {
-  const work = newWork(fitChecks, await check());
-  const pdf = await sheetPdf({ heading: "Fit check", title: "Cover against Bracket" }, fitChecks, work);
-  expect(await readWorkInput(new File([pdf], "Fit check - Motor bracket.pdf", { type: "application/pdf" }), [fitChecks])).toEqual(work);
+it("keeps a measured opening distinct from the outside dimensions, even without the model", async () => {
+  const draft = await check();
+  draft.size = {
+    solid: null, isolated: false, unit: "mm", mm: [26.25, 30, 20],
+    dimension: { kind: "gap", mm: 18.25, solid: "Bracket", points: [[4, 12, 10], [22.25, 12, 10]] },
+  };
+  const work = newWork(fitChecks, draft);
+  window.history.replaceState(null, "", "/step-viewer/" + new URL(await workLink(fitChecks, work)).hash);
+  render(<PublicCad tool="step-viewer" />);
+  expect(await screen.findByText("Gap at this point · 18.25 mm")).toBeVisible();
+  expect(screen.getByText("26.25 × 30.00 × 20.00 mm")).toBeVisible();
+  const pdf = await sheetPdf({ heading: "STEP dimensions", title: "Bracket" }, fitChecks, work);
+  const file = new File([pdf], "Bracket.pdf", { type: "application/pdf" });
+  expect(await readWorkInput(file, [fitChecks])).toEqual(work);
+  for (const invalid of [{ mm: 26.25 }, { kind: "toString" }, { points: [[4, 12, 10]] }, { mm: NaN }]) {
+    const size = { ...draft.size, dimension: { ...draft.size.dimension, ...invalid } };
+    expect(fitChecks.fields({ ...draft, size })).toBeUndefined();
+  }
 }, 30_000);
 
 it("puts the model it measured in the vault, scans it and opens Fit & Checks on it", async () => {

@@ -3,8 +3,8 @@ import { ArrowRight, Tag } from "lucide-react";
 import { MailingLabels } from "../../../components/MailingLabels";
 import { keepWork } from "../../../kept/store";
 import { newWork, reviseWork } from "../../../kept/work";
-import { countOf, todayIsoDate } from "../../../lib/format";
-import { blankAddress, postalLines } from "../../../lib/postalAddress";
+import { countOf } from "../../../lib/format";
+import { postalLines } from "../../../lib/postalAddress";
 import type { SalesCustomerCopy } from "../SalesCustomerCopy";
 import { CustomerPdfActions } from "./CustomerPdfActions";
 import { ServiceSaleLines } from "../ServiceSaleEditor";
@@ -14,8 +14,8 @@ import { GuestSalesList } from "./GuestSalesList";
 import { useCustomerSheet } from "./useCustomerSheet";
 import { salesPapersPdf } from "./guestSalesCopy";
 import {
-  emptySalesLine, estimates, formatSalesAmount, guestSaleTotals, salesReviewProblem, salesTermsProblem,
-  type GuestSalesFields, type GuestSalesRecord,
+  estimates, formatSalesAmount, guestSaleTotals, newSaleFields, salesReviewProblem, salesTermsProblem,
+  type GuestSalesRecord,
 } from "./guestSalesRecord";
 
 /**
@@ -33,10 +33,7 @@ export function GuestSheet({ file, seller, onOpen, onMade }: {
   const [jobs, setJobs] = useState<Record<number, string>>({});
   const [prices, setPrices] = useState<Record<number, string>>({});
   const [leftOut, setLeftOut] = useState<ReadonlySet<number>>(new Set());
-  const [shared, setShared] = useState<GuestSalesFields>(() => ({
-    seller, customer: "", address: blankAddress(), job: "", date: todayIsoDate(), dueDate: todayIsoDate(30),
-    notes: "", tax: "", lines: [emptySalesLine()],
-  }));
+  const [shared, setShared] = useState(() => ({ ...newSaleFields("estimate"), seller }));
   const [tried, setTried] = useState(false);
   const [making, setMaking] = useState(false);
   const [made, setMade] = useState<GuestSalesRecord[]>();

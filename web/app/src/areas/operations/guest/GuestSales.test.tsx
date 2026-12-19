@@ -5,6 +5,7 @@ import { workLink } from "../../../kept/link";
 import * as pdf from "../../../kept/pdf";
 import { keptWorkOf } from "../../../kept/store";
 import { newWork, workFile } from "../../../kept/work";
+import { todayIsoDate } from "../../../lib/format";
 import { GuestSales } from "./GuestSales";
 import { ServiceCalls } from "./ServiceCalls";
 import { customerLists, keepCustomers, keptCustomers } from "./customerList";
@@ -89,6 +90,7 @@ it("comes back to the same estimate after the tab closes, lists the others and r
   }), true));
   expect(screen.getByLabelText("Customer")).toHaveValue("Morgan Ellis");
   expect(screen.getByLabelText("Description 2")).toHaveValue("Cable and outlets");
+  expect(screen.getByLabelText("Payment due")).toHaveValue(todayIsoDate(30));
   fireEvent.click(screen.getByRole("button", { name: "Add a line" }));
   fill("Description 3", "Extra outlet by the freezer");
   expect(screen.queryByText("Change")).not.toBeInTheDocument();
@@ -152,9 +154,39 @@ it("addresses the estimate to where the customer gets mail", async () => {
   expect(screen.getByText("· 48 Elm Avenue, Allston, MA 02134")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Review estimate" }));
   const copy = screen.getByRole("article", { name: "Customer estimate" });
-  expect(copy).toHaveTextContent("Prepared for John Smith48 Elm AvenueAllston, MA 02134Valid through");
+  expect(copy).toHaveTextContent("Prepared for John Smith48 Elm AvenueAllston, MA 02134");
+  expect(copy).not.toHaveTextContent("Valid through");
   await waitFor(async () => expect((await keptWorkOf(estimates))[0]?.revisions[0]?.fields.address)
     .toEqual({ street: "48 Elm Avenue", city: "Allston", state: "MA", postalCode: "2134" }));
+});
+
+it("keeps the chosen valid-through date on its revision when the next copy leaves it off", async () => {
+  render(<GuestSales kind="estimate" />);
+  await screen.findByLabelText("Customer");
+  await writeEstimate("Pat Example", "Garage workshop", "6");
+  fireEvent.click(screen.getByText("Dates, tax and notes"));
+  fill("Issue date", "2027-01-08");
+  const validity = screen.getByLabelText(/Valid through/);
+  expect(validity).toHaveValue("");
+  fireEvent.change(validity, { target: { value: "2027-01-07" } });
+  fireEvent.click(screen.getByText("Dates, tax and notes"));
+  fireEvent.click(screen.getByRole("button", { name: "Review estimate" }));
+  expect(validity).toBeVisible();
+  expect(validity).toBeInvalid();
+  fireEvent.change(validity, { target: { value: "2027-01-08" } });
+  fireEvent.click(screen.getByRole("button", { name: "Review estimate" }));
+  const copy = () => screen.getByRole("article", { name: "Customer estimate" });
+  expect(copy()).toHaveTextContent("Valid through Jan 8, 2027");
+  fireEvent.click(screen.getByRole("button", { name: "Revise estimate" }));
+  fireEvent.click(screen.getByText("Dates, tax and notes"));
+  const revised = screen.getByLabelText(/Valid through/);
+  expect(revised).toHaveValue("2027-01-08");
+  fireEvent.change(revised, { target: { value: "" } });
+  fireEvent.click(screen.getByRole("button", { name: "Review estimate" }));
+  expect(copy()).not.toHaveTextContent("Valid through");
+  fill("Revision", "1");
+  expect(copy()).toHaveTextContent("Valid through Jan 8, 2027");
+  await waitFor(async () => expect((await keptWorkOf(estimates))[0]?.revisions).toHaveLength(2));
 });
 
 it("keeps each customer an estimate was written to and offers them by name for the next job", async () => {
@@ -248,6 +280,7 @@ it("makes an estimate for each customer in a spreadsheet and keeps them as custo
   }
   const kept = await keptWorkOf(estimates);
   expect(kept).toHaveLength(24);
+  expect(kept.every(estimate => estimate.revisions[0].fields.dueDate === "")).toBe(true);
   expect(kept.every(estimate => estimate.revisions.length === 1 && estimate.draft.lines[0].unitPrice === "95")).toBe(true);
   expect(kept.filter(estimate => estimate.draft.customer === "Maria Russo").map(estimate => estimate.draft.address.street).sort())
     .toEqual(["210 Elm St", "46 Spring St"]);
@@ -283,6 +316,9 @@ it("prices two jobs for the same name separately without a price column, then ad
   fill("Description 1", "Service call");
   fireEvent.change(screen.getByTestId("quote-price-0"), { target: { value: "95" } });
   expect(screen.getByText("$335.00 to $1,345.00")).toBeVisible();
+  fireEvent.click(screen.getByText("Dates, tax and notes"));
+  fill("Issue date", "2027-01-08");
+  fill("Valid through (optional)", "2027-02-02");
   fireEvent.click(screen.getByRole("button", { name: "Make 2 estimates" }));
   expect(await screen.findByRole("button", { name: /Maria Russo.*210 Elm St/ })).toHaveTextContent("$1,345.00");
   const freezer = screen.getByRole("button", { name: /Maria Russo.*46 Spring St/ });
@@ -291,6 +327,7 @@ it("prices two jobs for the same name separately without a price column, then ad
   fireEvent.click(freezer);
   expect(await screen.findByRole("button", { name: "Download PDF" })).toBeEnabled();
   expect(screen.queryByText(/210 Elm St/)).toBeNull();
+  expect(screen.getByRole("article")).toHaveTextContent("Valid through Feb 2, 2027");
 });
 
 it("a new quote without visit dates leaves the customer's last service intact", async () => {

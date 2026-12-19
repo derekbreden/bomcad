@@ -1,6 +1,6 @@
 import { declareKind } from "../../kept/work";
 import type { Gap } from "./clearance";
-import type { ModelSize } from "./dimensions";
+import { dimensionLabels, type ModelSize } from "./dimensions";
 import type { LayoutRecord } from "./layoutRecord";
 
 /**
@@ -51,13 +51,24 @@ function readFitCheck(value: unknown): FitCheck | undefined {
   const layout = check.layout === undefined ? undefined : readLayout(check.layout);
   const before = check.before === undefined ? undefined : readGap(check.before);
   const size = check.size;
+  const dimension = size?.dimension;
+  if (dimension !== undefined && (!dimension || typeof dimension.kind !== "string" || !Object.hasOwn(dimensionLabels, dimension.kind)
+    || typeof dimension.solid !== "string" || !dimension.solid || !finite(dimension.mm) || dimension.mm <= 0
+    || !Array.isArray(dimension.points) || dimension.points.length !== 2
+    || !dimension.points.every(p => Array.isArray(p) && p.length === 3 && p.every(finite)))) return;
+  if (dimension) {
+    const [a, b] = dimension.points;
+    const length = Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+    if (!length || Math.abs(length - dimension.mm) > 0.001) return;
+  }
   if (size !== undefined && (!size || !(size.unit === "in" || size.unit === "mm")
     || !(size.solid === null || (typeof size.solid === "string" && size.solid.length))
     || typeof size.isolated !== "boolean" || (size.isolated && !size.solid)
     || !Array.isArray(size.mm) || size.mm.length !== 3 || !size.mm.every(n => finite(n) && n >= 0))) return;
   if ((check.layout !== undefined && !layout) || (check.before !== undefined && !before)) return;
   return { model: { name: model.name, size: model.size, digest: model.digest },
-    ...(size && { size: { unit: size.unit, solid: size.solid, isolated: size.isolated, mm: size.mm } }),
+    ...(size && { size: { unit: size.unit, solid: size.solid, isolated: size.isolated, mm: size.mm,
+      ...(dimension && { dimension: { kind: dimension.kind, solid: dimension.solid, points: dimension.points, mm: dimension.mm } }) } }),
     ...(layout && { layout }), ...(before && { before }) };
 }
 

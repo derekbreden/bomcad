@@ -11,7 +11,7 @@ import { fileDigest, keepFile, keptFile } from "../../kept/store";
 import { useKeptWork, useWorkDrop } from "../../kept/useKeptWork";
 import { newWork, sameFields, type KeptWork } from "../../kept/work";
 import { workbenchAsset } from "../../lib/workbenchAsset";
-import { modelSizeText } from "./dimensions";
+import { dimensionLabels, dimensionText, modelSizeText } from "./dimensions";
 import { fitChecks, moveText, type FitCheck } from "./fitCheckWork";
 import { LocalModel } from "./ModelPreview";
 import { dimension, fitReading } from "./ModelSpacing";
@@ -28,7 +28,15 @@ const sizeText = (bytes: number) => bytes >= 1e6 ? (bytes / 1e6).toFixed(1) + " 
 function fitSheet(work: KeptWork<FitCheck>): Sheet {
   const { model, layout, before, size } = work.draft;
   const figures: Sheet["figures"] = [];
+  const sections: Sheet["sections"] = [];
   if (size) {
+    const picked = size.dimension;
+    if (picked) {
+      const secondUnit = size.unit === "mm" ? "in" : "mm";
+      figures.push({ label: dimensionLabels[picked.kind], value: dimensionText(picked, size.unit) + " · " + dimensionText(picked, secondUnit), strong: true });
+      sections.push({ heading: picked.solid + " · X, Y, Z in mm",
+        text: picked.points.map(point => point.map(n => n.toFixed(3)).join(", ")).join("  →  ") });
+    }
     figures.push({ label: "Measured", value: size.solid || "Whole model" },
       { label: "Overall size · X × Y × Z", value: modelSizeText(size), strong: true },
       { label: "Equivalent size", value: modelSizeText(size, size.unit === "mm" ? "in" : "mm") });
@@ -47,7 +55,7 @@ function fitSheet(work: KeptWork<FitCheck>): Sheet {
     title: fitChecks.title(work.draft),
     lines: [model.name + " · " + sizeText(model.size)],
     figures,
-    sections: [{ heading: "Model fingerprint", text: "SHA-256 " + model.digest }],
+    sections: [...sections, { heading: "Model fingerprint", text: "SHA-256 " + model.digest }],
   };
 }
 
@@ -192,7 +200,9 @@ function StepViewer() {
     </div>
     {kept.unread && <p className="kept-issue" role="alert">This link couldn’t be opened. Ask for the fit check’s PDF or a new link.</p>}
     {listing ? <SavedWork kind={fitChecks} detail={saved => [
-      saved.model.name, saved.layout && saved.size?.solid, saved.size && modelSizeText(saved.size),
+      saved.model.name, saved.layout && saved.size?.solid,
+      saved.size?.dimension && dimensionLabels[saved.size.dimension.kind] + " " + dimensionText(saved.size.dimension, saved.size.unit),
+      saved.size && modelSizeText(saved.size),
     ].filter(Boolean).join(" · ")}
       state={saved => formatShortDate(saved.updatedAt.slice(0, 10), true)}
       onOpen={saved => { kept.show(saved); setListing(false); }} /> : <>
@@ -200,6 +210,7 @@ function StepViewer() {
         {model ? <h2 ref={modelName} tabIndex={-1}>{model.name}</h2>
           : missing ? <div className="public-step-missing">
             <h2>{fitChecks.title(check)}</h2>
+            {check.size?.dimension && <strong>{dimensionLabels[check.size.dimension.kind]} · {dimensionText(check.size.dimension, check.size.unit)}</strong>}
             {check.size && <p>{check.size.solid || "Whole model"} · X × Y × Z</p>}
             {check.size && <strong>{modelSizeText(check.size)}</strong>}
             {check.size && <p>{modelSizeText(check.size, check.size.unit === "mm" ? "in" : "mm")}</p>}
