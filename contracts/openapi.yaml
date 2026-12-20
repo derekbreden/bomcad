@@ -698,6 +698,8 @@ components:
           type: boolean
         can_manage_quality:
           type: boolean
+        can_override_price:
+          type: boolean
         can_post_invoice:
           type: boolean
         can_post_journal:
@@ -740,6 +742,7 @@ components:
         - can_configure_quote
         - can_post_invoice
         - can_collect_payment
+        - can_override_price
         - can_post_journal
         - can_close_period
         - can_export_financials

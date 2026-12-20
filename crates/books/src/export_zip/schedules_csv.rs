@@ -6,6 +6,42 @@ use super::*;
 // 08 — Fixed Assets & Depreciation CSV
 // =============================================================================
 
+fn is_depreciation_account(
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+    code: &AccountCode,
+) -> bool {
+    match catalog.get(code) {
+        Some(a) => a.role == AccountRole::Depreciation,
+        None => code.as_str() == accounts::DEPRECIATION_EXPENSE,
+    }
+}
+
+fn is_fixed_asset_account(
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+    code: &AccountCode,
+) -> bool {
+    match catalog.get(code) {
+        Some(a) => {
+            a.role == AccountRole::FixedAsset
+                || (a.role == AccountRole::Other
+                    && code.as_str() == accounts::FIXED_ASSETS
+                    && !a.name.to_ascii_lowercase().contains("prepaid")
+                    && !a.name.to_ascii_lowercase().contains("insurance"))
+        }
+        None => code.as_str() == accounts::FIXED_ASSETS,
+    }
+}
+
+fn is_accum_depr_account(
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+    code: &AccountCode,
+) -> bool {
+    match catalog.get(code) {
+        Some(a) => a.role == AccountRole::ContraAsset,
+        None => code.as_str() == accounts::ACCUMULATED_DEPRECIATION,
+    }
+}
+
 pub(super) fn build_fixed_assets_csv(
     ws: &BooksWorkspace,
     catalog: &BTreeMap<AccountCode, BooksAccount>,
@@ -35,11 +71,13 @@ pub(super) fn build_fixed_assets_csv(
     ])
     .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
 
-    let depr_code =
-        resolve_account_in_catalog(catalog, AccountRole::Depreciation, accounts::DEPRECIATION_EXPENSE);
     let mut depreciation: BTreeMap<&str, (Decimal, Decimal)> = BTreeMap::new();
     for entry in entries.iter().filter(|e| e.posting_date <= to) {
-        for line in entry.lines.iter().filter(|l| l.account == depr_code) {
+        for line in entry
+            .lines
+            .iter()
+            .filter(|l| is_depreciation_account(catalog, &l.account))
+        {
             let Some(asset_id) = line.dimensions.as_ref().and_then(|d| d.custom.get("asset_id")) else {
                 continue;
             };
@@ -53,13 +91,26 @@ pub(super) fn build_fixed_assets_csv(
         }
     }
 
-    let mut unallocated = is.account_balances.get(&depr_code).copied().unwrap_or_default();
+    let depr_code_label = catalog
+        .values()
+        .find(|a| a.active && a.role == AccountRole::Depreciation)
+        .map(|a| a.code.as_str())
+        .unwrap_or(accounts::DEPRECIATION_EXPENSE);
+    let mut unallocated: Decimal = is
+        .account_balances
+        .iter()
+        .filter(|(c, _)| is_depreciation_account(catalog, c))
+        .map(|(_, v)| *v)
+        .sum();
     let mut wrote_asset_rows = false;
     for asset in list_fixed_assets(ws)? {
         if asset.in_service_date > to || asset.disposal.as_ref().is_some_and(|d| d.disposal_date < from) {
             continue;
         }
         let (mut prior, period) = depreciation.remove(asset.asset_id.as_str()).unwrap_or_default();
+        prior += asset
+            .opening_accumulated_depreciation
+            .unwrap_or(Decimal::ZERO);
         unallocated -= period;
         let mut cost = asset.cost_basis;
         let mut retired = Decimal::ZERO;
@@ -133,7 +184,7 @@ pub(super) fn build_fixed_assets_csv(
 
     if wrote_asset_rows && !unallocated.is_zero() {
         wtr.write_record([
-            depr_code.as_str(), "Depreciation without an asset assignment", "", "", "", "", "",
+            depr_code_label, "Depreciation without an asset assignment", "", "", "", "", "",
             &fmt_money_2(unallocated), "", "", "", "", "", "", "",
         ])
         .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
@@ -141,19 +192,13 @@ pub(super) fn build_fixed_assets_csv(
         let cost: Decimal = bs
             .assets
             .iter()
-            .filter(|(c, _)| {
-                c.as_str() == accounts::FIXED_ASSETS
-                    || catalog.get(*c).is_some_and(|a| a.role == AccountRole::FixedAsset)
-            })
+            .filter(|(c, _)| is_fixed_asset_account(catalog, c))
             .map(|(_, v)| *v)
             .sum();
         let accum: Decimal = bs
             .assets
             .iter()
-            .filter(|(c, _)| {
-                c.as_str() == accounts::ACCUMULATED_DEPRECIATION
-                    || catalog.get(*c).is_some_and(|a| a.role == AccountRole::ContraAsset)
-            })
+            .filter(|(c, _)| is_accum_depr_account(catalog, c))
             .map(|(_, v)| v.abs())
             .sum();
         let period_depr = unallocated;
@@ -481,21 +526,13 @@ pub(super) fn collect_cpa_review_exceptions(
     let fa_cost: Decimal = bs
         .assets
         .iter()
-        .filter(|(c, _)| {
-            c.as_str() == accounts::FIXED_ASSETS
-                || catalog.get(*c).is_some_and(|a| a.role == AccountRole::FixedAsset)
-        })
+        .filter(|(c, _)| is_fixed_asset_account(catalog, c))
         .map(|(_, v)| *v)
         .sum();
     let depr_exp: Decimal = is
         .account_balances
         .iter()
-        .filter(|(c, _)| {
-            catalog
-                .get(*c)
-                .is_some_and(|a| a.role == AccountRole::Depreciation)
-                || c.as_str() == accounts::DEPRECIATION_EXPENSE
-        })
+        .filter(|(c, _)| is_depreciation_account(catalog, c))
         .map(|(_, v)| *v)
         .sum();
     if !has_assets_in_period {

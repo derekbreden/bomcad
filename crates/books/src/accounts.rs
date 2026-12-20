@@ -72,6 +72,8 @@ pub enum AccountRole {
     OperatingLoc,
     ProcessorClearing,
     Receivable,
+    #[serde(alias = "other_current_asset", alias = "prepaid")]
+    CurrentAsset,
     Inventory,
     SubcontractorInventory,
     FixedAsset,
@@ -185,6 +187,7 @@ impl AccountRole {
             "operating_loc" => Self::OperatingLoc,
             "processor_clearing" => Self::ProcessorClearing,
             "receivable" | "intercompany_receivable" => Self::Receivable,
+            "current_asset" | "other_current_asset" | "prepaid" => Self::CurrentAsset,
             "subcontractor_inventory" => Self::SubcontractorInventory,
             "inventory" | "intercompany_inventory" => {
                 if code == accounts::INVENTORY_AT_SUBCONTRACTOR {
@@ -251,6 +254,7 @@ impl AccountRole {
             Self::OperatingLoc => "operating_loc",
             Self::ProcessorClearing => "processor_clearing",
             Self::Receivable => "receivable",
+            Self::CurrentAsset => "current_asset",
             Self::Inventory => "inventory",
             Self::SubcontractorInventory => "subcontractor_inventory",
             Self::FixedAsset => "fixed_asset",
@@ -681,10 +685,14 @@ pub fn default_books_accounts() -> BTreeMap<AccountCode, BooksAccount> {
 }
 
 fn infer_standard_role(code: &str, name: &str, account_type: AccountType) -> AccountRole {
-    let is_fx_name = {
-        let l = name.trim().to_ascii_lowercase();
-        l.is_empty() || l.contains("fx") || l.contains("foreign exchange") || l.contains("currency")
-    };
+    let lower = name.trim().to_ascii_lowercase();
+    let is_fx_name =
+        lower.is_empty() || lower.contains("fx") || lower.contains("foreign exchange") || lower.contains("currency");
+    let is_prepaid_or_current_name = lower.contains("prepaid")
+        || lower.contains("insurance")
+        || lower.contains("short-term")
+        || lower.contains("short term");
+    let is_depr_name = lower.is_empty() || lower.contains("deprec") || lower.contains("amort");
     match code {
         accounts::CASH => AccountRole::Bank,
         accounts::UNDEPOSITED_FUNDS => AccountRole::UndepositedFunds,
@@ -693,7 +701,13 @@ fn infer_standard_role(code: &str, name: &str, account_type: AccountType) -> Acc
         accounts::OPERATING_LOC => AccountRole::OperatingLoc,
         accounts::DEFERRED_REVENUE => AccountRole::DeferredRevenue,
         accounts::LOANS_PAYABLE => AccountRole::LoanPayable,
-        accounts::FIXED_ASSETS => AccountRole::FixedAsset,
+        accounts::FIXED_ASSETS => {
+            if is_prepaid_or_current_name {
+                AccountRole::CurrentAsset
+            } else {
+                AccountRole::FixedAsset
+            }
+        }
         accounts::ACCUMULATED_DEPRECIATION => AccountRole::ContraAsset,
         accounts::ACCOUNTS_RECEIVABLE | accounts::INTERCOMPANY_RECEIVABLE => AccountRole::Receivable,
         accounts::INVENTORY_AT_SUBCONTRACTOR => AccountRole::SubcontractorInventory,
@@ -702,7 +716,13 @@ fn infer_standard_role(code: &str, name: &str, account_type: AccountType) -> Acc
         | accounts::INVENTORY_FG
         | accounts::INVENTORY_Q_STOCK
         | accounts::INVENTORY_QUARANTINE
-        | accounts::INTERCOMPANY_IN_TRANSIT => AccountRole::Inventory,
+        | accounts::INTERCOMPANY_IN_TRANSIT => {
+            if is_prepaid_or_current_name {
+                AccountRole::CurrentAsset
+            } else {
+                AccountRole::Inventory
+            }
+        }
         accounts::ACCOUNTS_PAYABLE | accounts::INTERCOMPANY_PAYABLE => AccountRole::Payable,
         accounts::GR_IR_CLEARING => AccountRole::ReceiptClearing,
         accounts::TAX_PAYABLE
@@ -740,7 +760,13 @@ fn infer_standard_role(code: &str, name: &str, account_type: AccountType) -> Acc
         }
         accounts::OUTSIDE_SERVICES_EXPENSE => AccountRole::Contractors1099,
         accounts::FUEL_OIL_EXPENSE => AccountRole::Fuel,
-        accounts::DEPRECIATION_EXPENSE => AccountRole::Depreciation,
+        accounts::DEPRECIATION_EXPENSE => {
+            if is_depr_name {
+                AccountRole::Depreciation
+            } else {
+                AccountRole::Expense
+            }
+        }
         accounts::INTEREST_EXPENSE => AccountRole::LoanInterest,
         _ => match account_type {
             AccountType::Equity => AccountRole::Equity,

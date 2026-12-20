@@ -49,6 +49,9 @@ pub enum MigrateCommand {
         /// Actor ID recorded in the immutable migration audit log.
         #[arg(long, default_value = "cli-migrate")]
         actor: String,
+        /// Optional companion stock-layers CSV (auto-discovered at `<path>.stock-layers.csv` if present).
+        #[arg(long)]
+        stock_layers: Option<PathBuf>,
         /// Persist migrated accounts, master entities, and balanced journals (omit for dry-run preview).
         #[arg(long)]
         commit: bool,
@@ -111,10 +114,12 @@ pub fn run_migrate(
             currency,
             as_of,
             actor,
+            stock_layers,
             commit,
         } => {
             validate_tenant_slug(&tenant).map_err(|e| anyhow::anyhow!("{e}"))?;
             let input_path = resolve_path(cwd, &path);
+            let stock_layers_resolved = stock_layers.as_deref().map(|p| resolve_path(cwd, p));
             let fmt = QuickBooksFormat::from_str(&format).map_err(|e| anyhow::anyhow!("{e}"))?;
             let ccy = Currency::new(&currency).map_err(|e| anyhow::anyhow!("{e}"))?;
 
@@ -135,8 +140,13 @@ pub fn run_migrate(
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
             }
 
-            let report = QuickBooksImporter::import_path(&input_path, &db, &opts)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let report = QuickBooksImporter::import_path_with_stock_layers(
+                &input_path,
+                stock_layers_resolved.as_deref(),
+                &db,
+                &opts,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
 
             let ok = report.balanced
                 && report.tied_out_to_source
@@ -574,6 +584,7 @@ mod tests {
                     currency: "USD".to_string(),
                     as_of: None,
                     actor: "test".to_string(),
+                    stock_layers: None,
                     commit: false,
                 },
             },
@@ -597,6 +608,7 @@ mod tests {
                     currency: "USD".to_string(),
                     as_of: None,
                     actor: "test".to_string(),
+                    stock_layers: None,
                     commit: true,
                 },
             },

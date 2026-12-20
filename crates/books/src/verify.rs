@@ -607,12 +607,23 @@ fn check_closed_periods(
         }
     }
 
+    let checkpoint_periods: BTreeSet<String> = checkpoints
+        .iter()
+        .map(|cp| format!("{:04}-{:02}", cp.period_year, cp.period_num))
+        .collect();
+
     let closed_periods: Vec<String> = states
         .into_iter()
         .filter_map(|(k, status)| (status == PeriodStatus::Closed).then_some(k))
         .collect();
 
     for period_key in &closed_periods {
+        let canonical_period = period_key.rsplit(':').next().unwrap_or(period_key.as_str());
+        if !checkpoint_periods.contains(canonical_period) {
+            issues.push(format!(
+                "Closed period {period_key} is missing its required close checkpoint row"
+            ));
+        }
         if let Some(snap_map) = closed_chart_by_period.get(period_key) {
             for (code, snap_val) in snap_map {
                 let expected_type = snap_val
@@ -815,47 +826,91 @@ fn check_inventory(
     }
 
     let recon = ledger.reconcile();
-    if !recon.is_reconciled {
+    let is_std_inv_code = |code: &str| {
+        matches!(
+            code,
+            accounts::INVENTORY_RAW
+                | accounts::INVENTORY_WIP
+                | accounts::INVENTORY_AT_SUBCONTRACTOR
+                | accounts::INVENTORY_FG
+                | accounts::INVENTORY_Q_STOCK
+                | accounts::INVENTORY_QUARANTINE
+                | accounts::INTERCOMPANY_IN_TRANSIT
+        )
+    };
+    let mut remapped_non_inv_std = false;
+    let mut custom_inv_codes = Vec::new();
+    for (code, acct) in accounts {
+        if is_std_inv_code(code.as_str()) && !acct.role.is_inventory_like() {
+            remapped_non_inv_std = true;
+        } else if !is_std_inv_code(code.as_str()) && acct.role.is_inventory_like() {
+            custom_inv_codes.push(code.as_str().to_string());
+        }
+    }
+
+    if !remapped_non_inv_std && custom_inv_codes.is_empty() {
+        if !recon.is_reconciled {
+            issues.push(format!(
+                "Inventory subledger ({}) differs from GL ({}) by {}",
+                fmt_money_grouped(recon.subledger_total_value),
+                fmt_money_grouped(recon.gl_inventory_total),
+                fmt_money_grouped(recon.difference)
+            ));
+        }
+    } else if let Ok(engine) = build_finance_engine(ws)
+        && let Ok(tb) = engine.trial_balance(ws.store(), company, cutoff)
+    {
+        let mut gl_inv_total = Decimal::ZERO;
+        let mut active_codes = Vec::new();
+        for std_code in [
+            accounts::INVENTORY_RAW,
+            accounts::INVENTORY_WIP,
+            accounts::INVENTORY_AT_SUBCONTRACTOR,
+            accounts::INVENTORY_FG,
+            accounts::INVENTORY_Q_STOCK,
+            accounts::INVENTORY_QUARANTINE,
+            accounts::INTERCOMPANY_IN_TRANSIT,
+        ] {
+            let treated_as_inv = match accounts.get(&AccountCode::new(std_code)) {
+                Some(a) => a.role.is_inventory_like(),
+                None => true,
+            };
+            if treated_as_inv {
+                let bal = tb.account_debit_minus_credit(std_code);
+                if !bal.is_zero() {
+                    gl_inv_total += bal;
+                    active_codes.push(std_code.to_string());
+                }
+            }
+        }
+        for code in &custom_inv_codes {
+            let bal = tb.account_debit_minus_credit(code);
+            if !bal.is_zero() {
+                gl_inv_total += bal;
+                active_codes.push(code.clone());
+            }
+        }
+        let diff = recon.subledger_total_value - gl_inv_total;
+        if !diff.is_zero() {
+            let label = if active_codes.is_empty() {
+                "GL inventory".to_string()
+            } else {
+                format!("mapped GL inventory accounts [{}]", active_codes.join(", "))
+            };
+            issues.push(format!(
+                "Inventory subledger ({}) differs from {label} ({}) by {}",
+                fmt_money_grouped(recon.subledger_total_value),
+                fmt_money_grouped(gl_inv_total),
+                fmt_money_grouped(diff)
+            ));
+        }
+    } else if !recon.is_reconciled {
         issues.push(format!(
             "Inventory subledger ({}) differs from GL ({}) by {}",
             fmt_money_grouped(recon.subledger_total_value),
             fmt_money_grouped(recon.gl_inventory_total),
             fmt_money_grouped(recon.difference)
         ));
-    } else if let Ok(engine) = build_finance_engine(ws)
-        && let Ok(tb) = engine.trial_balance(ws.store(), company, cutoff)
-    {
-        let mut extra_gl_inv = Decimal::ZERO;
-        let mut extra_codes = Vec::new();
-        for (code, acct) in accounts {
-            let is_std = matches!(
-                code.as_str(),
-                accounts::INVENTORY_RAW
-                    | accounts::INVENTORY_WIP
-                    | accounts::INVENTORY_AT_SUBCONTRACTOR
-                    | accounts::INVENTORY_FG
-                    | accounts::INVENTORY_Q_STOCK
-                    | accounts::INVENTORY_QUARANTINE
-                    | accounts::INTERCOMPANY_IN_TRANSIT
-            );
-            if !is_std && acct.role == AccountRole::Inventory {
-                let bal = tb.account_debit_minus_credit(code.as_str());
-                if !bal.is_zero() {
-                    extra_gl_inv += bal;
-                    extra_codes.push(code.as_str().to_string());
-                }
-            }
-        }
-        if !extra_gl_inv.is_zero() {
-            let combined_gl = recon.gl_inventory_total + extra_gl_inv;
-            issues.push(format!(
-                "Inventory subledger ({}) differs from mapped GL inventory accounts [{}] ({}) by {}",
-                fmt_money_grouped(recon.subledger_total_value),
-                extra_codes.join(", "),
-                fmt_money_grouped(combined_gl),
-                fmt_money_grouped(recon.subledger_total_value - combined_gl)
-            ));
-        }
     }
 
     // Reconcile work-order job WIP (issued quantities, material cost, FG receipts) against

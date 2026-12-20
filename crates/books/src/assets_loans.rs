@@ -658,6 +658,18 @@ pub struct RegisterFixedAssetV2Request {
     /// Optional statutory depreciation tax regime (`tcja_phase_down` or `obbba_2025`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tax_regime: Option<DepreciationTaxRegime>,
+    /// Prior accumulated depreciation already taken before migrating this asset into Bomcad.
+    /// Required when running depreciation in a recovery year after `in_service_date.year()` without
+    /// prior Bomcad depreciation runs.
+    #[serde(default, deserialize_with = "crate::types::de_opt_decimal_flex")]
+    pub opening_accumulated_depreciation: Option<Decimal>,
+    /// Optional last tax year covered by `opening_accumulated_depreciation` (defaults to covering
+    /// all prior years before the first Bomcad run when `opening_accumulated_depreciation` is set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_depreciated_through_year: Option<i32>,
+    /// Optional prior-system disallowed IRC § 179 carryforward imported alongside opening basis.
+    #[serde(default, deserialize_with = "crate::types::de_opt_decimal_flex")]
+    pub opening_section_179_carryforward: Option<Decimal>,
     #[serde(default)]
     pub notes: String,
     #[serde(default)]
@@ -688,6 +700,9 @@ impl From<RegisterFixedAssetRequest> for RegisterFixedAssetV2Request {
             serial_or_vin: r.serial_or_vin,
             declining_balance_pct: None,
             tax_regime: None,
+            opening_accumulated_depreciation: None,
+            opening_depreciated_through_year: None,
+            opening_section_179_carryforward: None,
             notes: r.notes,
             sign_off: r.sign_off,
         }
@@ -746,6 +761,14 @@ pub struct FixedAsset {
     pub notes: String,
     #[serde(with = "rust_decimal::serde::str")]
     pub accumulated_depreciation: Decimal,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub opening_accumulated_depreciation: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_depreciated_through_year: Option<i32>,
     #[serde(with = "rust_decimal::serde::str")]
     pub net_book_value: Decimal,
     #[serde(default)]
@@ -1068,6 +1091,20 @@ struct FixedAssetRegisteredPayload {
     asset_account: AccountCode,
     enterprise_tag: Option<String>,
     serial_or_vin: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    opening_accumulated_depreciation: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opening_depreciated_through_year: Option<i32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    opening_section_179_carryforward: Option<Decimal>,
     notes: String,
     acquisition_journal_id: Option<String>,
 }

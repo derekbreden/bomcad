@@ -198,6 +198,8 @@ pub struct LoanPaymentRecord {
     pub remaining_principal_balance: Decimal,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkbook: Option<CheckbookSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_actual_365_interest: Option<bool>,
     pub memo: String,
 }
 
@@ -735,9 +737,21 @@ pub fn record_loan_payment(
             let same_total = req
                 .total_payment
                 .is_none_or(|t| round_ccy(t, ccy) == rec.total_payment);
-            if !same_loan || !same_date || !same_principal || !same_interest || !same_total {
+            let req_pay_from = req.pay_from_account.trim();
+            let same_pay_from = rec.pay_from_account.as_str() == req_pay_from;
+            let same_convention = rec
+                .use_actual_365_interest
+                .is_none_or(|prev| prev == req.use_actual_365_interest);
+            if !same_loan
+                || !same_date
+                || !same_principal
+                || !same_interest
+                || !same_total
+                || !same_pay_from
+                || !same_convention
+            {
                 return Err(ErpError::Validation(format!(
-                    "loan payment '{pid}' already exists with different loan, date, or amounts; use a new payment_id or reverse the prior payment"
+                    "loan payment '{pid}' already exists with different loan, date, amounts, bank account, or interest convention; use a new payment_id or reverse the prior payment"
                 )));
             }
             return Ok(rec);
@@ -961,6 +975,7 @@ pub fn record_loan_payment(
         journal_entry_id: posted.entry.id,
         remaining_principal_balance: remaining,
         checkbook: None,
+        use_actual_365_interest: Some(req.use_actual_365_interest),
         memo,
     };
     let ev = payments::payment_event(ws, &actor.id, &rec)?;

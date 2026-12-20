@@ -60,6 +60,8 @@ pub enum Permission {
     /// Collect customer payments at the counter or against open AR invoices without granting
     /// general ledger journal, period-close, or financial export privileges.
     CollectPayment,
+    /// Override a catalog sell price or sell below item cost at the counter without manager sign-off.
+    OverridePrice,
     ConfigureQuote,
     WriteSales,
     /// Engineering master data: Parts/Items, BOMs, Routings, Revisions, CAD/PDM.
@@ -99,6 +101,7 @@ impl fmt::Display for Permission {
             Self::ReleaseProduction => "release_production",
             Self::PostInvoice => "post_invoice",
             Self::CollectPayment => "collect_payment",
+            Self::OverridePrice => "override_price",
             Self::ConfigureQuote => "configure_quote",
             Self::WriteSales => "write_sales",
             Self::EditEngineeringMaster => "edit_engineering_master",
@@ -132,6 +135,7 @@ impl Role {
                 ReleaseProduction,
                 PostInvoice,
                 CollectPayment,
+                OverridePrice,
                 ConfigureQuote,
                 WriteSales,
                 EditEngineeringMaster,
@@ -328,6 +332,8 @@ pub struct CapabilityMap {
     pub can_post_invoice: bool,
     #[serde(default)]
     pub can_collect_payment: bool,
+    #[serde(default)]
+    pub can_override_price: bool,
     pub can_post_journal: bool,
     pub can_close_period: bool,
     pub can_export_financials: bool,
@@ -391,6 +397,7 @@ pub fn capabilities_for_actor(actor: &Actor, is_agent: bool) -> CapabilityMap {
         can_configure_quote: has(Permission::ConfigureQuote),
         can_post_invoice: human_has(Permission::PostInvoice),
         can_collect_payment: human_has(Permission::CollectPayment),
+        can_override_price: human_has(Permission::OverridePrice),
         can_post_journal,
         can_close_period: human_has(Permission::ClosePeriod),
         can_export_financials: human_has(Permission::ExportFinancials),
@@ -437,6 +444,7 @@ mod tests {
             Permission::ApprovePo,
             Permission::PostStock,
             Permission::AdjustStock,
+            Permission::OverridePrice,
             Permission::ClosePeriod,
             Permission::ReleaseProduction,
             Permission::EditEngineeringMaster,
@@ -527,6 +535,7 @@ mod tests {
         );
         assert!(
             !cashier.can_adjust_stock
+                && !cashier.can_override_price
                 && !cashier.can_post_journal
                 && !cashier.can_close_period
                 && !cashier.can_manage_finance_master
@@ -535,5 +544,6 @@ mod tests {
                 && !cashier.can_manage_members
         );
         assert!(!actor_with(Role::Cashier).has_permission(Permission::AdjustStock));
+        assert!(!actor_with(Role::Cashier).has_permission(Permission::OverridePrice));
     }
 }

@@ -1273,6 +1273,20 @@ pub fn ensure_wo_in_ops_with_release(
     op_seq_hint: Option<u32>,
     auto_release: bool,
 ) -> OpsServiceResult<WorkOrder> {
+    ensure_wo_in_ops_on_store(db, db, ops, actor, company, wo_id, op_seq_hint, auto_release)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ensure_wo_in_ops_on_store(
+    db: &TenantDb,
+    store: &dyn bomcad_erp_core::EventStore,
+    ops: &mut OpsEngine,
+    actor: &Actor,
+    company: &CompanyCode,
+    wo_id: &WorkOrderId,
+    op_seq_hint: Option<u32>,
+    auto_release: bool,
+) -> OpsServiceResult<WorkOrder> {
     if let Some(existing) = ops.work_order(wo_id).cloned() {
         if ops.routing(&existing.routing_id).is_none() {
             let _ = resolve_real_routing_for_wo(
@@ -1337,7 +1351,7 @@ pub fn ensure_wo_in_ops_with_release(
 
     let sync_actor = Actor::system_admin(&actor.id);
     let created = ops.create_work_order_with_ownership(
-        db,
+        store,
         &sync_actor,
         CreateWorkOrderInput {
             id: wo_id.clone(),
@@ -1360,7 +1374,8 @@ pub fn ensure_wo_in_ops_with_release(
         rec.ownership.clone(),
     )?;
     if auto_release {
-        let released = ops.release_work_order(db, &sync_actor, &created.order.id, rec.start_date)?;
+        let released =
+            ops.release_work_order(store, &sync_actor, &created.order.id, rec.start_date)?;
         Ok(released.order)
     } else {
         Ok(created.order)

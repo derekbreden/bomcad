@@ -314,6 +314,14 @@ pub fn run_books(
             }
             std::fs::write(&out_path, export.content.as_bytes())
                 .with_context(|| format!("writing IIF export {}", out_path.display()))?;
+            let stock_layers_path = if let Some(ref layers_csv) = export.stock_layers_csv {
+                let p = out_path.with_extension("stock-layers.csv");
+                std::fs::write(&p, layers_csv.as_bytes())
+                    .with_context(|| format!("writing stock layers CSV {}", p.display()))?;
+                Some(p)
+            } else {
+                None
+            };
 
             if json_mode {
                 println!(
@@ -323,11 +331,13 @@ pub fn run_books(
                         "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
                         "result": {
                             "path": out_path,
+                            "stock_layers_path": stock_layers_path,
                             "company_code": export.company_code,
                             "legal_name": export.legal_name,
                             "currency": export.currency,
                             "account_count": export.account_count,
                             "transaction_count": export.transaction_count,
+                            "stock_layer_count": export.stock_layer_count,
                             "sha256": export.sha256,
                         },
                     }))?
@@ -338,6 +348,13 @@ pub fn run_books(
                     tenant, export.company_code
                 );
                 println!("  Output:       {}", out_path.display());
+                if let Some(ref lp) = stock_layers_path {
+                    println!(
+                        "  Stock layers: {} ({} open FIFO layer(s))",
+                        lp.display(),
+                        export.stock_layer_count
+                    );
+                }
                 println!("  Accounts:     {}", export.account_count);
                 println!("  Transactions: {}", export.transaction_count);
                 println!("  SHA256:       {}", export.sha256);
@@ -577,6 +594,7 @@ mod tests {
                     currency: "USD".into(),
                     as_of: None,
                     actor: "test".into(),
+                    stock_layers: None,
                     commit: true,
                 },
             },
@@ -672,6 +690,7 @@ mod tests {
                     currency: "USD".into(),
                     as_of: None,
                     actor: "test".into(),
+                    stock_layers: None,
                     commit: true,
                 },
             },

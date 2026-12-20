@@ -158,6 +158,40 @@ async fn recover_committed_response(
             None => ok,
         };
         ok.into_response()
+    } else if rec.aggregate_type.as_deref() == Some("wo")
+        && let Some(wo_id_str) = rec.aggregate_id.as_deref()
+        && let Some(company) = events.first().map(|e| e.company.clone())
+        && let Ok(ops) =
+            bomcad_ops::service::hydration::hydrate_ops_engine(db, &company, "idempotency-recovery")
+        && let Some(order) = ops.work_order(&bomcad_ops::WorkOrderId::new(wo_id_str))
+    {
+        let master_rec = db
+            .with_reader(|conn| {
+                bomcad_master::MasterStore::get::<bomcad_master::WorkOrderRecord>(conn, wo_id_str)
+            })
+            .ok()
+            .flatten()
+            .map(|r| r.data);
+        let payload = json!({
+            "work_order": order,
+            "record": master_rec,
+        });
+        let is_create = events.iter().any(|e| e.event_type == "wo.created");
+        if is_create && scope.method == "POST" {
+            let created = ApiCreated::new(payload);
+            let created = match tenant {
+                Some(slug) => created.with_tenant(slug),
+                None => created,
+            };
+            created.into_response()
+        } else {
+            let ok = ApiOk::ok(payload);
+            let ok = match tenant {
+                Some(slug) => ok.with_tenant(slug),
+                None => ok,
+            };
+            ok.into_response()
+        }
     } else if rec.aggregate_type.as_deref() == Some("journal")
         && let Some(ev) = events.iter().find(|e| e.event_type == "journal.posted")
         && let Ok(entry) = serde_json::from_value::<JournalEntry>(ev.payload.clone())

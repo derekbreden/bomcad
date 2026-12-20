@@ -859,6 +859,24 @@ pub fn import_payroll_register(
     })?;
     let existing_prior = prior.into_iter().next();
 
+    let pre_catalog = load_accounts_catalog(ws)?;
+    let check_payroll_liability = |code: &str, label: &str| -> ErpResult<()> {
+        if let Some(acct) = pre_catalog.get(&AccountCode::from(code)) {
+            if !is_payroll_liability_account(acct) {
+                return Err(ErpError::Validation(format!(
+                    "Account {code} ('{}') is not a {label} liability account; remap or assign a dedicated payroll tax liability account before posting payroll",
+                    acct.name
+                )));
+            }
+        }
+        Ok(())
+    };
+    check_payroll_liability(accounts::WITHHOLDING_TAX_PAYABLE, "payroll withholding")?;
+    check_payroll_liability(
+        accounts::EMPLOYER_PAYROLL_TAX_PAYABLE,
+        "employer payroll tax",
+    )?;
+
     // Ensure `2230` Employer Payroll Tax Payable exists in the company's COA so employer payroll
     // liabilities never bleed into `2200` Sales Tax Payable.
     ensure_system_books_account(
@@ -1987,6 +2005,32 @@ fn farm_employer_tax_account(
         },
     )?;
     Ok(account.code)
+}
+
+fn is_payroll_liability_account(acct: &crate::accounts::BooksAccount) -> bool {
+    if !acct.active || acct.account_type != AccountType::Liability {
+        return false;
+    }
+    let lower = acct.name.to_ascii_lowercase();
+    let looks_like_non_payroll_tax = lower.contains("sales tax")
+        || lower.contains("use tax")
+        || lower.contains("vat")
+        || lower.contains("gst")
+        || lower.contains("hst")
+        || lower.contains("excise");
+    let looks_like_payroll = acct.role == AccountRole::PayrollLiability
+        || lower.contains("payroll")
+        || lower.contains("withhold")
+        || lower.contains("fica")
+        || lower.contains("futa")
+        || lower.contains("suta")
+        || lower.contains("941")
+        || lower.contains("943")
+        || lower.contains("wage");
+    if looks_like_non_payroll_tax && !looks_like_payroll {
+        return false;
+    }
+    looks_like_payroll
 }
 
 /// Ensures a standard Books account exists in the company's Chart of Accounts.

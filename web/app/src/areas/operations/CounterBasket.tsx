@@ -59,11 +59,12 @@ interface Props {
   currency: string;
   pickup: boolean;
   holding: boolean;
+  canEditPrice?: boolean;
   onAdd?: (plant: string) => void;
   onChange: (rows: BasketRow[]) => void;
 }
 
-export function CounterBasket({ rows, currency, pickup, holding, onAdd, onChange }: Props) {
+export function CounterBasket({ rows, currency, pickup, holding, canEditPrice = true, onAdd, onChange }: Props) {
   const first = rows[0];
   const plant = first.location && first.item.shelves[Number(first.location)]?.plant;
   return <>
@@ -101,7 +102,10 @@ export function CounterBasket({ rows, currency, pickup, holding, onAdd, onChange
               readOnly={!!shelf?.serialNo} onChange={e => change({quantity: e.target.value})} />
           </label>
           <label className="field">Unit price ({priceUnit(currency, item.unit)})
-            <input className="input" required inputMode="decimal" value={price} onChange={e => change({unit_price: e.target.value})} />
+            <input className="input" required inputMode="decimal" value={price}
+              readOnly={!canEditPrice && !!item.price && Number(item.price) > 0}
+              title={!canEditPrice && !!item.price && Number(item.price) > 0 ? "Manager approval required to override catalog price" : undefined}
+              onChange={e => change({unit_price: e.target.value})} />
           </label>
         </div>}
         {warning ? <p role="alert">{warning}</p> : !pickup && shelf && (

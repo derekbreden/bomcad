@@ -144,6 +144,43 @@ pub fn register_fixed_asset(
         ));
     }
 
+    let depreciable_basis = match resolved_method {
+        DepreciationMethod::StraightLine => (cost_basis - salvage_value).max(Decimal::ZERO),
+        _ => cost_basis,
+    };
+    let opening_accum = match req.opening_accumulated_depreciation {
+        Some(v) => {
+            let r = norm_ccy(v, ccy);
+            if r < Decimal::ZERO || r > depreciable_basis {
+                return Err(ErpError::Validation(format!(
+                    "opening_accumulated_depreciation ({r}) must be within 0..={depreciable_basis}"
+                )));
+            }
+            Some(r)
+        }
+        None => None,
+    };
+    if let Some(thru_yr) = req.opening_depreciated_through_year
+        && thru_yr < req.in_service_date.year()
+    {
+        return Err(ErpError::Validation(format!(
+            "opening_depreciated_through_year ({thru_yr}) cannot precede in_service_date year ({})",
+            req.in_service_date.year()
+        )));
+    }
+    let opening_sec179_cf = match req.opening_section_179_carryforward {
+        Some(v) => {
+            let r = norm_ccy(v, ccy);
+            if r < Decimal::ZERO || r > cost_basis {
+                return Err(ErpError::Validation(format!(
+                    "opening_section_179_carryforward ({r}) must be within 0..={cost_basis}"
+                )));
+            }
+            Some(r)
+        }
+        None => None,
+    };
+
     if let Some(existing) = list_fixed_assets(ws)?
         .into_iter()
         .find(|a| a.asset_id == aid)
@@ -159,6 +196,8 @@ pub fn register_fixed_asset(
             || existing.bonus_depreciation_rate_override != req.bonus_depreciation_rate_override
             || existing.is_real_property != is_real_property
             || existing.livestock_class != req.livestock_class
+            || existing.opening_accumulated_depreciation != opening_accum
+            || existing.opening_depreciated_through_year != req.opening_depreciated_through_year
             || existing.name != req.name.trim()
         {
             return Err(ErpError::Validation(format!(
@@ -258,6 +297,9 @@ pub fn register_fixed_asset(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned),
+        opening_accumulated_depreciation: opening_accum,
+        opening_depreciated_through_year: req.opening_depreciated_through_year,
+        opening_section_179_carryforward: opening_sec179_cf,
         notes: req.notes.trim().to_string(),
         acquisition_journal_id: acq_je_id.clone(),
     };
@@ -286,7 +328,7 @@ pub fn register_fixed_asset(
         method: payload.method,
         useful_life_months: payload.useful_life_months,
         section_179_election: payload.section_179_election,
-        section_179_carryforward: Decimal::ZERO,
+        section_179_carryforward: payload.opening_section_179_carryforward.unwrap_or(Decimal::ZERO),
         bonus_depreciation_elected: payload.bonus_depreciation_elected,
         bonus_depreciation_rate_override: payload.bonus_depreciation_rate_override,
         tax_regime: payload.tax_regime,
@@ -298,8 +340,14 @@ pub fn register_fixed_asset(
         enterprise_tag: payload.enterprise_tag,
         serial_or_vin: payload.serial_or_vin,
         notes: payload.notes,
-        accumulated_depreciation: Decimal::ZERO,
-        net_book_value: payload.cost_basis,
+        accumulated_depreciation: payload.opening_accumulated_depreciation.unwrap_or(Decimal::ZERO),
+        opening_accumulated_depreciation: payload.opening_accumulated_depreciation,
+        opening_depreciated_through_year: payload.opening_depreciated_through_year,
+        net_book_value: round_ccy(
+            (payload.cost_basis - payload.opening_accumulated_depreciation.unwrap_or(Decimal::ZERO))
+                .max(Decimal::ZERO),
+            ccy,
+        ),
         depreciated_tax_years: vec![],
         status: "active".to_string(),
         acquisition_journal_id: payload.acquisition_journal_id,
@@ -628,14 +676,18 @@ pub(super) fn compute_asset_year_depreciation_with_carryforward(
                 (macrs.macrs_table().expect("MACRS HY table present"), "HY")
             };
             let regular = if idx < table.len() && macrs_basis > Decimal::ZERO {
+                let pct: Decimal = table[idx].parse().expect("valid IRS MACRS percentage");
                 if idx + 1 == table.len() && (!use_mid_quarter || disposal_year != Some(tax_year)) {
-                    // Final recovery year absorbs any 1-cent rounding residual so lifetime depreciation
-                    // equals full depreciable basis to exact 0.00. Under the half-year convention, the
-                    // final recovery year is already a half-year rate and is not halved a second time
-                    // when the asset is disposed in that final year (IRS Pub. 946 Table A-1).
-                    norm_ccy(remaining_for_regular, currency)
+                    // Final recovery year absorbs only a small rounding residual (<= $0.05) so
+                    // lifetime depreciation reaches exact 0.00 without silently absorbing missing
+                    // prior-year depreciation history.
+                    let table_amt = norm_ccy(macrs_basis * pct, currency);
+                    if (remaining_for_regular - table_amt).abs() <= Decimal::new(5, 2) {
+                        norm_ccy(remaining_for_regular, currency)
+                    } else {
+                        norm_ccy(table_amt.min(remaining_for_regular), currency)
+                    }
                 } else {
-                    let pct: Decimal = table[idx].parse().expect("valid IRS MACRS percentage");
                     let mut raw = macrs_basis * pct;
                     if disposal_year == Some(tax_year) {
                         if use_mid_quarter {
@@ -769,6 +821,7 @@ pub fn preview_depreciation(
     #[derive(Default)]
     struct PriorAssetDeprState {
         prior_total_depreciation: Decimal,
+        years_posted: BTreeSet<i32>,
         lines: Vec<PriorDeprLine>,
     }
     let all_posted_runs: Vec<(i32, Option<u64>, DepreciationRunResult)> = ws
@@ -808,10 +861,11 @@ pub fn preview_depreciation(
         .collect();
     prior_runs.sort_by_key(|(yr, seq, _)| (*yr, *seq));
     let mut prior_depr_by_asset: BTreeMap<String, PriorAssetDeprState> = BTreeMap::new();
-    for (_, _, run) in prior_runs {
+    for (yr, _, run) in prior_runs {
         for line in run.lines {
             let st = prior_depr_by_asset.entry(line.asset_id).or_default();
             st.prior_total_depreciation += line.total_depreciation;
+            st.years_posted.insert(yr);
             st.lines.push(PriorDeprLine {
                 section_179_amount: line.section_179_amount,
                 section_179_carryforward: line.section_179_carryforward,
@@ -858,10 +912,35 @@ pub fn preview_depreciation(
             .map(|p| p.accumulated_depreciation)
             .sum();
         let hist = prior_depr_by_asset.get(&asset.asset_id);
+        let is_depreciable = as_of_cost > Decimal::ZERO
+            && !matches!(
+                asset.livestock_class,
+                LivestockClass::RaisedBreeding | LivestockClass::FeederResale
+            );
+        if is_depreciable && req.tax_year > asset.in_service_date.year() {
+            let missing_years: Vec<i32> = (asset.in_service_date.year()..req.tax_year)
+                .filter(|yr| {
+                    let covered_by_opening = asset.opening_accumulated_depreciation.is_some()
+                        && asset
+                            .opening_depreciated_through_year
+                            .is_none_or(|thru| *yr <= thru);
+                    let covered_by_run = hist.is_some_and(|h| h.years_posted.contains(yr));
+                    !covered_by_opening && !covered_by_run
+                })
+                .collect();
+            if !missing_years.is_empty() {
+                return Err(ErpError::Validation(format!(
+                    "Asset '{}' (placed in service {}) is missing prior depreciation history for tax year(s) {:?}; supply opening_accumulated_depreciation on registration or post prior depreciation runs before computing tax year {}",
+                    asset.asset_id, asset.in_service_date, missing_years, req.tax_year
+                )));
+            }
+        }
+        let opening_accum = asset.opening_accumulated_depreciation.unwrap_or(Decimal::ZERO);
         let prior_accum = norm_ccy(
-            (hist
-                .map(|h| h.prior_total_depreciation)
-                .unwrap_or(Decimal::ZERO)
+            (opening_accum
+                + hist
+                    .map(|h| h.prior_total_depreciation)
+                    .unwrap_or(Decimal::ZERO)
                 - cleared_partial_accum_as_of)
                 .max(Decimal::ZERO),
             ccy,

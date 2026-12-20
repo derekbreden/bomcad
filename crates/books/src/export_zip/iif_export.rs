@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use bomcad_erp_core::{
-    AccountCode, AccountType, ErpError, ErpResult, JournalEntry, JournalLine, accounts,
+    AccountCode, AccountType, ErpError, ErpResult, EventStore, JournalEntry, JournalLine, accounts,
 };
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -28,9 +28,13 @@ pub struct QuickBooksIifExport {
     pub currency: String,
     pub account_count: usize,
     pub transaction_count: usize,
+    #[serde(default)]
+    pub stock_layer_count: usize,
     pub sha256: String,
     #[serde(skip_serializing, default)]
     pub content: String,
+    #[serde(skip_serializing, default)]
+    pub stock_layers_csv: Option<String>,
 }
 
 /// Exports the company's Chart of Accounts and balanced journals in `[from, to]` (or all dates
@@ -251,6 +255,8 @@ pub fn export_quickbooks_iif(
         transaction_count += 1;
     }
 
+    let (stock_layer_count, stock_layers_csv) = build_stock_layers_csv(ws, to)?;
+
     let sha256 = sha256_hex(out.as_bytes());
     let details = ws.company_details();
     Ok(QuickBooksIifExport {
@@ -259,9 +265,170 @@ pub fn export_quickbooks_iif(
         currency: details.currency.as_str().to_string(),
         account_count: catalog.len(),
         transaction_count,
+        stock_layer_count,
         sha256,
         content: out,
+        stock_layers_csv,
     })
+}
+
+fn build_stock_layers_csv(
+    ws: &BooksWorkspace,
+    as_of: Option<NaiveDate>,
+) -> ErpResult<(usize, Option<String>)> {
+    let mut events = ws.store().query(&bomcad_erp_core::EventFilter {
+        company: Some(ws.company().clone()),
+        ..Default::default()
+    })?;
+    events.sort_by_key(|ev| ev.seq.unwrap_or(0));
+    if let Some(cutoff) = as_of {
+        events.retain(|ev| {
+            let eff = ev
+                .payload
+                .get("posting_date")
+                .and_then(|v| v.as_str())
+                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+                .unwrap_or_else(|| ev.occurred_at.date_naive());
+            eff <= cutoff
+        });
+    }
+    let ledger = bomcad_ledger::StockLedger::project_events(ws.company(), &events)?;
+    let items_by_id: BTreeMap<String, bomcad_master::ItemRecord> = ws
+        .store()
+        .with_reader(|conn| {
+            let has_items: bool = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'master_items' LIMIT 1",
+                    [],
+                    |_| Ok(true),
+                )
+                .unwrap_or(false);
+            if !has_items {
+                return Ok(Vec::new());
+            }
+            let page = bomcad_master::MasterStore::list::<bomcad_master::ItemRecord>(
+                conn,
+                &bomcad_master::ListQuery {
+                    company: Some(ws.company().as_str().to_string()),
+                    include_archived: true,
+                    limit: None,
+                    ..Default::default()
+                },
+            )?;
+            Ok(page.items.into_iter().map(|s| s.data).collect())
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .map(|it| (it.id.as_str().to_string(), it))
+        .collect();
+
+    let mut rows: Vec<(String, String, String, NaiveDate, String, [String; 15])> = Vec::new();
+    for pos in ledger.positions() {
+        let item = items_by_id.get(pos.key.part_id.as_str());
+        let sku = item
+            .map(|i| i.sku.clone())
+            .unwrap_or_else(|| pos.key.part_id.as_str().to_string());
+        let name = item
+            .map(|i| i.name.clone())
+            .unwrap_or_else(|| pos.key.part_id.as_str().to_string());
+        let sell_price = item
+            .map(|i| fmt_money_2(i.default_sell_price))
+            .unwrap_or_else(|| "0.00".to_string());
+        let val_method = match pos.valuation_method {
+            bomcad_ledger::ValuationMethod::Fifo => "fifo",
+            bomcad_ledger::ValuationMethod::MovingAverage => "moving_average",
+            bomcad_ledger::ValuationMethod::StandardCost { .. } => "standard_cost",
+        };
+        let unit_str = serde_json::to_value(pos.base_unit)
+            .ok()
+            .and_then(|v| v.as_str().map(ToOwned::to_owned))
+            .unwrap_or_else(|| "ea".to_string());
+        for layer in &pos.layers {
+            if layer.remaining_qty <= Decimal::ZERO {
+                continue;
+            }
+            let inv_class = match layer.inventory_class.unwrap_or(pos.inventory_class) {
+                bomcad_ledger::InventoryClass::Raw => "raw",
+                bomcad_ledger::InventoryClass::Wip => "wip",
+                bomcad_ledger::InventoryClass::FinishedGoods => "finished_goods",
+            };
+            let rec_date = layer.received_at.date_naive();
+            rows.push((
+                pos.key.part_id.as_str().to_string(),
+                pos.key.plant.as_str().to_string(),
+                pos.key.storage_location.as_str().to_string(),
+                rec_date,
+                layer.layer_id.clone(),
+                [
+                    pos.key.part_id.as_str().to_string(),
+                    sku.clone(),
+                    name.clone(),
+                    pos.key.plant.as_str().to_string(),
+                    pos.key.storage_location.as_str().to_string(),
+                    layer
+                        .lot_id
+                        .as_ref()
+                        .or(pos.key.lot_id.as_ref())
+                        .map(|l| l.as_str().to_string())
+                        .unwrap_or_default(),
+                    layer
+                        .serial_no
+                        .as_ref()
+                        .or(pos.key.serial_no.as_ref())
+                        .map(|s| s.as_str().to_string())
+                        .unwrap_or_default(),
+                    rec_date.to_string(),
+                    unit_str.clone(),
+                    layer.remaining_qty.normalize().to_string(),
+                    layer.unit_cost.normalize().to_string(),
+                    fmt_money_2(layer.remaining_value),
+                    val_method.to_string(),
+                    inv_class.to_string(),
+                    sell_price.clone(),
+                ],
+            ));
+        }
+    }
+    if rows.is_empty() {
+        return Ok((0, None));
+    }
+    rows.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.4.cmp(&b.4))
+    });
+    let mut wtr = csv::Writer::from_writer(Vec::new());
+    wtr.write_record([
+        "part_id",
+        "sku",
+        "name",
+        "plant",
+        "storage_location",
+        "lot_id",
+        "serial_no",
+        "received_date",
+        "unit",
+        "remaining_qty",
+        "unit_cost",
+        "remaining_value",
+        "valuation_method",
+        "inventory_class",
+        "default_sell_price",
+    ])
+    .map_err(|e| ErpError::Storage(format!("stock layers csv header error: {e}")))?;
+    let count = rows.len();
+    for (_, _, _, _, _, rec) in rows {
+        wtr.write_record(&rec)
+            .map_err(|e| ErpError::Storage(format!("stock layers csv row error: {e}")))?;
+    }
+    let bytes = wtr
+        .into_inner()
+        .map_err(|e| ErpError::Storage(format!("stock layers csv flush error: {e}")))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|e| ErpError::Storage(format!("stock layers csv utf8 error: {e}")))?;
+    Ok((count, Some(text)))
 }
 
 fn sanitize_iif_field(raw: &str) -> String {

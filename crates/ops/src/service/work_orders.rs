@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_erp_core::{
-    CompanyCode, EventEnvelope, EventFilter, EventStore, PartId, Permission, PlantId, Qty,
-    Revision, Unit, WbsId,
+    CompanyCode, EventEnvelope, EventFilter, EventStore, InMemoryEventStore, PartId, Permission,
+    PlantId, Qty, Revision, Unit, WbsId,
 };
 use bomcad_ledger::StockLedger;
 use bomcad_ledger::inventory_service::{
@@ -30,7 +30,7 @@ use crate::engine::{CreateWorkOrderInput, OpsEngine};
 use crate::routing::RoutingId;
 use crate::service::hydration::{
     build_wo_components_from_bom_for_order, build_wo_reservations_from_bom_for_order,
-    check_item_mmsta_block_db, ensure_wo_in_ops_with_release, hydrate_ops_engine,
+    check_item_mmsta_block_db, ensure_wo_in_ops_on_store, hydrate_ops_engine,
     is_non_stock_po_line_category, map_ops_wo_status_to_master, resolve_real_routing_for_wo,
     resolve_wo_priority_and_rush,
 };
@@ -461,7 +461,6 @@ pub fn create_work_order(
         None => None,
     };
 
-    let mut ops = hydrate_ops_engine(db, &company, "ops-wo")?;
     let bom_rev_pref = explicit_revision.as_ref();
     let wo_components = build_wo_components_from_bom_for_order(
         db,
@@ -493,114 +492,6 @@ pub fn create_work_order(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-
-    if req.auto_release && !wo_components.is_empty() && !req.allow_missing_parts_override {
-        let candidate = WorkOrderRecord {
-            id: explicit_wo_id.clone().unwrap_or_default(),
-            company: company.clone(),
-            plant_id: plant.clone(),
-            item_id: part_id.clone(),
-            revision: revision.clone(),
-            qty_ordered,
-            qty_completed: Decimal::ZERO,
-            qty_scrapped: Decimal::ZERO,
-            qty_remake: Decimal::ZERO,
-            sales_order_id: req.sales_order_id.clone(),
-            wbs_id: wbs_id.clone(),
-            bom_id: req.bom_id.clone(),
-            routing_id: req.routing_id.clone(),
-            start_date,
-            due_date,
-            status: MasterWorkOrderStatus::Planned,
-            cad_commit: req.cad_commit.clone(),
-            quoted_total,
-            actual_material_cost: Decimal::ZERO,
-            actual_labor_cost: Decimal::ZERO,
-            actual_overhead_cost: Decimal::ZERO,
-            actual_outside_cost: Decimal::ZERO,
-            actual_scrap_cost: Decimal::ZERO,
-            priority: wo_priority.clone(),
-            is_rush: wo_is_rush,
-            components: wo_components.clone(),
-            ownership: ExecutionOwnership::Native,
-        };
-        let availability = evaluate_work_order_availability(db, &company, &candidate, Some(&ops))?;
-        if availability.missing_count > 0 {
-            let order_label = match explicit_wo_id.as_deref() {
-                Some(id) => format!("'{id}'"),
-                None => format!("for item '{}'", part_id.as_str()),
-            };
-            return Err(OpsServiceError::Unprocessable {
-                code: "MISSING_PARTS",
-                message: format!(
-                    "Cannot release work order {}: {} component(s) are short of available stock. Create as Planned (auto_release: false) or confirm missing-parts override to release anyway.",
-                    order_label, availability.missing_count
-                ),
-                details: Some(json!({
-                    "all_available": false,
-                    "missing_count": availability.missing_count,
-                    "missing_parts": availability.missing_parts,
-                    "components": availability.components,
-                })),
-            });
-        }
-    }
-
-    let wo_id_str = match explicit_wo_id {
-        Some(explicit) => explicit,
-        None => {
-            let seq = db.next_sequence(&format!("WO-{}", company.as_str()))?;
-            format!("WO-{}-{seq:04}", start_date.format("%Y"))
-        }
-    };
-    let wo_id = WorkOrderId::new(&wo_id_str);
-    let routing_id = resolve_real_routing_for_wo(
-        db,
-        &mut ops,
-        &company,
-        &plant,
-        &part_id,
-        &revision,
-        req.routing_id.as_deref(),
-        None,
-    )?;
-
-    let created = ops.create_work_order(
-        db,
-        caller.actor,
-        CreateWorkOrderInput {
-            id: wo_id,
-            company: company.clone(),
-            plant: plant.clone(),
-            part_id: part_id.clone(),
-            revision: revision.clone(),
-            planned_qty: Qty::new(qty_ordered, Unit::Ea),
-            routing_id: routing_id.clone(),
-            wbs_id: wbs_id.clone(),
-            currency,
-            functional_currency: currency,
-            fx_rate: Decimal::ONE,
-            standard_unit_cost: item_std_cost,
-            planned_start: start_date,
-            planned_due: due_date,
-            git_commit: req.cad_commit.clone(),
-            reservations,
-        },
-    )?;
-
-    let order = if req.auto_release {
-        ops.release_work_order(db, caller.actor, &created.order.id, start_date)?
-            .order
-    } else {
-        created.order
-    };
-
-    if let Some(qt) = quoted_total
-        && qt > Decimal::ZERO
-    {
-        let _ = ops.link_quoted_revenue(db, caller.actor, &order.id, qt, None, None);
-    }
-
     let override_reason = req
         .override_reason
         .as_deref()
@@ -608,43 +499,141 @@ pub fn create_work_order(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
-    let master_rec = WorkOrderRecord {
-        id: wo_id_str.clone(),
-        company: company.clone(),
-        plant_id: plant,
-        item_id: part_id,
-        revision,
-        qty_ordered,
-        qty_completed: Decimal::ZERO,
-        qty_scrapped: Decimal::ZERO,
-        qty_remake: Decimal::ZERO,
-        sales_order_id: req.sales_order_id,
-        wbs_id,
-        bom_id: req.bom_id,
-        routing_id: Some(routing_id.as_str().to_string()),
-        start_date,
-        due_date,
-        status: map_ops_wo_status_to_master(&ops, &order),
-        cad_commit: req.cad_commit,
-        quoted_total,
-        actual_material_cost: Decimal::ZERO,
-        actual_labor_cost: Decimal::ZERO,
-        actual_overhead_cost: Decimal::ZERO,
-        actual_outside_cost: Decimal::ZERO,
-        actual_scrap_cost: Decimal::ZERO,
-        priority: wo_priority,
-        is_rush: wo_is_rush,
-        components: wo_components,
-        ownership: ExecutionOwnership::Native,
-    };
-    db.with_writer_tx(|tx| {
-        if let Some(existing) = MasterStore::get::<WorkOrderRecord>(tx, &master_rec.id)? {
-            MasterStore::update(tx, &master_rec, existing.version)?;
-        } else {
-            MasterStore::create(tx, &master_rec)?;
+    let wo_id_str = match explicit_wo_id.clone() {
+        Some(explicit) => explicit,
+        None => {
+            let seq = db.next_sequence(&format!("WO-{}", company.as_str()))?;
+            format!("WO-{}-{seq:04}", start_date.format("%Y"))
         }
-        Ok(())
-    })?;
+    };
+    let wo_id = WorkOrderId::new(&wo_id_str);
+
+    let (order, master_rec) = db.commit_from_snapshot(
+        || -> OpsServiceResult<(WorkOrder, WorkOrderRecord, Vec<EventEnvelope>)> {
+            let mut ops = hydrate_ops_engine(db, &company, "ops-wo")?;
+            let candidate = WorkOrderRecord {
+                id: wo_id_str.clone(),
+                company: company.clone(),
+                plant_id: plant.clone(),
+                item_id: part_id.clone(),
+                revision: revision.clone(),
+                qty_ordered,
+                qty_completed: Decimal::ZERO,
+                qty_scrapped: Decimal::ZERO,
+                qty_remake: Decimal::ZERO,
+                sales_order_id: req.sales_order_id.clone(),
+                wbs_id: wbs_id.clone(),
+                bom_id: req.bom_id.clone(),
+                routing_id: req.routing_id.clone(),
+                start_date,
+                due_date,
+                status: MasterWorkOrderStatus::Planned,
+                cad_commit: req.cad_commit.clone(),
+                quoted_total,
+                actual_material_cost: Decimal::ZERO,
+                actual_labor_cost: Decimal::ZERO,
+                actual_overhead_cost: Decimal::ZERO,
+                actual_outside_cost: Decimal::ZERO,
+                actual_scrap_cost: Decimal::ZERO,
+                priority: wo_priority.clone(),
+                is_rush: wo_is_rush,
+                components: wo_components.clone(),
+                ownership: ExecutionOwnership::Native,
+            };
+
+            if req.auto_release && !wo_components.is_empty() && !req.allow_missing_parts_override {
+                let availability =
+                    evaluate_work_order_availability(db, &company, &candidate, Some(&ops))?;
+                if availability.missing_count > 0 {
+                    let order_label = match explicit_wo_id.as_deref() {
+                        Some(id) => format!("'{id}'"),
+                        None => format!("for item '{}'", part_id.as_str()),
+                    };
+                    return Err(OpsServiceError::Unprocessable {
+                        code: "MISSING_PARTS",
+                        message: format!(
+                            "Cannot release work order {}: {} component(s) are short of available stock. Create as Planned (auto_release: false) or confirm missing-parts override to release anyway.",
+                            order_label, availability.missing_count
+                        ),
+                        details: Some(json!({
+                            "all_available": false,
+                            "missing_count": availability.missing_count,
+                            "missing_parts": availability.missing_parts,
+                            "components": availability.components,
+                        })),
+                    });
+                }
+            }
+
+            let routing_id = resolve_real_routing_for_wo(
+                db,
+                &mut ops,
+                &company,
+                &plant,
+                &part_id,
+                &revision,
+                req.routing_id.as_deref(),
+                None,
+            )?;
+
+            let staged = InMemoryEventStore::fork_from(db)?;
+            let start_seq = staged.latest_seq()?;
+            let created = ops.create_work_order(
+                &staged,
+                caller.actor,
+                CreateWorkOrderInput {
+                    id: wo_id.clone(),
+                    company: company.clone(),
+                    plant: plant.clone(),
+                    part_id: part_id.clone(),
+                    revision: revision.clone(),
+                    planned_qty: Qty::new(qty_ordered, Unit::Ea),
+                    routing_id: routing_id.clone(),
+                    wbs_id: wbs_id.clone(),
+                    currency,
+                    functional_currency: currency,
+                    fx_rate: Decimal::ONE,
+                    standard_unit_cost: item_std_cost,
+                    planned_start: start_date,
+                    planned_due: due_date,
+                    git_commit: req.cad_commit.clone(),
+                    reservations: reservations.clone(),
+                },
+            )?;
+
+            let order = if req.auto_release {
+                ops.release_work_order(&staged, caller.actor, &created.order.id, start_date)?
+                    .order
+            } else {
+                created.order
+            };
+
+            if let Some(qt) = quoted_total
+                && qt > Decimal::ZERO
+            {
+                let _ = ops.link_quoted_revenue(&staged, caller.actor, &order.id, qt, None, None);
+            }
+
+            let mut master_rec = candidate;
+            master_rec.routing_id = Some(routing_id.as_str().to_string());
+            master_rec.status = map_ops_wo_status_to_master(&ops, &order);
+
+            let batch = staged.query(&EventFilter {
+                since_seq: Some(start_seq),
+                ..Default::default()
+            })?;
+            Ok((order, master_rec, batch))
+        },
+        |tx, (order, master_rec, batch)| {
+            TenantDb::append_events_in_tx(tx, &batch)?;
+            if let Some(existing) = MasterStore::get::<WorkOrderRecord>(tx, &master_rec.id)? {
+                MasterStore::update(tx, &master_rec, existing.version)?;
+            } else {
+                MasterStore::create(tx, &master_rec)?;
+            }
+            Ok((order, master_rec))
+        },
+    )?;
 
     Ok(OpsOutcome::with_event(
         json!({
@@ -1345,69 +1334,8 @@ pub fn release_work_order(
     let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
     let wo_id = WorkOrderId::new(wo_id_str);
 
-    let mut ops = hydrate_ops_engine(db, &company, "ops-release")?;
-    let (mut wo_rec, master_ver_opt) =
-        load_wo_record_or_ops_snapshot(db, &ops, &company, wo_id_str)?;
-    enforce_write_any(
-        lcaller,
-        &wo_rec.company,
-        Some(&wo_rec.plant_id),
-        PERMS_WO_PLAN_OR_RELEASE,
-    )?;
-
-    let ops_status = ops
-        .work_order(&wo_id)
-        .map(|o| map_ops_wo_status_to_master(&ops, o));
-    let eff_status = ops_status.unwrap_or(wo_rec.status);
-    if eff_status != MasterWorkOrderStatus::Planned
-        || wo_rec.status != MasterWorkOrderStatus::Planned
-    {
-        let current = if eff_status != MasterWorkOrderStatus::Planned {
-            eff_status
-        } else {
-            wo_rec.status
-        };
-        return Err(OpsServiceError::Validation(format!(
-            "Work order '{}' cannot be released because its current status is '{}'. Only planned work orders can be released.",
-            wo_rec.id,
-            current.as_str()
-        )));
-    }
-
-    check_item_mmsta_block_db(db, wo_rec.item_id.as_str(), wo_rec.plant_id.as_str(), "WO")?;
-
-    let availability = evaluate_work_order_availability(db, &company, &wo_rec, Some(&ops))?;
-    if availability.missing_count > 0 && !req.allow_missing_parts_override {
-        return Err(OpsServiceError::Unprocessable {
-            code: "MISSING_PARTS",
-            message: format!(
-                "Cannot release work order '{}': {} component(s) are short of available stock. Receive incoming supply or confirm missing-parts override to release anyway.",
-                wo_rec.id, availability.missing_count
-            ),
-            details: Some(json!({
-                "work_order_id": wo_rec.id,
-                "all_available": false,
-                "missing_count": availability.missing_count,
-                "missing_parts": availability.missing_parts,
-                "components": availability.components,
-            })),
-        });
-    }
-
     let release_date = parse_date_opt(req.release_date.as_deref(), "release_date")?
         .unwrap_or_else(|| Utc::now().date_naive());
-    let _ = ensure_wo_in_ops_with_release(db, &mut ops, caller.actor, &company, &wo_id, None, false)?;
-    let out = ops.release_work_order(db, caller.actor, &wo_id, release_date)?;
-
-    wo_rec.status = MasterWorkOrderStatus::Released;
-    if let Some(ver) = master_ver_opt {
-        db.with_writer_tx(|tx| {
-            MasterStore::update(tx, &wo_rec, ver)?;
-            Ok(())
-        })?;
-    }
-
-    let missing_parts_override = availability.missing_count > 0 && req.allow_missing_parts_override;
     let override_reason = req
         .override_reason
         .as_deref()
@@ -1415,12 +1343,129 @@ pub fn release_work_order(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
-    let mut updated_availability = availability;
-    updated_availability.status = MasterWorkOrderStatus::Released.as_str().to_string();
+    let (released_order, wo_rec, updated_availability, missing_parts_override) =
+        db.commit_from_snapshot(
+            || -> OpsServiceResult<(
+                WorkOrder,
+                WorkOrderRecord,
+                Option<u64>,
+                WorkOrderAvailabilityReport,
+                bool,
+                Vec<EventEnvelope>,
+            )> {
+                let mut ops = hydrate_ops_engine(db, &company, "ops-release")?;
+                let (mut wo_rec, master_ver_opt) =
+                    load_wo_record_or_ops_snapshot(db, &ops, &company, wo_id_str)?;
+                enforce_write_any(
+                    lcaller,
+                    &wo_rec.company,
+                    Some(&wo_rec.plant_id),
+                    PERMS_WO_PLAN_OR_RELEASE,
+                )?;
+
+                let ops_status = ops
+                    .work_order(&wo_id)
+                    .map(|o| map_ops_wo_status_to_master(&ops, o));
+                let eff_status = ops_status.unwrap_or(wo_rec.status);
+                if eff_status != MasterWorkOrderStatus::Planned
+                    || wo_rec.status != MasterWorkOrderStatus::Planned
+                {
+                    let current = if eff_status != MasterWorkOrderStatus::Planned {
+                        eff_status
+                    } else {
+                        wo_rec.status
+                    };
+                    return Err(OpsServiceError::Validation(format!(
+                        "Work order '{}' cannot be released because its current status is '{}'. Only planned work orders can be released.",
+                        wo_rec.id,
+                        current.as_str()
+                    )));
+                }
+
+                check_item_mmsta_block_db(
+                    db,
+                    wo_rec.item_id.as_str(),
+                    wo_rec.plant_id.as_str(),
+                    "WO",
+                )?;
+
+                let availability =
+                    evaluate_work_order_availability(db, &company, &wo_rec, Some(&ops))?;
+                if availability.missing_count > 0 && !req.allow_missing_parts_override {
+                    return Err(OpsServiceError::Unprocessable {
+                        code: "MISSING_PARTS",
+                        message: format!(
+                            "Cannot release work order '{}': {} component(s) are short of available stock. Receive incoming supply or confirm missing-parts override to release anyway.",
+                            wo_rec.id, availability.missing_count
+                        ),
+                        details: Some(json!({
+                            "work_order_id": wo_rec.id,
+                            "all_available": false,
+                            "missing_count": availability.missing_count,
+                            "missing_parts": availability.missing_parts,
+                            "components": availability.components,
+                        })),
+                    });
+                }
+
+                let staged = InMemoryEventStore::fork_from(db)?;
+                let start_seq = staged.latest_seq()?;
+                let _ = ensure_wo_in_ops_on_store(
+                    db,
+                    &staged,
+                    &mut ops,
+                    caller.actor,
+                    &company,
+                    &wo_id,
+                    None,
+                    false,
+                )?;
+                let out = ops.release_work_order(&staged, caller.actor, &wo_id, release_date)?;
+                wo_rec.status = MasterWorkOrderStatus::Released;
+
+                let missing_parts_override =
+                    availability.missing_count > 0 && req.allow_missing_parts_override;
+                let mut updated_availability = availability;
+                updated_availability.status = MasterWorkOrderStatus::Released.as_str().to_string();
+
+                let batch = staged.query(&EventFilter {
+                    since_seq: Some(start_seq),
+                    ..Default::default()
+                })?;
+                Ok((
+                    out.order,
+                    wo_rec,
+                    master_ver_opt,
+                    updated_availability,
+                    missing_parts_override,
+                    batch,
+                ))
+            },
+            |tx,
+             (
+                released_order,
+                wo_rec,
+                master_ver_opt,
+                updated_availability,
+                missing_parts_override,
+                batch,
+            )| {
+                TenantDb::append_events_in_tx(tx, &batch)?;
+                if let Some(ver) = master_ver_opt {
+                    MasterStore::update(tx, &wo_rec, ver)?;
+                }
+                Ok((
+                    released_order,
+                    wo_rec,
+                    updated_availability,
+                    missing_parts_override,
+                ))
+            },
+        )?;
 
     Ok(OpsOutcome::with_event(
         json!({
-            "work_order": out.order,
+            "work_order": released_order,
             "record": wo_rec,
             "availability": updated_availability,
             "missing_parts_override": missing_parts_override,

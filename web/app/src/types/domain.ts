@@ -31,6 +31,7 @@ export interface CapabilityMap {
   can_configure_quote: boolean;
   can_post_invoice: boolean;
   can_collect_payment: boolean;
+  can_override_price: boolean;
   can_post_journal: boolean;
   can_close_period: boolean;
   can_export_financials: boolean;
@@ -70,6 +71,7 @@ export const FULL_CAPABILITIES: CapabilityMap = {
   can_configure_quote: true,
   can_post_invoice: true,
   can_collect_payment: true,
+  can_override_price: true,
   can_post_journal: true,
   can_close_period: true,
   can_export_financials: true,
@@ -102,6 +104,7 @@ export const READ_ONLY_CAPABILITIES: CapabilityMap = {
   can_configure_quote: false,
   can_post_invoice: false,
   can_collect_payment: false,
+  can_override_price: false,
   can_post_journal: false,
   can_close_period: false,
   can_export_financials: false,

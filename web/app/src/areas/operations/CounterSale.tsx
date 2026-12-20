@@ -73,7 +73,7 @@ export function CounterSaleDrawer(props: Props) {
   const [{ item, quantity, unit_price: price }] = rows;
   const multiple = rows.length > 1;
   const stock = saleLines(rows);
-  const { activeTenant, authUser, navigate, reportApiError } = useAppState();
+  const { activeTenant, authUser, capabilities, navigate, reportApiError } = useAppState();
   const client = useQueryClient();
   const pendingKey = pickup?.key ?? counterKey(activeTenant, company, authUser?.email);
   const [retry, setRetry] = useState(() => inBrowserSample ? undefined : pendingSale(pendingKey));
@@ -210,6 +210,7 @@ export function CounterSaleDrawer(props: Props) {
   const paidCash = sale?.counter_sale.cash_tendered && cashChange(sale.amount_paid, sale.counter_sale.cash_tendered, currency);
   const pendingCredit = pending?.credit && creditAmounts(pending.amount_paid, pending.credit.amount, pending.currency);
   const items = <CounterBasket rows={rows} currency={currency} pickup={!!pickup} holding={holding}
+    canEditPrice={inBrowserSample || capabilities.can_override_price}
     onChange={next => { setRows(next); setError(""); }}
     onAdd={find ? setAddingAt : undefined} />;
   const cancelAdd = () => setAddingAt("");

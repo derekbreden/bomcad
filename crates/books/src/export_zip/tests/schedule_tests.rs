@@ -1,4 +1,5 @@
 use super::*;
+use crate::resolve_account_in_catalog;
 
 #[test]
 fn cpa_1099_summary_csv_deduplicates_tracked_vendors_paid_by_check_and_receipt() {
@@ -803,6 +804,9 @@ fn fixed_assets_export_counts_only_posted_depreciation_and_disposals_in_the_peri
             serial_or_vin: None,
             declining_balance_pct: None,
             tax_regime: None,
+            opening_accumulated_depreciation: None,
+            opening_depreciated_through_year: None,
+            opening_section_179_carryforward: None,
             notes: "Tractor disposed in 2026".into(),
             sign_off: owner.clone(),
         },
@@ -833,6 +837,9 @@ fn fixed_assets_export_counts_only_posted_depreciation_and_disposals_in_the_peri
             serial_or_vin: None,
             declining_balance_pct: None,
             tax_regime: None,
+            opening_accumulated_depreciation: None,
+            opening_depreciated_through_year: None,
+            opening_section_179_carryforward: None,
             notes: "10-head herd".into(),
             sign_off: owner.clone(),
         },

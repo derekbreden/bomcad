@@ -337,7 +337,10 @@ impl TenantDb {
                 |r| Ok((external, r.get(0)?, r.get(1)?)),
             )?)
         }
-        for _ in 0..3 {
+        for attempt in 0..16 {
+            if attempt > 0 {
+                std::thread::yield_now();
+            }
             let expected = self.with_writer_tx(version)?;
             let prepared = prepare();
             let result = self.with_writer_tx(|tx| {

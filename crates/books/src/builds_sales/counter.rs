@@ -473,6 +473,54 @@ impl CounterSaleRequest {
     }
 }
 
+fn check_counter_price_authorization(
+    actor: &Actor,
+    company: &CompanyCode,
+    plant: &PlantId,
+    line: &CounterLine,
+    item: &ItemRecord,
+    actual_unit_cost: Option<Decimal>,
+    currency: Currency,
+) -> ErpResult<()> {
+    let list_price = (item.default_sell_price > Decimal::ZERO)
+        .then(|| round_ccy(item.default_sell_price, currency));
+    let std_cost = (item.standard_unit_cost_6dp > Decimal::ZERO)
+        .then(|| round_ccy(item.standard_unit_cost_6dp, currency));
+    let fifo_cost = actual_unit_cost
+        .filter(|c| *c > Decimal::ZERO)
+        .map(|c| round_ccy(c, currency));
+
+    let below_list = list_price.is_some_and(|p| line.unit_price < p);
+    let below_std_cost = std_cost.is_some_and(|c| line.unit_price < c);
+    let below_fifo_cost = fifo_cost.is_some_and(|c| line.unit_price < c);
+
+    if below_list || below_std_cost || below_fifo_cost {
+        Authorizer::check(actor, Permission::OverridePrice, company, Some(plant)).map_err(|_| {
+            let reference = if let Some(p) = list_price.filter(|p| line.unit_price < *p) {
+                format!("the catalog price of {p} {currency}")
+            } else if let Some(c) = fifo_cost.filter(|c| line.unit_price < *c) {
+                format!("the stock cost of {c} {currency}")
+            } else {
+                format!(
+                    "the standard cost of {} {currency}",
+                    std_cost.unwrap_or(Decimal::ZERO)
+                )
+            };
+            ErpError::Unauthorized {
+                actor: actor.id.clone(),
+                permission: format!(
+                    "{} (selling {} at {} {currency} is below {reference}; manager approval is required)",
+                    Permission::OverridePrice,
+                    item.name,
+                    line.unit_price
+                ),
+                company: company.to_string(),
+            }
+        })?;
+    }
+    Ok(())
+}
+
 pub fn check_counter_permissions(
     actor: &Actor,
     company: &CompanyCode,
@@ -612,6 +660,19 @@ impl<'a> CounterCheckout<'a> {
                 return Err(mismatch());
             }
             let cost = issue.total_value;
+            let actual_unit_cost =
+                UnitCost::from_total_and_qty(cost, line.quantity, req.currency)?.amount();
+            if self.pickup.is_none() {
+                check_counter_price_authorization(
+                    self.actor,
+                    &req.company,
+                    &req.plant,
+                    line,
+                    &item,
+                    Some(actual_unit_cost),
+                    req.currency,
+                )?;
+            }
             items.push(CounterItem {
                 part_id: line.part_id.clone(),
                 storage_location: line.storage_location.clone(),
@@ -621,8 +682,7 @@ impl<'a> CounterCheckout<'a> {
                 unit: item.base_unit,
                 inventory_class: issue.inventory_class,
                 valuation_method: issue.valuation_method,
-                unit_cost: UnitCost::from_total_and_qty(cost, line.quantity, req.currency)?
-                    .amount(),
+                unit_cost: actual_unit_cost,
                 total_cost: cost,
                 subtotal: amounts.subtotal,
                 tax_amount: amounts.tax,
@@ -825,6 +885,15 @@ pub(crate) fn record_counter_sale(
             for line in &req.lines {
                 let item =
                     counter_stock_item(db, ws.company(), &req.plant, &line.part_id, req.date)?;
+                check_counter_price_authorization(
+                    actor,
+                    &req.company,
+                    &req.plant,
+                    line,
+                    &item,
+                    None,
+                    req.currency,
+                )?;
                 let event = req.issue_stock(&staged, actor, &report, line, &item)?;
                 issued.push((event, item));
             }

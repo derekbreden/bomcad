@@ -29,11 +29,16 @@ use bomcad_books::{
 use bomcad_erp_core::{
     AccountCode, AccountType, CompanyCode, Currency, CustomerId, DimensionTags, ErpError,
     ErpResult, EventEnvelope, EventFilter, EventId, EventStore, FiscalPeriod, InvoiceKind,
-    JournalEntry, JournalLine, PartId, Unit, VendorId, accounts,
+    JournalEntry, JournalLine, LotId, PartId, PlantId, Qty, SerialNo, StorageLocation, Unit,
+    VendorId, accounts,
+};
+use bomcad_ledger::{
+    InventoryClass, LayerDelta, MovementType, StockBucket, StockEventPayload, StockKey,
+    ValuationMethod,
 };
 use bomcad_master::{
-    CustomerRecord, Form1099Type, ItemKind, ItemRecord, MasterEntity, MasterStore, PostalAddress,
-    UpsertAccountInput, VendorRecord,
+    BusinessProfile, CompanyRecord, CustomerRecord, Form1099Type, ItemKind, ItemRecord,
+    MasterEntity, MasterStore, PostalAddress, UpsertAccountInput, VendorRecord,
 };
 use bomcad_platform_db::TenantDb;
 use chrono::{Duration, NaiveDate, TimeZone, Utc};
@@ -213,8 +218,11 @@ pub struct MigrationTieOutReport {
     pub accounts_persisted: usize,
     pub customers_persisted: usize,
     pub vendors_persisted: usize,
+    #[serde(default)]
     pub items_persisted: usize,
     pub journals_persisted: usize,
+    #[serde(default)]
+    pub stock_layers_persisted: usize,
     #[serde(default)]
     pub invoices_hydrated: usize,
     #[serde(default)]
@@ -346,6 +354,24 @@ struct StagedPendingPayment {
     journal_entry_id: String,
 }
 
+#[derive(Debug, Clone)]
+struct StagedStockLayer {
+    row_no: usize,
+    part_id: String,
+    sku: String,
+    plant: PlantId,
+    storage_location: StorageLocation,
+    lot_id: Option<LotId>,
+    serial_no: Option<SerialNo>,
+    received_date: NaiveDate,
+    unit: Unit,
+    remaining_qty: Decimal,
+    unit_cost: Decimal,
+    remaining_value: Decimal,
+    valuation_method: ValuationMethod,
+    inventory_class: InventoryClass,
+}
+
 #[derive(Debug, Default)]
 struct StagedMigration {
     detected_format: String,
@@ -360,6 +386,7 @@ struct StagedMigration {
     customers: BTreeMap<String, CustomerRecord>,
     vendors: BTreeMap<String, VendorRecord>,
     items: BTreeMap<String, ItemRecord>,
+    stock_layers: Vec<StagedStockLayer>,
     iif_items_with_onhand: usize,
     journals: Vec<JournalEntry>,
     tb_opening_journal: Option<JournalEntry>,
@@ -1024,6 +1051,38 @@ impl QuickBooksImporter {
         db: &TenantDb,
         options: &QuickBooksImportOptions,
     ) -> ErpResult<MigrationTieOutReport> {
+        Self::import_path_with_stock_layers(path, None, db, options)
+    }
+
+    /// Imports a QuickBooks file/directory plus an optional explicit companion stock-layers CSV.
+    /// When `stock_layers_path` is `None` and `path` is a single file (e.g. `export.iif`),
+    /// automatically discovers a sibling `<stem>.stock-layers.csv` if present on disk.
+    pub fn import_path_with_stock_layers(
+        path: &Path,
+        stock_layers_path: Option<&Path>,
+        db: &TenantDb,
+        options: &QuickBooksImportOptions,
+    ) -> ErpResult<MigrationTieOutReport> {
+        let load_stock_layers = |p: &Path| -> ErpResult<(String, String)> {
+            if !p.is_file() {
+                return Err(ErpError::NotFound(format!(
+                    "stock layers CSV '{}' does not exist",
+                    p.display()
+                )));
+            }
+            let raw_bytes = fs::read(p)?;
+            let text = match String::from_utf8(raw_bytes) {
+                Ok(s) => s,
+                Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+            };
+            let fname = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("stock-layers.csv")
+                .to_string();
+            Ok((fname, text))
+        };
+
         if path.is_dir() {
             let mut files = BTreeMap::new();
             for entry in fs::read_dir(path)? {
@@ -1053,6 +1112,10 @@ impl QuickBooksImporter {
                     files.insert(fname.to_string(), text);
                 }
             }
+            if let Some(lp) = stock_layers_path {
+                let (fname, text) = load_stock_layers(lp)?;
+                files.insert(fname, text);
+            }
             return Self::import_files_map(&files, db, options);
         }
 
@@ -1070,6 +1133,12 @@ impl QuickBooksImporter {
             .to_ascii_lowercase();
         let raw_bytes = fs::read(path)?;
         if ext == "zip" || is_zip_magic(&raw_bytes) {
+            if let Some(lp) = stock_layers_path {
+                let mut files = unpack_quickbooks_zip_bytes(&raw_bytes)?;
+                let (fname, text) = load_stock_layers(lp)?;
+                files.insert(fname, text);
+                return Self::import_files_map(&files, db, options);
+            }
             return Self::import_zip_bytes(&raw_bytes, db, options);
         }
 
@@ -1084,13 +1153,28 @@ impl QuickBooksImporter {
                 path.display()
             )));
         }
-        let fmt = resolve_format(options.format, Some(path), clean);
-        let mut opts = options.clone();
-        opts.format = fmt;
         let fname = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("payload.csv");
+        let sibling_layers = if stock_layers_path.is_none() && ext == "iif" {
+            let candidate = path.with_extension("stock-layers.csv");
+            candidate.is_file().then_some(candidate)
+        } else {
+            None
+        };
+        let effective_layers = stock_layers_path.or(sibling_layers.as_deref());
+        if let Some(lp) = effective_layers {
+            let (l_name, l_text) = load_stock_layers(lp)?;
+            let mut files = BTreeMap::new();
+            files.insert(fname.to_string(), clean.to_string());
+            files.insert(l_name, l_text);
+            return Self::import_files_map(&files, db, options);
+        }
+
+        let fmt = resolve_format(options.format, Some(path), clean);
+        let mut opts = options.clone();
+        opts.format = fmt;
         Self::import_named_payload(fname, clean, db, &opts)
     }
 }
@@ -1161,6 +1245,8 @@ struct PendingIifTx {
     has_explicit_trns_id: bool,
     trns_type: String,
     date_str: String,
+    due_date_str: String,
+    terms_str: String,
     doc_num: String,
     memo: String,
     currency_str: String,
@@ -1485,6 +1571,8 @@ fn parse_iif(input: &str, options: &QuickBooksImportOptions, staged: &mut Staged
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "GENERAL JOURNAL".to_string());
                 let date_str = m.get("DATE").cloned().unwrap_or_default();
+                let due_date_str = m.get("DUEDATE").cloned().unwrap_or_default();
+                let terms_str = m.get("TERMS").cloned().unwrap_or_default();
                 let doc_num = m.get("DOCNUM").cloned().unwrap_or_default();
                 let memo = m.get("MEMO").cloned().unwrap_or_default();
                 let accnt = m.get("ACCNT").cloned().unwrap_or_default();
@@ -1509,6 +1597,8 @@ fn parse_iif(input: &str, options: &QuickBooksImportOptions, staged: &mut Staged
                     has_explicit_trns_id,
                     trns_type,
                     date_str,
+                    due_date_str,
+                    terms_str,
                     doc_num,
                     memo: memo.clone(),
                     currency_str,
@@ -1754,6 +1844,8 @@ fn finalize_iif_tx(
             &header_name,
             &tx.memo,
             posting_date,
+            &tx.due_date_str,
+            &tx.terms_str,
             tx_currency,
             fx_rate,
             &entry.lines,
@@ -1772,11 +1864,34 @@ fn stage_iif_subledger_doc(
     counterparty_name: &str,
     memo: &str,
     posting_date: NaiveDate,
+    due_date_str: &str,
+    terms_str: &str,
     tx_currency: Currency,
     fx_rate: Decimal,
     lines: &[JournalLine],
     staged: &mut StagedMigration,
 ) {
+    let resolve_due_date = |master_terms: Option<u16>, warnings: &mut Vec<String>| -> NaiveDate {
+        let trimmed_due = due_date_str.trim();
+        if !trimmed_due.is_empty() {
+            if let Ok(d) = parse_qb_date(trimmed_due) {
+                return d;
+            }
+            warnings.push(format!(
+                "IIF {trns_type_upper} '{doc_num}' ({je_id}): could not parse explicit DUEDATE '{trimmed_due}'; falling back to terms"
+            ));
+        }
+        let trimmed_terms = terms_str.trim();
+        if !trimmed_terms.is_empty() {
+            if let Some(days) = parse_terms_days_opt(trimmed_terms) {
+                return posting_date + Duration::days(i64::from(days));
+            }
+            warnings.push(format!(
+                "IIF {trns_type_upper} '{doc_num}' ({je_id}): could not parse explicit TERMS '{trimmed_terms}'; falling back to master/default terms"
+            ));
+        }
+        posting_date + Duration::days(i64::from(master_terms.unwrap_or(30)))
+    };
     match trns_type_upper {
         "BILL" => {
             if let Some(ap_line) = lines.iter().find(|l| {
@@ -1803,7 +1918,10 @@ fn stage_iif_subledger_doc(
                             counterparty_name.to_string()
                         }
                     });
-                let terms_days = vendor.as_ref().map(|v| v.payment_terms_days).unwrap_or(30);
+                let due_date = resolve_due_date(
+                    vendor.as_ref().map(|v| v.payment_terms_days),
+                    &mut staged.warnings,
+                );
                 let bill_id = if doc_num.is_empty() {
                     je_id.to_string()
                 } else {
@@ -1836,7 +1954,7 @@ fn stage_iif_subledger_doc(
                         .unwrap_or_default(),
                     printed_reference: bill_id,
                     date: posting_date,
-                    due_date: posting_date + Duration::days(i64::from(terms_days)),
+                    due_date,
                     ap_account: ap_line.account.clone(),
                     offset_account,
                     description: if memo.trim().is_empty() {
@@ -1878,7 +1996,10 @@ fn stage_iif_subledger_doc(
                             counterparty_name.to_string()
                         }
                     });
-                let terms_days = customer.as_ref().map(|c| c.payment_terms_days).unwrap_or(30);
+                let due_date = resolve_due_date(
+                    customer.as_ref().map(|c| c.payment_terms_days),
+                    &mut staged.warnings,
+                );
                 let invoice_id = if doc_num.is_empty() {
                     je_id.to_string()
                 } else {
@@ -1916,7 +2037,7 @@ fn stage_iif_subledger_doc(
                     customer_id,
                     customer_name,
                     date: posting_date,
-                    due_date: posting_date + Duration::days(i64::from(terms_days)),
+                    due_date,
                     ar_account: ar_line.account.clone(),
                     revenue_account: rev_account,
                     subtotal,
@@ -2255,6 +2376,22 @@ fn parse_single_csv(
                     .push(format!("CSV '{file_name}' parse error: {e}"));
                 return;
             }
+        }
+    }
+
+    // Check for companion stock-layers CSV (`part_id`, `remaining_qty`, `remaining_value`).
+    if let Some(first_row) = rows.first() {
+        let cols: Vec<String> = first_row.iter().map(|c| normalize_csv_col(c)).collect();
+        if cols.iter().any(|c| c == "part_id" || c == "part id")
+            && cols
+                .iter()
+                .any(|c| c == "remaining_qty" || c == "remaining qty" || c == "qty")
+            && cols
+                .iter()
+                .any(|c| c == "remaining_value" || c == "remaining value" || c == "unit_cost" || c == "unit cost")
+        {
+            parse_stock_layers_csv(file_name, &cols, &rows[1..], options, staged);
+            return;
         }
     }
 
@@ -6179,8 +6316,20 @@ fn finalize_and_maybe_commit(
     // supporting stock layers or deposit subledger records.
     let gl_inv_net: Decimal = per_account
         .iter()
-        .filter(|(code, _)| {
-            matches!(
+        .filter(|(code, _)| match acct_meta.get(code.as_str()) {
+            Some(a) => match a.role.as_deref() {
+                Some(role) => role == "inventory" || role == "subcontractor_inventory",
+                None => matches!(
+                    code.as_str(),
+                    accounts::INVENTORY_RAW
+                        | accounts::INVENTORY_WIP
+                        | accounts::INVENTORY_FG
+                        | accounts::INVENTORY_Q_STOCK
+                        | accounts::INVENTORY_QUARANTINE
+                        | accounts::INVENTORY_AT_SUBCONTRACTOR
+                ),
+            },
+            None => matches!(
                 code.as_str(),
                 accounts::INVENTORY_RAW
                     | accounts::INVENTORY_WIP
@@ -6188,25 +6337,44 @@ fn finalize_and_maybe_commit(
                     | accounts::INVENTORY_Q_STOCK
                     | accounts::INVENTORY_QUARANTINE
                     | accounts::INVENTORY_AT_SUBCONTRACTOR
-            ) || acct_meta
-                .get(code.as_str())
-                .is_some_and(|a| a.role.as_deref() == Some("inventory"))
+            ),
         })
         .map(|(_, (dr, cr))| *dr - *cr)
         .sum::<Decimal>()
         .round_dp(2);
-    if !gl_inv_net.is_zero() {
+    if !gl_inv_net.is_zero() && staged.stock_layers.is_empty() {
         staged.warnings.push(format!(
             "Imported journals carry GL inventory balance ({gl_inv_net}) without opening stock FIFO layers; record opening stock layers or reconcile GL inventory before period close or CPA export"
         ));
     }
+    let mut stock_layers_need_opening_gl = false;
+    if !staged.stock_layers.is_empty() {
+        let layers_total: Decimal = staged
+            .stock_layers
+            .iter()
+            .map(|l| l.remaining_value)
+            .sum::<Decimal>()
+            .round_dp(2);
+        if !gl_inv_net.is_zero() {
+            let inv_diff = (layers_total - gl_inv_net).round_dp(2);
+            if !inv_diff.is_zero() {
+                tied_out_to_source = false;
+                staged.errors.push(format!(
+                    "Companion stock-layers CSV total ({layers_total}) differs from imported GL inventory balance ({gl_inv_net}) by {inv_diff}; reconcile inventory layers before committing"
+                ));
+            }
+        } else if layers_total > Decimal::ZERO {
+            stock_layers_need_opening_gl = true;
+        }
+    }
     let gl_dep_net: Decimal = per_account
         .iter()
-        .filter(|(code, _)| {
-            code.as_str() == accounts::DEFERRED_REVENUE
-                || acct_meta
-                    .get(code.as_str())
-                    .is_some_and(|a| a.role.as_deref() == Some("deferred_revenue"))
+        .filter(|(code, _)| match acct_meta.get(code.as_str()) {
+            Some(a) => match a.role.as_deref() {
+                Some(role) => role == "deferred_revenue",
+                None => code.as_str() == accounts::DEFERRED_REVENUE,
+            },
+            None => code.as_str() == accounts::DEFERRED_REVENUE,
         })
         .map(|(_, (dr, cr))| *cr - *dr)
         .sum::<Decimal>()
@@ -6306,6 +6474,7 @@ fn finalize_and_maybe_commit(
         vendors_persisted: 0,
         items_persisted: 0,
         journals_persisted: 0,
+        stock_layers_persisted: 0,
         invoices_hydrated: 0,
         bills_hydrated: 0,
         checks_hydrated: 0,
@@ -6353,14 +6522,22 @@ fn finalize_and_maybe_commit(
 
     let (subledger_envelopes, sub_counts) =
         build_books_subledger_envelopes(db, &staged, &ordered_accounts, options)?;
+    let stock_envelopes = build_stock_layer_envelopes(
+        &staged.stock_layers,
+        options,
+        stock_layers_need_opening_gl,
+    )?;
 
-    let mut all_envelopes = Vec::with_capacity(journal_envelopes.len() + subledger_envelopes.len());
+    let mut all_envelopes = Vec::with_capacity(
+        journal_envelopes.len() + subledger_envelopes.len() + stock_envelopes.len(),
+    );
     all_envelopes.extend(journal_envelopes);
     all_envelopes.extend(subledger_envelopes);
+    all_envelopes.extend(stock_envelopes);
 
-    // Persist Chart of Accounts, counterparties, items, journals, and subledgers in ONE atomic
+    // Persist Chart of Accounts, counterparties, items, journals, stock layers, and subledgers in ONE atomic
     // SQLite transaction so any failure rolls back the entire migration cleanly.
-    let (accts_n, custs_n, vends_n, items_n, persisted_journals) = db.with_writer_tx(|tx| {
+    let (accts_n, custs_n, vends_n, items_n, persisted_journals, persisted_layers) = db.with_writer_tx(|tx| {
         // Re-check existing journals inside the serialized writer transaction so two concurrent
         // imports with conflicting amounts under the same ID cannot both report success.
         let mut tx_existing_journals: BTreeMap<String, JournalEntry> = BTreeMap::new();
@@ -6391,6 +6568,29 @@ fn finalize_and_maybe_commit(
         }
 
         MasterStore::init_schema(tx)?;
+        if MasterStore::get::<CompanyRecord>(tx, options.company.as_str())?.is_none() {
+            let co = CompanyRecord {
+                company_code: options.company.clone(),
+                legal_name: options.company.as_str().to_string(),
+                business_profile: BusinessProfile::SmbGeneral,
+                base_currency: options.currency,
+                fiscal_year_start_month: 1,
+                tax_id: String::new(),
+                street: String::new(),
+                city: String::new(),
+                state: String::new(),
+                postal_code: String::new(),
+                country_iso2: "US".to_string(),
+                phone: None,
+                email: None,
+                website: None,
+                remit_to_note: None,
+                logo_base64: None,
+                show_barcode: false,
+                multi_entity_group_id: None,
+            };
+            MasterStore::create(tx, &co)?;
+        }
 
         macro_rules! upsert_master {
             ($ty:ty, $rec:expr) => {{
@@ -6482,11 +6682,15 @@ fn finalize_and_maybe_commit(
             .iter()
             .filter(|e| e.event_type == "journal.posted")
             .count();
+        let actual_layers = new_envelopes
+            .iter()
+            .filter(|e| e.aggregate_type == "stock" && e.event_type == "stock.received")
+            .count();
         if !new_envelopes.is_empty() {
             TenantDb::append_events_in_tx(tx, &new_envelopes)?;
         }
 
-        Ok((a_count, c_count, v_count, i_count, actual_journals))
+        Ok((a_count, c_count, v_count, i_count, actual_journals, actual_layers))
     })?;
 
     let _ = appended_journals;
@@ -6495,6 +6699,7 @@ fn finalize_and_maybe_commit(
     report.vendors_persisted = vends_n;
     report.items_persisted = items_n;
     report.journals_persisted = persisted_journals;
+    report.stock_layers_persisted = persisted_layers;
     report.invoices_hydrated = sub_counts.invoices;
     report.bills_hydrated = sub_counts.bills;
     report.checks_hydrated = sub_counts.checks;
@@ -7290,14 +7495,14 @@ fn map_qb_account_type(raw_type: &str, name: &str) -> (AccountType, Option<&'sta
             {
                 Some("inventory")
             } else {
-                None
+                Some("current_asset")
             };
             (AccountType::Asset, role, false)
         }
         "FIXASSET" | "FIXED ASSET" | "FIXED ASSETS" => {
             (AccountType::Asset, Some("fixed_asset"), false)
         }
-        "OASSET" | "OTHER ASSET" | "OTHER ASSETS" => (AccountType::Asset, None, false),
+        "OASSET" | "OTHER ASSET" | "OTHER ASSETS" => (AccountType::Asset, Some("other"), false),
         "AP" | "ACCOUNTS PAYABLE" | "ACCOUNTS PAYABLE (A/P)" => {
             (AccountType::Liability, Some("payable"), true)
         }
@@ -7612,13 +7817,404 @@ fn parse_decimal_opt(raw: &str) -> Option<Decimal> {
     parse_decimal_strict(raw).ok()
 }
 
+fn parse_stock_layers_csv(
+    file_name: &str,
+    headers: &[String],
+    rows: &[Vec<String>],
+    options: &QuickBooksImportOptions,
+    staged: &mut StagedMigration,
+) {
+    let col_idx = |names: &[&str]| -> Option<usize> {
+        headers
+            .iter()
+            .position(|h| names.iter().any(|n| h == n))
+    };
+    fn get(row: &[String], idx: Option<usize>) -> &str {
+        idx.and_then(|i| row.get(i))
+            .map(String::as_str)
+            .unwrap_or("")
+            .trim()
+    }
+
+    let idx_part = col_idx(&["part_id", "part id"]);
+    let idx_sku = col_idx(&["sku"]);
+    let idx_name = col_idx(&["name", "description"]);
+    let idx_plant = col_idx(&["plant", "plant_id", "plant id"]);
+    let idx_loc = col_idx(&["storage_location", "storage location", "location"]);
+    let idx_lot = col_idx(&["lot_id", "lot id", "lot"]);
+    let idx_serial = col_idx(&["serial_no", "serial no", "serial"]);
+    let idx_date = col_idx(&["received_date", "received date", "date"]);
+    let idx_unit = col_idx(&["unit", "base_unit", "uom"]);
+    let idx_qty = col_idx(&["remaining_qty", "remaining qty", "qty", "quantity"]);
+    let idx_cost = col_idx(&["unit_cost", "unit cost"]);
+    let idx_val = col_idx(&["remaining_value", "remaining value", "value", "total_value"]);
+    let idx_val_method = col_idx(&["valuation_method", "valuation method"]);
+    let idx_class = col_idx(&["inventory_class", "inventory class"]);
+    let idx_sell = col_idx(&["default_sell_price", "default sell price", "sell_price"]);
+
+    for (idx, row) in rows.iter().enumerate() {
+        let row_no = idx + 2;
+        if row.iter().all(|c| c.trim().is_empty()) {
+            continue;
+        }
+        let part_id = get(row, idx_part).to_string();
+        if part_id.is_empty() {
+            staged.errors.push(format!(
+                "Stock layers CSV '{file_name}' row {row_no}: missing part_id"
+            ));
+            continue;
+        }
+        let sku = {
+            let s = get(row, idx_sku);
+            if s.is_empty() { part_id.clone() } else { s.to_string() }
+        };
+        let name = {
+            let n = get(row, idx_name);
+            if n.is_empty() { part_id.clone() } else { n.to_string() }
+        };
+        let plant_raw = get(row, idx_plant);
+        let plant = PlantId::new(if plant_raw.is_empty() { "MAIN" } else { plant_raw });
+        let loc_raw = get(row, idx_loc);
+        let storage_location =
+            StorageLocation::new(if loc_raw.is_empty() { "MAIN" } else { loc_raw });
+        let lot_id = {
+            let l = get(row, idx_lot);
+            (!l.is_empty()).then(|| LotId::new(l))
+        };
+        let serial_no = {
+            let s = get(row, idx_serial);
+            (!s.is_empty()).then(|| SerialNo::new(s))
+        };
+        let date_raw = get(row, idx_date);
+        let received_date = if date_raw.is_empty() {
+            options.as_of_date
+        } else if let Ok(d) = parse_qb_date(date_raw) {
+            d
+        } else {
+            staged.errors.push(format!(
+                "Stock layers CSV '{file_name}' row {row_no}: invalid received_date '{date_raw}'"
+            ));
+            continue;
+        };
+        let unit_raw = get(row, idx_unit);
+        let unit: Unit = if unit_raw.is_empty() {
+            Unit::Ea
+        } else {
+            match serde_json::from_value(serde_json::json!(unit_raw.to_ascii_lowercase())) {
+                Ok(u) => u,
+                Err(_) => {
+                    staged.errors.push(format!(
+                        "Stock layers CSV '{file_name}' row {row_no}: unsupported unit '{unit_raw}'"
+                    ));
+                    continue;
+                }
+            }
+        };
+        let qty_raw = get(row, idx_qty);
+        let Some(remaining_qty) = parse_decimal_opt(qty_raw).filter(|q| *q > Decimal::ZERO) else {
+            staged.errors.push(format!(
+                "Stock layers CSV '{file_name}' row {row_no}: remaining_qty must be positive (got '{qty_raw}')"
+            ));
+            continue;
+        };
+        let cost_opt = parse_decimal_opt(get(row, idx_cost));
+        let val_opt = parse_decimal_opt(get(row, idx_val));
+        let (unit_cost, remaining_value) = match (cost_opt, val_opt) {
+            (Some(c), Some(v)) if c >= Decimal::ZERO && v >= Decimal::ZERO => {
+                (c.round_dp(6), v.round_dp(options.currency.minor_units()))
+            }
+            (Some(c), None) if c >= Decimal::ZERO => (
+                c.round_dp(6),
+                (c * remaining_qty).round_dp(options.currency.minor_units()),
+            ),
+            (None, Some(v)) if v >= Decimal::ZERO => (
+                (v / remaining_qty).round_dp(6),
+                v.round_dp(options.currency.minor_units()),
+            ),
+            _ => {
+                staged.errors.push(format!(
+                    "Stock layers CSV '{file_name}' row {row_no}: provide non-negative unit_cost or remaining_value"
+                ));
+                continue;
+            }
+        };
+        let valuation_method = match get(row, idx_val_method).to_ascii_lowercase().as_str() {
+            "moving_average" => ValuationMethod::MovingAverage,
+            "standard_cost" => ValuationMethod::StandardCost {
+                standard_unit_cost: unit_cost,
+            },
+            _ => ValuationMethod::Fifo,
+        };
+        let inventory_class = match get(row, idx_class).to_ascii_lowercase().as_str() {
+            "wip" => InventoryClass::Wip,
+            "finished_goods" => InventoryClass::FinishedGoods,
+            _ => InventoryClass::Raw,
+        };
+        let default_sell_price = parse_decimal_opt(get(row, idx_sell))
+            .filter(|p| *p >= Decimal::ZERO)
+            .map(|p| p.round_dp(options.currency.minor_units()))
+            .unwrap_or(Decimal::ZERO);
+
+        staged
+            .items
+            .entry(part_id.clone())
+            .and_modify(|it| {
+                if it.default_sell_price.is_zero() && default_sell_price > Decimal::ZERO {
+                    it.default_sell_price = default_sell_price;
+                }
+                if it.standard_unit_cost_6dp.is_zero() && unit_cost > Decimal::ZERO {
+                    it.standard_unit_cost_6dp = unit_cost;
+                }
+            })
+            .or_insert_with(|| ItemRecord {
+            id: PartId::new(&part_id),
+            company: options.company.clone(),
+            sku: sku.clone(),
+            name: name.clone(),
+            description: name.clone(),
+            kind: ItemKind::Purchased,
+            base_unit: unit,
+            uom_conversions: Vec::new(),
+            standard_unit_cost_6dp: unit_cost,
+            default_sell_price,
+            revenue_account: None,
+            cogs_account: None,
+            inventory_account: None,
+            service_tax_category: None,
+            cad_part_id: None,
+            cad_file: None,
+            cad_digest: None,
+            min_remaining_shelf_life_days: None,
+            total_shelf_life_days: None,
+            valuation_method: Some(match valuation_method {
+                ValuationMethod::Fifo => "fifo".to_string(),
+                ValuationMethod::MovingAverage => "moving_average".to_string(),
+                ValuationMethod::StandardCost { .. } => "standard_cost".to_string(),
+            }),
+            plant_mrp: BTreeMap::new(),
+            revision: None,
+            material_status: None,
+            purchasing_group: None,
+            procurement_type: None,
+        });
+
+        staged.stock_layers.push(StagedStockLayer {
+            row_no,
+            part_id,
+            sku,
+            plant,
+            storage_location,
+            lot_id,
+            serial_no,
+            received_date,
+            unit,
+            remaining_qty,
+            unit_cost,
+            remaining_value,
+            valuation_method,
+            inventory_class,
+        });
+    }
+}
+
+fn build_stock_layer_envelopes(
+    layers: &[StagedStockLayer],
+    options: &QuickBooksImportOptions,
+    post_opening_gl: bool,
+) -> ErpResult<Vec<EventEnvelope>> {
+    if layers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut envelopes = Vec::with_capacity(layers.len() + usize::from(post_opening_gl));
+    let mut gl_by_account: BTreeMap<&'static str, Decimal> = BTreeMap::new();
+    let mut latest_date = layers[0].received_date;
+
+    for (idx, layer) in layers.iter().enumerate() {
+        if layer.received_date > latest_date {
+            latest_date = layer.received_date;
+        }
+        let unique_key = format!(
+            "{}:{}:{}:{}:{}:{}:{}",
+            layer.part_id,
+            layer.plant.as_str(),
+            layer.storage_location.as_str(),
+            layer.received_date,
+            layer.row_no,
+            idx,
+            layer.remaining_value
+        );
+        let ev_id = deterministic_event_id("qb-stock-layer", options.company.as_str(), &unique_key);
+        let occurred = Utc.from_utc_datetime(
+            &layer
+                .received_date
+                .and_hms_milli_opt(12, 0, 0, (idx as u32) % 1000)
+                .expect("valid timestamp"),
+        );
+        let stock_key = StockKey::new(
+            options.company.clone(),
+            layer.plant.clone(),
+            layer.storage_location.clone(),
+            PartId::new(&layer.part_id),
+            StockBucket::Unrestricted,
+            layer.lot_id.clone(),
+            layer.serial_no.clone(),
+        );
+        let layer_id = format!("MIG-{}-{}-{:04}", layer.part_id, layer.received_date, idx + 1);
+        let payload = StockEventPayload {
+            movement_type: MovementType::OpeningStock,
+            sap_code: "561".to_string(),
+            part_id: PartId::new(&layer.part_id),
+            posting_date: layer.received_date,
+            reference: format!("Opening stock layer · {}", layer.sku),
+            base_unit: layer.unit,
+            base_qty: layer.remaining_qty,
+            tx_qty: Qty::new(layer.remaining_qty, layer.unit),
+            currency: options.currency,
+            valuation_method: layer.valuation_method,
+            inventory_class: layer.inventory_class,
+            total_value: layer.remaining_value,
+            variance_account: None,
+            variance_amount: None,
+            source_key: None,
+            dest_key: Some(stock_key.clone()),
+            lot_id: layer.lot_id.clone(),
+            serial_no: layer.serial_no.clone(),
+            order_id: None,
+            wbs_id: None,
+            partner_company: None,
+            wip_delta: Decimal::ZERO,
+            layer_deltas: vec![LayerDelta {
+                stock_key,
+                layer_id,
+                received_at: occurred,
+                source_event_id: ev_id,
+                unit_cost: layer.unit_cost,
+                qty_delta: layer.remaining_qty,
+                value_delta: layer.remaining_value,
+                currency: options.currency,
+                base_unit: layer.unit,
+                inventory_class: layer.inventory_class,
+                valuation_method: layer.valuation_method,
+            }],
+            reservation_deltas: Vec::new(),
+            journal_event_id: None,
+            paired_event_id: None,
+            reason: Some("Migrated opening FIFO stock layer".to_string()),
+        };
+        let mut ev = EventEnvelope::new(
+            options.company.clone(),
+            Some(layer.plant.clone()),
+            &options.actor_id,
+            MIGRATION_WRITER_ID,
+            "stock",
+            format!("{}:{}:{}", layer.plant.as_str(), layer.storage_location.as_str(), layer.part_id),
+            "stock.received",
+            serde_json::to_value(&payload)?,
+        );
+        ev.id = ev_id;
+        ev.occurred_at = occurred;
+        envelopes.push(ev);
+
+        let inv_acct = match layer.inventory_class {
+            InventoryClass::Raw => accounts::INVENTORY_RAW,
+            InventoryClass::Wip => accounts::INVENTORY_WIP,
+            InventoryClass::FinishedGoods => accounts::INVENTORY_FG,
+        };
+        *gl_by_account.entry(inv_acct).or_insert(Decimal::ZERO) += layer.remaining_value;
+    }
+
+    if post_opening_gl {
+        let total: Decimal = gl_by_account.values().copied().sum::<Decimal>().round_dp(2);
+        if total > Decimal::ZERO {
+            let mut je_lines = Vec::new();
+            for (acct, amt) in gl_by_account {
+                let rounded = amt.round_dp(2);
+                if rounded > Decimal::ZERO {
+                    je_lines.push(JournalLine::debit(
+                        acct,
+                        rounded,
+                        options.currency,
+                        "Migrated opening inventory layers",
+                    ));
+                }
+            }
+            je_lines.push(JournalLine::credit(
+                accounts::COMMON_STOCK,
+                total,
+                options.currency,
+                "Migrated opening inventory offset",
+            ));
+            let je_id = format!("MIG-OPEN-STOCK-{latest_date}");
+            let je = JournalEntry {
+                id: je_id.clone(),
+                company: options.company.clone(),
+                posting_date: latest_date,
+                document_date: latest_date,
+                period: FiscalPeriod::from_date(latest_date),
+                reference: "Migrated opening stock layers".to_string(),
+                source_event_id: None,
+                reverses_entry_id: None,
+                lines: je_lines,
+                posted_by: options.actor_id.clone(),
+            };
+            je.validate_balanced()?;
+            let mut je_ev = EventEnvelope::new(
+                options.company.clone(),
+                None,
+                &options.actor_id,
+                MIGRATION_WRITER_ID,
+                "journal",
+                je_id.clone(),
+                "journal.posted",
+                serde_json::to_value(&je)?,
+            );
+            je_ev.id = deterministic_event_id("qb-open-stock-je", options.company.as_str(), &je_id);
+            je_ev.occurred_at = Utc.from_utc_datetime(
+                &latest_date
+                    .and_hms_opt(12, 0, 0)
+                    .expect("noon is valid time"),
+            );
+            envelopes.push(je_ev);
+        }
+    }
+
+    Ok(envelopes)
+}
+
+fn parse_terms_days_opt(raw: &str) -> Option<u16> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.contains("receipt") || lower.contains("cod") || lower == "cash" {
+        return Some(0);
+    }
+    // Prefer the number immediately following "net" (handles "2% 10 Net 30" cleanly).
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for pair in tokens.windows(2) {
+        if pair[0] == "net"
+            && let Ok(days) = pair[1].parse::<u16>()
+        {
+            return Some(days);
+        }
+    }
+    for tok in tokens.iter().rev() {
+        if let Ok(days) = tok.parse::<u16>() {
+            return Some(days);
+        }
+    }
+    None
+}
+
 fn parse_terms_days(raw: &str) -> u16 {
     let lower = raw.trim().to_ascii_lowercase();
-    if lower.is_empty() || lower.contains("receipt") || lower.contains("cod") {
+    if lower.is_empty() {
         return 0;
     }
-    let digits: String = lower.chars().filter(char::is_ascii_digit).collect();
-    digits.parse::<u16>().unwrap_or(30)
+    parse_terms_days_opt(&lower).unwrap_or(30)
 }
 
 fn parse_city_state_zip(line: &str) -> (String, String, String) {

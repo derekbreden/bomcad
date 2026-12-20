@@ -510,7 +510,7 @@ impl ApiSchema for CapabilityMap {
                 "can_manage_procurement", "can_manage_finance_master", "can_manage_quality",
                 "can_post_stock", "can_adjust_stock", "can_release_production", "can_approve_po", "can_approve_eco",
                 "can_review_eco", "can_write_sales", "can_configure_quote", "can_post_invoice",
-                "can_collect_payment", "can_post_journal", "can_close_period",
+                "can_collect_payment", "can_override_price", "can_post_journal", "can_close_period",
                 "can_export_financials",
                 "can_download_backup", "can_restore_backup", "can_manage_members",
                 "can_manage_agents", "can_manage_credit_and_blocks", "can_create_draft_po",

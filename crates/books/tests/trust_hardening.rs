@@ -3,17 +3,20 @@ use std::sync::Arc;
 
 use bomcad_books::{
     AccountRole, ActionSignOff, BooksWorkspace, CloseMonthRequest, CreateAccountV2Request,
-    CreateFromLineRequest, ImportStatementOptionsRequest, OpeningBalanceLine,
-    OpeningBalanceRequest, PostDepreciationRunV2Request, RecordCustomerDepositRequest,
-    RegisterFixedAssetRequest, StatementFormat, build_accountant_zip_bytes, close_month,
-    create_account, create_and_match_from_statement, import_statement_with_options, list_accounts,
-    list_statement_lines, post_depreciation_run, preview_depreciation, record_customer_deposit,
-    record_opening_balances, register_fixed_asset, verify_all_companies_in_db, verify_tenant_db,
-    verify_workspace,
+    CreateFromLineRequest, ImportStatementOptionsRequest, LoanKind, OpeningBalanceLine,
+    OpeningBalanceRequest, PaymentFrequency, PayrollLineV2Input, PayrollRegisterImportV2Request,
+    PostDepreciationRunV2Request, RecordCustomerDepositRequest, RecordLoanPaymentRequest,
+    RegisterFixedAssetRequest, RegisterFixedAssetV2Request, RegisterLoanRequest, StatementFormat,
+    build_accountant_zip_bytes, close_month, create_account, create_and_match_from_statement,
+    import_payroll_register, import_statement_with_options, list_accounts, list_statement_lines,
+    post_depreciation_run, preview_depreciation, record_customer_deposit, record_loan_payment,
+    record_opening_balances, register_fixed_asset, register_loan, verify_all_companies_in_db,
+    verify_tenant_db, verify_workspace,
 };
+use bomcad_books::finance_service::{FinanceCaller, execute_books_op};
 use bomcad_erp_core::{AccountType, Actor, CompanyCode, PlantId, Qty, Role, accounts};
 use bomcad_ledger::{LedgerPolicy, LedgerService, MovementRequest, MovementType};
-use bomcad_master::{BusinessProfile, CompanyRecord, MasterStore};
+use bomcad_master::{BusinessProfile, CompanyRecord, ItemRecord, MasterStore};
 use bomcad_platform_db::{TenantDb, TenantRegistry, stage_verified_backup_bundle};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -750,4 +753,475 @@ fn partial_section_179_election_honored_and_changed_asset_retry_rejected() {
     )
     .unwrap();
     assert_eq!(preview.total_depreciation, dec("10000.00"));
+}
+
+#[test]
+fn cashier_cannot_sell_below_catalog_price_or_cost_without_manager_approval() {
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(TenantDb::open(dir.path().join("workspace.sqlite")).unwrap());
+    let co = CompanyCode::new("BIKE");
+    let plant = PlantId::new("SHOP");
+    db.with_writer_tx(|tx| {
+        MasterStore::init_schema(tx)?;
+        MasterStore::seed_coa_for_profile(tx, co.as_str(), BusinessProfile::SmbGeneral)?;
+        let company: CompanyRecord = from_value(json!({
+            "company_code": "BIKE",
+            "legal_name": "Maple Spoke Bikes",
+            "business_profile": "smb_general",
+            "base_currency": "USD"
+        }))
+        .unwrap();
+        MasterStore::create(tx, &company)?;
+        let item: ItemRecord = from_value(json!({
+            "company": "BIKE",
+            "id": "TUBE-700",
+            "sku": "TUBE-700",
+            "name": "700c Inner Tube",
+            "kind": "purchased",
+            "base_unit": "ea",
+            "valuation_method": "fifo",
+            "standard_unit_cost_6dp": "4.000000",
+            "default_sell_price": "12.00"
+        }))
+        .unwrap();
+        MasterStore::create(tx, &item)?;
+        Ok(())
+    })
+    .unwrap();
+
+    let admin = Actor::system_admin("owner");
+    let policy = LedgerPolicy::new(bomcad_erp_core::Currency::USD);
+    let mut open_req = MovementRequest::goods_receipt_po(
+        co.clone(),
+        plant.clone(),
+        "COUNTER",
+        "TUBE-700",
+        Qty::each(5),
+        dec("4.00"),
+        d(2026, 1, 2),
+        "OPEN-TUBE",
+    );
+    open_req.movement_type = MovementType::OpeningStock;
+    LedgerService::post_movement(db.as_ref(), &admin, &policy, open_req).unwrap();
+
+    let ws = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db),
+        co.clone(),
+        dir.path().join("att"),
+        Some(BusinessProfile::SmbGeneral),
+    )
+    .unwrap();
+
+    let cashier = Actor {
+        id: "clerk-1".into(),
+        display_name: "Till Clerk".into(),
+        roles: vec![Role::Cashier],
+        allowed_companies: vec![co.clone()],
+        allowed_plants: vec![plant.clone()],
+    };
+
+    let cashier_caller = FinanceCaller {
+        actor: &cashier,
+        display_name: "Till Clerk",
+        is_agent: false,
+    };
+    let admin_caller = FinanceCaller {
+        actor: &admin,
+        display_name: "Owner",
+        is_agent: false,
+    };
+
+    // A cashier attempting to sell a $12 part ($4 cost) for $0.01 must be rejected.
+    let discounted_sale = json!({
+        "company": "BIKE",
+        "receipt_id": "DISC-01",
+        "date": "2026-01-10",
+        "plant": "SHOP",
+        "part_id": "TUBE-700",
+        "storage_location": "COUNTER",
+        "quantity": "1",
+        "unit_price": "0.01",
+        "currency": "USD",
+        "tax_rate": "0",
+        "amount_paid": "0.01",
+        "payment": "cash",
+        "confirmed": true
+    });
+    let err = execute_books_op(
+        &db,
+        dir.path(),
+        cashier_caller,
+        "books.counter.sale",
+        discounted_sale.clone(),
+    )
+    .expect_err("cashier below-catalog price override must be rejected");
+    assert!(err.to_string().contains("override_price"), "{err}");
+
+    // Cashier selling at the $12 catalog price succeeds.
+    let normal_sale = json!({
+        "company": "BIKE",
+        "receipt_id": "FULL-01",
+        "date": "2026-01-10",
+        "plant": "SHOP",
+        "part_id": "TUBE-700",
+        "storage_location": "COUNTER",
+        "quantity": "1",
+        "unit_price": "12.00",
+        "currency": "USD",
+        "tax_rate": "0",
+        "amount_paid": "12.00",
+        "payment": "cash",
+        "confirmed": true
+    });
+    execute_books_op(
+        &db,
+        dir.path(),
+        cashier_caller,
+        "books.counter.sale",
+        normal_sale,
+    )
+    .unwrap();
+
+    // A manager/admin with OverridePrice permission can authorize the markdown.
+    execute_books_op(
+        &db,
+        dir.path(),
+        admin_caller,
+        "books.counter.sale",
+        discounted_sale,
+    )
+    .unwrap();
+    assert!(verify_workspace(&ws).unwrap().passed);
+}
+
+#[test]
+fn deleting_close_checkpoint_fails_verify_and_blocks_cpa_export() {
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(TenantDb::open(dir.path().join("workspace.sqlite")).unwrap());
+    let ws = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db),
+        CompanyCode::new("LOCK"),
+        dir.path().join("att"),
+        Some(BusinessProfile::SmbGeneral),
+    )
+    .unwrap();
+    record_opening_balances(
+        &ws,
+        OpeningBalanceRequest {
+            entry_id: "OPEN-1".into(),
+            date: d(2026, 1, 1),
+            memo: "Opening cash".into(),
+            lines: vec![
+                OpeningBalanceLine {
+                    account: "1100".into(),
+                    amount: dec("1000.00"),
+                    side: Some("debit".into()),
+                },
+                OpeningBalanceLine {
+                    account: "3000".into(),
+                    amount: dec("1000.00"),
+                    side: Some("credit".into()),
+                },
+            ],
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    close_month(
+        &ws,
+        CloseMonthRequest {
+            year: 2026,
+            month: 1,
+            require_bank_reconciliation: false,
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    assert!(verify_workspace(&ws).unwrap().passed);
+
+    db.with_writer_tx(|tx| {
+        tx.execute("DELETE FROM checkpoints", [])?;
+        Ok(())
+    })
+    .unwrap();
+
+    let after = verify_workspace(&ws).unwrap();
+    assert!(!after.passed, "deleting close checkpoint must fail verification");
+    assert!(
+        after
+            .checks
+            .iter()
+            .any(|c| c.id == "closed_periods" && !c.passed && c.issues.iter().any(|i| i.contains("missing its required close checkpoint"))),
+        "{after:#?}"
+    );
+    let zip_err = build_accountant_zip_bytes(&ws, d(2026, 1, 1), d(2026, 1, 31), "smb_general")
+        .expect_err("CPA export must fail when close checkpoint is missing");
+    assert!(zip_err.to_string().contains("verification failed"), "{zip_err}");
+}
+
+#[test]
+fn migrated_asset_blocks_missing_history_and_takes_5760_in_year_six_with_opening_depreciation() {
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(TenantDb::open(dir.path().join("workspace.sqlite")).unwrap());
+    let ws = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db),
+        CompanyCode::new("FARM"),
+        dir.path().join("att"),
+        Some(BusinessProfile::AgFarm),
+    )
+    .unwrap();
+
+    // Without opening_accumulated_depreciation, computing recovery year 6 for a 2021 asset fails closed.
+    register_fixed_asset(
+        &ws,
+        RegisterFixedAssetV2Request {
+            asset_id: "SPRAYER-NO-HIST".into(),
+            name: "Orchard Sprayer (Missing History)".into(),
+            category: "machinery".into(),
+            in_service_date: d(2021, 4, 15),
+            acquisition_date: None,
+            cost_basis: dec("100000.00"),
+            salvage_value: Decimal::ZERO,
+            method: bomcad_books::DepreciationMethod::Macrs5,
+            useful_life_months: Some(60),
+            section_179_election: None,
+            bonus_depreciation_elected: false,
+            bonus_depreciation_rate_override: None,
+            is_real_property: false,
+            head_count: None,
+            livestock_class: bomcad_books::LivestockClass::None,
+            asset_account: "1500".into(),
+            funding_account: None,
+            enterprise_tag: None,
+            serial_or_vin: None,
+            declining_balance_pct: Some(200),
+            tax_regime: None,
+            opening_accumulated_depreciation: None,
+            opening_depreciated_through_year: None,
+            opening_section_179_carryforward: None,
+            notes: String::new(),
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+
+    let missing_err = preview_depreciation(
+        &ws,
+        &PostDepreciationRunV2Request {
+            run_id: "DEP-2026-MISSING".into(),
+            tax_year: 2026,
+            posting_date: d(2026, 12, 31),
+            asset_ids: vec!["SPRAYER-NO-HIST".into()],
+            business_income_limit: None,
+            tax_regime: None,
+            sign_off: owner(),
+        },
+    )
+    .expect_err("incomplete prior depreciation history must block year-6 preview");
+    assert!(
+        missing_err
+            .to_string()
+            .contains("missing prior depreciation history"),
+        "{missing_err}"
+    );
+
+    // Registering with $94,240 prior accumulated depreciation (without reposting historical GL)
+    // yields exact $5,760.00 in recovery year 6 and $0.00 ending adjusted basis.
+    let asset = register_fixed_asset(
+        &ws,
+        RegisterFixedAssetV2Request {
+            asset_id: "SPRAYER-2021".into(),
+            name: "Orchard Airblast Sprayer".into(),
+            category: "machinery".into(),
+            in_service_date: d(2021, 4, 15),
+            acquisition_date: None,
+            cost_basis: dec("100000.00"),
+            salvage_value: Decimal::ZERO,
+            method: bomcad_books::DepreciationMethod::Macrs5,
+            useful_life_months: Some(60),
+            section_179_election: None,
+            bonus_depreciation_elected: false,
+            bonus_depreciation_rate_override: None,
+            is_real_property: false,
+            head_count: None,
+            livestock_class: bomcad_books::LivestockClass::None,
+            asset_account: "1500".into(),
+            funding_account: None,
+            enterprise_tag: None,
+            serial_or_vin: None,
+            declining_balance_pct: Some(200),
+            tax_regime: None,
+            opening_accumulated_depreciation: Some(dec("94240.00")),
+            opening_depreciated_through_year: Some(2025),
+            opening_section_179_carryforward: None,
+            notes: "Migrated from QBD with 5 years prior MACRS".into(),
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    assert_eq!(asset.accumulated_depreciation, dec("94240.00"));
+    assert_eq!(asset.net_book_value, dec("5760.00"));
+
+    let preview = preview_depreciation(
+        &ws,
+        &PostDepreciationRunV2Request {
+            run_id: "DEP-2026-YR6".into(),
+            tax_year: 2026,
+            posting_date: d(2026, 12, 31),
+            asset_ids: vec!["SPRAYER-2021".into()],
+            business_income_limit: None,
+            tax_regime: None,
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    assert_eq!(preview.total_depreciation, dec("5760.00"));
+    assert_eq!(preview.lines[0].ending_accumulated_depreciation, dec("100000.00"));
+    assert_eq!(preview.lines[0].ending_adjusted_basis, dec("0.00"));
+}
+
+#[test]
+fn payroll_refuses_sales_tax_account_on_2230_and_loan_retry_rejects_changed_bank() {
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(TenantDb::open(dir.path().join("workspace.sqlite")).unwrap());
+    let ws = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db),
+        CompanyCode::new("PAYL"),
+        dir.path().join("att"),
+        Some(BusinessProfile::AgFarm),
+    )
+    .unwrap();
+
+    // Put "Sales Tax Payable" on account 2230; payroll import must refuse to post employer taxes into it.
+    create_account(
+        &ws,
+        CreateAccountV2Request {
+            code: "2230".into(),
+            name: "Sales Tax Payable".into(),
+            account_type: AccountType::Liability,
+            role: AccountRole::TaxPayable,
+            parent_code: None,
+            tax_line_hint: None,
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    create_account(
+        &ws,
+        CreateAccountV2Request {
+            code: "1110".into(),
+            name: "Savings Checking".into(),
+            account_type: AccountType::Asset,
+            role: AccountRole::Bank,
+            parent_code: None,
+            tax_line_hint: None,
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    record_opening_balances(
+        &ws,
+        OpeningBalanceRequest {
+            entry_id: "OPEN-PAYL".into(),
+            date: d(2026, 1, 1),
+            memo: "Opening cash".into(),
+            lines: vec![
+                OpeningBalanceLine {
+                    account: "1100".into(),
+                    amount: dec("50000.00"),
+                    side: Some("debit".into()),
+                },
+                OpeningBalanceLine {
+                    account: "1110".into(),
+                    amount: dec("25000.00"),
+                    side: Some("debit".into()),
+                },
+                OpeningBalanceLine {
+                    account: "3000".into(),
+                    amount: dec("75000.00"),
+                    side: Some("credit".into()),
+                },
+            ],
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+
+    let payroll_err = import_payroll_register(
+        &ws,
+        PayrollRegisterImportV2Request {
+            batch_id: "PR-2026-01".into(),
+            provider_name: "Gusto".into(),
+            pay_period_start: d(2026, 1, 1),
+            pay_period_end: d(2026, 1, 15),
+            posting_date: d(2026, 1, 15),
+            bank_account: "1100".into(),
+            lines: vec![PayrollLineV2Input {
+                cost_center: "ORCHARD".into(),
+                gross_wages: dec("5000.00"),
+                employer_taxes: dec("382.50"),
+                employee_withholdings: dec("900.00"),
+                net_pay: dec("4100.00"),
+                is_h2a_exempt: false,
+                h2a_exempt_wages: None,
+                enterprise_tag: None,
+            }],
+            tax_remittance_date: None,
+            payroll_form: "943".into(),
+            is_agricultural_form_943: true,
+            sign_off: owner(),
+        },
+    )
+    .expect_err("payroll must refuse posting employer taxes into Sales Tax Payable on 2230");
+    assert!(
+        payroll_err.to_string().contains("Sales Tax Payable"),
+        "{payroll_err}"
+    );
+
+    // Loan payment retry with a changed bank account or interest convention must fail closed.
+    register_loan(
+        &ws,
+        RegisterLoanRequest {
+            loan_id: "LN-TRACTOR".into(),
+            lender_name: "Farm Credit".into(),
+            loan_kind: LoanKind::TermLoan,
+            origination_date: d(2026, 1, 1),
+            maturity_date: d(2031, 1, 1),
+            original_principal: dec("10000.00"),
+            credit_limit: None,
+            apr_percent: dec("6.00"),
+            payment_frequency: PaymentFrequency::Monthly,
+            term_periods: Some(60),
+            liability_account: None,
+            proceeds_account: Some("1100".into()),
+            is_mortgage: Some(false),
+            enterprise_tag: None,
+            notes: String::new(),
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    let base_pay = RecordLoanPaymentRequest {
+        payment_id: "LPMT-1".into(),
+        loan_id: "LN-TRACTOR".into(),
+        date: d(2026, 2, 1),
+        total_payment: Some(dec("1050.00")),
+        principal_amount: Some(dec("1000.00")),
+        interest_amount: Some(dec("50.00")),
+        use_actual_365_interest: false,
+        pay_from_account: "1100".into(),
+        memo: "Feb payment".into(),
+        sign_off: owner(),
+    };
+    record_loan_payment(&ws, base_pay.clone()).unwrap();
+    // Exact replay succeeds.
+    record_loan_payment(&ws, base_pay.clone()).unwrap();
+    // Changed bank account must fail.
+    let mut changed_bank = base_pay.clone();
+    changed_bank.pay_from_account = "1110".into();
+    assert!(record_loan_payment(&ws, changed_bank).is_err());
+    // Changed interest convention must fail.
+    let mut changed_conv = base_pay;
+    changed_conv.use_actual_365_interest = true;
+    assert!(record_loan_payment(&ws, changed_conv).is_err());
 }

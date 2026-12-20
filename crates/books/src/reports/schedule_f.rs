@@ -74,10 +74,18 @@ pub fn classify_asset_class(acct: Option<&BooksAccount>, code: &str) -> &'static
             | AccountRole::UndepositedFunds
             | AccountRole::ProcessorClearing
             | AccountRole::Receivable
+            | AccountRole::CurrentAsset
             | AccountRole::Inventory
             | AccountRole::SubcontractorInventory => return "current",
             _ => {
                 let lower = a.name.to_ascii_lowercase();
+                if lower.contains("prepaid")
+                    || lower.contains("insurance")
+                    || lower.contains("short-term")
+                    || lower.contains("short term")
+                {
+                    return "current";
+                }
                 if lower.contains("retained equity")
                     || lower.contains("equity investment")
                     || lower.contains("farmland")

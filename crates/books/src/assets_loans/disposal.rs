@@ -643,7 +643,9 @@ pub fn list_fixed_assets(ws: &BooksWorkspace) -> ErpResult<Vec<FixedAsset>> {
                         method: p.method,
                         useful_life_months: p.useful_life_months,
                         section_179_election: p.section_179_election,
-                        section_179_carryforward: Decimal::ZERO,
+                        section_179_carryforward: p
+                            .opening_section_179_carryforward
+                            .unwrap_or(Decimal::ZERO),
                         bonus_depreciation_elected: p.bonus_depreciation_elected,
                         bonus_depreciation_rate_override: p.bonus_depreciation_rate_override,
                         tax_regime: p.tax_regime,
@@ -655,8 +657,14 @@ pub fn list_fixed_assets(ws: &BooksWorkspace) -> ErpResult<Vec<FixedAsset>> {
                         enterprise_tag: p.enterprise_tag,
                         serial_or_vin: p.serial_or_vin,
                         notes: p.notes,
-                        accumulated_depreciation: Decimal::ZERO,
-                        net_book_value: p.cost_basis,
+                        accumulated_depreciation: p
+                            .opening_accumulated_depreciation
+                            .unwrap_or(Decimal::ZERO),
+                        opening_accumulated_depreciation: p.opening_accumulated_depreciation,
+                        opening_depreciated_through_year: p.opening_depreciated_through_year,
+                        net_book_value: (p.cost_basis
+                            - p.opening_accumulated_depreciation.unwrap_or(Decimal::ZERO))
+                        .max(Decimal::ZERO),
                         depreciated_tax_years: vec![],
                         status: "active".to_string(),
                         acquisition_journal_id: p.acquisition_journal_id,

@@ -292,6 +292,7 @@ fn checkbook_payment(
             interest_account,
             cleared_on: None,
         }),
+        use_actual_365_interest: None,
     })
 }
 

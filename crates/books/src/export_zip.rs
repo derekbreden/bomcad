@@ -44,7 +44,7 @@ use zip::{CompressionMethod, ZipWriter};
 
 use crate::accounts::{
     AccountRole, BooksAccount, build_finance_engine, find_existing_journal, list_accounts,
-    load_accounts_catalog, require_active_account, resolve_account_in_catalog, small_biz_accounts,
+    load_accounts_catalog, require_active_account, small_biz_accounts,
 };
 use crate::ag_domain::{
     GrainBinDepositRecord, GrainContractRecord, crop_share_statement,

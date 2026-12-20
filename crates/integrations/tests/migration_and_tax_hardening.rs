@@ -705,3 +705,221 @@ fn overlapping_iif_multi_invoice_cash_rounding_eur_roundtrip_and_spraying_chemic
         "cash-only 2026 receipt on account 4000 without explicit tax_line_hint must appear in review_exceptions:\n{sea_manifest}"
     );
 }
+
+#[test]
+fn account_number_collisions_preserve_subtypes_due_dates_and_companion_stock_layers() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = |co: &str| QuickBooksImportOptions {
+        company: CompanyCode::new(co),
+        currency: Currency::USD,
+        format: QuickBooksFormat::Auto,
+        commit: true,
+        actor_id: "tester".into(),
+        as_of_date: d(2026, 1, 31),
+        expected_tb: None,
+    };
+
+    // 1. Account number collision (1500 Prepaid Insurance OCASSET, 6520 Spray Chemicals EXP,
+    //    and 1300 Prepaid Insurance OCASSET) must NOT fabricate fixed assets, depreciation, or
+    //    inventory variances, and explicit bill DUEDATE / TERMS Net 10 must be preserved.
+    let make_iif = |ins_code: &str, chem_code: &str| {
+        format!(
+            concat!(
+                "!ACCNT\tNAME\tACCNTTYPE\tACCNUM\n",
+                "ACCNT\tChecking\tBANK\t1100\n",
+                "ACCNT\tPrepaid Insurance\tOCASSET\t{ins}\n",
+                "ACCNT\tAccounts Payable\tAP\t2100\n",
+                "ACCNT\tOpening Balance Equity\tEQUITY\t3000\n",
+                "ACCNT\tSpray Chemicals\tEXP\t{chem}\n",
+                "!TRNS\tTRNSID\tTRNSTYPE\tDATE\tDUEDATE\tTERMS\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\n",
+                "!SPL\tSPLID\tTRNSTYPE\tDATE\tDUEDATE\tTERMS\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\n",
+                "!ENDTRNS\n",
+                "TRNS\t1\tGENERAL JOURNAL\t01/01/2026\t\t\tPrepaid Insurance\t\t7100.00\tOPEN-1\tPrepaid crop insurance\n",
+                "SPL\t2\tGENERAL JOURNAL\t01/01/2026\t\t\tOpening Balance Equity\t\t-7100.00\tOPEN-1\tPrepaid crop insurance\n",
+                "ENDTRNS\n",
+                "TRNS\t3\tBILL\t01/10/2026\t01/20/2026\tNet 10\tAccounts Payable\tAg Supply\t-1240.50\tBILL-10\tSpraying supplies\n",
+                "SPL\t4\tBILL\t01/10/2026\t\t\tSpray Chemicals\tAg Supply\t1240.50\tBILL-10\tSpraying supplies\n",
+                "ENDTRNS\n",
+            ),
+            ins = ins_code,
+            chem = chem_code,
+        )
+    };
+
+    for (tag, ins_code, chem_code) in [
+        ("neutral", "1355", "6100"),
+        ("collision", "1500", "6520"),
+        ("invcode", "1300", "6520"),
+    ] {
+        let p = dir.path().join(format!("{tag}.iif"));
+        std::fs::write(&p, make_iif(ins_code, chem_code)).unwrap();
+        let db = Arc::new(TenantDb::open(dir.path().join(format!("{tag}.sqlite"))).unwrap());
+        let rep = QuickBooksImporter::import_path(&p, &db, &opts(tag)).unwrap();
+        assert!(rep.committed, "{tag}: {rep:#?}");
+        assert!(
+            !rep.warnings.iter().any(|w| w.contains("FIFO layers")),
+            "{tag}: Prepaid Insurance must not trigger FIFO inventory warning: {:?}",
+            rep.warnings
+        );
+
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&db),
+            CompanyCode::new(tag),
+            dir.path().join(format!("{tag}-att")),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+        assert!(verify_workspace(&ws).unwrap().passed, "{tag} verify failed");
+
+        let bills = list_vendor_bills(&ws, d(2026, 12, 31)).unwrap();
+        assert_eq!(bills.bills[0].due_date, d(2026, 1, 20), "{tag} bill due date");
+
+        let zip = build_accountant_zip_bytes_extended(
+            &ws,
+            d(2026, 1, 1),
+            d(2026, 12, 31),
+            "ag_farm",
+            true,
+        )
+        .unwrap();
+        let files = unpack_zip(&zip.zip_bytes);
+        let bs_csv = String::from_utf8(files["03_balance_sheet.csv"].clone()).unwrap();
+        assert!(
+            bs_csv.contains("Prepaid Insurance,Asset,7100.00,current"),
+            "{tag} BS must classify Prepaid Insurance as current:\n{bs_csv}"
+        );
+        assert!(
+            !bs_csv.contains("7100.00,long_term"),
+            "{tag} BS must NOT classify Prepaid Insurance as long_term:\n{bs_csv}"
+        );
+        let fa_csv = String::from_utf8(files["08_fixed_assets_depreciation.csv"].clone()).unwrap();
+        assert_eq!(
+            fa_csv.lines().count(),
+            1,
+            "{tag} fixed assets CSV must have header only (zero false equipment/depreciation):\n{fa_csv}"
+        );
+    }
+
+    // 2. IIF + companion stock-layers CSV export and re-import preserves multi-layer FIFO stock
+    //    without duplicating opening equity, auto-creates CompanyRecord, and passes verify + CPA ZIP.
+    let db_src = Arc::new(TenantDb::open(dir.path().join("stock_src.sqlite")).unwrap());
+    let src_co = CompanyCode::new("SHOP");
+    db_src
+        .with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::seed_coa_for_profile(tx, src_co.as_str(), BusinessProfile::SmbGeneral)?;
+            let co: bomcad_master::CompanyRecord = serde_json::from_value(serde_json::json!({
+                "company_code": "SHOP",
+                "legal_name": "Maple Spoke",
+                "business_profile": "smb_general",
+                "base_currency": "USD"
+            }))
+            .unwrap();
+            MasterStore::create(tx, &co)?;
+            let item: ItemRecord = serde_json::from_value(serde_json::json!({
+                "company": "SHOP",
+                "id": "PART-A",
+                "sku": "PART-A",
+                "name": "Valve Body",
+                "kind": "purchased",
+                "base_unit": "ea",
+                "valuation_method": "fifo",
+                "standard_unit_cost_6dp": "4.000000",
+                "default_sell_price": "15.00"
+            }))
+            .unwrap();
+            MasterStore::create(tx, &item)?;
+            Ok(())
+        })
+        .unwrap();
+    let admin = bomcad_erp_core::Actor::system_admin("owner");
+    let policy = bomcad_ledger::LedgerPolicy::new(Currency::USD);
+    for (i, (date, qty, cost, ref_id)) in [
+        (d(2026, 1, 2), 10, dec("4.00"), "OPEN-LOT1"),
+        (d(2026, 1, 5), 5, dec("6.00"), "PO-LOT2"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut req = bomcad_ledger::MovementRequest::goods_receipt_po(
+            src_co.clone(),
+            bomcad_erp_core::PlantId::new("MAIN"),
+            "BIN1",
+            "PART-A",
+            bomcad_erp_core::Qty::each(qty),
+            cost,
+            date,
+            ref_id,
+        );
+        if i == 0 {
+            req.movement_type = bomcad_ledger::MovementType::OpeningStock;
+        }
+        bomcad_ledger::LedgerService::post_movement(db_src.as_ref(), &admin, &policy, req).unwrap();
+    }
+
+    let ws_src = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db_src),
+        src_co,
+        dir.path().join("src-att"),
+        Some(BusinessProfile::SmbGeneral),
+    )
+    .unwrap();
+    let exported = export_quickbooks_iif(&ws_src, None, None).unwrap();
+    assert_eq!(exported.stock_layer_count, 2);
+    let out_iif = dir.path().join("exit.iif");
+    let out_layers = out_iif.with_extension("stock-layers.csv");
+    std::fs::write(&out_iif, &exported.content).unwrap();
+    std::fs::write(&out_layers, exported.stock_layers_csv.as_ref().unwrap()).unwrap();
+
+    // Re-import into a brand-new tenant: sibling .stock-layers.csv auto-discovers, ties out $70.00
+    // (10*$4 + 5*$6) to GL 1300 without duplicating equity, creates CompanyRecord, and verifies clean.
+    let db_dst = Arc::new(TenantDb::open(dir.path().join("stock_dst.sqlite")).unwrap());
+    let rep_dst = QuickBooksImporter::import_path(&out_iif, &db_dst, &opts("SHOP2")).unwrap();
+    assert!(rep_dst.committed, "{rep_dst:#?}");
+    assert_eq!(rep_dst.stock_layers_persisted, 2);
+    assert!(rep_dst.errors.is_empty());
+    assert!(
+        db_dst
+            .with_reader(|c| MasterStore::get::<bomcad_master::CompanyRecord>(c, "SHOP2"))
+            .unwrap()
+            .is_some(),
+        "migration commit must register CompanyRecord"
+    );
+
+    let ws_dst = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db_dst),
+        CompanyCode::new("SHOP2"),
+        dir.path().join("dst-att"),
+        Some(BusinessProfile::SmbGeneral),
+    )
+    .unwrap();
+    let ver_dst = verify_workspace(&ws_dst).unwrap();
+    assert!(ver_dst.passed, "re-imported stock tenant must verify clean: {ver_dst:#?}");
+    let dst_zip = build_accountant_zip_bytes_extended(
+        &ws_dst,
+        d(2026, 1, 1),
+        d(2026, 1, 31),
+        "smb_general",
+        false,
+    )
+    .unwrap();
+    assert!(!dst_zip.zip_bytes.is_empty());
+
+    // Tampering with stock-layers CSV so it disagrees with GL inventory must fail closed.
+    let bad_layers = dir.path().join("bad-layers.csv");
+    std::fs::write(
+        &bad_layers,
+        exported.stock_layers_csv.as_ref().unwrap().replace("40.00", "41.00"),
+    )
+    .unwrap();
+    let db_bad = Arc::new(TenantDb::open(dir.path().join("stock_bad.sqlite")).unwrap());
+    let rep_bad = QuickBooksImporter::import_path_with_stock_layers(
+        &out_iif,
+        Some(&bad_layers),
+        &db_bad,
+        &opts("SHOP3"),
+    )
+    .unwrap();
+    assert!(!rep_bad.committed);
+    assert!(rep_bad.errors.iter().any(|e| e.contains("differs from imported GL inventory")));
+}
