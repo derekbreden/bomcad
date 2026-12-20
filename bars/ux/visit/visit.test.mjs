@@ -5,9 +5,9 @@ import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { study } from "../visit.mjs";
+import { study, reportUrl } from "../visit.mjs";
 import { digest, prepare } from "./build.mjs";
-import { results, origin, search, searchPage, download, readSearchCapture, readSponsoredOffer, recordedSearchCaptures } from "./search.mjs";
+import { results, origin, search, searchPage, download, captureSearch, readSearchCapture, readSponsoredOffer, recordedSearchCaptures } from "./search.mjs";
 import { finding, readVisit, report } from "./report.mjs";
 import { brief, handoff, repeat, sameQuestion, stopAt } from "./handoff.mjs";
 import { Preview } from "./desktop.mjs";
@@ -15,6 +15,7 @@ import { bring, situation } from "./files.mjs";
 import { pdfViewer } from "./pdf.mjs";
 import { accepts } from "./picker.mjs";
 import { Room } from "./room.mjs";
+import { prepareRunner, resolveRunner } from "./run.mjs";
 
 function folder(t) {
   const dir = mkdtempSync(join(tmpdir(), "visit-test-"));
@@ -640,6 +641,7 @@ test("High-demand scenarios load with desktop defaults for STEP and BOM work", (
     ["Shari", "oee-calculator", "oee calculator"],
     ["Ray", "electrician-estimate", "electrician estimate template"],
     ["Austin", "bom-calculator", "bill of materials calculator"],
+    ["Austin", "batch-traveler", "manufacturing job card template"],
   ]) {
     const plan = study([person, "--scenario", key, "--live-search", "Chrome"]);
     assert.equal(plan.intent.query, query);
@@ -1146,4 +1148,86 @@ test("The decision screen distinguishes getting the file, opening it and using t
     v.report.evidence = screen;
     assert.equal(handoff(v, "stuck").first.step, step);
   }
+});
+
+test("Runner selection detects an authenticated CLI and validates explicit choices", () => {
+  assert.equal(study(["Jo"]).runner, "auto");
+  assert.equal(study(["Jo", "--runner", "antigravity", "--model", "gemini-4-neon-medium"]).runner, "antigravity");
+  assert.equal(study(["Jo", "--runner", "claude"]).runner, "claude");
+  assert.equal(study(["Jo", "--runner", "codex"]).runner, "codex");
+  assert.throws(() => study(["Jo", "--runner", "unknown"]), /--runner/);
+
+  assert.equal(resolveRunner("auto", name => name === "antigravity"), "antigravity");
+  assert.equal(resolveRunner("auto", name => name === "claude"), "claude");
+  assert.equal(resolveRunner("auto", name => name === "codex"), "codex");
+  assert.equal(resolveRunner("claude", () => false), "claude");
+  assert.throws(() => resolveRunner("auto", () => false), /No authenticated reader CLI/);
+  assert.throws(() => resolveRunner("other", () => true), /--runner/);
+});
+
+test("Antigravity, Claude and Codex runners isolate reader state from user config", t => {
+  const work = folder(t);
+  const home = join(work, "mac");
+  const dir = join(work, "out");
+  const fakeRealHome = join(work, "real-home");
+  const fakeRepo = join(work, "repo");
+  mkdirSync(home);
+  mkdirSync(dir);
+  mkdirSync(join(fakeRealHome, "Library", "Keychains"), { recursive: true });
+  mkdirSync(join(fakeRealHome, ".codex"), { recursive: true });
+  writeFileSync(join(fakeRealHome, ".codex", "auth.json"), "{}");
+
+  const agy = prepareRunner("antigravity", { work, home, dir, prompt: "Visit prompt", realHome: fakeRealHome, repoRoot: fakeRepo });
+  assert.equal(agy.command, "agy");
+  assert.notEqual(agy.env.HOME, fakeRealHome);
+  assert(agy.env.HOME.startsWith(work));
+  assert(agy.args.includes("--disable-slash-commands"));
+  assert(agy.args.includes("stream-json"));
+  const agyMcp = JSON.parse(readFileSync(join(agy.env.HOME, ".gemini", "config", "mcp_config.json"), "utf8"));
+  assert.deepEqual(Object.keys(agyMcp.mcpServers), ["computer"]);
+  assert.equal(agyMcp.mcpServers.computer.args[1], dir);
+  const agySettings = JSON.parse(readFileSync(join(agy.env.HOME, ".gemini", "antigravity-cli", "settings.json"), "utf8"));
+  assert.equal(agySettings.allowNonWorkspaceAccess, false);
+  assert(agySettings.permissions.allow.includes("mcp(computer/search)"));
+  assert(agySettings.permissions.deny.includes("command(*)"));
+  assert(agySettings.permissions.deny.includes(`read_file(${fakeRepo})`));
+
+  const claude = prepareRunner("claude", { work, home, dir, prompt: "Visit prompt", realHome: fakeRealHome, repoRoot: fakeRepo });
+  assert.equal(claude.command, "claude");
+  assert(claude.args.includes("--strict-mcp-config"));
+  assert(claude.args.includes("--no-session-persistence"));
+  assert(claude.args.includes("--setting-sources"));
+  assert.equal(claude.args[claude.args.indexOf("--tools") + 1], "");
+  assert.equal(claude.stdin, "Visit prompt");
+
+  const codex = prepareRunner("codex", { work, home, dir, prompt: "Visit prompt", realHome: fakeRealHome, repoRoot: fakeRepo });
+  assert.equal(codex.command, "codex");
+  assert(codex.env.CODEX_HOME.startsWith(work));
+  assert.match(readFileSync(join(codex.env.CODEX_HOME, "config.toml"), "utf8"), /web_search = "disabled"/);
+});
+
+test("Live search falls back to Playwright when browse CLI is absent or playwright is requested", async () => {
+  const sample = { query: "oee calculator", capturedAt: "2026-12-20T00:00:00.000Z",
+    list: [{ title: "OEE Calculator", description: "Compute OEE", url: "https://example.com/oee" }] };
+  const calls = [];
+  const missingBrowse = async () => {
+    const err = Error("spawn browse ENOENT");
+    err.code = "ENOENT";
+    throw err;
+  };
+  const fallback = async (query, target) => {
+    calls.push([query, target.href]);
+    return sample;
+  };
+  assert.deepEqual(await captureSearch("oee calculator", "Chrome", { runCmd: missingBrowse, fallback }), sample);
+  assert.deepEqual(await captureSearch("oee calculator", "playwright", { runCmd: missingBrowse, fallback }), sample);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0][1], "https://www.google.com/search?q=oee+calculator");
+});
+
+test("Replay output uses local-url HTTP links instead of file:// URLs", () => {
+  const http = reportUrl("/Users/derekbredensteiner/Developer/bomcad/.local/visits/x/index.html",
+    p => "http://localhost:4777/dev/bomcad/.local/visits/x/index.html");
+  assert.match(http, /^http:\/\/localhost:4777\//);
+  assert.doesNotMatch(http, /^file:\/\//);
 });

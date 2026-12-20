@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 export const search = "https://search.test/";
 export const origin = "https://bomcad.com/";
 export const download = "https://github.com/derekbreden/bomcad/releases/latest/download/Bomcad-mac.dmg";
+const chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const run = promisify(execFile);
 
 export function readSearchCapture(path) {
@@ -102,24 +103,57 @@ function visibleResults() {
   return { list: [...entries.values()].slice(0, 10) };
 }
 
-export async function captureSearch(query, browser) {
-  const target = new URL("https://www.google.com/search");
-  target.searchParams.set("q", query);
+async function captureWithBrowse(query, target, browser, runCmd = run) {
   let tab;
   try {
     const parameters = { url: target.href, browser, readOnly: true, allowedOrigins: [target.origin], timeout: 8000 };
-    const opened = JSON.parse((await run("browse", ["navigate", "--json", JSON.stringify(parameters)], { timeout: 12000 })).stdout);
+    const opened = JSON.parse((await runCmd("browse", ["navigate", "--json", JSON.stringify(parameters)], { timeout: 12000 })).stdout);
     tab = opened.tab;
     const destination = new URL(opened.url);
     if (!tab || opened.challenge || destination.origin !== target.origin || destination.searchParams.get("q") !== query) {
       throw Error("The browser did not show the requested search.");
     }
     const args = ["eval", String(tab), `(${visibleResults})()`, "--timeout", "4000"];
-    const { list } = JSON.parse((await run("browse", args, { timeout: 6000 })).stdout);
+    const { list } = JSON.parse((await runCmd("browse", args, { timeout: 6000 })).stdout);
     if (!list?.length) throw Error("No web results were visible.");
     return searchCapture({ query, list, capturedAt: new Date().toISOString() });
   } finally {
-    if (tab) await run("browse", ["tabs", "close", "--tab", String(tab)], { timeout: 4000 }).catch(() => {});
+    if (tab) await runCmd("browse", ["tabs", "close", "--tab", String(tab)], { timeout: 4000 }).catch(() => {});
+  }
+}
+
+async function captureWithPlaywright(query, target) {
+  const { chromium } = await import("../../../web/app/node_modules/playwright/index.mjs");
+  const executablePath = existsSync(chrome) ? chrome : undefined;
+  const instance = await chromium.launch({ executablePath, headless: true });
+  try {
+    const page = await instance.newPage({ viewport: { width: 1366, height: 820 } });
+    await page.goto(target.href, { waitUntil: "domcontentloaded", timeout: 10000 });
+    const destination = new URL(page.url());
+    const challenge = await page.evaluate(() => Boolean(
+      document.querySelector('form[action*="sorry"], iframe[src*="recaptcha"], #captcha-form')
+    ));
+    if (challenge || destination.origin !== target.origin || destination.pathname.startsWith("/sorry") ||
+        destination.searchParams.get("q") !== query) {
+      throw Error("The browser did not show the requested search.");
+    }
+    const { list } = await page.evaluate(visibleResults);
+    if (!list?.length) throw Error("No web results were visible.");
+    return searchCapture({ query, list, capturedAt: new Date().toISOString() });
+  } finally {
+    await instance.close().catch(() => {});
+  }
+}
+
+export async function captureSearch(query, browser, { runCmd = run, fallback = captureWithPlaywright } = {}) {
+  const target = new URL("https://www.google.com/search");
+  target.searchParams.set("q", query);
+  if (!browser || browser === "playwright") return fallback(query, target);
+  try {
+    return await captureWithBrowse(query, target, browser, runCmd);
+  } catch (error) {
+    if (error?.code === "ENOENT") return fallback(query, target);
+    throw error;
   }
 }
 

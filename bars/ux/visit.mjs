@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -6,13 +7,14 @@ import { check } from "./visit/check.mjs";
 import { bring } from "./visit/files.mjs";
 import { brief, repeat } from "./visit/handoff.mjs";
 import { readVisit, report } from "./visit/report.mjs";
-import { names, visit } from "./visit/run.mjs";
+import { names, runners, visit } from "./visit/run.mjs";
 import { hasProposedAd, readSearchCapture, readSponsoredOffer, recordedSearchCaptures } from "./visit/search.mjs";
 
 const options = {
   again: { type: "string" }, return: { type: "string" }, today: { type: "string" }, scenario: { type: "string" },
   ad: { type: "string" }, out: { type: "string" }, home: { type: "boolean" },
   preview: { type: "boolean" }, phone: { type: "boolean" }, site: { type: "string" },
+  runner: { type: "string" }, model: { type: "string" },
   check: { type: "boolean" }, build: { type: "boolean" },
   file: { type: "string", multiple: true }, link: { type: "string" },
   "search-results": { type: "string", multiple: true },
@@ -20,8 +22,8 @@ const options = {
   "sponsored-offer": { type: "string", multiple: true },
   help: { type: "boolean", short: "h" },
 };
-const usage = `node bars/ux/visit.mjs PERSON [--today REASON | --scenario KEY] [--file PATH]... [--link URL] [--home] [--preview | --phone | --site DIRECTORY] [--out DIRECTORY]
-node bars/ux/visit.mjs --again VISIT_DIRECTORY [--return REASON [--file PATH]... [--link URL]] [--preview | --phone | --site DIRECTORY] [--search-results FILE]
+const usage = `node bars/ux/visit.mjs PERSON [--today REASON | --scenario KEY] [--file PATH]... [--link URL] [--home] [--preview | --phone | --site DIRECTORY] [--runner auto|antigravity|codex|claude] [--model MODEL] [--out DIRECTORY]
+node bars/ux/visit.mjs --again VISIT_DIRECTORY [--return REASON [--file PATH]... [--link URL]] [--preview | --phone | --site DIRECTORY] [--runner auto|antigravity|codex|claude] [--search-results FILE]
 node bars/ux/visit.mjs --check | --build [--preview | --phone | --site DIRECTORY]
 
 Choose ${names.join(", ")}. Omit --home to use the closest matching page.
@@ -35,8 +37,10 @@ A scenario's files come from bars/ux/files. A file chooser on the site offers ea
 They choose their search. Supply new captures or offers to include them on the return.
 Use --ad A or --ad B with a scenario and saved results to rehearse an offer from First customers.
 Repeat --search-results for queries the reader might try. Each capture appears when its query matches.
---live-search BROWSER captures a new query in the selected Chrome browser.
+--live-search BROWSER captures a new query in the selected Chrome browser (or "playwright" for local Chrome).
 Repeat --sponsored-offer FILE to place the first matching offer above captured results.
+--runner selects the reader CLI: auto (default), ${runners.join(", ")}.
+--model overrides the runner's default model for this visit.
 --preview opens the downloaded interface in Chrome against a fresh local server.
 --phone runs the search, site and trial in a phone-sized Chrome browser.
 --site DIRECTORY uses an already staged site in a phone visit. The study keeps a private copy.
@@ -96,6 +100,9 @@ export function study(args) {
   if (searchBrowser !== undefined && !searchBrowser.trim()) throw Error("Select a connected Chrome browser.");
   if (values.site !== undefined && !values.site.trim()) throw Error("Select a staged site directory.");
   if (values.preview && (values.site || values.phone)) throw Error("Choose a desktop preview or a phone visit.");
+  const runner = (values.runner ?? "auto").trim().toLowerCase();
+  if (runner !== "auto" && !runners.includes(runner)) throw Error("Choose --runner auto, antigravity, codex or claude.");
+  const model = values.model?.trim() || undefined;
   const out = resolve(values.out || join(root, ".local/visits"));
   const previous = values.again && readVisit(values.again);
   const pinnedSite = values.site && resolve(values.site);
@@ -133,7 +140,16 @@ export function study(args) {
   const earlier = returning && priority?.first ? { ...priority.first, beforeReturn: true } : priority?.first;
   return { out, mac, phone, pinnedSite, person, entry, intent, series, searchCaptures, searchBrowser, sponsoredOffers,
     scenario: scenario?.key ?? matched?.scenario, earlier, fixture: values.check && check, brought, continues,
-    priority, returning, compare: matched && resolve(values.again) };
+    priority, returning, compare: matched && resolve(values.again), runner, model };
+}
+
+export function reportUrl(file, resolveUrl) {
+  if (resolveUrl) return resolveUrl(file);
+  try {
+    const url = execFileSync("local-url", [file], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 3000 }).trim();
+    if (/^https?:\/\//.test(url)) return url;
+  } catch {}
+  return file;
 }
 
 async function main() {
@@ -151,7 +167,7 @@ async function main() {
   const dir = await visit(person, plan);
   const sources = [{ dir, label: returning ? "Return" : compare ? "Repeated start" : fixture ? "Script" : person }];
   if (compare) sources.unshift({ dir: compare, label: "Earlier visit" });
-  console.log(report(dir, sources));
+  console.log(reportUrl(report(dir, sources)));
 }
 
 if (process.argv[1] === import.meta.filename) main().catch(error => {

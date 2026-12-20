@@ -1,9 +1,11 @@
 # Running a visit
 
 Use the [cold journey](../journey.md) to decide what to change. Start from this checkout on a
-Mac with Chrome, a signed-in Codex CLI, Node 22, Rust, Xcode command line tools and the normal
-dependencies installed in `web/app` and `step`. A visit uses the signed-in account for one fresh
-Codex session. It runs on demand.
+Mac with Chrome, an authenticated reader CLI (`agy`, `codex`, or `claude`), Node 22, Rust, Xcode
+command line tools and the normal dependencies installed in `web/app` and `step`. A visit runs
+one fresh isolated reader session on demand. Pass `--runner auto|antigravity|codex|claude`
+(default `auto`) to select the CLI; Antigravity runs with a private temporary `HOME` so no global
+rules, plugins, or stray `~/.gemini/config/projects/` entries are exposed or left behind.
 
 ```sh
 node bars/ux/visit.mjs --help
@@ -42,7 +44,8 @@ Even a perfect result after help is conditional. A skipped step still needs a tr
 Compare separate visits [as a builder](../README.md#how-it-is-judged). Only fresh readers
 starting by name can show that the same decision now works unaided.
 
-Open the printed HTML file for the replay. The first doubt, first useful action and decision
+Open the printed replay link (served via `local-url` at `http://localhost:4777/...` when
+available, otherwise the local HTML path). The first doubt, first useful action and decision
 jump to the reader's screenshots. Select a picture to see it full size. Repeats show the visits
 side by side and link to the earlier pictures, so keep the evidence directories together.
 
@@ -132,9 +135,11 @@ with any stop left open in the earlier visits. `--again` on a return repeats the
 ## Replaying a live search
 
 Use `--live-search BROWSER` to capture during a visit. Select your Mac’s Chrome from
-`browse status` and pass its browser ID. The capture opens each new query in its own
-background tab, records the web results and closes the tab. The reader sees the results
-in the usual study browser, including any searches they choose to try next.
+`browse status` and pass its browser ID, or pass `--live-search playwright` (also used
+automatically if the `browse` CLI is not installed) to capture through local Chrome via
+Playwright. The capture opens each new query in its own background tab, records the web results
+and closes the tab. The reader sees the results in the usual study browser, including any
+searches they choose to try next.
 `visit.json` keeps each query, capture time and result list. If the browser stops returning
 results, the report records the interruption.
 The replay shows which result the reader selected at its displayed position, including when
